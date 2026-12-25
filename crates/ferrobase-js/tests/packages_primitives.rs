@@ -603,7 +603,15 @@ jobs.define('work', async () => {
     await db.create('crm/items', { title: await secrets.get('key') })
 })
 ";
-    let server = stack_granted(CROSS_SENDER, crm, PackageGrants::app_code([name("crm")]));
+    let probe = "import { secrets } from 'ferrobase:server'
+jobs.define('probe', async () => {
+    let sql = 'worked'
+    try { await db.sql`SELECT 1` } catch (error) { sql = error.code }
+    return [sql, await secrets.get('key')]
+})
+";
+    let server = stack_granted(&format!("{CROSS_SENDER}{probe}"), crm, PackageGrants::app_code([name("crm")]));
+    assert_eq!(server.run("notes", "probe", "{}").await, serde_json::json!(["capability_missing", "secret-of-notes"]));
     server.route_json("notes", "/notes-send").await;
     server.idle().await;
     assert_eq!(server.titles("crm/items"), ["secret-of-crm"]);
@@ -630,7 +638,7 @@ jobs.define('from-hook', async () => (await db.create('notes/items', { title: 'h
 hooks.before('notes/items', 'create', async ({ record }) => { record.title = JSON.stringify(await attempts()) })
 jobs.define('bad', async () => {
     const out = []
-    for (const target of ['Not A Name', 5]) {
+    for (const target of ['Not A Name', '', 'CRM', '@x/crm', '../crm', 'app', 5]) {
         try { await jobs.enqueue('work', {}, { package: target }); out.push('enqueued') } catch (error) { out.push(error.code ?? error.name) }
     }
     return out
@@ -642,13 +650,79 @@ jobs.define('bad', async () => {
         "unknown_job jobs.enqueue: the package quiet defines no job named work",
         "unknown_job jobs.enqueue: the package crm defines no job named only-notes",
     ]);
+    let mut refused = vec!["invalid_request"; 6];
+    refused.push("TypeError");
+    assert_eq!(server.run("notes", "bad", "{}").await, serde_json::json!(refused));
     assert_eq!(server.run("notes", "outside", "{}").await, expected);
     assert_eq!(server.run("notes", "in-tx", "{}").await, expected);
     let title = server.run("notes", "from-hook", "{}").await;
     let from_hook: serde_json::Value = serde_json::from_str(title.as_str().unwrap()).unwrap();
     assert_eq!(from_hook, expected);
-    assert_eq!(server.run("notes", "bad", "{}").await, serde_json::json!(["server_error", "TypeError"]));
     assert_eq!(server.pairs("SELECT package, name FROM _jobs"), Vec::<(String, String)>::new());
+}
+
+/// J4b. A `beforeCommit` hook gets the same `unknown_job`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_job_is_refused_in_a_before_commit_hook() {
+    let notes = "import { jobs, db, kv, hooks } from 'ferrobase:server'
+hooks.beforeCommit('notes/items', async () => {
+    let code = 'enqueued'
+    try { await jobs.enqueue('only-notes', {}, { package: 'crm' }) } catch (error) { code = error.code }
+    await kv.set('out', code)
+})
+jobs.define('from-before-commit', async () => {
+    await db.create('notes/items', { title: 'x' })
+    return await kv.get('out')
+})
+";
+    let server = stack(notes, CROSS_TARGET);
+    assert_eq!(server.run("notes", "from-before-commit", "{}").await, "unknown_job");
+    assert_eq!(server.pairs("SELECT package, name FROM _jobs"), Vec::<(String, String)>::new());
+}
+
+/// J4c. In a guard the refusal of the guard comes before the check of the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_refuses_an_enqueue_before_the_job_check() {
+    let notes = "import { jobs, db, hooks, reject } from 'ferrobase:server'
+hooks.guard('notes/items', 'create', async () => {
+    let code = 'enqueued'
+    try { await jobs.enqueue('work', {}, { package: 'nope' }) } catch (error) { code = error.code }
+    throw reject('seen', code)
+})
+jobs.define('through-guard', async () => {
+    const user = { id: '01JKKEYSTEST00000000000000', role: 'member' }
+    try { await db.as(user).create('notes/items', { title: 'g' }) } catch (error) { return error.message }
+    return 'created'
+})
+";
+    let server = stack(notes, CROSS_TARGET);
+    assert_eq!(server.run("notes", "through-guard", "{}").await, "unavailable_here");
+}
+
+/// J4d. The key of an enqueue for another package is one of the sender: it cannot take the key of the owner, and two
+/// enqueues of one sender with one key are one job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cross_package_key_is_of_its_sender() {
+    let notes = "import { jobs, db } from 'ferrobase:server'
+jobs.define('send', async () => {
+    const options = { delay: 60000, key: 'k'.repeat(255), package: 'crm' }
+    const first = await jobs.enqueue('work', {}, options)
+    const second = await jobs.enqueue('work', {}, options)
+    const third = await db.transaction(async () => await jobs.enqueue('work', {}, options))
+    return [first, second, third]
+})
+";
+    let crm = "import { jobs } from 'ferrobase:server'
+jobs.define('work', async () => {})
+jobs.define('send-own', async () => await jobs.enqueue('work', {}, { delay: 60000, key: 'k'.repeat(255) }))
+";
+    let server = stack(notes, crm);
+    let cross = server.run("notes", "send", "{}").await;
+    assert_eq!((&cross[1], &cross[2]), (&cross[0], &cross[0]), "one waiting job for one sender and one key");
+    let own = server.run("crm", "send-own", "{}").await;
+    assert_ne!(own, cross[0], "the sender cannot take the key of the owner");
+    let key = "k".repeat(255);
+    assert_eq!(server.pairs("SELECT package, key FROM _jobs ORDER BY key"), [pair("crm", &key), pair("crm", &format!("notes\0{key}"))]);
 }
 
 /// J5. Each enqueue for another package writes one `job_enqueued_cross` line; an enqueue for the own package writes none.

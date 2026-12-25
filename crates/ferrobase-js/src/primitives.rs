@@ -703,11 +703,13 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             // With no `package`, the job is one of the package of the call.
             let target = match message.get("package") {
                 None | Some(Value::Null) => package.clone(),
-                Some(Value::String(target)) => {
-                    PackageName::parse(target).map_err(|cause| invalid(&name, &format!("the package is not a name: {cause}")))?
-                }
+                Some(Value::String(target)) => PackageName::parse(target)
+                    .map_err(|cause| error("invalid_request", format!("{name}: the package is not a name: {cause}")))?,
                 Some(_) => return Err(invalid(&name, "a package is text")),
             };
+            // The key of an enqueue for another package is one of its sender: the sender cannot take a key that the
+            // owner uses, and so hold back a job of the owner. No package name has a NUL, so two senders never share one.
+            let key = key.map(|key| if target == *package { key } else { format!("{}\0{key}", package.as_str()) });
             Request::Data(TxRequest::Enqueue(NewJob {
                 package: target.as_str().to_string(),
                 name: text_of(&message, "job", &name)?.to_string(),

@@ -761,9 +761,16 @@ declare module 'ferrobase:server' {
                 readonly delay?: number
                 readonly key?: string
                 /**
-                 * `package` enqueues a job of another installed package. The job runs as a job of that package: its code,
-                 * its grants and its attempts. No declaration is needed. An unknown package or job gives `unknown_job`.
-                 * The server logs `job_enqueued_cross`.
+                 * `package` is the name of another installed package (the first part of its collection addresses). The job
+                 * runs as a job of that package: its code, its grants and its attempts. No declaration is needed. An
+                 * unknown package or job gives `unknown_job`. A text that is not a package name gives
+                 * `invalid_request`. The server logs `job_enqueued_cross`.
+                 *
+                 * With `package` for another package, the `key` is also a key of the sender: it removes a duplicate only
+                 * of an enqueue of the same sender. A sender cannot take a key that the owner of the job uses.
+                 *
+                 * Any installed package can enqueue any job of your package with any payload. A job must check its
+                 * payload as it checks the input of a route.
                  */
                 readonly package?: string
             }

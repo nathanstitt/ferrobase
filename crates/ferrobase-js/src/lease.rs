@@ -21,11 +21,9 @@ const HANG_GUARD_FAILURE: &str = "the held wait of the lease reached its hang gu
 /// with it and with no real time.
 #[cfg(feature = "test-support")]
 const HELD_WALL_END: &str = "mark:lease-wall-end";
-#[cfg(feature = "test-support")]
-use ferrobase_data::TxRequest;
 use ferrobase_data::{
     HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, OffboardInput,
-    Operation, PackageName, Row, SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue, WriteSource,
+    Operation, PackageName, Row, SeatActor, SeatInput, SeatUser, TimeoutKind, TxRequest, TxServer, User, Value as RowValue, WriteSource,
 };
 use serde_json::{Map, Value, json};
 
