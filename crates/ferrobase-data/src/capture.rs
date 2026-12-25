@@ -1,5 +1,6 @@
 //! Records each row change that SQLite makes on the writer connection, with the old and the new values.
 use std::{
+    borrow::{Borrow, Cow},
     collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -193,14 +194,10 @@ impl Capture {
         lock(&self.buffer).iter().skip(start).for_each(visit);
     }
 
-    /// A copy of the changes recorded so far, in order.
-    pub fn all(&self) -> Vec<RawChange> {
-        lock(&self.buffer).clone()
-    }
-
-    /// A copy of the changes recorded so far of the table `table`, in order.
-    pub fn changes_of(&self, table: &str) -> Vec<RawChange> {
-        lock(&self.buffer).iter().filter(|change| change.table == table).cloned().collect()
+    /// Reads the changes recorded so far, in order, with no copy of them. As for `visit_since`, `read` must run no SQL
+    /// on the writer connection, and must not call the capture.
+    pub fn read<R>(&self, read: impl FnOnce(&[RawChange]) -> R) -> R {
+        read(&lock(&self.buffer))
     }
 
     /// The number of changes recorded so far of the table `table` that a record write made (`by_record`).
@@ -249,7 +246,10 @@ pub fn load_columns(conn: &Connection, schema: &Schema) -> rusqlite::Result<BTre
 /// row `None`, with an error in the log: the row is never sent with a wrong-typed value, and rules are
 /// never evaluated on one. `to_changes` keeps the `id` of such an old row ([`OldRow::Unreadable`]); a
 /// new row that does not convert leaves the clients' view, and its snapshot fails with a storage error.
-fn to_row(values: Vec<Stored>, names: &[String], name: &CollectionName, collection: &Collection) -> Option<Row> {
+fn to_row<V>(values: V, names: &[String], name: &CollectionName, collection: &Collection) -> Option<Row>
+where
+    V: IntoIterator<Item: Borrow<Stored>>,
+{
     match convert_row(values, names, collection) {
         Ok(row) => Some(row),
         Err(Unfit { field, reason }) => {
@@ -266,17 +266,22 @@ struct Unfit {
 }
 
 /// The row of `to_row`, or the first column that does not convert.
-fn convert_row(values: Vec<Stored>, names: &[String], collection: &Collection) -> Result<Row, Unfit> {
+fn convert_row<V>(values: V, names: &[String], collection: &Collection) -> Result<Row, Unfit>
+where
+    V: IntoIterator<Item: Borrow<Stored>>,
+{
     let mut row = Row::new();
+    // An owned list is used up here, so that each stored value is freed once it is converted.
     for (column, stored) in names.iter().zip(values) {
+        let stored = stored.borrow();
         let unfit = |reason: String| Unfit { field: column.clone(), reason };
         let value = if column == "_version" {
             match stored {
-                Stored::Integer(version) => Value::Int(version),
+                Stored::Integer(version) => Value::Int(*version),
                 _ => return Err(unfit("_version is not an integer".into())),
             }
         } else if let Some(field) = collection.fields.get(column) {
-            Value::from_stored(&field.field_type, ValueRef::from(&stored)).map_err(|error| unfit(error.to_string()))?
+            Value::from_stored(&field.field_type, ValueRef::from(stored)).map_err(|error| unfit(error.to_string()))?
         } else {
             continue;
         };
@@ -307,7 +312,7 @@ pub(crate) fn check_new_rows(feed: &Feed<'_>, schema: &Schema, start: usize) -> 
             problem = Some(invalid("id", "a raw write left a row whose id is not a ULID (26 characters, upper case)".into()));
             return;
         }
-        match convert_row(values.clone(), names, collection) {
+        match convert_row(values, names, collection) {
             Err(Unfit { field, reason }) => {
                 problem = Some(invalid(&field, format!("a raw write left a value that the field \"{field}\" cannot hold: {reason}")));
             }
@@ -339,26 +344,40 @@ pub fn raw_id<'a>(change: &'a RawChange, names: &[String]) -> Option<&'a str> {
     id_in(change.old.as_ref().or(change.new.as_ref())?, names)
 }
 
-/// An update that changes the `id` (raw SQL or a trigger can do it) is the delete of the old id and the
-/// insert of the new one: no client can follow a row to another id. Any other change stays as it is.
-pub fn split_moved(change: RawChange, names: &[String]) -> Vec<RawChange> {
-    let moved = match (&change.old, &change.new) {
-        (Some(old), Some(new)) => matches!((id_in(old, names), id_in(new, names)), (Some(a), Some(b)) if a != b),
+/// One captured change, with its values owned (`Vec<Stored>`) or borrowed from the capture (`&Vec<Stored>`).
+struct Edit<'t, V> {
+    table: Cow<'t, str>,
+    old: Option<V>,
+    new: Option<V>,
+    by_record: bool,
+}
+
+impl<'t> Edit<'t, &'t Vec<Stored>> {
+    fn of(change: &'t RawChange) -> Self {
+        let table = Cow::Borrowed(change.table.as_str());
+        Edit { table, old: change.old.as_ref(), new: change.new.as_ref(), by_record: change.by_record }
+    }
+}
+
+/// The old and new values of a change, in one or two parts. An update that changes the `id` (raw SQL or a trigger can
+/// do it) is the delete of the old id and the insert of the new one: no client can follow a row to another id. Any
+/// other change stays as it is.
+fn split_moved<V: AsRef<[Stored]>>(old: Option<V>, new: Option<V>, names: &[String]) -> [Option<(Option<V>, Option<V>)>; 2] {
+    let moved = match (&old, &new) {
+        (Some(old), Some(new)) => {
+            matches!((id_in(old.as_ref(), names), id_in(new.as_ref(), names)), (Some(a), Some(b)) if a != b)
+        }
         _ => false,
     };
-    if !moved {
-        return vec![change];
-    }
-    let RawChange { table, old, new, by_record } = change;
-    vec![RawChange { table: table.clone(), old, new: None, by_record }, RawChange { table, old: None, new, by_record }]
+    if moved { [Some((old, None)), Some((None, new))] } else { [Some((old, new)), None] }
 }
 
 /// The changes of one row in a commit, merged: the values before the first change and after the last.
-struct Merged {
+struct Merged<V> {
     name: CollectionName,
     id: Option<String>,
-    old: Option<Vec<Stored>>,
-    new: Option<Vec<Stored>>,
+    old: Option<V>,
+    new: Option<V>,
     /// True when a record write touched the row in one of its changes at least.
     by_record: bool,
 }
@@ -366,24 +385,28 @@ struct Merged {
 /// One change for each row, in the order of each row's first change: the values before its first change and after
 /// its last. A table that is not a collection is skipped. A row whose `id` is not text is not merged; the write
 /// path never stores one.
-fn merge(raw: Vec<RawChange>, tables: &BTreeMap<String, CollectionName>, columns: &BTreeMap<CollectionName, Vec<String>>) -> Vec<Merged> {
-    let mut merged: Vec<Merged> = Vec::new();
+fn merge<'t, V: AsRef<[Stored]>>(
+    edits: impl IntoIterator<Item = Edit<'t, V>>,
+    tables: &BTreeMap<String, CollectionName>,
+    columns: &BTreeMap<CollectionName, Vec<String>>,
+) -> Vec<Merged<V>> {
+    let mut merged: Vec<Merged<V>> = Vec::new();
     let mut positions: BTreeMap<(CollectionName, String), usize> = BTreeMap::new();
-    for change in raw {
-        let Some(name) = tables.get(&change.table) else { continue };
+    for Edit { table, old, new, by_record } in edits {
+        let Some(name) = tables.get(table.as_ref()) else { continue };
         let Some(names) = columns.get(name) else { continue };
-        for change in split_moved(change, names) {
-            let id = raw_id(&change, names).map(str::to_string);
+        for (old, new) in split_moved(old, new, names).into_iter().flatten() {
+            let id = old.as_ref().or(new.as_ref()).and_then(|values| id_in(values.as_ref(), names)).map(str::to_string);
             let key = id.clone().map(|id| (name.clone(), id));
             if let Some(&position) = key.as_ref().and_then(|key| positions.get(key)) {
-                merged[position].new = change.new;
-                merged[position].by_record |= change.by_record;
+                merged[position].new = new;
+                merged[position].by_record |= by_record;
                 continue;
             }
             if let Some(key) = key {
                 positions.insert(key, merged.len());
             }
-            merged.push(Merged { name: name.clone(), id, old: change.old, new: change.new, by_record: change.by_record });
+            merged.push(Merged { name: name.clone(), id, old, new, by_record });
         }
     }
     merged
@@ -405,7 +428,9 @@ pub fn to_changes(
     tables: &BTreeMap<String, CollectionName>,
     columns: &BTreeMap<CollectionName, Vec<String>>,
 ) -> Vec<Change> {
-    merge(raw, tables, columns)
+    // The values move: each is freed once its row is converted, so a change is not held twice.
+    let edits = raw.into_iter().map(|RawChange { table, old, new, by_record }| Edit { table: table.into(), old, new, by_record });
+    merge(edits, tables, columns)
         .into_iter()
         .filter_map(|change| {
             let collection = schema.collections.get(&change.name)?;
@@ -436,16 +461,22 @@ pub fn to_changes(
 /// with its `_version` and `_seq`. A change of a table that is not a collection (or whose columns are not known)
 /// counts as a change. Reads the capture only: no statement runs.
 pub(crate) fn has_net_change(feed: &Feed<'_>) -> bool {
-    let raw = feed.capture.all();
     let known = |table: &str| feed.tables.get(table).and_then(|name| feed.columns.get(name)).is_some();
-    if raw.iter().any(|change| !known(&change.table)) {
-        return true;
-    }
-    merge(raw, feed.tables, feed.columns).iter().any(|merged| match (&merged.old, &merged.new) {
-        (None, None) => false,
-        (Some(old), Some(new)) => feed.columns.get(&merged.name).is_none_or(|names| !same_values(old, new, names)),
-        _ => true,
+    feed.capture.read(|raw| {
+        raw.iter().any(|change| !known(&change.table))
+            || merge(raw.iter().map(Edit::of), feed.tables, feed.columns).iter().any(|merged| match (merged.old, merged.new) {
+                (None, None) => false,
+                (Some(old), Some(new)) => feed.columns.get(&merged.name).is_none_or(|names| !same_values(old, new, names)),
+                _ => true,
+            })
     })
+}
+
+/// The changes of the table of `collection` so far, merged, with the values borrowed from the capture; `read` gets them
+/// while the capture is locked (see `Capture::read`).
+fn read_changes_of<R>(feed: &Feed<'_>, collection: &CollectionName, read: impl for<'c> FnOnce(Vec<Merged<&'c Vec<Stored>>>) -> R) -> R {
+    let table = collection.table();
+    feed.capture.read(|raw| read(merge(raw.iter().filter(|change| change.table == table).map(Edit::of), feed.tables, feed.columns)))
 }
 
 /// Whether two value lists of one table hold the same values in each column whose name does not start with `_`.
@@ -479,26 +510,28 @@ pub(crate) fn record_changes(feed: &Feed<'_>, schema: &Schema, collection: &Coll
     let (Some(spec), Some(names)) = (schema.collections.get(collection), feed.columns.get(collection)) else { return Ok(Vec::new()) };
     let unreadable =
         || WriteError::ServerError(format!("collection \"{collection}\": a changed row cannot be read for its beforeCommit hook"));
-    let mut changes = Vec::new();
-    for merged in merge(feed.capture.changes_of(&collection.table()), feed.tables, feed.columns) {
-        if !merged.by_record {
-            continue;
+    read_changes_of(feed, collection, |merged| {
+        let mut changes = Vec::new();
+        for merged in merged {
+            if !merged.by_record {
+                continue;
+            }
+            let row = |values: Option<&Vec<Stored>>| match values {
+                None => Ok(None),
+                Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(unreadable),
+            };
+            let (old, record) = (row(merged.old)?, row(merged.new)?);
+            let operation = match (&old, &record) {
+                (None, None) => continue,
+                (None, Some(_)) => Operation::Create,
+                (Some(_), Some(_)) => Operation::Update,
+                (Some(_), None) => Operation::Delete,
+            };
+            let id = merged.id.ok_or_else(unreadable)?;
+            changes.push(RecordChange { operation, id: RowId::from(id.as_str()), record, old });
         }
-        let row = |values: Option<Vec<Stored>>| match values {
-            None => Ok(None),
-            Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(unreadable),
-        };
-        let (old, record) = (row(merged.old)?, row(merged.new)?);
-        let operation = match (&old, &record) {
-            (None, None) => continue,
-            (None, Some(_)) => Operation::Create,
-            (Some(_), Some(_)) => Operation::Update,
-            (Some(_), None) => Operation::Delete,
-        };
-        let id = merged.id.ok_or_else(unreadable)?;
-        changes.push(RecordChange { operation, id: RowId::from(id.as_str()), record, old });
-    }
-    Ok(changes)
+        Ok(changes)
+    })
 }
 
 /// The changes of `collection` so far, as the audit log records them: as [`record_changes`], but with each change, also
@@ -526,24 +559,26 @@ pub(crate) fn audit_changes(feed: &Feed<'_>, schema: &Schema, collection: &Colle
             "audit_unrecordable: a changed row of the collection \"{collection}\" cannot be read for the audit log"
         ))
     };
-    let mut changes = Vec::new();
-    for merged in merge(feed.capture.changes_of(&collection.table()), feed.tables, feed.columns) {
-        let id = merged.id.as_deref();
-        let row = |values: Option<Vec<Stored>>| match values {
-            None => Ok(None),
-            Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(|| unrecordable(id)),
-        };
-        let (old, record) = (row(merged.old)?, row(merged.new)?);
-        let operation = match (&old, &record) {
-            (None, None) => continue,
-            (None, Some(_)) => Operation::Create,
-            (Some(_), Some(_)) => Operation::Update,
-            (Some(_), None) => Operation::Delete,
-        };
-        let id = id.ok_or_else(|| unrecordable(None))?;
-        changes.push(RecordChange { operation, id: RowId::from(id), record, old });
-    }
-    Ok(changes)
+    read_changes_of(feed, collection, |merged| {
+        let mut changes = Vec::new();
+        for merged in merged {
+            let id = merged.id.as_deref();
+            let row = |values: Option<&Vec<Stored>>| match values {
+                None => Ok(None),
+                Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(|| unrecordable(id)),
+            };
+            let (old, record) = (row(merged.old)?, row(merged.new)?);
+            let operation = match (&old, &record) {
+                (None, None) => continue,
+                (None, Some(_)) => Operation::Create,
+                (Some(_), Some(_)) => Operation::Update,
+                (Some(_), None) => Operation::Delete,
+            };
+            let id = id.ok_or_else(|| unrecordable(None))?;
+            changes.push(RecordChange { operation, id: RowId::from(id), record, old });
+        }
+        Ok(changes)
+    })
 }
 
 #[cfg(test)]

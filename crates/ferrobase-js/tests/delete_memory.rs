@@ -99,6 +99,9 @@ const ROWS: usize = 20;
 const TEXT_BYTES: usize = 1024 * 1024;
 /// The most heap that a delete may add: 5 times the stored json.
 const MAX_ADDED: usize = 5 * ROWS * TEXT_BYTES;
+/// The children of the client cascade, and the least length of the json text of each.
+const CHILDREN: usize = 2000;
+const CHILD_BYTES: usize = 100 * 1024;
 /// The job id of the tests: a ULID, as the id of each row of `_jobs` is.
 const JOB: &str = "01JKDE1ETEMEM0RY0000000000";
 
@@ -114,9 +117,9 @@ fn text(value: &str) -> Value {
     Value::Text(value.to_string())
 }
 
-/// `[{"a":1},{"a":1},...]` of at least [`TEXT_BYTES`] bytes.
-fn large_json() -> String {
-    let items = TEXT_BYTES.div_ceil(8);
+/// `[{"a":1},{"a":1},...]` of at least `bytes` bytes.
+fn large_json(bytes: usize) -> String {
+    let items = bytes.div_ceil(8);
     let mut json = String::with_capacity(items * 8 + 2);
     json.push('[');
     for item in 0..items {
@@ -152,6 +155,11 @@ struct Server {
 
 /// [`ROWS`] items, each with a large `data`, all in one folder when `in_folder`; with [`AFTER_HOOK`] when `after_hook`.
 fn server(in_folder: bool, after_hook: bool) -> Server {
+    server_of(in_folder, after_hook, ROWS, TEXT_BYTES)
+}
+
+/// As [`server`], with `rows` items of at least `bytes` bytes of json each.
+fn server_of(in_folder: bool, after_hook: bool, rows: usize, bytes: usize) -> Server {
     // Before the pool starts, so that its threads send their events here.
     let events = collect_events();
     let code = if after_hook { format!("{CODE}{AFTER_HOOK}") } else { CODE.to_string() };
@@ -180,7 +188,7 @@ fn server(in_folder: bool, after_hook: bool) -> Server {
     pool.attach(db.clone());
 
     let folder = test_id("folder");
-    let ids: Vec<String> = (0..ROWS).map(|n| test_id(&format!("n{n}"))).collect();
+    let ids: Vec<String> = (0..rows).map(|n| test_id(&format!("n{n}"))).collect();
     let mut ops = vec![Op::Insert { collection: collection("notes/folders"), row: Row::from([("id".to_string(), text(&folder))]) }];
     ops.extend(ids.iter().map(|id| {
         let mut row = Row::from([("id".to_string(), text(id))]);
@@ -192,8 +200,8 @@ fn server(in_folder: bool, after_hook: bool) -> Server {
     db.system_write(ops, |_| Ok(())).unwrap();
 
     // Raw SQL writes the json text, so no parse of the seed is in the count.
-    let json = large_json();
-    assert!(json.len() >= TEXT_BYTES);
+    let json = large_json(bytes);
+    assert!(json.len() >= bytes);
     let seeded = ids.clone();
     db.with_writer(move |conn| -> rusqlite::Result<()> {
         for id in &seeded {
@@ -217,8 +225,8 @@ impl Server {
     }
 
     /// Runs `delete` and waits for its commit and the `after` runs of the commit; asserts that each item is gone, that
-    /// the hook, if any, ran for each, and that the added peak heap is under [`MAX_ADDED`].
-    fn measure(&self, case: &str, delete: impl FnOnce(&Server)) {
+    /// the hook, if any, ran for each, and that the added peak heap is under `max_added`.
+    fn measure(&self, case: &str, max_added: usize, delete: impl FnOnce(&Server)) {
         print_peak_resident(case, "before the delete");
         let base = reset_peak();
         delete(self);
@@ -233,9 +241,9 @@ impl Server {
         self.print_problems(case);
 
         assert_eq!(self.count("SELECT count(*) FROM notes_items"), 0, "{case}: each item is gone");
-        let runs = if self.after_hook { i64::try_from(ROWS).unwrap() } else { 0 };
+        let runs = if self.after_hook { i64::try_from(self.ids.len()).unwrap() } else { 0 };
         assert_eq!(self.count("SELECT count(*) FROM notes_seen"), runs, "{case}: the after hook ran for each item");
-        assert!(added < MAX_ADDED, "{case}: the delete added {added} bytes of heap");
+        assert!(added <= max_added, "{case}: the delete added {added} bytes of heap");
     }
 
     fn count(&self, sql: &'static str) -> i64 {
@@ -258,14 +266,14 @@ fn job_batch(after_hook: bool) {
     let _one = one_at_a_time();
     let server = server(false, after_hook);
     let payload = json!(server.ids).to_string();
-    server.measure("job batch", |server| server.job("batch", payload));
+    server.measure("job batch", MAX_ADDED, |server| server.job("batch", payload));
 }
 
 fn job_cascade(after_hook: bool) {
     let _one = one_at_a_time();
     let server = server(true, after_hook);
     let payload = json!(server.folder).to_string();
-    server.measure("job cascade", |server| server.job("cascade", payload));
+    server.measure("job cascade", MAX_ADDED, |server| server.job("cascade", payload));
 }
 
 fn rpc_batch(after_hook: bool) {
@@ -285,7 +293,7 @@ fn rpc_batch(after_hook: bool) {
         },
         client: None,
     };
-    server.measure("rpc batch", |server| {
+    server.measure("rpc batch", MAX_ADDED, |server| {
         let limits = RouteLimits { call: HOUR, stream_call: HOUR, wait: HOUR };
         let pool = server.pool.clone();
         let answer = server.runtime.block_on(async move {
@@ -293,6 +301,19 @@ fn rpc_batch(after_hook: bool) {
         });
         server.print_problems("rpc batch");
         assert!(answer.is_ok(), "the call failed: {answer:?}");
+    });
+}
+
+/// The stored bytes are held once (the capture), and once more in the rows of the commit.
+#[test]
+fn a_client_cascade_of_2000_children_adds_at_most_twice_the_stored_bytes() {
+    let _one = one_at_a_time();
+    let server = server_of(true, false, CHILDREN, CHILD_BYTES);
+    let folder = server.folder.clone();
+    server.measure("client cascade", 2 * CHILDREN * CHILD_BYTES, |server| {
+        let user = ferrobase_data::test_user(test_id("alice"), "member");
+        let ops = vec![Op::Delete { collection: collection("notes/folders"), id: folder.as_str().into() }];
+        server.db.write(&user, ops).unwrap();
     });
 }
 
