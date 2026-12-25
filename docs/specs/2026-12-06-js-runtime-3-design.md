@@ -1087,7 +1087,7 @@ RETURNING id, name, payload, attempts, origin
 
 ### 11.6 Events for tests
 
-`Jobs::idle()` is a future that resolves when no job runs and no waiting job is due at the clock's time. It is the Rust side of `jobs.idle()` of part 3b. It resolves also after a refused end: `/_test/jobs-idle` and a fresh seed read `Jobs::unended` and fail (`job_end_failed`, `seed_job_failed`).
+`Jobs::idle()` is a future that resolves when no job runs and no waiting job is due at the clock's time. It is the Rust side of `jobs.idle()` of part 3b. It resolves also after a refused end: `/_test/jobs-idle`, `/_test/jobs-drain` and a fresh seed read `Jobs::unended` and fail (`job_end_failed`, `seed_job_failed`).
 
 ## 12. Logging
 

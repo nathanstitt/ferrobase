@@ -1598,7 +1598,8 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 
 /// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
 /// `/_test/jobs-drain` `{"withinMs": n}` (n of 0 to 30 days) answers `{"now", "rounds"}` (409 `drain_limit` past 1,000
-/// moves of the clock), `/_test/jobs-list` `{}` answers `{"jobs": [...], "more"}`,
+/// moves of the clock), `/_test/jobs-list` `{}` answers `{"jobs": [...], "more"}`. `jobs-idle` and `jobs-drain` answer 500
+/// `job_end_failed` when the end of a run since the start was not stored.
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
 /// for the user that has the email (404 `not_found` for none; with `"cookie": true` the refresh cookie too). Plan test-e2e,

@@ -441,6 +441,8 @@ const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
 
+`server.jobs.drain` takes `withinMs` (default 0, at most 2,592,000,000, which is 30 days) and rejects with `drain_limit` after 1,000 moves of the clock.
+
 The `key` of a job of `server.jobs.list()` is the key as the server stores it. For a job that another package enqueued, it is `<caller>\0<key>`: the name of the package that called, a NUL character, then the key.
 
 The options of `startServer` are `app` (required), `prebuilt`, `env`, `settings`, `throttles` and `binary`. `prebuilt` is a directory that `ferrobase build` made (`--prebuilt`): the server then builds nothing. Without `prebuilt`, the server builds the web app one time into a private temporary directory, and each reset uses that build. `env`, `settings` and `throttles` are below.

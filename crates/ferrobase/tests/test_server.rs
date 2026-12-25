@@ -420,6 +420,19 @@ fn jobs_drain_refuses_a_bad_bound_and_a_chain_past_the_round_limit() {
     assert_eq!((status, answer["error"]["code"].as_str()), (409, Some("drain_limit")), "{answer}");
 }
 
+/// The bound is fixed at the call: a chain that adds a job 1 s ahead at each run ends at it, not at the round limit.
+#[test]
+fn jobs_drain_keeps_the_bound_of_its_call() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    assert_eq!(server.post("/api/notes/again")["queued"], true);
+    let (status, answer) = control_of(&server, "/_test/jobs-drain", r#"{"withinMs":5000}"#);
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer["rounds"].as_u64().is_some_and(|rounds| (1..=5).contains(&rounds)), "{answer}");
+    let names: Vec<Value> = queued(&server).into_iter().map(|job| job["name"].clone()).collect();
+    assert_eq!(names, [json!("again")]);
+}
+
 /// `Date.now()` and `new Date()` of server code read the clock that `/_test/clock` moves (the ruling of the review of
 /// Task 16); the difference of two reads is the advance, plus the real time between the reads (below one minute).
 #[test]

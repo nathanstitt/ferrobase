@@ -291,6 +291,19 @@ async fn a_refused_end_is_reported_and_the_row_stays_running() {
     assert_eq!(events[0].level, tracing::Level::ERROR, "{events:?}");
 }
 
+/// The runner keeps the last 20 runs with a refused end, and counts them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runner_keeps_20_refused_ends_and_counts_all() {
+    let server = server_with_jobs(SCHEMA, RECORDS);
+    server.db.refuse_job_ends_for_tests(true);
+    for _ in 0..21 {
+        server.enqueue("record", "{}");
+    }
+    server.idle().await;
+    assert_eq!(server.jobs.unended().len(), 20);
+    assert_eq!(server.jobs.unended_total(), 21);
+}
+
 /// R2: the twin of the last step sees the run, so the steps with no run prove that the run waits for its time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delayed_job_runs_only_after_the_clock_reaches_its_time() {

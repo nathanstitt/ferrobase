@@ -84,6 +84,22 @@ fn job(name: &str, key: Option<&str>, delay_ms: i64) -> NewJob {
     NewJob { package: "app".into(), name: name.into(), payload: "{}".into(), key: key.map(str::to_string), delay_ms }
 }
 
+/// The list of the queued jobs: the waiting rows only, in run order, and `more` only when a row is past the limit.
+#[test]
+fn queued_jobs_are_the_waiting_rows_in_run_order_up_to_the_limit() {
+    let fx = open();
+    for (name, delay_ms) in [("running", 0), ("third", 3_000), ("first", 1_000), ("second", 2_000)] {
+        fx.db.enqueue_job(&origin(name), job(name, None, delay_ms), None).unwrap();
+    }
+    assert_eq!(fx.db.claim_job("[]").unwrap().expect("a due job").name, "running");
+    let listed = |limit| {
+        let (jobs, more) = fx.db.queued_jobs(limit).unwrap();
+        (jobs.into_iter().map(|job| job.name).collect::<Vec<_>>(), more)
+    };
+    assert_eq!(listed(2), (vec!["first".to_string(), "second".to_string()], true));
+    assert_eq!(listed(3), (vec!["first".to_string(), "second".to_string(), "third".to_string()], false));
+}
+
 fn begin(fx: &Fx, request_id: &str) -> TxHandle {
     crate::scripted::full_transaction(&fx.db, origin(request_id), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
 }

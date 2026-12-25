@@ -86,7 +86,8 @@ export interface TestServer {
         /**
          * As `idle`, then moves the server's clock to each next queued job that is due within `withinMs` of the time of
          * the call (default 0, at most 30 days), and waits for its run. `now` is the time of the server at the end, and
-         * `rounds` the count of the moves. Rejects with `drain_limit` after 1,000 moves.
+         * `rounds` the count of the moves. Rejects with `drain_limit` after 1,000 moves. `drain_limit` counts moves of the
+         * clock only: a job that enqueues itself with no delay makes `drain` and `idle` wait with no bound.
          */
         drain(options?: { withinMs?: number }): Promise<{ now: number; rounds: number }>
         /** The queued jobs in run order, at most 1,000; `more` is true when there are more. Running jobs are not queued. */
@@ -223,6 +224,7 @@ export interface QueuedJob {
     readonly attempt: number
     /** The time of the server's clock from which it can run, in ms since the Unix epoch. */
     readonly nextRunAt: number
+    /** The key as stored: `<caller>\0<key>` for a job that another package enqueued. */
     readonly key: string | null
 }
 
