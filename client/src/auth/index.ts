@@ -748,10 +748,11 @@ export function createAuth(options: CreateAuthOptions): Auth {
             })
         // With no known user there is nothing to compare with. R4 ends the session of the cookie, the only one that this
         // browser has. R5 ends every session of its user, so it does not go on a cookie that may be of another tab's user.
+        // A stored refresh token is of this client only: R5 goes through it.
         if (own === null) {
             if (live !== undefined) return send(refreshToken, live, 'omit')
             if (!everywhere) return send(refreshToken, live)
-            throw new FerrobaseError('signed_out', 'No user is known: nothing was sent, and no session was ended')
+            if (refreshToken === null) throw new FerrobaseError('signed_out', 'No user is known: nothing was sent, and no session was ended')
         }
         // No refresh lock, so that a refresh that hangs does not hold the sign-out: the grace time of the server covers
         // two rotations of one token.

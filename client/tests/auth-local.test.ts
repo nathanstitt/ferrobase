@@ -752,6 +752,17 @@ describe('a refresh that returns another user (G131)', () => {
         expect(fake.seen).toEqual([])
     })
 
+    it('a_sign_out_everywhere_with_no_known_user_goes_through_the_stored_refresh_token', async () => {
+        // A native app or a script: the token in `storage` is of this client only.
+        const { fake, sent } = recorded(() => json(answer('A', 'sA2')))
+        const storage = memoryStorage()
+        await storage.set(keysOf(URL).refresh, 'fb_rt_sA')
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        const result = await auth.signOutAll()
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(sent).toEqual([{ path: '/api/auth/sign-out-all', bearer: `Bearer ${jwt('A', 'sA2')}`, credentials: 'omit' }])
+    })
+
     it('a_cold_start_with_the_cookie_of_another_user_gives_signed_out', async () => {
         const { fake } = recorded(() => json(answer('B', 'sB')))
         const plainStorage = memoryStorage()
