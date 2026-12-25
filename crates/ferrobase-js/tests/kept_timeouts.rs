@@ -344,12 +344,14 @@ fn a_before_commit_hook_that_reads_in_a_loop_over_a_large_batch_keeps_no_runtime
     assert_timeouts_keep_no_runtime(body, || before_commit_over(BATCH), Duration::from_millis(3), before_commit_over(1));
 }
 
-/// The hook ends inside a JSON conversion of its batch (`JSON.stringify` of the changes).
+/// The hook ends while it converts its batch to JSON text (`JSON.stringify` of each change). QuickJS polls the
+/// interrupt handler by a count of JS steps, not inside the native conversion: the end comes at the first poll after
+/// the budget. One `stringify` of the whole batch for each step of the loop would poll only after some seconds.
 #[test]
 fn a_before_commit_hook_that_ends_inside_a_json_conversion_of_its_batch_keeps_no_runtime() {
     let body = "hooks.beforeCommit('notes/notes', ({ changes }) => {
     if (changes.length === 1) return
-    for (;;) JSON.stringify(changes)
+    for (;;) for (const change of changes) JSON.stringify(change)
 })\n";
     assert_timeouts_keep_no_runtime(body, || before_commit_over(BATCH), Duration::from_millis(3), before_commit_over(1));
 }

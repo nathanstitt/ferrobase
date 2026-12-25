@@ -124,6 +124,39 @@ fn twenty_batches_of_500_rows_that_end_in_hook_timeout_keep_no_runtime() {
     });
 }
 
+/// TinyCld's screen case: a reorder that updates a few hundred rows in one transaction, with an audit hook that writes
+/// one entry for each row in the same commit limit. The writes come with 5 s between them: the count of kept runtimes
+/// only grows in the life of the process, so spread timeouts add up to the bound as fast ones do.
+#[test]
+fn twenty_spread_update_batches_with_an_audit_hook_that_end_in_hook_timeout_keep_no_runtime() {
+    run(|log| async move {
+        const ROWS: usize = 350;
+        let counts = EngineCounts::new();
+        let built = start_built("kept_timeouts", settings(&counts), JobSettings::for_pool(&settings(&counts))).await;
+        let alice = test_id("alice");
+        let mut client = Client::connect(built.server.port, &alice).await;
+        let rows: Vec<Value> = (0..ROWS)
+            .map(|at| json!({ "op": "insert", "collection": "notes/notes", "row": { "id": test_id(&format!("rule{at}")), "title": format!("rule {at}"), "owner": alice } }))
+            .collect();
+        let created = client.write("create", Value::Array(rows)).await;
+        assert_eq!(created["ok"], true, "{created}");
+        for write in 0..WRITES {
+            built.timer.advance(Duration::from_secs(5));
+            built.clock.advance(Duration::from_secs(5));
+            let gate = format!("reorder-{write}");
+            let ops: Vec<Value> = (0..ROWS)
+                .map(|at| {
+                    let title = if at == 0 { format!("gate:{gate}") } else { format!("rule {at} at {write}") };
+                    json!({ "op": "update", "collection": "notes/notes", "id": test_id(&format!("rule{at}")), "set": { "title": title } })
+                })
+                .collect();
+            let answer = write_past_the_limit(&built, &mut client, &format!("w{write}"), &gate, Value::Array(ops)).await;
+            assert_eq!(answer["error"]["code"], "hook_timeout", "write {write}: {answer}");
+        }
+        assert_serves_and_kept_none(&mut client, &alice, &counts, &log).await;
+    });
+}
+
 /// A guest (the lowest role, which writes only its own rows) writes its row of preferences with about 900 KiB of `{}`
 /// in a `json` field; the `before` hook reads the store and passes the record limit. Twenty times in a row.
 #[test]

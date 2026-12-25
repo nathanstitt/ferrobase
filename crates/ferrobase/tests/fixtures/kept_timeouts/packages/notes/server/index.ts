@@ -7,6 +7,19 @@ declare const __test: {
     wait(name: string): Promise<void>
 }
 
+// An audit log, as TinyCld's core writes one: it reads the user and writes one entry for each change, in the time of
+// the commit limit of the collection.
+hooks.beforeCommit('notes/notes', async ({ changes, user, db }) => {
+    if (user === null) return
+    await db.get('notes/notes', changes[0].id)
+    await db.batch(
+        changes.map((change) => ({
+            create: 'notes/audit',
+            record: { owner: user.id, resource: change.id, verb: change.old === null ? 'created' : 'updated' },
+        }))
+    )
+})
+
 // The hook of a batch: it copies each change, reads the store, and then waits at the gate that the title of the first
 // record names. The test moves the clock of the limits past the commit limit while the hook waits.
 hooks.beforeCommit('notes/notes', async ({ changes, db }) => {

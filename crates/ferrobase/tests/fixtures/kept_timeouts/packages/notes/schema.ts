@@ -19,6 +19,15 @@ export default defineSchema({
         },
         rules: own,
     }),
+    // One entry for each change of a note, which a `beforeCommit` hook writes in the transaction of the change.
+    audit: collection({
+        fields: {
+            owner: text({ required: true }),
+            resource: text({ required: true }),
+            verb: text({ required: true }),
+        },
+        rules: own,
+    }),
     // One row of a user with a large `json` field: a `before` hook reads it.
     prefs: collection({
         fields: {
