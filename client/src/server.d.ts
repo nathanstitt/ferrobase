@@ -506,7 +506,8 @@ declare module 'ferrobase:server' {
     /**
      * A `before` hook of a `create`: it changes `record` in place. `authority` is that of the op: a write of the hook's
      * own `db` is `full`, and its hooks keep the caller as `user`. `origin` is that of the write of the op: the hooks of a
-     * write of the hook's own `db` see `hook`.
+     * write of the hook's own `db` see `hook`. A `json` field of each hook row is parsed at its first read, and one
+     * that no hook changes keeps its stored text (README "The rows of a hook").
      */
     export interface BeforeCreateContext<A extends Address> {
         readonly record: Rec<A>
