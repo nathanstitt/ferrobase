@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{HookReply, HookTimer};
-use ferrobase_js::{CallError, Class, Pool, PoolError, PoolSettings, RuntimeSettings, TimeoutOf};
+use ferrobase_js::{CallError, Class, LIMIT_HELD_AFTER_WAKE, Pool, PoolError, PoolSettings, RuntimeSettings, TimeoutOf};
 use support::{
     CALL_MEMORY, CallUntil, HANG_GUARD, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note,
     pool_schema, pool_with, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
@@ -746,8 +746,16 @@ fn a_call_put_back_late_gets_its_limit_from_its_start_on_the_new_thread() {
     gate.send(()).unwrap();
     assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
     seen(&pool, "wait:a");
-    // A job's backstop runs from its start (G105), so it ends `BACKSTOP` after the start on the new thread.
-    timer.advance(BACKSTOP);
+    // A job's backstop runs from its start (G105): `MARGIN` past its end from the first attempt, a wake does not end
+    // it. The wait takes both outcomes of the wake, so the assertion says which one came.
+    timer.advance(MARGIN + MARGIN);
+    pool.wake_limits_for_tests();
+    let held = |pool: &Pool| pool.requests_for_tests().iter().any(|request| request == LIMIT_HELD_AFTER_WAKE);
+    let waiter = pool.clone();
+    wait_for(&pool, move |counts| held(&waiter) || counts.shared_calls == 0);
+    assert!(held(&pool), "A ended at its end from the first attempt, not from its start on the new thread");
+    // The end is `BACKSTOP` after the start on the new thread, which was `MARGIN + MARGIN` ago.
+    timer.advance(BACKSTOP - (MARGIN + MARGIN));
     pool.wake_limits_for_tests();
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
 }
