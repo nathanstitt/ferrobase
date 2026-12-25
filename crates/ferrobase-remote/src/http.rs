@@ -8,8 +8,9 @@
 //!   environment (a `CONNECT` tunnel: the credential is inside TLS); a loopback `http` origin uses no proxy.
 //! - A read and a keyed write are tried again after a connect failure, a cut answer, 429 and 503, at most
 //!   [`MAX_TRIES`] times; a request of [`RequestKind::Once`] is never sent again; a TLS failure (`tls_failed`) is never
-//!   tried again, and neither is an answer with the code `hook_timeout` ([`is_hook_timeout`]). A keyed write that was cut once and does not succeed later is `unknown_outcome`. The decisions are
-//!   the pure functions [`should_retry`] and [`wait_of`]; the wait itself is [`ClientOptions::pause`].
+//!   tried again, and neither is an answer with the code `hook_timeout` ([`is_hook_timeout`]). A keyed write that was
+//!   cut once and does not succeed later is `unknown_outcome`. The decisions are the pure functions [`should_retry`],
+//!   [`is_hook_timeout`] and [`wait_of`]; the wait itself is [`ClientOptions::pause`].
 //! - The credential is in a [`Credential`] (erased on drop). `Debug` of [`Client`] and the `--verbose` line never show
 //!   it, and no error holds it.
 
@@ -508,8 +509,9 @@ impl Client {
             sent |= outcome == Outcome::Cut;
             let request_id = answer.as_ref().and_then(|(headers, _)| request_id_of(headers));
             self.trace(&method, path, &outcome, request_id.as_deref(), started.elapsed());
-            let same_again = answer.as_ref().is_some_and(|(_, body)| body.as_ref().is_ok_and(|bytes| is_hook_timeout(bytes.as_deref())));
-            if should_retry(kind, &outcome, tries) && !same_again {
+            // The body is read for its code only when a retry is due (a 429 or a 503), not for each answer.
+            let same_again = || answer.as_ref().is_some_and(|(_, body)| body.as_ref().is_ok_and(|bytes| is_hook_timeout(bytes.as_deref())));
+            if should_retry(kind, &outcome, tries) && !same_again() {
                 let wait = answer.as_ref().map_or(DEFAULT_WAIT, |(headers, _)| wait_of(headers));
                 match &self.pause {
                     Some(pause) => pause(wait).await,
