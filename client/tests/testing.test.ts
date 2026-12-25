@@ -124,14 +124,15 @@ it('hooks.settled waits for an after hook', async () => {
         // Not yet.
     }
     let answered = false
-    const settled = server.hooks.settled().then(() => {
+    const settled = server.hooks.settled().then((counts) => {
         answered = true
+        return counts
     })
     for (let probe = 0; probe < PROBES_WHILE_GATED; probe++) await mark(server, 'started-w1')
     expect(answered, 'settled answered while the hook waits at its gate').toBe(false)
     const opened = await server.fetch('/api/notes/open/w1', { method: 'POST' })
     expect(await opened.json()).toEqual({ opened: true })
-    await settled
+    expect(await settled).toEqual({ afterFailed: 0, afterAttemptsFailed: 0 })
     expect(await mark(server, 'w1')).toBe('done')
 })
 

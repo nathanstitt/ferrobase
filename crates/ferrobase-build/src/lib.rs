@@ -1,6 +1,7 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod absorbed;
+mod after_hooks;
 mod assets;
 mod build_identity;
 mod client_packages;
@@ -44,6 +45,7 @@ mod uniwind;
 pub mod walk;
 mod web;
 
+pub use after_hooks::{after_hook_fingerprint, fingerprint_after_hooks, fingerprint_server_code};
 pub use build_identity::{
     BUILD_COMMIT_ENV, CommitSource, GIT_SMALL_CAP, IdentityEnv, IdentityPackage, PACKED_REFS_CAP, SOURCE_DATE_EPOCH_ENV, git_head,
     read_build_identity,

@@ -629,6 +629,15 @@ The pool is in `crates/ferrobase-js`. `HookRuntime` is removed; `evaluate_pure` 
 
 ### 7.4 Limits and recreation
 
+> **Note (2026-12-24):** the plan `docs/plans/2026-12-23-g88-durable-after-hooks.md` supersedes the time limits of this
+> section. The limit of a route call, an `after` run, a job run, a function call and a channel function rule is the CPU
+> time of the call (`--call-limit-ms`, 10 s), with a wall backstop (`--call-wall-limit-ms`, by default three times the
+> limit). Listener and registry calls use their own limits in the same way. The turn limit of a shared thread
+> (`--shared-turn-limit-ms`) is CPU time of the turn, with a wall backstop of three times the limit. The bullet "What
+> starts a shared thread again" is superseded too: an `after` run whose thread ends is not lost (`after_hook_lost` is
+> gone). It is a failed attempt, and it runs again (see the note at 9.4). Where this section and the plan differ, the
+> plan applies.
+
 - **Time, JS that runs.** Each call has a deadline. Each runtime has its own QuickJS interrupt handler, and the handler reads one end. On a write runtime that is the earliest deadline of the active (nested) calls. On a shared thread it is the end of the one call of the runtime: the earlier of the call's deadline and the start of the turn plus the turn limit (1 s, a setting). The engine polls only the handler of the runtime that runs, so a call whose deadline passes while another call runs does not stop that call. A turn that reaches the turn limit fails its call with the outcome `timeout` and the reason `turn`. The turn limit stays with a runtime for each call: the calls of a shared thread share the thread, and a loop holds the others. The engine reads its own flag to know that the handler fired: server code can throw an `InternalError` that it cannot catch (facts file, section 13.1, J8).
 - **Time, a call that waits.** The caller's side ends a call that waits at its deadline. The JS of that call never runs again.
 - **Memory.** Each runtime has `set_memory_limit`: 128 MiB for a write runtime, and 16 MiB for the runtime of a call on a shared thread (two settings). The limit of a call runtime is the limit of one call: an allocation beyond it throws QuickJS's out-of-memory error in that call, and no other runtime of the thread is touched. The limit is never passed (the allocation that fails leaves the heap some tens of KiB below it). The limit counts the live bytes that QuickJS asked for, so it is the same on every OS: QuickJS allocates through the Rust allocator (the `rust-alloc` feature of `rquickjs`), whose usable size of a block is the size asked for. With the allocator functions of QuickJS, the count is the usable size of the C allocator (`malloc_size` on macOS), and on macOS a large block that the process freed and that the allocator gave again for a smaller request counted megabytes that the runtime never asked for (the ruling after review 6 of 3a). The thrown value has two forms (facts file, section 13.5). `InternalError: out of memory` cannot be caught by server code. `null` (QuickJS throws it when no memory is left for the error object) is an ordinary value: a `catch` of server code, or a promise of the engine (`Promise.all`, a `then` reaction), can catch it. Which form comes depends on the heap at the failure, on Linux and on macOS. The engine reads each form that reaches it as out of memory, and a call that throws `null` itself ends as out of memory too. A call that catches the `null` form goes on, under the same limit, and can end with its own result; the limit, the deadline and the turn limit still bound it, and its runtime is dropped at its end as for each call (the owner, 2026-12-09). The JS stack limit (1 MiB) is the same on the two kinds: one call runs at a time on a thread.
@@ -967,6 +976,13 @@ hooks.beforeCommit('books/lines', async ({ changes, db }) => {
 ```
 
 ### 9.4 `after`
+
+> **Note (2026-12-24):** the plan `docs/plans/2026-12-23-g88-durable-after-hooks.md` supersedes this section. The
+> commit stores one row of `_jobs` (kind `after`) for each run, in its own transaction, and an after runner runs the rows
+> with the attempts, the delays and the retention of jobs. A run happens at least one time; a run that fails runs again,
+> and after the last attempt it stays `failed`. There is no in-memory backlog, and no run is dropped:
+> `--after-hook-backlog` is a warning level only. A run finds its hook by a fingerprint of its function, and runs on the
+> current generation. Where this section and the plan differ, the plan applies.
 
 - **When.** After the commit. The writer calls `on_commit`; a second listener beside the sync hub's puts one run in the pool's backlog for each change of the commit whose collection and operation have an `after` hook. The listener never waits (the rule of `Options::on_commit`). The client's `writeResult` does not wait for the runs.
 - The runs start at once, each one a top-level call on a shared thread with the 10 s limit. Runs can run at the same time, on one thread or on more. There is no order between the runs of one commit, and none between the runs of different commits; `seq` in the context tells the commit.

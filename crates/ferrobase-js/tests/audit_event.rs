@@ -5,7 +5,7 @@
 //! `audit_event`; a named actor that is no enabled user is `unknown_actor`.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. Each server has a held
-//! `TestTimer`. A test waits on `Jobs::idle()` and `Pool::settled()`. `HANG_GUARD` is a failure path only.
+//! `TestTimer`. A test waits on `Jobs::idle()` of the job runner and of the after runner. `HANG_GUARD` is a failure path only.
 use crate::data_support;
 use crate::support;
 
@@ -33,7 +33,13 @@ const NOTES: &str = r#"{"formatVersion":6,"collections":{
 const OTHER: &str = r#"{"formatVersion":6,"collections":{
     "x":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
-const CODE: &str = "import { jobs, routes, db } from 'ferrobase:server'
+const CODE: &str = "import { jobs, routes, db, hooks } from 'ferrobase:server'
+hooks.after('notes/results', 'create', async ({ record, run }) => {
+    if (record.name !== 'after') return
+    await db.audit.event({ kind: 'by.after', collection: 'results', record: record.id, detail: {} })
+    if (run.attempt === 1) throw new Error('the first attempt fails after its event')
+    await db.create('notes/log', { name: `after:${run.attempt}` })
+})
 const run = async (work) => { try { await work(); return 'ok' } catch (error) { return error.code ?? error.name } }
 jobs.define('events', async ({ payload }) => {
     const codes = []
@@ -110,6 +116,8 @@ struct Server {
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    /// The after runner (ruling 8 of g88).
+    after: Arc<Jobs>,
 }
 
 /// A server of [`CODE`] with `users` (alice enabled, carol disabled, dave deleted) and the job runner.
@@ -118,8 +126,7 @@ fn server() -> Server {
     let pool = Pool::start_with_timer(bundle(CODE), Arc::new(schema()), settings(), timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
-    let options =
-        Options { durability: Durability::Off, hook_timer: timer, on_commit: Box::new(pool.after_listener()), ..Options::default() };
+    let options = Options { durability: Durability::Off, hook_timer: timer, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -138,8 +145,16 @@ fn server() -> Server {
     .unwrap();
     let db = Arc::new(db);
     pool.attach(db.clone());
-    let jobs = Jobs::start(pool.clone(), db.clone(), JobSettings::for_pool(&settings())).unwrap();
-    Server { _dir: dir, db, pool, jobs }
+    let source = pool.clone();
+    let (jobs, after) = Jobs::start_pair(
+        Arc::new(move || source.clone()),
+        db.clone(),
+        JobSettings::for_pool(&settings()),
+        // A failed `after` attempt is due again at once: J5 needs no move of the clock.
+        JobSettings { retry_base: Duration::ZERO, ..JobSettings::for_after(&settings()) },
+    )
+    .unwrap();
+    Server { _dir: dir, db, pool, jobs, after }
 }
 
 /// One event row: (kind, collection, record, actor_kind, actor, package, _seq).
@@ -150,7 +165,7 @@ impl Server {
         if tokio::time::timeout(HANG_GUARD, self.jobs.idle()).await.is_err() {
             panic!("the job runner did not become idle in {HANG_GUARD:?}");
         }
-        if tokio::time::timeout(HANG_GUARD, self.pool.settled()).await.is_err() {
+        if tokio::time::timeout(HANG_GUARD, self.after.idle()).await.is_err() {
             panic!("the after runs did not settle in {HANG_GUARD:?}");
         }
     }
@@ -225,7 +240,12 @@ async fn the_events_of_a_job() {
 }
 
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 /// J2: `ctx.admin.db.audit.event` in a route records `user` and the caller; `ctx.db` of the route (it acts for the
@@ -298,4 +318,21 @@ async fn a_run_again_with_another_event_diverges() {
     assert!(server.run("swap", payload("first", true)).await.is_err(), "the first run throws after its event");
     assert_eq!(server.run("swap", payload("other", false)).await, Ok("\"done\"".to_string()));
     assert_eq!(kinds(&server.events()), ["first", "other"]);
+}
+
+/// J5 (merge item M5): an event of an `after` run takes the write key of its place, as the event of a job run does
+/// (`TopCall::job` is the id of the `after` row). The first attempt throws after its event; the second attempt gets the
+/// stored answer of that event, writes no second row, and ends. Mutation: an `after` run with no job id → each attempt
+/// writes its own event, and the kinds are `by.after` two times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_of_an_after_run_is_written_once_over_its_attempts() {
+    let server = server();
+    let row = [("id".to_string(), Value::Text(test_id("ra"))), ("name".to_string(), Value::Text("after".to_string()))].into();
+    let insert = ferrobase_data::Op::Insert { collection: collection("notes/results"), row };
+    server.db.system_write(vec![insert], |_| Ok(())).unwrap();
+    server.idle().await;
+    assert_eq!(server.log(), ["after:2"], "the second attempt ended");
+    let events = server.events();
+    assert_eq!(kinds(&events), ["by.after"], "the second attempt wrote no event");
+    assert_eq!((events[0].1.as_deref(), events[0].2.clone()), (Some("notes/results"), Some(test_id("ra"))));
 }
