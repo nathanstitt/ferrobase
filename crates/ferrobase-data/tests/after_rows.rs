@@ -627,6 +627,34 @@ fn the_payload_keeps_the_stored_text_of_a_json_field() {
     assert_eq!(payload["texts"], json!([stored]));
 }
 
+/// The values of a large row are in rows of their own, and each still carries the stored text of its `json` field byte
+/// for byte: `old` and `record` of an update of a 12 MiB field, with text that a parse and a new write would change.
+#[test]
+fn a_claim_gives_old_and_record_the_exact_stored_text_of_a_12_mib_json_field() {
+    let fx = open();
+    fx.db.set_after_hooks(after_set(vec![("tags", Operation::Update, vec![hook(0, "fp")])]), 1);
+    let tag: Row = [("id".to_string(), text(&test_id("t1")))].into();
+    client_write(&fx, "c0", vec![Op::Insert { collection: name("tags"), row: tag }]);
+    let filler = "é".repeat(6 * 1024 * 1024);
+    let old = format!(r#"{{ "n": 1.50, "2": 2, "s": "\u00e9{filler}" }}"#);
+    let stored = old.clone();
+    let set_meta = "UPDATE notes_tags SET meta = ?1";
+    assert_eq!(fx.db.with_writer(move |conn| conn.execute(set_meta, [stored])).unwrap().unwrap(), 1);
+    let meta = Value::Json(serde_json::from_str(&format!(r#"{{"n":2.50,"s":"{filler}"}}"#)).unwrap());
+    let set = [("meta".to_string(), meta)].into();
+    client_write(&fx, "c1", vec![Op::Update { collection: name("tags"), id: id("t1"), set }]);
+    let select = "SELECT meta FROM notes_tags";
+    let new: String = fx.db.with_writer(move |conn| conn.query_row(select, [], |r| r.get(0))).unwrap().unwrap();
+    let context = claimed(&fx);
+    let text_of = |part: &str| {
+        let index = context[part]["meta"]["t"].as_u64().expect("a marker of a text");
+        context["texts"][usize::try_from(index).unwrap()].as_str().expect("a text")
+    };
+    // `assert!`: a failure must not print the values.
+    assert!(text_of("old") == old, "old does not have the stored text");
+    assert!(text_of("record") == new, "record does not have the stored text");
+}
+
 /// The keys of a JSON object.
 fn keys(value: &Json) -> BTreeSet<&str> {
     value.as_object().unwrap().keys().map(String::as_str).collect()
