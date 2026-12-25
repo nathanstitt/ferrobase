@@ -297,7 +297,7 @@ async fn broadcast(client: &mut Client) -> u64 {
     update.seq
 }
 
-/// As [`broadcast`], for an `update` over `yjs.chunkBytes`: reads its chunks (spec 12.4), acks them and gives the
+/// As [`broadcast`], for an `update` over `yjs.chunkBytes`: reads its chunks (spec 12.4), acks each one and gives the
 /// document sequence.
 async fn chunked_broadcast(client: &mut Client, document: &str) -> u64 {
     loop {
@@ -305,9 +305,9 @@ async fn chunked_broadcast(client: &mut Client, document: &str) -> u64 {
         assert_eq!(chunk.kind, FrameKind::Chunk, "{chunk:?}");
         let (header, _) = ChunkHeader::read(&chunk.payload).unwrap();
         assert_eq!(header.inner, FrameKind::Update);
+        let ack = chunk_ack_payload(header.transfer, header.index).to_vec();
+        client.send_yjs(&frame(FrameKind::ChunkAck, document, 0, ack)).await;
         if header.index + 1 == header.count {
-            let ack = chunk_ack_payload(header.transfer, header.index).to_vec();
-            client.send_yjs(&frame(FrameKind::ChunkAck, document, 0, ack)).await;
             return chunk.seq;
         }
     }

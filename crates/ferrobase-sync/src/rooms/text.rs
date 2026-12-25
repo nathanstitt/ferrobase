@@ -158,6 +158,8 @@ impl Rooms {
         if let Some((_, old, _)) = timers.running.insert(document.clone(), (number, task.abort_handle(), at_ms)) {
             old.abort();
         }
+        drop(timers);
+        self.notify_changed();
     }
 
     /// Stops the text timer of `document`: its text is written now.

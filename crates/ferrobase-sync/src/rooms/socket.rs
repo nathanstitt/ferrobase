@@ -1,5 +1,5 @@
 //! The binary Yjs frames of one connection (spec 2d sections 12.1 to 12.4, 12.6): their bucket, the documents that the
-//! connection has open, its inbound transfers and the senders of its chunked `state_reply` frames.
+//! connection has open, its inbound transfers and the senders of its chunked `state_reply` and `update` frames.
 //!
 //! - Each binary frame after `hello` takes one token of the binary bucket (`yjs.ratePerSecond`, `yjs.rateBurst`, on the
 //!   hub's clock), which is not the bucket of the text frames. Over it, an `awareness` frame is dropped, and each other
@@ -63,7 +63,7 @@ pub(crate) struct ConnYjs {
     open: HashMap<[u8; 16], DocumentId>,
     /// The inbound transfers, one for each document at most.
     inbound: HashMap<[u8; 16], Inbound>,
-    /// The chunked `state_reply` frames that the server sends, one for each document at most.
+    /// The chunked `state_reply` and `update` frames that the server sends, one for each document at most.
     outbound: HashMap<[u8; 16], Outbound>,
     /// The number of the next outbound transfer.
     next_transfer: u32,
@@ -565,7 +565,7 @@ impl Connection {
                         tracing::warn!("an awareness snapshot of a room does not decode; it is dropped");
                     }
                 }
-                self.send_payload(FrameKind::StateReply, done.document, seq, payload);
+                self.send_payload(FrameKind::StateReply, done.document, seq, Bytes::from(payload));
                 if !self.yjs.outbound.contains_key(&done.document) {
                     self.release_room_frames(done.document);
                 }
@@ -642,7 +642,7 @@ impl Connection {
             }
             // A large `update` goes as chunks (spec 12.4); the later frames of the document are held until it is done.
             FrameKind::Update if decoded.payload.len() > self.hub.rooms().limits().chunk_bytes => {
-                self.send_payload(FrameKind::Update, decoded.document, decoded.seq, decoded.payload.to_vec());
+                self.send_payload(FrameKind::Update, decoded.document, decoded.seq, decoded.payload);
                 return;
             }
             _ => {}
@@ -652,16 +652,16 @@ impl Connection {
 
     /// Queues a `state_reply` or an `update`: one frame when its payload fits in `yjs.chunkBytes`, else the chunks of the
     /// window.
-    fn send_payload(&mut self, kind: FrameKind, document: [u8; 16], seq: u64, payload: Vec<u8>) {
+    fn send_payload(&mut self, kind: FrameKind, document: [u8; 16], seq: u64, payload: Bytes) {
         let limits = self.hub.rooms().limits();
         if payload.len() <= limits.chunk_bytes {
-            let frame = YjsFrame { kind, document, seq, payload: Bytes::from(payload) };
+            let frame = YjsFrame { kind, document, seq, payload };
             self.yjs.pending.push(encode_frame(&frame));
             return;
         }
         let transfer = self.yjs.next_transfer;
         self.yjs.next_transfer = transfer.wrapping_add(1).max(1);
-        match ChunkSender::new(kind, document, seq, transfer, Bytes::from(payload), limits) {
+        match ChunkSender::new(kind, document, seq, transfer, payload, limits) {
             Ok(sender) => {
                 let last = self.hub.rooms().now();
                 self.yjs.outbound.insert(document, Outbound { sender, last });
@@ -691,11 +691,11 @@ impl Connection {
         let chunk_bytes = self.hub.rooms().limits().chunk_bytes;
         let Some(large) = self.yjs.release_held(document, role, chunk_bytes) else { return };
         if let Ok(frame) = decode_frame(&large) {
-            self.send_payload(FrameKind::Update, document, frame.seq, frame.payload.to_vec());
+            self.send_payload(FrameKind::Update, document, frame.seq, frame.payload);
         }
     }
 
-    /// A `chunk_ack` of a chunked `state_reply`: the window moves on.
+    /// A `chunk_ack` of a chunked `state_reply` or `update`: the window moves on.
     fn yjs_chunk_ack(&mut self, frame: &YjsFrame, now: Duration) -> Vec<ServerMessage> {
         let Ok((transfer, index)) = read_chunk_ack(&frame.payload) else {
             return vec![invalid(frame.document, "the payload of a chunk_ack is a transfer and an index of 4 bytes each")];
@@ -787,7 +787,7 @@ impl Connection {
 
     /// The work whose time is up at `now`: an awareness frame that waited for the end of its second goes to the room; a
     /// stalled inbound transfer is dropped with `transfer_order`; a connection
-    /// whose chunked `state_reply` waited `yjs.transferIdleMs` for a `chunk_ack` leaves the room with `closed`
+    /// whose chunked `state_reply` or `update` waited `yjs.transferIdleMs` for a `chunk_ack` leaves the room with `closed`
     /// `slow_client` (the socket stays).
     pub(crate) fn yjs_due(&mut self, now: Duration) {
         // The awareness frames that waited for the end of their second (spec 12.5).

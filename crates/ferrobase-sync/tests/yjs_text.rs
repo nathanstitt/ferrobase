@@ -539,6 +539,54 @@ async fn a_pruned_row_of_a_transaction_goes_in_chunks() {
     }
 }
 
+/// The code of the next binary frame of `client`, which is the `closed` of `d1`: the state request of `d2` is a probe,
+/// so a connection that got no `closed` answers it with a `state_reply` first.
+async fn closed_before_probe(client: &mut Client) -> String {
+    open(client, "d2").await;
+    let frame = binary(client).await;
+    assert_eq!(frame.kind, FrameKind::Close, "the member got no `closed`");
+    assert_eq!(Some(frame.document), ferrobase_sync::yjs_wire::ulid_bytes(&document("d1")));
+    let body: Value = serde_json::from_slice(&frame.payload).unwrap();
+    body["code"].as_str().unwrap().to_string()
+}
+
+/// Ruling 69: the apply budget has no room for the full state of a pruned row, so the members open the document again.
+#[tokio::test]
+async fn a_busy_budget_closes_the_document_of_the_members() {
+    let (server, _clock) = serve(YjsLimits { apply_budget_bytes: 1, ..YjsLimits::default() }).await;
+    insert(&server, "d2");
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut client, "d1").await;
+    assert_eq!(binary(&mut client).await.kind, FrameKind::StateReply);
+    let appended = append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    let doc = YDoc::new(1);
+    let update = text_update(7, "t", "quokka");
+    apply_with_roots(&doc, &doc.scan(&update).unwrap()).unwrap();
+    server.database.yjs_compact(&document("d1"), 1, doc.encode_state().unwrap()).unwrap();
+    server.hub.rooms().store_notice(&appended);
+    // The budget refuses a server append too: the writer is past the notice of d1 when it starts the text timer of the
+    // later notice of d2.
+    server.hub.rooms().store_notice(&append_in_store(&server, "d2", text_update(8, "t", "probe")));
+    server.hub.rooms().until("the notice of d2", |rooms| rooms.text_deadline(&document("d2")).is_some()).await;
+    assert_eq!(closed_before_probe(&mut client).await, "server_busy");
+    assert_eq!(server.hub.rooms().room(&document("d1")).map(|room| room.connections()), Some(0));
+}
+
+/// Ruling 69: the load of the appended rows fails, so the members open the document again.
+#[tokio::test]
+async fn a_failed_load_closes_the_document_of_the_members() {
+    let (server, _clock) = serve(YjsLimits::default()).await;
+    insert(&server, "d2");
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut client, "d1").await;
+    assert_eq!(binary(&mut client).await.kind, FrameKind::StateReply);
+    server.hub.rooms().fail_next_sent_load();
+    let appended = append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    server.hub.rooms().store_notice(&appended);
+    settle(&server).await;
+    assert_eq!(closed_before_probe(&mut client).await, "storage");
+}
+
 /// Review I2: a notice that comes after the load read the store, and before the room is open, reaches the joiner.
 #[tokio::test]
 async fn a_notice_of_a_commit_after_the_read_of_a_load_reaches_the_joiner() {

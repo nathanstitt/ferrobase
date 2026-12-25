@@ -29,10 +29,11 @@ use super::{
     compact::{checkpoint, compaction_due, len_of, load_document, weight_of},
     room::Room,
     share::ShareClaims,
+    socket::coded,
 };
 use crate::{
     server::blocking,
-    yjs_wire::{FrameKind, ack_payload},
+    yjs_wire::{FrameKind, ack_payload, ulid_bytes},
 };
 
 /// The options of a server append or a restore (spec 15.1).
@@ -522,24 +523,45 @@ impl Rooms {
     }
 
     /// Sends the log rows `appended` of a row transaction to each member of `room`: they did not go through the room, so
-    /// no member has them. A row that a checkpoint holds now goes as the full state, which a client merges.
+    /// no member has them. A row that a checkpoint holds now goes as the full state, which a client merges. When the
+    /// server cannot get the content, the document closes for each member with the code of the failure, so that the
+    /// client opens it again and gets the content then (ruling 69).
     fn send_appended(&self, room: &Arc<Room>, appended: &[u64]) {
         if appended.is_empty() || room.members().is_empty() {
             return;
         }
-        let Some(loaded) = self.database().ok().and_then(|database| database.yjs_load(room.document()).ok()) else {
-            tracing::warn!(code = "storage", "the members did not get the content of a transaction");
-            return;
+        let fails = self.take_sent_load_fail();
+        let loaded = match self.database() {
+            Ok(database) if !fails => database.yjs_load(room.document()).map_err(|failure| ServerAppendError::of_store(&failure)),
+            _ => Err(ServerAppendError::Storage),
+        };
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(failure) => return self.close_members(room, failure.code()),
         };
         for seq in appended {
             let row = loaded.log.iter().find(|(at, _)| at == seq).map(|(_, update)| update.clone());
-            let Some(payload) = row.or_else(|| self.copy_state(&loaded).ok()) else {
-                tracing::warn!(code = "server_busy", "the members did not get the content of a transaction");
-                return;
+            let payload = match row.map_or_else(|| self.copy_state(&loaded), Ok) {
+                Ok(payload) => payload,
+                Err(failure) => return self.close_members(room, failure.code()),
             };
             let Some(frame) = frame_for(room.document(), FrameKind::Update, *seq, payload) else { return };
             for (conn, joined) in room.members() {
                 room.deliver(&conn, joined, frame.clone());
+            }
+        }
+    }
+
+    /// Takes each member out of `room` and sends it `closed` with `code`: the connection keeps its socket and opens
+    /// the document again.
+    fn close_members(&self, room: &Arc<Room>, code: &str) {
+        tracing::warn!(code, "the members did not get the content of a transaction; the document closes for them");
+        let Some(document) = ulid_bytes(room.document()) else { return };
+        let message = "the server could not send the new content; open the document again";
+        let closed = coded(FrameKind::Close, document, 0, code, message);
+        for (conn, joined) in room.members() {
+            if self.leave_member(conn.id, room.document(), Some(joined)) {
+                conn.send(closed.clone());
             }
         }
     }

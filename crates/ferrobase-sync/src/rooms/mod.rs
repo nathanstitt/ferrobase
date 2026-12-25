@@ -217,6 +217,8 @@ struct Hooks {
     stale_scan_busy: std::sync::atomic::AtomicBool,
     /// The start scans that failed.
     stale_scan_fails: std::sync::atomic::AtomicUsize,
+    /// The next load of the appended rows of a room fails (`fail_next_sent_load`).
+    sent_load_fails: std::sync::atomic::AtomicBool,
     /// The park checkpoints that the writer task started.
     parks_on_writer: std::sync::atomic::AtomicUsize,
     /// The room frames that came to a connection before its `state_reply` went out whole.
@@ -798,7 +800,7 @@ impl Rooms {
     }
 
     /// Wakes the waits of `until`.
-    fn notify_changed(&self) {
+    pub(super) fn notify_changed(&self) {
         #[cfg(feature = "test-support")]
         self.hooks.changed.notify_waiters();
     }
@@ -867,6 +869,14 @@ impl Rooms {
     fn take_text_write_busy(&self) -> bool {
         #[cfg(feature = "test-support")]
         return self.hooks.text_write_busy.swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(feature = "test-support"))]
+        false
+    }
+
+    /// True once after `fail_next_sent_load`; false in production.
+    fn take_sent_load_fail(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        return self.hooks.sent_load_fails.swap(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(not(feature = "test-support"))]
         false
     }
@@ -1074,6 +1084,11 @@ impl Rooms {
     /// The next row write of a text pass is busy, as when no hook runtime is free (a test hook).
     pub fn fail_next_text_write(&self) {
         self.hooks.text_write_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next load that gets the appended rows of a row transaction for the members of a room fails (a test hook).
+    pub fn fail_next_sent_load(&self) {
+        self.hooks.sent_load_fails.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The next start scan of the old texts finds the store busy.
