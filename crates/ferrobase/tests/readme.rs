@@ -488,6 +488,7 @@ const OTA_CODES: &[&str] = &[
     "patch_conflict",
     "workspace_invalid",
     "patch_outside_app",
+    "patch_unreadable",
     "ota_fingerprint_mismatch",
     "worklets_reload_crash",
     "ios_group_not_linked",
