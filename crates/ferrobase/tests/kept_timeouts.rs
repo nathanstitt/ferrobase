@@ -80,7 +80,9 @@ async fn write_past_the_limit(built: &Built, client: &mut Client, id: &str, gate
 /// The facts that each test asserts at its end: the server serves a next write, no runtime was kept, and the log has
 /// no `runtime_kept` and no `kept_runtimes_full`.
 async fn assert_serves_and_kept_none(client: &mut Client, owner: &str, counts: &EngineCounts, log: &Capturing) {
-    let next = client.write("next", json!([{ "op": "insert", "collection": "notes/prefs", "row": { "id": test_id("next"), "owner": owner } }])).await;
+    let next = client
+        .write("next", json!([{ "op": "insert", "collection": "notes/prefs", "row": { "id": test_id("next"), "owner": owner } }]))
+        .await;
     assert_eq!(next["ok"], true, "the server serves the next write: {next}");
     assert_eq!(counts.kept(), 0, "runtimes kept aside");
     assert!(log.named("runtime_kept").is_empty(), "{:?}", log.named("runtime_kept"));

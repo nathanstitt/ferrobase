@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    HookCall, HookDeadline, HookError, HookInput, HookKind, HookSession, HookTimer, Operation, RecordChange, Row, RowId,
-    SystemTimer, TimeoutKind, Value, test_id,
+    HookCall, HookDeadline, HookError, HookInput, HookKind, HookSession, HookTimer, Operation, RecordChange, Row, RowId, SystemTimer,
+    TimeoutKind, Value, test_id,
 };
 use ferrobase_js::{CallEnd, CallEvent, CallTarget, EngineCounts, Pool, PoolSettings, RuntimeKind, RuntimeThread, TimeoutOf};
 use support::{
@@ -301,7 +301,12 @@ fn row(at: usize) -> Row {
 /// A `beforeCommit` call of the registration 0 over `count` created records.
 fn before_commit_over(count: usize) -> HookCall {
     let changes = (0..count)
-        .map(|at| RecordChange { operation: Operation::Create, id: RowId::from(test_id(&format!("n{at}"))), record: Some(row(at)), old: None })
+        .map(|at| RecordChange {
+            operation: Operation::Create,
+            id: RowId::from(test_id(&format!("n{at}"))),
+            record: Some(row(at)),
+            old: None,
+        })
         .collect();
     HookCall {
         kind: HookKind::BeforeCommit,

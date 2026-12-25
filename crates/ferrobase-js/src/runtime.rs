@@ -1315,9 +1315,14 @@ type Requests = BTreeMap<(u64, u64), Open>;
 /// What the native functions of `ferrobase:server` of one runtime share with the engine.
 ///
 /// The native closures of the runtime hold this state, and it holds JS values of the runtime: the resolve and reject
-/// functions of open requests and the entry function of the calls. These are a cycle that the GC of QuickJS cannot
-/// see. The engine removes each of them before the drop of the context (`clear_values`), so the drop of the runtime
-/// finds none.
+/// functions of open requests, the promise of each call, the entry function of the calls and the getters of
+/// `DataView`. These are a cycle that the GC of QuickJS cannot see. The engine removes each of them before the drop of
+/// the context (`clear_values`), so the drop of the runtime finds none.
+///
+/// This is the one owner of the JS values that Rust holds of a runtime: no other value of the engine (a call, an
+/// action of a turn, a local of a frame) holds one past the `with` of the context that made it. So an end of a call at
+/// any point (a limit at the start of a turn, a cut, the memory limit) leaves no value outside this state, and the
+/// drop that follows finds none (G132).
 pub(crate) struct State {
     /// True while the entry module loads: only then does a registration count.
     pub(crate) open: Cell<bool>,
@@ -1344,6 +1349,8 @@ pub(crate) struct State {
     next_request: Cell<u64>,
     /// The open requests.
     requests: RefCell<Requests>,
+    /// The promise of the function of each call that started on this runtime, by call.
+    promises: RefCell<BTreeMap<u64, Persistent<Promise<'static>>>>,
     /// The entry function of the calls, which `ferrobase:server` gives at its load.
     entry: RefCell<Option<Persistent<Function<'static>>>>,
     /// The original getters of `DataView.prototype`, taken before any script ran (`set_natives`).
@@ -1463,6 +1470,7 @@ impl State {
             call_package: RefCell::default(),
             next_request: Cell::new(0),
             requests: RefCell::default(),
+            promises: RefCell::default(),
             entry: RefCell::default(),
             views: RefCell::default(),
             clock: RefCell::default(),
@@ -1833,16 +1841,36 @@ impl State {
         drop(dropped);
     }
 
+    /// Keeps `promise`, the promise of the function of the call `call`.
+    pub(crate) fn set_promise(&self, call: u64, promise: Persistent<Promise<'static>>) {
+        let old = self.promises.borrow_mut().insert(call, promise);
+        drop(old);
+    }
+
+    /// The promise of the function of the call `call`, when its first turn started the function.
+    pub(crate) fn promise(&self, call: u64) -> Option<Persistent<Promise<'static>>> {
+        self.promises.borrow().get(&call).cloned()
+    }
+
+    /// Drops each JS value of the call `call`: its promise and its open requests. No JS that awaits them runs again.
+    pub(crate) fn drop_call(&self, call: u64) {
+        let promise = self.promises.borrow_mut().remove(&call);
+        drop(promise);
+        self.drop_requests(call);
+    }
+
     /// The entry function of the calls.
     pub(crate) fn entry(&self) -> Option<Persistent<Function<'static>>> {
         self.entry.borrow().clone()
     }
 
-    /// Drops each JS value that this state holds: the open requests and the entry function (the rule of the drop,
-    /// step 1).
+    /// Drops each JS value that this state holds: the open requests, the promises of the calls, the entry function and
+    /// the getters of `DataView` (the rule of the drop, step 1).
     pub(crate) fn clear_values(&self) {
         let requests = std::mem::take(&mut *self.requests.borrow_mut());
         drop(requests);
+        let promises = std::mem::take(&mut *self.promises.borrow_mut());
+        drop(promises);
         let entry = self.entry.borrow_mut().take();
         drop(entry);
         let views = self.views.borrow_mut().take();
