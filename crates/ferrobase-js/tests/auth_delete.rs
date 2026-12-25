@@ -93,8 +93,7 @@ fn server() -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options =
-        Options { durability: Durability::Off, hook_timer: timer, on_commit: Box::new(pool.after_listener()), ..Options::default() };
+    let options = Options { durability: Durability::Off, hook_timer: timer, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -122,7 +121,12 @@ impl Server {
             request_id: "request-1".to_string(),
             session_slot: None,
         };
-        let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         let answer = self
             .runtime
             .block_on(async { tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits)).await.expect("the route answers") });

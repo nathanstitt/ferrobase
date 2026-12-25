@@ -366,6 +366,10 @@ enum Command {
         /// The limits of routes and of `fetch`, as for `serve`.
         #[command(flatten)]
         routes: ferrobase::RouteFlags,
+        /// The wall time of one call of a route, a function, a function rule, an `after` hook or a job step, in ms, as
+        /// for `serve` (default: three times serverCode.callLimitMs; it cannot be below it).
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
+        call_wall_limit_ms: Option<u64>,
         /// The binds and the limits of the listeners, as for `serve`. Each JS listener that no --listen names is bound on
         /// 127.0.0.1 with a free port; the ready line gives its port.
         #[command(flatten)]
@@ -982,6 +986,10 @@ struct DevRunArgs {
     /// The limits of routes and of `fetch`, as for `serve`.
     #[command(flatten)]
     routes: ferrobase::RouteFlags,
+    /// The wall time of one call of a route, a function, a function rule, an `after` hook or a job step, in ms, as for
+    /// `serve` (default 30000: three times the call limit; it cannot be below the call limit, 10000).
+    #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
+    call_wall_limit_ms: Option<u64>,
     /// The binds and the limits of the listeners, as for `serve`. Each JS listener that no --listen names is bound on
     /// 127.0.0.1 with a free port, which the line listener_bound of the log gives; a restart keeps the port.
     #[command(flatten)]
@@ -2112,8 +2120,8 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, listeners, set } => {
-            let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };
+        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, call_wall_limit_ms, listeners, set } => {
+            let server_code = ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() };
             ferrobase::test_server::run(ferrobase::test_server::TestServerArgs {
                 app,
                 prebuilt,
@@ -2175,6 +2183,7 @@ async fn run(
                 tls,
                 tls_port,
                 routes,
+                call_wall_limit_ms,
                 listeners,
                 seed,
                 env,
@@ -2190,7 +2199,8 @@ async fn run(
             let settings = ferrobase::Settings {
                 auth,
                 allow_acl,
-                server_code: routes.settings()?,
+                server_code: ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() }
+                    .settings()?,
                 js_listener_defaults: true,
                 ..ferrobase::Settings::default()
             };

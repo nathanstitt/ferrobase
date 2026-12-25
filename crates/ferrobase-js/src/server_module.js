@@ -460,8 +460,11 @@ function hooksOf(P) {
         beforeSeat(run) {
             register(P, 'seat', 'hooks.beforeSeat', null, null, null, null, run)
         },
-        after(collection, operation, run) {
-            register(P, 'after', 'hooks.after', collection, operation, null, null, run)
+        // `fingerprint`: the hash of the source text of `run` that the build adds to the call (ruling B of g88). It goes in
+        // the `name` field of the record; a value that is no hash is no fingerprint, and Rust checks it again.
+        after(collection, operation, run, fingerprint) {
+            const hash = typeof fingerprint === 'string' && /^[0-9a-f]{64}$/.test(fingerprint) ? fingerprint : null
+            register(P, 'after', 'hooks.after', collection, operation, null, null, run, hash)
         },
     })
 }
@@ -1585,8 +1588,8 @@ function sideRequest(op, h, fields) {
     return request
 }
 
-// True while the call is a job run (a job with a job id): only its writes have keys (plan 2, Task 2B). `runCall` sets
-// it for each call of the runtime.
+// True while the call is a job run (a job with a job id, or an `after` run with a run id): only its writes have keys
+// (plan 2, Task 2B; ruling 7 of g88). `runCall` sets it for each call of the runtime.
 let jobRun = false
 
 // The ids of a job run (spec 11.4). `jobRunId` is the job id, or null outside a job run and after a divergence. An id
@@ -2800,8 +2803,16 @@ async function runCall(kind, index, input) {
     // A seat call can be nested in a `before` hook: it leaves the state of the outer call as it is.
     if (kind === 'seat') return runSeat(entry, context)
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
-    jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
-    jobRunId = jobRun ? context.job.id : null
+    // An `after` run is a stored run too (ruling 7 of g88): its id is `run.id`, and its writes have keys as a job's. An
+    // `after` id is no ULID, so its ids come from the ULID that Rust gives in `__afterIds` (`after::IDS_FIELD`), which
+    // the hook does not see.
+    const stored = kind === 'job' ? context.job : kind === 'after' ? context.run : null
+    jobRun = stored !== null && stored !== undefined && typeof stored === 'object' && typeof stored.id === 'string'
+    jobRunId = jobRun ? stored.id : null
+    if (kind === 'after') {
+        jobRunId = jobRun && typeof context.__afterIds === 'string' ? context.__afterIds : null
+        delete context.__afterIds
+    }
     runIds = new MapConstructor()
     callKind = kind
     resetTimers()

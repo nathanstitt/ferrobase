@@ -21,7 +21,7 @@ use ferrobase::routes_http::RouteSettings;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
     Busy, CollectionName, HookCall, HookDeadline, HookError, HookInput, HookOutcome, HookReply, HookSession, HookTable, Op, Operation,
-    PackageAccess, PackageName, Peers, Row, ServerCode, TxServer, User, Value as RowValue, WriteError,
+    PackageAccess, PackageName, Peers, Row, ServerCode, TestClock, TxServer, User, Value as RowValue, WriteError,
 };
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_packages::rust_package::{PackageContext, RustPackage};
@@ -124,10 +124,13 @@ struct Scene {
     server: TestServer,
     held: Option<Held>,
     probes: Arc<Probes>,
+    /// The clock of the wall limit of a Rust function: the limit comes only when a test moves it.
+    clock: TestClock,
+    call_limit: Duration,
 }
 
 impl Scene {
-    /// A scene with the call limit `call_limit`.
+    /// A scene with the call limit `call_limit`. A Rust function ends at the wall backstop of it on the test clock.
     async fn start(call_limit: Duration) -> Scene {
         let (started_tx, started) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
@@ -154,9 +157,19 @@ impl Scene {
         functions.install(&name, &cx, fbtest.functions());
         let source: PoolSource = Arc::new(|| None);
         let settings = RouteSettings::standard(call_limit);
-        let calls = LiveCalls::new(source, server.authenticator.clone(), &settings).with_rust(functions).with_code(code);
+        let clock = TestClock::default();
+        let calls = LiveCalls::new(source, server.authenticator.clone(), &settings)
+            .with_rust(functions)
+            .with_code(code)
+            .with_clock(Arc::new(clock.clone()));
         server.hub.attach_calls(Arc::new(calls));
-        Scene { server, held: Some(Held { started, release }), probes: fbtest.probes() }
+        Scene { server, held: Some(Held { started, release }), probes: fbtest.probes(), clock, call_limit }
+    }
+
+    /// Moves the test clock to the wall backstop of the call limit, after the limit of the one running call is set.
+    async fn pass_the_wall_limit(&self) {
+        tokio::time::timeout(HANG_GUARD, self.clock.wait_for_sleepers(1)).await.expect("the call sets its wall limit");
+        self.clock.advance(ferrobase_js::call_backstop(self.call_limit));
     }
 
     /// Waits until the write of a `HELD` item is in the writer, inside its `before` hook.
@@ -367,12 +380,15 @@ async fn a_read_token_cannot_call_a_write_function() {
 }
 
 /// U5: the call limit ends a call that wrote and now waits at the gate: `timeout` with the `seq` of the write, and the row
-/// stays. The gate is never opened. The limit is real time; the test waits on the frame and measures no time.
+/// stays. The gate is never opened. The limit is on the test clock: the test moves it after the row of the first write
+/// came, and measures no time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_call_limit_keeps_the_commit() {
     let scene = Scene::start(Duration::from_secs(1)).await;
-    let mut alice = scene.alice().await;
+    let mut alice = scene.subscribed().await;
     alice.send(call("c1", "fbtest.slow", &json!({ "id": test_id("n1"), "late": test_id("n2"), "title": "kept" }))).await;
+    until_row(&mut alice, &test_id("n1")).await;
+    scene.pass_the_wall_limit().await;
     let (answer, _) = result_of(&mut alice, "c1").await;
     assert_eq!(error_code(&answer), "timeout", "{answer}");
     let committed = scene.server.database.seq().unwrap();
@@ -518,6 +534,7 @@ async fn a_write_that_began_at_the_limit_commits_before_the_answer() {
     let mut alice = scene.alice().await;
     alice.send(call("c1", "fbtest.watchNote", &note("n1", HELD))).await;
     scene.until_held().await;
+    scene.pass_the_wall_limit().await;
     tokio::time::timeout(HANG_GUARD, scene.probes.over_seen()).await.expect("the call ends at its limit");
     scene.release();
     let (answer, _) = result_of(&mut alice, "c1").await;

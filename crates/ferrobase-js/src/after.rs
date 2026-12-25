@@ -1,530 +1,188 @@
-//! `after` hooks (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.4, 7.5, 7.7 and 9.4).
+//! `after` hooks (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.4, 7.5, 7.7 and 9.4; plan g88).
 //!
-//! The listener of the commits (`Pool::after_listener`, a second listener of `Options::on_commit` beside the sync
-//! hub's) puts one run in the backlog of the pool for each change of a commit that a record write made and whose
-//! collection and operation have an `after` hook. It never waits. The backlog is bounded: a run beyond it is dropped
-//! with the `error` event `after_hook_dropped`.
-//!
-//! One dispatcher task of the pool, on the tokio runtime of the watchdog's thread, takes a place of the class `After`
-//! for the first run of the backlog and spawns the run on that runtime: no OS thread blocks for a run. A run is a
-//! top-level call on a shared thread, in a runtime of its own, with the call limit of the pool. Its result is logged;
-//! there is no retry, and the write stays.
+//! The commit of a record write stores one row of `_jobs` (kind `after`) for each run, in its own transaction
+//! (`ferrobase_data::AfterSet`, which the pool publishes). The after runner, a second instance of the job runner
+//! (`Jobs` of the kind `After`), claims those rows only, and runs each one as a top-level call on a place of the class
+//! `After`, with the job backoff: a run that fails, times out or is cut runs again, up to the job attempts, and then
+//! stays `failed`. This module reads a claimed row back (`AfterRun::of_row`) and makes the context of its run.
 //!
 //! An `after` hook starts a new hook chain (plan 2, E7): its writes are at the depth of the commit that fired it plus
-//! 1, and a commit at or above the hook depth limit fires no run and logs `after_hook_depth` with the chain.
-use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
-
-use ferrobase_data::{
-    CollectionName, Commit, HookAuthority, OldRow, Operation, Origin, PackageName, Row, User, Value as RowValue, WriteSource,
-};
+//! 1, with the collection of the change added to the chain; a commit at or above the hook depth limit stores no row.
+use ferrobase_data::{ClaimedJob, CollectionName, HookAuthority, HookRef, Operation, Origin, PackageName, SessionKindValue, WriteSource};
 use serde_json::{Map, Value, json};
 
-use tracing::Instrument;
+use crate::shared::CallError;
 
-use crate::pool::{Generation, Shared};
-use crate::shared::{self, CallError, Class, Place, PlaceWait, TopCall, TopTarget};
-use crate::trace::{Outcome, record_end};
+/// The field of the context of an `after` run that holds the ULID of its ids (`AfterRun::input_text`). The name is
+/// also in `runCall` of `server_module.js`, which removes the field before the hook runs: a change here must change both.
+pub(crate) const IDS_FIELD: &str = "__afterIds";
 
-/// One `after` hook call that waits or runs.
-#[derive(Clone)]
+/// One claimed `after` row, read back and checked (C8 of g88: each stored text that the runner does not know fails
+/// the row closed).
+#[derive(Debug, Clone)]
 pub(crate) struct AfterRun {
-    /// The index of the hook in the registration table of the generation `generation`.
-    pub index: usize,
-    /// The generation of the commit (`Commit::generation`, else the current one at the commit). The run keeps it to its
-    /// end: it runs on a thread of this generation, old or current, and never on another one (the ruling after review
-    /// 6 of 3a). While the run waits in the backlog it is a hold on the generation (`Generation::holds`).
-    pub generation: Arc<Generation>,
+    /// The reference of the hook: the package of the row, the ordinal and the fingerprint of its payload.
+    pub hook: HookRef,
     /// The collection of the change.
     pub collection: CollectionName,
     /// The operation of the change.
     pub operation: Operation,
-    /// The new row; for a delete, the old row.
-    pub record: Row,
-    /// The old row of an update.
-    pub old: Option<Row>,
     /// The sequence number of the commit.
     pub seq: u64,
-    /// The user of the commit: the `user` of the hook's context.
-    pub user: Option<User>,
-    /// How the write of the commit ran (`Commit::authority`): the `authority` of the hook's context.
-    pub authority: HookAuthority,
-    /// Where the write at depth 0 of the commit came from (the source of `Commit::origin`): the `origin` of the hook's
-    /// context. Never `Hook`: a commit is of a write at depth 0.
-    pub source: WriteSource,
-    /// The origin of the run: the commit's, one level deeper, with the collection of the change added to its chain,
-    /// and no caller: the writes of an `after` hook have full authority, and their hooks get `user` = `null` (spec 9.2).
-    /// Its source is `Server`: the run is a new transaction of server code.
+    /// The id of the user of the commit, for the span; `None` when no user caused it.
+    pub user_id: Option<String>,
+    /// The context of the hook as the commit stored it: `record`, `old` (an update only), `user`, `authority`,
+    /// `origin` and `seq` (spec 9.4).
+    context: Map<String, Value>,
+    /// The origin of the run's writes: the commit's, one level deeper, with the collection of the change added to its
+    /// chain, the mark of the commit, the source `Server`, and no caller (spec 9.2).
     pub origin: Origin,
 }
 
-/// The state of the backlog, behind its lock.
-struct State {
-    /// The runs that wait for a place, one queue for each generation, each in commit order (review 8 of 3a, item 5): a
-    /// run of one generation never waits behind a run of another one that has no free place.
-    queues: BTreeMap<u64, VecDeque<AfterRun>>,
-    /// The runs of all the queues.
-    queued: usize,
-    /// The generations whose queue has its dispatcher task now.
-    dispatching: HashSet<u64>,
-    /// The runs that hold a place.
-    running: usize,
-    /// True after the drop of the pool.
-    closed: bool,
+/// True for a text of the authority that the runtime gives a hook (`lease::authority_text`).
+fn known_authority(text: &str) -> bool {
+    [HookAuthority::User, HookAuthority::Full]
+        .into_iter()
+        .filter_map(|authority| crate::lease::authority_text(authority).ok())
+        .any(|known| known == text)
 }
 
-impl State {
-    fn push(&mut self, run: AfterRun) {
-        self.queues.entry(run.generation.number).or_default().push_back(run);
-        self.queued += 1;
-    }
+/// True for a text of the source that the runtime gives a hook (`lease::source_text`).
+fn known_source(text: &str) -> bool {
+    [WriteSource::Client, WriteSource::Server, WriteSource::Hook]
+        .into_iter()
+        .filter_map(|source| crate::lease::source_text(source).ok())
+        .any(|known| known == text)
 }
 
-/// The `after` runs of a pool: the bounded backlog and the runs that hold a place.
-pub(crate) struct Backlog {
-    state: Mutex<State>,
-    /// Wakes the dispatcher: a run was put in the backlog, or the pool closed.
-    ready: tokio::sync::Notify,
-    /// The runs that wait or run, for `Pool::settled`.
-    open: tokio::sync::watch::Sender<usize>,
-    /// The runs that the backlog holds at most.
-    limit: usize,
-    /// The limit of a run.
-    call_limit: Duration,
+/// True for a text of the kind of a session (`SessionKindValue::as_str`).
+fn known_session_kind(text: &str) -> bool {
+    [
+        SessionKindValue::User,
+        SessionKindValue::ApiToken,
+        SessionKindValue::Impersonation,
+        SessionKindValue::Package,
+        SessionKindValue::Server,
+    ]
+    .into_iter()
+    .any(|kind| kind.as_str() == text)
 }
 
-impl Backlog {
-    pub(crate) fn new(limit: usize, call_limit: Duration) -> Backlog {
-        Backlog {
-            state: Mutex::new(State { queues: BTreeMap::new(), queued: 0, dispatching: HashSet::new(), running: 0, closed: false }),
-            ready: tokio::sync::Notify::new(),
-            open: tokio::sync::watch::Sender::new(0),
-            limit,
-            call_limit,
+/// The operation of the text `text`; `None` for a text that no operation has.
+fn operation_of(text: &str) -> Option<Operation> {
+    [Operation::Create, Operation::Update, Operation::Delete].into_iter().find(|operation| operation.as_str() == text)
+}
+
+/// True for the stored `user` of a context: `null`, or an object of exactly `id` (a text), `role` (a text or `null`)
+/// and `session` (exactly `kind`, a known text, `mfa`, a boolean, and `package` and `reason`, each a text or `null`):
+/// the values of `lease::user_value`.
+fn user_ok(user: &Value) -> bool {
+    let Some(user) = user.as_object() else { return user.is_null() };
+    let keys: std::collections::BTreeSet<&str> = user.keys().map(String::as_str).collect();
+    let text_or_null = |value: Option<&Value>| value.is_some_and(|value| value.is_string() || value.is_null());
+    let session_ok = user.get("session").and_then(Value::as_object).is_some_and(|session| {
+        let keys: std::collections::BTreeSet<&str> = session.keys().map(String::as_str).collect();
+        keys == ["kind", "mfa", "package", "reason"].into_iter().collect()
+            && session.get("kind").and_then(Value::as_str).is_some_and(known_session_kind)
+            && session.get("mfa").is_some_and(Value::is_boolean)
+            && text_or_null(session.get("package"))
+            && text_or_null(session.get("reason"))
+    });
+    keys == ["id", "role", "session"].into_iter().collect()
+        && user.get("id").is_some_and(Value::is_string)
+        && user.get("role").is_some_and(|role| role.is_string() || role.is_null())
+        && session_ok
+}
+
+/// The parts of the name `<collection>:<operation>:<ordinal>` of an `after` row.
+fn name_parts(name: &str) -> Result<(CollectionName, Operation, u32), String> {
+    let mut parts = name.rsplitn(3, ':');
+    let (ordinal, operation, collection) = (parts.next(), parts.next(), parts.next());
+    let ordinal = ordinal.and_then(|text| text.parse().ok()).ok_or("the name of the row has no ordinal")?;
+    let operation = operation.and_then(operation_of).ok_or("the name of the row has no known operation")?;
+    let collection = collection.and_then(|text| CollectionName::parse(text).ok()).ok_or("the name of the row has no collection")?;
+    Ok((collection, operation, ordinal))
+}
+
+impl AfterRun {
+    /// The run of the claimed row `job`: its name `<collection>:<operation>:<ordinal>`, its package and its payload,
+    /// checked.
+    ///
+    /// # Errors
+    ///
+    /// The text of the first fault: a payload that is not a JSON object, a name, a package, an authority, a source, a
+    /// user, a chain or a hook reference that the runner does not know.
+    pub(crate) fn of_row(job: &ClaimedJob) -> Result<AfterRun, String> {
+        let payload: Value = serde_json::from_str(&job.payload).map_err(|error| format!("the stored payload is not JSON: {error}"))?;
+        let Value::Object(mut payload) = payload else { return Err("the stored payload is not a JSON object".to_string()) };
+        let (collection, operation, ordinal) = name_parts(&job.name)?;
+        let package = PackageName::parse(&job.package).map_err(|_| "the package of the row is not a package name".to_string())?;
+        let hook = payload.remove("hook").ok_or("the payload has no hook")?;
+        let fingerprint = hook.get("fingerprint").and_then(Value::as_str).ok_or("the hook of the payload has no fingerprint")?;
+        if hook.get("ordinal").and_then(Value::as_u64) != Some(u64::from(ordinal)) {
+            return Err("the ordinal of the hook of the payload is not the ordinal of the name".to_string());
         }
-    }
-
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Sends the number of runs that wait or run to the waiters of `settled`.
-    fn publish(&self, state: &State) {
-        self.open.send_replace(state.queued + state.running);
-    }
-
-    /// The runs that run and the runs that wait.
-    pub(crate) fn counts(&self) -> (usize, usize) {
-        let state = self.state();
-        (state.running, state.queued)
-    }
-
-    /// Resolves when no run waits or runs (also when the pool has gone).
-    pub(crate) fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut open = self.open.subscribe();
-        async move {
-            // An error is a sender that has gone: no run is left.
-            let _ = open.wait_for(|open| *open == 0).await;
+        let hook = HookRef { package, ordinal, fingerprint: fingerprint.to_string() };
+        if !payload.get("authority").and_then(Value::as_str).is_some_and(known_authority) {
+            return Err("the payload has no known authority".to_string());
         }
-    }
-
-    /// Closes the backlog at the drop of the pool and gives the runs that waited: they are lost.
-    pub(crate) fn close(&self) -> Vec<AfterRun> {
-        let lost = {
-            let mut state = self.state();
-            state.closed = true;
-            let lost: Vec<AfterRun> = std::mem::take(&mut state.queues).into_values().flatten().collect();
-            state.queued = 0;
-            self.publish(&state);
-            lost
-        };
-        self.ready.notify_waiters();
-        lost
-    }
-
-    /// True when the queue of the generation `number` has a run and the backlog is open. Else the dispatcher of that
-    /// generation ends: its mark and its empty queue go under the same lock, so a run that comes later starts a new one.
-    fn has_run_of(&self, number: u64) -> bool {
-        let mut state = self.state();
-        if !state.closed && state.queues.get(&number).is_some_and(|queue| !queue.is_empty()) {
-            return true;
+        if !payload.get("origin").and_then(Value::as_str).is_some_and(known_source) {
+            return Err("the payload has no known origin".to_string());
         }
-        state.dispatching.remove(&number);
-        state.queues.remove(&number);
-        false
-    }
-
-    /// The first run of the generation `number`, now counted as running when `running`; else it leaves the backlog (it
-    /// is lost). Its hold on its generation is still counted: the caller ends it (`Shared::release`), outside this lock.
-    fn take(&self, number: u64, running: bool) -> Option<AfterRun> {
-        let mut state = self.state();
-        let run = state.queues.get_mut(&number)?.pop_front()?;
-        state.queued = state.queued.saturating_sub(1);
-        if running {
-            state.running += 1;
+        let user = payload.get("user").ok_or("the payload has no user")?;
+        if !user_ok(user) {
+            return Err("the user of the payload is not a user that the runtime gives".to_string());
         }
-        self.publish(&state);
-        Some(run)
-    }
-
-    /// The end of a run that `take` gave.
-    fn end(&self) {
-        let mut state = self.state();
-        state.running = state.running.saturating_sub(1);
-        self.publish(&state);
-    }
-}
-
-/// The operation, the record and the old row of a change; `None` when its record cannot be read (an insert whose new
-/// row does not convert).
-fn parts(old: &OldRow, new: Option<&Row>) -> Option<(Operation, Row, Option<Row>)> {
-    let known = |old: &OldRow| match old {
-        OldRow::Absent => None,
-        OldRow::Row(row) => Some(row.clone()),
-        OldRow::Unreadable { id } => Some([("id".to_string(), RowValue::Text(id.as_str().to_string()))].into()),
-    };
-    match (old, new) {
-        (OldRow::Absent, Some(new)) => Some((Operation::Create, new.clone(), None)),
-        (OldRow::Absent, None) => None,
-        (old, None) => known(old).map(|record| (Operation::Delete, record, None)),
-        (old, Some(new)) => Some((Operation::Update, new.clone(), known(old))),
-    }
-}
-
-fn chain_text(chain: &[CollectionName]) -> String {
-    chain.iter().map(ToString::to_string).collect::<Vec<_>>().join(" > ")
-}
-
-/// The listener's work for one commit: one run for each change that a record write made and each `after` hook of its
-/// collection and operation. It never waits: a full backlog drops the run.
-pub(crate) fn listen(shared: &Shared, generation: &Arc<Generation>, depth_limit: u8, commit: &Commit) {
-    let hooks = &generation.registrations.hooks;
-    if hooks.after.is_empty() {
-        return;
-    }
-    let backlog = &shared.after;
-    let origin = &commit.origin;
-    let mut runs = Vec::new();
-    for change in commit.changes.iter().filter(|change| change.by_record) {
-        let Some((operation, record, old)) = parts(&change.old, change.new.as_ref()) else {
-            if hooks.after.contains_key(&(change.collection.clone(), Operation::Create)) {
-                tracing::error!(collection = %change.collection, operation = "create", seq = commit.seq, "after_hook_skipped: the record of a change does not convert; its after hooks do not run");
-            }
-            continue;
-        };
-        let Some(indexes) = hooks.after.get(&(change.collection.clone(), operation)) else { continue };
-        // The chain of the run: the chain of the commit, and the collection of this change. The writes of the run carry
-        // it in their origin, so a later commit of the chain names it exactly.
-        let mut chain = origin.chain.clone();
-        chain.push(change.collection.clone());
-        // The run's writes carry the impersonation mark of the commit (ruling 3 of the merge of 3a into 1c): an
-        // impersonation write leaves a record of its actor on each commit that it causes.
-        // No caller, the kind `system` and no named actor: an `after` run acts for no user (its code may name one with
-        // `db.withActor`). The source `Server`: the run is a new transaction of server code, not a write inside the
-        // transaction of the commit, though its depth is greater than 0.
-        let run_origin = Origin {
-            depth: origin.depth.saturating_add(1),
-            chain,
-            mark: origin.mark.clone(),
-            source: WriteSource::Server,
-            ..Origin::new(origin.request_id.clone(), None)
-        };
-        for &index in indexes {
-            runs.push(AfterRun {
-                index,
-                generation: generation.clone(),
-                collection: change.collection.clone(),
-                operation,
-                record: record.clone(),
-                old: old.clone(),
-                seq: commit.seq,
-                user: origin.caller.clone(),
-                authority: commit.authority,
-                source: origin.source,
-                origin: run_origin.clone(),
-            });
+        let user_id = user.get("id").and_then(Value::as_str).map(str::to_string);
+        let seq = payload.get("seq").and_then(Value::as_u64).ok_or("the payload has no sequence number")?;
+        if !payload.get("record").is_some_and(Value::is_object) {
+            return Err("the payload has no record".to_string());
         }
-    }
-    let Some(first) = runs.first() else { return };
-    if origin.depth >= depth_limit {
-        tracing::error!(
-            collection = %first.collection,
-            operation = first.operation.as_str(),
-            seq = commit.seq,
-            depth = origin.depth,
-            limit = depth_limit,
-            chain = %chain_text(&first.origin.chain),
-            runs = runs.len(),
-            "after_hook_depth: a commit at the hook depth limit fires no after hook"
-        );
-        return;
-    }
-    let mut dropped = Vec::new();
-    {
-        let mut state = backlog.state();
-        if state.closed {
-            return;
+        let old = payload.get("old");
+        if (operation == Operation::Update) != old.is_some() || old.is_some_and(|old| !old.is_object() && !old.is_null()) {
+            return Err("the old row of the payload does not fit its operation".to_string());
         }
-        for run in runs {
-            if state.queued >= backlog.limit {
-                dropped.push(run);
-            } else {
-                // A run that waits holds its generation; the caller holds the lock of the current generation, so no
-                // swap ends the threads of this generation before the hold counts.
-                Shared::hold(generation);
-                state.push(run);
-            }
-        }
-        backlog.publish(&state);
-    }
-    // One summary for the commit, not one event for each run: the listener runs on the writer thread.
-    if let (Some(first), Some(last)) = (dropped.first(), dropped.last()) {
-        let mut collections: Vec<String> = dropped.iter().map(|run| run.collection.to_string()).collect();
-        collections.sort();
-        collections.dedup();
-        tracing::error!(
-            runs = dropped.len(),
-            first_seq = first.seq,
-            last_seq = last.seq,
-            collections = %collections.join(", "),
-            "after_hook_dropped: the backlog of after hooks is full; the runs are dropped and the write stays"
-        );
-    }
-    backlog.ready.notify_one();
-    shared.changes.bump();
-}
-
-/// Logs the runs that the drop of the pool loses: they waited in the backlog.
-pub(crate) fn log_lost_at_stop(runs: &[AfterRun]) {
-    for run in runs {
-        lost(&run.collection, run.operation, run.seq, "stopped");
-    }
-}
-
-fn lost(collection: &CollectionName, operation: Operation, seq: u64, reason: &str) {
-    tracing::error!(
-        collection = %collection,
-        operation = operation.as_str(),
-        seq,
-        reason,
-        "after_hook_lost: an after hook run ended with no result; it is not run again and the write stays"
-    );
-}
-
-/// The dispatcher of the pool: for each generation whose queue has runs, it starts one dispatcher task of that
-/// generation (`dispatch_generation`), so that the queues wait for their places side by side (review 8 of 3a, item 5).
-/// It ends at the drop of the pool.
-pub(crate) async fn dispatch(shared: Arc<Shared>) {
-    let backlog = &shared.after;
-    loop {
-        let notified = backlog.ready.notified();
-        let mut notified = std::pin::pin!(notified);
-        notified.as_mut().enable();
-        let start: Vec<u64> = {
-            let mut state = backlog.state();
-            if state.closed {
-                return;
-            }
-            let waiting: Vec<u64> = state
-                .queues
+        let depth = payload.remove("depth").and_then(|depth| depth.as_u64()).and_then(|depth| u8::try_from(depth).ok());
+        let depth = depth.ok_or("the payload has no depth")?;
+        let mut chain = match payload.remove("chain") {
+            Some(Value::Array(chain)) => chain
                 .iter()
-                .filter(|(number, queue)| !queue.is_empty() && !state.dispatching.contains(number))
-                .map(|(number, _)| *number)
-                .collect();
-            state.dispatching.extend(waiting.iter().copied());
-            waiting
+                .map(|name| name.as_str().and_then(|name| CollectionName::parse(name).ok()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("the chain of the payload has a name that is not a collection")?,
+            _ => return Err("the payload has no chain".to_string()),
         };
-        for number in start {
-            ferrobase_log::spawn(dispatch_generation(shared.clone(), number));
-        }
-        notified.await;
-    }
-}
-
-/// The dispatcher of the queue of the generation `number`: it waits for a place of the class `After` on a thread of
-/// that generation (the cap of the class bounds the runs at one time), and spawns the first run of the queue on it. It
-/// ends when the queue is empty (the next run starts a new one) or the pool ends.
-async fn dispatch_generation(shared: Arc<Shared>, number: u64) {
-    let backlog = &shared.after;
-    // Only this task takes runs out of this queue (and the close, which ends it): the first run stays the first.
-    while backlog.has_run_of(number) {
-        let place = match shared::place_of(&shared, Class::After, number).await {
-            PlaceWait::Place(place) => place,
-            PlaceWait::Closed => return,
-            PlaceWait::Gone => {
-                // Each thread of the generation of the run ended (an old generation is not started again): the run is
-                // lost, as a run whose thread ended.
-                if let Some(run) = backlog.take(number, false) {
-                    shared.release(&run.generation);
-                    let _dispatch = tracing::dispatcher::set_default(&shared.dispatch);
-                    lost(&run.collection, run.operation, run.seq, "thread_ended");
-                }
-                shared.changes.bump();
-                continue;
-            }
+        let Some(Value::String(request_id)) = payload.remove("request_id") else {
+            return Err("the payload has no request id".to_string());
         };
-        let Some(run) = backlog.take(number, true) else {
-            drop(place);
-            continue;
+        // Only the keys of the context of an `after` run go to the hook (C7 of g88).
+        let context: Map<String, Value> = payload
+            .into_iter()
+            .filter(|(key, _)| matches!(key.as_str(), "record" | "old" | "user" | "authority" | "origin" | "seq"))
+            .collect();
+        chain.push(collection.clone());
+        // No caller and the default kind: an `after` run acts for no user (its code may name one with `db.withActor`).
+        // The source `Server`: the run is a new transaction of server code, though its depth is greater than 0. The
+        // run's writes carry the impersonation mark of the commit (ruling 3 of the merge of 3a into 1c).
+        let origin = Origin {
+            depth: depth.saturating_add(1),
+            chain,
+            mark: job.mark.clone(),
+            source: WriteSource::Server,
+            ..Origin::new(request_id, None)
         };
-        shared.release(&run.generation);
-        shared.changes.bump();
-        // The guard is made here and moved into the task: a task that is dropped before its first poll (the drop of
-        // this runtime) still counts the end of its run and logs it as lost.
-        let running = Running::of(&shared, &run);
-        ferrobase_log::spawn(run_one(place, run, running));
+        Ok(AfterRun { hook, collection, operation, seq, user_id, context, origin })
     }
-}
 
-/// What `dispatch` does for one run, for a test: a run of the label collection `label` (no hook runs) is put in the
-/// backlog and taken, a place is taken, the future of the task is made, and then dropped before its first poll (as the
-/// drop of the runtime of the dispatcher drops a task that never ran). `false` when the pool ended.
-#[cfg(feature = "test-support")]
-pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: CollectionName) -> bool {
-    let origin = Origin { depth: 1, ..Origin::new("unpolled".to_string(), None) };
-    let Some(place) = shared::place(shared, Class::After).await else { return false };
-    let run = AfterRun {
-        index: 0,
-        generation: place.generation().clone(),
-        collection: label,
-        operation: Operation::Create,
-        record: Row::new(),
-        old: None,
-        seq: 0,
-        user: None,
-        authority: HookAuthority::Full,
-        source: WriteSource::Server,
-        origin,
-    };
-    let number = run.generation.number;
-    {
-        let mut state = shared.after.state();
-        Shared::hold(&run.generation);
-        state.push(run);
-        shared.after.publish(&state);
-    }
-    let Some(run) = shared.after.take(number, true) else { return false };
-    shared.release(&run.generation);
-    let running = Running::of(shared, &run);
-    let task = run_one(place, run, running);
-    drop(task);
-    true
-}
-
-/// Counts a running run until its drop. A run whose future is dropped before its end (the drop of the pool) is lost.
-struct Running {
-    shared: Arc<Shared>,
-    collection: CollectionName,
-    operation: Operation,
-    seq: u64,
-    ended: bool,
-}
-
-impl Running {
-    /// The guard of `run`, which `take` counted as running.
-    fn of(shared: &Arc<Shared>, run: &AfterRun) -> Running {
-        Running { shared: shared.clone(), collection: run.collection.clone(), operation: run.operation, seq: run.seq, ended: false }
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if !self.ended {
-            let _dispatch = tracing::dispatcher::set_default(&self.shared.dispatch);
-            lost(&self.collection, self.operation, self.seq, "stopped");
-        }
-        self.shared.after.end();
-        self.shared.changes.bump();
-    }
-}
-
-/// Runs one `after` hook on its place and logs its end. `running` is the guard of the run, made before the task.
-async fn run_one(place: Place, run: AfterRun, mut running: Running) {
-    let shared = running.shared.clone();
-    let package = run.generation.registrations.package_of(run.index).map(PackageName::as_str);
-    let span = span_of(&run, package, &place);
-    let started = std::time::Instant::now();
-    let result = match input_text(&run) {
-        Ok(input) => {
-            let call = TopCall {
-                target: TopTarget::After { index: run.index },
-                input,
-                origin: run.origin.clone(),
-                limit: shared.after.call_limit,
-                // An `after` run is not part of a job run: its writes have no key.
-                job: None,
-                route: None,
-                seq: None,
-                listener: None,
-            };
-            place.run(call).instrument(span.clone()).await
-        }
-        Err(error) => {
-            drop(place);
-            Err(CallError::Thrown {
-                code: None,
-                reason: None,
-                field: None,
-                message: format!("the context of the after hook is not JSON: {error}"),
-                stack: String::new(),
-            })
-        }
-    };
-    record_end(&span, started, Outcome::of_result(&result));
-    span.in_scope(|| report(&run, &result));
-    running.ended = true;
-}
-
-/// The span of an `after` run (spec 12.2, item 2): `debug`, with the request id of the write and the sequence number
-/// of its commit; the build id of `place` and `pool`, the key of the pool of `place`, as the span of a job has it (plan
-/// 9-1, Task 10); `duration_us`, `outcome` and `reason` are recorded at its end.
-fn span_of(run: &AfterRun, package: Option<&str>, place: &Place) -> tracing::Span {
-    tracing::debug_span!(
-        "ferrobase.after",
-        package,
-        kind = "after",
-        collection = %run.collection,
-        operation = run.operation.as_str(),
-        request_id = run.origin.request_id.as_str(),
-        user.id = run.user.as_ref().map(|user| user.id.as_str()),
-        seq = run.seq,
-        depth = run.origin.depth,
-        build_id = place.build_id(),
-        pool = place.pool_key().map(tracing::field::display),
-        duration_us = tracing::field::Empty,
-        outcome = tracing::field::Empty,
-        reason = tracing::field::Empty,
-    )
-}
-
-/// Logs the end of a run that did not end well: a run that the end of its thread ended is lost (`after_hook_lost`);
-/// each other failure (a throw, a time-out, the memory limit of its runtime) is `after_hook_failed`.
-fn report(run: &AfterRun, result: &Result<String, CallError>) {
-    let Err(error) = result else { return };
-    match error {
-        CallError::Recreated(_) | CallError::Abandoned => {
-            lost(&run.collection, run.operation, run.seq, error.reason().unwrap_or("abandoned"));
-        }
-        CallError::Thrown { .. }
-        | CallError::Timeout(_)
-        | CallError::OutOfMemory
-        | CallError::NeverEnds
-        | CallError::LoadFailed(_)
-        | CallError::UnknownJob(_)
-        | CallError::UnknownRegistryEntry { .. }
-        | CallError::Floating => {
-            tracing::error!(
-                collection = %run.collection,
-                operation = run.operation.as_str(),
-                seq = run.seq,
-                outcome = error.outcome(),
-                reason = error.reason().unwrap_or_default(),
-                detail = %detail(error),
-                stack = stack_of(error),
-                "after_hook_failed: an after hook failed; it is not run again and the write stays"
-            );
-        }
+    /// The context of the attempt `attempt` (1 for the first run) of the run of the row `id` as JSON text: the stored
+    /// context and `run: { id, attempt }` (ruling 7 of g88); the engine adds `db`. `created_at_ms` is the time of the
+    /// row: the field [`IDS_FIELD`] holds the ULID that the run makes its ids from (`after_run_ulid`), and the engine
+    /// removes the field before the hook runs.
+    pub(crate) fn input_text(&self, id: &str, attempt: u32, created_at_ms: i64) -> String {
+        let mut context = self.context.clone();
+        context.insert("run".to_string(), json!({ "id": id, "attempt": attempt }));
+        context.insert(IDS_FIELD.to_string(), json!(ferrobase_data::after_run_ulid(id, created_at_ms)));
+        Value::Object(context).to_string()
     }
 }
 
@@ -552,18 +210,107 @@ pub(crate) fn stack_of(error: &CallError) -> &str {
     }
 }
 
-/// The context of the run as JSON text: `record`, `old` (for an update), `user`, `authority`, `origin` and `seq` (spec
-/// 9.4); the engine adds `db`.
-fn input_text(run: &AfterRun) -> Result<String, serde_json::Error> {
-    let mut context = Map::new();
-    context.insert("record".to_string(), serde_json::to_value(&run.record)?);
-    if run.operation == Operation::Update {
-        context.insert("old".to_string(), run.old.as_ref().map_or(Ok(Value::Null), serde_json::to_value)?);
+/// The span of an `after` run (spec 12.2, item 2): `debug`, with the request id of the write and the sequence number
+/// of its commit, the id and the attempt of the row; the build id of the place and `pool`, the key of its pool, as the
+/// span of a job has it (plan 9-1, Task 10); `duration_us`, `outcome` and `reason` are recorded at its end.
+pub(crate) fn span_of(run: &AfterRun, job: &ClaimedJob, build_id: &str, pool: Option<crate::PoolKey>) -> tracing::Span {
+    tracing::debug_span!(
+        "ferrobase.after",
+        package = run.hook.package.as_str(),
+        kind = "after",
+        collection = %run.collection,
+        operation = run.operation.as_str(),
+        run.id = job.id.as_str(),
+        attempt = job.attempts,
+        request_id = run.origin.request_id.as_str(),
+        user.id = run.user_id.as_deref(),
+        seq = run.seq,
+        depth = run.origin.depth,
+        build_id,
+        pool = pool.map(tracing::field::display),
+        duration_us = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        reason = tracing::field::Empty,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrobase_data::{HookAuthority, SessionKindValue, WriteSource, test_id, test_user};
+
+    /// The texts of the writer (`ferrobase_data::after_rows`, pinned there too) are the texts that the runner checks:
+    /// a change on one side fails here or there.
+    #[test]
+    fn the_texts_of_the_runner_are_the_texts_of_the_writer() {
+        assert_eq!(crate::lease::authority_text(HookAuthority::User).unwrap(), "user");
+        assert_eq!(crate::lease::authority_text(HookAuthority::Full).unwrap(), "full");
+        assert_eq!(crate::lease::source_text(WriteSource::Client).unwrap(), "client");
+        assert_eq!(crate::lease::source_text(WriteSource::Server).unwrap(), "server");
+        assert_eq!(crate::lease::source_text(WriteSource::Hook).unwrap(), "hook");
+        for text in ["user", "full"] {
+            assert!(super::known_authority(text), "{text}");
+        }
+        for text in ["client", "server", "hook"] {
+            assert!(super::known_source(text), "{text}");
+        }
+        assert!(!super::known_authority("admin") && !super::known_source("cli"), "an unknown text is refused");
+        let kinds = [
+            SessionKindValue::User,
+            SessionKindValue::ApiToken,
+            SessionKindValue::Impersonation,
+            SessionKindValue::Package,
+            SessionKindValue::Server,
+        ];
+        for kind in kinds {
+            assert!(super::known_session_kind(kind.as_str()), "{}", kind.as_str());
+        }
+        assert_eq!(kinds.map(SessionKindValue::as_str), ["user", "api_token", "impersonation", "package", "server"]);
+        assert!(!super::known_session_kind("root"));
+        let user = crate::lease::user_value(&test_user(test_id("alice"), "member"));
+        let session = serde_json::json!({ "kind": "user", "mfa": false, "package": null, "reason": null });
+        assert_eq!(user, serde_json::json!({ "id": test_id("alice"), "role": "member", "session": session }));
+        assert!(super::user_ok(&user), "the user of the runtime passes the check of the runner");
+        assert!(super::user_ok(&serde_json::Value::Null));
+        let token = serde_json::json!({ "id": "u", "role": "member", "session": session, "token": "t" });
+        assert!(!super::user_ok(&token), "a user with another key is refused");
     }
-    let user = run.user.as_ref().map_or(Value::Null, crate::lease::user_value);
-    context.insert("user".to_string(), user);
-    context.insert("authority".to_string(), Value::String(crate::lease::authority_text(run.authority)?.to_string()));
-    context.insert("origin".to_string(), Value::String(crate::lease::source_text(run.source)?.to_string()));
-    context.insert("seq".to_string(), json!(run.seq));
-    serde_json::to_string(&Value::Object(context))
+
+    /// Merge item M1: a user of a package session (kind `package`, with its package and reason) passes the check of the
+    /// runner, and a session with a missing key, another key or a value of the wrong type is refused.
+    #[test]
+    fn the_user_of_a_package_session_passes_and_a_wrong_session_fails_closed() {
+        let mut alice = test_user(test_id("alice"), "member");
+        alice.session = ferrobase_data::SessionValues {
+            kind: SessionKindValue::Package,
+            mfa: false,
+            package: Some("demo".to_string()),
+            reason: Some("share link".to_string()),
+        };
+        let user = crate::lease::user_value(&alice);
+        let session = serde_json::json!({ "kind": "package", "mfa": false, "package": "demo", "reason": "share link" });
+        assert_eq!(user, serde_json::json!({ "id": test_id("alice"), "role": "member", "session": session }));
+        assert!(super::user_ok(&user));
+        let with_session = |session: serde_json::Value| serde_json::json!({ "id": "u", "role": null, "session": session });
+        let refused = [
+            serde_json::json!({ "kind": "package", "mfa": false }),
+            serde_json::json!({ "kind": "package", "mfa": false, "package": "demo" }),
+            serde_json::json!({ "kind": "package", "mfa": false, "package": "demo", "reason": null, "token": "t" }),
+            serde_json::json!({ "kind": "package", "mfa": false, "package": 1, "reason": null }),
+            serde_json::json!({ "kind": "package", "mfa": false, "package": null, "reason": true }),
+            serde_json::json!({ "kind": "root", "mfa": false, "package": null, "reason": null }),
+        ];
+        for session in refused {
+            assert!(!super::user_ok(&with_session(session.clone())), "{session}");
+        }
+    }
+
+    /// The name of a row: a collection, a known operation and an ordinal; each other text fails closed.
+    #[test]
+    fn the_name_of_a_row_parses_or_fails_closed() {
+        let (collection, operation, ordinal) = super::name_parts("notes/notes:update:2").unwrap();
+        assert_eq!((collection.to_string(), operation.as_str(), ordinal), ("notes/notes".to_string(), "update", 2));
+        for name in ["notes/notes:upsert:0", "notes/notes:create:x", "notes/notes:create", "Notes/notes:create:0", "notes/:create:0"] {
+            assert!(super::name_parts(name).is_err(), "{name}");
+        }
+    }
 }

@@ -531,10 +531,20 @@ declare module 'ferrobase:server' {
         readonly db: Tx
     }
     /**
+     * The stored run of an `after` hook. A run happens at least one time and can happen more than one time. `id` is the
+     * same at each attempt of the run: use it as the key of an effect outside the database (a mail, a `fetch`). `attempt`
+     * is 1 for the first attempt.
+     */
+    export interface AfterRun {
+        readonly id: string
+        readonly attempt: number
+    }
+    /**
      * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
      * `authority` is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook
      * wrote with full authority in a client transaction still shows `user` and `client`. The writes of the hook's own `db`
-     * are a new transaction: their hooks see `server`.
+     * are a new transaction: their hooks see `server`. `record` is the row at the commit: read the current row with
+     * `db.get`.
      */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
@@ -542,6 +552,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     export interface AfterUpdateContext<A extends Address> {
@@ -551,6 +562,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     /** An `after` hook of a `delete`: `record` is the deleted record. */
@@ -560,6 +572,7 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
+        readonly run: AfterRun
         readonly db: AdminDb
     }
     export interface JobContext<P> {

@@ -95,7 +95,7 @@ app_watch() {
             ) 2> /dev/null &
             ;;
         android)
-            # logcat writes to a file, and assert-log.py waits on the file's growth (kqueue) for the line of the end.
+            # logcat writes to a file, and assert-log.py waits on the file's growth (lib/watch.py) for the line of the end.
             # Not `logcat | grep -m1` in a command substitution: that waits for logcat too, which ends only at its
             # next write after grep (a quiet log never comes back). When logcat ends first (the device went away),
             # assert-log.py exits 1, and the watcher says so.

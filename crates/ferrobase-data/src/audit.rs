@@ -3,7 +3,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
-use std::sync::atomic::AtomicU64;
 
 use rusqlite::{
     Connection,
@@ -11,13 +10,12 @@ use rusqlite::{
 };
 
 use crate::{
-    database::{Feed, WriteError, write_storage},
+    database::{CommitTools, Feed, WriteError, write_storage},
     expr::Expr,
     names::{CollectionName, PackageName},
     rule::RowRule,
     scalar::{Row, Value},
     schema::{Collection, Field, FieldType, Schema},
-    seed::SeedSource,
     session::{Operation, Origin, RecordChange},
 };
 
@@ -809,21 +807,6 @@ fn each_user_reads(rule: Option<&RowRule>) -> bool {
     matches!(rule, Some(RowRule::Pure(expr)) if always(expr))
 }
 
-/// What a commit needs to write its audit rows beside the capture: the schema (the field types of a captured row), the
-/// actor of the commit, and the source of the row ids (as for a job id: a seed run makes the same ids at each run).
-#[derive(Clone, Copy)]
-pub(crate) struct AuditCommit<'a> {
-    /// Read for the field types only. The registered collections come from `Feed::audit`, which is the `Schema::audit` of
-    /// this same schema: one source.
-    pub(crate) schema: &'a Schema,
-    pub(crate) actor: &'a AuditActor,
-    pub(crate) seed: Option<&'a SeedSource>,
-    pub(crate) next_id: &'a AtomicU64,
-    /// The events of the commit (`Batch::events`), each checked when it joined the commit; empty for each commit path
-    /// that has none.
-    pub(crate) events: &'a [AuditEvent],
-}
-
 /// One audit row before its insert.
 struct AuditRow {
     op: Operation,
@@ -835,14 +818,14 @@ struct AuditRow {
 
 /// Writes the audit rows of the commit at the time `at` in the open transaction on `conn`: one row for each record
 /// of a registered collection that the transaction left changed in a registered field, and one row for each event of the
-/// commit (`AuditCommit::events`), with the `_seq` of the commit `seq`. The inserts run under the raw mark of the
+/// commit (`CommitTools::events`), with the `_seq` of the commit `seq`. The inserts run under the raw mark of the
 /// capture, so no hook sees them as record changes; they reach the subscribers with the commit.
 ///
 /// # Errors
 ///
 /// `storage` when an insert fails or a value does not convert to JSON text; `storage` with `audit_unrecordable` when a
 /// changed row of a registered collection cannot be read (`capture::audit_changes`).
-pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
+pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: CommitTools<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
     let mut rows = Vec::new();
     for (collection, entry) in feed.audit.iter() {
         for change in crate::capture::audit_changes(feed, commit.schema, collection)? {

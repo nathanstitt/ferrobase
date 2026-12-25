@@ -51,6 +51,12 @@ fn server_packages(app: &Path) -> Vec<(String, PathBuf, bool, bool)> {
 /// them: one entry module for each package, and the chunks that they share. A package can address its own collections
 /// and core's.
 pub async fn built_bundle(app: &Path) -> Bundle {
+    built_bundle_with_imports(app, &ferrobase_build::PackageImports::default()).await
+}
+
+/// As `built_bundle`, with the map `imports` of the imports between packages (a file of a package imports an entry of a
+/// required peer by its npm name).
+pub async fn built_bundle_with_imports(app: &Path, imports: &ferrobase_build::PackageImports) -> Bundle {
     let found = server_packages(app);
     let inputs: Vec<ferrobase_build::ServerPackageInput<'_>> = found
         .iter()
@@ -63,7 +69,8 @@ pub async fn built_bundle(app: &Path) -> Bundle {
             seed: seed.then_some("seed.ts"),
         })
         .collect();
-    let server = ferrobase_build::build_server_bundle_with_files(app, &inputs, "app").await.0.unwrap_or_else(|error| panic!("{error}"));
+    let server =
+        ferrobase_build::build_server_bundle_with_imports(app, &inputs, imports, "app").await.0.unwrap_or_else(|error| panic!("{error}"));
     let modules = server
         .modules
         .iter()

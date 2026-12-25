@@ -302,7 +302,7 @@ The timers run on the clock of the server. A timer that is still waiting when it
 - `--fetch-allow-cidr 10.0.0.0/8` opens a range. Give the flag again for each range. A text that is not a CIDR refuses the start, and so does a range of 0 bits (`0.0.0.0/0`, `::/0`). A range also opens the special addresses inside it (loopback, link-local, cloud metadata), and the start warns for that.
 - The client follows at most 20 redirects and checks each one. A redirect to another origin drops `Authorization`, `Cookie` and `Proxy-Authorization`. The client reads no proxy from the environment and keeps no cookies.
 - One call has at most 8 fetches in flight (`--fetch-calls`), and the process has at most 256 (`--fetch-connections`). The default `User-Agent` is `ferrobase`.
-- A fetch has no time limit of its own. It ends with its call (`--call-limit-ms`), or with its `AbortSignal`.
+- A fetch has no time limit of its own. It ends with its call, or with its `AbortSignal`. A call that waits for a fetch uses no CPU time. Thus the call ends at the wall backstop `--call-wall-limit-ms` (30 s by default), not at the CPU limit `--call-limit-ms`.
 
 ### Settings and secrets of a package
 
@@ -326,6 +326,19 @@ routes.get('/hello', async () => {
 - `kv.get`, `kv.set(key, value, { ttl, ifAbsent })`, `kv.delete` and `kv.list({ prefix, after, limit })` keep JSON values (at most 64 KiB) under keys of 1 to 512 bytes. In a hook or in `db.transaction`, a KV call is part of the transaction. A guard cannot use KV.
 - `kv.limit({ key, max, windowMs })` counts one hit on a fixed-window counter of the package, and gives `{ allowed, remaining, retryAfterMs }`. The first counted hit starts a window of `windowMs`. A hit counts only while the window has fewer than `max` hits. A refused hit does not count. A counted hit gives `remaining` = `max` minus the count and `retryAfterMs: 0`; a refused hit gives `remaining: 0` and the milliseconds to the end of the window (at least 1). `key` is 1 to 512 bytes of UTF-8, `max` a whole number from 1 to 1,000,000, `windowMs` a whole number from 1 ms to 30 days; a value out of its range is a `TypeError`. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it back: call an abuse limit outside `db.transaction`. The counters are not KV rows (`kv.list` does not show them). The trim deletes a counter whose window ended, and an uninstall of the package deletes its counters.
 - `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
+
+### `after` hooks: safe to run again
+
+The commit of a write stores one run for each `after` hook of each changed record. A run that throws, passes its limit or is cut by a stop runs again later, with the delays and the attempts of a job. Thus a run happens at least one time, and it can happen more than one time. The main README has the full rules ("`after` hooks are durable").
+
+- Make each `after` hook safe to run again. Its writes through `db` have write keys, so a write that committed is not done again.
+- For an effect outside the database (a mail, a `fetch`), use `run.id` as the key. The context has `run: { id: string; attempt: number }` (type `AfterRun`). `id` is the same at each attempt, and `attempt` is 1 for the first attempt.
+- `record` is the row at the commit. The runs have no order. When the hook needs the current row, read it with `db.get`.
+- A waiting run runs with the values that the current build captures, so a handler reads what it needs from the record and the context, not from captured values.
+- Register a given function once for each collection and operation. A loop that registers one arrow for several operations is fine. A second registration of the same function on the same collection and operation stops the load (`after_hook_duplicate`). The load finds a duplicate by its fingerprint. Thus two inline functions with the same source text in one module are also refused. The same text in two modules is not a duplicate. The fingerprint of an inline function holds the path of its module, so a move of the file ends the waiting runs of its hooks as gone (`after_hook_gone`).
+- An argument of `hooks.after` must be an inline function, a name of a function of the module, or an import. The import can be of the app, of a package (its bare entry or a subpath), or of npm. Else the build stops (`after_hook_function`).
+- Call `hooks.after(...)` on the `hooks` import of `ferrobase:server`. A call of another form (for example `const { after } = hooks`) has no fingerprint, and the load stops (`after_hook_fingerprint`).
+- The fingerprint of an npm import is the import source, the export name and the version. An update of the npm package ends the waiting runs of its hooks as gone (`after_hook_gone`).
 
 ### The DAV package: `dav.files`, `dav.calendars` and `dav.hooks`
 
@@ -434,10 +447,12 @@ import { startServer } from '@ferrobase/client/testing'
 const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
 await server.clock.advance(60_000) // moves the clock of jobs, cron, timers and auth
 await server.jobs.idle() // no schedule is due and no job runs
-await server.hooks.settled() // no `after` hook is queued or running
+const { afterFailed, afterAttemptsFailed } = await server.hooks.settled() // no `after` run is running or due
 const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
+
+`server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it: to reach a retry, move the clock with `server.clock.advance`. It gives `{ afterFailed, afterAttemptsFailed }` (type `HooksSettled`): the `after` runs that ended `failed`, and the failed attempts, since the start or the last reset. A run whose end the server could not store (a storage error) counts as failed too. A test can check that both are 0. When the after runner has stopped, the server answers 503 (`server_stopping`), and `settled()` throws.
 
 The options of `startServer` are `app` (required), `prebuilt`, `env`, `settings`, `throttles` and `binary`. `prebuilt` is a directory that `ferrobase build` made (`--prebuilt`): the server then builds nothing. Without `prebuilt`, the server builds the web app one time into a private temporary directory, and each reset uses that build. `env`, `settings` and `throttles` are below.
 

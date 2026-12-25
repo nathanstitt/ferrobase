@@ -64,11 +64,16 @@ impl Class {
 /// The function of a top-level call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TopTarget {
-    /// An `after` hook, by its index in the table of the generation of the place: an `after` run never leaves the
-    /// generation of its commit, so the index stays valid for each attempt.
+    /// An `after` hook, by the reference that its stored run holds (ruling 2 of g88): each attempt finds the hook in the
+    /// table of the generation of its own place (`Registrations::after_of`), or fails with `CallError::UnknownJob`. It
+    /// never runs a hook of another package, of another collection or operation, or of another kind.
     After {
-        /// The index of the registration.
-        index: usize,
+        /// The package, the ordinal and the fingerprint of the hook.
+        hook: ferrobase_data::HookRef,
+        /// The collection of the change.
+        collection: ferrobase_data::CollectionName,
+        /// The operation of the change.
+        operation: ferrobase_data::Operation,
     },
     /// A job function, by its package and its name: each attempt finds it in the table of the generation of its own place,
     /// so a job that a thread end moved to a new generation runs its own function there, or fails with
@@ -145,9 +150,19 @@ pub struct TopCall {
     pub input: String,
     /// Where the call comes from.
     pub origin: Origin,
-    /// The limit of the call, from its first attempt (when it first has a place). It covers each later attempt of the
-    /// call and each wait for a new place when a thread ended before it started the call.
+    /// The CPU limit of the call: the CPU time of its own turns on the shared thread (ruling 14 of g88). The load of
+    /// the call's new runtime is not in a turn, so this limit does not count it: the load limit (CPU, with its wall
+    /// backstop) and `wall_limit` bound it. A `stream` route and a seed count no CPU time (ruling 15): their limit is
+    /// `wall_limit` alone, and a constructor gives the two the same value. Each attempt of the call (`Place::attempt`)
+    /// gets the whole of this budget again: a call that moves to a new thread after its thread ended runs again from
+    /// its start, so the CPU time of the earlier attempt does not count. The wall backstop (`wall_limit`, from the first
+    /// attempt) still bounds the call, so the attempts together cannot run past it.
     pub limit: Duration,
+    /// The wall backstop of the call, from its first attempt (when it first has a place): `--call-wall-limit-ms` for a
+    /// call that uses `--call-limit-ms` (ruling 16 of g88), else [`call_backstop`] of `limit` (a listener call, a
+    /// registry call). It covers each later attempt of the call and each wait for a new place when a thread ended before it
+    /// started the call.
+    pub wall_limit: Duration,
     /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
     /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
     pub job: Option<String>,
@@ -159,6 +174,22 @@ pub struct TopCall {
     /// The connection of a listener call: its output, its identity and its frame (`listener.write`,
     /// `listener.authenticate`, `listener.frame`). `None` for each other call: then those requests are refused.
     pub listener: Option<Arc<crate::listener_call::ListenerCallSide>>,
+}
+
+/// The wall backstop of the call limit `limit` (`TopCall::wall_limit`): three limits. The one rule is in
+/// `ferrobase-data`, which the router reads too.
+pub use ferrobase_data::call_backstop;
+
+impl TopCall {
+    /// The CPU budget of an attempt of the call (`CallStart::cpu`): `limit`, except for a `stream` route and a seed,
+    /// which count wall time only (ruling 15 of g88).
+    fn cpu_limit(&self) -> Option<Duration> {
+        match &self.target {
+            TopTarget::Seed { .. } => None,
+            TopTarget::Route { entry } if entry.stream => None,
+            _ => Some(self.limit),
+        }
+    }
 }
 
 /// Why a top-level call failed.
@@ -1390,6 +1421,12 @@ fn never_after(from: Instant) -> Instant {
     from
 }
 
+/// The note of the requests of the calls (`Pool::wait_for_requests_for_tests`) that a held limit of a call records when a
+/// wake of the test (`wake_limits`) found it not past its end: a test waits for it to know that the wake did not end the
+/// call.
+#[cfg(feature = "test-support")]
+pub const LIMIT_HELD_AFTER_WAKE: &str = "limit_held_after_wake";
+
 /// Ends when the limit `limit` of a call has passed: wall time from the first poll, which `Place::run` makes at its
 /// first attempt. In a test that holds the limits, it ends at the next `end_limits` of the test, or at a wake of the
 /// test (`wake_limits`) when the pool's timer is past `end`.
@@ -1410,6 +1447,7 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
         if let Some(start) = start {
             // The event that the test waits for before it moves the timer: the end of this limit is set.
             shared.changes.bump();
+            let mut woken = false;
             loop {
                 let notified = threads.limits.notified();
                 let mut notified = std::pin::pin!(notified);
@@ -1417,7 +1455,12 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
                 if threads.state().tests.limits_ended > start || shared.timer.now() >= end {
                     return;
                 }
+                if woken {
+                    // The event that a test waits for to know that a wake did not end this limit.
+                    threads.note_for_tests(LIMIT_HELD_AFTER_WAKE, &shared.changes);
+                }
                 notified.await;
+                woken = true;
             }
         }
     }
@@ -1430,9 +1473,10 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
 impl Place {
     /// Runs one call and gives its result as JSON text. A call that left work behind gives its own result. At the limit
     /// of the call, or when this future is dropped before the end, the call is cut (also while it waits and runs no JS).
-    /// The limit runs from the first attempt (the start of `run`, on the clock of the pool's timer): it covers each
-    /// later attempt of the call and each wait for a new place after a thread that ended before it started the call.
-    /// The wait for the first place is not in the limit.
+    /// The CPU limit (`TopCall::limit`) counts in the engine. The wall backstop (`TopCall::wall_limit`) runs from the
+    /// first attempt (the start of `run`, on the clock of the pool's timer): it covers each later attempt of the call and
+    /// each wait for a new place after a thread that ended before it started the call. The wait for the first place is
+    /// not in the limit.
     ///
     /// # Errors
     ///
@@ -1443,8 +1487,8 @@ impl Place {
         let first = shared.timer.now();
         // A limit too long for an `Instant` is a limit that never comes. The one limit of the call runs from here; a
         // new place after a thread end does not start it again.
-        let deadline = first.checked_add(call.limit).unwrap_or_else(|| never_after(first));
-        let limit = call_limit(shared.clone(), call.limit, deadline);
+        let deadline = first.checked_add(call.wall_limit).unwrap_or_else(|| never_after(first));
+        let limit = call_limit(shared.clone(), call.wall_limit, deadline);
         let mut limit = std::pin::pin!(limit);
         loop {
             match self.attempt(&call, deadline, limit.as_mut()).await {
@@ -1462,12 +1506,10 @@ impl Place {
                             Waiting::count(&shared, &mut state, class, true)
                         }
                     };
-                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a), and a route
-                    // call on the generation whose table it matched (ruling 31), a registry entry on the generation of its
-                    // consumer call (ruling 7), and a listener call on the generation of its connection (spec 8.9); a job
-                    // goes to the current generation.
-                    let only = (class == Class::After || class.is_route() || class == Class::Registry || class == Class::Listener)
-                        .then_some(self.generation.number);
+                    // A route call stays on the generation whose table it matched (ruling 31), a registry entry on the
+                    // generation of its consumer call (ruling 7), and a listener call on the generation of its connection
+                    // (spec 8.9); a job and an `after` run go to the current generation (ruling 3 of g88).
+                    let only = (class.is_route() || class == Class::Registry || class == Class::Listener).then_some(self.generation.number);
                     // The new place holds the places of the same memory.
                     let memory = self.memory;
                     drop(self);
@@ -1493,7 +1535,16 @@ impl Place {
     async fn attempt(&self, call: &TopCall, deadline: Instant, mut limit: Pin<&mut impl Future<Output = ()>>) -> Attempt {
         let shared = &self.shared;
         let target = match &call.target {
-            TopTarget::After { index } => CallTarget::After { index: *index },
+            // The table of this place's generation: the hook of the reference there, or the call fails closed.
+            TopTarget::After { hook, collection, operation } => {
+                match self.generation.registrations.after_of(&hook.package, collection, *operation, hook.ordinal, &hook.fingerprint) {
+                    Some(index) => CallTarget::After { index },
+                    None => {
+                        let name = format!("after {collection}:{}:{}", operation.as_str(), hook.ordinal);
+                        return Attempt::Ended(Err(CallError::UnknownJob(name)));
+                    }
+                }
+            }
             // The table of this place's generation, not the one of the first place of the call.
             TopTarget::Job { package, name } => match self.generation.registrations.job_of(package, name) {
                 Some(index) => CallTarget::Job { index },
@@ -1578,8 +1629,8 @@ impl Place {
             input: call.input.clone(),
             origin: call.origin.clone(),
             deadline,
-            // A call of a shared thread has no CPU budget: its limits are wall time (the call limit and the turn limit).
-            cpu: None,
+            // The CPU time of the call's own turns (ruling 14 of g88); the deadline is the wall backstop.
+            cpu: call.cpu_limit(),
             events: EventSink::Tokio(sender),
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),

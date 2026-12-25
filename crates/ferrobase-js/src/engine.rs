@@ -47,6 +47,10 @@ pub(crate) const LOAD_CALL: u64 = 0;
 /// time. It counts from the same point as the CPU limit, the start of the entry module of the first package.
 const LOAD_BACKSTOP_LIMITS: u32 = 2;
 
+/// The wall backstop of a turn on a shared thread, in turn limits (ruling 17 of g88): the turn limit counts the CPU time
+/// of the turn, and a turn that waits off the CPU ends at this many limits of wall time from its start.
+const TURN_BACKSTOP_LIMITS: u32 = 3;
+
 /// The wall backstop of a load under `limit`: `None` when it is too large for a `Duration` (a backstop that never
 /// comes; the CPU limit stays). Public for the tests whose watchdog must outlast the wait of the host for a load.
 #[must_use]
@@ -271,14 +275,24 @@ fn in_package(package: &PackageName, error: LoadError) -> LoadError {
     }
 }
 
-/// What a turn runs first.
+/// What a turn runs first. It holds no JS value: each JS value that Rust holds of a runtime is in the `State` of the
+/// runtime (the rule of the drop, step 1), never in a frame of the engine. A turn can end its call before its JS runs
+/// (a call past its end at the start of the turn); the end makes the write runtime again while the action is still in
+/// that frame, and a JS value in it would keep the runtime aside (G132).
 enum Action {
     /// Calls the function of the target with the input.
     Enter { target: CallTarget, input: String },
-    /// Resolves the promise of a request with its answer: the text, or for `native.requestBytes` (`pair`) the array
-    /// `[text, buffer]` with a new `ArrayBuffer` of `bytes`, or `null` for no bytes.
-    Resolve { resolve: Persistent<Function<'static>>, text: String, bytes: Option<::bytes::Bytes>, pair: bool },
+    /// Resolves the promise of the open request `request` of the call with its answer: the text, or for
+    /// `native.requestBytes` (`pair` of the request) the array `[text, buffer]` with a new `ArrayBuffer` of `bytes`, or
+    /// `null` for no bytes. The resolve function stays in the open requests of the `State` until the turn runs.
+    Resolve { request: u64, text: String, bytes: Option<::bytes::Bytes> },
 }
+
+/// A `Persistent` is not `Send` (no `parallel` feature of `rquickjs`, workspace Cargo.toml), so this fails to compile
+/// when an `Action` holds a JS value. With the `parallel` feature this guard checks nothing.
+const _: () = holds_no_js_value::<Action>();
+
+const fn holds_no_js_value<T: Send>() {}
 
 /// The answer of `native.requestBytes`: the array `[text, buffer]`. The buffer is a copy that counts against the memory
 /// limit of the runtime. `prop` defines the elements, so a setter that a script put on `Array.prototype` does not see
@@ -294,15 +308,16 @@ fn answer_pair<'js>(ctx: &Ctx<'js>, text: String, bytes: Option<::bytes::Bytes>)
     Ok(pair)
 }
 
-/// What a turn did.
+/// What a turn did. It holds no JS value (as `Action`): the promise of a call that `Action::Enter` starts goes to the
+/// `State` of the runtime.
 struct Ran {
-    /// The promise of the call, for `Action::Enter`.
-    promise: Option<Persistent<Promise<'static>>>,
     /// The end of the call when the first step threw an error that JS cannot catch.
     failed: Option<CallEnd>,
     /// The first error of a job of the turn.
     job_error: Option<CallEnd>,
 }
+
+const _: () = holds_no_js_value::<Ran>();
 
 /// The state of the promise of a call.
 enum Judged {
@@ -578,30 +593,35 @@ impl Unit {
     /// Runs `action`, then the job queue until it is empty or the interrupt fired. `idle()` returns at the first job
     /// that throws and leaves the later jobs (facts file, section 13.1, J9), so it is called again; the first job
     /// error is kept. After an interrupt no more JS runs: a job of the queue could run thousands of steps before its
-    /// first poll of the handler.
-    async fn run(&self, action: Action) -> Ran {
-        let (promise, failed) = self
+    /// first poll of the handler. The promise of a call that `Action::Enter` starts goes to the `State` (`set_promise`).
+    async fn run(&self, call: u64, action: Action) -> Ran {
+        let failed = self
             .context
             .with(|ctx| match action {
                 Action::Enter { target, input } => {
                     let Some(entry) = self.state.entry() else {
-                        return (None, Some(CallEnd::LoadFailed("the runtime has no entry function".to_string())));
+                        return Some(CallEnd::LoadFailed("the runtime has no entry function".to_string()));
                     };
                     let (kind, index) = target.parts();
                     let called = entry.restore(&ctx).and_then(|entry| entry.call::<_, Promise>((kind, index, input)));
                     match called {
-                        Ok(promise) => (Some(Persistent::save(&ctx, promise)), None),
-                        Err(error) => (None, Some(call_end_of_error(&ctx, error))),
+                        Ok(promise) => {
+                            self.state.set_promise(call, Persistent::save(&ctx, promise));
+                            None
+                        }
+                        Err(error) => Some(call_end_of_error(&ctx, error)),
                     }
                 }
-                Action::Resolve { resolve, text, bytes, pair } => {
+                Action::Resolve { request, text, bytes } => {
+                    // The engine takes the request out only here: until this turn runs, an end of the call drops it with the
+                    // other open requests of the call. `answer` checked that it is open, with no await before this turn,
+                    // so the `None` arm is never taken.
+                    let Open { resolve, reject, pair, .. } = self.state.take_request(call, request)?;
+                    drop(reject);
                     let called = resolve.restore(&ctx).and_then(|resolve| {
                         if pair { resolve.call::<_, ()>((answer_pair(&ctx, text, bytes)?,)) } else { resolve.call::<_, ()>((text,)) }
                     });
-                    match called {
-                        Ok(()) => (None, None),
-                        Err(error) => (None, Some(call_end_of_error(&ctx, error))),
-                    }
+                    called.err().map(|error| call_end_of_error(&ctx, error))
                 }
             })
             .await;
@@ -620,7 +640,7 @@ impl Unit {
         // A dropped job leaves the call waiting with no request open; it ran out of memory, so it ends `OutOfMemory`,
         // not `NeverEnds`.
         self.take_dropped_job().await;
-        Ran { promise, failed, job_error }
+        Ran { failed, job_error }
     }
 
     /// At the memory limit QuickJS can drop a promise job that it has no memory to queue (`JS_EnqueueJob` in a promise
@@ -640,11 +660,15 @@ impl Unit {
         }
     }
 
-    /// The state of the promise of a call, and its end when it settled.
-    async fn judge(&self, promise: &Persistent<Promise<'static>>) -> Judged {
+    /// The state of the promise of the call `call`, and its end when it settled. A call with no promise (its first
+    /// turn did not start its function) is pending.
+    async fn judge(&self, call: u64) -> Judged {
         self.context
             .with(|ctx| {
-                let promise = match promise.clone().restore(&ctx) {
+                let Some(promise) = self.state.promise(call) else {
+                    return Judged::Pending;
+                };
+                let promise = match promise.restore(&ctx) {
                     Ok(promise) => promise,
                     Err(error) => return Judged::Settled(call_end_of_error(&ctx, error)),
                 };
@@ -734,10 +758,11 @@ impl Unit {
 /// context, so the count is above 0 for that cause (facts file, section 13.1, J10); the drop frees those exceptions
 /// before the runtime. In both cases the count cannot tell a leftover value, so the engine itself must leave none.
 ///
-/// The invariant: the engine leaves no Rust-held JS value in a runtime at its drop (step 1 removes each one that it
-/// holds: the open requests, the entry function, the saved getters of `DataView.prototype`, the saved
-/// `Object.getOwnPropertyDescriptor` (`State::clear_values`), and the promise of each call). A value that is left beside a pending or
-/// a failed job is not seen, and the drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
+/// The invariant: the engine leaves no Rust-held JS value in a runtime at its drop. Each one is in the `State` of the
+/// runtime (the open requests, the promise of each call, the entry function, the getters of `DataView`, the saved
+/// `Object.getOwnPropertyDescriptor`), and step 1 removes each of them; no frame of the engine holds one across an end
+/// of a call (`Action` and `Ran` hold none). A value that is left beside a pending or a failed job is not seen, and the
+/// drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
     let Unit { runtime, context, state, ends: _, job_failed, memory: _, places } = unit;
     state.clear_values();
@@ -829,43 +854,77 @@ fn canonical(registration: &RawRegistration) -> String {
 /// A call that sent `Started`.
 struct Call {
     begun: Begun,
-    /// On a shared thread: the runtime of the call.
+    /// On a shared thread: the runtime of the call. The promise of the function of the call and its open requests are
+    /// in the `State` of its runtime.
     unit: Option<Unit>,
-    /// The promise of the function of the call.
-    promise: Option<Persistent<Promise<'static>>>,
     /// The log budget of the call, when it is a top-level call.
     budget: Budget,
     /// The first error of a job of the call.
     job_error: Option<CallEnd>,
-    /// Where the CPU time of the call counts from: the clocks at its first turn, after a reload of the runtime (ruling
-    /// 12 of the plan of hook limits that count CPU time). `None` before its first turn, and on a shared thread.
+    /// Where the CPU time of the call counts from (ruling 12 of the plan of hook limits that count CPU time, ruling 14
+    /// of g88). `None` before its first turn, and for a call with no CPU budget on a shared thread.
     meter: Option<Meter>,
     /// The charges of the answers to the requests of the call and of its nested calls (ruling 2).
     charged: Duration,
 }
 
-/// The clocks of the timer of a write thread at the first turn of a call: its thread CPU clock (`None`: it could not be
-/// read, and the call counts wall time) and the clock of the ends.
+/// The clocks of the timer of a runtime thread at one point: its thread CPU clock (`None`: it could not be read, and
+/// the time from this point counts wall time) and the clock of the ends.
 #[derive(Debug, Clone, Copy)]
-struct Meter {
+struct Clocks {
     cpu: Option<Duration>,
     wall: Instant,
 }
 
+/// The CPU time of a call. On a write runtime it counts from the clocks at the first turn of the call: the runtime runs
+/// one top-level call at a time, so the CPU time of the thread since then is that of the call and of its nested calls.
+/// On a shared thread the calls take turns, so it is the sum of the CPU time of the call's own turns (ruling 14 of
+/// g88): `spent` holds the turns that ended, and `from` the clocks at the start of the turn that runs (`None` between
+/// two turns of the call).
+#[derive(Debug, Clone, Copy)]
+struct Meter {
+    spent: Duration,
+    from: Option<Clocks>,
+}
+
+impl Meter {
+    /// The meter at the start of a turn at `clocks`: on a write runtime (`summed` false) a meter that exists stays as
+    /// it is, so it counts from the first turn; on a shared thread the turn adds to the turns that ended.
+    fn at_turn(meter: Option<Meter>, clocks: Clocks, summed: bool) -> Meter {
+        match meter {
+            Some(meter) if !summed => meter,
+            meter => Meter { spent: meter.map_or(Duration::ZERO, |meter| meter.spent), from: Some(clocks) },
+        }
+    }
+
+    /// The CPU time at the thread CPU clock `read` and the clock of the ends `now`: the turns that ended, and the time
+    /// since `from`. A failed read counts the wall time since `from` (fail closed).
+    fn ran(self, read: Option<Duration>, now: Instant) -> Duration {
+        let running = match (self.from, read) {
+            (None, _) => Duration::ZERO,
+            (Some(Clocks { cpu: Some(start), .. }), Some(read)) => read.saturating_sub(start),
+            (Some(Clocks { wall, .. }), _) => now.saturating_duration_since(wall),
+        };
+        self.spent.saturating_add(running)
+    }
+
+    /// The meter at the end of a turn on a shared thread, at `read` and `now` (as for `ran`): the time between two
+    /// turns of the call is the time of other calls, and does not count.
+    fn after_turn(self, read: Option<Duration>, now: Instant) -> Meter {
+        Meter { spent: self.ran(read, now), from: None }
+    }
+}
+
 impl Call {
     fn new(begun: Begun) -> Call {
-        Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None, meter: None, charged: Duration::ZERO }
+        Call { begun, unit: None, budget: Budget::default(), job_error: None, meter: None, charged: Duration::ZERO }
     }
 
     /// The CPU time of the runtime thread that the call used, with the thread CPU clock `read` and the clock of the ends
-    /// `now` of now: since its first turn (its turns and the turns of its nested calls). A failed read counts the wall
-    /// time since the first turn (fail closed). The value of `CallEvent::Used`.
+    /// `now` of now ([`Meter`]): on a write runtime its turns and the turns of its nested calls since its first turn; on
+    /// a shared thread its own turns. A failed read counts wall time (fail closed). The value of `CallEvent::Used`.
     fn ran(&self, read: Option<Duration>, now: Instant) -> Duration {
-        match (self.meter, read) {
-            (None, _) => Duration::ZERO,
-            (Some(Meter { cpu: Some(start), .. }), Some(read)) => read.saturating_sub(start),
-            (Some(Meter { wall, .. }), _) => now.saturating_duration_since(wall),
-        }
+        self.meter.map_or(Duration::ZERO, |meter| meter.ran(read, now))
     }
 
     /// The CPU time that the call used against its budget (`ran`), and the charges of the answers that reached it.
@@ -1309,6 +1368,13 @@ impl Engine {
         let flow = self.run_turn(id, action).await;
         // The turn has ended on each path of `run_turn`: `running()` names no call when a request reaches its caller.
         self.control.set_running(None);
+        // On a shared thread the CPU time of the call stops at the end of its turn (ruling 14 of g88).
+        if matches!(self.start.kind, RuntimeKind::Shared { .. })
+            && let Some(call) = self.calls.get_mut(&id)
+            && let Some(meter) = call.meter
+        {
+            call.meter = Some(meter.after_turn(self.start.timer.thread_cpu(), self.start.timer.now()));
+        }
         for (call, request, text, bytes, package) in self.control.take_outbox() {
             let open = self.calls.contains_key(&call) && self.unit_of(call).is_some_and(|unit| unit.state.has_request(call, request));
             // The requests of a call that went over its memory limit are dropped (final review of 3a, item 3).
@@ -1341,20 +1407,22 @@ impl Engine {
         let budget = self.calls.get(&top).map_or_default(|call| call.budget);
         // The turn limit of the call (a seed call's own, ruling 46) replaces the one of the thread.
         let call_turn_limit = self.calls.get(&top).and_then(|call| call.begun.turn_limit);
-        let turn_end = match self.start.kind {
-            RuntimeKind::Shared { turn_limit, .. } => self.start.timer.now().checked_add(call_turn_limit.unwrap_or(turn_limit)),
+        let turn_limit = match self.start.kind {
+            RuntimeKind::Shared { turn_limit, .. } => Some(call_turn_limit.unwrap_or(turn_limit)),
             RuntimeKind::Write => None,
         };
-        // A write runtime counts the CPU time of its turns and checks the ends at the edges of each turn (ruling 8), so
-        // that a call that only makes requests ends too.
-        let counted = self.start.kind == RuntimeKind::Write;
+        let shared = turn_limit.is_some();
+        // A write runtime, and a call with a CPU budget on a shared thread (ruling 14 of g88), counts the CPU time of
+        // its turns and checks the ends at the edges of each turn (ruling 8), so that a call that only makes requests
+        // ends too.
+        let counted = !shared || self.calls.get(&top).is_some_and(|call| call.begun.cpu.is_some());
         let timer = self.start.timer.clone();
-        let (turn_wall, turn_cpu) = if counted { (timer.now(), timer.thread_cpu()) } else { (deadline, None) };
-        if counted
-            && let Some(call) = self.calls.get_mut(&id)
-            && call.meter.is_none()
-        {
-            call.meter = Some(Meter { cpu: turn_cpu, wall: turn_wall });
+        let (turn_wall, turn_cpu) = (timer.now(), timer.thread_cpu());
+        // The turn limit of a shared thread counts the CPU time of the turn, with a wall backstop of three turn limits
+        // from the start of the turn (ruling 17 of g88).
+        let turn_end = turn_limit.and_then(|limit| turn_wall.checked_add(limit.saturating_mul(TURN_BACKSTOP_LIMITS)));
+        if counted && let Some(call) = self.calls.get_mut(&id) {
+            call.meter = Some(Meter::at_turn(call.meter, Clocks { cpu: turn_cpu, wall: turn_wall }, shared));
         }
         let rest = self.calls.get(&top).and_then(|call| call.rest(turn_cpu, turn_wall));
         if counted && let Some(of) = past_end(rest, deadline, turn_wall) {
@@ -1364,22 +1432,23 @@ impl Engine {
             return Flow::Go;
         };
         unit.arm(Some(deadline), turn_end, None, false);
-        unit.arm_cpu(rest.filter(|_| counted).map(|rest| CpuEnd::after(rest, turn_cpu, turn_wall, Fired::Cpu)));
+        // The one end on the CPU clock is the first of the rest of the call's budget and of the turn limit: they count
+        // from the same point.
+        let call_cpu = rest.filter(|_| counted).map(|rest| (rest, Fired::Cpu));
+        let first_cpu = [call_cpu, turn_limit.map(|limit| (limit, Fired::Turn))].into_iter().flatten().min_by_key(|(rest, _)| *rest);
+        unit.arm_cpu(first_cpu.map(|(rest, fires)| CpuEnd::after(rest, turn_cpu, turn_wall, fires)));
         unit.state.call.set(Some(id));
         unit.state.budget.set(budget);
         let package = self.calls.get(&id).and_then(|call| unit.state.packages.borrow().get(call.begun.target.parts().1).cloned());
         *unit.state.call_package.borrow_mut() = package;
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
         self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
-        let ran = unit.run(action).await;
+        let ran = unit.run(id, action).await;
         let stopped = unit.fired();
-        if let Some(call) = self.calls.get_mut(&id) {
-            if ran.promise.is_some() {
-                call.promise = ran.promise;
-            }
-            if call.job_error.is_none() {
-                call.job_error = ran.job_error;
-            }
+        if let Some(call) = self.calls.get_mut(&id)
+            && call.job_error.is_none()
+        {
+            call.job_error = ran.job_error;
         }
         let mut ids: Vec<u64> = match self.start.kind {
             RuntimeKind::Write => self.calls.keys().copied().collect(),
@@ -1448,10 +1517,7 @@ impl Engine {
         // A call that awaits a request of any kind is not `NeverEnds`; only work in flight (not a timer) makes it `Floating`.
         let open = unit.state.has_requests(id);
         let work = unit.state.has_work_in_flight(id);
-        let judged = match &call.promise {
-            Some(promise) => unit.judge(promise).await,
-            None => Judged::Pending,
-        };
+        let judged = unit.judge(id).await;
         let floating = |end: CallEnd| if work { CallEnd::Floating(Box::new(end)) } else { end };
         let end = match (call.job_error.clone(), judged) {
             (Some(error), Judged::Pending) => Some(error),
@@ -1500,18 +1566,17 @@ impl Engine {
         }
     }
 
-    /// Ends the call `id` with `end`: its open requests are dropped, so no JS of it runs again; its runtime goes
-    /// through the rule of the drop (or to the idle list after a clean end); a write runtime is made again when the
-    /// end needs it and the runtime has no other call. Then `Ended` goes to the caller.
+    /// Ends the call `id` with `end`: its promise and its open requests are dropped (`State::drop_call`), so no JS of it
+    /// runs again and Rust holds no JS value of it; its runtime goes through the rule of the drop (or to the idle list
+    /// after a clean end); a write runtime is made again when the end needs it and the runtime has no other call. Then
+    /// `Ended` goes to the caller.
     async fn finish_one(&mut self, id: u64, end: CallEnd) -> Flow {
         let Some(mut call) = self.calls.remove(&id) else {
             return Flow::Go;
         };
         self.control.forget_answers(id);
-        let promise = call.promise.take();
-        drop(promise);
         if let Some(unit) = call.unit.as_ref().or(self.write.as_ref()) {
-            unit.state.drop_requests(id);
+            unit.state.drop_call(id);
         }
         if matches!(end, CallEnd::Floating(_)) {
             tracing::warn!(call = id, "floating_promise: the call ended and left work behind; that work is cancelled");
@@ -1613,11 +1678,10 @@ impl Engine {
         let Some(unit) = self.unit_of(id).filter(|_| self.calls.contains_key(&id)) else {
             return Flow::Go;
         };
-        let Some(Open { resolve, reject, pair, .. }) = unit.state.take_request(id, request) else {
+        if !unit.state.has_request(id, request) {
             return Flow::Go;
-        };
-        drop(reject);
-        self.turn(id, Action::Resolve { resolve, text, bytes, pair }).await
+        }
+        self.turn(id, Action::Resolve { request, text, bytes }).await
     }
 
     /// A cut: a call that waits for its start ends with no `Started`; a call that started ends at once.
@@ -1636,12 +1700,11 @@ impl Engine {
     pub(crate) async fn stop(mut self) {
         let mut units = Vec::new();
         for (id, mut call) in std::mem::take(&mut self.calls) {
-            drop(call.promise.take());
             if let Some(unit) = call.unit.take() {
-                unit.state.drop_requests(id);
+                unit.state.drop_call(id);
                 units.push(unit);
             } else if let Some(unit) = &self.write {
-                unit.state.drop_requests(id);
+                unit.state.drop_call(id);
             }
             self.control.forget(id);
         }
@@ -1672,16 +1735,18 @@ impl Engine {
     }
 }
 
-/// The end of a call on a write runtime that is past at `now` (on the clock of the ends), at an edge of a turn: the CPU
-/// budget when its `rest` is used up, else the deadline of the chain.
-fn past_end(rest: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutOf> {
-    if rest.is_some_and(|rest| rest.is_zero()) {
-        return Some(TimeoutOf::Cpu);
+/// The end of a counted call (on a write runtime, or with a CPU budget on a shared thread) that is past at `now` (on the
+/// clock of the ends), at an edge of a turn: the deadline of the chain when it is past, else the CPU budget when its
+/// `rest` is used up. A call past the two ends names the deadline (`call`), as the interrupt handler does, so a zero
+/// limit has one reason (fix round 1 of Task 4 of g88).
+pub(crate) fn past_end(rest: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutOf> {
+    if deadline <= now {
+        return Some(TimeoutOf::Call);
     }
-    (deadline <= now).then_some(TimeoutOf::Call)
+    rest.is_some_and(|rest| rest.is_zero()).then_some(TimeoutOf::Cpu)
 }
 
-/// The end of a call on a write runtime that is past at the end of a turn (`past_end`), only for a call with a CPU
+/// The end of a counted call that is past at the end of a turn (`past_end`), only for a call with a CPU
 /// budget (`rest` is `Some`) whose turn did not end it already (`ended`: an interrupt fired, or the first step failed
 /// with an error that JS cannot catch; that end is the call's). A call with no budget (the data step of a migration)
 /// ends at its deadline in the interrupt handler only, as before the hook limits counted CPU time.
@@ -1785,6 +1850,14 @@ mod turn_end_tests {
         assert_eq!(past_end_of_turn(Some(Duration::ZERO), now + hour, now, false), Some(TimeoutOf::Cpu));
     }
 
+    /// Fix round 1 of Task 4 of g88: a call past its deadline and its CPU budget ends `call`, the reason of the
+    /// interrupt handler, so a zero limit has one reason.
+    #[test]
+    fn a_call_past_its_deadline_and_its_cpu_budget_ends_call() {
+        let now = Instant::now();
+        assert_eq!(past_end_of_turn(Some(Duration::ZERO), now, now, false), Some(TimeoutOf::Call));
+    }
+
     /// Final review item 4: a call with no CPU budget (the data step of a migration) gets no check at the end of a turn.
     #[test]
     fn a_call_with_no_cpu_budget_gets_no_check_at_the_end_of_a_turn() {
@@ -1829,5 +1902,125 @@ mod load_meter_tests {
         assert!(!meter.past(&timer));
         *timer.wall.lock().unwrap() = limit;
         assert!(meter.past(&timer));
+    }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use ferrobase_data::HookTimer;
+
+    use super::{Clocks, Meter};
+
+    /// A clock whose wall time and thread CPU time the test moves; with `cpu` false its CPU clock cannot be read.
+    struct Fake {
+        base: Instant,
+        clocks: Mutex<(Duration, Duration)>,
+        cpu: bool,
+    }
+
+    impl Fake {
+        fn new(cpu: bool) -> Fake {
+            Fake { base: Instant::now(), clocks: Mutex::new((Duration::ZERO, Duration::ZERO)), cpu }
+        }
+
+        /// Time on the CPU: the wall clock and the CPU clock move.
+        fn run(&self, by: Duration) {
+            let mut clocks = self.clocks.lock().unwrap();
+            clocks.0 += by;
+            clocks.1 += by;
+        }
+
+        /// Time off the CPU: only the wall clock moves.
+        fn wait(&self, by: Duration) {
+            self.clocks.lock().unwrap().0 += by;
+        }
+
+        fn clocks(&self) -> Clocks {
+            Clocks { cpu: self.thread_cpu(), wall: self.now() }
+        }
+    }
+
+    impl HookTimer for Fake {
+        fn now(&self) -> Instant {
+            self.base + self.clocks.lock().unwrap().0
+        }
+
+        fn thread_cpu(&self) -> Option<Duration> {
+            self.cpu.then(|| self.clocks.lock().unwrap().1)
+        }
+    }
+
+    /// Starts a turn of `meter` on a shared thread.
+    fn turn(meter: Option<Meter>, timer: &Fake) -> Meter {
+        Meter::at_turn(meter, timer.clocks(), true)
+    }
+
+    /// Ends a turn of `meter` on a shared thread.
+    fn end(meter: Meter, timer: &Fake) -> Meter {
+        meter.after_turn(timer.thread_cpu(), timer.now())
+    }
+
+    /// Ruling 14 of g88: on a shared thread each call counts only the CPU time of its own turns. A runs 5 s and 1 s, B
+    /// 5 s and 1 s, interleaved: each used 6 s, though 11 s of thread CPU time passed from the first turn of A to its
+    /// end. Mutation: the meter counts from the first turn (as on a write runtime) → A used 11 s.
+    #[test]
+    fn two_interleaved_calls_each_count_only_their_own_turns() {
+        let timer = Fake::new(true);
+        let mut a = turn(None, &timer);
+        timer.run(Duration::from_secs(5));
+        a = end(a, &timer);
+        let mut b = turn(None, &timer);
+        timer.run(Duration::from_secs(5));
+        b = end(b, &timer);
+        a = turn(Some(a), &timer);
+        timer.run(Duration::from_secs(1));
+        assert_eq!(a.ran(timer.thread_cpu(), timer.now()), Duration::from_secs(6), "inside the turn");
+        a = end(a, &timer);
+        b = turn(Some(b), &timer);
+        timer.run(Duration::from_secs(1));
+        b = end(b, &timer);
+        // Time between the turns of a call does not count.
+        timer.run(Duration::from_secs(7));
+        assert_eq!(a.ran(timer.thread_cpu(), timer.now()), Duration::from_secs(6));
+        assert_eq!(b.ran(timer.thread_cpu(), timer.now()), Duration::from_secs(6));
+    }
+
+    /// A turn that waits off the CPU adds no CPU time.
+    #[test]
+    fn a_turn_that_waits_off_the_cpu_adds_no_cpu_time() {
+        let timer = Fake::new(true);
+        let meter = turn(None, &timer);
+        timer.wait(Duration::from_secs(15));
+        timer.run(Duration::from_millis(1));
+        assert_eq!(end(meter, &timer).ran(timer.thread_cpu(), timer.now()), Duration::from_millis(1));
+    }
+
+    /// Ruling 14 of g88, C5: when the thread CPU clock cannot be read, each turn counts its wall time (fail closed), and
+    /// the time between two turns still does not count.
+    #[test]
+    fn an_unreadable_cpu_clock_counts_wall_time() {
+        let timer = Fake::new(false);
+        let mut meter = turn(None, &timer);
+        timer.wait(Duration::from_secs(2));
+        meter = end(meter, &timer);
+        timer.wait(Duration::from_secs(10));
+        meter = turn(Some(meter), &timer);
+        timer.wait(Duration::from_secs(3));
+        assert_eq!(meter.ran(timer.thread_cpu(), timer.now()), Duration::from_secs(5));
+    }
+
+    /// On a write runtime the meter keeps the clocks of the first turn: it counts the thread CPU time since then (the
+    /// turns of the call and of its nested calls).
+    #[test]
+    fn a_write_runtime_counts_from_the_first_turn() {
+        let timer = Fake::new(true);
+        let meter = Meter::at_turn(None, timer.clocks(), false);
+        timer.run(Duration::from_secs(2));
+        let meter = Meter::at_turn(Some(meter), timer.clocks(), false);
+        timer.run(Duration::from_secs(3));
+        assert_eq!(meter.ran(timer.thread_cpu(), timer.now()), Duration::from_secs(5));
     }
 }

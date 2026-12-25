@@ -81,8 +81,12 @@ export interface TestServer {
         idle(): Promise<void>
     }
     readonly hooks: {
-        /** Resolves when no `after` hook is queued or running. */
-        settled(): Promise<void>
+        /**
+         * Resolves when no `after` run is running or due. A run that waits for a later retry does not hold it. The counts are
+         * since the start or the last reset: `afterFailed`, the runs that failed at their last attempt, and `afterAttemptsFailed`, all the
+         * failed attempts (the last attempts included).
+         */
+        settled(): Promise<HooksSettled>
     }
     readonly clock: {
         /**
@@ -523,6 +527,21 @@ function signedIn(url: string, path: string, answer: unknown, trustProxy: boolea
     }
 }
 
+/** The answer of `server.hooks.settled()`: the failed `after` runs and the failed attempts since the start or the last reset. */
+export interface HooksSettled {
+    afterFailed: number
+    afterAttemptsFailed: number
+}
+
+/** The counts of an answer of `/_test/settled`; any other answer is an error. */
+function hooksSettled(answer: unknown): HooksSettled {
+    if (typeof answer === 'object' && answer !== null && 'afterFailed' in answer && 'afterAttemptsFailed' in answer) {
+        const { afterFailed, afterAttemptsFailed } = answer
+        if (typeof afterFailed === 'number' && typeof afterAttemptsFailed === 'number') return { afterFailed, afterAttemptsFailed }
+    }
+    throw new Error(`/_test/settled answered ${JSON.stringify(answer)}`)
+}
+
 /**
  * The session of `answer` on the server at `url` (`TestServer.adopt`). An answer of another shape throws `TypeError`,
  * which names the field and never the value (the answer holds live tokens).
@@ -817,7 +836,7 @@ export async function startServer(options: {
         },
         hooks: {
             async settled() {
-                await control(target, '/_test/settled', {})
+                return hooksSettled(await control(target, '/_test/settled', {}))
             },
         },
         clock: {
