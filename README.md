@@ -1607,8 +1607,16 @@ An app screen can call operator functions as a signed-in user. A script can call
 | `GET packages/<name>/grants` | `grants` or `packages` | The answer of `ferrobase package grants <name> --json` |
 | `GET backups?from=target\|pre-migration` | `backups` | `{sets: [{id, kind, at, bytes, blobs}]}`; `target` is the default |
 | `GET mfa` | `mfa` | `{requireMfa}` |
+| `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, appliesAt}]}`, in key order; see "Settings" |
 
-- **Reads.** A read needs no step-up, and no answer holds a secret. `build` is the identity of the build of the server code, and `server.version` is the version of the binary. `before` takes an operation id, and `next` is the `before` of the next page, or `null`. A server that does not have a read answers 503 `unavailable_here`. `dev` does not give the backup reads.
+- **Reads.** A read needs no step-up, and no answer holds a secret. `build` is the identity of the build of the server code, and `server.version` is the version of the binary. `before` takes an operation id, and `next` is the `before` of the next page, or `null`. A server that does not have a read answers 503 `unavailable_here`. `dev` does not give the backup reads or the settings read.
+- **Settings.** `GET settings` gives the settings that the start of the server used, with the secrets of the server.
+  - The first part of a key is its section. For `pkg.<name>.<key>`, the section is `pkg.<name>`.
+  - A key is in the answer when the user holds `settings:<section>`. A secret needs `secrets:<section>`.
+  - `value` of a secret is `null`. `set` is true when a source other than the default gives a value.
+  - `source` is `flag`, `supervisor`, `env`, `dotenv`, `file`, `packageJson`, `database` or `default`.
+  - `supervisor` is a value of the plan of a router or of the supervisor of a shard.
+  - `writable` is `false` for each key. `appliesAt` is `restart`, or `now` for a secret that needs no restart.
 
 - **Groups.** A route needs an operator group (see "Operator groups" in "Auth"). A superuser holds each group. Each request reads the groups again from the users row, so a change of role applies at once.
 - **The checks.** Each request runs these checks in this order. The server reads no body byte before checks 1 to 6 pass. A route whose body names a group checks that group after the body.
@@ -1630,7 +1638,7 @@ An app screen can call operator functions as a signed-in user. A script can call
 
   A stale session proof is `reauth_required` with no `reason`.
 - **Events.** A new grant, each use and each revoke write the auth events `operator.grant.created`, `operator.grant.used` and `operator.grant.revoked`. They have no secret. A `forbidden` of `POST grants` writes `operator.grant.created` with the outcome `forbidden`. When it comes before the body, the row has no group. Each user has a bound on refused rows, as for failed sign-ins (`auth.throttle.accountFailures`). Past the bound, the newest row counts the rest.
-- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
+- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `settings.read`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
 
 #### Runs
 

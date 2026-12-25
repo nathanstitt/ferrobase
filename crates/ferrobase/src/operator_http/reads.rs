@@ -121,6 +121,6 @@ async fn op(auth: &Auth, actor: &Actor, name: &str, args: Value, request_id: &st
     })
 }
 
-fn unavailable() -> Refusal {
+pub(super) fn unavailable() -> Refusal {
     Box::new(refuse(503, "unavailable_here", "this server does not give this read"))
 }

@@ -15,6 +15,7 @@ mod access;
 mod grants;
 mod reads;
 mod runs;
+mod settings_read;
 #[cfg(feature = "test-support")]
 mod test_routes;
 
@@ -34,6 +35,7 @@ use ferrobase_auth::operator_grants::{GrantReason, OperatorRefusal, STEP_UP_HEAD
 use ferrobase_auth::{Auth, AuthError};
 use zeroize::Zeroizing;
 
+use crate::config_view::ConfigSnapshot;
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, PREFIX, REQUEST_ID, Refusal, error_code, finish_unread};
 use crate::routes_http::refuse;
@@ -57,13 +59,22 @@ pub struct OperatorService {
     max_waiting: usize,
     /// The data directory of the server; `None` in `dev`, which makes no pre-migration set.
     data: Option<PathBuf>,
+    /// What the start read of the settings; `None` in `dev`.
+    config: Option<Arc<ConfigSnapshot>>,
 }
 
 impl OperatorService {
     /// The service on the auth source `auth`.
     #[must_use]
     pub fn new(auth: AuthSource) -> OperatorService {
-        OperatorService { auth, board: RunBoard::new(), poll_wait: POLL_WAIT, max_waiting: MAX_WAITING_POLLS, data: None }
+        OperatorService { auth, board: RunBoard::new(), poll_wait: POLL_WAIT, max_waiting: MAX_WAITING_POLLS, data: None, config: None }
+    }
+
+    /// The service with the settings that the start of the server read.
+    #[must_use]
+    pub fn with_config(mut self, config: Arc<ConfigSnapshot>) -> OperatorService {
+        self.config = Some(config);
+        self
     }
 
     /// The service of the server on the data directory `data`.
@@ -117,6 +128,7 @@ pub(crate) fn routes() -> Router<Arc<DataApi>> {
         .route(&at("packages/{name}/grants"), get(packages_grants).fallback(other_method_get))
         .route(&at("backups"), get(backups_list).fallback(other_method_get))
         .route(&at("mfa"), get(mfa_read).fallback(other_method_get))
+        .route(&at("settings"), get(settings).fallback(other_method_get))
         .route(&at("{*rest}"), any(unknown));
     #[cfg(feature = "test-support")]
     let router = router.merge(test_routes::routes());
@@ -148,6 +160,8 @@ pub(crate) enum OpRoute {
     BackupsList,
     /// `GET mfa`.
     MfaRead,
+    /// `GET settings`.
+    SettingsRead,
     /// `POST _test/runs` and `POST _test/runs/{id}` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestRuns,
@@ -198,6 +212,7 @@ impl OpRoute {
             OpRoute::PackagesGrants => "packages.grants",
             OpRoute::BackupsList => "backups.list",
             OpRoute::MfaRead => "mfa.read",
+            OpRoute::SettingsRead => "settings.read",
             #[cfg(feature = "test-support")]
             OpRoute::TestRuns => "test.runs",
             #[cfg(feature = "test-support")]
@@ -218,6 +233,7 @@ impl OpRoute {
             OpRoute::PackagesGrants => need(true, GroupNeed::Families(&["grants", "packages"]), None),
             OpRoute::BackupsList => need(true, GroupNeed::Families(&["backups"]), None),
             OpRoute::MfaRead => need(true, GroupNeed::Families(&["mfa"]), None),
+            OpRoute::SettingsRead => need(true, GroupNeed::Families(&["settings", "secrets"]), None),
             OpRoute::GrantsRevoke => need(false, GroupNeed::None, None),
             OpRoute::GrantsCreate => need(false, GroupNeed::Any, Some("operator.grant.created")),
             #[cfg(feature = "test-support")]
@@ -280,6 +296,10 @@ async fn mfa_read(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInf
     serve(&api, OpRoute::MfaRead, peer, request).await
 }
 
+async fn settings(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::SettingsRead, peer, request).await
+}
+
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::Unknown, peer, request).await
 }
@@ -340,6 +360,7 @@ async fn answer(
         OpRoute::PackagesGrants => reads::package_grants(checked, &parts.uri, request_id).await,
         OpRoute::BackupsList => reads::backups(service, checked, &parts.uri, request_id).await,
         OpRoute::MfaRead => reads::mfa(checked, request_id).await,
+        OpRoute::SettingsRead => settings_read::settings(service, checked, request_id).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestRuns => test_routes::runs(api, service, checked, parts, body, request_id).await,
         #[cfg(feature = "test-support")]

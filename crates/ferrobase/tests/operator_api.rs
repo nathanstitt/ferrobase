@@ -20,7 +20,8 @@ use crate::remote_support::{RemoteApp, request};
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// Each operator route of this task (ruling 2), with a path that the route takes.
-const ROUTES: [(&str, &str); 14] = [
+const ROUTES: [(&str, &str); 15] = [
+    ("GET", "operator/settings"),
     ("GET", "operator/packages"),
     ("GET", "operator/packages/ops"),
     ("GET", "operator/packages/notes/grants"),
@@ -41,7 +42,8 @@ const ROUTES: [(&str, &str); 14] = [
 const GROUP_ROUTES: [(&str, &str); 2] = [("POST", "operator/grants"), ("POST", "operator/_test/change")];
 
 /// The fixed names of the routes of the log line (ruling 2).
-const ROUTE_NAMES: [&str; 15] = [
+const ROUTE_NAMES: [&str; 16] = [
+    "settings.read",
     "me",
     "grants.create",
     "grants.list",

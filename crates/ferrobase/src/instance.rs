@@ -316,6 +316,7 @@ impl Instance {
             listeners,
             js_listeners,
             calls,
+            config,
         } = crate::start(app_dir, data, port, source_maps, prebuilt, settings, parts).await?;
         let listener_port = listener.as_ref().map(tokio::net::TcpListener::local_addr).transpose()?.map(|address| address.port());
         // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
@@ -502,7 +503,10 @@ impl Instance {
             data_http::DataApi::new(data_backend, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone(), data_clock)
                 .with_files(file_service)
                 .with_operator(Arc::new(
-                    crate::operator_http::OperatorService::new(operator_auth).with_board(run_board).with_data_dir(data.to_path_buf()),
+                    crate::operator_http::OperatorService::new(operator_auth)
+                        .with_board(run_board)
+                        .with_data_dir(data.to_path_buf())
+                        .with_config(config),
                 )),
         ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
