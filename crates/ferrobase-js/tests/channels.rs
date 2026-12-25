@@ -904,6 +904,27 @@ fn a_publish_outside_a_transaction_is_delivered() {
     );
 }
 
+/// G115: `channels.publish` reads its data in one pass, so a getter runs once. A cycle with two paths back to itself is
+/// refused at once, with the error of data that is not JSON, and nothing goes out.
+#[test]
+fn a_publish_reads_its_data_once() {
+    let server = server(
+        "import { rpc } from 'ferrobase:server'
+channels.define('notes.room', { subscribe: 'signedIn' })
+rpc.define('notes.reads', async () => { let reads = 0; await channels.publish('notes.room', { get a() { reads += 1; return reads } }); return reads })
+rpc.define('notes.cycle', async () => {
+    const wide = {}; wide.x = wide; wide.y = wide
+    try { await channels.publish('notes.room', wide); return 'ok' } catch (error) { return `${error.name} ${error.message}` }
+})
+",
+    );
+    let recorder = Recorder::attach(&server);
+    assert_eq!(server.call("notes.reads", json!(null)), json!(1));
+    assert_eq!(recorder.seen(), vec![seen("notes.room", None, json!({ "a": 1 }))]);
+    assert_eq!(server.call("notes.cycle", json!(null)), json!("TypeError channels.publish: the data must be JSON"));
+    assert_eq!(recorder.seen().len(), 1, "the cycle went out");
+}
+
 /// T1 (B1): a publish inside `db.transaction` waits for the commit. While the callback waits on its gate, the service has
 /// nothing; after the commit it has both messages in their order, then the publish after the transaction.
 #[test]

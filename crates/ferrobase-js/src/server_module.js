@@ -487,8 +487,7 @@ function cronPayloadText(options) {
     const payload = options === undefined ? undefined : ownOption('cron.schedule', options, 'payload')
     if (payload === undefined) return 'null'
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-        JSONStringify(payload)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         const text = JSONStringify(plainValue(payload, 'payload'))
         if (typeof text === 'string') return text
     } catch {}
@@ -775,8 +774,7 @@ async function channelsPublish(P, channel, data) {
     if (typeof channel !== 'string') throw typeError(fn, 'the channel must be a string')
     let json
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict copy would recurse or pass.
-        JSONStringify(data)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         json = JSONStringify(plainValue(data, 'data'))
     } catch {
         throw typeError(fn, 'the data must be JSON')
@@ -901,8 +899,7 @@ async function enqueue(P, name, payload, options) {
     }
     let json
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-        JSONStringify(payload)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         json = JSONStringify(plainValue(payload, 'payload'))
     } catch {
         throw new FerrobaseError('invalid_row', 'the payload of a job must be JSON')
@@ -1414,8 +1411,7 @@ async function tokenSign(P, options) {
     let data = 'null'
     if (given !== undefined) {
         try {
-            // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-            JSONStringify(given)
+            // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
             data = JSONStringify(plainValue(given, 'data'))
         } catch {
             throw typeError(name, 'the data must be JSON')
@@ -1705,9 +1701,11 @@ function nullList() {
  * writer of `plainValue`: only JSON values, else `invalid_row`); with no field it is the copy of `ask`, which keeps the
  * result of `JSON.stringify` as it was: an `undefined`, a function or a symbol is left out of an object and is `null` in
  * an array, and a value of another kind (a `Date`, a `bigint`) is kept as it is. A value nested deeper than
- * `MAX_VALUE_DEPTH` (also a cycle) is `invalid_row`.
+ * `MAX_VALUE_DEPTH`, or that holds one of its own ancestors (a cycle), is `invalid_row`. `path` holds the ancestors at
+ * the indexes 0 to `depth - 1`: a cycle stops at its first repeat, so a cycle with many paths back cannot make the walk
+ * exponential before the depth bound.
  */
-function safeCopy(value, depth, field) {
+function safeCopy(value, depth, field, path = nullList()) {
     if (value === null) return null
     const type = typeof value
     if (type === 'string' || type === 'boolean') return value
@@ -1724,11 +1722,14 @@ function safeCopy(value, depth, field) {
         if (field !== null) throw invalidRow(field, 'is not a plain object or an array')
         return value
     }
-    if (depth > MAX_VALUE_DEPTH) throw invalidRow(field === null ? 'request' : field, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+    let refused = depth > MAX_VALUE_DEPTH
+    for (let i = 0; i < depth && !refused; i++) refused = path[i] === value
+    if (refused) throw invalidRow(field === null ? 'request' : field, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+    defineValue(path, depth, value)
     if (isArray) {
         const list = nullList()
         for (let i = 0; i < value.length; i++) {
-            const item = safeCopy(value[i], depth + 1, field)
+            const item = safeCopy(value[i], depth + 1, field, path)
             append(list, field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol') ? null : item)
         }
         return list
@@ -1737,7 +1738,7 @@ function safeCopy(value, depth, field) {
     const keys = ReflectOwnKeys(value)
     for (let i = 0; i < keys.length; i++) {
         if (typeof keys[i] !== 'string') continue
-        const item = safeCopy(value[keys[i]], depth + 1, field)
+        const item = safeCopy(value[keys[i]], depth + 1, field, path)
         if (field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol')) continue
         defineValue(object, keys[i], item)
     }

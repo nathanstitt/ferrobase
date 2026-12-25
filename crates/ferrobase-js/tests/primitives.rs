@@ -1725,6 +1725,27 @@ hooks.before('notes/notes', 'create', async ({ record }) => {
     assert!(server.job_rows().is_empty());
 }
 
+/// G115: `jobs.enqueue` reads its payload in one pass, so a getter runs once. A cycle with two paths back to itself is
+/// refused at once, with the code and the message of a payload that is not JSON.
+#[test]
+fn enqueue_reads_the_payload_once() {
+    let server = server(
+        "jobs.define('j', () => {})
+jobs.define('add', async () => { let reads = 0; const payload = { get a() { reads += 1; return 1 } }; await jobs.enqueue('j', payload); return reads })
+jobs.define('cycle', async () => {
+    const wide = {}; wide.x = wide; wide.y = wide
+    try { await jobs.enqueue('j', wide); return 'ok' } catch (error) { return `${error.code} ${error.message}` }
+})
+",
+    );
+    assert_eq!(server.run("add", "null"), Ok("1".to_string()));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, r#"{"a":1}"#);
+    assert_eq!(server.run("cycle", "null"), Ok(r#""invalid_row the payload of a job must be JSON""#.to_string()));
+    assert_eq!(server.job_rows().len(), 1, "the cycle wrote no row");
+}
+
 /// E7 (Review Focus 5): a `delay` that is negative, `NaN`, not finite, above 30 days or not a number is a `TypeError` that
 /// names `delay`; 0 and 30 days pass. A `key` of 0 or 256 bytes is a `TypeError` that names `key`.
 #[test]
