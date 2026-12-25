@@ -6158,7 +6158,7 @@ export const signIns = rpc.define('notes.signIns', async (args: { user: string }
 
 #### Stored `json` values
 
-A `json` value that the server reads from the database stays its stored text until code needs the value. Reads, replies and the sync feed send that text as it is. An update that does not name the field does not parse it, and does not check its depth and numbers again.
+A `json` value that the server reads from the database stays its stored text until code needs the value. Reads, replies and the sync feed send the JSON of the stored text in compact form (no whitespace between tokens; the number text and the key order stay). The stored text itself stays as it is, and a hook gets the exact stored text. An update that does not name the field does not parse it, and does not check its depth and numbers again.
 
 #### The commit sequence of a call
 
@@ -6827,6 +6827,8 @@ The offline queue's limits and constants (exported by `@ferrobase/client`; see "
 **Over the cap,** the whole transaction rolls back with `write_too_large`; the message has the count and the cap. HTTP gives 413. The sync socket gives the code, and the client does not send the write again. Server code gets a `FerrobaseError` that it can catch. A job that does not catch it fails. A write in a hook that is over the cap fails the whole transaction, also when the hook catches the error.
 
 **The worst case of one write** is the cap times the memory factor of its kind. Measured: a cascade delete of a client adds 1.01 times the stored bytes of heap; a delete in a job adds 1.7 to 2.4 times the stored bytes of process memory.
+
+**`after` hooks add memory that the cap does not count.** The cap skips the tables that start with `_`, and the payloads of the `after` runs are in `_jobs`: at most one payload for each hooked row and hook (for an update it holds the new and the old row). Measured for a delete with 20 MiB stored: 67 MB of added heap with an `after` hook (3.2 times the stored bytes), 43.5 MB with none (2.1 times).
 
 ### The memory limit of server code is not exact
 

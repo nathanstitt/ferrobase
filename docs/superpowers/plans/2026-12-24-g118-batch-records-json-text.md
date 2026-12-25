@@ -139,7 +139,7 @@
 | # | Ruling | Cost if wrong |
 |---|---|---|
 | R1 | A `StoredJson` is not re-checked for depth and numbers (TinyCld's exact request). An update of another field on a row whose stored json a raw write left too deep now passes. | A raw-SQL deep value stays readable and is sent; a client with a parser recursion limit below 64 could fail on it. Raw SQL is full-trust code. |
-| R2 | Feed, hooks and replies send the stored text as is. Stored texts from the record path are serde_json's compact form, so bytes are as today; a raw-SQL text with whitespace keeps it. | Byte-level differences only for raw-SQL texts; the JSON value is the same. |
+| R2 | Hooks get the stored text as is. The feed and replies send its JSON in compact form (R14); the stored text does not change. | Byte-level differences only for raw-SQL texts; the JSON value is the same. |
 | R3 | The audit `_truncated` count of a `StoredJson` is its text length, not the length of a re-serialized value. | Equal for record-path texts; a raw-SQL text with whitespace gives a larger number. |
 | R4 | The counting allocator is test-only state of one test binary; no production allocator change. | None in production. |
 | R5 | `records` is a required boolean of the `write` message (fail closed). | A third-party bundle built against an old `server_module.js` cannot exist: the module is embedded in the binary. |
