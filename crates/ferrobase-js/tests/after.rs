@@ -1332,14 +1332,14 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 }
 
 /// The bundle of the burst test: two empty `after` hooks of a create of a note, each with a mark at its first turn, a
-/// public route with a mark at its first turn, and a top-level gate `load` that holds the one load that takes it. The
-/// first load of each thread runs before the test makes the gate, so it throws there; so does each load after the one
-/// that took the gate.
+/// public route with a mark at its first turn and then a gate `route` that holds the thread, and a top-level gate `load`
+/// that holds the one load that takes it. The first load of each thread runs before the test makes the gate, so it
+/// throws there; so does each load after the one that took the gate.
 const BURST: &str = "import { hooks, routes } from 'ferrobase:server'
 try { __test.block('load') } catch {}
 hooks.after('notes/notes', 'create', async () => { __test.mark('after') })
 hooks.after('notes/notes', 'create', () => { __test.mark('after') })
-routes.get('/ping', () => { __test.mark('route'); return Response.json({ ok: true }) }, { public: true })
+routes.get('/ping', () => { __test.mark('route'); __test.block('route'); return Response.json({ ok: true }) }, { public: true })
 ";
 
 /// G105, ruling 5: the cargo form of the burst bar. The load of the first `after` run holds the one shared thread at
@@ -1347,7 +1347,9 @@ routes.get('/ping', () => { __test.mark('route'); return Response.json({ ok: tru
 /// stay due), and a public route takes its place: each begin waits in the mailbox of the thread. The test opens the
 /// gate. The route must start before the loads of the queued `after` runs (the route class goes first), and no run is
 /// lost, fails (a start past its deadline ends `timeout`) or abandons its thread. The timer is held: no limit comes, so
-/// the order and the counts alone decide.
+/// the order and the counts alone decide. The order is read from the thread: the task of each call records its own
+/// marks, so the marks of two calls can be in either order. The route holds the thread at its gate, and the loads that
+/// the thread made by then are those before the route and its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_starts_before_queued_after_loads_and_no_run_is_lost() {
     // 4 notes, two hooks each: 8 runs. 4 fill the cap of `after` runs, 4 wait as due rows.
@@ -1386,7 +1388,13 @@ async fn a_route_starts_before_queued_after_loads_and_no_run_is_lost() {
     let pool = server.pool.clone();
     let route = ferrobase_log::spawn_on(&tokio::runtime::Handle::current(), async move { pool.route(request, limits).await });
     support::wait_for_shared(&server.pool, |counts| counts.begun_calls == 5);
+    let route_gate = server.pool.shared_gate_for_tests(0, "route");
+    // A load counts before the bundle runs: the load of the first run, at its gate, is in this count.
+    let loads = server.pool.shared_loads_for_tests(0);
     load_gate.send(()).unwrap();
+    seen(&server.pool, "block:route");
+    let loads_to_route = server.pool.shared_loads_for_tests(0);
+    route_gate.send(()).unwrap();
     let answer = match tokio::time::timeout(HANG_GUARD, route).await {
         Ok(Ok(answer)) => answer,
         Ok(Err(error)) => panic!("the route task ended: {error}"),
@@ -1400,7 +1408,7 @@ async fn a_route_starts_before_queued_after_loads_and_no_run_is_lost() {
     };
     // One assertion of all the parts: a red shows each part that differs, not only the first.
     let outcome = (
-        marks.iter().take_while(|text| *text != "mark:route").count(),
+        loads_to_route,
         answer,
         server.pool.counts().abandoned,
         server.after.after_failures(),
@@ -1409,10 +1417,10 @@ async fn a_route_starts_before_queued_after_loads_and_no_run_is_lost() {
     );
     assert_eq!(
         outcome,
-        (1, (200, String::new()), 0, (0, 0), 0, 2 * NOTES),
-        "(after marks before the route, the route answer, abandoned threads, failed runs and attempts, after rows left, \
-         after marks): the route starts right after the run whose load held the thread, before the loads of the queued \
-         after runs, and each run starts and ends clean; marks {marks:?}; events {:?}",
+        (loads.map(|loads| loads + 1), (200, String::new()), 0, (0, 0), 0, 2 * NOTES),
+        "(loads of the thread when the route runs, the route answer, abandoned threads, failed runs and attempts, after \
+         rows left, after marks): the route starts right after the run whose load held the thread, before the loads of \
+         the queued after runs, and each run starts and ends clean; marks {marks:?}; events {:?}",
         server.events.all()
     );
 }

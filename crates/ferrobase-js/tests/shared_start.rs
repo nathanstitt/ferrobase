@@ -61,8 +61,9 @@ fn a_call_that_waited_past_its_limit_does_not_abandon_its_thread() {
     );
 }
 
-/// The bundle of the order tests: for each name `x`, the job `block-x` holds the thread at the gate `x` (a block holds
-/// the whole thread, so the order of the requests `block:x` is the order of the starts).
+/// The bundle of the order tests: for each name `x`, the job `block-x` holds the thread at the gate `x`. The task of each
+/// call records its own request `block:x`, so two records are in the order of the starts only when the test opens the
+/// gate of the first call after it saw that record: until then the call holds the whole thread.
 const BLOCKS: &str = "for (const name of ['a', 'j', 'r', 'l', 'r1', 'r2', 'r3']) {
     jobs.define(`block-${name}`, () => { __test.block(name); return 1 })
 }
@@ -156,7 +157,8 @@ fn a_started_job_is_not_cut_when_its_start_and_its_start_bound_are_ready_at_once
 fn a_low_call_still_starts_after_the_ahead_calls() {
     let runtime = tokio_runtime();
     let (pool, _timer) = support::pool_timed(BLOCKS, shared_settings(1, 8));
-    let gates: Vec<_> = ["a", "l", "r1", "r2", "r3"].iter().map(|name| pool.shared_gate_for_tests(0, name)).collect();
+    let names = ["a", "l", "r1", "r2", "r3"];
+    let gates: Vec<_> = names.iter().map(|name| pool.shared_gate_for_tests(0, name)).collect();
     let a = spawn_job(&runtime, &pool, "block-a", HOUR);
     seen(&pool, "block:a");
     let l = spawn_job(&runtime, &pool, "block-l", HOUR);
@@ -166,9 +168,14 @@ fn a_low_call_still_starts_after_the_ahead_calls() {
         routes.push(spawn_call(&runtime, &pool, &format!("block-{name}"), HOUR, Class::Route));
         wait_for_shared(&pool, move |counts| counts.begun_calls == begun);
     }
-    // Each gate is open before its block: the starts alone decide the order.
-    for gate in &gates {
-        gate.send(()).unwrap();
+    // Open the gate of the call that holds the thread, one call at a time: the records are then in the order of the
+    // starts.
+    gates[0].send(()).unwrap();
+    for started in 2..=names.len() {
+        pool.wait_for_requests_containing_for_tests("block:", started);
+        let holder = blocks_of(&pool).swap_remove(started - 1);
+        let at = names.iter().position(|name| holder == format!("block:{name}")).unwrap();
+        gates[at].send(()).unwrap();
     }
     assert_eq!(job_result(&a, "A"), Ok("1".to_string()));
     assert_eq!(job_result(&l, "L"), Ok("1".to_string()));
