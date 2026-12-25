@@ -437,7 +437,7 @@ Task 3 (docs) adds: the `record` option, `written_not_sent` with `seq`, the rout
 
 Starts only after the rawvalue-guard PR merges into main. `raw_value` stays on in the product (swc_sourcemap asks for it unconditionally); R14 stays (we do not add the feature), and no code relies on it being off.
 
-- [ ] **Step 1:** merge origin/main into the branch (one merge commit, both sides kept).
+- [ ] **Step 1:** merge origin/main into the branch (one merge commit, both sides kept). After G123 (#164) is in main: its `value_problem` check expects `Value::Text` for json text. Make it see a `Value::StoredJson` as that text (match both variants), and add a test with a StoredJson value that shows the check still fires (red first if the types differ).
 - [ ] **Step 2: Write the tests (red first):** one per stored-json read path that the scan serves (`Value::from_stored` for a `json` field; the capture conversion `capture::convert_row`; `read_row` of the write path): a stored object whose first key is `$serde_json::private::Number` or `$serde_json::private::RawValue` gives the storage error of the untrusted_json refusal (from_stored `Err(StoredValueError::Json(_))`-equivalent; `read_row` a `storage` WriteError; `to_changes` an unreadable row).
 - [ ] **Step 3:** move the `Checked` scan and the R15/R25 fallbacks to the untrusted_json API (the token keys are refused there, so the fallbacks go). Keep the no-value scan and B2.
 - [ ] **Step 3b (RV12):** the guard crate is `ferrobase-json` (from_str/from_slice/from_reader/from_value, check_text/check_value). Move database.rs `job_answers_hold` onto it, with a red test, and remove its allowlist entry in tools/check-json-boundary.sh; that script must pass.
