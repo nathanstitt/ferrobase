@@ -378,15 +378,19 @@ fn load_auth_settings(layers: Layers, registry: &Registry) -> anyhow::Result<(Au
 }
 
 /// As [`load_auth_settings`], and it reads the layers: for a command that may have no app directory (`ferrobase auth`
-/// with no `--app`): then no `package.json` is read.
+/// with no `--app`): then no `package.json` is read. The third value is `writes.maxChangeBytes`: the direct path writes,
+/// and its transactions have the cap that the server has.
 pub(crate) fn load_auth_settings_of(
     app: Option<&Path>,
     data: &Path,
     prebuilt: Option<&Path>,
     start: &AuthStart,
     registry: &Registry,
-) -> anyhow::Result<(AuthSettings, EnvValues)> {
-    load_auth_settings(serve_settings::layers(data, app, prebuilt, start)?, registry)
+) -> anyhow::Result<(AuthSettings, EnvValues, u64)> {
+    let layers = serve_settings::layers(data, app, prebuilt, start)?;
+    let cap = serve_settings::server_code_of(ServerCodeFlags::default(), &layers, registry)?.max_change_bytes;
+    let (settings, env) = load_auth_settings(layers, registry)?;
+    Ok((settings, env, cap))
 }
 
 /// [`secure_data_dir_as`] for the effective user of this process. `serve`, `dev` and the direct path of `ferrobase
