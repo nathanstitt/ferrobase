@@ -850,7 +850,8 @@ struct Shared {
 /// hub.
 fn api_backend_of(backend: &Backend) -> crate::data_http::ApiBackend {
     let code: Arc<dyn ferrobase_data::ServerCode> = backend.pool.clone();
-    crate::data_http::ApiBackend { database: backend.database.clone(), code, calls: backend.calls.clone() }
+    let build = backend.pool.current_build();
+    crate::data_http::ApiBackend { database: backend.database.clone(), code, calls: backend.calls.clone(), build }
 }
 
 /// The routes of the Rust packages in `rust` at each call.

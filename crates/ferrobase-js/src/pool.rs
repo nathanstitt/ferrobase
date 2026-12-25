@@ -1048,6 +1048,12 @@ impl Pool {
         self.shared.current().bundle.clone()
     }
 
+    /// The build identity of the current generation.
+    #[must_use]
+    pub fn current_build(&self) -> ferrobase_data::BuildIdentity {
+        self.shared.current().bundle.build.clone()
+    }
+
     /// Resolves when no `after` run is queued or running.
     pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
         self.shared.after.settled()

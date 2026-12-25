@@ -155,7 +155,7 @@ An API token has the scopes that it was made with: `read`, `write` and `admin` (
 | v1 `POST call/<name>` of a `read` function; of a `write` function | `read`; `read` and `write` |
 | v1 `POST files` (the receipt of the upload) | `write` |
 | v1 `GET files/<id>` | `read` |
-| v1 `operator/*` reads (`GET operator/me`, `GET operator/grants`, `GET operator/runs`; see "Operator functions for an app") | `read` and `admin` |
+| v1 `operator/*` reads (each `GET` below `operator/`; see "Operator functions for an app") | `read` and `admin` |
 | v1 `DELETE operator/grants/<id>` (`204`) | `admin` |
 | v1 `POST operator/grants` | a session only (an API token gets `not_allowed`) |
 | Each other route of `/api/auth` | an API token is refused (`not_allowed`) |
@@ -1578,7 +1578,7 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 | 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call), `upload_cut` (`POST files`: the body ended before its end) |
 | 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call or a `POST files` whose caller ended while it ran; the upload keeps no file) |
 | 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session, and each operator route from an impersonation session), `forbidden` (an operator route: the user lacks the group, or a token of a user who is not a superuser now), `reauth_required` (an operator change with no valid step-up; with `reason` when a grant, or the lack of one, caused it) |
-| 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function` |
+| 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function`, `package_not_installed` (`GET operator/packages/<name>/grants`) |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
 | 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
@@ -1586,7 +1586,7 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 | 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow`, `too_many_grants` (`POST operator/grants`) |
 | 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
 | 500 | `storage`, `server_error` (a fixed message and `requestId`; the log has the cause) |
-| 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2` |
+| 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2`. `unavailable_here` (an operator read that this server does not give) |
 | 504 | `timeout` (a call) |
 | 507 | `no_space` (`POST files`: the file store has no space left) |
 
@@ -1602,6 +1602,13 @@ An app screen can call operator functions as a signed-in user. A script can call
 | `DELETE grants/<id>` | none | `204`; `404 not_found` when the user has no live grant with this id |
 | `GET runs/<id>?since=<rev>` | none; see "Runs" | The run; with `since`, a long-poll |
 | `GET runs?group&before&limit` | none; see "Runs" | `{runs, next}`, newest start first |
+| `GET packages` | `packages` | `{packages: [{name, version, origin, kind, source, grants: {asked, granted}, state}], build, server: {version}}` |
+| `GET packages/ops?before&limit` | `packages` | `{ops, next}`: the package operations, newest first. `limit` is 1 to 100, and the default is 50 |
+| `GET packages/<name>/grants` | `grants` or `packages` | The answer of `ferrobase package grants <name> --json` |
+| `GET backups?from=target\|pre-migration` | `backups` | `{sets: [{id, kind, at, bytes, blobs}]}`; `target` is the default |
+| `GET mfa` | `mfa` | `{requireMfa}` |
+
+- **Reads.** A read needs no step-up, and no answer holds a secret. `build` is the identity of the build of the server code, and `server.version` is the version of the binary. `before` takes an operation id, and `next` is the `before` of the next page, or `null`. A server that does not have a read answers 503 `unavailable_here`. `dev` does not give the backup reads.
 
 - **Groups.** A route needs an operator group (see "Operator groups" in "Auth"). A superuser holds each group. Each request reads the groups again from the users row, so a change of role applies at once.
 - **The checks.** Each request runs these checks in this order. The server reads no body byte before checks 1 to 6 pass. A route whose body names a group checks that group after the body.
@@ -1623,7 +1630,7 @@ An app screen can call operator functions as a signed-in user. A script can call
 
   A stale session proof is `reauth_required` with no `reason`.
 - **Events.** A new grant, each use and each revoke write the auth events `operator.grant.created`, `operator.grant.used` and `operator.grant.revoked`. They have no secret. A `forbidden` of `POST grants` writes `operator.grant.created` with the outcome `forbidden`. When it comes before the body, the row has no group. Each user has a bound on refused rows, as for failed sign-ins (`auth.throttle.accountFailures`). Past the bound, the newest row counts the rest.
-- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
+- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
 
 #### Runs
 

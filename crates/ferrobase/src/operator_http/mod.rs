@@ -13,11 +13,13 @@
 //! value, a grant or a key value. An error line of the same target has the event `operator_api_error`.
 mod access;
 mod grants;
+mod reads;
 mod runs;
 #[cfg(feature = "test-support")]
 mod test_routes;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,7 @@ use crate::routes_http::refuse;
 
 pub(crate) use self::access::OperatorCaller;
 pub use self::runs::{MAX_WAITING_POLLS, POLL_WAIT, RunBoard, mark_at_start};
+use self::runs::{invalid, query_of, query_refusal};
 
 /// The target of the log line of an operator request.
 const TARGET: &str = "ferrobase::operator_api";
@@ -52,13 +55,22 @@ pub struct OperatorService {
     board: Arc<RunBoard>,
     poll_wait: Duration,
     max_waiting: usize,
+    /// The data directory of the server; `None` in `dev`, which makes no pre-migration set.
+    data: Option<PathBuf>,
 }
 
 impl OperatorService {
     /// The service on the auth source `auth`.
     #[must_use]
     pub fn new(auth: AuthSource) -> OperatorService {
-        OperatorService { auth, board: RunBoard::new(), poll_wait: POLL_WAIT, max_waiting: MAX_WAITING_POLLS }
+        OperatorService { auth, board: RunBoard::new(), poll_wait: POLL_WAIT, max_waiting: MAX_WAITING_POLLS, data: None }
+    }
+
+    /// The service of the server on the data directory `data`.
+    #[must_use]
+    pub fn with_data_dir(mut self, data: PathBuf) -> OperatorService {
+        self.data = Some(data);
+        self
     }
 
     /// The service with the run notifier `board`, which the writers of the runs share.
@@ -100,6 +112,11 @@ pub(crate) fn routes() -> Router<Arc<DataApi>> {
         .route(&at("grants/{id}"), delete(grants_revoke).fallback(other_method_delete))
         .route(&at("runs"), get(runs_list).fallback(other_method_get))
         .route(&at("runs/{id}"), get(runs_get).fallback(other_method_get))
+        .route(&at("packages"), get(packages_list).fallback(other_method_get))
+        .route(&at("packages/ops"), get(packages_ops).fallback(other_method_get))
+        .route(&at("packages/{name}/grants"), get(packages_grants).fallback(other_method_get))
+        .route(&at("backups"), get(backups_list).fallback(other_method_get))
+        .route(&at("mfa"), get(mfa_read).fallback(other_method_get))
         .route(&at("{*rest}"), any(unknown));
     #[cfg(feature = "test-support")]
     let router = router.merge(test_routes::routes());
@@ -121,6 +138,16 @@ pub(crate) enum OpRoute {
     RunsList,
     /// `GET runs/{id}`.
     RunsGet,
+    /// `GET packages`.
+    PackagesList,
+    /// `GET packages/ops`.
+    PackagesOps,
+    /// `GET packages/{name}/grants`.
+    PackagesGrants,
+    /// `GET backups`.
+    BackupsList,
+    /// `GET mfa`.
+    MfaRead,
     /// `POST _test/runs` and `POST _test/runs/{id}` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestRuns,
@@ -152,6 +179,8 @@ pub(crate) enum GroupNeed {
     None,
     /// At least one group: the body names the group, and the route checks it after the body.
     Any,
+    /// A group of one of these families (`OperatorGroup::family`).
+    Families(&'static [&'static str]),
 }
 
 impl OpRoute {
@@ -164,6 +193,11 @@ impl OpRoute {
             OpRoute::GrantsRevoke => "grants.revoke",
             OpRoute::RunsList => "runs.list",
             OpRoute::RunsGet => "runs.get",
+            OpRoute::PackagesList => "packages.list",
+            OpRoute::PackagesOps => "packages.ops",
+            OpRoute::PackagesGrants => "packages.grants",
+            OpRoute::BackupsList => "backups.list",
+            OpRoute::MfaRead => "mfa.read",
             #[cfg(feature = "test-support")]
             OpRoute::TestRuns => "test.runs",
             #[cfg(feature = "test-support")]
@@ -180,6 +214,10 @@ impl OpRoute {
             OpRoute::Me | OpRoute::GrantsList | OpRoute::RunsList | OpRoute::RunsGet => need(true, GroupNeed::None, None),
             #[cfg(feature = "test-support")]
             OpRoute::TestRuns => need(false, GroupNeed::None, None),
+            OpRoute::PackagesList | OpRoute::PackagesOps => need(true, GroupNeed::Families(&["packages"]), None),
+            OpRoute::PackagesGrants => need(true, GroupNeed::Families(&["grants", "packages"]), None),
+            OpRoute::BackupsList => need(true, GroupNeed::Families(&["backups"]), None),
+            OpRoute::MfaRead => need(true, GroupNeed::Families(&["mfa"]), None),
             OpRoute::GrantsRevoke => need(false, GroupNeed::None, None),
             OpRoute::GrantsCreate => need(false, GroupNeed::Any, Some("operator.grant.created")),
             #[cfg(feature = "test-support")]
@@ -220,6 +258,26 @@ async fn runs_list(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectIn
 
 async fn runs_get(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::RunsGet, peer, request).await
+}
+
+async fn packages_list(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::PackagesList, peer, request).await
+}
+
+async fn packages_ops(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::PackagesOps, peer, request).await
+}
+
+async fn packages_grants(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::PackagesGrants, peer, request).await
+}
+
+async fn backups_list(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::BackupsList, peer, request).await
+}
+
+async fn mfa_read(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::MfaRead, peer, request).await
 }
 
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -277,6 +335,11 @@ async fn answer(
         OpRoute::GrantsRevoke => grants::revoke(checked, parts.uri.path(), request_id).await,
         OpRoute::RunsList => runs::list(checked, &parts.uri, request_id).await,
         OpRoute::RunsGet => runs::get(api, service, checked, parts, request_id).await,
+        OpRoute::PackagesList => reads::packages(api, checked, request_id).await,
+        OpRoute::PackagesOps => reads::package_ops(checked, &parts.uri, request_id).await,
+        OpRoute::PackagesGrants => reads::package_grants(checked, &parts.uri, request_id).await,
+        OpRoute::BackupsList => reads::backups(service, checked, &parts.uri, request_id).await,
+        OpRoute::MfaRead => reads::mfa(checked, request_id).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestRuns => test_routes::runs(api, service, checked, parts, body, request_id).await,
         #[cfg(feature = "test-support")]

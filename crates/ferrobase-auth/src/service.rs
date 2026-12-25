@@ -754,6 +754,12 @@ impl Auth {
         self.extra_ops.get()
     }
 
+    /// The extra ops of the server for a caller that is not the control socket: the reads of the operator API.
+    #[must_use]
+    pub fn extra_ops_handle(&self) -> Option<Arc<dyn crate::control::ExtraOps>> {
+        self.extra_ops.get().cloned()
+    }
+
     /// Sets where the offboard steps of a user delete come from (plan offboard, F6). A later call replaces the source: a
     /// new generation of server code or a new start of the packages gives a new one.
     pub fn set_offboard(&self, source: Arc<dyn ferrobase_data::OffboardSource>) {

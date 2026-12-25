@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::http::header::{ORIGIN, USER_AGENT};
 use ferrobase_auth::events::Source;
-use ferrobase_auth::operator::GroupSet;
+use ferrobase_auth::operator::{GroupSet, OperatorGroup};
 use ferrobase_auth::sessions::source_of;
 use ferrobase_auth::{Actor, Auth, AuthError, Caller};
 use ferrobase_sync::auth::{Binding, Identity, Scopes, SessionKind};
@@ -59,7 +59,17 @@ pub(crate) async fn checked(
     let place = api.limits.admit(&credential, api.now()).map_err(|_| Box::new(rate_limited()))?;
     let Some(need) = route.need() else { return Err(no_route(route)) };
     let source = source_of_request(&parts.headers, client);
+    // The log line names the group of the route, also for a refusal. `settings` is a family and no group, so the
+    // settings read has none.
+    if let GroupNeed::Families(families) = need.group {
+        logged.group = families.first().and_then(|family| OperatorGroup::parse(family)).map(|group| group.name());
+    }
     let (auth, caller, actor, groups) = authorized(service, need, &identity, &source, request_id).await?;
+    if let GroupNeed::Families(families) = need.group
+        && let Some(held) = families.iter().find(|family| groups.holds_family(family))
+    {
+        logged.group = OperatorGroup::parse(held).map(|group| group.name());
+    }
     Ok(OperatorCaller { auth, caller, actor, groups, source, place })
 }
 
@@ -115,6 +125,12 @@ async fn authorized(
     if need.group == GroupNeed::Any && !groups.holds_any() {
         refused_change(&auth, need, &actor, source).await;
         return Err(Box::new(refuse(403, "forbidden", "the user holds no operator group")));
+    }
+    if let GroupNeed::Families(families) = need.group
+        && !families.iter().any(|family| groups.holds_family(family))
+    {
+        refused_change(&auth, need, &actor, source).await;
+        return Err(Box::new(refuse(403, "forbidden", "the user does not hold the operator group")));
     }
     Ok((auth, caller, actor, groups))
 }

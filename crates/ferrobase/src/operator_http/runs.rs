@@ -283,7 +283,7 @@ fn reader_of(actor: Actor, groups: &GroupSet, request_id: &str) -> Result<RunRea
 /// # Errors
 ///
 /// `400 invalid_request` for a key that is not in `keys`, and for a key that is there two times.
-fn query_of<const N: usize>(uri: &Uri, keys: [&str; N]) -> Result<[Option<String>; N], Refusal> {
+pub(super) fn query_of<const N: usize>(uri: &Uri, keys: [&str; N]) -> Result<[Option<String>; N], Refusal> {
     let mut values = [const { None }; N];
     for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
         let slot = keys.iter().position(|name| *name == key).and_then(|index| values.get_mut(index));
@@ -295,7 +295,7 @@ fn query_of<const N: usize>(uri: &Uri, keys: [&str; N]) -> Result<[Option<String
     Ok(values)
 }
 
-fn invalid(message: &str) -> Refusal {
+pub(super) fn invalid(message: &str) -> Refusal {
     Box::new(ApiError::invalid_request(message).response())
 }
 
@@ -303,9 +303,9 @@ fn no_run() -> Refusal {
     Box::new(ApiError::not_found("the caller can read no run with this id").response())
 }
 
-fn query_refusal(error: &QueryError, request_id: &str) -> Refusal {
+pub(super) fn query_refusal(error: &QueryError, request_id: &str) -> Refusal {
     if matches!(error, QueryError::Storage(_)) {
-        tracing::error!(target: TARGET, event = "operator_api_error", %error, request_id, "a read of the runs failed");
+        tracing::error!(target: TARGET, event = "operator_api_error", %error, request_id, "a read of the database failed");
     }
     Box::new(of_query(error).response_of(request_id))
 }

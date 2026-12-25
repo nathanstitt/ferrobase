@@ -487,8 +487,10 @@ impl Instance {
             let (live, database, calls) = (Arc::downgrade(&live), Arc::downgrade(&database), Arc::downgrade(&calls));
             Arc::new(move || {
                 let (live, database, calls) = (live.upgrade()?, database.upgrade()?, calls.upgrade()?);
-                let code: Arc<dyn ferrobase_data::ServerCode> = live.current().pool.clone();
-                Some(data_http::ApiBackend { database, code, calls })
+                let pool = live.current().pool.clone();
+                let build = pool.current_build();
+                let code: Arc<dyn ferrobase_data::ServerCode> = pool;
+                Some(data_http::ApiBackend { database, code, calls, build })
             })
         };
         // The operator routes (plan G16 PR 2) hold the auth service weakly, as the other sources of the routes do.
@@ -499,7 +501,9 @@ impl Instance {
         let data_routes = data_http::router(Arc::new(
             data_http::DataApi::new(data_backend, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone(), data_clock)
                 .with_files(file_service)
-                .with_operator(Arc::new(crate::operator_http::OperatorService::new(operator_auth).with_board(run_board))),
+                .with_operator(Arc::new(
+                    crate::operator_http::OperatorService::new(operator_auth).with_board(run_board).with_data_dir(data.to_path_buf()),
+                )),
         ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
         #[cfg(feature = "test-support")]

@@ -29,7 +29,7 @@ use axum::response::Response;
 use axum::routing::{any, get, post};
 use bytes::{Bytes, BytesMut};
 use ferrobase_auth::http::PlainHttpPeers;
-use ferrobase_data::{Clock, CollectionName, Database, ServerCode, User};
+use ferrobase_data::{BuildIdentity, Clock, CollectionName, Database, ServerCode, User};
 use ferrobase_js::{RouteScopes, ScopeNeed};
 use ferrobase_sync::auth::{Binding, Identity};
 use ferrobase_sync::calls::Calls;
@@ -74,6 +74,8 @@ pub struct ApiBackend {
     pub code: Arc<dyn ServerCode>,
     /// The functions of the server code.
     pub calls: Arc<dyn Calls>,
+    /// The build of the server code.
+    pub build: BuildIdentity,
 }
 
 /// Where a request reads the backend of now: the live generation of `serve`, or the backend that runs in `dev`; `None`
@@ -112,6 +114,11 @@ impl DataApi {
             files: None,
             operator: None,
         }
+    }
+
+    /// The backend of now; `None` while no backend runs.
+    pub(crate) fn backend(&self) -> Option<ApiBackend> {
+        (self.backend)()
     }
 
     /// The API with the file service `files` for the two file paths (the service of the routes of `/api/files`).
