@@ -601,11 +601,13 @@ fn a_card_that_the_read_hook_refuses_does_not_move_the_ctag() {
     assert_eq!(as_user_step(&client, &path, "the twin: an add of a card that the hook passes", true, passed), want);
 }
 
-/// P14 (Task 4b fix round 2, M2 and concern 4): one computation checks at most 50 rows that the `read` hook refuses. In
-/// a new book with a passed web card and 49 refused ones above it, the ctag is that of the passed card. With 50 refused
-/// ones the passed card is past the bound: the ctag is not computed from it, and falls to the book row. A sync from the
-/// token of the passed card is 207 with no member over 50 refused cards, and 503 with `Retry-After` over 51: it fails
-/// closed, and never counts a row that it did not check.
+/// P14 (Task 4b fix rounds 2 and 3, M2): one request checks at most 50 rows that the `read` hook refuses; a refused row
+/// is hidden, and a row past the bound is not checked and never counted. In a new book with a passed web card, the ctag
+/// stays that of the passed card over one commit of 10 refused cards. Over 120 refused cards in 12 commits, a sync from
+/// the token of the passed card ends in 3 requests with no 503: two cut pages (207 with the 507 of the request URI) at
+/// the last commit checked whole, then a whole answer. The `sync-token` property is then past the bound, and the whole
+/// token stays at the token of the request: it never goes back. No answer names a refused card. Then a commit of 51
+/// refused cards, which no request can check whole, gives a cut page before it, and then 503 with `Retry-After`.
 #[test]
 fn the_read_hook_refusals_are_bounded() {
     let dav = DavApp::start_edited(card_hook_refuses, &[]);
@@ -622,20 +624,36 @@ fn the_read_hook_refusals_are_bounded() {
     assert_ne!(passed, empty, "the passed card");
     let refused = |from: usize, to: usize| Value::Array((from..to).map(|n| insert(&format!("p14-r{n}"), "Refused")).collect());
 
-    web_write(&dav, ann, refused(0, 49));
-    assert_eq!(values(&client, &path), passed, "49 refused cards: the passed card is checked");
-    let (members, token) = sync(&client, &path, Some(&passed.1));
-    assert!(members.is_empty(), "{members:?}");
-    assert_eq!(token, passed.1);
+    web_write(&dav, ann, refused(0, 10));
+    assert_eq!(values(&client, &path), passed, "10 refused cards: the passed card is checked");
+    for commit in 1..12 {
+        web_write(&dav, ann, refused(commit * 10, commit * 10 + 10));
+    }
+    // Each request: 207, no 503, no member but the 507 of a cut page, and no refused card.
+    let step = |token: &str, cut: bool| {
+        let answer = report(&client, &path, Some(token));
+        assert_eq!(answer.status, 207, "{}", shown(&answer));
+        let xml = answer.xml();
+        assert_eq!(xml.contains("HTTP/1.1 507 "), cut, "{}", shown(&answer));
+        assert!(!xml.contains("p14-r") && !xml.contains("Refused"), "{}", shown(&answer));
+        let members = responses_with_status(&answer);
+        assert!(members.keys().all(|href| *href == path), "{members:?}");
+        token_of(&xml)
+    };
+    let first = step(&passed.1, true);
+    let second = step(&first, true);
+    assert_ne!(second, first, "the second request gets further");
+    // The whole answer: the property is past the bound (the book row), and the token never goes back below the request.
+    let third = step(&second, false);
+    assert_eq!(values(&client, &path), empty, "the passed card is past the bound");
+    assert_eq!(third, second, "the token of the request");
+    assert_eq!(step(&third, false), third, "the sync is done");
 
-    web_write(&dav, ann, refused(49, 50));
-    assert_eq!(values(&client, &path), empty, "50 refused cards: the passed card is past the bound");
-    let (members, _) = sync(&client, &path, Some(&passed.1));
-    assert!(members.is_empty(), "50 refusals are in the bound: {members:?}");
-
-    web_write(&dav, ann, refused(50, 51));
-    let answer = report(&client, &path, Some(&passed.1));
-    assert_eq!(answer.status, 503, "51 refusals: {}", shown(&answer));
+    // A commit of 51 refused cards: the request after its token checks no commit whole.
+    web_write(&dav, ann, refused(120, 171));
+    let fourth = step(&third, true);
+    let answer = report(&client, &path, Some(&fourth));
+    assert_eq!(answer.status, 503, "51 refusals in one commit: {}", shown(&answer));
     assert_eq!(answer.header("Retry-After"), Some("30"), "{}", shown(&answer));
 }
 

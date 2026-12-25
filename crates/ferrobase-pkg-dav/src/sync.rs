@@ -50,7 +50,8 @@ use crate::xml::names::PropName;
 use crate::xml::read::PropRequest;
 use crate::xml::write::{MsResponse, PropStat, PropValue, response_xml};
 
-/// The `Retry-After` of a sync that passes the bound of the read hook refusals (`crate::seen::HOOK_REFUSALS`), in seconds.
+/// The `Retry-After` of a sync that can check no commit whole in the bound of the read hook refusals
+/// (`crate::seen::HOOK_REFUSALS`), in seconds.
 const HOOK_BOUND_RETRY_AFTER: u64 = 30;
 
 /// The text before the parts of a token.
@@ -359,6 +360,8 @@ struct Read {
     database: u64,
     newest: u64,
     horizon: Option<u64>,
+    /// The number of the token of the request (0 with no token).
+    from: u64,
     events: Vec<Event>,
     more: bool,
 }
@@ -430,10 +433,10 @@ fn read_changes(changes: &PackageChanges, scope: &SyncScope, token: Option<&str>
         // row comes here (at most `most`); [`seen_cut`] cuts the page.
         let rows = first_rows(changes, scope, most)?;
         let (events, more) = page(&rows, &[], (false, false), most, horizon);
-        return Ok(Read { database, newest, horizon, events, more });
+        return Ok(Read { database, newest, horizon, from: 0, events, more });
     };
     let (events, more) = changes_after(changes, scope, after, cap, horizon)?;
-    Ok(Read { database, newest, horizon, events, more })
+    Ok(Read { database, newest, horizon, from: after, events, more })
 }
 
 /// One page of at most about `cap` changes of `scope` after the number `after`, cut on the end of a commit, and true when
@@ -469,8 +472,9 @@ fn changes_after(
 /// change read.
 ///
 /// # Errors
-/// The refusals of [`sync_collection`]; 500 for a fault of a hook call; 503 `busy` with `Retry-After` past the bound of
-/// the hook refusals (`crate::seen::HOOK_REFUSALS`; Task 4b fix round 2): a row that is not checked is never counted.
+/// The refusals of [`sync_collection`]; 500 for a fault of a hook call. Past the bound of the hook refusals
+/// (`crate::seen::HOOK_REFUSALS`) the page ends at the last commit that was checked whole, and a row that is not checked
+/// is never counted (Task 4b fix round 3); 503 `busy` with `Retry-After` when no commit was checked whole.
 async fn read_page(
     state: &DavState,
     user: &VerifiedUser,
@@ -486,18 +490,31 @@ async fn read_page(
     let mut read = blocking(move || read_changes(&changes, &read_scope, token.as_deref(), MAX_SCOPE_READ, most)).await?;
     let mut checker = Checker::new(state, user, kind, scope);
     let mut seen: Vec<bool> = Vec::with_capacity(read.events.len());
+    let mut bounded = false;
     loop {
         while seen.len() < read.events.len() {
             let end = seen.len().saturating_add(PAGE_ROWS).min(read.events.len());
             let group = read.events[seen.len()..end].to_vec();
             let flags = checker.flags(&group, false).await?;
-            // A row past the bound of the hook refusals is not checked. It is not counted as seen or as hidden (either
-            // would tell the user about a row that the hook can refuse): the sync fails closed (Task 4b fix round 2).
-            if flags.contains(&Flag::Unchecked) {
-                tracing::warn!(event = "dav_sync_hook_bound", "a sync passes the bound of the read hook refusals");
-                return Err(DavError::Busy { retry_after: HOOK_BOUND_RETRY_AFTER });
+            // A row past the bound of the hook refusals (a work bound of one request) is not checked, and it is never
+            // counted as seen or as hidden. The page ends at the last commit that was checked whole: a cut page, so the
+            // client asks again and gets further (Task 4b fix round 3). With no such commit, the sync fails closed.
+            if let Some(offset) = flags.iter().position(|flag| *flag == Flag::Unchecked) {
+                let Some(keep) = bound_cut(&read.events, seen.len().saturating_add(offset), read.horizon) else {
+                    tracing::warn!(event = "dav_sync_hook_bound", "a sync can check no commit in the bound of the read hook refusals");
+                    return Err(DavError::Busy { retry_after: HOOK_BOUND_RETRY_AFTER });
+                };
+                seen.extend(flags.into_iter().map(|flag| flag == Flag::Seen));
+                seen.truncate(keep);
+                read.events.truncate(keep);
+                read.more = true;
+                bounded = true;
+                break;
             }
             seen.extend(flags.into_iter().map(|flag| flag == Flag::Seen));
+        }
+        if bounded {
+            break;
         }
         let count = seen.iter().filter(|seen| **seen).count();
         let Some(after) = read.events.last().map(|event| event.1).filter(|_| read.more && count < cap && read.events.len() < most) else {
@@ -512,6 +529,16 @@ async fn read_page(
     read.events.truncate(keep);
     read.more = more;
     Ok(read)
+}
+
+/// The end of a page whose event `unchecked` was not checked (the bound of the hook refusals; Task 4b fix round 3): the
+/// start of the commit of that event, so each commit before it was checked whole. `None` when no commit was checked
+/// whole, or when the last one is below `floor` (the horizon): its token would not be valid.
+fn bound_cut(events: &[Event], unchecked: usize, floor: Option<u64>) -> Option<usize> {
+    let seq = events.get(unchecked)?.1;
+    let start = events[..unchecked].iter().rposition(|event| event.1 != seq).map_or(0, |index| index + 1);
+    let last = events.get(start.checked_sub(1)?)?.1;
+    floor.is_none_or(|floor| last >= floor).then_some(start)
 }
 
 /// The cut of the events of a read (Task 4b fix round 1, I1): `seen` flags each event that the user sees, and only those
@@ -549,9 +576,10 @@ fn seen_cut(events: &[Event], seen: &[bool], cap: usize, floor: Option<u64>, mor
 
 /// The number of the token of a whole sync answer (spec 17.2, 17.3): the number of the `sync-token` property (`user`), at
 /// most the newest number that the change read began at (`newest`), so that a commit during the read comes again at the
-/// next sync.
-fn whole_seq(user: u64, newest: u64) -> u64 {
-    user.min(newest)
+/// next sync. It is never below the number of the token of the request (`from`): past the bound of the hook refusals
+/// the property can be lower (Task 4b fix round 3), and a token that goes back would read the same pages again.
+fn whole_seq(user: u64, newest: u64, from: u64) -> u64 {
+    user.min(newest).max(from)
 }
 
 /// Spec 17.2: the members since `token` (or all, with no token), the new token, and `truncated` when a limit cut it.
@@ -638,7 +666,7 @@ async fn answer_seq(
         return Ok(read.page_seq());
     }
     let (_, seq) = user_seq(state, user, kind, scope, parents).await?;
-    Ok(whole_seq(seq, read.newest))
+    Ok(whole_seq(seq, read.newest, read.from))
 }
 
 /// The `getctag` and the `sync-token` property of the folder `folder` of `entry` for the user of `target` (spec 17.3;
@@ -1077,10 +1105,25 @@ mod tests {
         assert_eq!(seen_cut(&list, &[true, true, true, true], 2, Some(2), false), (3, true));
     }
 
+    /// The bound of the hook refusals ends a page at the start of the commit of the first row that was not checked; with
+    /// no commit checked whole, or with the last one below the horizon, there is no page (Task 4b fix round 3).
+    #[test]
+    fn the_hook_bound_ends_a_page_on_a_checked_commit() {
+        let list = events(&[("a", 3), ("b", 4), ("c", 4), ("d", 5)]);
+        assert_eq!(bound_cut(&list, 2, None), Some(1), "the commit 4 is not whole: the page ends after the commit 3");
+        assert_eq!(bound_cut(&list, 3, None), Some(3));
+        assert_eq!(bound_cut(&list, 1, None), Some(1));
+        assert_eq!(bound_cut(&list, 0, None), None, "no commit was checked whole");
+        assert_eq!(bound_cut(&events(&[("a", 4), ("b", 4)]), 1, None), None, "one commit, not whole");
+        assert_eq!(bound_cut(&list, 3, Some(5)), None, "the last whole commit is below the horizon");
+        assert_eq!(bound_cut(&list, 3, Some(4)), Some(3));
+    }
+
     #[test]
     fn a_whole_answer_has_at_most_the_newest_number() {
-        assert_eq!(whole_seq(7, 9), 7);
-        assert_eq!(whole_seq(9, 7), 7);
+        assert_eq!(whole_seq(7, 9, 0), 7);
+        assert_eq!(whole_seq(9, 7, 0), 7);
+        assert_eq!(whole_seq(3, 9, 5), 5, "never below the token of the request");
     }
 
     /// A listing writes only the names that the table does not keep (Task 4b fix round 1, I3).

@@ -25,7 +25,9 @@
 //!
 //! Past a bound the value is 0, which the scope row and the horizon then raise (a sync from a lower token lists more,
 //! never less). A row past the bound of the hook refusals is [`Flag::Unchecked`]: it is never counted as seen or as
-//! hidden, and a sync that meets one fails closed (`crate::sync`).
+//! hidden. The bound is a work bound of one request: the ctag search then ends with the value 0 (from the checked rows,
+//! which are all hidden), and a sync page ends at the last commit that was checked whole (`crate::sync`; Task 4b fix
+//! round 3).
 
 use std::collections::BTreeMap;
 
@@ -126,6 +128,8 @@ async fn newest_seen(state: &DavState, user: &VerifiedUser, kind: ScopeKind<'_>,
             for ((_, seq, _), flag) in group.iter().zip(flags) {
                 match flag {
                     Flag::Seen => return Ok(*seq),
+                    // Only checked rows count (Task 4b fix round 3). Each row above this one was checked and is hidden,
+                    // so their commits do not count either: a hidden add must not move the ctag.
                     Flag::Unchecked => return Ok(0),
                     Flag::Hidden => {}
                 }
