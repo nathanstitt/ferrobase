@@ -19,6 +19,7 @@
         "./schema": "./src/schema.ts",
         "./filter": "./src/filter.ts",
         "./manifest": "./src/manifest.ts",
+        "./operator": "./src/operator.ts",
         "./server": {
             "types": "./src/server.d.ts"
         },

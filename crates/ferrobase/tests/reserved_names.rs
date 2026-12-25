@@ -90,6 +90,8 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_oauth_flows",
     "_oauth_identities",
     "_oauth_providers",
+    "_operator_grants",
+    "_operator_runs",
     "_otp",
     "_package_lock",
     "_package_ops",

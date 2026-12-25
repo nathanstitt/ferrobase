@@ -2054,6 +2054,9 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         // would look like a wrong password.
         tx.execute("DELETE FROM app_passwords", [])?;
         crate::secrets::rebind(tx, &old, &sealed_by).map_err(|error| WriteError::Storage(error.to_string()))?;
+        // A rotation is a response to a key that someone may know. So each step-up grant ends with it (plan G16 PR 2,
+        // owner item O6). The end is in this transaction, so no grant is used after the commit.
+        crate::operator_grants::end_grants_in(tx, "key_rotated", now)?;
         note(tx, "key.master_rotated", None, &actor, now, json!({"rewrapped": rewrapped, "toEnv": to_env}))?;
         // The last step on the writer: a write after the commit seals with the new key.
         service.replace_master(sealed_by);
@@ -2144,6 +2147,8 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock, packages: &[
         tx.execute("DELETE FROM app_passwords", [])?;
         let kid = crate::keys::insert_new(tx, &sealed_by, now).map_err(failed)?;
         let ended = tx.execute("UPDATE _sessions SET ended_at = ?1, ended_reason = 'secrets_reset' WHERE ended_at IS NULL", [now])?;
+        // This end does not go through `end_one_in`, so it ends the step-up grants itself (plan G16 PR 2, ruling 9).
+        crate::operator_grants::end_grants_in(tx, "secrets_reset", now)?;
         tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
         tx.execute("DELETE FROM _meta WHERE key = 'auth_key_check'", [])?;
         sealed_by.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;

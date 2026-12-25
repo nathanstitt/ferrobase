@@ -92,7 +92,15 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Seats:** the app can refuse a write that gives a user a seat (for example, a cap of the plan) with `hooks.beforeSeat`. The refusal comes before the write, in the same transaction. See "The seat rule" below.
 - **Sessions from a package route:** the route of a package can sign a visitor in, after the visitor proves an email with a code that the server mails, or as the demo user of the package. Such a session has the kind `package` and can do almost nothing in `/api/auth`. See "Sessions from a package route" below.
 - **User delete:** a delete can give the user's rows to another user (`transferTo`), and each package can hand over or clean up in the same transaction (`hooks.offboard`, `RustPackage::offboard`). See "User delete and offboard" below.
-- **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of each user who is not a superuser (also a user of the same role or of a higher role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
+- **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of each user who is not a superuser (also a user of the same role or of a higher role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. A role that holds operator groups (see "Operator groups" below) reads the operator events (`operator.*`) of those groups. It also reads the events of an act of a superuser or of the CLI. A `settings:*` group gives the events of each `settings:` section. The reader sees only the detail keys of `OPERATOR_EVENTS`. This reader sees the address, browser, session and token of an operator event only for its own acts. A manager role with groups reads the manager view and the operator events of its groups. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
+- **Operator groups:** the key `operator.permissions` gives each role of `auth.roles` its operator groups. The operator functions of an app use these groups. The groups are `packages`, `grants`, `backups`, `restore`, `settings:<section>`, `secrets:<section>` and `mfa`. A section is `backup`, `upgrades`, `packages`, `auth`, `mail`, `api`, `pkg.<package>`, or `*` for each section. An example in `package.json`: `"ferrobase": {"operator": {"permissions": {"owner": ["packages", "backups", "settings:*"], "member": ["settings:mail"]}}}`. The key comes from a flag, the environment (`FERROBASE_OPERATOR_PERMISSIONS`), `.env`, the configuration file or `package.json`. A flag or an env value is one JSON text. In the configuration file, it is one TOML string that holds the JSON. It has no stored value, so no app screen can change it. A plan of the router can set the key or leave it to the org. The supervisor of a shard can do the same. When the plan sets the key, the plan's value wins over the org's own value (`package.json`). When the plan does not set the key, the org's own value applies. A superuser holds each group. A role that the key does not name holds no group. These mistakes stop the start (`invalid_config`):
+
+  - A role that is not in `auth.roles`.
+  - A role two times.
+  - A group name that is not known.
+  - A group two times in one list.
+
+  The message names the key and its source, not the value.
 - **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column, whose `_sessions` has no `package` column, whose `_credentials` has no `package_made_at` column, or whose `_route_codes` has no `proof` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
@@ -155,6 +163,9 @@ An API token has the scopes that it was made with: `read`, `write` and `admin` (
 | v1 `POST call/<name>` of a `read` function; of a `write` function | `read`; `read` and `write` |
 | v1 `POST files` (the receipt of the upload) | `write` |
 | v1 `GET files/<id>` | `read` |
+| v1 `operator/*` reads (each `GET` below `operator/`; see "Operator functions for an app") | `read` and `admin` |
+| v1 `DELETE operator/grants/<id>` (`204`) | `admin` |
+| v1 `POST operator/grants` | a session only (an API token gets `not_allowed`) |
 | Each other route of `/api/auth` | an API token is refused (`not_allowed`) |
 
 `ctx.admin.db` and `RustCall::admin()` have full authority and no scope check: the check at the entry point is what keeps a token from them. The `admin` scope works only while the user is a superuser. A write that needs no `read` still tells one bit: an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists, as a `writeResult` tells whether a rule passed.
@@ -219,7 +230,7 @@ A demo user skips steps 1 to 3: `ctx.auth.sessions.start(user.id, { reason, demo
 { "ferrobase": { "auth": { "roles": ["owner", "member", "guest"], "firstRole": "owner" } } }
 ```
 
-**What a package session can do.** It reads and writes data as its user, on the socket, in v1, in routes and in RPC. In `/api/auth` it calls only R3 (refresh), R4 (sign-out), R6 (`me`) and R9 (it sees only its own row). Each other route gets 403 `not_allowed`, so it changes no password, email, MFA, API token, app password or name. It never passes step-up. Each route of `/api/push/devices`, `GET` too, gets 403 `not_allowed`: many visitors can share one demo user, so a device of one visitor would get the pushes of the others. Rules read `session.kind` (`'package'`), `session.package` and `session.reason`.
+**What a package session can do.** It reads and writes data as its user, on the socket, in v1, in routes and in RPC. In `/api/auth` it calls only R3 (refresh), R4 (sign-out), R6 (`me`) and R9 (it sees only its own row). Each other route gets 403 `not_allowed`, so it changes no password, email, MFA, API token, app password or name. It never passes step-up. Each operator route gets 403 `not_allowed`, also when its role holds operator groups. Each route of `/api/push/devices`, `GET` too, gets 403 `not_allowed`: many visitors can share one demo user, so a device of one visitor would get the pushes of the others. Rules read `session.kind` (`'package'`), `session.package` and `session.reason`.
 
 **The limits.**
 
@@ -327,11 +338,13 @@ Part 1e-1 gives each setting of `serve` that an operator sets for a deployment o
 2. the process environment (`FERROBASE_SERVER_CODE_WRITE_RUNTIMES`);
 3. the file `<data>/.env`, or `--env-file <path>`;
 4. the configuration file;
-5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed` and `pkg`);
+5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed`, `pkg`, `operator` and `api`);
 6. for a secret key only: the stored secret (see below);
 7. the default.
 
 The env name of a key is `FERROBASE_` and the parts of the key in capitals, with `_` before each capital of a camel-case part. An env name that starts with the prefix of a section and names no key stops the start. A value changes at a restart. A secret changes at once.
+
+**API settings.** `api.tokenStepUp` is `required` (the default) or `off`. With `required`, an API token must send a step-up grant to make an operator change. With `off`, an API token with the scope `admin` needs no grant. Its user must still hold the operator group of the change. A session is not affected: it always needs a step-up. The key comes from a flag, the environment (`FERROBASE_API_TOKEN_STEP_UP`), `.env`, the configuration file or `package.json` (`"ferrobase": {"api": {"tokenStepUp": "off"}}`). An `off` from `package.json` writes one `warn` line at the start (`api_token_step_up_off`). A plan of the router can set the key or leave it to the org. The supervisor of a shard can do the same. When the plan sets the key, the plan's value wins over the org's own value (`package.json`). When the plan does not set the key, the org's own value applies. Each other value stops the start. Each `FERROBASE_API_*` name that is not a key also stops the start.
 
 **The file.** The configuration file is `--config <path>`, else `<data>/ferrobase.toml` when it exists. A `--config` path that does not exist stops the start. The format is TOML (`toml` 1.2.3, which reads TOML 1.1). A table is a section, and a dotted key is a key:
 
@@ -345,7 +358,7 @@ maxConnections = 2000
 
 An unknown key, a value of the wrong type and a secret key stop the start with the path of the file and the key. A key whose value is JSON in the env (`http.csp`) is one TOML string that holds the JSON. The file holds no secret, but it can name a trusted proxy, so the server refuses a file that another user owns or that the group or others can write. The size limit is 1 MiB. `ferrobase dev` reads no configuration file. The paths of a run (`--app`, `--data`, `--config`, `--env-file`), the check overrides and `--log-format` are flags only.
 
-**`ferrobase config show`.** `config show --data <data> --public-url <url>` prints each key with its value and its source, in key order: `serverCode.hookDepth = 4  # <path> (the configuration file)`. A value that the server derives from other settings is `<derived: …>`. A secret shows only its source (`<key>: secret  # the database (set <time> by <actor>)`, `<NAME> of the process environment`, `<NAME> of the .env file`, or `not set`), and a stored value that an env value hides is marked `(the stored value is hidden)`. `--json` gives one JSON object. The command changes nothing on disk: it makes no data directory and no key file.
+**`ferrobase config show`.** `config show --data <data> --public-url <url>` prints each key with its value and its source, in key order: `serverCode.hookDepth = 4  # <path> (the configuration file)`. It also lists the settings and secrets of each installed package (`pkg.<package>.<key>`). A package setting that no source gives has the default of its manifest. A value that the server derives from other settings is `<derived: …>`. A secret shows only its source (`<key>: secret  # the database (set <time> by <actor>)`, `<NAME> of the process environment`, `<NAME> of the .env file`, or `not set`), and a stored value that an env value hides is marked `(the stored value is hidden)`. `--json` gives one JSON object. The command changes nothing on disk: it makes no data directory and no key file.
 
 **Secrets.** A secret key (a credential of a service) comes only from the process environment, from `.env` or from the stored secrets. The environment wins over a stored value. The stored secrets are in the private table `_secrets`, sealed with the master key. Set one with a value from stdin or from a file, never from an argument:
 
@@ -1645,18 +1658,120 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 |---|---|
 | 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call), `upload_cut` (`POST files`: the body ended before its end) |
 | 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call or a `POST files` whose caller ended while it ran; the upload keeps no file) |
-| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session) |
-| 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function` |
+| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session, and each operator route from an impersonation session or a package session), `forbidden` (an operator route: the user lacks the group, or a token of a user who is not a superuser now), `reauth_required` (an operator change with no valid step-up; with `reason` when a grant, or the lack of one, caused it) |
+| 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function`, `package_not_installed` (`GET operator/packages/<name>/grants`) |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
 | 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
 | 413 | `too_large` (for `POST files` with `limit`, the most bytes), `write_too_large` (a write or a call over `writes.maxChangeBytes`) |
-| 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow` |
+| 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow`, `too_many_grants` (`POST operator/grants`) |
 | 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
 | 500 | `storage`, `server_error` (a fixed message and `requestId`; the log has the cause) |
-| 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2` |
+| 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2`. `unavailable_here` (an operator read that this server does not give) |
 | 504 | `timeout` (a call) |
 | 507 | `no_space` (`POST files`: the file store has no space left) |
+
+### Operator functions for an app
+
+An app screen can call operator functions as a signed-in user. A script can call them with an API token. All paths are below `/api/ferrobase/v1/operator/`. They have the rules of the v1 API. These are the bearer, the credential limit, `X-Request-Id`, the 1 MiB body limit and the error form.
+
+| Request | Group | Answer |
+|---|---|---|
+| `GET me` | none | `{user: {id, role, superuser}, groups, stepUp: {validUntil}, grant}` |
+| `POST grants` with `{group, fn?, singleUse?, minutes?}` | the group of the body; a session only | `201 {grant, id, expiresAt}` |
+| `GET grants` | none | The live grants of the user: `[{id, group, fn, singleUse, createdAt, expiresAt}]`, with no secret |
+| `DELETE grants/<id>` | none | `204`; `404 not_found` when the user has no live grant with this id |
+| `GET runs/<id>?since=<rev>` | none; see "Runs" | The run; with `since`, a long-poll |
+| `GET runs?group&before&limit` | none; see "Runs" | `{runs, next}`, newest start first |
+| `GET packages` | `packages` | `{packages: [{name, version, origin, kind, source, grants: {asked, granted}, state}], build, server: {version}}` |
+| `GET packages/ops?before&limit` | `packages` | `{ops, next}`: the package operations, newest first. `limit` is 1 to 100, and the default is 50 |
+| `GET packages/<name>/grants` | `grants` or `packages` | The answer of `ferrobase package grants <name> --json` |
+| `GET backups?from=target\|pre-migration` | `backups` | `{sets: [{id, kind, at, bytes, blobs}]}`; `target` is the default |
+| `GET mfa` | `mfa` | `{requireMfa}` |
+| `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, appliesAt}]}`, in key order; see "Settings" |
+
+- **Reads.** A read needs no step-up, and no answer holds a secret. `build` is the identity of the build of the server code, and `server.version` is the version of the binary. `before` takes an operation id, and `next` is the `before` of the next page, or `null`. A server that does not have a read answers 503 `unavailable_here`. `dev` does not give the backup reads or the settings read.
+- **Package sources.** A `packages` holder sees the `source` of each package in `GET packages`. For an operator package from a directory, this is the path on the server.
+- **Settings.** `GET settings` gives the settings that the start of the server used, with the secrets of the server.
+  - The first part of a key is its section. For `pkg.<name>.<key>`, the section is `pkg.<name>`.
+  - A key is in the answer when the user holds `settings:<section>`. A secret needs `secrets:<section>`.
+  - `value` of a secret is `null`. `set` is true when a source other than the default gives a value.
+  - `source` is `flag`, `supervisor`, `env`, `dotenv`, `file`, `packageJson`, `database` or `default`.
+  - `supervisor` is a value of the plan of a router or of the supervisor of a shard.
+  - `writable` is `false` for each key. `appliesAt` is `restart`, or `now` for a secret that needs no restart.
+
+- **Groups.** A route needs an operator group (see "Operator groups" in "Auth"). A superuser holds each group. Each request reads the groups again from the users row, so a change of role applies at once.
+- **The checks.** Each request runs these checks in this order. The server reads no body byte before checks 1 to 6 pass. A route whose body names a group checks that group after the body.
+  1. The bearer. With no bearer, the answer is 401 `unauthenticated`.
+  2. The limit of the credential. Past the limit, the answer is 429 `rate_limited`.
+  3. An API token needs the scope `admin`. A route that gives data also needs `read`. Else the answer is 403 `insufficient_scope`.
+  4. An impersonation session gets 403 `not_allowed` on each route, `GET me` too.
+  5. The scope `admin` works only while the user is a superuser. Else the answer is 403 `forbidden`.
+  6. The group of the route. Else the answer is 403 `forbidden`. A route whose body names a group needs at least one group here.
+- **`GET me`.** `groups` has the names of the groups of the user. `stepUp.validUntil` is the end of the step-up proof of a session, in milliseconds. It is `null` when the proof is stale, and for an API token. `grant` is the scope of the grant header of an API token: `{id, group, fn, expiresAt}`. This read does not use the grant. A grant that does not pass gives `reauth_required` with its `reason`, so a script can test its grant. With no header, `grant` is `null`.
+- **Step-up.** A change needs a step-up. A session needs a proof of the last `auth.stepUpMinutes` (call `/reauth`). An API token needs a step-up grant in the header `X-Ferrobase-Step-Up`, unless `api.tokenStepUp` is `off`. A bad grant is never ignored, also with `off`. Two such headers are 400 `invalid_request`. A grant header on a session is not read: the session proof applies.
+- **Grants.** A person in a signed-in session makes a grant with `POST grants`, after a step-up. The text is `fb_grant_<id>_<secret>`. The answer shows it one time; the server keeps only its hash. A grant is of the user, of one group, and optionally of one function (`fn`). A grant ends at the first of three times. These are `minutes` from now, the end of the proof that made it, and the end of its session. `minutes` is 1 to `auth.stepUpMinutes`, and the default is `auth.stepUpMinutes`. `singleUse: true` makes a grant of one use. A user has at most 50 live grants; more is 422 `too_many_grants`. An API token cannot make a grant (`not_allowed`), and an unknown body key is `invalid_request`. A revoke needs no step-up.
+- **Reasons.** A grant that does not pass is 403 `reauth_required` with one of these values of `reason`:
+  - `grant_missing`: a token with no grant.
+  - `grant_unknown`, `grant_expired`, `grant_used` or `grant_revoked`.
+  - `grant_other_user`, or `grant_other_scope` for another group or function.
+  - `grant_ended`: its session or its user ended.
+  - `session_only`: the change needs a session.
+
+  A stale session proof is `reauth_required` with no `reason`.
+- **Events.** A new grant, each use and each revoke write the auth events `operator.grant.created`, `operator.grant.used` and `operator.grant.revoked`. They have no secret. A `forbidden` of `POST grants` writes `operator.grant.created` with the outcome `forbidden`. When it comes before the body, the row has no group. Each user has a bound on refused rows, as for failed sign-ins (`auth.throttle.accountFailures`). Past the bound, the newest row counts the rest.
+- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `settings.read`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
+
+#### Runs
+
+A run is the record of one long operator function. No function makes a run yet. A function that starts long work will answer `202` with `{run}` first. The id of that run is the handle that a screen keeps.
+
+- **The record.** A run is `{id, group, fn, actor, credential, state, step, rev, progress, result, error, links, createdAt, updatedAt, endedAt}`. `state` is `queued`, `running`, `done`, `done_with_errors`, `failed` or `interrupted`. `links` is `{packageOp, backupSet}`. Times are in milliseconds. `rev` is 1 at the start, and it is one more after each change.
+- **Who reads a run.** A superuser reads each run. Another user reads the runs that the user started, and the runs of a group that the user holds. Else the answer is 404 `not_found`, as for an unknown id. An API token needs the scopes `admin` and `read`.
+- **Long-poll.** `GET runs/<id>` answers at once. With `?since=<rev>`, it answers at once when the run has a greater `rev`. Else it answers when the run changes. After at most 25 s, it answers `200` with the same run. A client then sends the request again with the `rev` that it got. After a wait, the server checks the credential again. An ended session or token, or a lost right, gets the answer of a new request, with no run.
+- **Limits.** A poll holds one of the 16 requests in flight of its credential while it waits. The server holds at most 256 waiting polls. A poll past this limit gets 503 `server_busy` with `Retry-After: 1`.
+- **List.** `GET runs` gives `{runs, next}`. `limit` is 1 to 100, and the default is 50. `group` keeps one operator group. `before` takes a run id, and `next` is the `before` of the next page, or `null`. The value of `before` must be a `next` value of an earlier page. Another key is 400 `invalid_request`.
+- **Start marks.** At each start of `serve`, a `queued` or `running` run ends. A run of an ended package operation gets the state of that operation. Each other run becomes `interrupted`. The server writes one `warn` line `operator_run_interrupted` for each run. A read-only app writes one `warn` line `operator_runs_not_marked`, and the next start marks the runs. `dev` marks no runs.
+- **Retention.** The server deletes ended runs that are older than 90 days, and ended runs past the newest 10,000. It does this at each start and at each new run. It never deletes an active run.
+
+#### The client
+
+`@ferrobase/client/operator` has a typed function for each route above. `createOperator({ fetch })` takes `auth.fetch`, or a `fetch` that adds an API token. That `fetch` takes a path, so a script puts the URL of the server before it. An error answer is a `FerrobaseError`, and `reason` is one of `GRANT_REASONS` for a grant that does not pass. `withGrant(grant)` gives the same functions with the header `X-Ferrobase-Step-Up`. The module stores and logs no grant.
+
+A person steps up in a screen, makes a grant, and gives it to a script:
+
+```ts
+import { createOperator } from '@ferrobase/client/operator'
+
+const operator = createOperator({ fetch: auth.fetch })
+await auth.reauth({ password })
+const { grant } = await operator.createGrant({ group: 'backups', singleUse: true })
+// Give `grant` to the script. Do not store it, and do not log it.
+```
+
+The script has its API token and the grant:
+
+```ts
+const script = createOperator({
+    fetch: (path, init) => {
+        const headers = new Headers(init?.headers)
+        headers.set('authorization', `Bearer ${apiToken}`)
+        return fetch(`${serverUrl}${path}`, { ...init, headers })
+    },
+}).withGrant(grant)
+await script.me()
+```
+
+A screen follows a run until it ends:
+
+```ts
+let run = await operator.run(id, { signal })
+while (run.state === 'queued' || run.state === 'running') {
+    show(run)
+    run = await operator.run(id, { since: run.rev, signal })
+}
+show(run)
+```
 
 ### Text from the server is data
 
@@ -6182,7 +6297,7 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 - **The arguments** are not checked against the TypeScript types. A function checks its own input (with zod, for example).
 - A function that is not exported from `server/rpc.ts` still works. Its call has the types `unknown`.
 
-`ctx.auth.events(filter)` reads a page of the auth event log (`_auth_events`) for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
+`ctx.auth.events(filter)` reads a page of the auth event log (`_auth_events`) for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). A role with an operator group reads the operator events of its groups. An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
 
 The `ctx` of a job, a hook, an `after` hook, cron, a seed, a migration step, a listener or a channel rule has no `ctx.auth`, so a call of `ctx.auth.events` there is a JS `TypeError`. The server checks the call that sends the request, not the `ctx` that the function came from: a `ctx.auth` kept from a route or rpc call and called in a call that has no caller throws `unavailable_here`. So does a call in a public route with no caller, and a call when the server has no auth service.
 

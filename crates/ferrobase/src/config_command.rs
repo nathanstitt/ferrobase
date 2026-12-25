@@ -121,8 +121,8 @@ pub struct ConfigCommon {
     pub config: Option<PathBuf>,
 }
 
-/// One line of the output.
-enum Entry {
+/// One line of the output. `GET operator/settings` reads the same entries (`config_view`).
+pub(crate) enum Entry {
     /// A key with a value.
     Value {
         key: String,
@@ -131,7 +131,7 @@ enum Entry {
         json_text: bool,
         /// The server derives the value from other settings (no layer gave one).
         derived: bool,
-        source: String,
+        source: Source,
     },
     /// A secret: its source, or none when it is not set. `empty` is true for a set value with no text (only its length
     /// is read, never its text).
@@ -446,29 +446,48 @@ struct Defaults {
 }
 
 fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> anyhow::Result<Vec<Entry>> {
+    // The keys of the installed packages, as a start adds them: `GET operator/settings` lists the same keys.
+    let mut registry = registry.clone();
+    for package in packages {
+        let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
+        let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
+        registry.add_package_keys(package.name.as_str(), &settings.chain(secrets).collect::<Vec<_>>())?;
+    }
+    let registry = &registry;
     let mut flags = Vec::new();
     flags.extend(common.public_url.clone().map(|url| ("http.publicUrl".to_string(), url)));
     let start = AuthStart { flags, env_file: common.env_file.clone(), config: common.config.clone(), ..AuthStart::default() };
     let layers = serve_settings::layers(&common.data, common.app.as_deref(), None, &start)?;
     serve_settings::check(&layers, registry)?;
     let auth = AuthSettings::load(&layers, registry).map_err(|error| anyhow::anyhow!(error.message))?;
-    let serve = serve_settings::resolve(&ServeGiven::default(), &layers, registry)?;
-    let code = serve_settings::server_code_of(ServerCodeFlags::default(), &layers, registry)?;
-    let files = FileSettings::resolve(&layers, registry)?;
-    let mail = MailSettings::resolve(&layers, registry)?;
-    let push = PushSettings::resolve(&layers, registry)?;
-    let log = LogSettings::resolve(&layers, registry)?;
-    let backup = BackupSettings::resolve(&layers, registry, &common.data)?;
-    let tls = TlsSettings::resolve(&layers, registry)?;
-    let backup_dir = BackupSettings::default_dir(&common.data);
+    entries_of(&layers, registry, &common.data, auth, packages)
+}
+
+/// The entries of `layers`, which the caller has checked, with the settings of auth `auth` of those layers.
+pub(crate) fn entries_of(
+    layers: &Layers,
+    registry: &Registry,
+    data: &Path,
+    auth: AuthSettings,
+    packages: &[Package],
+) -> anyhow::Result<Vec<Entry>> {
+    let serve = serve_settings::resolve(&ServeGiven::default(), layers, registry)?;
+    let code = serve_settings::server_code_of(ServerCodeFlags::default(), layers, registry)?;
+    let files = FileSettings::resolve(layers, registry)?;
+    let mail = MailSettings::resolve(layers, registry)?;
+    let push = PushSettings::resolve(layers, registry)?;
+    let log = LogSettings::resolve(layers, registry)?;
+    let backup = BackupSettings::resolve(layers, registry, data)?;
+    let tls = TlsSettings::resolve(layers, registry)?;
+    let backup_dir = BackupSettings::default_dir(data);
     let pool = code.pool_of(packages);
     let defaults = Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, backup_dir };
-    let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
-    entries.extend(provider_secrets(&layers, registry));
+    let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, layers, registry, &defaults, packages)).collect();
+    entries.extend(provider_secrets(layers, registry));
     Ok(entries)
 }
 
-fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Defaults) -> Entry {
+fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Defaults, packages: &[Package]) -> Entry {
     let key = spec.key.to_string();
     if spec.place == Place::Secret {
         let source = layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key));
@@ -479,11 +498,13 @@ fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Def
     match layers.raw(registry, spec.key) {
         Some((raw, source)) => {
             let json_text = matches!(raw, Raw::Json(_));
-            Entry::Value { key, value: raw_value(&raw, spec.repeat), json_text, derived: false, source: source.describe(spec.key) }
+            Entry::Value { key, value: raw_value(&raw, spec.repeat), json_text, derived: false, source }
         }
         None => {
-            let (value, derived) = default_of(spec.key, defaults);
-            Entry::Value { key, value, json_text: false, derived, source: Source::Default.describe(spec.key) }
+            // A setting of a package has its default in the manifest of the package.
+            let declared = crate::package_settings::declared_default(packages, spec.key);
+            let (value, derived) = declared.map_or_else(|| default_of(spec.key, defaults), |value| (value, false));
+            Entry::Value { key, value, json_text: false, derived, source: Source::Default }
         }
     }
 }
@@ -773,7 +794,7 @@ fn line(entry: &Entry) -> String {
         Entry::Value { key, value, json_text, derived, source } => {
             let text = if *json_text { json_text_of(value) } else { toml_value(value) };
             let shown = if *derived { format!("<derived: {text}>") } else { text };
-            format!("{key} = {shown}  # {}", printable_lines(source))
+            format!("{key} = {shown}  # {}", printable_lines(&source.describe(key)))
         }
         Entry::Secret { key, source: Some(source), empty, hidden, .. } => {
             let note = if *hidden { " (the stored value is hidden)" } else { "" };
@@ -789,7 +810,7 @@ fn line(entry: &Entry) -> String {
 fn json_entry(entry: &Entry) -> Value {
     match entry {
         Entry::Value { key, value, derived, source, .. } => {
-            let mut object = json!({"key": key, "value": value, "source": source});
+            let mut object = json!({"key": key, "value": value, "source": source.describe(key)});
             if *derived {
                 object["derived"] = Value::Bool(true);
             }

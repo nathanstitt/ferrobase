@@ -40,6 +40,8 @@ pub enum RouteAuth {
     Pending,
     /// A bearer of a manager (spec 6).
     Manager,
+    /// A bearer of a manager or of a role that holds an operator group (R48; plan G16 PR 2, ruling 13).
+    EventReader,
     /// A bearer of a superuser.
     Superuser,
     /// The refresh cookie or a refresh token in the body (R3; R4 also takes a bearer).
@@ -118,12 +120,12 @@ pub struct RouteInfo {
 }
 
 impl RouteInfo {
-    /// True when the route reads a bearer: the kinds `bearer`, `step`, `manager` and `superuser`, R4 (a bearer, the
+    /// True when the route reads a bearer: the kinds `bearer`, `step`, `manager`, `eventReader` and `superuser`, R4 (a bearer, the
     /// cookie or a body token), R25 and R26 (a pending step or a bearer), and R34 and R37 (a bearer for `link` and
     /// `reauth`).
     #[must_use]
     pub fn reads_bearer(&self) -> bool {
-        matches!(self.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::Superuser)
+        matches!(self.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::EventReader | RouteAuth::Superuser)
             || ["R4", "R25", "R26", "R34", "R37"].contains(&self.id)
     }
 }
@@ -514,7 +516,7 @@ pub static ROUTES: &[RouteInfo] = &[
         id: "R48",
         method: Method::GET,
         path: "/admin/events",
-        auth: RouteAuth::Manager,
+        auth: RouteAuth::EventReader,
         limit: LimitClass::G,
         limited: LimitedKinds::No,
         api_token: ApiTokenUse::ReadAdmin,
