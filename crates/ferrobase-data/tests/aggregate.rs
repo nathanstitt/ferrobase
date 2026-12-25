@@ -8,7 +8,7 @@ use std::{
 };
 
 use ferrobase_data::{
-    AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, CollectionName, Database, Expr, Group, MAX_AGGREGATE_BYTES,
+    AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Authority, CollectionName, Database, Expr, Group, MAX_AGGREGATE_BYTES,
     MAX_GROUP_FIELDS, MAX_GROUPS, MAX_INT, MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, Op, Options, PackageName, QueryError, Row,
     Scalar, Schema, User, Value, test_id,
 };
@@ -221,6 +221,37 @@ fn a_field_with_a_read_rule_is_refused_for_every_user() {
         assert_eq!(refused, QueryError::InvalidAggregate(AggregateError::HiddenField { field: field.into() }));
         assert_eq!(refused.code(), "invalid_aggregate");
     }
+}
+
+#[test]
+fn full_authority_groups_and_measures_a_field_with_a_read_rule() {
+    // Server code with full authority reads the real values of `h` and `open` of every row (`x2` is a draft of bob's, which
+    // the read rule hides from alice); a user is still refused (`a_field_with_a_read_rule_is_refused_for_every_user`).
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    insert(
+        &db,
+        vec![
+            ("x1", vec![("h", Scalar::Int(1)), ("open", Scalar::Int(2))]),
+            ("x2", vec![("h", Scalar::Int(1)), ("open", Scalar::Int(3)), ("e", text("draft")), ("owner", text(&test_id("bob")))]),
+            ("x3", vec![("h", Scalar::Int(2)), ("open", Scalar::Int(7))]),
+        ],
+    );
+    let sums = query(&["h"], vec![measure(AggregateFn::Sum, Some("open"), "s"), count()]);
+    let grouped = db.aggregate_records(&Authority::Full, &things(), None, &sums).unwrap();
+    assert_eq!(
+        grouped.groups,
+        vec![
+            group(vec![Scalar::Int(1)], vec![("s", Scalar::Int(5)), ("count", Scalar::Int(2))]),
+            group(vec![Scalar::Int(2)], vec![("s", Scalar::Int(7)), ("count", Scalar::Int(1))]),
+        ]
+    );
+    let highest = query(&[], vec![measure(AggregateFn::Max, Some("h"), "m")]);
+    let measured = db.aggregate_records(&Authority::Full, &things(), None, &highest).unwrap();
+    assert_eq!(measured.groups, vec![group(vec![], vec![("m", Scalar::Int(2))])]);
+    // The same request with the authority of a user is refused, as for an `agg` frame.
+    let refused = db.aggregate_records(&Authority::User(alice()), &things(), None, &sums).unwrap_err();
+    assert_eq!(refused, QueryError::InvalidAggregate(AggregateError::HiddenField { field: "h".into() }));
 }
 
 #[test]

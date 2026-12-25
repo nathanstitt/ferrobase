@@ -410,6 +410,31 @@ fn an_error_of_an_aggregate_holds_no_value_of_a_row() {
     }
 }
 
+#[test]
+fn full_authority_groups_by_a_field_with_a_read_rule_and_a_user_is_refused() {
+    let server = server(
+        "jobs.define('hidden', async ({ payload }) => {
+    const request = { groupBy: ['secret'], measures: [{ fn: 'count', as: 'n' }] }
+    const refused = async (run) => {
+        try { await run(); return 'none' } catch (error) { return error.code }
+    }
+    return {
+        full: await db.aggregate('notes/authors', request),
+        tx: await db.transaction(async (tx) => tx.aggregate('notes/authors', request)),
+        max: (await db.aggregate('notes/authors', { measures: [{ fn: 'max', field: 'secret', as: 'm' }] }))[0].values.m,
+        bob: await refused(() => db.as(payload.bob).aggregate('notes/authors', request)),
+        txBob: await refused(() => db.transaction(async (tx) => tx.as(payload.bob).aggregate('notes/authors', request))),
+    }
+})
+",
+    );
+    let groups = json!([{ "group": ["s1"], "values": { "n": 1 } }, { "group": ["s2"], "values": { "n": 1 } }]);
+    assert_eq!(
+        server.ran("hidden"),
+        Ok(json!({ "full": groups, "tx": groups, "max": "s2", "bob": "invalid_aggregate", "txBob": "invalid_aggregate" }))
+    );
+}
+
 // ---- E5: the open transaction ----
 
 #[test]

@@ -6252,7 +6252,7 @@ pub(crate) fn aggregate_on(
     query: &AggregateQuery,
 ) -> Result<AggregateSnapshot, QueryError> {
     let definition = definition_in(schema, collection)?;
-    let aggregate = definition.checked_aggregate(query).map_err(QueryError::InvalidAggregate)?;
+    let aggregate = definition.checked_aggregate(query, authority).map_err(QueryError::InvalidAggregate)?;
     if let Some(filter) = filter {
         definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
     }

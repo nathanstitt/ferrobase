@@ -4192,7 +4192,7 @@ const byOwner = createCollection(
 ### Rules and limits
 
 - **The read rule applies.** The server counts only the rows that the user may read. Two users can see two different counts.
-- **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time.
+- **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time. This rule applies to the authority of a user only (an `agg` frame, `POST records/aggregate`, `db.as(user).aggregate`, `ctx.db` of a route): server code with full authority (`db.aggregate`, `tx.aggregate`, `ctx.admin.db.aggregate`) can group by and measure such a field, because no rule applies to it.
 - A group field is `id` or a field of kind text, enum, bool, int, date or relation. A `real` field and a `json` field cannot group rows. `sum` and `avg` of a `date` field are refused. The types cannot tell a `real` from an `int`, or a `date` from an `int`, so the server refuses these two cases with `invalid_aggregate`.
 - A text group field (text, enum, relation) groups by bytes, as filters and orders compare text: "Foo" and "foo" are two groups.
 - `key` is reserved: a group field or a measure cannot be named `key`.
