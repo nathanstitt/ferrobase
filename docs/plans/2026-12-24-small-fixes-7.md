@@ -839,6 +839,19 @@ Rule (owner): null or an integer from 1 to 2^53-1, optional, no default. A json 
 
 Rule (owner): today `try_acquire` gives `'none'` when the 4 places are busy (40 loads at once: 36 empty frames). Now a call that finds no free place waits for one in a bounded queue: at most `FRAME_QUEUE_LEN` waiting calls, each waits at most `FRAME_QUEUE_WAIT`. A call that finds the queue full, or whose wait ends, gives `'none'` (fail closed stays for a real overload) with a rate-limited warn `frame_calls_busy` (use an existing rate-limited log helper if there is one; else at most one line per second, with the count of the skipped lines). No result cache (the answer can depend on the request). The permits stay 4. The queue wait and the place wait of the pool are separate. **Controller ruling:** `FRAME_QUEUE_WAIT` = 1 s (the same as `FRAME_PLACE_WAIT`; 250 ms leaves too small a margin over 40 × 20 ms / 4 = 200 ms on a slow CI machine), `FRAME_QUEUE_LEN` = 64 — cost if wrong: an overloaded page load waits up to 1 s more before `'none'`. Red tests: `forty_page_loads_at_once_all_get_the_answer_of_the_function` (40 concurrent loads, a handler that waits 20 ms, all get its answer); `a_page_load_past_the_queue_wait_gets_none_and_a_log` (hold the 4 places with handlers that wait on a flag; use paused tokio time or a held flag, not a real sleep); `a_page_load_when_the_queue_is_full_gets_none_at_once`. README: the queue, its two bounds, and when `'none'` comes.
 
+### Task 39: G141 (security) a sign-out reads the refresh token before its local delete (owner add)
+
+**Files:** `client/src/auth/index.ts` (`signOut`, `signOutAll`, `readRefresh`, the signed-out step that calls `storage.set(keys.refresh, null)`), `client/src/auth/storage.ts` and `client/src/auth/native.ts` (`secureStorage`, the storage contract), client tests beside the auth and storage tests, README / client/README.md (storage contract, sign-out result).
+
+Seen by TinyCld on an Android emulator 3 of 3 times: signOut and signOutAll start `readRefresh()` (`storage.get`) and do not wait for it; the signed-out step then calls `storage.set(keys.refresh, null)`. With `secureStorage` on Android (react-native-keychain) the delete removes the key while the read still decrypts; the read throws "Empty key extracted!", the server call never goes out, and the session stays valid on the server.
+
+Rule (owner), fix at the root, all three parts:
+1. `secureStorage` and the storage contract run the calls of one key in order: a set or delete of a key waits for the running get of that key. A contract test for every storage adapter: a get started before a set returns the old value and never throws.
+2. The local sign-out's delete of the refresh token starts after `readRefresh` has ended (it need not wait for the server call).
+3. A sign-out whose server call could not go out says so: the result's `server` is an error with code `storage`, never success; nothing is swallowed.
+
+Red test first: a fake storage whose get resolves after a concurrent set reproduces the bug (the server call is missing) before the fix.
+
 ## Order notes
 
 - Owner notes 2026-12-24: Task 4 README says origin 'server' no longer matches offboard after hooks. Task 17 release note says a protocol-8 client is refused. Task 15 has a test that the thumb type is image/webp, as the HTTP thumb route. Task 7 covers all four cycle pre-pass sites (enqueue, cronPayloadText, channels.publish, tokens data). Task 26 runs after Task 7.
