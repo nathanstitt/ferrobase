@@ -261,6 +261,14 @@ hooks.after('notes/notes', 'update', ({ record, old, origin }: AfterUpdateContex
     if (origin === 'offboard') return
     log.info('notes.after', 'changed', { from: old.title, to: record.title })
 })
+// Only an `after` hook sees `offboard`, the commit of a user delete: a guard, a `before` and a `beforeCommit` hook never do.
+export const afterOrigin: AfterCreateContext<'notes/notes'>['origin'] = 'offboard'
+// @ts-expect-error a guard never sees `offboard`
+export const guardOrigin: GuardCreateContext<'notes/notes'>['origin'] = 'offboard'
+// @ts-expect-error a `before` hook never sees `offboard`
+export const beforeOrigin: BeforeUpdateContext<'notes/notes'>['origin'] = 'offboard'
+// @ts-expect-error a user delete runs no `beforeCommit` hook
+export const commitOrigin: BeforeCommitContext<'notes/notes'>['origin'] = 'offboard'
 hooks.after('notes/notes', 'delete', ({ record, user, authority }: AfterDeleteContext<'notes/notes'>) => {
     const caller: UserDb | null = user === null ? null : db.as(user)
     log.info('notes.after', 'deleted', { id: record.id, caller: caller !== null, full: authority === 'full' })

@@ -95,8 +95,9 @@ pub enum WriteSource {
     /// A write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write, whatever
     /// that write was.
     Hook,
-    /// The commit of a user delete (the offboard write), as its `after` hooks see it: the users row, each reassigned row
-    /// and each write of `hooks.offboard`. Only `Database::offboard_write*` makes it, for the commit event only. The
+    /// The commit of a user delete (the offboard write), as its `after` hooks see it, for each row of that commit: the
+    /// users row, each reassigned row, each write of the offboard hooks and of their nested hooks, and each removed group
+    /// membership. Only `Database::offboard_write*` makes it, for the commit event only. The
     /// writes of such an `after` run are `Server`, as for any run.
     Offboard,
 }

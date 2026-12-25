@@ -447,7 +447,9 @@ declare module 'ferrobase:server' {
      * RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and for
      * each write of an `after` hook (a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit`
      * hook makes inside the transaction of another write, whatever that write was. `offboard` is for the commit of a user
-     * delete, as its `after` hooks see it: the users row, each reassigned row and each write of `hooks.offboard`. Only an
+     * delete, as its `after` hooks see it, for each row of that commit: the users row, each reassigned row, each write of
+     * `hooks.offboard.before` and `hooks.offboard` and of the `before` hooks of those writes, and each removed row of
+     * `group_members`. Only an
      * `after` hook gets `offboard`; a test of `origin === 'server'` does not match it. `client` is set only for a real
      * client batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from
      * clients, use `fieldRules`; `origin` is for a hook that must act differently for a client write.

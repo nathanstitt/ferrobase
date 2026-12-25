@@ -1,6 +1,6 @@
 // The server code of the tests of the user of an `after` hook of `users`: each hook keeps what it saw in KV, and a
 // public route reads it, so that a test needs no access to the output of the server.
-import { hooks, kv, routes } from 'ferrobase:server'
+import { auth, hooks, kv, routes } from 'ferrobase:server'
 
 for (const op of ['create', 'update', 'delete'] as const) {
     hooks.after('users', op, async ({ record, user, authority, origin, seq }) => {
@@ -11,6 +11,12 @@ for (const op of ['create', 'update', 'delete'] as const) {
 }
 
 // Each row with its key: one key for each run of a hook, so a test sees a run that came twice.
+// `auth.admin.remove` of server code, as the signed-in user of the call.
+routes.post('/remove', async (request) => {
+    const { id } = (await request.json()) as { id: string }
+    return Response.json(await auth.admin.remove(id))
+})
+
 routes.get('/seen', async () => Response.json((await kv.list({ prefix: 'seen:' })).map((row) => ({ key: row.key, ...row.value }))), {
     public: true,
 })

@@ -2,8 +2,8 @@
 //! fixture `tests/fixtures/after_user` has the package `watch`, whose hooks keep `{ op, record, user, authority, origin }`
 //! of each write of `users` in KV, and a public route that reads them. Its `package.json` gives the roles of TinyCld
 //! (`owner` and `admin` are managers). A write of a manager or of a superuser (also by an API token) through R40, R43
-//! and R44 gives the hook that signed-in user; a write of the CLI gives `null`. Each one has the authority `full` and
-//! the origin `server`.
+//! and R44 gives the hook that signed-in user; a write of the CLI gives `null`. Each one has the authority `full`, and
+//! the origin `server`, but each user delete (R44, `auth.admin.remove`, R57, the CLI) has the origin `offboard`.
 //!
 //! Test rules: no sleep, no time bound. The server is `ferrobase test-server`: `/_test/settled` answers when each
 //! `after` hook of the writes before it ended, so the test reads the exact set of the hook rows.
@@ -182,6 +182,32 @@ fn an_after_hook_of_an_admin_route_write_gets_the_signed_in_user() {
         row("update", &m3, &by_root, "server"),
         row("update", &m4, &Value::Null, "server"),
     ];
+    want.sort();
+    assert_eq!(added, want);
+}
+
+/// Each other path of a user delete shares the commit of R44: `auth.admin.remove` of server code (a route of the
+/// owner), R57 (`DELETE /api/auth/me`) and the CLI `delete-user`. The hook of each deleted row gets the origin
+/// `offboard`, with `user` null.
+#[test]
+fn an_after_hook_of_each_other_user_delete_gets_the_origin_offboard() {
+    let (app, tmp) = (fixture_app(), ferrobase_testlog::private_tempdir());
+    let server = TestServer::start(app.path(), tmp.path());
+    let (_, owner_token) = server.user("owner", false);
+    let (m1, _) = server.user("member", false);
+    let (m2, m2_token) = server.user("member", false);
+    let (m3, _) = server.user("member", false);
+    let before = server.seen();
+
+    let (status, body) = server.call("POST", "/api/watch/remove", &owner_token, Some(&json!({"id": m1})));
+    assert_eq!(status, 200, "auth.admin.remove: {body}");
+    let (status, body) = server.call("DELETE", "/api/auth/me", &m2_token, None);
+    assert_eq!(status, 200, "R57: {body}");
+    server.cli(&["delete-user", "--user", &m3]);
+
+    let mut added: Vec<String> = server.seen().into_iter().filter(|(key, _)| !before.contains_key(key)).map(|(_, row)| row).collect();
+    added.sort();
+    let mut want = [&m1, &m2, &m3].map(|id| row("update", id, &Value::Null, "offboard")).to_vec();
     want.sort();
     assert_eq!(added, want);
 }
