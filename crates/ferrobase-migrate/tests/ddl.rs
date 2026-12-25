@@ -84,6 +84,13 @@ const MAX_INT: i64 = 9_007_199_254_740_991;
 const MAX_DATE: i64 = 8_640_000_000_000_000;
 
 #[test]
+fn a_text_column_with_max_bytes_checks_its_bytes() {
+    let field = Field { field_type: FieldType::Text, required: false, default: None, read: None, write: None, max_bytes: Some(10) };
+    let definition = column_definition("demo_notes", "body", &field).expect("definition");
+    assert_eq!(definition, r#""body" TEXT CONSTRAINT "ck_demo_notes_body" CHECK (octet_length("body") <= 10)"#);
+}
+
+#[test]
 fn an_int_and_a_date_column_check_their_range_and_a_nullable_one_takes_null() {
     for (field_type, max, check) in [
         (FieldType::Int, MAX_INT, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -9007199254740991 AND 9007199254740991)"#),
