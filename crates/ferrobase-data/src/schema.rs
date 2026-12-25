@@ -887,16 +887,17 @@ const NULL_DEFAULT: &str = "a default cannot be null; leave the default out";
 const RELATION_DEFAULT: &str = "a relation field cannot have a default";
 const FILE_DEFAULT: &str = "a file field cannot have a default";
 
-/// The largest `maxBytes` of a file field: 2^53 - 1, the largest integer that a JavaScript number holds exactly.
-const MAX_FILE_BYTES: u64 = 9_007_199_254_740_991;
+/// The largest `maxBytes` of a file field and of a server find: 2^53 - 1, the largest integer that a JavaScript number
+/// holds exactly.
+pub(crate) const MAX_SAFE_INTEGER_BYTES: u64 = 9_007_199_254_740_991;
 
 /// The `maxBytes` of a file field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
 fn file_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
-    let refused = || format!("\"maxBytes\" must be null or an integer from 1 to {MAX_FILE_BYTES}");
+    let refused = || format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}");
     match json {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Number(number) => {
-            number.as_u64().filter(|bytes| (1..=MAX_FILE_BYTES).contains(bytes)).map(Some).ok_or_else(refused)
+            number.as_u64().filter(|bytes| (1..=MAX_SAFE_INTEGER_BYTES).contains(bytes)).map(Some).ok_or_else(refused)
         }
         _ => Err(refused()),
     }

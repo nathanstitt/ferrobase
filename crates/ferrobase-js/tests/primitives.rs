@@ -1996,6 +1996,10 @@ fn bad_fields_options_throw() {
         () => db.get('notes/notes', '{n1}', {{ fields: [1] }}),
         () => db.get('notes/notes', '{n1}', {{ fields: ['nope'] }}),
         () => db.get('notes/notes', '{n1}', 'title'),
+        // An absent maxBytes (undefined, null) with expand is no TypeError: the request reaches Rust, which refuses the
+        // unknown path `x`.
+        () => db.find('notes/notes', {{ maxBytes: undefined, expand: ['x'] }}),
+        () => db.find('notes/notes', {{ maxBytes: null, expand: ['x'] }}),
     ]
     const out = []
     for (const run of tries) {{
@@ -2007,8 +2011,8 @@ fn bad_fields_options_throw() {
     ));
     server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
     let got = server.run("bad", "null").map(|text| json(&text));
-    let (t, i) = ("TypeError", "invalid_request");
-    assert_eq!(got, Ok(serde_json::json!([t, t, i, i, t, t, t, t, t, t, t, t, i, i, i, i, t, t, i, t])));
+    let (t, i, x) = ("TypeError", "invalid_request", "invalid_expand");
+    assert_eq!(got, Ok(serde_json::json!([t, t, i, i, t, t, t, t, t, t, t, t, i, i, i, i, t, t, i, t, x, x])));
 }
 
 /// g123 guard: a `fields` property that app code put on `Object.prototype` is not an option of `db.find` or `db.get`:

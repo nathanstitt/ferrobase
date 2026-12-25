@@ -130,3 +130,27 @@ jobs.define('full', async () => {
     assert_eq!(server.ran("titles"), Ok(json!([ROWS, 0, true])));
     assert_eq!(server.ran("full"), Err(CallError::OutOfMemory));
 }
+
+/// g123 Task 7: the same 100 rows of 1 MiB. A find with `maxBytes` of 4 MiB stops before it copies the fifth row and
+/// throws a catchable `result_too_large` that names `maxBytes`, so the call does not run out of memory; with
+/// `fields: ['title']` the same bound holds all 100 rows.
+#[test]
+fn a_find_with_max_bytes_is_result_too_large_and_not_out_of_memory() {
+    let server = server(
+        "jobs.define('bounded', async () => {
+    try { await db.find('notes/notes', { maxBytes: 4 << 20 }) } catch (e) { return [e.code, e.message.includes('maxBytes')] }
+    return 'no error'
+})
+jobs.define('titles', async () => {
+    const rows = await db.find('notes/notes', { fields: ['title'], maxBytes: 4 << 20 })
+    return [rows.length, rows.filter((r) => 'body' in r).length]
+})
+",
+    );
+    let body = "x".repeat(BODY_BYTES);
+    for first in (0..ROWS).step_by(ROWS_PER_WRITE) {
+        server.db.write_as(&Authority::Full, (first..first + ROWS_PER_WRITE).map(|index| note(index, &body)).collect()).unwrap();
+    }
+    assert_eq!(server.ran("bounded"), Ok(json!(["result_too_large", true])));
+    assert_eq!(server.ran("titles"), Ok(json!([ROWS, 0])));
+}

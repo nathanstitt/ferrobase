@@ -51,8 +51,8 @@ pub enum ReadOptionError {
 
 /// The shape options of a server read (`fields`, the field lists of expand paths, `maxBytes`), as the request gave them.
 /// The data core checks `fields` and each list of `expand_fields` against the schema (`field_list`), so a bad name is
-/// refused, never ignored; a path of `expand_fields` must be a node of the read's expand plan. `max_bytes` is not read yet
-/// (lane g123, Task 7).
+/// refused, never ignored; a path of `expand_fields` must be a node of the read's expand plan. `max_bytes` bounds the
+/// stored bytes of the selected columns of a find (`server_read::find_shaped_on`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReadShape {
     /// The field list of the root rows; `None`: every field.

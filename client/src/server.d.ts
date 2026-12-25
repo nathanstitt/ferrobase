@@ -184,7 +184,13 @@ declare module 'ferrobase:server' {
           }
         | {
               readonly expand?: undefined
-              /** The largest size of the answer, in bytes. Not with `expand` (at run time a `TypeError`). */
+              /**
+               * The most stored bytes of the rows, an integer from 1 to 2^53 - 1. Each row counts the stored bytes of
+               * the columns that the read selects (the listed `fields`, `id`, `_version`, and the columns of a field
+               * read rule): a text or a blob its byte length, a number 8, null 0. The read measures a row before it
+               * copies it. When the next row does not fit, the read throws `result_too_large` and gives no rows. Not
+               * with `expand` (at run time a `TypeError`).
+               */
               readonly maxBytes?: number
           }
     )

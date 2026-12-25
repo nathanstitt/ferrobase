@@ -19,7 +19,7 @@ use crate::{
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm},
     scalar::{Row, User, Value},
-    schema::{Collection, Schema},
+    schema::{Collection, MAX_SAFE_INTEGER_BYTES, Schema},
 };
 
 /// Refuses a plan whose root or node collections have a field that the key `expand` would hide.
@@ -338,12 +338,14 @@ pub(crate) fn find_on(
 /// `find_on` with the related records of `query.expand` (`expanded_on`) and the field list `query.shape.fields`: each row
 /// is projected for `authority` first (a field read rule judges the same row as in a read with no list, ruling R4), then
 /// keeps only the listed fields, `id`, `_version` and `expand`. The root row also selects the forward link fields of
-/// the plan (ruling R6), which it does not return unless they are listed.
+/// the plan (ruling R6), which it does not return unless they are listed. With `query.shape.max_bytes`, each row is
+/// measured on the stored bytes of the selected columns before it is copied (R7).
 ///
 /// # Errors
 ///
 /// As `find_on`; an unknown or duplicate name in `query.shape.fields` (`invalid_request`); `query.shape.expand_fields`
-/// with no `query.expand` (`Internal`); and the errors of `expanded_on`.
+/// with no `query.expand` (`Internal`); a `max_bytes` outside 1 to 2^53 - 1, or with `query.expand` (`invalid_request`);
+/// rows past `max_bytes` (`result_too_large`); and the errors of `expanded_on`.
 pub(crate) fn find_shaped_on(
     conn: &Connection,
     schema: &Schema,
@@ -356,12 +358,17 @@ pub(crate) fn find_shaped_on(
         // The dispatch makes the plan from the same paths, so this is a fault of the server; it is refused, never ignored.
         return Err(QueryError::Internal("field lists of expand paths with no expand".into()));
     }
+    let max_bytes = checked_max_bytes(shape.max_bytes, expand.is_some())?;
     let definition = definition(schema, collection)?;
     let condition = find_condition(schema, definition, authority, collection, filter, order, limit)?;
     let links = expand.map_or_else(Vec::new, |plan| plan.link_fields(None));
     let condition = with_fields(condition, collection, definition, authority, shape.fields.as_deref(), &links)?;
     // With no limit, one row more than the most tells a full result from one that is too large.
-    let rows = select_rows(conn, collection, &condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
+    let bound = limit.unwrap_or(MAX_FIND_ROWS + 1);
+    let rows = match max_bytes {
+        Some(max_bytes) => rows_within(conn, collection, &condition, bound, max_bytes)?,
+        None => select_rows(conn, collection, &condition, Some(bound))?,
+    };
     if limit.is_none() && rows.len() > MAX_FIND_ROWS {
         tracing::debug!(collection = %collection, limit = MAX_FIND_ROWS, "a read of server code has too many rows");
         return Err(QueryError::TooManyRows { limit: MAX_FIND_ROWS });
@@ -373,6 +380,37 @@ pub(crate) fn find_shaped_on(
     };
     strip_rows(&condition, &mut rows);
     Ok(rows)
+}
+
+/// The `maxBytes` of a find, checked (rulings R8, R10): an integer from 1 to 2^53 - 1, and never with an expand plan. The
+/// JS half refuses both before it sends; this is the second layer.
+fn checked_max_bytes(max_bytes: Option<u64>, with_expand: bool) -> Result<Option<NonZeroU64>, QueryError> {
+    let Some(bytes) = max_bytes else {
+        return Ok(None);
+    };
+    let range = || QueryError::InvalidReadOption(ReadOptionError::MaxBytesRange { max: MAX_SAFE_INTEGER_BYTES });
+    let bytes = NonZeroU64::new(bytes).filter(|bytes| bytes.get() <= MAX_SAFE_INTEGER_BYTES).ok_or_else(range)?;
+    if with_expand {
+        return Err(QueryError::InvalidReadOption(ReadOptionError::MaxBytesWithExpand));
+    }
+    Ok(Some(bytes))
+}
+
+/// The rows of `condition`, at most `limit`, while the sum of their stored bytes is at most `max_bytes` (ruling R7: the
+/// columns that the statement selects). A row that does not fit is `ResultTooLarge` (R9), never a part of the rows; the
+/// error does not name the row.
+fn rows_within(
+    conn: &Connection,
+    collection: &CollectionName,
+    condition: &Condition<'_>,
+    limit: usize,
+    max_bytes: NonZeroU64,
+) -> Result<Vec<Row>, QueryError> {
+    let RowsWithin { rows, stop } = select_rows_within(conn, collection, condition, limit, max_bytes)?;
+    match stop {
+        Some(stop) => Err(QueryError::ResultTooLarge { max_bytes: max_bytes.get(), next_bytes: stop.next_bytes }),
+        None => Ok(rows),
+    }
 }
 
 /// `find_on` with a byte bound: the rows in order while the sum of their stored bytes is at most `max_bytes`, at most

@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Direction, Expr, FindQuery, Nulls, Op, Options, OrderTerm, PackageName, QueryError, ReadShape,
-    Row, RowId, Schema, User, Value, test_id,
+    Authority, CollectionName, Database, Direction, Expr, FindQuery, Nulls, Op, Options, OrderTerm, PackageName, QueryError,
+    ReadOptionError, ReadShape, Row, RowId, Schema, User, Value, test_id,
 };
 use serde_json::json;
 
@@ -492,4 +492,127 @@ fn a_hidden_field_of_a_node_is_absent_for_a_user() {
     let bobs = &expand_of(row_of(&rows, "n2"))["author"];
     assert_eq!(json_keys(bobs), set(&["id", "secret", "_version"]), "{bobs}");
     assert_eq!(bobs["secret"], json!("sb"));
+}
+
+// Task 7: `maxBytes` of a find (rulings R7, R9, R10; owner answer O6).
+
+/// The stored bytes of `row` as the read selected it: the byte length of a text, 8 for an integer or a boolean (SQLite
+/// stores it as an integer), 0 for null.
+fn stored_bytes(row: &Row) -> u64 {
+    row.values()
+        .map(|value| match value {
+            Value::Null => 0,
+            Value::Bool(_) | Value::Int(_) | Value::Real(_) => 8,
+            Value::Text(text) => text.len() as u64,
+            Value::Json(json) => panic!("the maxBytes tests write no json value: {json}"),
+        })
+        .sum()
+}
+
+/// The notes `m1`, `m2`, `m3` of alice, each with a `label` of 1,000 bytes; then each row of a full read, in id order.
+fn wide_notes(db: &Database) -> Vec<Row> {
+    let label = "l".repeat(1_000);
+    db.write_as(&Authority::Full, ["m1", "m2", "m3"].iter().map(|name| note(name, &alice(), &[("label", text(&label))])).collect())
+        .unwrap();
+    let rows = db
+        .find_records_shaped(
+            &Authority::Full,
+            &notes(),
+            &FindQuery { filter: None, order: &[], limit: None, expand: None, shape: &ReadShape::default() },
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    rows
+}
+
+/// A find with full authority, the field list `fields`, the limit `limit` and `maxBytes` `max_bytes`.
+fn find_max(db: &Database, fields: Option<&[&str]>, limit: Option<usize>, max_bytes: u64) -> Result<Vec<Row>, QueryError> {
+    let shape = ReadShape { fields: fields.map(names), max_bytes: Some(max_bytes), ..ReadShape::default() };
+    db.find_records_shaped(&Authority::Full, &notes(), &FindQuery { filter: None, order: &[], limit, expand: None, shape: &shape })
+}
+
+fn ids_of(rows: &[Row]) -> Vec<String> {
+    rows.iter().map(id_of).collect()
+}
+
+#[test]
+fn find_with_max_bytes_gives_the_rows_that_fit() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let full = wide_notes(&db);
+    let all: u64 = full.iter().map(stored_bytes).sum();
+    assert!(all > 3_000, "{all}");
+    let rows = find_max(&db, None, None, all).unwrap();
+    assert_eq!(rows, full);
+}
+
+#[test]
+fn rows_past_max_bytes_are_result_too_large() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let full = wide_notes(&db);
+    let (first, second) = (stored_bytes(&full[0]), stored_bytes(&full[1]));
+    let error = find_max(&db, None, None, first + 1).unwrap_err();
+    assert_eq!(error, QueryError::ResultTooLarge { max_bytes: first + 1, next_bytes: second });
+    assert_eq!(error.code(), "result_too_large");
+    let message = error.to_string();
+    assert!(message.contains("maxBytes") && message.contains(&second.to_string()), "{message}");
+    for row in &full {
+        assert!(!message.contains(&id_of(row)), "{message}");
+    }
+}
+
+#[test]
+fn the_first_row_alone_above_max_bytes_is_result_too_large() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let full = wide_notes(&db);
+    let first = stored_bytes(&full[0]);
+    let error = find_max(&db, None, None, first - 1).unwrap_err();
+    assert_eq!(error, QueryError::ResultTooLarge { max_bytes: first - 1, next_bytes: first });
+    // A limit that stops the read before a row that does not fit is no error.
+    let rows = find_max(&db, None, Some(1), first).unwrap();
+    assert_eq!(ids_of(&rows), ids_of(&full[..1]));
+}
+
+#[test]
+fn max_bytes_with_fields_measures_only_the_selected_columns() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let full = wide_notes(&db);
+    let all: u64 = full.iter().map(stored_bytes).sum();
+    // The label is 1,000 of the bytes of each row: the full read does not fit in a third of them.
+    let bound = all / 3;
+    assert_eq!(find_max(&db, None, None, bound).map_err(|error| error.code()), Err("result_too_large"));
+    let rows = find_max(&db, Some(&["title"]), None, bound).unwrap();
+    assert_eq!(ids_of(&rows), ids_of(&full));
+    for row in &rows {
+        assert_eq!(keys(row), set(&["id", "title", "_version"]));
+    }
+    // The bound is the stored bytes of `id`, `title` and `_version`: one byte less refuses the last row.
+    let listed: u64 = rows.iter().map(stored_bytes).sum();
+    let error = find_max(&db, Some(&["title"]), None, listed - 1).unwrap_err();
+    assert_eq!(error, QueryError::ResultTooLarge { max_bytes: listed - 1, next_bytes: stored_bytes(&rows[2]) });
+}
+
+#[test]
+fn max_bytes_out_of_range_or_with_expand_is_invalid_request() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    wide_notes(&db);
+    let max = 9_007_199_254_740_991;
+    for bytes in [0, max + 1] {
+        let error = find_max(&db, None, None, bytes).unwrap_err();
+        assert_eq!(error, QueryError::InvalidReadOption(ReadOptionError::MaxBytesRange { max }), "{bytes}");
+        assert_eq!(error.code(), "invalid_request");
+    }
+    assert_eq!(find_max(&db, None, None, max).map(|rows| rows.len()), Ok(3));
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let plan = expand_schema().expand_plan(&in_demo("notes"), &names(&["author"])).unwrap();
+    let shape = ReadShape { max_bytes: Some(1 << 20), ..ReadShape::default() };
+    let query = FindQuery { filter: None, order: &[], limit: None, expand: Some(&plan), shape: &shape };
+    let error = db.find_records_shaped(&Authority::Full, &in_demo("notes"), &query).unwrap_err();
+    assert_eq!(error, QueryError::InvalidReadOption(ReadOptionError::MaxBytesWithExpand));
+    assert_eq!(error.code(), "invalid_request");
 }

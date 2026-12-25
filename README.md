@@ -5740,6 +5740,22 @@ export async function titles(): Promise<string[]> {
 }
 ```
 
+`maxBytes` sets the most bytes that `db.find` can read. It is an integer from 1 to 2^53 - 1; another number is `invalid_request`, and a value that is not a number throws `TypeError`. The bound counts the stored bytes of the columns that the read selects: the fields of `fields` (all the fields with no list), `id`, `_version`, and the fields that a field read rule reads. A text or a blob counts its length in bytes, a number counts 8, and null counts 0. The read measures each row before it copies the row. When the next row does not fit, the read gives no rows and throws `result_too_large`. You can catch this error. Its message gives `maxBytes` and the stored bytes of the next row, but not the id of the row. A text field has no size limit, so a find of large rows can use all the memory of the call (`out_of_memory`, which you cannot catch). Use `maxBytes` to get an error that you can catch, and `fields` to read only the small fields. `limit` keeps its function: a read that stops at `limit` before a row that does not fit is no error. `maxBytes` and `expand` cannot be used together: TypeScript refuses them, and at run time they throw `TypeError`.
+
+```ts
+import { db } from 'ferrobase:server'
+
+export async function recentTitles(): Promise<string[]> {
+    try {
+        const notes = await db.find('notes/notes', { fields: ['title'], maxBytes: 4 << 20, limit: 100 })
+        return notes.map((note) => note.title)
+    } catch (error) {
+        if ((error as { code?: string }).code === 'result_too_large') return []
+        throw error
+    }
+}
+```
+
 `newId()` makes a ULID, as `newId` of `@ferrobase/client` does. `log` writes an event (see "The log").
 
 ```ts

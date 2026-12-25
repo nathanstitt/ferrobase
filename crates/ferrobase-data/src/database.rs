@@ -786,6 +786,15 @@ pub enum QueryError {
     /// `invalid_request`.
     #[error("invalid read option: {0}")]
     InvalidReadOption(ReadOptionError),
+    /// The rows of a find with `maxBytes` pass that bound (ruling R9, owner answer O6). Its code is `result_too_large`, an
+    /// answer that is too large, not an input (`too_large` is a refused input). The message never names the row.
+    #[error("the rows pass maxBytes {max_bytes}: the next row has {next_bytes} stored bytes; read fewer fields or rows")]
+    ResultTooLarge {
+        /// The `maxBytes` of the find.
+        max_bytes: u64,
+        /// The stored bytes of the first row that does not fit.
+        next_bytes: u64,
+    },
     /// The writer stopped this read to free the WAL (spec section 8.10, "A stop round"). Its code is `server_busy`:
     /// the caller sends the read again.
     #[error("the server stopped this read; send it again")]
@@ -811,6 +820,7 @@ impl QueryError {
             QueryError::SearchBudget { .. } => "too_many_rows",
             QueryError::PackageScope(_) => "package_scope",
             QueryError::InvalidReadOption(_) => "invalid_request",
+            QueryError::ResultTooLarge { .. } => "result_too_large",
             QueryError::Storage(_) | QueryError::Internal(_) => "storage",
         }
     }
