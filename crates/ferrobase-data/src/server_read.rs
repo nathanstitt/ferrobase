@@ -2,7 +2,7 @@
 //! authority or with the rules of a user. Each read gets its condition from `Database::condition`, the one
 //! code path of the read rule (spec section 10.2): the rule is in the SQL `WHERE` of the one statement, so
 //! a row that the rule refuses is never read, never counted toward a limit, and never matched by a filter.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 
 use rusqlite::Connection;
@@ -11,8 +11,8 @@ use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::Authority,
     database::{
-        Condition, Database, EXPAND_KEY, FieldList, QueryError, ReadColumns, ReadOptionError, ReadShape, aggregate_on, condition_in,
-        expand_on, field_list, projected, rows_by_ids, select_rows, select_rows_within,
+        Condition, Database, EXPAND_KEY, FieldList, QueryError, ReadBound, ReadColumns, ReadOptionError, ReadShape, aggregate_on,
+        condition_in, expand_on, field_list, projected, rows_by_ids, select_rows, select_rows_within,
     },
     expand::{ExpandError, ExpandLimits, ExpandPlan, Link, MAX_EXPANDED_BYTES, NodeRows},
     expr::Expr,
@@ -45,8 +45,9 @@ struct Related<'a> {
 enum Indexed<'a> {
     /// The rows by id.
     Forward(HashMap<&'a str, &'a Row>),
-    /// The rows by the value of the link field, each list in the id order of the node's rows; and the capped parents.
-    Back { children: HashMap<&'a str, Vec<&'a Row>>, capped: HashSet<&'a str> },
+    /// The rows by the value of the link field, each list in the id order of the node's rows. `expand_on` gives no
+    /// capped parent, so each list is every readable child.
+    Back(HashMap<&'a str, Vec<&'a Row>>),
 }
 
 fn text_of<'a>(row: &'a Row, field: &str) -> Option<&'a str> {
@@ -67,7 +68,7 @@ impl<'a> Indexed<'a> {
                         children.entry(parent).or_default().push(row);
                     }
                 }
-                Indexed::Back { children, capped: read.capped.iter().map(RowId::as_str).collect() }
+                Indexed::Back(children)
             }
         }
     }
@@ -87,9 +88,9 @@ impl Related<'_> {
     /// The `expand` object of `parent_row`, a row of the node `parent` (`None`: the root): one key for each child node
     /// that was read, named by the last segment of its path. A forward node gives the related row, and no key for a link
     /// that is null or whose target the user may not read (the two look the same); a back node gives the list of the
-    /// readable children, empty for none. A node that was left out (for a user, a node of a dependent collection: a read of
-    /// server code never leaves a node out for its size, `expand_on`), and a back node of a parent that has more readable
-    /// children than the cap, give no key: an absent key is never a complete empty list.
+    /// readable children, empty for none. A node that was left out gives no key: for a user, a node of a dependent
+    /// collection. A read of server code never leaves a node out for its size, and never gives a part of a list (both are
+    /// errors of `expand_on`), so an absent back key is never an empty or a part of a list.
     fn of(&self, parent: Option<usize>, parent_row: &Row) -> Result<serde_json::Map<String, serde_json::Value>, QueryError> {
         let mut object = serde_json::Map::new();
         for (index, node) in self.plan.children(parent) {
@@ -103,13 +104,10 @@ impl Related<'_> {
                         object.insert(key, self.record(index, related)?);
                     }
                 }
-                (Indexed::Back { children, capped }, Link::Back { .. }) => {
+                (Indexed::Back(children), Link::Back { .. }) => {
                     let Some(parent_id) = text_of(parent_row, "id") else {
                         continue;
                     };
-                    if capped.contains(parent_id) {
-                        continue;
-                    }
                     let list = children.get(parent_id).map_or(&[][..], Vec::as_slice);
                     let list = list.iter().map(|child| self.record(index, child)).collect::<Result<Vec<_>, _>>()?;
                     object.insert(key, serde_json::Value::Array(list));
@@ -281,13 +279,13 @@ pub(crate) fn get_on(
     (fields, memory_bytes): (Option<&[String]>, Option<NonZeroU64>),
 ) -> Result<Option<Row>, QueryError> {
     let definition = definition(schema, collection)?;
-    let bound = memory_share(memory_bytes, READ_SHARE);
+    let bound = default_bound(memory_bytes, READ_SHARE);
     // A bounded get is the one-row read of `select_rows_within` by its id, so the row is measured before it is copied.
     let by_id = bound.map(|_| Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(id.as_str().into())))));
     let condition = condition_in(schema, definition, authority, collection, by_id.as_ref(), CheckedOrder::ID)?;
     let condition = with_fields(condition, collection, definition, authority, fields, &[])?;
     let mut rows = match bound {
-        Some(max_bytes) => projected(definition, authority, rows_within(conn, collection, &condition, 1, max_bytes)?),
+        Some(bound) => projected(definition, authority, rows_within(conn, collection, &condition, 1, bound)?),
         None => rows_by_ids(conn, collection, &condition, authority, &[id], |_| Ok(()))?,
     };
     strip_rows(&condition, &mut rows);
@@ -305,6 +303,11 @@ const EXPAND_SHARE: u64 = 8;
 /// `memory_bytes / share`, at least 1; `None` with no call memory.
 fn memory_share(memory_bytes: Option<NonZeroU64>, share: u64) -> Option<NonZeroU64> {
     memory_bytes.map(|memory| NonZeroU64::new(memory.get() / share).unwrap_or(NonZeroU64::MIN))
+}
+
+/// The default bound of a read with no `maxBytes`: `memory_bytes / share`; `None` with no call memory.
+fn default_bound(memory_bytes: Option<NonZeroU64>, share: u64) -> Option<ReadBound> {
+    memory_share(memory_bytes, share).map(|bytes| ReadBound::Default { bytes, share })
 }
 
 /// The condition of `find_on` after its checks of `filter`, `order` and `limit` (see `find_on`).
@@ -392,7 +395,7 @@ pub(crate) fn find_shaped_on(
     // With no limit, one row more than the most tells a full result from one that is too large.
     let bound = limit.unwrap_or(MAX_FIND_ROWS + 1);
     let rows = match bounds.root {
-        Some(max_bytes) => rows_within(conn, collection, &condition, bound, max_bytes)?,
+        Some(bytes) => rows_within(conn, collection, &condition, bound, bytes)?,
         None => select_rows(conn, collection, &condition, Some(bound))?,
     };
     if limit.is_none() && rows.len() > MAX_FIND_ROWS {
@@ -414,7 +417,7 @@ pub(crate) fn find_shaped_on(
 /// The byte bounds of one find of server code.
 struct FindBounds {
     /// The bound of the stored bytes of the root rows; `None`: no bound (a read of Rust code with no `max_bytes`).
-    root: Option<NonZeroU64>,
+    root: Option<ReadBound>,
     /// The bound of the related rows of all expand paths, as JSON (`ExpandLimits::bytes`).
     related: usize,
 }
@@ -426,7 +429,7 @@ struct FindBounds {
 fn find_bounds(shape: &ReadShape, with_expand: bool) -> Result<FindBounds, QueryError> {
     let explicit = checked_max_bytes(shape.max_bytes, with_expand, shape.memory_bytes)?;
     let share = if with_expand { EXPAND_SHARE } else { READ_SHARE };
-    let root = explicit.or_else(|| memory_share(shape.memory_bytes, share));
+    let root = explicit.map(ReadBound::MaxBytes).or_else(|| default_bound(shape.memory_bytes, share));
     let related = memory_share(shape.memory_bytes, EXPAND_SHARE)
         .map_or(MAX_EXPANDED_BYTES, |bytes| usize::try_from(bytes.get()).unwrap_or(usize::MAX).min(MAX_EXPANDED_BYTES));
     Ok(FindBounds { root, related })
@@ -454,19 +457,19 @@ fn checked_max_bytes(
     Ok(Some(bytes))
 }
 
-/// The rows of `condition`, at most `limit`, while the sum of their stored bytes is at most `max_bytes` (ruling R7: the
-/// columns that the statement selects). A row that does not fit is `ResultTooLarge` (R9), never a part of the rows; the
-/// error does not name the row.
+/// The rows of `condition`, at most `limit`, while the sum of their stored bytes is at most `bound` (ruling R7: the
+/// columns that the statement selects). A row that does not fit is `ResultTooLarge` with `bound` (R9), never a part of
+/// the rows; the error does not name the row.
 fn rows_within(
     conn: &Connection,
     collection: &CollectionName,
     condition: &Condition<'_>,
     limit: usize,
-    max_bytes: NonZeroU64,
+    bound: ReadBound,
 ) -> Result<Vec<Row>, QueryError> {
-    let RowsWithin { rows, stop } = select_rows_within(conn, collection, condition, limit, max_bytes)?;
+    let RowsWithin { rows, stop } = select_rows_within(conn, collection, condition, limit, bound.bytes())?;
     match stop {
-        Some(stop) => Err(QueryError::ResultTooLarge { max_bytes: max_bytes.get(), next_bytes: stop.next_bytes }),
+        Some(stop) => Err(QueryError::ResultTooLarge { bound, next_bytes: stop.next_bytes }),
         None => Ok(rows),
     }
 }
@@ -655,7 +658,7 @@ mod tests {
     }
 
     /// The object of each of many roots holds the right related rows: a forward node by id, a back list in the id order of
-    /// the node's rows, a capped parent with no key, and a parent with no child with an empty list. The builder indexes
+    /// the node's rows, and a parent with no child with an empty list. The builder indexes
     /// each node once, so the roots do not search the node's rows.
     #[test]
     fn the_expand_object_of_many_roots_has_each_roots_own_related_rows() {
@@ -668,13 +671,12 @@ mod tests {
         let id = |prefix: &str, number: usize| format!("{prefix}{number:06}");
         let roots: Vec<Row> = (0..ROOTS).map(|n| row(&[("id", id("n", n)), ("author", id("a", n))])).collect();
         let authors = NodeRows { node: 0, rows: (0..ROOTS).map(|n| row(&[("id", id("a", n))])).collect(), capped: Vec::new() };
-        // Two comments for each root but the last (none) and the first (capped); in id order.
-        let comments: Vec<Row> = (1..ROOTS - 1)
+        // Two comments for each root but the last (none); in id order.
+        let comments: Vec<Row> = (0..ROOTS - 1)
             .flat_map(|n| (0..2).map(move |c| (n, c)))
             .map(|(n, c)| row(&[("id", format!("c{n:06}{c}")), ("note", id("n", n))]))
             .collect();
-        let capped = vec![RowId::from(id("n", 0))];
-        let nodes = [authors, NodeRows { node: 1, rows: comments, capped }];
+        let nodes = [authors, NodeRows { node: 1, rows: comments, capped: Vec::new() }];
         let related = Related::new(&plan, &nodes, &[]);
         for (n, root) in roots.iter().enumerate() {
             let object = related.of(None, root).unwrap();
@@ -685,7 +687,6 @@ mod tests {
                 .and_then(serde_json::Value::as_array)
                 .map(|list| list.iter().filter_map(|comment| comment.get("id").and_then(serde_json::Value::as_str)).collect());
             let expected = match n {
-                0 => None,
                 n if n == ROOTS - 1 => Some(Vec::new()),
                 n => Some(vec![format!("c{n:06}0"), format!("c{n:06}1")]),
             };

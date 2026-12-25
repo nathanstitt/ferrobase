@@ -215,6 +215,36 @@ jobs.define('mark', async () => {{
     assert_eq!(server.ran("mark"), Ok(json!("result_too_large")));
 }
 
+/// g123 Task 8 round 2: a guard reads under the default bound too. Its `db.find` of the 100 rows of 1 MiB, with no
+/// `maxBytes`, throws the catchable `result_too_large`, whose message names the default bound and not `maxBytes`; the
+/// guard rejects the write with that code and message.
+#[test]
+fn a_find_of_a_guard_is_bounded_by_the_memory_of_its_runtime() {
+    let (id, user) = (test_id("m1"), test_id("u1"));
+    let server = server(&format!(
+        "import {{ reject }} from 'ferrobase:server'
+hooks.guard('notes/marks', 'create', async ({{ db }}) => {{
+    try {{ await db.find('notes/notes') }} catch (e) {{ throw reject(e.code, e.message) }}
+    throw reject('read', 'no error')
+}})
+jobs.define('mark', async () => {{
+    try {{
+        await db.transaction((tx) => tx.as({{ id: '{user}', role: 'member' }}).create('notes/marks', {{ id: '{id}', seen: 'none' }}))
+        return 'ran'
+    }} catch (e) {{
+        return [e.code, e.reason, e.message]
+    }}
+}})
+"
+    ));
+    seed_large_notes(&server);
+    let ran = server.ran("mark");
+    let given = ran.as_ref().ok().and_then(Json::as_array).cloned().unwrap_or_default();
+    let message = given.get(2).and_then(Json::as_str).unwrap_or_default();
+    assert_eq!(given.get(..2), Some(&[json!("rejected"), json!("result_too_large")][..]), "{ran:?}");
+    assert!(message.contains("the default read bound") && !message.contains("maxBytes"), "{message}");
+}
+
 /// g123 Task 7: the same 100 rows of 1 MiB. A find with `maxBytes` of 4 MiB stops before it copies the fifth row and
 /// throws a catchable `result_too_large` that names `maxBytes`, so the call does not run out of memory; with
 /// `fields: ['title']` the same bound holds all 100 rows.

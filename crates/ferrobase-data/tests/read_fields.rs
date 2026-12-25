@@ -7,7 +7,7 @@ use std::path::Path;
 
 use ferrobase_data::{
     Authority, CollectionName, Database, Direction, ExpandBound, Expr, FindQuery, MAX_EXPANDED_BYTES, MAX_FIND_ROWS, Nulls, Op, Options,
-    OrderTerm, PackageName, QueryError, ReadOptionError, ReadShape, Row, RowId, Schema, User, Value, test_id,
+    OrderTerm, PackageName, QueryError, ReadBound, ReadOptionError, ReadShape, Row, RowId, Schema, User, Value, test_id,
 };
 use serde_json::json;
 
@@ -556,7 +556,7 @@ fn rows_past_max_bytes_are_result_too_large() {
     let full = wide_notes(&db);
     let (first, second) = (stored_bytes(&full[0]), stored_bytes(&full[1]));
     let error = find_max(&db, None, None, first + 1).unwrap_err();
-    assert_eq!(error, QueryError::ResultTooLarge { max_bytes: first + 1, next_bytes: second });
+    assert_eq!(error, QueryError::ResultTooLarge { bound: max_bytes_bound(first + 1), next_bytes: second });
     assert_eq!(error.code(), "result_too_large");
     let message = error.to_string();
     assert!(message.contains("maxBytes") && message.contains(&second.to_string()), "{message}");
@@ -572,7 +572,7 @@ fn the_first_row_alone_above_max_bytes_is_result_too_large() {
     let full = wide_notes(&db);
     let first = stored_bytes(&full[0]);
     let error = find_max(&db, None, None, first - 1).unwrap_err();
-    assert_eq!(error, QueryError::ResultTooLarge { max_bytes: first - 1, next_bytes: first });
+    assert_eq!(error, QueryError::ResultTooLarge { bound: max_bytes_bound(first - 1), next_bytes: first });
     // A limit that stops the read before a row that does not fit is no error.
     let rows = find_max(&db, None, Some(1), first).unwrap();
     assert_eq!(ids_of(&rows), ids_of(&full[..1]));
@@ -595,7 +595,7 @@ fn max_bytes_with_fields_measures_only_the_selected_columns() {
     // The bound is the stored bytes of `id`, `title` and `_version`: one byte less refuses the last row.
     let listed: u64 = rows.iter().map(stored_bytes).sum();
     let error = find_max(&db, Some(&["title"]), None, listed - 1).unwrap_err();
-    assert_eq!(error, QueryError::ResultTooLarge { max_bytes: listed - 1, next_bytes: stored_bytes(&rows[2]) });
+    assert_eq!(error, QueryError::ResultTooLarge { bound: max_bytes_bound(listed - 1), next_bytes: stored_bytes(&rows[2]) });
 }
 
 #[test]
@@ -641,6 +641,14 @@ fn memory(bytes: u64) -> Option<NonZeroU64> {
     NonZeroU64::new(bytes)
 }
 
+fn max_bytes_bound(bytes: u64) -> ReadBound {
+    ReadBound::MaxBytes(NonZeroU64::new(bytes).unwrap())
+}
+
+fn default_bound(bytes: u64, share: u64) -> ReadBound {
+    ReadBound::Default { bytes: NonZeroU64::new(bytes).unwrap(), share }
+}
+
 /// A find with full authority, the field list `fields`, `maxBytes` `max_bytes` and the call memory `memory_bytes`.
 fn find_in_call(db: &Database, fields: Option<&[&str]>, max_bytes: Option<u64>, memory_bytes: u64) -> Result<Vec<Row>, QueryError> {
     let shape = ReadShape { fields: fields.map(names), max_bytes, memory_bytes: memory(memory_bytes), ..ReadShape::default() };
@@ -656,7 +664,7 @@ fn a_find_with_no_max_bytes_is_bounded_by_a_quarter_of_the_call_memory() {
     let all: u64 = full.iter().map(stored_bytes).sum();
     assert_eq!(
         find_in_call(&db, None, None, (first + 1) * 4),
-        Err(QueryError::ResultTooLarge { max_bytes: first + 1, next_bytes: second })
+        Err(QueryError::ResultTooLarge { bound: default_bound(first + 1, 4), next_bytes: second })
     );
     assert_eq!(find_in_call(&db, None, None, all * 4), Ok(full.clone()));
     // A field list makes the rows small: the same call memory holds them all.
@@ -698,7 +706,7 @@ fn a_get_is_bounded_by_a_quarter_of_the_call_memory() {
         db.get_record_shaped(&Authority::Full, &notes(), &m1, fields.as_deref(), memory(memory_bytes))
     };
     assert_eq!(get(None, bytes * 4), Ok(Some(full[0].clone())));
-    assert_eq!(get(None, (bytes - 1) * 4), Err(QueryError::ResultTooLarge { max_bytes: bytes - 1, next_bytes: bytes }));
+    assert_eq!(get(None, (bytes - 1) * 4), Err(QueryError::ResultTooLarge { bound: default_bound(bytes - 1, 4), next_bytes: bytes }));
     assert_eq!(get(Some(&["title"]), (bytes - 1) * 4).map(|row| row.map(|row| keys(&row).len())), Ok(Some(3)));
     let none = db.get_record_shaped(&Authority::Full, &notes(), &RowId::from(test_id("nope").as_str()), None, memory(4));
     assert_eq!(none, Ok(None));
@@ -752,8 +760,39 @@ fn the_root_rows_of_a_find_with_expand_are_bounded_by_an_eighth_of_the_call_memo
         .unwrap();
     let (first, second) = (stored_bytes(&plain[0]), stored_bytes(&plain[1]));
     let found = find_notes_expanded(&db, &["author"], Some((first + 1) * 8));
-    assert_eq!(found, Err(QueryError::ResultTooLarge { max_bytes: first + 1, next_bytes: second }));
+    assert_eq!(found, Err(QueryError::ResultTooLarge { bound: default_bound(first + 1, 8), next_bytes: second }));
     assert_eq!(find_notes_expanded(&db, &["author"], Some(1 << 20)).map(|rows| rows.len()), Ok(2));
+}
+
+/// Task 8 round 2: with no `maxBytes`, the message names the default read bound and its share of the call memory (a
+/// quarter for a find and a get, an eighth for the root rows of a find with `expand`), never a `maxBytes` that the
+/// caller did not give. With `maxBytes`, it names `maxBytes`.
+#[test]
+fn the_message_of_the_default_bound_names_the_default_read_bound() {
+    let message = |found: Result<usize, QueryError>| found.map_err(|error| error.to_string()).unwrap_err();
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let full = wide_notes(&db);
+    let first = stored_bytes(&full[0]);
+    let call = (first + 1) * 4;
+    let default = message(find_in_call(&db, None, None, call).map(|rows| rows.len()));
+    let named = format!("the default read bound {} (call memory / 4)", first + 1);
+    assert!(default.contains(&named) && !default.contains("maxBytes"), "{default}");
+    let explicit = message(find_in_call(&db, None, Some(first + 1), call).map(|rows| rows.len()));
+    assert!(explicit.contains(&format!("maxBytes {}", first + 1)) && !explicit.contains("default"), "{explicit}");
+    let m1 = RowId::from(test_id("m1").as_str());
+    let got = message(db.get_record_shaped(&Authority::Full, &notes(), &m1, None, memory((first - 1) * 4)).map(|row| row.iter().len()));
+    let named = format!("the default read bound {} (call memory / 4)", first - 1);
+    assert!(got.contains(&named) && !got.contains("maxBytes"), "{got}");
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_expand(dir.path());
+    let shape = ReadShape::default();
+    let query = FindQuery { filter: None, order: &[], limit: None, expand: None, shape: &shape };
+    let plain = db.find_records_shaped(&Authority::Full, &in_demo("notes"), &query).unwrap();
+    let first = stored_bytes(&plain[0]);
+    let expanded = message(find_notes_expanded(&db, &["author"], Some((first + 1) * 8)).map(|rows| rows.len()));
+    let named = format!("the default read bound {} (call memory / 8)", first + 1);
+    assert!(expanded.contains(&named) && !expanded.contains("maxBytes"), "{expanded}");
 }
 
 /// Owner change to ruling T8-a (a): the related rows of a find with `expand` are bounded by an eighth of the call memory.

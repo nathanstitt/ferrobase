@@ -57,9 +57,10 @@ declare module 'ferrobase:server' {
      * The record of a collection, as the database returns it: `id`, each field, and the read-only `_version`. A record of
      * `db.find` with `expand` also has `expand`: the related records that the reader may see, by the last segment of each
      * path. A forward relation gives the record (the key is missing when the link is null or its target is hidden); a back
-     * relation (`comments_via_note`) gives a list (the key is missing when the parent has more than 1,000 readable
-     * children). A related record has its own `expand` for the paths below it. A key is never missing because the related
-     * rows were too large: the find throws `result_too_large` then.
+     * relation (`comments_via_note`) gives the list of all readable children, empty for none. For a user's read, a path to
+     * a collection whose read rule has `exists` gives no key. A related record has its own `expand` for the paths below
+     * it. A key is never missing because the related rows were too large or too many: the find throws `result_too_large`,
+     * or `too_many_rows` for more than 1,000 readable children of one record.
      */
     export type Rec<A extends Address> = InferRow<Handle<A>> & { readonly _version: number; readonly expand?: Record<string, unknown> }
 
@@ -192,7 +193,8 @@ declare module 'ferrobase:server' {
                * selects (the listed `fields`, `id`, `_version`, and the columns of a field read rule): a text or a blob
                * its byte length, a number 8, null 0. The read measures a row before it copies it. When the next row
                * does not fit, the read throws `result_too_large` and gives no rows. With no `maxBytes`, the bound is a
-               * quarter of the memory limit of the call (a JS string can take 2 bytes for each UTF-8 byte of a text).
+               * quarter of the memory limit of the call (a JS string can take 2 bytes for each UTF-8 byte of a text),
+               * and the message gives it as `the default read bound N (call memory / 4)`.
                * Not with `expand` (at run time a `TypeError`): a find with `expand` bounds its root rows and its related
                * rows at an eighth of the call memory each, and throws `result_too_large` above either.
                */

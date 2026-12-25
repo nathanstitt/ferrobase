@@ -11,6 +11,7 @@ pub use read_columns::{ReadOptionError, ReadShape};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
+    num::NonZeroU64,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     pin::Pin,
@@ -786,18 +787,20 @@ pub enum QueryError {
     /// `invalid_request`.
     #[error("invalid read option: {0}")]
     InvalidReadOption(ReadOptionError),
-    /// The rows of a find with `maxBytes` pass that bound (ruling R9, owner answer O6). Its code is `result_too_large`, an
-    /// answer that is too large, not an input (`too_large` is a refused input). The message never names the row.
-    #[error("the rows pass maxBytes {max_bytes}: the next row has {next_bytes} stored bytes; read fewer fields or rows")]
+    /// The rows of a find or a get of server code pass its byte bound: `maxBytes`, else the default bound (ruling R9,
+    /// owner answers O3 and O6). Its code is `result_too_large`, an answer that is too large, not an input (`too_large` is
+    /// a refused input). The message names the bound and never names the row.
+    #[error("the rows pass {bound}: the next row has {next_bytes} stored bytes; read fewer fields or rows")]
     ResultTooLarge {
-        /// The `maxBytes` of the find.
-        max_bytes: u64,
+        /// The bound that the rows passed.
+        bound: ReadBound,
         /// The stored bytes of the first row that does not fit.
         next_bytes: u64,
     },
     /// The related rows of an expand path of a read of server code pass a bound of the expansion (owner change to ruling
-    /// T8-a: no node is left out for its size). Its code is `result_too_large` for the byte bound, as the bound of the root
-    /// rows, and `too_many_rows` for the row bound. A subscription leaves such a node out instead (spec section 10.4).
+    /// T8-a: no node is left out for its size, and no list is a part of the children). Its code is `result_too_large` for
+    /// the byte bound, as the bound of the root rows, and `too_many_rows` for the row bound of a node and of the children
+    /// of one row. A subscription leaves such a node out, or marks the parent capped, instead (spec section 10.4).
     #[error("the related rows of the expand path \"{path}\" pass {bound}; expand fewer paths or read fewer rows")]
     ExpandTooLarge {
         /// The expand path of the node that passed the bound.
@@ -831,8 +834,42 @@ impl QueryError {
             QueryError::PackageScope(_) => "package_scope",
             QueryError::InvalidReadOption(_) => "invalid_request",
             QueryError::ResultTooLarge { .. } | QueryError::ExpandTooLarge { bound: ExpandBound::Bytes(_), .. } => "result_too_large",
-            QueryError::ExpandTooLarge { bound: ExpandBound::Rows(_), .. } => "too_many_rows",
+            QueryError::ExpandTooLarge { bound: ExpandBound::Rows(_) | ExpandBound::Children(_), .. } => "too_many_rows",
             QueryError::Storage(_) | QueryError::Internal(_) => "storage",
+        }
+    }
+}
+
+/// The byte bound of the rows of a read of server code (`QueryError::ResultTooLarge`): the stored bytes of the selected
+/// columns of its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadBound {
+    /// The `maxBytes` that the caller gave.
+    MaxBytes(NonZeroU64),
+    /// With no `maxBytes`: the call memory divided by `share` (owner answer O3, ruling T8-a).
+    Default {
+        /// The bound.
+        bytes: NonZeroU64,
+        /// The part of the call memory: 4 for a find and a get, 8 for the root rows of a find with `expand`.
+        share: u64,
+    },
+}
+
+impl ReadBound {
+    /// The most stored bytes of the rows.
+    #[must_use]
+    pub fn bytes(self) -> NonZeroU64 {
+        match self {
+            ReadBound::MaxBytes(bytes) | ReadBound::Default { bytes, .. } => bytes,
+        }
+    }
+}
+
+impl std::fmt::Display for ReadBound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadBound::MaxBytes(bytes) => write!(f, "maxBytes {bytes}"),
+            ReadBound::Default { bytes, share } => write!(f, "the default read bound {bytes} (call memory / {share})"),
         }
     }
 }
@@ -844,6 +881,8 @@ pub enum ExpandBound {
     Bytes(usize),
     /// The most rows of one node (`ExpandLimits::node_rows`).
     Rows(usize),
+    /// The most children of one parent row in a back node (`ExpandLimits::back_relation_rows`).
+    Children(usize),
 }
 
 impl std::fmt::Display for ExpandBound {
@@ -851,6 +890,7 @@ impl std::fmt::Display for ExpandBound {
         match self {
             ExpandBound::Bytes(bytes) => write!(f, "{bytes} bytes as JSON (the related rows of all paths)"),
             ExpandBound::Rows(rows) => write!(f, "{rows} rows"),
+            ExpandBound::Children(rows) => write!(f, "{rows} children of one row"),
         }
     }
 }
@@ -6120,7 +6160,7 @@ impl Expander<'_> {
     /// collection is dependent, when it is not under a field of `only`, when it has more than `node_rows`
     /// rows, or when its rows would make the rows of all nodes pass `bytes`. A node that is left out has
     /// no entry. `rows` do not count toward `bytes`. With `refuse_over`, a node above `node_rows` or `bytes` is
-    /// `QueryError::ExpandTooLarge` in place of a node that is left out.
+    /// `QueryError::ExpandTooLarge` in place of a node that is left out, and so is a back node with a capped parent.
     fn read(&self, conn: &Connection, authority: &Authority, rows: &[Row]) -> Result<Vec<NodeRows>, QueryError> {
         let mut read: Vec<Option<NodeRows>> = Vec::with_capacity(self.plan.nodes.len());
         let mut used = 0_usize;
@@ -6148,7 +6188,7 @@ impl Expander<'_> {
 
     /// The rows of the node `index` and their bytes. A node with more than `node_rows` rows or more than `budget` bytes is
     /// `QueryError::ExpandTooLarge` with `refuse_over`, else `None` (left out). The read stops at the first row that passes
-    /// a bound.
+    /// a bound. With `refuse_over`, a back node with a capped parent is `ExpandTooLarge` with `ExpandBound::Children`.
     fn read_node(
         &self,
         conn: &Connection,
@@ -6191,6 +6231,8 @@ impl Expander<'_> {
                 Ok(None)
             }
             Err(error) => Err(error),
+            // A read of server code gives each list in full or not at all (owner ruling, round 2 of Task 8).
+            Ok((_, capped)) if self.refuse_over && !capped.is_empty() => Err(over(ExpandBound::Children(self.limits.back_relation_rows))),
             Ok((rows, capped)) => Ok(Some((NodeRows { node: index, rows, capped }, bytes.used))),
         }
     }
@@ -6271,7 +6313,9 @@ fn expander_in<'a>(
 /// of the node's own collection and are projected with its field rules, so a row that the user cannot read is in no node
 /// and gives no link to a deeper one. `node_fields` is the field list of each node (see `expander_in`); the rows of a
 /// node with a list still hold its link columns, which the caller strips. It is the expansion of a read of server code: a
-/// node above a bound of `limits` is `QueryError::ExpandTooLarge`, never left out (owner change to ruling T8-a).
+/// node above a bound of `limits`, and a back node with a parent that has more children than the cap, is
+/// `QueryError::ExpandTooLarge`, never left out or capped (owner change to ruling T8-a, round 2 of Task 8). So every
+/// `NodeRows` that it gives has no capped parent.
 #[expect(clippy::too_many_arguments, reason = "each argument is one input of the expansion; a struct would only rename them")]
 pub(crate) fn expand_on(
     conn: &Connection,
@@ -11032,11 +11076,9 @@ mod tests {
         assert_eq!(refused.code(), "storage");
     }
 
-    /// g123 Task 8 (owner change to ruling T8-a): a read of server code (`expand_on`) refuses a node above a bound of its
-    /// limits with `ExpandTooLarge`, which names the path and the bound: `too_many_rows` for the rows of a node,
-    /// `result_too_large` for the bytes. A subscription (`expand_rows`) still leaves the node out (spec section 10.4).
-    #[test]
-    fn a_read_of_server_code_refuses_a_node_above_a_bound_and_a_subscription_leaves_it_out() {
+    /// A database of `EXPAND_SCHEMA` with the note n1 and its two comments c1 and c2; the plan of `comments_via_note`;
+    /// and the root row n1.
+    fn a_note_with_two_comments() -> (tempfile::TempDir, Database, CollectionName, ExpandPlan, Vec<Row>) {
         let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
@@ -11058,6 +11100,15 @@ mod tests {
         let notes = CollectionName::parse("demo/notes").unwrap();
         let plan = db.schema().expand_plan(&notes, &["comments_via_note".to_string()]).unwrap();
         let roots: Vec<Row> = vec![[("id".to_string(), Value::Text(n1))].into()];
+        (dir, db, notes, plan, roots)
+    }
+
+    /// g123 Task 8 (owner change to ruling T8-a): a read of server code (`expand_on`) refuses a node above a bound of its
+    /// limits with `ExpandTooLarge`, which names the path and the bound: `too_many_rows` for the rows of a node,
+    /// `result_too_large` for the bytes. A subscription (`expand_rows`) still leaves the node out (spec section 10.4).
+    #[test]
+    fn a_read_of_server_code_refuses_a_node_above_a_bound_and_a_subscription_leaves_it_out() {
+        let (_dir, db, notes, plan, roots) = a_note_with_two_comments();
         let schema = db.schema();
         let read = |limits: ExpandLimits| {
             db.with_reader(|conn| expand_on(conn, &schema, &Authority::Full, &notes, &roots, &plan, limits, &[])).map(|nodes| nodes.len())
@@ -11076,6 +11127,25 @@ mod tests {
             let left_out = db.expand_rows(&member(), &notes, &roots, &plan, None, limits).map(|nodes| nodes.len());
             assert_eq!(left_out, Ok(0), "{limits:?}");
         }
+    }
+
+    /// g123 Task 8 round 2: a read of server code refuses a back node with a parent that has more children than the cap
+    /// with the catchable `too_many_rows`, which names the path, so that a list is never a part of the children. A
+    /// subscription still marks the parent capped, and the client loads its children through a key subscription.
+    #[test]
+    fn a_read_of_server_code_refuses_a_parent_with_more_children_than_the_cap() {
+        let (_dir, db, notes, plan, roots) = a_note_with_two_comments();
+        let schema = db.schema();
+        let limits = ExpandLimits { back_relation_rows: 1, ..ExpandLimits::default() };
+        let refused = db
+            .with_reader(|conn| expand_on(conn, &schema, &Authority::Full, &notes, &roots, &plan, limits, &[]))
+            .map(|nodes| nodes.len())
+            .map_err(|error| (error.code(), error.to_string()));
+        let message =
+            "the related rows of the expand path \"comments_via_note\" pass 1 children of one row; expand fewer paths or read fewer rows";
+        assert_eq!(refused, Err(("too_many_rows", message.to_string())));
+        let subscribed = db.expand_rows(&member(), &notes, &roots, &plan, None, limits).unwrap();
+        assert_eq!(subscribed.iter().map(|node| node.capped.len()).collect::<Vec<_>>(), vec![1]);
     }
 
     /// Y6 (plan dav-3, fact B4): the read of `find_records_within` with the filter `and(eq(parent, P), eq(uid, U))`, as a
