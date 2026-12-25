@@ -783,6 +783,20 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("`ferrobase data reindex` and migrations: fills an index from its own table, on a raw connection"),
     ),
     ("search::index_is_intact", Bound::Unruled("the integrity check of an index, on a raw connection; it returns no row")),
+    // Plan G16 PR 2: the pages of the package operations and the runs of operator functions. The operator routes check
+    // the group of the caller before they call these.
+    ("package_ops::ops_page_on", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("package_ops::Database::ops_page", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("operator_runs::run_begin_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::run_change_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::interrupt_runs_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run_begin", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run_change", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::interrupt_runs", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::run_on", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::runs_page_on", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::runs_page", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
 ];
 
 /// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an

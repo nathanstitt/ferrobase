@@ -81,12 +81,6 @@ struct Step {
     result: Option<Value>,
 }
 
-fn state_of(text: &str) -> Option<RunState> {
-    [RunState::Queued, RunState::Running, RunState::Done, RunState::DoneWithErrors, RunState::Failed, RunState::Interrupted]
-        .into_iter()
-        .find(|state| state.as_str() == text)
-}
-
 /// Begins a run (path `_test/runs`), or changes the run of the path.
 pub(super) async fn runs(
     api: &DataApi,
@@ -114,14 +108,14 @@ pub(super) async fn runs(
                 function: begin.function,
                 actor: user.as_str().to_owned(),
                 credential: if caller.kind == SessionKind::ApiToken { RunCredential::Token } else { RunCredential::Session },
-                state: begin.state.as_deref().map_or(Some(RunState::Queued), state_of).ok_or_else(invalid)?,
+                state: begin.state.as_deref().map_or(Some(RunState::Queued), RunState::parse).ok_or_else(invalid)?,
                 links: RunLinks { package_op: begin.package_op, backup_set: None },
             };
             run_held(place, move || board.begin(&database, new)).await
         }
         Some(id) => {
             let step: Step = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-            let state = step.state.as_deref().map(|text| state_of(text).ok_or_else(invalid)).transpose()?;
+            let state = step.state.as_deref().map(|text| RunState::parse(text).ok_or_else(invalid)).transpose()?;
             let change = RunChange { state, step: step.step, progress: step.progress, result: step.result, ..RunChange::default() };
             run_held(place, move || board.change(&database, &id, change)).await
         }

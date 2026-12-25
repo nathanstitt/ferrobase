@@ -267,6 +267,26 @@ async fn an_unknown_run_is_not_found_and_a_bad_since_is_invalid() {
     }
 }
 
+/// A group that is not an operator group would hide the run from each role: the writer refuses it.
+#[tokio::test]
+async fn a_run_of_no_operator_group_is_refused() {
+    let scene = OperatorScene::start().await;
+    let database = scene.auth.database();
+    let new = |group: &str| NewRun {
+        group: group.to_string(),
+        function: "test_run".to_string(),
+        actor: "system".to_string(),
+        credential: RunCredential::System,
+        state: RunState::Running,
+        links: RunLinks::default(),
+    };
+    for group in ["backup", "settings", "settings:", "Backups"] {
+        let refused = scene.board.begin(database, new(group)).map(|row| row.group).map_err(|error| error.code().to_string());
+        assert_eq!(refused, Err("run_bad_group".to_string()), "{group}");
+    }
+    assert_eq!(scene.board.begin(database, new("settings:mail")).expect("a run").group, "settings:mail");
+}
+
 #[tokio::test]
 async fn on_a_read_only_database_the_start_marking_writes_one_warn_line() {
     let scene = OperatorScene::start().await;

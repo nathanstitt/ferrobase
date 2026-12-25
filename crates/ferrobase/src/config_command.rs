@@ -446,6 +446,14 @@ struct Defaults {
 }
 
 fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> anyhow::Result<Vec<Entry>> {
+    // The keys of the installed packages, as a start adds them: `GET operator/settings` lists the same keys.
+    let mut registry = registry.clone();
+    for package in packages {
+        let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
+        let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
+        registry.add_package_keys(package.name.as_str(), &settings.chain(secrets).collect::<Vec<_>>())?;
+    }
+    let registry = &registry;
     let mut flags = Vec::new();
     flags.extend(common.public_url.clone().map(|url| ("http.publicUrl".to_string(), url)));
     let start = AuthStart { flags, env_file: common.env_file.clone(), config: common.config.clone(), ..AuthStart::default() };

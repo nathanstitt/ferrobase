@@ -331,7 +331,9 @@ pub fn record_operator_in(tx: &Transaction<'_>, kind: &str, event: OperatorEvent
 /// [`record_operator_in`] for a refused attempt (plan G16 PR 2, ruling 12). The bound is the bound of failed sign-ins.
 /// A user has at most `bound.limit` such rows in `bound.window_ms`. The count includes all operator kinds together and
 /// each outcome other than `ok`. Past the bound, the newest such row of the window adds one to `detail.count`. Thus a
-/// script that loops cannot fill the log.
+/// script that loops cannot fill the log. So `count` is the number of more refused operator attempts of the user in the
+/// window. They can be of another kind and group than the row. A row for each kind and group would not be bounded,
+/// because the names of the package sections are not limited.
 ///
 /// # Errors
 ///

@@ -154,17 +154,14 @@ fn actor_is_caller(actor: &Actor, caller: &Caller) -> bool {
     matches!(actor, Actor::User { id, .. } if *id == caller.user)
 }
 
-/// Ends in `tx` each grant of `user` that has not ended, or each grant of each user for `None`. `now` is the time of
-/// the auth timer, so a test clock controls it. Returns the count of grants that ended.
+/// Ends in `tx` each grant of each user that has not ended. `now` is the time of the auth timer, so a test clock
+/// controls it. Returns the count of grants that ended.
 ///
 /// # Errors
 ///
 /// A database error.
-pub(crate) fn end_grants_in(tx: &Transaction<'_>, user: Option<&str>, reason: &str, now: i64) -> Result<usize, WriteError> {
-    Ok(tx.execute(
-        "UPDATE _operator_grants SET ended_at = ?1, ended_reason = ?2 WHERE ended_at IS NULL AND (?3 IS NULL OR user = ?3)",
-        params![now, reason, user],
-    )?)
+pub(crate) fn end_grants_in(tx: &Transaction<'_>, reason: &str, now: i64) -> Result<usize, WriteError> {
+    Ok(tx.execute("UPDATE _operator_grants SET ended_at = ?1, ended_reason = ?2 WHERE ended_at IS NULL", params![now, reason])?)
 }
 
 /// Ends in `tx` each grant that the session `session` made and that has not ended. The end of a session calls it, so
@@ -435,7 +432,7 @@ pub enum StepUpProof {
 }
 
 /// Why a grant, or the lack of one, did not pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantReason {
     /// An API token made a change with no grant.
     Missing,
@@ -531,9 +528,12 @@ struct CallScope<'a> {
     function: &'a str,
 }
 
-/// The checks of the grant `id` for `user` at `now` (plan G16 PR 2, ruling 10). `hash` is the hash of the text. The
-/// checks run in the order of the ruling. `scope` is the change, or `None` for a read of the scope only. A use calls it in its write, so no
-/// other write comes between the checks and the use.
+/// The checks of the grant `id` for `user` at `now` (plan G16 PR 2, ruling 10). `hash` is the hash of the text.
+/// `scope` is the change, or `None` for a read of the scope only. A use calls it in its write, so no other write comes
+/// between the checks and the use.
+///
+/// The order of the checks: the row and its hash, the user of the grant, a disabled user, the superuser flag, the scope,
+/// revoked, ended (also a session that is not live), expired, used.
 fn check_grant(
     conn: &rusqlite::Connection,
     id: &str,

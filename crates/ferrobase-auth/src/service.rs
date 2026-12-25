@@ -749,15 +749,10 @@ impl Auth {
         self.extra_ops.set(ops).is_ok()
     }
 
-    /// The extra ops, if a hook was set.
-    pub(crate) fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
-        self.extra_ops.get()
-    }
-
-    /// The extra ops of the server for a caller that is not the control socket: the reads of the operator API.
+    /// The extra ops, if a hook was set. The control socket and the reads of the operator API call them.
     #[must_use]
-    pub fn extra_ops_handle(&self) -> Option<Arc<dyn crate::control::ExtraOps>> {
-        self.extra_ops.get().cloned()
+    pub fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
+        self.extra_ops.get()
     }
 
     /// Sets where the offboard steps of a user delete come from (plan offboard, F6). A later call replaces the source: a

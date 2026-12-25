@@ -394,9 +394,14 @@ pub(crate) fn refusal_of(refusal: &OperatorRefusal, request_id: &str) -> Respons
 }
 
 fn refused(error: &AuthError, reason: Option<&str>, request_id: &str) -> Refusal {
-    if error.status >= 500 {
+    // A refusal of the read-only mode is no fault of the server, and a failed seat check has its own error line.
+    if error.status >= 500 && !matches!(error.code, "read_only" | "seat_check_failed") {
         let cause = error.cause.as_deref().unwrap_or("");
-        tracing::error!(target: TARGET, event = "operator_api_error", code = error.code, cause, request_id, "an operator request failed");
+        tracing::error!(target: TARGET, event = "operator_api_error", code = error.code, error = %error.message, cause, request_id, "an operator request failed");
+    }
+    // The message of a 500 can hold the text of the database: it goes to the log only.
+    if error.status == 500 {
+        return Box::new(ApiError::storage().response_of(request_id));
     }
     let mut answer = ApiError::new(error.status, error.code, &error.message);
     answer.reason = reason.map(str::to_owned);

@@ -76,14 +76,22 @@ impl RunBoard {
     ///
     /// # Errors
     ///
-    /// The errors of `Database::run_begin`.
+    /// `run_bad_group` for a group that is not an operator group: no role could read such a run. Else the errors of
+    /// `Database::run_begin`.
     pub fn begin(&self, db: &Database, new: NewRun) -> Result<RunRow, WriteError> {
+        if OperatorGroup::parse(&new.group).is_none() {
+            let message = "the group of a run is not an operator group".to_string();
+            return Err(WriteError::Stored { code: "run_bad_group", message, field: None, reason: None });
+        }
         let row = db.run_begin(&new)?;
         self.wake();
         Ok(row)
     }
 
     /// Changes a run (`Database::run_change`) and wakes the polls after its commit.
+    ///
+    /// Each write wakes each waiting poll, and each poll reads its row. So a writer of progress must limit its writes,
+    /// for example to one each second for a run.
     ///
     /// # Errors
     ///

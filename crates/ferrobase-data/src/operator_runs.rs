@@ -82,7 +82,9 @@ impl RunState {
         matches!(self, RunState::Queued | RunState::Running)
     }
 
-    fn parse(text: &str) -> Option<RunState> {
+    /// The state of `text`, or `None` for a text that names no state.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<RunState> {
         RunState::ALL.into_iter().find(|state| state.as_str() == text)
     }
 }

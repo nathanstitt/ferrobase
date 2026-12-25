@@ -1,5 +1,7 @@
 //! The reads of packages, package operations, backups and MFA (plan G16 PR 2, ruling 19). No read needs a step-up, and
 //! no answer holds a secret. Where a control op gives the data, the read calls the same op with the actor of the caller.
+use std::collections::BTreeMap;
+
 use axum::http::Uri;
 use axum::response::Response;
 use ferrobase_auth::settings::OrgSettings;
@@ -25,14 +27,11 @@ pub(crate) async fn packages(api: &DataApi, checked: OperatorCaller, request_id:
     let OperatorCaller { auth, actor, place, .. } = checked;
     let _held = place;
     let listed = op(&auth, &actor, "package.list", json!({}), request_id).await?;
+    let grants = grants_by_name(&auth, request_id).await?;
     let mut packages = Vec::new();
     for row in listed["packages"].as_array().into_iter().flatten() {
-        let shown = match op(&auth, &actor, "package.grants", json!({"name": row["name"]}), request_id).await {
-            Ok(shown) => shown,
-            // An operation removed the package after the list.
-            Err(refusal) if refusal.status() == 404 => continue,
-            Err(refusal) => return Err(refusal),
-        };
+        // An operation removed the package after the list.
+        let Some(shown) = row["name"].as_str().and_then(|name| grants.get(name)) else { continue };
         packages.push(json!({
             "name": row["name"],
             "version": row["version"],
@@ -49,6 +48,21 @@ pub(crate) async fn packages(api: &DataApi, checked: OperatorCaller, request_id:
         "build": backend.build,
         "server": {"version": env!("CARGO_PKG_VERSION")},
     })))
+}
+
+/// The answer of `package.grants` for each installed package, with one read of `_packages`.
+async fn grants_by_name(auth: &Auth, request_id: &str) -> Result<BTreeMap<String, Value>, Refusal> {
+    let database = auth.database().clone();
+    let shown = ferrobase_log::spawn_blocking(move || {
+        let rows = database.package_rows().map_err(|error| AuthError::storage(error.to_string()))?;
+        rows.iter()
+            .map(|row| {
+                let shown = crate::grants_command::show(row).map_err(|error| AuthError::storage(format!("{error:#}")))?;
+                Ok((row.name.clone(), shown))
+            })
+            .collect::<Result<BTreeMap<_, _>, AuthError>>()
+    });
+    shown.await.map_err(|error| stopped(&error, request_id))?.map_err(|error| auth_refusal(&error, request_id))
 }
 
 /// `GET operator/packages/ops?before&limit`: the package operations, newest first.
@@ -114,7 +128,7 @@ pub(crate) async fn mfa(checked: OperatorCaller, request_id: &str) -> Result<Res
 
 /// The answer of the extra op `name`. A server that does not have the op is `503 unavailable_here`.
 async fn op(auth: &Auth, actor: &Actor, name: &str, args: Value, request_id: &str) -> Result<Value, Refusal> {
-    let Some(extra) = auth.extra_ops_handle().filter(|extra| extra.names().contains(&name)) else { return Err(unavailable()) };
+    let Some(extra) = auth.extra_ops().cloned().filter(|extra| extra.names().contains(&name)) else { return Err(unavailable()) };
     extra.run(actor, name, args).await.map_err(|error: AuthError| match error.code {
         "unknown_op" => unavailable(),
         _ => auth_refusal(&error, request_id),

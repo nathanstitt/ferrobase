@@ -139,8 +139,8 @@ fn role_reader(settings: &AuthSettings, id: &str, role: &str) -> AuthResult<Even
 impl EventReader {
     /// The reader of `actor`. A superuser is [`EventReader::Superuser`]. A manager (the `manager` term of
     /// [`allow`](crate::manage::allow)) is [`EventReader::Manager`]. A role with an operator group is also
-    /// [`EventReader::Manager`]. An API token reads only while its user is a superuser (spec 22). Each other actor, also the CLI, the system and a package, is
-    /// `forbidden`: the CLI reads through its own op.
+    /// [`EventReader::Manager`]. An API token reads only while its user is a superuser (spec 22). Each other actor, also
+    /// the CLI, the system and a package, is `forbidden`: the CLI reads through its own op.
     ///
     /// # Errors
     ///

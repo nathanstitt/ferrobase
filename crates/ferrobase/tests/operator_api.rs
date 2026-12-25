@@ -471,3 +471,35 @@ fn me_answers_through_the_wiring_of_serve() {
     let (status, body) = request(app.url(), "GET", "/api/ferrobase/v1/operator/me", None, None);
     assert_eq!(status, 401, "the twin: no bearer: {body}");
 }
+
+/// A fault of the storage: the body has a fixed message and the request id. The text of the database is in the log only.
+#[tokio::test]
+async fn a_storage_fault_shows_no_database_text() {
+    let scene = OperatorScene::start().await;
+    let (_, signed) = scene.superuser().await;
+    let drop_table = |tx: &rusqlite::Transaction<'_>| {
+        tx.execute("DROP TABLE _operator_grants", [])?;
+        Ok(())
+    };
+    scene.auth.database().system_write(Vec::new(), drop_table).expect("the table is gone");
+    let (status, headers, body) = scene.send("GET", "operator/grants", Some(&signed.access_token), &[], None).await;
+    assert_eq!((status, code(&body)), (500, "storage"), "{body}");
+    assert_eq!(body["error"]["message"], "the server could not read the data", "{body}");
+    let request_id = headers.get("x-request-id").and_then(|value| value.to_str().ok()).expect("a request id");
+    assert_eq!(body["error"]["requestId"], request_id, "{body}");
+    let lines = scene.lines();
+    let fault = lines.iter().find(|line| line.field("event") == Some("operator_api_error")).expect("an error line");
+    assert!(fault.field("error").is_some_and(|text| text.contains("_operator_grants")), "{fault:?}");
+}
+
+/// A refusal of the read-only mode is no fault of the server: it writes no error line.
+#[tokio::test]
+async fn a_read_only_refusal_is_not_logged_as_an_error() {
+    let scene = OperatorScene::start().await;
+    let (_, signed) = scene.superuser().await;
+    scene.auth.database().enter_read_only().await.expect("read-only");
+    let answer = scene.send("POST", "operator/grants", Some(&signed.access_token), &[], Some(&json!({"group": "backups"}))).await;
+    assert_eq!(refusal(&answer), (503, "read_only"), "{}", answer.2);
+    let errors: Vec<_> = scene.lines().into_iter().filter(|line| line.level == tracing::Level::ERROR).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -226,7 +226,8 @@ export function createOperator(options: OperatorOptions): Operator {
         const headers: Record<string, string> = {}
         if (body !== undefined) headers['content-type'] = 'application/json'
         if (options.grant !== undefined) {
-            const grant = options.grant.trim()
+            // Sent as given: a space is a fault of the caller, so the check below refuses it.
+            const grant = options.grant
             // `fetch` puts a value that a header cannot hold into the text of its error. An app can log that text.
             if (!/^[\x21-\x7e]*$/.test(grant)) {
                 throw new FerrobaseError('invalid_request', 'The step-up grant has a character that a header cannot hold')

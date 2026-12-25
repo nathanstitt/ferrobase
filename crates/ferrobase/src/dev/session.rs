@@ -2002,9 +2002,7 @@ impl DevSession {
             )
             .with_files(file_service)
             // `dev` runs no long work, so it has a notifier and no marking of runs.
-            .with_operator(Arc::new(
-                crate::operator_http::OperatorService::new(operator_auth).with_board(crate::operator_http::RunBoard::new()),
-            )),
+            .with_operator(Arc::new(crate::operator_http::OperatorService::new(operator_auth))),
         ));
         let lists = Arc::new(lists);
         let router = Router::new()

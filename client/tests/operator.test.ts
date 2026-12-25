@@ -140,6 +140,13 @@ describe('operator', () => {
         expect(refused.message).not.toContain('hidden')
     })
 
+    it('a grant with a space is refused, not trimmed', async () => {
+        const script = createOperator({ fetch: bearerFetch(token), grant: ' fb_grant_hidden ' })
+        const refused = await errorOf(script.me())
+        expect(refused.code).toBe('invalid_request')
+        expect(refused.message).not.toContain('hidden')
+    })
+
     it('grants lists and revokes', async () => {
         const first = await rootOperator.createGrant({ group: 'restore', fn: 'run', minutes: 1 })
         const second = await rootOperator.createGrant({ group: 'mfa' })
@@ -152,7 +159,7 @@ describe('operator', () => {
         expect(await codeOf(rootOperator.revokeGrant(first.id))).toBe('not_found')
     })
 
-    it('runs: the run, its long-poll and the list', async () => {
+    it('runs: the run, a read with since and the list', async () => {
         expect(await codeOf(rootOperator.run('01J0000000000000000000000'))).toBe('not_found')
         const begun = await testRun({ group: 'backups', fn: 'now', state: 'running' })
         const run = await rootOperator.run(begun.id)
@@ -165,7 +172,7 @@ describe('operator', () => {
         expect((await rootOperator.runs({ before: begun.id })).runs).toEqual([])
     })
 
-    it('run stops with its signal', async () => {
+    it('run does not start with an aborted signal', async () => {
         const begun = await testRun({ group: 'backups', fn: 'now' })
         const stop = new AbortController()
         stop.abort()
