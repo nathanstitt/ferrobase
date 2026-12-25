@@ -333,7 +333,7 @@ await channels.publish('boards.cursors:' + boardId, { kind: 'reset' })
 ### 9.4 Change signals (protocol 9, G64)
 
 - Frames: `watch {id, collections}`, `unwatch {id}`, `watching {id, refused}`, `changed {id, collections}`. `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION` are 9: a protocol-8 client is refused.
-- A watch names 1 to 64 collections, takes one place of the 100 subscriptions, and needs the `read` scope of an API token. A name with no read rule, or not in the schema, is refused alone.
+- A watch names 1 to 64 collections, takes one place of the 100 subscriptions, and needs the `read` scope of an API token. A name with no read rule (`not_allowed`), with a read rule that reads no row field and refuses the user (`forbidden`), or not in the schema (`unknown_collection`), is refused alone. The same check runs again at each commit against the schema of that time: a socket that an operation spares gets no signal for a name that the check now refuses.
 - The window is per connection: the first commit that the connection takes and that changes a watched name opens 250 ms; at its end one `changed` goes for each watch with such a name.
 - The signal ignores the row rules on purpose: it also goes for a write to a row that the user cannot read. It has no row, id, count, sequence number or user.
 

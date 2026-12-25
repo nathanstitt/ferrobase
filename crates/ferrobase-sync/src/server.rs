@@ -1853,12 +1853,30 @@ struct Watch {
     pending: BTreeSet<CollectionName>,
 }
 
-/// Marks in each watch the collections that `commit` changed. True when a watch has one.
-fn mark_watches(watches: &mut BTreeMap<String, Watch>, commit: &Commit) -> bool {
+/// Why `user` cannot watch `collection` under `schema` (the code and the message of `watching.refused`), or `None`.
+/// `watch` and each commit ask here: a socket that an operation spares keeps its watches, and the rules can change.
+fn watch_refusal(schema: &ferrobase_data::Schema, collection: &CollectionName, user: &User) -> Option<(&'static str, &'static str)> {
+    let Some(definition) = schema.collections.get(collection) else {
+        return Some(("unknown_collection", "the schema has no such collection"));
+    };
+    match &definition.rules.read {
+        None => Some(("not_allowed", "the collection has no read rule")),
+        Some(rule) if !rule.can_pass(user) => Some(("forbidden", "the read rule of the collection refuses this user")),
+        Some(_) => None,
+    }
+}
+
+/// Marks in each watch the collections that `commit` changed and that `user` can still watch. True when a watch has one.
+fn mark_watches(watches: &mut BTreeMap<String, Watch>, commit: &Commit, schema: &ferrobase_data::Schema, user: &User) -> bool {
     if watches.is_empty() {
         return false;
     }
-    let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
+    let touched: BTreeSet<&CollectionName> = commit
+        .changes
+        .iter()
+        .map(|change| &change.collection)
+        .filter(|collection| watch_refusal(schema, collection, user).is_none())
+        .collect();
     let mut marked = false;
     for watch in watches.values_mut() {
         for collection in watch.names.iter().filter(|name| touched.contains(name)) {
@@ -4592,9 +4610,12 @@ impl Connection {
         if commit.seq <= session.last_commit {
             return Vec::new();
         }
-        // A signal ignores the row rules: a watch takes each commit of its collections (the read rule is checked at
-        // `watch`). The first such commit opens the window.
-        if mark_watches(&mut session.watches, commit) && self.signal_due.is_none() {
+        // A signal ignores the row rules: a watch takes each commit of a collection that the user can watch now
+        // (`watch_refusal`). The first such commit opens the window.
+        if !session.watches.is_empty()
+            && mark_watches(&mut session.watches, commit, &database.schema(), &session.user)
+            && self.signal_due.is_none()
+        {
             self.signal_due = Some(tokio::time::Instant::now() + hub.limits.signal_window);
         }
         // The collections whose read rule reads a touched collection: their subscriptions need a full
@@ -4705,8 +4726,11 @@ impl Connection {
     /// `MAX_WATCH_NAMES` collections, and the watch takes one place of `MAX_SUBSCRIPTIONS`. A name that the schema does
     /// not have, or whose collection has no read rule, is refused alone; a refused name is never watched later.
     fn watch(&mut self, id: String, names: &[String]) -> Vec<ServerMessage> {
-        let database = self.hub.database.get();
-        let (Some(session), Some(database)) = (self.session.as_mut(), database) else {
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => return vec![*message],
+        };
+        let Some(session) = self.session.as_mut() else {
             return vec![error("not_ready", "send hello first", Some(id))];
         };
         let refuse = |code: &str, message: String, id: String| {
@@ -4731,14 +4755,15 @@ impl Connection {
         let mut watch = Watch::default();
         let mut refused = Vec::new();
         for name in names {
-            let found = collection_name(name).ok().and_then(|collection| Some((schema.collections.get(&collection)?, collection)));
-            let (code, message) = match found {
-                Some((definition, collection)) if definition.rules.read.is_some() => {
-                    watch.names.insert(collection);
-                    continue;
-                }
-                Some(_) => ("not_allowed", "the collection has no read rule"),
-                None => ("unknown_collection", "the schema has no such collection"),
+            let (code, message) = match collection_name(name) {
+                Ok(collection) => match watch_refusal(&schema, &collection, &session.user) {
+                    Some(refusal) => refusal,
+                    None => {
+                        watch.names.insert(collection);
+                        continue;
+                    }
+                },
+                Err(_) => ("unknown_collection", "the schema has no such collection"),
             };
             refused.push(RefusedName { collection: name.clone(), code, message });
         }

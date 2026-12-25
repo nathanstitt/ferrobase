@@ -5,10 +5,17 @@
 //! `changed` is of that write.
 use std::time::Duration;
 
+use ferrobase_data::{CollectionName, NextGeneration};
 use ferrobase_js::PoolSettings;
 use ferrobase_sync::{
+    auth::SessionKind,
+    channels::{ChannelDef, ChannelRule},
     limits::{HubConfig, Limits},
-    test_support::{Client, TestAuthenticator, TestServer, start_with_config, start_with_pool, start_with_signal_window, test_id},
+    protocol::ClientPlatform,
+    test_support::{
+        Client, FakeChannels, TestAuthenticator, TestServer, start_with_channels, start_with_config, start_with_pool,
+        start_with_signal_window, test_id,
+    },
 };
 use serde_json::{Value, json};
 
@@ -35,9 +42,22 @@ const SCHEMA: &str = r#"{
             "fields": { "title": { "type": "text", "required": true }, "owner": { "type": "text", "required": true } },
             "indexes": [],
             "rules": { "read": null, "create": {}, "update": null, "delete": null }
+        },
+        "pins": {
+            "fields": { "title": { "type": "text", "required": true }, "owner": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
+        },
+        "staff": {
+            "fields": { "title": { "type": "text", "required": true }, "owner": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "_user": { "role": { "_eq": "admin" } } }, "create": {}, "update": null, "delete": null }
         }
     }
 }"#;
+
+const STAFF: &str = "notes/staff";
+const PINS: &str = "notes/pins";
 
 const NOTES: &str = "notes/notes";
 const MARKS: &str = "notes/marks";
@@ -190,6 +210,109 @@ async fn an_unknown_name_is_refused_alone() {
     assert_eq!(answer, json!({"t": "watching", "id": "w1", "refused": [unknown("notes/nothing"), unknown("no address")]}));
     server.write_full(insert(NOTES, "n1", "alice")).unwrap();
     assert_eq!(after_commits(&mut alice).await, changed("w1", &[NOTES]));
+}
+
+/// A read rule that reads no row field is evaluated for the user at `watch`: no row can pass a rule that is not true.
+#[tokio::test]
+async fn a_read_rule_that_refuses_the_user_is_forbidden() {
+    let server = serve().await;
+    server.add_user_with_role(&test_id("boss"), "admin");
+    let mut alice = connect(&server, "alice").await;
+    let answer = watch(&mut alice, "w1", &[STAFF, NOTES]).await;
+    let refused = json!([{"collection": STAFF, "code": "forbidden", "message": "the read rule of the collection refuses this user"}]);
+    assert_eq!(answer, json!({"t": "watching", "id": "w1", "refused": refused}));
+    // The twin: an admin passes the rule.
+    let mut boss = connect(&server, "boss").await;
+    watched(&mut boss, "w1", &[STAFF]).await;
+    server.write_full(insert(STAFF, "s1", "boss")).unwrap();
+    server.write_full(insert(NOTES, "n1", "alice")).unwrap();
+    assert_eq!(after_commits(&mut boss).await, changed("w1", &[STAFF]));
+    assert_eq!(after_commits(&mut alice).await, changed("w1", &[NOTES]));
+}
+
+/// An operation that changes rules and releases no native bundle leaves the native socket open: its watches follow the
+/// rules of each commit.
+#[tokio::test]
+async fn a_spared_socket_gets_no_signal_after_an_operation_removes_its_read_rule() {
+    let server = serve().await;
+    let mut alice = Client::connect_raw(server.port).await;
+    alice.send(json!({"t": "hello", "protocol": 9, "token": TestAuthenticator::token(&test_id("alice")), "platform": "ios"})).await;
+    assert_eq!(alice.next().await["t"], "ready");
+    watched(&mut alice, "w1", &[NOTES, MARKS, PINS]).await;
+    server.write_full(insert(NOTES, "n1", "alice")).unwrap();
+    assert_eq!(after_commits(&mut alice).await, changed("w1", &[NOTES]));
+
+    // `notes` loses its read rule, and `marks` gets one that refuses alice.
+    let mut schema = (*server.database.schema()).clone();
+    let admins = schema.collections[&CollectionName::parse(STAFF).unwrap()].rules.read.clone();
+    schema.collections.get_mut(&CollectionName::parse(NOTES).unwrap()).unwrap().rules.read = None;
+    schema.collections.get_mut(&CollectionName::parse(MARKS).unwrap()).unwrap().rules.read = admins;
+    let (database, hub) = (server.database.clone(), server.hub.clone());
+    let operation = ferrobase_spawn::spawn_blocking(move || {
+        database.operation(
+            |_| Ok(()),
+            NextGeneration { schema, access: None },
+            move || hub.close_generation_sparing(&[ClientPlatform::Ios]),
+        )
+    });
+    operation.await.unwrap().unwrap();
+
+    server.write_full(insert(NOTES, "n2", "alice")).unwrap();
+    server.write_full(insert(MARKS, "m1", "alice")).unwrap();
+    server.write_full(insert(PINS, "p1", "alice")).unwrap();
+    assert_eq!(after_commits(&mut alice).await, changed("w1", &[PINS]));
+}
+
+#[tokio::test]
+async fn watch_refuses_as_each_frame_does() {
+    let channels = FakeChannels::new();
+    channels.define(ChannelDef {
+        name: "notes.feed".to_string(),
+        subscribe: ChannelRule::SignedIn,
+        publish: None,
+        max_bytes: None,
+        publish_per_second: None,
+    });
+    let server = start_with_channels(SCHEMA, channels).await;
+    let mut silent = Client::connect_raw(server.port).await;
+    assert_eq!(refusal(&watch(&mut silent, "w1", &[NOTES]).await, "w1"), "not_ready");
+
+    let mut alice = connect(&server, "alice").await;
+    alice.send(json!({"t": "agg", "id": "a1", "collection": NOTES, "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
+    assert_eq!(alice.next().await["t"], "aggSnapshot");
+    assert_eq!(refusal(&watch(&mut alice, "a1", &[NOTES]).await, "a1"), "invalid_message");
+    alice.send(json!({"t": "chsub", "id": "h1", "channel": "notes.feed"})).await;
+    assert_eq!(alice.next().await, json!({"t": "chready", "id": "h1"}));
+    assert_eq!(refusal(&watch(&mut alice, "h1", &[NOTES]).await, "h1"), "invalid_message");
+
+    for id in ["w".repeat(129), "w\u{1}".to_string()] {
+        let answer = watch(&mut alice, &id, &[NOTES]).await;
+        assert_eq!(
+            (answer["t"].as_str(), answer["code"].as_str(), answer.get("id")),
+            (Some("error"), Some("invalid_message"), None),
+            "{answer}"
+        );
+    }
+    // An unknown id of an `unwatch` is ignored.
+    alice.send(json!({"t": "unwatch", "id": "nothing"})).await;
+    assert_pong(&mut alice).await;
+}
+
+#[tokio::test]
+async fn an_impersonation_watch_whose_actor_ended_is_refused() {
+    let server = serve().await;
+    let alice = test_id("alice");
+    let token = |session: &str| TestAuthenticator::token_with(&alice, SessionKind::Impersonation, false, session);
+    let (good, gone) = (token("good"), token("gone"));
+    for marked in [&good, &gone] {
+        server.authenticator.mark_session(marked);
+    }
+    let (mut twin, _) = Client::connect_with_token(server.port, &good).await;
+    let (mut client, _) = Client::connect_with_token(server.port, &gone).await;
+    server.authenticator.end_actor(&gone);
+    assert_eq!(refusal(&watch(&mut client, "w1", &[NOTES]).await, "w1"), "session_ended");
+    assert_eq!(client.next_or_close().await.err(), Some(Some(4003)), "the connection closes");
+    watched(&mut twin, "w1", &[NOTES]).await;
 }
 
 #[tokio::test]

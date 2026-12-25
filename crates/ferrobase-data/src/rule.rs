@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    expr::{Expr, ExprError, MAX_NODES, is_nan},
+    expr::{Expr, ExprError, Folded, MAX_NODES, Truth, is_nan},
     names::CollectionName,
-    scalar::Scalar,
+    scalar::{Scalar, User},
     schema::{Field, FieldType},
     wire::{self, Json},
 };
@@ -218,6 +218,13 @@ impl RowRule {
             Some(expr) => RowRule::Pure(expr),
             None => RowRule::WithExists(tree),
         }
+    }
+
+    /// False when the rule reads no row field and is not true for `user`: then no row passes it. A rule that reads a row
+    /// field, or that has an `exists` or an `_auditTarget`, gives true: its answer depends on rows.
+    #[must_use]
+    pub fn can_pass(&self, user: &User) -> bool {
+        !matches!(self.pure().map(|expr| expr.fold_user(user)), Some(Folded::Known(truth)) if truth != Truth::True)
     }
 
     /// The rule as an `Expr`, for the in-memory evaluator; `None` for a rule with `exists`.

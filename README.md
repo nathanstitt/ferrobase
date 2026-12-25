@@ -5665,13 +5665,6 @@ A channel sends messages between the clients that subscribe to it, and from serv
 - **The queue.** A connection has one queue of `channels.queueMessages` (256) messages for all its channel subscriptions. When the queue is full, the server drops the oldest message, and before the next `chmsg` of that subscription it sends one `chgap` with the count. A slow client never closes the socket and never slows the commit feed.
 - **No replay.** A reconnect does not replay messages. The client sends `chsub` again for each live channel subscription.
 
-## Server code
-
-Server code is TypeScript that runs inside the server: it checks and changes writes, it does work after a commit, and it runs jobs. The spec is `docs/specs/2026-12-06-js-runtime-3-design.md`.
-
-### The directory and the entry
-
-- Each package has its own server code, in the directory `packages/<p>/server/`. The entry is the file that the `server` field of the manifest names, a path in the package. When the manifest has no `server` field, the entry is `packages/<p>/server/index.ts`. A package with no entry and no data step has no server code. An app can have no server code at all.
 ### Change signals
 
 A change signal tells a client that a commit changed a collection. It has no row, id, count, sequence number or user. Use it to run a report or another query again. The client API is `connection.watch()` (see `client/README.md`, "Change signals: `watch()`").
@@ -5684,12 +5677,19 @@ A change signal tells a client that a commit changed a collection. It has no row
 ```
 
 - **`watch`.** `collections` has 1 to 64 names; a name that is in the list two times counts one time. A watch takes one place of the 100 subscriptions of a connection, and its id is in the id space of `sub`, `agg` and `chsub`. It takes a token of the message rate. An API token needs the scope `read`.
-- **`watching`.** `refused` gives each name that the server does not watch: `unknown_collection` (the schema does not have it) or `not_allowed` (the collection has no read rule). The other names stay watched. A watch with each name refused holds its id and its place until `unwatch`.
+- **`watching`.** `refused` gives each name that the server does not watch: `unknown_collection` (the schema does not have it), `not_allowed` (the collection has no read rule) or `forbidden` (the read rule reads no row field, and it refuses the user: for example, a rule for admins only). The other names stay watched. A watch with each name refused holds its id and its place until `unwatch`.
 - **`changed`.** The first commit that changes a watched collection opens a window of 250 ms. At its end the server sends one `changed` for each watch that has such a commit, with the changed names, sorted. The next commit after that opens a new window. A write that is rolled back gives no signal.
-- **The row rules do not apply.** A write to a row that the user cannot read also gives a signal. The server checks the read rule of the collection at the `watch` only. A change of the rules by an operation closes the socket, and the client sends `watch` again.
+- **The row rules do not apply.** A write to a row that the user cannot read also gives a signal. The server checks the read rule of the collection at the `watch`, and again at each commit, against the schema of that time. When the rule is gone, or it now refuses the user, the name gives no signal. An operation can leave a socket open (a native platform whose release did not happen), so this check is necessary. A rule that reads a row field, or that has `_exists`, does not refuse a watch: the user then learns the times of the writes to the collection.
 - **`unwatch`** ends the watch. It has no answer, and it takes no token of the message rate. An unknown id is ignored.
 - **No replay.** A reconnect does not replay signals. The client sends `watch` again and takes each watched collection as changed.
 
+## Server code
+
+Server code is TypeScript that runs inside the server: it checks and changes writes, it does work after a commit, and it runs jobs. The spec is `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+### The directory and the entry
+
+- Each package has its own server code, in the directory `packages/<p>/server/`. The entry is the file that the `server` field of the manifest names, a path in the package. When the manifest has no `server` field, the entry is `packages/<p>/server/index.ts`. A package with no entry and no data step has no server code. An app can have no server code at all.
 - At run time a package cannot reach the code of another package. A dynamic `import()` of a module that is not in the bundle, such as `import('ferrobase:server/notes')` from the code of another package, fails with `import_refused`. At load time the load fails with that code. In a call the call throws an error whose message starts with `import_refused:`. A package can import only `ferrobase:server`, its own `ferrobase:server/<package>`, and the chunks of the bundle.
 - The app has no `<app>/server/` directory. A directory with that name is the build error `server_dir_removed`.
 - The build makes one module for each package, and the server loads each module with its own `ferrobase:server`. The packages load in dependency order: the hooks of `notes` register before the hooks of a package that needs `notes`.
@@ -7225,13 +7225,6 @@ A refusal of a `chsub` or a `chpub` is an `error` frame with the id of the subsc
 | `channel_name_taken`, `channel_name_package` | The load of the server code, or the start of a Rust package; `channels.publish` | Two channels have one name; a name does not start with its package, or a publish names a channel of another package |
 | `registration` | The load of the server code, or the start of a Rust package | A bad option of `channels.define` (a bad bound, a bad rule, an unknown key, a row collection that the package cannot address) |
 
-## Dependencies
-
-Each dependency comes from crates.io, except omnidoc.
-
-- **omnidoc** (`https://github.com/nathanstitt/omnidoc`): the document converter of the convert service. The root `Cargo.toml` names four of its crates (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`, `omnidoc-zip`) from the git source at one commit, `rev = "95d2972411061d3ce15209ec3fba8be15a0b155b"`. That commit holds the fuzz targets of omnidoc (item O4: 25 targets, one for each parser that the worker runs on hostile files; no open crash after the acceptance run). Only `ferrobase-convert` and the tests of `ferrobase` name these crates. A build needs GitHub or a cargo cache that holds the commit. To move the pin, change the `rev` of the four entries together, to a commit of omnidoc `main`.
-- **`seccompiler`** (`=0.5.0`, Linux only): the system-call filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
-- **`landlock`** (`=0.4.8`, Linux only): the read limit of the convert worker, from the Landlock project.
 ### Errors of a change signal
 
 A refusal of a whole `watch` is an `error` frame with the id of the watch. The socket stays open. A refusal of one name is in `refused` of `watching`.
@@ -7245,7 +7238,15 @@ A refusal of a whole `watch` is an `error` frame with the id of the watch. The s
 | `not_ready` | `watch` | The frame came before `hello` |
 | `unknown_collection` | `watching.refused` | The schema does not have the name |
 | `not_allowed` | `watching.refused` | The collection has no read rule |
+| `forbidden` | `watching.refused` | The read rule reads no row field, and it refuses the user |
 
+## Dependencies
+
+Each dependency comes from crates.io, except omnidoc.
+
+- **omnidoc** (`https://github.com/nathanstitt/omnidoc`): the document converter of the convert service. The root `Cargo.toml` names four of its crates (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`, `omnidoc-zip`) from the git source at one commit, `rev = "95d2972411061d3ce15209ec3fba8be15a0b155b"`. That commit holds the fuzz targets of omnidoc (item O4: 25 targets, one for each parser that the worker runs on hostile files; no open crash after the acceptance run). Only `ferrobase-convert` and the tests of `ferrobase` name these crates. A build needs GitHub or a cargo cache that holds the commit. To move the pin, change the `rev` of the four entries together, to a commit of omnidoc `main`.
+- **`seccompiler`** (`=0.5.0`, Linux only): the system-call filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
+- **`landlock`** (`=0.4.8`, Linux only): the read limit of the convert worker, from the Landlock project.
 - **`fontconfig-parser`** (`=0.5.9`, Linux only): the font folders of the read limit, from the system fontconfig files. It is in the lock through omnidoc.
 
 The repository has no `cargo deny` configuration. When a `deny.toml` is added, it must list `https://github.com/nathanstitt/omnidoc` in `[sources] allow-git`.
