@@ -684,11 +684,14 @@ async fn with_server_blocks(scene: &Scene, name: &str) -> u64 {
 async fn apply_with_a_new_block_of_the_server_id_is_invalid_update() {
     let scene = scene().await;
     let server = scene.server_id();
+    let rooms = scene.built.server.hub.rooms();
+    let decodes = rooms.decodes();
     for (body, what) in [(first(server, "x"), "a new block"), (update(&[], &[(server, 0, 1)]), "a delete beyond the state")] {
         let answer = scene.apply("d1", &[], body).await;
         assert_eq!(code_of(&answer), "invalid_update", "{what}");
     }
-    assert!(scene.rows("d1").is_empty());
+    // Each is refused before the engine decodes it.
+    assert_eq!((scene.rows("d1").len(), rooms.decodes()), (0, decodes));
     with_server_blocks(&scene, "d1").await;
     let state: Vec<u8> = serde_json::from_value(ok_of(scene.call("state", "d1", &[], Vec::new()).await)["state"].clone()).unwrap();
     let whole = merge_updates(&[&state, &first(9, "y")]).unwrap();
@@ -710,9 +713,15 @@ async fn apply_in_a_transaction_checks_the_server_id() {
         (item(9, 0, At::After(99, 0), "x"), "an origin that never comes"),
         (update(&[], &[(99, 0, 1)]), "a delete of content that never comes"),
     ];
-    for (body, what) in refused {
+    let rooms = scene.built.server.hub.rooms();
+    let decodes = rooms.decodes();
+    for (at, (body, what)) in refused.into_iter().enumerate() {
         let answer = scene.apply("d1", &[("tx", "ctx"), ("title", "j12")], body).await;
         assert_eq!(code_of(&answer), "invalid_update", "{what}");
+        // The first three are refused before the engine decodes them: the server id and the 2^53 bound.
+        if at < 3 {
+            assert_eq!(rooms.decodes(), decodes, "{what}");
+        }
     }
     assert_eq!((scene.titled("j12"), scene.seq("d1")), (0, seq));
     let mut watcher = scene.open("d1").await;
@@ -903,14 +912,12 @@ async fn state_and_restore_read_the_committed_state() {
     let mut other = scene.open("d1").await;
 
     let gate = rooms.hold_next_append();
-    other.push(item(5, 0, At::Root("u"), "held")).await;
+    // An edit of the same root as the version, after "b".
+    other.push(item(5, 0, At::After(7, 1), "h")).await;
     gate.reached().await;
     let state = ok_of(scene.call("state", "d1", &[], Vec::new()).await);
     let bytes: Vec<u8> = serde_json::from_value(state["state"].clone()).unwrap();
-    assert_eq!(
-        (state["seq"].as_u64(), text_of(std::slice::from_ref(&bytes), "t"), text_of(std::slice::from_ref(&bytes), "u")),
-        (Some(seq), "ab".to_string(), String::new())
-    );
+    assert_eq!((state["seq"].as_u64(), text_of(&[bytes], "t")), (Some(seq), "ab".to_string()));
     let pushed = rooms.server_batches_pushed();
     let restore = ferrobase_spawn::spawn(scene.call("restore", "d1", &[("version", &version)], Vec::new()));
     rooms.until("the restore batch", |rooms| rooms.server_batches_pushed() > pushed).await;
@@ -921,9 +928,14 @@ async fn state_and_restore_read_the_committed_state() {
     other.expect(1, true).await;
     watcher.expect(2, false).await;
     let fresh = scene.open("d1").await;
+    // The restore takes out "b", which the version does not have, and keeps the edit that it did not see.
+    // The order of the two letters follows the client ids, and the server id is of this database.
     for found in [&watcher, &fresh] {
-        assert_eq!((found.text("t"), found.text("u")), ("a".to_string(), "held".to_string()));
+        let mut letters: Vec<char> = found.text("t").chars().collect();
+        letters.sort_unstable();
+        assert_eq!(letters, ['a', 'h'], "{}", found.text("t"));
     }
+    assert_eq!(watcher.text("t"), fresh.text("t"));
     assert_eq!(other.text("t"), "a");
     ok_of(scene.call("restore", "d1", &[("version", &version)], Vec::new()).await);
 }

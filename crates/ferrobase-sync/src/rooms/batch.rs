@@ -430,12 +430,6 @@ impl Rooms {
                 self.break_with(room, work);
                 return;
             };
-            // The committed content that the members do not have: the store is ahead of the room after an append that did not
-            // go through it (a row transaction, ruling 14). It is read before the open batches go into the document again.
-            let news = (load.seq > work.seq)
-                .then(|| load.doc.encode_diff(&work.committed_vector()).ok())
-                .flatten()
-                .and_then(|diff| frame_for(room.document(), FrameKind::Update, load.seq, diff));
             let again = Again::checks(&protected, load.server_id, load.server_id == current.server_id);
             let refused_in_flight = work.flight.as_ref().and_then(|flight| {
                 flight.entries.iter().enumerate().find_map(|(index, entry)| {
@@ -472,11 +466,6 @@ impl Rooms {
             }
             work.take_load(&load);
             room.replace(Opened { doc: load.doc, server_id: load.server_id, target: current.target.clone() });
-            if let Some(frame) = news {
-                for (conn, joined) in room.members() {
-                    room.deliver(&conn, joined, frame.clone());
-                }
-            }
             sync_count(room, work);
             self.notify_changed();
             return;

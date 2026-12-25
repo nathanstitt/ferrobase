@@ -248,7 +248,7 @@ pub struct Rooms {
     /// The rooms that have a closed batch, for the writer.
     queue: Mutex<Vec<Weak<Room>>>,
     /// The documents of the store notices, for the writer.
-    notices: Mutex<Vec<DocumentId>>,
+    notices: Mutex<Vec<(DocumentId, Option<u64>)>>,
     /// The documents of the rooms that parked, whose checkpoints the writer writes.
     parks: Mutex<Vec<DocumentId>>,
     /// The running text timers (`text`).
@@ -752,18 +752,28 @@ impl Rooms {
     }
 
     /// Queues the reloads of `documents` for the writer.
-    fn push_notices(&self, documents: Vec<DocumentId>) {
-        if documents.is_empty() {
+    fn push_notices(&self, notices: Vec<(DocumentId, Option<u64>)>) {
+        if notices.is_empty() {
             return;
         }
-        locked(&self.notices).extend(documents);
+        locked(&self.notices).extend(notices);
         self.wake.notify_one();
     }
 
-    /// The documents whose rooms the writer reloads now.
-    fn take_notices(&self) -> Vec<DocumentId> {
-        let mut seen = HashSet::new();
-        std::mem::take(&mut *locked(&self.notices)).into_iter().filter(|document| seen.insert(document.clone())).collect()
+    /// The documents whose rooms the writer reloads now, each one time, with the sequences that row transactions appended.
+    fn take_notices(&self) -> Vec<(DocumentId, Vec<u64>)> {
+        let mut at = HashMap::new();
+        let mut notices: Vec<(DocumentId, Vec<u64>)> = Vec::new();
+        for (document, seq) in std::mem::take(&mut *locked(&self.notices)) {
+            let index = *at.entry(document.clone()).or_insert_with(|| {
+                notices.push((document, Vec::new()));
+                notices.len() - 1
+            });
+            if let Some((_, appended)) = notices.get_mut(index) {
+                appended.extend(seq);
+            }
+        }
+        notices
     }
 
     /// A new id of a version row: a ULID of the time now.

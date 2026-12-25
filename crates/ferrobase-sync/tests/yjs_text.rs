@@ -468,7 +468,13 @@ async fn a_store_notice_for_a_loading_room_starts_the_timer() {
     settle(&server).await;
     assert_eq!(server.hub.rooms().text_deadline(&document("d1")), Some(clock.now_ms() + millis(delay())));
     gate.release();
-    assert_eq!(client.next_binary().await.kind, FrameKind::StateReply);
+    // The `commit` of an append of `settle` can come before the state reply.
+    let reply = loop {
+        if let Frame::Binary(reply) = client.next_frame().await {
+            break reply;
+        }
+    };
+    assert_eq!(reply.kind, FrameKind::StateReply);
 }
 
 /// Ruling 65: a start scan that finds the store busy is tried again after the text delay, with no open and no append.

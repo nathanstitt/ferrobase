@@ -179,7 +179,7 @@ impl Rooms {
         let parks = self.take_parks();
         let texts = self.take_texts();
         let mut worked = !notices.is_empty() || !parks.is_empty() || !texts.is_empty();
-        for document in notices {
+        for (document, appended) in notices {
             // A notice is an append (a row transaction) or a reload: the text waits its delay again. A document with no
             // loaded room has no field to read here; the pass reads it.
             let Some(room) = self.room(&document).filter(|room| room.opened().is_ok()) else {
@@ -191,6 +191,7 @@ impl Rooms {
             let _ = blocking(move || {
                 let mut work = room.work();
                 rooms.rebuild(&room, &mut work);
+                rooms.send_appended(&room, &appended);
             })
             .await;
         }
@@ -511,9 +512,34 @@ impl Rooms {
     /// `YDoc::apply_server_edit`. It runs on the writer thread of the database, so it only queues the reloads for the
     /// Yjs writer task.
     pub fn store_notice(&self, appended: &[Appended]) {
-        let documents: Vec<DocumentId> =
-            appended.iter().filter(|appended| appended.outcome.is_ok()).map(|appended| appended.document.clone()).collect();
-        self.push_notices(documents);
+        let notices = appended
+            .iter()
+            .filter_map(|appended| appended.outcome.as_ref().ok().map(|seq| (appended.document.clone(), Some(*seq))))
+            .collect();
+        self.push_notices(notices);
+    }
+
+    /// Sends the log rows `appended` of a row transaction to each member of `room`: they did not go through the room, so
+    /// no member has them. A row that a checkpoint holds now goes as the full state, which a client merges.
+    fn send_appended(&self, room: &Arc<Room>, appended: &[u64]) {
+        if appended.is_empty() || room.members().is_empty() {
+            return;
+        }
+        let Some(loaded) = self.database().ok().and_then(|database| database.yjs_load(room.document()).ok()) else {
+            tracing::warn!(code = "storage", "the members did not get the content of a transaction");
+            return;
+        };
+        for seq in appended {
+            let row = loaded.log.iter().find(|(at, _)| at == seq).map(|(_, update)| update.clone());
+            let Some(payload) = row.or_else(|| self.copy_state(&loaded).ok()) else {
+                tracing::warn!(code = "server_busy", "the members did not get the content of a transaction");
+                return;
+            };
+            let Some(frame) = frame_for(room.document(), FrameKind::Update, *seq, payload) else { return };
+            for (conn, joined) in room.members() {
+                room.deliver(&conn, joined, frame.clone());
+            }
+        }
     }
 
     /// Each open room loads again from the store (rulings 43 and 46): the entry point for a change of the rows of open
@@ -524,8 +550,8 @@ impl Rooms {
     /// after the other, and the Yjs commits wait meanwhile. A raise is rare (operations and migrations), and the hub
     /// cannot know which raise changed Yjs rows, so each raise reloads.
     pub fn reload_all(&self) {
-        let documents = self.documents();
-        self.push_notices(documents);
+        let notices = self.documents().into_iter().map(|document| (document, None)).collect();
+        self.push_notices(notices);
     }
 
     /// The room of `target` for a call of server code: it opens the room when none is open (spec 11.1), and counts the

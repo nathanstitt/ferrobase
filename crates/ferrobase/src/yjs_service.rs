@@ -12,7 +12,7 @@ use ferrobase_data::{
 };
 use ferrobase_js::{AppYjs, Pool, RestoreCopy, YjsCallError, YjsCaller, YjsErrorCode, YjsFuture};
 use ferrobase_sync::{
-    rooms::{AppendOptions, ServerAppendError},
+    rooms::{AppendOptions, Rooms, ServerAppendError},
     server::Hub,
 };
 use tokio::{runtime::Handle, task::JoinHandle};
@@ -20,7 +20,7 @@ use tokio::{runtime::Handle, task::JoinHandle};
 /// Gives the server code of `pool` the documents of the rooms of `hub`. Call it on the runtime of the server: the calls
 /// run there, as the writer of the rooms does.
 pub fn attach(pool: &Arc<Pool>, hub: &Arc<Hub>, database: &Arc<Database>) {
-    let service = Service { hub: hub.clone(), database: database.clone() };
+    let service = Service { rooms: hub.rooms().clone(), database: database.clone() };
     pool.attach_yjs(Arc::new(HubYjs { service: Arc::new(service), runtime: Handle::current() }));
 }
 
@@ -32,7 +32,8 @@ struct HubYjs {
 
 /// What a call uses.
 struct Service {
-    hub: Arc<Hub>,
+    /// The rooms and not the hub: the hub can hold the pool, and the pool holds this service.
+    rooms: Arc<Rooms>,
     database: Arc<Database>,
 }
 
@@ -99,7 +100,7 @@ impl Service {
 
     fn state(&self, caller: &YjsCaller, target: &DocTarget, seq: Option<u64>) -> Result<(Bytes, u64), YjsCallError> {
         let document = self.document(caller, target, CheckOperation::Read)?;
-        let rooms = self.hub.rooms();
+        let rooms = &self.rooms;
         match seq {
             None => {
                 let (state, seq) = rooms.committed_state(&document).map_err(refused)?;
@@ -121,7 +122,7 @@ impl Service {
         kind: VersionKind,
     ) -> Result<(String, u64), YjsCallError> {
         let document = self.document(caller, target, CheckOperation::Update)?;
-        let rooms = self.hub.rooms();
+        let rooms = &self.rooms;
         let (state, seq) = rooms.committed_state(&document).map_err(refused)?;
         let id = rooms.new_version_id();
         let created_by = match caller {
@@ -149,7 +150,7 @@ impl Service {
         expect_seq: Option<u64>,
         version: Option<String>,
     ) -> Result<u64, YjsCallError> {
-        let rooms = self.hub.rooms().clone();
+        let rooms = self.rooms.clone();
         let mut options = AppendOptions {
             expect_seq,
             version_label: version,
@@ -171,7 +172,7 @@ impl Service {
                     return Err(YjsCallError::stale(seq));
                 }
             }
-            service.hub.rooms().server_slices(&document, &update).map_err(refused)
+            service.rooms.server_slices(&document, &update).map_err(refused)
         })
         .await?;
         let count = u32::try_from(slices.len()).unwrap_or(u32::MAX);
@@ -202,7 +203,7 @@ impl Service {
         let (service, of) = (self.clone(), target.clone());
         let state = blocking(move || service.version_state(&caller, &of, &version)).await?;
         let options = AppendOptions { expect_seq, version_label: None, notify_from: None, check_server_id: false, source };
-        self.hub.rooms().server_restore(&target, state.to_vec(), options).await.map_err(refused)
+        self.rooms.server_restore(&target, state.to_vec(), options).await.map_err(refused)
     }
 }
 
@@ -276,27 +277,27 @@ impl AppYjs for HubYjs {
     }
 
     fn slice_bytes(&self) -> usize {
-        self.service.hub.rooms().slice_bytes()
+        self.service.rooms.slice_bytes()
     }
 
     fn new_version_id(&self) -> String {
-        self.service.hub.rooms().new_version_id()
+        self.service.rooms.new_version_id()
     }
 
     fn scan(&self, update: &[u8]) -> Result<(), YjsCallError> {
-        if self.service.hub.rooms().scans(update) { Ok(()) } else { Err(YjsCallError::new("invalid_update", "the update is not valid")) }
+        if self.service.rooms.scans(update) { Ok(()) } else { Err(YjsCallError::new("invalid_update", "the update is not valid")) }
     }
 
     fn copy_apply(&self, loaded: &Loaded, update: &[u8]) -> Result<(), YjsCallError> {
-        self.service.hub.rooms().copy_apply(loaded, update).map_err(refused)
+        self.service.rooms.copy_apply(loaded, update).map_err(refused)
     }
 
     fn copy_state(&self, loaded: &Loaded) -> Result<Vec<u8>, YjsCallError> {
-        self.service.hub.rooms().copy_state(loaded).map_err(refused)
+        self.service.rooms.copy_state(loaded).map_err(refused)
     }
 
     fn copy_restore(&self, loaded: &Loaded, version_state: &[u8]) -> Result<RestoreCopy, YjsCallError> {
-        let copy = self.service.hub.rooms().copy_restore(loaded, version_state).map_err(refused)?;
+        let copy = self.service.rooms.copy_restore(loaded, version_state).map_err(refused)?;
         Ok(RestoreCopy { update: copy.update, current: copy.current, database_id: copy.database_id })
     }
 }
