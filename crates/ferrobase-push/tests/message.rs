@@ -305,7 +305,7 @@ fn a_bad_tag_is_refused() {
 }
 
 #[test]
-fn a_tag_on_a_background_push_is_refused() {
+fn a_tag_with_no_title_and_no_body_is_refused() {
     let refused = [
         MessageParts { tag: Some("chat-1".into()), ..data_only("k", "v") },
         MessageParts { tag: Some("chat-1".into()), badge: Some(1), sound: Some("ping.caf".into()), ..MessageParts::default() },

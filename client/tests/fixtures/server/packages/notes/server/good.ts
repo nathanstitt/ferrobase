@@ -58,6 +58,8 @@ import {
     routes,
     rpc,
     newId,
+    type PushSent,
+    push,
     reject,
 } from 'ferrobase:server'
 import type { RpcMap } from '@ferrobase/client/rpc'
@@ -470,4 +472,10 @@ routes.post('/leave', async () => {
     const left: DeleteAnswer = await auth.removeSelf({ options: { why: 'done' } })
     const removed = await auth.admin.remove('u2', { transferTo: 'u1', dryRun: true })
     return Response.json({ left: left.dryRun, moved: removed.reassigned['notes/notes.owner'] ?? 0, counts: removed.packages })
+})
+
+// A push with a tag: a later push with the same tag replaces the shown one.
+routes.post('/ping', async () => {
+    const sent: PushSent = await push.send({ users: ['u1'], title: 'New note', collapseKey: 'notes', tag: 'note-1' })
+    return Response.json({ sent: sent.sent, failed: sent.failed, disabled: sent.disabled })
 })

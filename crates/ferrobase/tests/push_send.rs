@@ -310,6 +310,12 @@ async fn limits_and_rate() {
     big.body = Some("x".repeat(5_000));
     let refused = guarded("the send", service.send(big)).await.expect_err("a body of 5 000 bytes");
     assert_eq!(refused.code, "invalid_request");
+    // A tag with no title and no body: FCM would drop it with no error, so the service refuses it.
+    let mut silent = request(AppPushTarget::Users(vec![user.clone()]));
+    (silent.title, silent.tag) = (None, Some("chat-1".to_owned()));
+    silent.data.insert("k".to_owned(), "v".to_owned());
+    let refused = guarded("the send", service.send(silent)).await.expect_err("a tag with no title and no body");
+    assert_eq!((refused.code, refused.message.as_str()), ("invalid_request", "tag needs a title or a body"));
     assert_eq!(service.captured().len(), 4, "no push of the refused message");
     assert_eq!(call(&AppPushTarget::Users(vec![user])).await, Ok(counts(3, 0, 0)), "3 devices fit: the refusal counted none");
 }

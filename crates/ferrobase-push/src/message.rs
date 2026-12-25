@@ -220,11 +220,11 @@ fn check_fields(parts: &MessageParts) -> Result<(), MessageError> {
     if parts.sound.as_ref().is_some_and(|sound| !sound_is_allowed(sound)) {
         return Err(MessageError::Sound);
     }
-    if parts.collapse_key.as_ref().is_some_and(|key| !collapse_key_is_allowed(key)) {
+    if parts.collapse_key.as_ref().is_some_and(|key| !is_short_printable_ascii(key)) {
         return Err(MessageError::CollapseKey);
     }
     // The tag is a header value of APNs: the printable ASCII rule keeps a new line out of it.
-    if parts.tag.as_ref().is_some_and(|tag| !collapse_key_is_allowed(tag)) {
+    if parts.tag.as_ref().is_some_and(|tag| !is_short_printable_ascii(tag)) {
         return Err(MessageError::Tag);
     }
     // FCM has an `android.notification` block only with a title or a body: with neither, it would drop the tag silently.
@@ -259,7 +259,8 @@ fn sound_is_allowed(sound: &str) -> bool {
     (1..=64).contains(&sound.len()) && sound.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-fn collapse_key_is_allowed(key: &str) -> bool {
+/// The rule of `collapseKey` and `tag`: 1 to 64 bytes of printable ASCII.
+fn is_short_printable_ascii(key: &str) -> bool {
     (1..=64).contains(&key.len()) && key.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
