@@ -1538,6 +1538,9 @@ async fn start(
     // Auth takes the layers; the settings of the packages are read after the app loads (ruling 12).
     let package_layers = layers.clone();
     let mut auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // Each pool of this start, of an operation and of a seed run gets these from the server code settings.
+    settings.server_code.public_url = Some(auth_inputs.settings.public_url.clone());
+    settings.server_code.development = settings.harness.is_some();
     // Only the harness of `test-server` holds the throttles (plan test-e2e, Task 5c); `serve` and `dev` count them.
     if let Some(harness) = &settings.harness {
         auth_inputs.throttles = harness.throttles;

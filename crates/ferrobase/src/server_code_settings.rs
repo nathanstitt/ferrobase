@@ -142,6 +142,11 @@ pub struct ServerCodeSettings {
     pub fetch_connections: usize,
     /// The limits of the JS listeners (`listeners.*`, plan 3c-2): the pool takes `calls` and `wait`.
     pub listeners: crate::listener_settings::ListenerSettings,
+    /// The public URL of the server (`http.publicUrl`), for the pool. It is not a key of server code: the start that
+    /// loads the settings of auth sets it.
+    pub public_url: Option<url::Url>,
+    /// True for `dev` and `test-server`, which set it (`PoolSettings::development`). Not a key.
+    pub development: bool,
 }
 
 impl Default for ServerCodeSettings {
@@ -313,6 +318,8 @@ impl ServerCodeSettings {
             seed_timers: None,
             // `App::pool_settings` gives the counts of the start (ruling 6 of plan 9-0).
             counts: ferrobase_js::EngineCounts::new(),
+            public_url: self.public_url.clone(),
+            development: self.development,
         };
         pool.registry_calls = pool.quarter_of_the_places();
         pool.listener_calls = self.listeners.calls.unwrap_or_else(|| pool.quarter_of_the_places());
@@ -992,6 +999,8 @@ impl ServerCodeFlags {
             fetch_connections: routes.fetch_connections.unwrap_or(256),
             // `serve` resolves them from the layers after these settings (`ListenerSettings::resolve`).
             listeners: crate::listener_settings::ListenerSettings::default(),
+            public_url: None,
+            development: false,
         }
     }
 }

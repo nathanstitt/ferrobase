@@ -1593,6 +1593,8 @@ impl DevSession {
         let layers = crate::serve_settings::layers(&data, Some(&app), None, &settings.auth)?;
         let package_layers = layers.clone();
         let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
+        settings.server_code.public_url = Some(auth_inputs.settings.public_url.clone());
+        settings.server_code.development = true;
         let rust = crate::rust_packages_of(&settings)?;
         // The operator packages of the data directory are in the set (ruling 36 of plan 4c). The npm ones load from the tree
         // of the lock: an operation with no server that died can leave another tree, which is made again here (the session

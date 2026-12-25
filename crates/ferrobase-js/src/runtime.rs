@@ -296,6 +296,8 @@ pub(crate) struct PoolShares {
     pub(crate) counts: Arc<EngineCounts>,
     /// The schema names of the pool, for the early checks of `ctx.db.read` (ruling 1 of plan user-sql-read).
     pub(crate) schema_names: Arc<SchemaNames>,
+    /// The public URL of the server (`PoolSettings::public_url`), for `publicUrl()` and the frame rule.
+    pub(crate) public_url: Option<Arc<url::Url>>,
 }
 
 /// What a runtime thread does at its start.
@@ -316,6 +318,8 @@ pub(crate) struct Start {
     pub(crate) counts: Arc<EngineCounts>,
     /// The schema names of the pool: the natives `schemaHas` and `isTableName` read them.
     pub(crate) schema_names: Arc<SchemaNames>,
+    /// The public URL of the server: the natives `publicUrl`, `isSameSite` and `isAllowedFrameOrigin` read it.
+    pub(crate) public_url: Option<Arc<url::Url>>,
 }
 
 /// What the owner of a runtime thread and the thread share.
@@ -853,7 +857,7 @@ impl RuntimeThread {
         counts: Arc<EngineCounts>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
         let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        let shares = PoolShares { package_config: Arc::default(), seed: None, counts, schema_names: Arc::default() };
+        let shares = PoolShares { package_config: Arc::default(), seed: None, counts, schema_names: Arc::default(), public_url: None };
         RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, shares)
     }
 
@@ -867,9 +871,20 @@ impl RuntimeThread {
         stacks: Option<Arc<StackMap>>,
         shares: PoolShares,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        let PoolShares { package_config, seed, counts, schema_names } = shares;
+        let PoolShares { package_config, seed, counts, schema_names, public_url } = shares;
         let bundle = Arc::new(bundle.clone());
-        RuntimeThread::spawn(Start { bundle, settings: *settings, kind, timer, stacks, package_config, seed, counts, schema_names })
+        RuntimeThread::spawn(Start {
+            bundle,
+            settings: *settings,
+            kind,
+            timer,
+            stacks,
+            package_config,
+            seed,
+            counts,
+            schema_names,
+            public_url,
+        })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -1361,6 +1376,8 @@ pub(crate) struct State {
     seed: Option<Arc<SeedSource>>,
     /// The schema names of the pool (`schemaHas`, `isTableName`, `readHoldMaxMs`).
     schema_names: Arc<SchemaNames>,
+    /// The public URL of the server (`publicUrl`, `isSameSite`, `isAllowedFrameOrigin`): the pool's, set one time.
+    public_url: Option<Arc<url::Url>>,
     /// The imports that the resolver of the load refused (the structured source of `ImportRefused`).
     pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
@@ -1449,6 +1466,7 @@ impl State {
         package_config: Arc<PackageConfig>,
         seed: Option<Arc<SeedSource>>,
         schema_names: Arc<SchemaNames>,
+        public_url: Option<Arc<url::Url>>,
     ) -> State {
         State {
             open: Cell::new(false),
@@ -1472,6 +1490,7 @@ impl State {
             package_config,
             seed,
             schema_names,
+            public_url,
             refusals: Arc::default(),
         }
     }
@@ -1898,6 +1917,23 @@ pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::E
 pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &str) -> rquickjs::Result<()> {
     let natives = Object::new(ctx.clone())?;
     natives.set("buildJson", build_json)?;
+    natives.set("publicUrl", state.public_url.as_ref().map(|url| url.as_str().to_string()))?;
+    // `isSameSite` and `isAllowedFrameOrigin` run in Rust, so that server code and the header have one rule. Both are
+    // pure: they work at load too.
+    let public = state.public_url.clone();
+    natives.set(
+        "isSameSite",
+        Function::new(ctx.clone(), move |origin: String| {
+            public.as_deref().is_some_and(|public| {
+                crate::pages::web_origin(&origin, &["http", "https"]).is_some_and(|origin| crate::pages::same_site(&origin, public))
+            })
+        })?,
+    )?;
+    let public = state.public_url.clone();
+    natives.set(
+        "isAllowedFrameOrigin",
+        Function::new(ctx.clone(), move |origin: String| crate::pages::frame_origin_check(&origin, public.as_deref()).is_ok())?,
+    )?;
     // The original getters of `DataView.prototype`, which `ferrobase:server` gives before any script of the app runs:
     // `js_bytes_to_vec` reads a `DataView` only through these. (No JS runs here: a cut in this load must not fail it.)
     let views = state.clone();

@@ -246,7 +246,8 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
     if !marked && !args.production_seed {
         bail!("production_seed_needed: this database was not made by `ferrobase dev` or a seed run: give --production-seed to seed it");
     }
-    let Prepared { inputs, auth, env_values, secret_keys, restart_keys, settings, plan } = prepare(args).await?;
+    let Prepared { inputs, auth, env_values, secret_keys, restart_keys, mut settings, plan } = prepare(args).await?;
+    settings.server_code.public_url = Some(auth.public_url.clone());
     let (owned, migrations) = (file.to_path_buf(), inputs.migrations.clone());
     let pending = ferrobase_log::spawn_blocking(move || pending_migrations(&owned, &migrations))
         .await

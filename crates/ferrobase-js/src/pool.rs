@@ -126,6 +126,11 @@ pub struct PoolSettings {
     /// abandoned and the runtimes that it kept aside. Each pool of one start gets the same value. A new value by
     /// default.
     pub counts: Arc<EngineCounts>,
+    /// The public URL of the server (`http.publicUrl`): `publicUrl()` of server code, and the site that a listed frame
+    /// origin must not have. `None` by default: each listed origin is then refused.
+    pub public_url: Option<url::Url>,
+    /// True for the pools of `dev` and `test-server`: a refused frame origin is an `error` line, not a `warn` line.
+    pub development: bool,
 }
 
 /// The inner clock of [`PoolSettings::seed_timers`].
@@ -172,6 +177,8 @@ impl Default for PoolSettings {
             seed_turn_limit: None,
             seed_timers: None,
             counts: EngineCounts::new(),
+            public_url: None,
+            development: false,
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -462,6 +469,8 @@ pub(crate) struct Shared {
     /// The schema names of the pool (ruling 1 of plan user-sql-read): each runtime that restarts gets them. The schema
     /// and the peers of a pool do not change in its life.
     pub(crate) schema_names: Arc<SchemaNames>,
+    /// The public URL of the server: each runtime that restarts gets it.
+    public_url: Option<Arc<url::Url>>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
@@ -579,6 +588,7 @@ impl Shared {
             seed: self.seed.clone(),
             counts: self.counts.clone(),
             schema_names: self.schema_names.clone(),
+            public_url: self.public_url.clone(),
         }
     }
 }
@@ -646,6 +656,7 @@ fn load(
     // nothing.
     let stacks = tracing::dispatcher::with_default(dispatch, || StackMap::of_bundle(&bundle))?.map(Arc::new);
     let shared_start = shared_start(settings);
+    let public_url = settings.public_url.clone().map(Arc::new);
     let kinds: Vec<(RuntimeSettings, RuntimeKind)> = std::iter::repeat_n((settings.runtime, RuntimeKind::Write), settings.write_runtimes)
         .chain(std::iter::repeat_n((shared_start.settings, shared_start.kind), settings.shared_threads))
         .collect();
@@ -659,6 +670,7 @@ fn load(
                     seed: settings.seed.clone(),
                     counts: settings.counts.clone(),
                     schema_names: names.clone(),
+                    public_url: public_url.clone(),
                 };
                 ferrobase_log::spawn_scoped(scope, move || {
                     tracing::dispatcher::with_default(dispatch, || {
@@ -872,6 +884,7 @@ impl Pool {
             seed: settings.seed.clone(),
             counts: settings.counts.clone(),
             schema_names: names,
+            public_url: settings.public_url.clone().map(Arc::new),
             seed_turn_limit: settings.seed_turn_limit,
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,

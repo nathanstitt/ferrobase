@@ -2927,6 +2927,20 @@ function logOf(P) {
     })
 }
 
+// A longer text is no web origin (`MAX_ORIGIN_BYTES` of pages.rs), so it is not copied to Rust.
+const MAX_ORIGIN_UNITS = 300
+
+function originRule(name, rule, origin) {
+    if (typeof origin !== 'string') throw typeError(name, 'the origin must be a text')
+    return origin.length <= MAX_ORIGIN_UNITS && rule(StringToWellFormed(origin))
+}
+
+const isSameSite = (origin) => originRule('isSameSite', native.isSameSite, origin)
+
+const isAllowedFrameOrigin = (origin) => originRule('isAllowedFrameOrigin', native.isAllowedFrameOrigin, origin)
+
+const publicUrl = () => native.publicUrl ?? null
+
 // The natives of the package that loads next: a binding of this module, which no global or other module reaches.
 let staged = null
 
@@ -2980,6 +2994,9 @@ export function bind() {
         newId,
         log: logOf(P),
         build: buildIdentity,
+        isSameSite,
+        isAllowedFrameOrigin,
+        publicUrl,
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),
         __registerSeed: (run) => registerSeed(P, run),
     })

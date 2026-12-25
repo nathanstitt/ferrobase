@@ -326,7 +326,8 @@ async fn fresh(inputs: &BackendInputs, dir: &Path, auth: FreshAuth, pool: FreshP
     // One rule (Task 5b fix round 1): the auth writes of a seed use the clock that auth reads in that process. A fresh run's
     // database is on the seed clock, so its auth is too: users, keys and tokens of the snapshot carry seed-clock times.
     let auth_inputs = &auth_inputs_on(dir, auth, source.clock())?;
-    let settings = Settings { seed: Some(source.clone()), ..settings };
+    let mut settings = Settings { seed: Some(source.clone()), ..settings };
+    settings.server_code.public_url = Some(auth_inputs.settings.public_url.clone());
     let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit.time);
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
@@ -376,10 +377,11 @@ async fn fresh(inputs: &BackendInputs, dir: &Path, auth: FreshAuth, pool: FreshP
 async fn in_place(
     inputs: &BackendInputs,
     handles: LiveHandles,
-    server_code: ServerCodeSettings,
+    mut server_code: ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
     terms: Terms,
 ) -> anyhow::Result<SeedReport> {
+    server_code.public_url = Some(handles.auth.settings().public_url.clone());
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));

@@ -41,6 +41,8 @@ futures-util.workspace = true
 oxc_sourcemap.workspace = true
 # `URL` and `URLSearchParams` of server code: the parse, the setters and the form text (`web_natives.rs`).
 url.workspace = true
+# The registrable domain of a host, by the Public Suffix List that the crate holds (`pages.rs`, the rule of a frame origin).
+psl.workspace = true
 # `crypto.subtle` (`web_crypto.rs`): the digests, HMAC, AES-GCM and Ed25519 of ruling 16. The lines are the workspace's.
 sha1.workspace = true
 sha2.workspace = true

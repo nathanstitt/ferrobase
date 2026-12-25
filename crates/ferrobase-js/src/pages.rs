@@ -90,15 +90,41 @@ impl Pool {
         record_end(&span, started, Outcome::of_result(&result));
         let _entered = span.enter();
         match result {
-            Ok(text) => frame_answer(&text).unwrap_or_else(|reason| {
-                tracing::warn!(reason = %reason, "frame_ancestors_failed: {reason}, so no origin can frame the page");
-                FrameAncestors::None
-            }),
+            Ok(text) => match frame_answer(&text) {
+                Ok(answer) => self.allowed_frame(answer),
+                Err(reason) => {
+                    tracing::warn!(reason = %reason, "frame_ancestors_failed: {reason}, so no origin can frame the page");
+                    FrameAncestors::None
+                }
+            },
             Err(error) => {
                 report(&error, Reported::FrameAncestors);
                 FrameAncestors::None
             }
         }
+    }
+
+    /// `answer`, or `None` when one of its listed origins fails `frame_origin_check`, with one line that names the
+    /// reason. `any` is the explicit choice of the package and stays.
+    fn allowed_frame(&self, answer: FrameAncestors) -> FrameAncestors {
+        let settings = self.settings();
+        let refused = match &answer {
+            FrameAncestors::Origins(origins) => origins
+                .iter()
+                .find_map(|origin| frame_origin_check(origin, settings.public_url.as_ref()).err().map(|refusal| (origin, refusal))),
+            FrameAncestors::Any | FrameAncestors::None => None,
+        };
+        let Some((origin, refusal)) = refused else { return answer };
+        let (reason, origin) = (refusal.reason(), crate::error::escape_control(origin, MAX_ECHO_CHARS));
+        if settings.development {
+            tracing::error!(
+                reason,
+                "frame_ancestors_failed: {reason}: the origin \"{origin}\" is refused, so no origin can frame the page"
+            );
+        } else {
+            tracing::warn!(reason, "frame_ancestors_failed: {reason}: the origin \"{origin}\" is refused, so no origin can frame the page");
+        }
+        FrameAncestors::None
     }
 }
 
@@ -231,6 +257,69 @@ pub fn frame_answer(json: &str) -> Result<FrameAncestors, String> {
     Ok(FrameAncestors::Origins(origins))
 }
 
+/// Why an origin cannot be in the list of a frame answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOriginRefusal {
+    /// The text is not a strict web origin of `http` or `https`.
+    NotAnOrigin,
+    /// The pool has no public URL, so no origin can be compared with it.
+    NoPublicUrl,
+    /// The origin is of the site of the public URL.
+    SameSite,
+    /// An `http` origin, and the public URL is `https`.
+    Insecure,
+}
+
+impl FrameOriginRefusal {
+    /// The stable name of the reason, for the log.
+    pub fn reason(self) -> &'static str {
+        match self {
+            FrameOriginRefusal::NotAnOrigin => "frame_origin_invalid",
+            FrameOriginRefusal::NoPublicUrl => "frame_origin_no_public_url",
+            FrameOriginRefusal::SameSite => "frame_origin_same_site",
+            FrameOriginRefusal::Insecure => "frame_origin_insecure",
+        }
+    }
+}
+
+/// True when `origin` has the scheme and the site of `public` (the rule of the browsers for `SameSite` cookies). The
+/// site of a host is its registrable domain by the Public Suffix List; a host with none (an IP address, `localhost`, a
+/// bare suffix) is its own site. The port does not count. A text that is not a URL has no site.
+pub fn same_site(origin: &str, public: &url::Url) -> bool {
+    // The parse gives the host that a browser compares: an IPv4 address in another form is that address.
+    url::Url::parse(origin).is_ok_and(|origin| origin.scheme() == public.scheme() && site(&origin) == site(public))
+}
+
+fn site(url: &url::Url) -> Option<&str> {
+    match url.host()? {
+        url::Host::Domain(host) => {
+            let host = host.strip_suffix('.').unwrap_or(host);
+            Some(psl::domain_str(host).unwrap_or(host))
+        }
+        // The list would read the last part of an address as a suffix.
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => url.host_str(),
+    }
+}
+
+/// The rule of one listed origin.
+///
+/// # Errors
+///
+/// Why the origin cannot frame a page of the server at `public`.
+pub fn frame_origin_check(origin: &str, public: Option<&url::Url>) -> Result<(), FrameOriginRefusal> {
+    // A text that `url` refuses (a bad IPv4 or punycode host) passes `web_origin`, and its site is not known.
+    let origin =
+        web_origin(origin, &["http", "https"]).filter(|origin| url::Url::parse(origin).is_ok()).ok_or(FrameOriginRefusal::NotAnOrigin)?;
+    let public = public.ok_or(FrameOriginRefusal::NoPublicUrl)?;
+    if public.scheme() == "https" && origin.starts_with("http://") {
+        return Err(FrameOriginRefusal::Insecure);
+    }
+    if same_site(&origin, public) {
+        return Err(FrameOriginRefusal::SameSite);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +386,40 @@ mod tests {
     fn an_answer_is_written_lowercase_with_no_duplicates() {
         let answer = frame_answer(r#"["HTTPS://A.Example", "https://a.example/", "http://b.example:8080"]"#).unwrap();
         assert_eq!(answer.source_list(), "https://a.example http://b.example:8080");
+    }
+
+    fn check(origin: &str, public: &str) -> Result<(), FrameOriginRefusal> {
+        frame_origin_check(origin, Some(&url::Url::parse(public).unwrap()))
+    }
+
+    #[test]
+    fn a_same_site_origin_is_refused_and_another_site_passes() {
+        let public = "https://app.example.co.uk/";
+        assert_eq!(check("https://forms.example.co.uk", public), Err(FrameOriginRefusal::SameSite));
+        assert_eq!(check("https://example.co.uk:8443", public), Err(FrameOriginRefusal::SameSite), "the port does not count");
+        assert_eq!(check("https://other.co.uk", public), Ok(()));
+        // A private suffix of the list: each name below it is its own site.
+        assert_eq!(check("https://b.github.io", "https://a.github.io/"), Ok(()));
+        // An IP address has no registrable domain: the whole host.
+        assert_eq!(check("https://192.0.2.7:9000", "https://192.0.2.7/"), Err(FrameOriginRefusal::SameSite));
+        assert_eq!(check("https://192.0.2.8", "https://192.0.2.7/"), Ok(()));
+        // Two addresses that share their last labels are two sites.
+        assert_eq!(check("https://198.51.2.7", "https://192.0.2.7/"), Ok(()));
+    }
+
+    #[test]
+    fn an_http_origin_is_refused_when_the_public_url_is_https() {
+        assert_eq!(check("http://partner.test", "https://app.example/"), Err(FrameOriginRefusal::Insecure));
+        assert_eq!(check("http://partner.test", "http://localhost:4000/"), Ok(()));
+        // The other scheme is another site.
+        assert_eq!(check("https://localhost:5000", "http://localhost:4000/"), Ok(()));
+        assert_eq!(check("http://localhost:5000", "http://localhost:4000/"), Err(FrameOriginRefusal::SameSite));
+    }
+
+    #[test]
+    fn no_public_url_refuses_each_origin() {
+        assert_eq!(frame_origin_check("https://a.example", None), Err(FrameOriginRefusal::NoPublicUrl));
+        assert_eq!(frame_origin_check("a.example", None), Err(FrameOriginRefusal::NotAnOrigin));
     }
 
     #[test]

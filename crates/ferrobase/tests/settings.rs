@@ -132,7 +132,10 @@ fn the_defaults_are_those_of_the_spec() {
         fetch_calls,
         fetch_connections,
         listeners,
+        public_url,
+        development,
     } = settings.clone();
+    assert_eq!((public_url, development), (None, false), "the start sets them, not a flag");
     assert_eq!(listeners, ferrobase::listener_settings::ListenerSettings::default());
     assert_eq!(settings.pool_of(&[]).listener_calls, (shared_threads * 128 / 4).max(1), "a quarter of the places");
     assert_eq!(got_write_runtimes, write_runtimes);
@@ -540,6 +543,8 @@ fn each_flag_sets_its_field() {
         fetch_connections: 63,
         // The flags of server code do not set the limits of the listeners (`ListenerSettings::resolve` reads them).
         listeners: ferrobase::listener_settings::ListenerSettings::default(),
+        public_url: None,
+        development: false,
     };
     assert_eq!(settings, expected);
     // Each value differs from its default.
@@ -628,6 +633,8 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         fetch_allow_cidr: vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()],
         fetch_calls: 3,
         fetch_connections: 77,
+        public_url: Some("https://app.example/".parse().unwrap()),
+        development: true,
         ..ServerCodeSettings::default()
     };
     let pool = settings.pool_of(&[]);
@@ -661,7 +668,11 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         seed_turn_limit,
         seed_timers,
         counts,
+        public_url,
+        development,
     } = pool;
+    assert_eq!(public_url.as_ref().map(url::Url::as_str), Some("https://app.example/"));
+    assert!(development);
     // `App::pool_settings` gives the counts of the start; the settings alone give a new value.
     assert_eq!((counts.abandoned(), counts.kept()), (0, 0));
     assert!(seed.is_none());
