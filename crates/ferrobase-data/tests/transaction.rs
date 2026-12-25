@@ -305,7 +305,8 @@ fn a_transaction_reads_its_own_writes_and_commits_one_commit() {
     assert_eq!(written(tx.request(full_write(vec![note("b", "two")]))).len(), 1);
 
     assert_eq!(records(tx.request(all_notes())).len(), 2, "a read in the transaction sees its own writes");
-    let get = TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("a").into(), fields: None };
+    let get =
+        TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("a").into(), fields: None, memory_bytes: None };
     assert!(matches!(tx.request(get), TxReply::Record(Some(_))));
     // A reader is not blocked by the open transaction, and sees the state before it.
     assert!(fx.db.find_records(&Authority::Full, &name("notes"), None, &[], None).unwrap().is_empty());

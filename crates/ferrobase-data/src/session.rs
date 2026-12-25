@@ -500,6 +500,9 @@ pub enum TxRequest {
         id: RowId,
         /// The fields of the record, with `id` and `_version`; `None`: every field.
         fields: Option<Vec<String>>,
+        /// The memory limit of the server code call that reads: the stored bytes of the record are at most a quarter of
+        /// it, else `result_too_large` (owner answer O3). `None`: no bound.
+        memory_bytes: Option<std::num::NonZeroU64>,
     },
     /// `db.find`: the records that match, as `authority` sees them.
     Find {

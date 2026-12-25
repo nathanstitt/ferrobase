@@ -795,6 +795,16 @@ pub enum QueryError {
         /// The stored bytes of the first row that does not fit.
         next_bytes: u64,
     },
+    /// The related rows of an expand path of a read of server code pass a bound of the expansion (owner change to ruling
+    /// T8-a: no node is left out for its size). Its code is `result_too_large` for the byte bound, as the bound of the root
+    /// rows, and `too_many_rows` for the row bound. A subscription leaves such a node out instead (spec section 10.4).
+    #[error("the related rows of the expand path \"{path}\" pass {bound}; expand fewer paths or read fewer rows")]
+    ExpandTooLarge {
+        /// The expand path of the node that passed the bound.
+        path: String,
+        /// The bound that it passed.
+        bound: ExpandBound,
+    },
     /// The writer stopped this read to free the WAL (spec section 8.10, "A stop round"). Its code is `server_busy`:
     /// the caller sends the read again.
     #[error("the server stopped this read; send it again")]
@@ -820,8 +830,27 @@ impl QueryError {
             QueryError::SearchBudget { .. } => "too_many_rows",
             QueryError::PackageScope(_) => "package_scope",
             QueryError::InvalidReadOption(_) => "invalid_request",
-            QueryError::ResultTooLarge { .. } => "result_too_large",
+            QueryError::ResultTooLarge { .. } | QueryError::ExpandTooLarge { bound: ExpandBound::Bytes(_), .. } => "result_too_large",
+            QueryError::ExpandTooLarge { bound: ExpandBound::Rows(_), .. } => "too_many_rows",
             QueryError::Storage(_) | QueryError::Internal(_) => "storage",
+        }
+    }
+}
+
+/// The bound of an expansion that a node passed (`QueryError::ExpandTooLarge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpandBound {
+    /// The most bytes of the related rows of all paths, as JSON (`ExpandLimits::bytes`).
+    Bytes(usize),
+    /// The most rows of one node (`ExpandLimits::node_rows`).
+    Rows(usize),
+}
+
+impl std::fmt::Display for ExpandBound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExpandBound::Bytes(bytes) => write!(f, "{bytes} bytes as JSON (the related rows of all paths)"),
+            ExpandBound::Rows(rows) => write!(f, "{rows} rows"),
         }
     }
 }
@@ -6067,12 +6096,15 @@ impl AnswerBytes {
 
 /// What the expansion of some rows reads with (spec section 10): the plan, the condition of each node (the
 /// read rule of its collection, in id order; none for a node of a dependent collection, which is left
-/// out), the forward fields of the root that limit the nodes (`only`), and the bounds.
+/// out), the forward fields of the root that limit the nodes (`only`), the bounds, and what a node above a bound gives.
 struct Expander<'a> {
     plan: &'a ExpandPlan,
     conditions: Vec<Option<Condition<'a>>>,
     only: Option<&'a BTreeSet<String>>,
     limits: ExpandLimits,
+    /// True for a read of server code (`expand_on`): a node above a bound is `QueryError::ExpandTooLarge` (owner change to
+    /// ruling T8-a). False for a subscription, whose `expanded` is a prefetch: the node is left out (spec section 10.4).
+    refuse_over: bool,
 }
 
 impl Expander<'_> {
@@ -6087,7 +6119,8 @@ impl Expander<'_> {
     /// The left-out rule (spec section 10.4): a node is left out, with every node under it, when its
     /// collection is dependent, when it is not under a field of `only`, when it has more than `node_rows`
     /// rows, or when its rows would make the rows of all nodes pass `bytes`. A node that is left out has
-    /// no entry; it is never an error. `rows` do not count toward `bytes`.
+    /// no entry. `rows` do not count toward `bytes`. With `refuse_over`, a node above `node_rows` or `bytes` is
+    /// `QueryError::ExpandTooLarge` in place of a node that is left out.
     fn read(&self, conn: &Connection, authority: &Authority, rows: &[Row]) -> Result<Vec<NodeRows>, QueryError> {
         let mut read: Vec<Option<NodeRows>> = Vec::with_capacity(self.plan.nodes.len());
         let mut used = 0_usize;
@@ -6113,8 +6146,9 @@ impl Expander<'_> {
         Ok(read.into_iter().flatten().collect())
     }
 
-    /// The rows of the node `index` and their bytes, or `None` when the node has more than `node_rows` rows
-    /// or more than `budget` bytes. The read stops at the first row that passes a bound.
+    /// The rows of the node `index` and their bytes. A node with more than `node_rows` rows or more than `budget` bytes is
+    /// `QueryError::ExpandTooLarge` with `refuse_over`, else `None` (left out). The read stops at the first row that passes
+    /// a bound.
     fn read_node(
         &self,
         conn: &Connection,
@@ -6125,13 +6159,16 @@ impl Expander<'_> {
         budget: usize,
     ) -> Result<Option<(NodeRows, usize)>, QueryError> {
         let node = &self.plan.nodes[index];
-        let (mut count, mut bytes, mut over) = (0_usize, AnswerBytes { used: 0, limit: budget }, false);
+        let (mut count, mut bytes) = (0_usize, AnswerBytes { used: 0, limit: budget });
+        let over = |bound: ExpandBound| QueryError::ExpandTooLarge { path: node.path.clone(), bound };
         let keep = |row: &Row| {
             count += 1;
-            if count > self.limits.node_rows || !bytes.add(row) {
-                over = true;
-                // Only stops the read: `over` makes the node left out.
-                return Err(QueryError::TooManyRows { limit: self.limits.node_rows });
+            if count > self.limits.node_rows {
+                return Err(over(ExpandBound::Rows(self.limits.node_rows)));
+            }
+            if !bytes.add(row) {
+                // The bound of all nodes, not the part of it that this node had left: the caller set that one.
+                return Err(over(ExpandBound::Bytes(self.limits.bytes)));
             }
             Ok(())
         };
@@ -6148,7 +6185,8 @@ impl Expander<'_> {
             }
         };
         match result {
-            Err(_) if over => {
+            // Only `keep` gives this error, so it is a bound of this node and never a failure of the read.
+            Err(QueryError::ExpandTooLarge { .. }) if !self.refuse_over => {
                 tracing::debug!(path = %node.path, collection = %node.collection, rows = count, "a node of an expansion is left out");
                 Ok(None)
             }
@@ -6225,14 +6263,15 @@ fn expander_in<'a>(
             }))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Expander { plan, conditions, only, limits })
+    Ok(Expander { plan, conditions, only, limits, refuse_over: false })
 }
 
 /// The nodes of `plan` for `rows` of `root` as `authority` reads them, on `conn` (a reader's transaction, or the open
 /// transaction of the writer): `Database::expand_rows` for a connection and a schema. Each node's rows pass the read rule
 /// of the node's own collection and are projected with its field rules, so a row that the user cannot read is in no node
 /// and gives no link to a deeper one. `node_fields` is the field list of each node (see `expander_in`); the rows of a
-/// node with a list still hold its link columns, which the caller strips.
+/// node with a list still hold its link columns, which the caller strips. It is the expansion of a read of server code: a
+/// node above a bound of `limits` is `QueryError::ExpandTooLarge`, never left out (owner change to ruling T8-a).
 #[expect(clippy::too_many_arguments, reason = "each argument is one input of the expansion; a struct would only rename them")]
 pub(crate) fn expand_on(
     conn: &Connection,
@@ -6244,7 +6283,8 @@ pub(crate) fn expand_on(
     limits: ExpandLimits,
     node_fields: &[Option<FieldList>],
 ) -> Result<Vec<NodeRows>, QueryError> {
-    let nodes = expander_in(schema, authority, root, plan, None, limits, node_fields)?.read(conn, authority, rows)?;
+    let expander = Expander { refuse_over: true, ..expander_in(schema, authority, root, plan, None, limits, node_fields)? };
+    let nodes = expander.read(conn, authority, rows)?;
     let (node_rows, capped) = node_counts(&nodes);
     tracing::debug!(collection = %root, rows = rows.len(), nodes = nodes.len(), left_out = plan.nodes.len() - nodes.len(), node_rows, capped, "expanded rows");
     Ok(nodes)
@@ -10990,6 +11030,52 @@ mod tests {
         let refused = db.query_expanded(&member(), &notes, None, None, &backwards, ExpandLimits::default()).unwrap_err();
         assert!(matches!(refused, QueryError::Internal(_)), "{refused:?}");
         assert_eq!(refused.code(), "storage");
+    }
+
+    /// g123 Task 8 (owner change to ruling T8-a): a read of server code (`expand_on`) refuses a node above a bound of its
+    /// limits with `ExpandTooLarge`, which names the path and the bound: `too_many_rows` for the rows of a node,
+    /// `result_too_large` for the bytes. A subscription (`expand_rows`) still leaves the node out (spec section 10.4).
+    #[test]
+    fn a_read_of_server_code_refuses_a_node_above_a_bound_and_a_subscription_leaves_it_out() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
+        let (n1, c1, c2) = (crate::test_id("n1"), crate::test_id("c1"), crate::test_id("c2"));
+        let written = (n1.clone(), c1, c2);
+        db.with_writer(move |conn| -> rusqlite::Result<()> {
+            conn.execute(r#"INSERT INTO "demo_notes" ("id") VALUES (?)"#, [&written.0])?;
+            for comment in [&written.1, &written.2] {
+                conn.execute(
+                    r#"INSERT INTO "demo_comments" ("id", "note", "owner", "private") VALUES (?, ?, 'o', 0)"#,
+                    rusqlite::params![comment, &written.0],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let notes = CollectionName::parse("demo/notes").unwrap();
+        let plan = db.schema().expand_plan(&notes, &["comments_via_note".to_string()]).unwrap();
+        let roots: Vec<Row> = vec![[("id".to_string(), Value::Text(n1))].into()];
+        let schema = db.schema();
+        let read = |limits: ExpandLimits| {
+            db.with_reader(|conn| expand_on(conn, &schema, &Authority::Full, &notes, &roots, &plan, limits, &[])).map(|nodes| nodes.len())
+        };
+        let path = "comments_via_note".to_string();
+        let rows = ExpandLimits { node_rows: 1, ..ExpandLimits::default() };
+        let refused = read(rows);
+        assert_eq!(refused, Err(QueryError::ExpandTooLarge { path: path.clone(), bound: ExpandBound::Rows(1) }));
+        assert_eq!(refused.unwrap_err().code(), "too_many_rows");
+        let bytes = ExpandLimits { bytes: 10, ..ExpandLimits::default() };
+        let refused = read(bytes);
+        assert_eq!(refused, Err(QueryError::ExpandTooLarge { path, bound: ExpandBound::Bytes(10) }));
+        assert_eq!(refused.unwrap_err().code(), "result_too_large");
+        assert_eq!(read(ExpandLimits::default()), Ok(1));
+        for limits in [rows, bytes] {
+            let left_out = db.expand_rows(&member(), &notes, &roots, &plan, None, limits).map(|nodes| nodes.len());
+            assert_eq!(left_out, Ok(0), "{limits:?}");
+        }
     }
 
     /// Y6 (plan dav-3, fact B4): the read of `find_records_within` with the filter `and(eq(parent, P), eq(uid, U))`, as a

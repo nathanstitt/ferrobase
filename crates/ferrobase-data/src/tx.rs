@@ -121,8 +121,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     fn dispatch(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
         let (conn, schema) = (self.w.conn, self.w.schema);
         match request {
-            TxRequest::Get { authority, collection, id, fields } => {
-                match get_on(conn, schema, &authority, &collection, &id, fields.as_deref()) {
+            TxRequest::Get { authority, collection, id, fields, memory_bytes } => {
+                match get_on(conn, schema, &authority, &collection, &id, (fields.as_deref(), memory_bytes)) {
                     Ok(record) => TxReply::Record(record),
                     Err(error) => self.read_failure(error),
                 }

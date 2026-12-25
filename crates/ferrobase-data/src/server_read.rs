@@ -14,11 +14,11 @@ use crate::{
         Condition, Database, EXPAND_KEY, FieldList, QueryError, ReadColumns, ReadOptionError, ReadShape, aggregate_on, condition_in,
         expand_on, field_list, projected, rows_by_ids, select_rows, select_rows_within,
     },
-    expand::{ExpandError, ExpandLimits, ExpandPlan, Link, NodeRows},
+    expand::{ExpandError, ExpandLimits, ExpandPlan, Link, MAX_EXPANDED_BYTES, NodeRows},
     expr::Expr,
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm},
-    scalar::{Row, User, Value},
+    scalar::{Row, Scalar, User, Value},
     schema::{Collection, MAX_SAFE_INTEGER_BYTES, Schema},
 };
 
@@ -87,7 +87,8 @@ impl Related<'_> {
     /// The `expand` object of `parent_row`, a row of the node `parent` (`None`: the root): one key for each child node
     /// that was read, named by the last segment of its path. A forward node gives the related row, and no key for a link
     /// that is null or whose target the user may not read (the two look the same); a back node gives the list of the
-    /// readable children, empty for none. A node that was left out, and a back node of a parent that has more readable
+    /// readable children, empty for none. A node that was left out (for a user, a node of a dependent collection: a read of
+    /// server code never leaves a node out for its size, `expand_on`), and a back node of a parent that has more readable
     /// children than the cap, give no key: an absent key is never a complete empty list.
     fn of(&self, parent: Option<usize>, parent_row: &Row) -> Result<serde_json::Map<String, serde_json::Value>, QueryError> {
         let mut object = serde_json::Map::new();
@@ -140,7 +141,8 @@ impl Related<'_> {
 /// The related records of `plan` for `rows`, which `find_on` read for `authority` on `conn`: each row gets the key `expand` (see
 /// `Related::of`). The related rows pass the read rule of their own collections and the field rules of the user, so a row
 /// that the user may not read is nowhere in the answer. A node with a list in `shape.expand_fields` gives only its listed
-/// fields, `id` and `_version` (ruling R5); its rows are projected before its link and rule columns are left out.
+/// fields, `id` and `_version` (ruling R5); its rows are projected before its link and rule columns are left out. The
+/// nodes are read with the bounds of `limits`; a node above one is an error (`expand_on`), never left out.
 ///
 /// # Errors
 ///
@@ -153,7 +155,7 @@ pub(crate) fn expanded_on(
     collection: &CollectionName,
     mut rows: Vec<Row>,
     plan: &ExpandPlan,
-    shape: &ReadShape,
+    (shape, limits): (&ReadShape, ExpandLimits),
 ) -> Result<Vec<Row>, QueryError> {
     check_reserved(schema, collection, plan)?;
     let lists = node_lists(schema, plan, &shape.expand_fields)?;
@@ -167,7 +169,7 @@ pub(crate) fn expanded_on(
                 .transpose()
         })
         .collect::<Result<Vec<_>, QueryError>>()?;
-    let nodes = expand_on(conn, schema, authority, collection, &rows, plan, ExpandLimits::default(), &lists)?;
+    let nodes = expand_on(conn, schema, authority, collection, &rows, plan, limits, &lists)?;
     let related = Related::new(plan, &nodes, &columns);
     for row in &mut rows {
         let object = related.of(None, row)?;
@@ -276,14 +278,33 @@ pub(crate) fn get_on(
     authority: &Authority,
     collection: &CollectionName,
     id: &RowId,
-    fields: Option<&[String]>,
+    (fields, memory_bytes): (Option<&[String]>, Option<NonZeroU64>),
 ) -> Result<Option<Row>, QueryError> {
     let definition = definition(schema, collection)?;
-    let condition = condition_in(schema, definition, authority, collection, None, CheckedOrder::ID)?;
+    let bound = memory_share(memory_bytes, READ_SHARE);
+    // A bounded get is the one-row read of `select_rows_within` by its id, so the row is measured before it is copied.
+    let by_id = bound.map(|_| Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(id.as_str().into())))));
+    let condition = condition_in(schema, definition, authority, collection, by_id.as_ref(), CheckedOrder::ID)?;
     let condition = with_fields(condition, collection, definition, authority, fields, &[])?;
-    let mut rows = rows_by_ids(conn, collection, &condition, authority, &[id], |_| Ok(()))?;
+    let mut rows = match bound {
+        Some(max_bytes) => projected(definition, authority, rows_within(conn, collection, &condition, 1, max_bytes)?),
+        None => rows_by_ids(conn, collection, &condition, authority, &[id], |_| Ok(()))?,
+    };
     strip_rows(&condition, &mut rows);
     Ok(rows.into_iter().next())
+}
+
+/// The part of the call memory that the rows of one read may take with no `maxBytes` (owner answer O3): the answer is
+/// held as JSON text and as JS strings at one time, and a JS string can take 2 bytes for each UTF-8 byte.
+const READ_SHARE: u64 = 4;
+
+/// The part of the call memory that the root rows, and the related rows, of a find with `expand` may each take (ruling
+/// T8-a), so that the two together stay in [`READ_SHARE`].
+const EXPAND_SHARE: u64 = 8;
+
+/// `memory_bytes / share`, at least 1; `None` with no call memory.
+fn memory_share(memory_bytes: Option<NonZeroU64>, share: u64) -> Option<NonZeroU64> {
+    memory_bytes.map(|memory| NonZeroU64::new(memory.get() / share).unwrap_or(NonZeroU64::MIN))
 }
 
 /// The condition of `find_on` after its checks of `filter`, `order` and `limit` (see `find_on`).
@@ -338,14 +359,19 @@ pub(crate) fn find_on(
 /// `find_on` with the related records of `query.expand` (`expanded_on`) and the field list `query.shape.fields`: each row
 /// is projected for `authority` first (a field read rule judges the same row as in a read with no list, ruling R4), then
 /// keeps only the listed fields, `id`, `_version` and `expand`. The root row also selects the forward link fields of
-/// the plan (ruling R6), which it does not return unless they are listed. With `query.shape.max_bytes`, each row is
-/// measured on the stored bytes of the selected columns before it is copied (R7).
+/// the plan (ruling R6), which it does not return unless they are listed. With a byte bound, each row is measured on the
+/// stored bytes of the selected columns before it is copied (R7). The bound is `query.shape.max_bytes`, else a share of
+/// `query.shape.memory_bytes` (`find_bounds`).
+///
+/// The byte bound is checked row by row while the rows are read, and the row count of a find with no `limit` after the
+/// read: so a find whose rows pass both gives `result_too_large` when the rows pass the bytes before `MAX_FIND_ROWS` + 1
+/// rows, and `too_many_rows` when not.
 ///
 /// # Errors
 ///
 /// As `find_on`; an unknown or duplicate name in `query.shape.fields` (`invalid_request`); `query.shape.expand_fields`
-/// with no `query.expand` (`Internal`); a `max_bytes` outside 1 to 2^53 - 1, or with `query.expand` (`invalid_request`);
-/// rows past `max_bytes` (`result_too_large`); and the errors of `expanded_on`.
+/// with no `query.expand` (`Internal`); a `max_bytes` outside 1 to 2^53 - 1, with `query.expand`, or above
+/// `memory_bytes` (`invalid_request`); rows past the byte bound (`result_too_large`); and the errors of `expanded_on`.
 pub(crate) fn find_shaped_on(
     conn: &Connection,
     schema: &Schema,
@@ -358,14 +384,14 @@ pub(crate) fn find_shaped_on(
         // The dispatch makes the plan from the same paths, so this is a fault of the server; it is refused, never ignored.
         return Err(QueryError::Internal("field lists of expand paths with no expand".into()));
     }
-    let max_bytes = checked_max_bytes(shape.max_bytes, expand.is_some())?;
+    let bounds = find_bounds(shape, expand.is_some())?;
     let definition = definition(schema, collection)?;
     let condition = find_condition(schema, definition, authority, collection, filter, order, limit)?;
     let links = expand.map_or_else(Vec::new, |plan| plan.link_fields(None));
     let condition = with_fields(condition, collection, definition, authority, shape.fields.as_deref(), &links)?;
     // With no limit, one row more than the most tells a full result from one that is too large.
     let bound = limit.unwrap_or(MAX_FIND_ROWS + 1);
-    let rows = match max_bytes {
+    let rows = match bounds.root {
         Some(max_bytes) => rows_within(conn, collection, &condition, bound, max_bytes)?,
         None => select_rows(conn, collection, &condition, Some(bound))?,
     };
@@ -375,16 +401,45 @@ pub(crate) fn find_shaped_on(
     }
     let rows = projected(definition, authority, rows);
     let mut rows = match expand {
-        Some(plan) => expanded_on(conn, schema, authority, collection, rows, plan, shape)?,
+        Some(plan) => {
+            let limits = ExpandLimits { bytes: bounds.related, ..ExpandLimits::default() };
+            expanded_on(conn, schema, authority, collection, rows, plan, (shape, limits))?
+        }
         None => rows,
     };
     strip_rows(&condition, &mut rows);
     Ok(rows)
 }
 
-/// The `maxBytes` of a find, checked (rulings R8, R10): an integer from 1 to 2^53 - 1, and never with an expand plan. The
-/// JS half refuses both before it sends; this is the second layer.
-fn checked_max_bytes(max_bytes: Option<u64>, with_expand: bool) -> Result<Option<NonZeroU64>, QueryError> {
+/// The byte bounds of one find of server code.
+struct FindBounds {
+    /// The bound of the stored bytes of the root rows; `None`: no bound (a read of Rust code with no `max_bytes`).
+    root: Option<NonZeroU64>,
+    /// The bound of the related rows of all expand paths, as JSON (`ExpandLimits::bytes`).
+    related: usize,
+}
+
+/// The bounds of a find with `shape` (owner answer O3, ruling T8-a and its owner change). With no expand plan: the root
+/// rows are bounded by `max_bytes`, else by a quarter of the call memory. With a plan (no `max_bytes`, ruling R8): the
+/// root rows by an eighth of it, and the related rows by an eighth of it, at most [`MAX_EXPANDED_BYTES`]. With no call
+/// memory, only `max_bytes` and `MAX_EXPANDED_BYTES` bound the read.
+fn find_bounds(shape: &ReadShape, with_expand: bool) -> Result<FindBounds, QueryError> {
+    let explicit = checked_max_bytes(shape.max_bytes, with_expand, shape.memory_bytes)?;
+    let share = if with_expand { EXPAND_SHARE } else { READ_SHARE };
+    let root = explicit.or_else(|| memory_share(shape.memory_bytes, share));
+    let related = memory_share(shape.memory_bytes, EXPAND_SHARE)
+        .map_or(MAX_EXPANDED_BYTES, |bytes| usize::try_from(bytes.get()).unwrap_or(usize::MAX).min(MAX_EXPANDED_BYTES));
+    Ok(FindBounds { root, related })
+}
+
+/// The `maxBytes` of a find, checked (rulings R8, R10, owner answer O3): an integer from 1 to 2^53 - 1, never with an
+/// expand plan, and at most the call memory `memory_bytes` when it is known. The JS half refuses a value that is not a
+/// number and `maxBytes` with `expand` before it sends; this is the second layer.
+fn checked_max_bytes(
+    max_bytes: Option<u64>,
+    with_expand: bool,
+    memory_bytes: Option<NonZeroU64>,
+) -> Result<Option<NonZeroU64>, QueryError> {
     let Some(bytes) = max_bytes else {
         return Ok(None);
     };
@@ -392,6 +447,9 @@ fn checked_max_bytes(max_bytes: Option<u64>, with_expand: bool) -> Result<Option
     let bytes = NonZeroU64::new(bytes).filter(|bytes| bytes.get() <= MAX_SAFE_INTEGER_BYTES).ok_or_else(range)?;
     if with_expand {
         return Err(QueryError::InvalidReadOption(ReadOptionError::MaxBytesWithExpand));
+    }
+    if let Some(memory) = memory_bytes.filter(|memory| bytes > *memory) {
+        return Err(QueryError::InvalidReadOption(ReadOptionError::MaxBytesAboveMemory { memory_bytes: memory.get() }));
     }
     Ok(Some(bytes))
 }
@@ -443,23 +501,27 @@ impl Database {
     ///
     /// An unknown collection, or a SQLite failure.
     pub fn get_record(&self, authority: &Authority, collection: &CollectionName, id: &RowId) -> Result<Option<Row>, QueryError> {
-        self.get_record_shaped(authority, collection, id, None)
+        self.get_record_shaped(authority, collection, id, None, None)
     }
 
     /// `get_record` with a field list: the row keeps the fields of `fields`, `id` and `_version` (`None`: every field).
+    /// With `memory_bytes` (the memory limit of the server code call that reads), the stored bytes of the selected columns
+    /// are at most a quarter of it (owner answer O3).
     ///
     /// # Errors
     ///
-    /// An unknown collection; an unknown or duplicate name in `fields` (`invalid_request`); or a SQLite failure.
+    /// An unknown collection; an unknown or duplicate name in `fields` (`invalid_request`); a row above the bound
+    /// (`result_too_large`); or a SQLite failure.
     pub fn get_record_shaped(
         &self,
         authority: &Authority,
         collection: &CollectionName,
         id: &RowId,
         fields: Option<&[String]>,
+        memory_bytes: Option<NonZeroU64>,
     ) -> Result<Option<Row>, QueryError> {
         let schema = self.schema();
-        self.with_reader(|conn| get_on(conn, &schema, authority, collection, id, fields))
+        self.with_reader(|conn| get_on(conn, &schema, authority, collection, id, (fields, memory_bytes)))
     }
 
     /// `db.find` of server code with its options outside a transaction: `find_shaped_on` on a reader connection, so the
@@ -536,7 +598,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// A plan that does not fit the schema and `collection` (`invalid_expand`), or a SQLite failure.
+    /// A plan that does not fit the schema and `collection` (`invalid_expand`); a node above a bound of the limits
+    /// (`QueryError::ExpandTooLarge`); or a SQLite failure.
     pub fn expand_records(
         &self,
         authority: &Authority,
@@ -567,8 +630,8 @@ impl Database {
         // the row with every field. Both are reads, so each error is the read's own `QueryError`.
         self.with_reader(|conn| {
             ids.iter()
-                .map(|(collection, id)| match get_on(conn, &schema, &as_user, collection, id, None)? {
-                    Some(_) => get_on(conn, &schema, &Authority::Full, collection, id, None),
+                .map(|(collection, id)| match get_on(conn, &schema, &as_user, collection, id, (None, None))? {
+                    Some(_) => get_on(conn, &schema, &Authority::Full, collection, id, (None, None)),
                     None => Ok(None),
                 })
                 .collect()

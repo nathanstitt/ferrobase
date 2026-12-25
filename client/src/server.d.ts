@@ -57,7 +57,9 @@ declare module 'ferrobase:server' {
      * The record of a collection, as the database returns it: `id`, each field, and the read-only `_version`. A record of
      * `db.find` with `expand` also has `expand`: the related records that the reader may see, by the last segment of each
      * path. A forward relation gives the record (the key is missing when the link is null or its target is hidden); a back
-     * relation (`comments_via_note`) gives a list. A related record has its own `expand` for the paths below it.
+     * relation (`comments_via_note`) gives a list (the key is missing when the parent has more than 1,000 readable
+     * children). A related record has its own `expand` for the paths below it. A key is never missing because the related
+     * rows were too large: the find throws `result_too_large` then.
      */
     export type Rec<A extends Address> = InferRow<Handle<A>> & { readonly _version: number; readonly expand?: Record<string, unknown> }
 
@@ -185,11 +187,14 @@ declare module 'ferrobase:server' {
         | {
               readonly expand?: undefined
               /**
-               * The most stored bytes of the rows, an integer from 1 to 2^53 - 1. Each row counts the stored bytes of
-               * the columns that the read selects (the listed `fields`, `id`, `_version`, and the columns of a field
-               * read rule): a text or a blob its byte length, a number 8, null 0. The read measures a row before it
-               * copies it. When the next row does not fit, the read throws `result_too_large` and gives no rows. Not
-               * with `expand` (at run time a `TypeError`).
+               * The most stored bytes of the rows, an integer from 1 to 2^53 - 1 and at most the memory limit of the
+               * call (above it: `invalid_request`). Each row counts the stored bytes of the columns that the read
+               * selects (the listed `fields`, `id`, `_version`, and the columns of a field read rule): a text or a blob
+               * its byte length, a number 8, null 0. The read measures a row before it copies it. When the next row
+               * does not fit, the read throws `result_too_large` and gives no rows. With no `maxBytes`, the bound is a
+               * quarter of the memory limit of the call (a JS string can take 2 bytes for each UTF-8 byte of a text).
+               * Not with `expand` (at run time a `TypeError`): a find with `expand` bounds its root rows and its related
+               * rows at an eighth of the call memory each, and throws `result_too_large` above either.
                */
               readonly maxBytes?: number
           }
@@ -205,7 +210,10 @@ declare module 'ferrobase:server' {
         : Rec<A>
 
     export interface ReadDb {
-        /** With `fields`, the record has only `id`, `_version` and the named fields. */
+        /**
+         * With `fields`, the record has only `id`, `_version` and the named fields. A record whose stored bytes are above
+         * a quarter of the memory limit of the call throws `result_too_large`.
+         */
         get<A extends Address, const F extends FieldList<NoInfer<A>> = undefined>(
             collection: A,
             id: string,

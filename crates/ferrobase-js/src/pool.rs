@@ -450,8 +450,8 @@ pub(crate) struct Shared {
     /// Each generation that was loaded, as a weak reference: the listener of the commits finds the generation of a
     /// commit here (`Commit::generation`). A swap drops the entries of generations that are gone.
     generations: Mutex<Vec<Weak<Generation>>>,
-    /// The limits of a write runtime.
-    runtime: RuntimeSettings,
+    /// The limits of a write runtime. Its memory limit also bounds the reads of a lease (`Lease::serve`).
+    pub(crate) runtime: RuntimeSettings,
     /// The settings of the packages: each runtime that restarts reads them (`config.get`).
     pub(crate) package_config: Arc<PackageConfig>,
     /// The seed source of the pool: each runtime that restarts gets it.
@@ -2492,8 +2492,8 @@ impl TxServer for Reader<'_> {
         // The guard reads as the user of the write, whatever authority the request names.
         let authority = Authority::User(self.user.clone());
         match request {
-            TxRequest::Get { collection, id, fields, .. } => {
-                match database.get_record_shaped(&authority, &collection, &id, fields.as_deref()) {
+            TxRequest::Get { collection, id, fields, memory_bytes, .. } => {
+                match database.get_record_shaped(&authority, &collection, &id, fields.as_deref(), memory_bytes) {
                     Ok(record) => TxReply::Record(record),
                     Err(error) => TxReply::Failed(DbError::from(&error)),
                 }

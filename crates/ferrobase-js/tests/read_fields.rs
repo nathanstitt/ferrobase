@@ -1,5 +1,6 @@
-//! `fields` of `db.find` of `ferrobase:server` against the memory limit of a call (lane g123): a find of large rows that
-//! lists only a small field fits in a call where the same find with every field runs out of memory.
+//! `fields` and the byte bounds of `db.find` and `db.get` of `ferrobase:server` against the memory limit of a call (lane
+//! g123): a find of large rows that lists only a small field fits in the call; the same find with every field throws the
+//! catchable `result_too_large` of the default bound, where with no bound it runs out of memory.
 //!
 //! Test rules: no sleep and no bound on elapsed time; `HANG_GUARD` is a failure path only.
 use crate::data_support;
@@ -9,7 +10,7 @@ use crate::support;
 use std::sync::Arc;
 
 use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, Schema, Value, test_id};
-use ferrobase_js::{CallError, Pool, PoolSettings};
+use ferrobase_js::{CallError, Pool, PoolSettings, RuntimeSettings};
 use serde_json::{Value as Json, json};
 use support::{TestTimer, bundle, tokio_runtime, within_guard};
 
@@ -24,6 +25,11 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "marks": {
+            "fields": { "seen": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {} }
         }
     }
 }"#;
@@ -62,12 +68,13 @@ struct Server {
     pool: Arc<Pool>,
 }
 
-/// The server of the tests: a pool whose shared calls have `support::CALL_MEMORY` (16 MiB), on a database in a private
-/// temporary directory.
+/// The server of the tests: a pool whose shared calls and write runtimes have `support::CALL_MEMORY` (16 MiB), on a
+/// database in a private temporary directory.
 fn server(body: &str) -> Server {
     events::start();
     let timer = TestTimer::held();
     let settings = PoolSettings {
+        runtime: RuntimeSettings { memory_bytes: support::CALL_MEMORY, ..RuntimeSettings::default() },
         write_runtimes: 2,
         server_sessions: 1,
         shared_threads: 1,
@@ -108,27 +115,104 @@ impl Server {
     }
 }
 
-/// g123 proof: 100 rows with a body of 1 MiB. A find with fields ['title'] in a call of 16 MiB gives 100 titles and no
-/// body; the same find with no fields ends the call out of memory (the reason for this lane).
-#[test]
-fn a_find_with_fields_reads_100_titles_where_a_full_find_runs_out_of_memory() {
-    let server = server(
-        "jobs.define('titles', async () => {
-    const rows = await db.find('notes/notes', { fields: ['title'] })
-    return [rows.length, rows.filter((r) => 'body' in r).length, rows.every((r) => r.title.startsWith('t'))]
-})
-jobs.define('full', async () => {
-    await db.find('notes/notes')
-    return 'alive'
-})
-",
-    );
+/// Seeds the 100 notes of the proof, each with a body of 1 MiB.
+fn seed_large_notes(server: &Server) {
     let body = "x".repeat(BODY_BYTES);
     for first in (0..ROWS).step_by(ROWS_PER_WRITE) {
         server.db.write_as(&Authority::Full, (first..first + ROWS_PER_WRITE).map(|index| note(index, &body)).collect()).unwrap();
     }
+}
+
+/// g123 proof: 100 rows with a body of 1 MiB. A find with fields ['title'] in a call of 16 MiB gives 100 titles and no
+/// body. The same find with no fields throws the catchable `result_too_large` of the default bound (a quarter of the
+/// call memory, Task 8), and the next job runs. The bound is what saves the call: a find whose explicit `maxBytes` is the
+/// call memory, with a `limit` of 10 rows (10 MiB, which fit that bound), ends the call out of memory.
+#[test]
+fn a_find_with_fields_reads_100_titles_where_a_full_find_is_result_too_large() {
+    let server = server(&format!(
+        "const MEMORY = {memory}
+jobs.define('titles', async () => {{
+    const rows = await db.find('notes/notes', {{ fields: ['title'] }})
+    return [rows.length, rows.filter((r) => 'body' in r).length, rows.every((r) => r.title.startsWith('t'))]
+}})
+jobs.define('full', async () => {{
+    try {{ await db.find('notes/notes') }} catch (e) {{ return e.code }}
+    return 'no error'
+}})
+jobs.define('all-at-ceiling', async () => {{
+    try {{ await db.find('notes/notes', {{ maxBytes: MEMORY }}) }} catch (e) {{ return e.code }}
+    return 'no error'
+}})
+jobs.define('ten-at-ceiling', async () => {{
+    await db.find('notes/notes', {{ maxBytes: MEMORY, limit: 10 }})
+    return 'alive'
+}})
+",
+        memory = support::CALL_MEMORY
+    ));
+    seed_large_notes(&server);
     assert_eq!(server.ran("titles"), Ok(json!([ROWS, 0, true])));
-    assert_eq!(server.ran("full"), Err(CallError::OutOfMemory));
+    assert_eq!(server.ran("full"), Ok(json!("result_too_large")));
+    assert_eq!(server.ran("titles"), Ok(json!([ROWS, 0, true])), "the next job runs");
+    assert_eq!(server.ran("all-at-ceiling"), Ok(json!("result_too_large")));
+    assert_eq!(server.ran("ten-at-ceiling"), Err(CallError::OutOfMemory));
+}
+
+/// g123 Task 8 (owner answer O3): an explicit `maxBytes` may be above the default (a quarter of the call memory) but not
+/// above the call memory: above it is `invalid_request`, whose message names the memory limit of the call.
+#[test]
+fn max_bytes_above_the_call_memory_is_invalid_request() {
+    let server = server(&format!(
+        "const MEMORY = {memory}
+jobs.define('ceiling', async () => {{
+    const rows = await db.find('notes/notes', {{ maxBytes: MEMORY / 2 }})
+    let above = 'no error'
+    try {{ await db.find('notes/notes', {{ maxBytes: MEMORY + 1 }}) }} catch (e) {{ above = [e.code, e.message.includes(String(MEMORY))] }}
+    return [rows.length, above]
+}})
+",
+        memory = support::CALL_MEMORY
+    ));
+    server.db.write_as(&Authority::Full, (0..3).map(|index| note(index, "small")).collect()).unwrap();
+    assert_eq!(server.ran("ceiling"), Ok(json!([3, ["invalid_request", true]])));
+}
+
+/// g123 Task 8: a `db.get` has the same default bound: a row of 5 MiB in a call of 16 MiB (bound 4 MiB) is the catchable
+/// `result_too_large`; with `fields: ['title']` the same row is read.
+#[test]
+fn a_get_of_a_row_above_a_quarter_of_the_call_memory_is_result_too_large() {
+    let id = test_id("n0");
+    let server = server(&format!(
+        "jobs.define('get', async () => {{
+    let full = 'no error'
+    try {{ await db.get('notes/notes', '{id}') }} catch (e) {{ full = e.code }}
+    const title = (await db.get('notes/notes', '{id}', {{ fields: ['title'] }})).title
+    return [full, title]
+}})
+"
+    ));
+    server.db.write_as(&Authority::Full, vec![note(0, &"x".repeat(5 * BODY_BYTES))]).unwrap();
+    assert_eq!(server.ran("get"), Ok(json!(["result_too_large", "t0"])));
+}
+
+/// g123 Task 8: a `before` hook runs on a write runtime (a lease): its reads are bounded by a quarter of the memory of
+/// that runtime (`RuntimeSettings::memory_bytes`, 16 MiB here), so its find of the 100 notes of 1 MiB throws a catchable
+/// `result_too_large` and the write goes on.
+#[test]
+fn a_find_of_a_hook_is_bounded_by_the_memory_of_its_runtime() {
+    let id = test_id("m1");
+    let server = server(&format!(
+        "hooks.before('notes/marks', 'create', async ({{ record, db }}) => {{
+    try {{ await db.find('notes/notes'); record.seen = 'read' }} catch (e) {{ record.seen = e.code }}
+}})
+jobs.define('mark', async () => {{
+    await db.transaction((tx) => tx.create('notes/marks', {{ id: '{id}', seen: 'none' }}))
+    return (await db.get('notes/marks', '{id}')).seen
+}})
+"
+    ));
+    seed_large_notes(&server);
+    assert_eq!(server.ran("mark"), Ok(json!("result_too_large")));
 }
 
 /// g123 Task 7: the same 100 rows of 1 MiB. A find with `maxBytes` of 4 MiB stops before it copies the fifth row and

@@ -47,12 +47,19 @@ pub enum ReadOptionError {
     /// `maxBytes` and `expand` are given together.
     #[error("maxBytes cannot be given with expand")]
     MaxBytesWithExpand,
+    /// `maxBytes` is above the memory limit of the call that reads (owner answer O3): an answer of that size cannot fit.
+    #[error("maxBytes must be at most {memory_bytes}, the memory limit of the call")]
+    MaxBytesAboveMemory {
+        /// The memory limit of the call, in bytes.
+        memory_bytes: u64,
+    },
 }
 
 /// The shape options of a server read (`fields`, the field lists of expand paths, `maxBytes`), as the request gave them.
 /// The data core checks `fields` and each list of `expand_fields` against the schema (`field_list`), so a bad name is
 /// refused, never ignored; a path of `expand_fields` must be a node of the read's expand plan. `max_bytes` bounds the
-/// stored bytes of the selected columns of a find (`server_read::find_shaped_on`).
+/// stored bytes of the selected columns of a find (`server_read::find_shaped_on`); `memory_bytes` gives the default
+/// bounds and the ceiling of `max_bytes`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReadShape {
     /// The field list of the root rows; `None`: every field.
@@ -61,6 +68,10 @@ pub struct ReadShape {
     pub expand_fields: Vec<(String, Vec<String>)>,
     /// The most stored bytes of the rows of a find.
     pub max_bytes: Option<u64>,
+    /// The memory limit of the server code call that reads (owner answer O3, ruling T8-a). With no `max_bytes`, the rows
+    /// are bounded by a quarter of it; with an expand plan, the root rows by an eighth and the related rows by an eighth
+    /// (at most `MAX_EXPANDED_BYTES`). A `max_bytes` above it is refused. `None`: no default bound (a read of Rust code).
+    pub memory_bytes: Option<std::num::NonZeroU64>,
 }
 
 /// The name of the version column, which a field list may give with no effect (owner answer O5): it is always returned.
