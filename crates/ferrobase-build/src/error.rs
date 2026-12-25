@@ -335,8 +335,8 @@ pub enum BuildError {
     ServerExternalImport {
         /// The import as written.
         import: String,
-        /// The first import chain: from the entry file of the app to the importing module; empty when the build cannot
-        /// name the importer.
+        /// The first import chain: from the entry file of the app to the importing module; the output module
+        /// (`server/<file>`) when the map names no source file. Never empty.
         chain: Vec<String>,
     },
     /// A call of `require` stays in the server module outside a `try` block of its function: a computed name, or a

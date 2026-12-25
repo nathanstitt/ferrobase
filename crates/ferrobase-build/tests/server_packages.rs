@@ -405,6 +405,33 @@ async fn a_lazy_import_of_a_package_file_that_uses_the_instance_builds() {
     assert!(!code_of(&bundle, "server/crm.js").contains("ferrobase:server/notes"));
 }
 
+/// An entry file with no `export` that shares a module with a lazy `import()`: the shared module goes into a chunk of
+/// the package, and no module imports an entry.
+#[tokio::test]
+async fn a_lazy_import_from_an_entry_with_no_export_builds() {
+    let index = "import { hooks } from 'ferrobase:server'\nimport { both } from './both.ts'\nhooks.use(both())\nhooks.use(() => import('./lazy.ts'))\n";
+    let lazy = "import { hooks } from 'ferrobase:server'\nimport { both } from './both.ts'\nhooks.use('lazy-code-of-notes' + both())\n";
+    let dir = app(&[
+        ("packages/notes/server/index.ts", index),
+        ("packages/notes/server/lazy.ts", lazy),
+        ("packages/notes/server/both.ts", "export const both = (): string => 'code-of-both'\n"),
+        ("packages/crm/server/index.ts", CRM_INDEX),
+    ]);
+    for names in [&["notes", "crm"][..], &["notes"]] {
+        let bundle = built(dir.path(), names).await;
+        for module in &bundle.modules {
+            assert!(!module.code.contains("\"./notes.js\"") && !module.code.contains("\"./crm.js\""), "{}:\n{}", module.file, module.code);
+        }
+        let shared = files_with(&bundle, "code-of-both");
+        assert_eq!(shared.len(), 1, "{names:?}: {shared:?}");
+        assert!(shared[0].starts_with("server/notes_") && shared[0] != "server/notes.js", "{names:?}: {shared:?}");
+        let lazy_modules = files_with(&bundle, "lazy-code-of-notes");
+        assert_eq!(lazy_modules.len(), 1, "{names:?}: {lazy_modules:?}");
+        assert!(lazy_modules[0].starts_with("server/notes_"), "{lazy_modules:?}");
+        assert!(code_of(&bundle, lazy_modules[0]).contains("from \"ferrobase:server/notes\""), "it imports the instance of its package");
+    }
+}
+
 /// The one rule that chooses the packages with server code, and their entry file: the `server` of the manifest, else
 /// `server/index.ts` when it exists; a package with a data step and no entry file still has server code.
 #[test]

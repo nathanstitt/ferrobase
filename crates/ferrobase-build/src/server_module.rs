@@ -451,7 +451,7 @@ fn file_imports(
     let parsed = Parser::new(&allocator, &text, source_type).parse();
     let mut scan = ImportScan { skip_type_only: walk.skip_type_only, ..ImportScan::default() };
     scan.visit_program(&parsed.program);
-    let plain = scan.specifiers.into_iter().flatten().map(|specifier| (specifier, InlineForms::default()));
+    let plain = scan.specifiers.into_iter().filter_map(|(specifier, _)| specifier).map(|specifier| (specifier, InlineForms::default()));
     let inline = scan.inline_type_specifiers.into_iter();
     let mut found = Vec::new();
     for (specifier, by_inline) in plain.chain(inline).filter(|(text, _)| text.starts_with("./") || text.starts_with("../")) {
@@ -2278,6 +2278,9 @@ async fn build_in_span(
         // named as an entry, and no shared chunk is named for a package.
         // A stored step module is one module: a dynamic import of the step is inlined, not split into a chunk.
         code_splitting: Some(rolldown::CodeSplittingMode::Bool(!matches!(build, StepBuild::Step(_)))),
+        // An entry gets no export that its code does not have. With the default, an entry with no `export` takes the code
+        // that it shares with a lazy chunk, and the chunk imports the entry, which no module may import.
+        preserve_entry_signatures: Some(rolldown_common::PreserveEntrySignatures::Strict),
         entry_filenames: Some("[name].js".to_string().into()),
         chunk_filenames: Some(chunk_filenames(owners.clone(), seen.clone())),
         minify: Some(RawMinifyOptions::Bool(false)),
@@ -2389,6 +2392,7 @@ async fn build_in_span(
         return Err(bundle_error(&fatal, app));
     }
     check_externals(&owners, &roots, &seen)?;
+    let entry_imports: BTreeSet<String> = owners.inputs().map(|(_, owner)| format!("./{}", entry_file(owner))).collect();
     let mut require_warnings = Vec::new();
     let mut made: BTreeMap<String, OutputModule> = BTreeMap::new();
     for chunk in &chunks {
@@ -2401,7 +2405,8 @@ async fn build_in_span(
             |owner| owner.name.clone(),
         );
         let locate = source_locator(&chunk.code, chunk.map.as_ref());
-        require_warnings.extend(output_imports(&owners, &roots, &seen, &chunk.code, &allowed, &label, &locate)?);
+        let rules = OutputRules { allowed: &allowed, entries: &entry_imports, module: &chunk.filename, label: &label };
+        require_warnings.extend(output_imports(&owners, &roots, &seen, &chunk.code, &rules, &locate)?);
         let map = match &chunk.map {
             Some(map) => map.to_json_string(),
             // Rolldown makes no map for a module with no mapped source (an entry with no code of its own).
@@ -2443,7 +2448,8 @@ struct RequireCall {
 /// tell what it loads. Also each call of `require` or Rolldown's `__require`.
 #[derive(Default)]
 struct ImportScan {
-    specifiers: Vec<Option<String>>,
+    /// Each specifier, with the byte offset of its node.
+    specifiers: Vec<(Option<String>, u32)>,
     requires: Vec<RequireCall>,
     /// The number of `try` blocks of the current function around the visited node.
     tries: u32,
@@ -2514,14 +2520,14 @@ impl<'a> Visit<'a> for ImportScan {
                 return;
             }
         }
-        self.specifiers.push(it.source.value.as_str().map(String::from));
+        self.specifiers.push((it.source.value.as_str().map(String::from), it.span.start));
     }
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
         if self.skip_type_only && it.export_kind.is_type() {
             return;
         }
-        self.specifiers.push(it.source.value.as_str().map(String::from));
+        self.specifiers.push((it.source.value.as_str().map(String::from), it.span.start));
     }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
@@ -2537,7 +2543,7 @@ impl<'a> Visit<'a> for ImportScan {
                 return;
             }
         }
-        self.specifiers.push(it.source.value.as_str().map(String::from));
+        self.specifiers.push((it.source.value.as_str().map(String::from), it.span.start));
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
@@ -2545,7 +2551,7 @@ impl<'a> Visit<'a> for ImportScan {
             Expression::StringLiteral(literal) => literal.value.as_str().map(String::from),
             _ => None,
         };
-        self.specifiers.push(specifier);
+        self.specifiers.push((specifier, it.span.start));
         walk::walk_import_expression(self, it);
     }
 }
@@ -2566,6 +2572,18 @@ fn check_externals(owners: &Owners, roots: &[String], seen: &Seen) -> Result<(),
     Ok(())
 }
 
+/// What one output module may import, and the names that its errors use.
+struct OutputRules<'a> {
+    /// The specifiers that the module may import: the chunks, and the instance of its package.
+    allowed: &'a BTreeSet<String>,
+    /// `./<package>.js` of each entry module: an import of one is a fault of the build.
+    entries: &'a BTreeSet<String>,
+    /// The file name of the module in `server/` (`notes.js`, `notes_<hash>.js`).
+    module: &'a str,
+    /// The package, or the packages, that the module belongs to, for a file that no package owns.
+    label: &'a str,
+}
+
 /// The rules of one output module (`code`):
 /// - The scan of the module text: the specifier of each import and export declaration and each `import()` must be in
 ///   `allowed`: for the entry of a package its own instance of `ferrobase:server` and the chunks, for a chunk the chunks.
@@ -2576,17 +2594,21 @@ fn check_externals(owners: &Owners, roots: &[String], seen: &Seen) -> Result<(),
 ///
 /// The scan does not find a `require` that the code reads in another way (`const r = require; r(x)`, or
 /// `globalThis.require`): that also throws at run time, with no build error. `locate` gives the source file of a
-/// byte offset of `code`, from the source map. `label` is the package, or the packages, that a module of the output
-/// belongs to, for a file that no package owns.
+/// byte offset of `code`, from the source map. A refused import always has a chain: to its source file, else the
+/// output module.
 fn output_imports(
     owners: &Owners,
     roots: &[String],
     seen: &Seen,
     code: &str,
-    allowed: &BTreeSet<String>,
-    label: &str,
+    rules: &OutputRules<'_>,
     locate: &dyn Fn(u32) -> Option<String>,
 ) -> Result<Vec<Diagnostic>, BuildError> {
+    let OutputRules { allowed, entries, module, label } = *rules;
+    let chain_to = |file: &str| {
+        let found = import_chain(owners, &seen.edges, roots, |id| owners.name(Path::new(split_query(id).0)) == file);
+        if found.is_empty() { vec![file.to_string()] } else { found }
+    };
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
     if let Some(error) = parsed.diagnostics.first() {
@@ -2594,10 +2616,16 @@ fn output_imports(
     }
     let mut scan = ImportScan::default();
     scan.visit_program(&parsed.program);
-    if let Some(specifier) = scan.specifiers.into_iter().find(|specifier| !specifier.as_ref().is_some_and(|text| allowed.contains(text))) {
+    let refused = scan.specifiers.into_iter().find(|(specifier, _)| !specifier.as_ref().is_some_and(|text| allowed.contains(text)));
+    if let Some((specifier, offset)) = refused {
+        if let Some(entry) = specifier.as_ref().filter(|text| entries.contains(*text)) {
+            return Err(failed(format!(
+                "Rolldown made the output module server/{module} import the entry module {entry}; no module may import an entry module. This is a fault of the server build: report it with the app"
+            )));
+        }
         return Err(BuildError::ServerExternalImport {
             import: specifier.unwrap_or_else(|| "import() of a computed value".to_string()),
-            chain: Vec::new(),
+            chain: locate(offset).map_or_else(|| vec![format!("server/{module}")], |file| chain_to(&file)),
         });
     }
     let mut warnings = Vec::new();
@@ -2608,13 +2636,7 @@ fn output_imports(
             None => "require() of a computed value".to_string(),
         };
         if !call.guarded {
-            let chain = match &file {
-                Some(file) => {
-                    let found = import_chain(owners, &seen.edges, roots, |id| owners.name(Path::new(split_query(id).0)) == *file);
-                    if found.is_empty() { vec![file.clone()] } else { found }
-                }
-                None => Vec::new(),
-            };
+            let chain = file.as_deref().map_or_else(Vec::new, chain_to);
             return Err(BuildError::ServerRequire { call: import, chain });
         }
         let package = file.as_deref().map_or_else(|| label.to_string(), |file| package_of_source(owners, file, label));
@@ -3018,10 +3040,25 @@ mod tests {
         assert!(!code.contains(&decoy));
     }
 
-    fn scan(code: &str) -> Result<(), BuildError> {
+    /// The scan of the output module `server/<module>` of the package `notes`, with the entry `./notes.js`.
+    fn scan_module(module: &str, allowed: &[&str], code: &str) -> Result<(), BuildError> {
         let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new(), app_client_only: Vec::new() };
-        let allowed = BTreeSet::from(["ferrobase:server/notes".to_string(), "./chunk-a.js".to_string()]);
-        output_imports(&owners, &[], &Seen::default(), code, &allowed, "notes", &|_| None).map(|_| ())
+        let allowed: BTreeSet<String> = allowed.iter().map(|specifier| (*specifier).to_string()).collect();
+        let entries = BTreeSet::from(["./notes.js".to_string()]);
+        let rules = OutputRules { allowed: &allowed, entries: &entries, module, label: "notes" };
+        output_imports(&owners, &[], &Seen::default(), code, &rules, &|_| None).map(|_| ())
+    }
+
+    fn scan(code: &str) -> Result<(), BuildError> {
+        scan_module("notes.js", &["ferrobase:server/notes", "./chunk-a.js"], code)
+    }
+
+    #[test]
+    fn an_import_of_an_entry_module_is_a_fault_of_the_build() {
+        let error = scan_module("notes_abc.js", &["./chunk-a.js"], "import { a } from \"./notes.js\";\n").unwrap_err();
+        let BuildError::ServerBundle(diagnostics) = &error else { panic!("{error:?}") };
+        assert_eq!(diagnostics[0].code, "server_bundle_failed");
+        assert!(diagnostics[0].message.contains("./notes.js") && diagnostics[0].message.contains("server/notes_abc.js"), "{error}");
     }
 
     /// The scan of the output finds each form of an import, also one that no resolve hook saw.
@@ -3041,7 +3078,7 @@ mod tests {
         ] {
             let error = scan(code).unwrap_err();
             assert!(
-                matches!(&error, BuildError::ServerExternalImport { import, chain } if import == expected && chain.is_empty()),
+                matches!(&error, BuildError::ServerExternalImport { import, chain } if import == expected && chain == &["server/notes.js"]),
                 "{code}: {error}"
             );
         }
@@ -3050,9 +3087,7 @@ mod tests {
     /// A chunk may import no instance: its allowed set has the chunks only.
     #[test]
     fn a_chunk_may_import_no_instance() {
-        let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new(), app_client_only: Vec::new() };
-        let allowed = BTreeSet::from(["./chunk-a.js".to_string()]);
-        let run = |code: &str| output_imports(&owners, &[], &Seen::default(), code, &allowed, "notes", &|_| None).map(|_| ());
+        let run = |code: &str| scan_module("notes_abc.js", &["./chunk-a.js"], code);
         run("import \"./chunk-a.js\";\n").unwrap();
         let error = run("import \"ferrobase:server/notes\";\n").unwrap_err();
         assert!(matches!(&error, BuildError::ServerExternalImport { import, .. } if import == "ferrobase:server/notes"), "{error}");
