@@ -327,7 +327,7 @@ routes.get('/hello', async () => {
 - `kv.limit({ key, max, windowMs })` counts one hit on a fixed-window counter of the package, and gives `{ allowed, remaining, retryAfterMs }`. The first counted hit starts a window of `windowMs`. A hit counts only while the window has fewer than `max` hits. A refused hit does not count. A counted hit gives `remaining` = `max` minus the count and `retryAfterMs: 0`; a refused hit gives `remaining: 0` and the milliseconds to the end of the window (at least 1). `key` is 1 to 512 bytes of UTF-8, `max` a whole number from 1 to 1,000,000, `windowMs` a whole number from 1 ms to 30 days; a value out of its range is a `TypeError`. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it back: call an abuse limit outside `db.transaction`. The counters are not KV rows (`kv.list` does not show them). The trim deletes a counter whose window ended, and an uninstall of the package deletes its counters.
 - `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
 
-### The DAV package: `dav.files`, `dav.calendars` and `dav.hooks`
+### The DAV package: `dav.files`, `dav.calendars`, `dav.addressbooks` and `dav.hooks`
 
 The Rust package `dav` serves rows of the app to WebDAV clients (see "DAV" in the main README). A package that gives it entries names `dav` in `peerVersions`. Then `ferrobase types` adds the types of the four registries of `dav` to the declaration file of the package, so `registries.provide` checks each value.
 
@@ -393,7 +393,38 @@ registries.provide('dav.calendars', {
 - A column cannot be named `end`, because the schema refuses SQL keywords. The example package `calendar` uses `ends`.
 - Give `objects.modified` a column that a `before` hook sets at each write (the example does this), so that a built text has a `DTSTAMP` that changes with the row.
 
-`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`), before a DELETE (`beforeDelete`) and before it answers a calendar text that it builds from the index (`read`), for an entry of the package, as the signed-in user, with a limit of 5 s:
+One call of `registries.provide('dav.addressbooks', …)` gives one entry (`DavAddressbookEntry`). `parent` and `objects` have the form of a calendar entry:
+
+```ts
+registries.provide('dav.addressbooks', {
+    name: 'contacts', // ^[a-z][a-z0-9-]{0,31}$, not `inbox` or `outbox`
+    aliases: ['/contacts'], // optional, at most 4
+    versions: ['4.0', '3.0'], // optional: the served vCard versions; the first is the version of a built card
+    parent: {
+        collection: 'contacts/books',
+        owner: 'owner',
+        members: { collection: 'contacts/members', parent: 'book', user: 'user' }, // optional
+        name: 'name', description: 'description', deletedAt: 'deleted_at', // optional
+    },
+    objects: {
+        collection: 'contacts/cards',
+        parent: 'book',
+        raw: 'vcf',
+        mark: 'vcf_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at', // optional date
+        modified: 'updated', // optional date
+        index: {
+            uid: 'uid', // required
+            fullName: 'full_name', givenName: 'given_name', familyName: 'family_name', // optional text
+            email: 'email', phone: 'phone', org: 'org', title: 'title', note: 'note', // optional text
+            kind: 'kind', // optional: text, or an enum with individual and group
+        },
+    },
+})
+```
+
+`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`), before a DELETE (`beforeDelete`) and before it answers a calendar or card text that it builds from the index (`read`), for an entry of the package, as the signed-in user, with a limit of 5 s:
 
 ```ts
 interface DavHookInput {
@@ -416,13 +447,11 @@ type DavHookResult =
     | { refuse: { status: 403 | 409 | 507; reason: string } }
 ```
 
-- `{ ok: true, set }` adds columns to the write. Only `beforeWrite` takes `set`. A `set` key must be a column of the collection that the write changes, and the entry must not map it. A write of an event, a task or a file row changes the object collection. A write of a calendar (MKCALENDAR, or a PROPPATCH of a mapped calendar property) changes the parent collection: then `index` is empty and `set` holds calendar columns. A hook that adds an event column to each `beforeWrite` thus fails at MKCALENDAR; look at `index` or at the columns in `set` first.
+- `{ ok: true, set }` adds columns to the write. Only `beforeWrite` takes `set`. A `set` key must be a column of the collection that the write changes, and the entry must not map it. A write of an event, a task or a file row changes the object collection. A write of a calendar or an address book (MKCALENDAR, MKCOL, or a PROPPATCH of a mapped property) changes the parent collection: then `index` is empty and `set` holds parent columns. A hook that adds an event column to each `beforeWrite` thus fails at MKCALENDAR; look at `index` or at the columns in `set` first.
 - `read` gets `row` (the row as the user reads it) and `index` (its index values). `{ ok: true, index }` changes the values that the text is built from. Only `read` takes `index`. Each key must be an index key of the entry kind (`summary`, `start`, …), with a value of its type. The ETag is the hash of the built text, so a hook that gives other values at each call changes the ETag at each read.
 - `{ refuse }` answers the client with that status, the code `dav_hook_refused` and the reason.
 - A throw, a time-out or a wrong result answers 500 with an error id in the body, and the log line `dav_hook_failed` has the same id. Nothing is written, and a failed `read` gives no text.
-- In this version `kind` is `files` or `calendars`, and the event `delivered` does not come (it is for scheduling).
-
-The type `DavAddressbookEntry` (`dav.addressbooks`) is declared too. Its entries pass the check, but this version does not serve them.
+- The event `delivered` does not come in this version (it is for scheduling).
 
 ### Tests
 

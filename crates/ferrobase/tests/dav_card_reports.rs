@@ -760,6 +760,31 @@ fn a_first_commit_above_max_tree_items_is_503() {
     assert!(!answer.xml().contains("p15-r"), "{}", shown(&answer));
 }
 
+/// P18 (S18; spec 17.2): with `maxTreeItems=10`, a first sync of a book with 11 cards is a whole 507
+/// `number-of-matches-within-limits` with no token and no member, and it calls no `read` hook: the hook of each of these
+/// web-made cards throws, so a call gives 500. The twin: a first sync of a book with one such card calls the hook (500).
+#[test]
+fn a_first_sync_above_max_tree_items_is_507() {
+    let dav = DavApp::start_edited(card_hook_throws, &["pkg.dav.maxTreeItems=10"]);
+    let ann = &dav.seeded.ann;
+    let client = dav.client(ANN);
+    let (large, small) = (test_id("p18-large"), test_id("p18-small"));
+    let new_book = |id: &str| json!({ "op": "insert", "collection": "contacts/books", "row": { "id": id, "owner": ann, "name": id } });
+    let insert = |book: &str, key: &str| json!({ "op": "insert", "collection": "contacts/cards", "row": web_card(book, key, "Throws") });
+    web_write(&dav, ann, json!([new_book(&large), new_book(&small)]));
+    web_write(&dav, ann, Value::Array((0..11).map(|n| insert(&large, &format!("p18-l{n}"))).collect()));
+    web_write(&dav, ann, json!([insert(&small, "p18-s")]));
+
+    let answer = report(&client, &book(ann, &large), None);
+    assert_eq!(answer.status, 507, "{}", shown(&answer));
+    let xml = answer.xml();
+    assert!(xml.contains("<D:number-of-matches-within-limits/>"), "{}", shown(&answer));
+    assert!(!xml.contains("sync-token") && !xml.contains("<D:response>"), "{}", shown(&answer));
+
+    let answer = report(&client, &book(ann, &small), None);
+    assert_eq!(answer.status, 500, "the hook is live: {}", shown(&answer));
+}
+
 /// The hrefs of the responses of `answer` whose `address-data` is a 404 propstat (the short form of ruling T9c-A).
 fn short_forms(answer: &DavAnswer) -> BTreeSet<String> {
     response_blocks(answer)

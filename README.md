@@ -2412,7 +2412,7 @@ A data directory made before this version has a `_jobs` table with no package: d
 
 ## DAV
 
-The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way. In this version `dav` serves files (`dav.files`) and calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below). CardDAV and scheduling come in later versions.
+The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way, and a contacts client (Apple Contacts, Thunderbird, DAVx5) reads and writes cards. In this version `dav` serves files (`dav.files`), calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below) and address books (CardDAV, RFC 6352, `dav.addressbooks`; see "CardDAV" below). Scheduling comes in a later version.
 
 **Install.** A JS package that gives an entry to a `dav.*` registry names `dav` in `peerVersions`. The server then installs `dav` at start (see "Rust packages"). `dav` has no required key, so it is active when it is installed. With no entry, each home is empty. The example package `drive` (`example/packages/drive`) is the model:
 
@@ -2432,6 +2432,9 @@ peerVersions: { ferrobase: '>=0.0.1 <1', dav: '>=0.0.1 <1' },
 | `/dav/cal/<user id>/` | The calendar home: each calendar that the user owns or is a member of, and `inbox/` and `outbox/` (empty in this version) |
 | `/dav/cal/<user id>/<entry>/<calendar>/` | One calendar. `<calendar>` is the row id, or the segment that the client gave at MKCALENDAR |
 | `/dav/cal/<user id>/<entry>/<calendar>/<name>` | One event or task. A row that the web app made has the name `<row id>.ics` |
+| `/dav/card/<user id>/` | The address book home: each address book that the user owns or is a member of |
+| `/dav/card/<user id>/<entry>/<book>/` | One address book. `<book>` is the row id, or the segment that the client gave at MKCOL |
+| `/dav/card/<user id>/<entry>/<book>/<name>` | One card. A row that the web app made has the name `<row id>.vcf` |
 | `/dav/files/<user id>/` | The file home: one folder for each `dav.files` entry |
 | `/dav/files/<user id>/<entry>/<name>/<name>/…` | A folder or a file, by names |
 
@@ -2480,9 +2483,9 @@ registries.provide('dav.files', {
 
 | `event` | When | Result |
 |---|---|---|
-| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped calendar property | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
+| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped property of a calendar or an address book | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
 | `beforeDelete` | Before a DELETE | `{ ok: true }` or a refusal |
-| `read` | Before `dav` answers a calendar text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
+| `read` | Before `dav` answers a calendar or card text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
 
 - The input has `event`, `kind`, `entry`, `user` and `resource` (the parent id for a new row, else the row id). `kind` is the registry of the entry with no `dav.`: `calendars`, `addressbooks` or `files`.
 - For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes, no raw text). For an event or a task, `index` holds the index values of the text.
@@ -2503,7 +2506,7 @@ registries.provide('dav.hooks', async (input) => {
 })
 ```
 
-**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry and on each calendar. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
+**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry, on each calendar and on each address book. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; address books have the extended `MKCOL` and the reports `addressbook-query` and `addressbook-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
 
 - A PROPFIND with `Depth: infinity`, or with no `Depth` header, is 403 `DAV:propfind-finite-depth`.
 - The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
@@ -2513,7 +2516,7 @@ registries.provide('dav.hooks', async (input) => {
 - The `getctag` of a folder is `<database id>-<seq>`, computed as the user: the largest of the newest number of a change that the user sees, the number of the folder row, and the horizon. The user sees a change of a row that the user reads, and each change and departure of a row that the user got from a sync or a listing (a PROPFIND with `Depth: 1`, a query, a multiget). A change of a row that the user cannot read and never got does not move it. A rise of the horizon changes the ctag, and the client syncs. The `sync-token` property is the token of the same number, and a sync answer that is not cut has that token too. Only the changes that the user sees count to the `nresults` of a sync, and a cut answer has the number of the last change that the user sees. A listing writes only the names that `dav` does not keep yet; when it cannot write them (a busy writer, the read-only mode), the answer is given and the server logs a warning. A delete of a member that the user got only from a listing moves the ctag after `dav` writes the name of the listing; when that write is dropped, the delete moves the ctag after the next listing writes the name. One request checks at most 50 rows that a `read` hook refuses. Past that bound, a sync answer is cut at the end of the last commit that it checked whole (207, the 507 of the request URI and the token of that commit), and the client asks again and gets further. The first commit of a page is always checked whole, and a first sync checks whole each row at or below the horizon. A listing keeps the name of a card or an event with no stored text only when its `read` hook passes it. Only when that commit has more than `maxTreeItems` changes and passes the bound is the answer 503 with `Retry-After: 30`. Past that bound, the ctag counts only the checked rows.
 - A MOVE or COPY to another entry is 502 `dav_cross_entry`, and to another host 502 `dav_cross_host`.
 
-**CalDAV.** The paragraphs from here to "Settings" are about calendars.
+**CalDAV.** The paragraphs from here to "CardDAV" are about calendars and principals.
 
 **The entry `dav.calendars`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `calendar` (`example/packages/calendar`) is the model:
 
@@ -2610,6 +2613,71 @@ registries.provide('dav.calendars', {
 - `principal-property-search` (RFC 3744 9.4) reads the `users` rows that the user can read, through the rules, at most `maxTreeItems` rows. The searchable properties are `displayname`, `CS:first-name` and `CS:last-name` (the name), and `C:calendar-user-address-set` and `CS:email-address-set` (the email). The match types are `contains` (the default), `equals`, `starts-with` and `ends-with`, with `i;unicode-casemap`. `CS:first-name` and `CS:last-name` match each word of the name. A property whose column a field read rule hides from the user is not searchable: under `allof` a search on it is 403 `dav_search_not_supported`, and under `anyof` that clause matches no row. An unknown property matches no row. A `match` is at most 1 KiB (above: 403 `dav_search_too_large`). At most 100 results; past them the answer ends with a `response` 507 for the request URI. The href of a found user stays 404 for PROPFIND.
 - `principal-search-property-set` (RFC 3744 9.5) lists the searchable properties that the user can read.
 
+**CardDAV.** The paragraphs from here to "Settings" are about address books.
+
+**The entry `dav.addressbooks`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `contacts` (`example/packages/contacts`) is the model:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.addressbooks', {
+    name: 'contacts',
+    aliases: ['/contacts'],
+    versions: ['4.0', '3.0'],
+    parent: {
+        collection: 'contacts/books',
+        owner: 'owner',
+        members: { collection: 'contacts/members', parent: 'book', user: 'user' },
+        name: 'name', description: 'description', deletedAt: 'deleted_at',
+    },
+    objects: {
+        collection: 'contacts/cards',
+        parent: 'book',
+        raw: 'vcf',
+        mark: 'vcf_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at',
+        modified: 'updated',
+        index: {
+            uid: 'uid', fullName: 'full_name', givenName: 'given_name', familyName: 'family_name',
+            email: 'email', phone: 'phone', org: 'org', title: 'title', note: 'note', kind: 'kind',
+        },
+    },
+})
+```
+
+- `parent` and `objects` have the form of `dav.calendars`. The index keys are `uid` (required), `fullName`, `givenName`, `familyName`, `email`, `phone`, `org`, `title`, `note` and `kind` (`individual` or `group`).
+- `versions` is `['3.0', '4.0']`, or one of them. A card that `dav` builds has the first value (default `4.0`). A PUT of another version is refused.
+- The home lists each address book that the user owns or that a member row names for the user, when the user can read the row and it is not soft-deleted. A book is read-only for a user when the create rule refuses a probe card.
+- **MKCOL.** An extended MKCOL (RFC 5689) with `resourcetype` `collection` and `addressbook` at `/dav/card/<user id>/<entry>/<segment>/` makes a book row as the user, as MKCALENDAR does for a calendar. A plain MKCOL there is 403 `dav_mkcol_needs_addressbook`. A user who owns 1000 live books or more gets 403 `dav_book_limit`.
+- The properties of a book: `displayname`, `addressbook-description`, `supported-address-data`, `max-resource-size`, `getctag` and `sync-token`. A PROPPATCH of `displayname` or `addressbook-description` writes the book row as the user. A DELETE of a book deletes (or, with `parent.deletedAt`, marks) the book row. `LOCK`, `UNLOCK`, `COPY` and `MOVE` work as for calendars and events.
+- The example `contacts` has no audit entry and no offboard entry, the same as `calendar`.
+
+**Cards.**
+
+- **PUT** stores the bytes of the client unchanged in `raw`, the name in `href`, the index columns and the mark, as for an event. The preconditions:
+
+| Precondition | Status | When |
+|---|---|---|
+| `supported-address-data` | 415 | The `Content-Type` is not `text/vcard`, or the version is not in `versions` |
+| `valid-address-data` | 400 | The text is not one card: a bad structure, two cards, more than 10,000 properties. Also a card with no UID (`dav_missing_uid`) and a 3.0 card with no FN (`dav_missing_fn`) |
+| `no-uid-conflict` | 409 | Another card of the book that the user can read has the UID. The body names its href |
+| `max-resource-size` | 413 | A body above `maxObjectBytes` |
+
+- **The index.** `fullName` is the first FN. `familyName` and `givenName` are the first and the second part of N. `email` is the EMAIL with `PREF=1` or `TYPE=pref`, else the first, in lower case. `phone` is the TEL that the same rule selects. `org` is the first part of ORG. `note` is cut at 4,000 characters. An absent or empty value is null. So the web app shows the preferred email, not always the first one.
+- **A web edit.** The mark works as for events. The merge sets only the properties of the columns that changed: FN, the two parts of N, the preferred EMAIL and TEL (a new line when there is none; the line goes when the value is empty), the first part of ORG, TITLE, NOTE and the kind line. Each other line stays byte for byte, so the other emails, the photo and the `X-` lines stay.
+- **A built card** (a row with an empty `raw`) has a fixed form with `PRODID:-//Ferrobase//DAV 1//EN` and `REV` from `objects.modified`, so its ETag stays the same. GET has `Content-Type: text/vcard; charset=utf-8`.
+- **Versions.** GET and `address-data` give the stored version, or the version that the request asks for (`address-data` `version`, else `Accept: text/vcard; version=3.0` or `4.0`). The conversion maps `KIND` and `MEMBER` to the Apple `X-ADDRESSBOOKSERVER-` names of 3.0 and back, and `PREF=1` to `TYPE=pref` and back. Another property keeps its name, so a conversion can lose a meaning. A converted answer has the ETag of the stored version, so `If-Match` works with the two versions. This is not a strong validator of RFC 9110 8.8.1.
+- **Groups.** A group is a card with a kind line of a group. Its members are lines of its text; they are not indexed. See "The members of a contact group" below.
+
+**The reports of an address book.**
+
+- **`addressbook-query`** has the full filter of RFC 6352 10.5: `prop-filter`, `param-filter`, `is-not-defined`, `text-match` with `negate-condition`, the match types `equals`, `contains`, `starts-with` and `ends-with`, `test` `anyof` or `allof`, and the collations `i;unicode-casemap` (the default), `i;ascii-casemap` and `i;octet`. It reads each live card of the book and tests the text that GET gives. No index column narrows the read, so a query never misses a card, and its cost grows with the size of the book. The limits of a filter are those of `calendar-query`. `Depth: 0`, or no `Depth`, gives an empty 207.
+- A `limit` with `nresults` gives the first matches; when more cards match, the answer ends with a `response` 507 for the request URI.
+- **`addressbook-multiget`** works as `calendar-multiget`, with the same limit `maxMultigetHrefs`.
+- `address-data` can select properties. `BEGIN`, `VERSION`, `UID`, `FN` and `END` are always there.
+- **Sync** works as the sync of a calendar, with the same limits and the same `getctag` rule (see "Sync and the ctag of a calendar").
+
 **The members of a contact group.** A card is a group by a kind line of its text (`KIND:group` or `X-ADDRESSBOOKSERVER-KIND:group`) or by its `kind` index column (`group`). Each UID of its `MEMBER` lines (at most 1000) must name a live card of the same address book that the writer can read. Else the write is refused, with one answer for a hidden card, a card of another book and a UID of no card. A DAV PUT, COPY or MOVE checks it and answers 403 `need-privileges` with the code `dav_group_member_invalid`. Each other write path checks it too, through the write guard of `dav` (see "Rust packages", "Write guards") on the card collection of each `dav.addressbooks` entry: a sync or web write, a write of a Rust package's user handle and a `db.as(user)` write of server code get `rejected` with the reason `dav_group_member_invalid`. The guard checks a create, and an update that sets the text, the `kind` column, the book or the soft delete, on the row after the earlier ops of the same batch. An update of one of them with no row that the user reads is refused. A card text that does not parse is refused with the reason `dav_vcard_invalid` (the code of the DAV answer 400 `valid-address-data`) when the write sets the text or the card is a group by its `kind` column. The members are read from the last commit: a batch or a transaction that makes the members and their group together is refused; write the members first. A system write is not checked. The guard exists only while `dav` is active: when `dav` is inactive or not started (for example, its settings are missing), nothing checks the web writes of its card collections.
 
 **Settings.** Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`). A change applies at a restart.
@@ -2623,8 +2691,8 @@ registries.provide('dav.calendars', {
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query expands (CalDAV) |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series (CalDAV) |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget (CalDAV, CardDAV) |
-| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, the `sync-collection` of a calendar, the reports of a principal). A query or a multiget above it is 507; a calendar sync ends at a whole commit, with a token |
-| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder or a calendar) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
+| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, `addressbook-query`, `addressbook-multiget`, the `sync-collection` of a calendar or an address book, the reports of a principal). A query or a multiget above it is 507; a sync of a calendar or a book ends at a whole commit, with a token |
+| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder, a calendar or an address book) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
 | `syncRetention` | duration | `"30d"` | How long the departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout. A longer or `Infinite` timeout gets this value |
 | `maxLocks` | int | `10000` | The most locks at one time |
@@ -2649,7 +2717,11 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 | `dav_list_cut` | `warn` line | A folder list cut at `maxTreeItems` |
 | `dav_calendar_limit` | 403 | A MKCALENDAR of a user who owns 1000 calendars |
 | `dav_mkcalendar_entry` | 403 | A MKCALENDAR whose entry segment is not the first entry that the user may create in |
-| `dav_lock_no_object` | 409 | A LOCK of a name with no event |
+| `dav_lock_no_object` | 409 | A LOCK of a name with no event or card |
+| `dav_book_limit` | 403 | A MKCOL of a user who owns 1000 address books |
+| `dav_mkcol_book_entry` | 403 | A MKCOL whose entry segment is not the first entry that the user may create in |
+| `dav_mkcol_needs_addressbook` | 403 | A MKCOL in a card home that does not make an address book |
+| `dav_group_member_invalid` | 403 | A group with a member that is not a card of the same book that the writer can read |
 | `dav_row_too_large` | 507, `warn` line | An event row whose stored bytes alone are above 64 MiB (only the web app can write one) |
 | `dav_tz_unmatched` | `warn` line | A VTIMEZONE that no IANA zone matches: it has a fixed offset |
 | `dav_series_walk_cut` | `warn` line | The walk of a series stopped at `maxSeriesInstances` |

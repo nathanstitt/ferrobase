@@ -289,6 +289,33 @@ registries.provide('dav.calendars', {
 
 ### 9.3 `dav.addressbooks`
 
+```ts
+registries.provide('dav.addressbooks', {
+    name: 'contacts',
+    parent: {
+        collection: 'contacts/books',
+        owner: 'owner',
+        members: { collection: 'contacts/members', parent: 'book', user: 'user' },
+        name: 'name', description: 'description', deletedAt: 'deleted_at',
+    },
+    objects: {
+        collection: 'contacts/cards',
+        parent: 'book',
+        raw: 'vcf',
+        mark: 'vcf_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at',            // optional
+        modified: 'updated',                // optional date: the REV of a card that dav builds
+        index: {
+            uid: 'uid', fullName: 'full_name', givenName: 'given_name', familyName: 'family_name',
+            email: 'email', phone: 'phone', org: 'org', title: 'title', note: 'note', kind: 'kind',
+        },
+    },
+    versions: ['4.0', '3.0'],               // optional
+    aliases: ['/contacts'],                 // optional: section 10.3
+})
+```
+
 The same shape, and one object for each `provide` call, as in section 9.2: `parent` (the address book row: `owner`, `members`, `name`, `description`, `deletedAt`), `objects` (`collection`, `parent`, `raw` for the `.vcf`, `mark`, `href`, `deletedAt`, `index`). The index keys: `uid` (required), `fullName`, `givenName`, `familyName`, `email` (the first EMAIL), `phone` (the first TEL), `org`, `title`, `note`, `kind` (`individual`, `group`). `versions` is `['3.0', '4.0']` or one of them: the version that `dav` writes when it builds a card from the index (default `4.0`).
 
 ### 9.4 `dav.files`
@@ -1018,6 +1045,17 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - **The `read` hook** (ruling 17) runs only for a text built from the index. Its input has `resource`, `row` and `index`; each `index` key of its result is checked by type (section 9.5, S8). A failed `read` hook gives no text: 500 with an error id (S33).
   - The other rulings of the plan stand as written: 7 (the merge), 8 (the built text), 15, 16, P1-P15 (P7 as changed by owner answer 3).
   - New codes: 403 `dav_calendar_limit`, `dav_mkcalendar_entry`, `dav_mkcalendar_path`, `dav_search_not_supported`, `dav_search_too_large`, `dav_filter_unsupported`, `dav_filter_too_large`; 409 `dav_lock_no_object`; 507 `dav_row_too_large`, `dav_query_too_large`; `warn` lines `dav_tz_unmatched`, `dav_series_walk_cut`, `dav_text_unreadable`, `dav_text_unexpandable`, `dav_merge_failed`, `dav_alarm_reach_capped`, `dav_move_index_kept`, `dav_row_too_large`.
-- dav-4: not built.
+- dav-4: built (plan `docs/plans/2026-12-18-dav-4.md`). The decisions of the plan and of its build, where they differ from the text above or add to it. "Ruling N" is a ruling of the plan:
+  - **The index** (ruling 3; differs from 9.3): `email` and `phone` are the EMAIL and the TEL with `PREF=1` or `TYPE=pref`, else the first. `email` is in lower case. `org` is the first part of ORG. An absent or empty value is null. A card with no UID, and a 3.0 card with no FN, is 400 `valid-address-data` (ruling 4).
+  - **Versions** (rulings 5 and 17): `calcard` converts no property name, so `dav` maps `KIND`, `MEMBER` and the preference mark between 3.0 and 4.0.
+  - **The ETag of a converted answer** (owner decision O1, 2026-12-23): a GET or an `address-data` answer that converts the version has the ETag of the GET text of the stored version. Two byte forms share one ETag, which departs from the strong validator of RFC 9110 8.8.1, so that `If-Match` of a client matches with each version.
+  - **Merge and built card** (rulings 6 and 7): as the plan says.
+  - **MKCOL** (rulings 8, 14 and 15): the extended MKCOL of RFC 5689 makes a book, as MKCALENDAR does; a plain MKCOL is 403 `dav_mkcol_needs_addressbook`; at most 1,000 books for each user (403 `dav_book_limit`), under the gate of new calendars.
+  - **`addressbook-query`** (ruling 12, then a coordinator rule that a query never misses a card; differs from 15): no index column narrows the read. Each query reads the live cards of the book in pages of 50 rows and 64 MiB (P7, not 500 rows) and tests the GET text. `email` and `fullName` hold one value of a card only, and the data core has no text operator. The `limit` element gives 507 past `nresults` (ruling 10).
+  - **Groups** (rulings 11 and 16): each member of a group card names a live card of the same book that the writer can read, at most 1,000 members (403 `need-privileges`, `dav_group_member_invalid`). The check runs on each write path, not only at PUT: DAV PUT, COPY and MOVE, and each other write through the write guard of `dav` on the card collection. It runs outside the gate of the object write, so a delete of a member at the same time can leave a member that names no card, as a later delete can.
+  - **Core features of this part** (Tasks 3c to 3e): write guards of Rust packages; a guarded row is checked by its version in the writer, with at most 3 attempts and then `write_conflict` (503 with `Retry-After` in DAV), which the client treats as temporary. README, "Rust packages", has the rules.
+  - **The ctag and the sync-token** (Task 4b; folders and calendars too): computed as the user (sections 17.2 and 17.3, changed by this part).
+  - **The example** (rulings 18 to 20; differs from 22): `books` also has `deleted_at`, and `cards` also has `updated`. `contacts` has no audit and no offboard entry.
+  - **Locks** (ruling 21): LOCK and UNLOCK work on books and cards, as for calendars.
 - dav-5: not built.
 - dav-6: not built. The list of CalDAVTester suites that run and that are skipped goes here.

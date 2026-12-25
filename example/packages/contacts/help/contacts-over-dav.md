@@ -38,5 +38,6 @@ To sign in, use your sign-in name (your email address or your user name) and one
 - Your own address books, and the address books of other users that you have access to.
 - In an address book that you can only read, you cannot add, change or delete cards.
 - A card or an address book that is deleted is not shown.
-- A group shows the cards of the same address book that are its members.
+- A group shows the cards of the same address book that are its members. A client can upload a group only after the cards of its members.
 - When you change a card in this app, the client gets the change at its next sync. The client keeps the other values of that card, for example its photo and its other email addresses.
+- To make a new address book, use this app or a client that can make one. A client cannot make a new address book when you have 1000 address books or more. The address books that you made in this app count too.
