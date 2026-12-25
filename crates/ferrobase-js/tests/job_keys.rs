@@ -278,7 +278,7 @@ fn the_order_number_counts_only_writes() {
     let expected: Vec<String> =
         (0..2).map(|number| JobWriteKey::Order { job: JOB.to_string(), number }.stored().as_str().to_string()).collect();
     assert_eq!(server.job_keys(), expected);
-    assert!(expected.iter().all(|key| key.len() == 43), "{expected:?}");
+    assert!(expected.iter().all(|key| key.len() == 38), "{expected:?}");
 }
 
 /// K3 (changed by the ruling after the review of Task 2B): a run again that makes another write at a place stops the
@@ -969,6 +969,79 @@ fn a_run_again_takes_the_ids_of_a_replaced_record_key() {
 fn a_run_again_takes_the_ids_of_a_replaced_transaction_key() {
     let wrap = |write: &str| format!("await db.transaction(async (tx) => {{ await tx.{write} }})");
     a_run_again_takes_the_id_of_the_diverged_run(&server_of_a_later_create(wrap));
+}
+
+/// The job of the two tests below: places 0 to 2 write `n0` (place 2 deletes `n1` with `del`), and place 3 creates
+/// `n1`. Run 1 stops after place 3; run 2 diverges at place 1 and stops after place 2.
+fn server_of_a_cut_run() -> Server {
+    let (n0, n1, owner) = (id("n0"), id("n1"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('one', async ({{ payload }}) => {{
+    await db.create('notes/notes', {{ id: '{n0}', owner: '{owner}', private: false, title: 'x' }})
+    await db.update('notes/notes', '{n0}', {{ title: payload.title }})
+    if (payload.del) await db.delete('notes/notes', '{n1}')
+    else await db.update('notes/notes', '{n0}', {{ title: payload.title }})
+    if (payload.stop) throw new Error('the run stops after place 2')
+    await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'r' }})
+    if (payload.fail) throw new Error('the run stops after place 3')
+    return 'ok'
+}})
+"
+    ));
+    assert!(matches!(server.run("one", "{\"title\":\"a\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    server
+}
+
+/// G130 (N1): the first commit of a diverged run removes the keys of the job above its place, so a later run does not
+/// take the stored answer of run 1 for a create that it needs. Mutation: the key of place 3 stays → run 3 writes
+/// nothing there, and `n1` stays deleted.
+#[test]
+fn a_diverged_run_removes_the_keys_of_the_places_above_it() {
+    let server = server_of_a_cut_run();
+    assert!(matches!(server.run("one", "{\"title\":\"b\",\"del\":true,\"stop\":true}"), Err(CallError::Thrown { .. })));
+    assert_eq!((server.title("n1"), server.job_keys().len()), (None, 3));
+    assert_eq!(server.run("one", "{\"title\":\"b\",\"del\":true}"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.title("n1"), Some(Value::Text("r".to_string())));
+}
+
+/// G130 (N1): the rows of the removed keys stay rows of the run: a create of one at a removed place updates it, so the
+/// job does not fail for ever. Mutation: a run that only meets a replaced key creates → `conflict`.
+#[test]
+fn a_run_again_creates_at_a_removed_place_the_row_that_run_1_made() {
+    let server = server_of_a_cut_run();
+    assert!(matches!(server.run("one", "{\"title\":\"b\",\"stop\":true}"), Err(CallError::Thrown { .. })));
+    assert_eq!(server.run("one", "{\"title\":\"b\"}"), Ok("\"ok\"".to_string()));
+    assert_eq!((server.title("n1"), server.count(&notes())), (Some(Value::Text("r".to_string())), 2));
+    // The key of the create that became an update has the hash of the create, so the next run replays it.
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "one", "{\"title\":\"b\"}"), Ok("\"ok\"".to_string()));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+}
+
+/// G130 (N2): `generated` on an op of server code does nothing: at a replaced key its create keeps the id of the app.
+/// Mutation: the field of the app is read → the create gets the stored id.
+#[test]
+fn server_code_cannot_mark_an_id_as_made_by_the_server() {
+    let (n2, owner) = (id("n2"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('one', async ({{ payload }}) => {{
+    const record = {{ owner: '{owner}', private: false, title: payload.title }}
+    const item = {{ create: 'notes/notes', record }}
+    if (payload.app) {{
+        record.id = '{n2}'
+        item.generated = true
+        Object.prototype.generated = true
+    }}
+    await db.batch([item])
+    if (payload.fail) throw new Error('the run stops after its write')
+    return 'ok'
+}})
+"
+    ));
+    assert!(matches!(server.run("one", "{\"title\":\"a\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert!(matches!(server.run("one", "{\"title\":\"b\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert_eq!(server.run("one", "{\"title\":\"c\",\"app\":true}"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.title("n2"), Some(Value::Text("c".to_string())));
 }
 
 /// P5 (review of Task 2B): the authority of a write is part of its hash. Run 1 writes n1 as alice; run 2 writes the same

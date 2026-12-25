@@ -153,4 +153,4 @@ pub use user_read::{
 };
 pub use users_fields::{MergedUsers, merge_user_fields};
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
-pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
+pub use write_key::{Cut, JobWriteKey, WriteKey, WriteKeyError};

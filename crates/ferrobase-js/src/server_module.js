@@ -2195,6 +2195,7 @@ function aggregateOptions(name, collection, options) {
     }
 }
 
+// The op is a new object with these fields only: the item cannot set `generated`, which only `assignIds` sets.
 function opValue(name, item) {
     if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
     if (item.create !== undefined) {

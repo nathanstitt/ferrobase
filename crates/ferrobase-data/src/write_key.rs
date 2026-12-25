@@ -100,7 +100,26 @@ pub enum JobWriteKey {
         /// The `(collection, id)` of each create of the write whose id the server made, in order: the key stores them,
         /// and a run again takes them at this place (`Database::stored_job_ids`).
         ids: Vec<(String, String)>,
+        /// In a diverged run: the commit also removes the stale keys of the job above the place of the divergence.
+        cut: Option<Cut>,
     },
+}
+
+/// The stale keys that a commit of a diverged run removes (spec 11.4): the keys of the job at the places above `place`
+/// that an earlier run stored, which are those with no number above `since`. Their `created` moves into the key of the
+/// commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    /// The place of the divergence.
+    pub place: u32,
+    /// The number of the last commit before the run wrote at a place.
+    pub since: u64,
+}
+
+/// The stored key of the place `number` of the job `job`. It is text in the order of the numbers, not a hash, so that the
+/// keys of the places of a job are one range. An own key is a hash, so it is not in a range.
+pub(crate) fn place_key(job: &str, number: u32) -> WriteKey {
+    WriteKey(format!("j{job}-{number:010}"))
 }
 
 impl JobWriteKey {
@@ -132,12 +151,21 @@ impl JobWriteKey {
         self
     }
 
+    /// This key with the stale keys that a replacing commit removes (`Replace::cut`); each other key removes none.
+    #[must_use]
+    pub fn with_cut(mut self, stale: Option<Cut>) -> JobWriteKey {
+        if let JobWriteKey::Replace { cut, .. } = &mut self {
+            *cut = stale;
+        }
+        self
+    }
+
     /// An own key is checked by the key only, so it stays as it is.
     fn replacing(&self, written: PayloadHash) -> JobWriteKey {
         match self {
             JobWriteKey::Own { .. } => self.clone(),
             JobWriteKey::Order { job, number } | JobWriteKey::Replace { job, number, .. } => {
-                JobWriteKey::Replace { job: job.clone(), number: *number, written, ids: Vec::new() }
+                JobWriteKey::Replace { job: job.clone(), number: *number, written, ids: Vec::new(), cut: None }
             }
         }
     }
@@ -158,7 +186,7 @@ impl JobWriteKey {
     #[must_use]
     pub fn stored(&self) -> WriteKey {
         let text = match self {
-            JobWriteKey::Order { job, number } | JobWriteKey::Replace { job, number, .. } => format!("j{job}-{number}"),
+            JobWriteKey::Order { job, number } | JobWriteKey::Replace { job, number, .. } => return place_key(job, *number),
             JobWriteKey::Own { job, key } => format!("j{job}-k-{}", key.as_str()),
         };
         let hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
@@ -443,19 +471,20 @@ mod tests {
         assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
     }
 
-    /// A job key is a write key of 43 characters; the two kinds and two numbers give different keys.
+    /// A job key is a write key: the text of the place for an order number, a hash of 43 characters for an own key.
     #[test]
     fn a_job_key_is_a_write_key_of_a_hash() {
-        let order = |number| JobWriteKey::Order { job: "J".to_string(), number }.stored();
-        let own = JobWriteKey::Own { job: "J".to_string(), key: WriteKey::parse("chance-write-0001").unwrap() }.stored();
+        let job = || "01JKJOB".to_string();
+        let order = |number| JobWriteKey::Order { job: job(), number }.stored();
+        let own = JobWriteKey::Own { job: job(), key: WriteKey::parse("chance-write-0001").unwrap() }.stored();
         for key in [order(0), order(1), own.clone()] {
-            assert_eq!(key.as_str().len(), 43);
             assert_eq!(WriteKey::parse(key.as_str()), Ok(key.clone()));
         }
         assert_ne!(order(0), order(1));
         assert_ne!(order(0), own);
-        let expected: [u8; 32] = Sha256::digest(b"jJ-0").into();
-        assert_eq!(order(0).as_str(), base64url(&expected));
+        assert_eq!(order(7).as_str(), "j01JKJOB-0000000007");
+        let expected: [u8; 32] = Sha256::digest(b"j01JKJOB-k-chance-write-0001").into();
+        assert_eq!(own.as_str(), base64url(&expected));
     }
 
     fn insert(row: &[(&str, Value)]) -> Op {

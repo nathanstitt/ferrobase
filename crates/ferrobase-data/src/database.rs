@@ -58,7 +58,7 @@ use crate::{
     },
     stamp::{SEQ, StampEnd, Stamped, stamp},
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
-    write_key::{JobWriteKey, PayloadHash, WriteKey, job_write_hash, own_key_hash, payload_hash},
+    write_key::{JobWriteKey, PayloadHash, WriteKey, job_write_hash, own_key_hash, payload_hash, place_key},
 };
 
 /// The readers that the open makes, by default ([`Readers::open`]).
@@ -3224,9 +3224,16 @@ pub(crate) struct Keyed {
     user: User,
     key: WriteKey,
     hash: PayloadHash,
-    /// `Some` when the commit replaces the stored key (`JobWriteKey::Replace`), with its ids: the writer does not take
-    /// it as a replay.
-    pub(crate) replace: Option<Vec<(String, String)>>,
+    /// `Some` when the commit replaces the stored key (`JobWriteKey::Replace`): the writer does not take it as a replay.
+    pub(crate) replace: Option<Replaced>,
+}
+
+/// What a commit that replaces a job key does besides.
+pub(crate) struct Replaced {
+    /// The ids that the new key stores (`JobWriteKey::Replace::ids`).
+    ids: Vec<(String, String)>,
+    /// The stale keys that it removes: those above this key, up to the last key of the job, with no number above this.
+    cut: Option<(WriteKey, WriteKey, u64)>,
 }
 
 impl Keyed {
@@ -3234,7 +3241,9 @@ impl Keyed {
     /// id can be, so a job key is never a client key.
     fn job(key: &JobWriteKey, hash: PayloadHash) -> Keyed {
         let replace = match key {
-            JobWriteKey::Replace { ids, .. } => Some(ids.clone()),
+            JobWriteKey::Replace { job, ids, cut, .. } => {
+                Some(Replaced { ids: ids.clone(), cut: cut.map(|cut| (place_key(job, cut.place), place_key(job, u32::MAX), cut.since)) })
+            }
             JobWriteKey::Order { .. } | JobWriteKey::Own { .. } => None,
         };
         Keyed { user: User::server("".into(), String::new()), key: key.stored(), hash, replace }
@@ -3326,9 +3335,13 @@ fn stored_created(conn: &Connection, keyed: &Keyed) -> Result<Vec<(String, Strin
 
 /// Removes the stored key that `keyed` replaces (`JobWriteKey::Replace`), in the transaction of the commit that stores
 /// the new one, and gives the new `_writes.created` (`replaced_list`): what both hold, so that the rows of the run stay
-/// its rows (`job_answers_hold`), and the ids `ids` of the new write.
-fn replace_key(conn: &Connection, keyed: &Keyed, ids: &[(String, String)], stored: StoredAnswer<'_>) -> Result<String, WriteError> {
+/// its rows (`job_answers_hold`), and the ids of the new write. The stale keys above (`Replaced::cut`) go in the same
+/// transaction, and their creates come into this one.
+fn replace_key(conn: &Connection, keyed: &Keyed, replaced: &Replaced, stored: StoredAnswer<'_>) -> Result<String, WriteError> {
     let mut created = stored_created(conn, keyed)?;
+    if let Some(stale) = &replaced.cut {
+        created.extend(remove_stale_keys(conn, keyed, stale)?);
+    }
     if let Some(new) = stored.created {
         let new: Vec<(String, String)> =
             ferrobase_json::from_str(new).map_err(|error| write_storage(format!("the creates of a job write key: {error}")))?;
@@ -3336,9 +3349,40 @@ fn replace_key(conn: &Connection, keyed: &Keyed, ids: &[(String, String)], store
     }
     conn.execute("DELETE FROM _writes WHERE user = ?1 AND key = ?2", [keyed.user.id.as_str(), keyed.key.as_str()])
         .map_err(write_storage)?;
-    let created = serde_json::to_string(&replaced_list(created, ids))
+    let created = serde_json::to_string(&replaced_list(created, &replaced.ids))
         .map_err(|error| write_storage(format!("the creates of a job write key: {error}")))?;
     check_answer_size(stored.answer, Some(&created))?;
+    Ok(created)
+}
+
+/// Removes the keys of a job above the place `above`, up to `last`, that have no number above `since` (an earlier run
+/// stored them), but not the key of `keyed`; gives their `_writes.created`.
+fn remove_stale_keys(
+    conn: &Connection,
+    keyed: &Keyed,
+    (above, last, since): &(WriteKey, WriteKey, u64),
+) -> Result<Vec<(String, String)>, WriteError> {
+    let since = i64::try_from(*since).map_err(write_storage)?;
+    // The length keeps out the keys of a job whose id starts with this id and `-`.
+    let mut statement = conn
+        .prepare(
+            "DELETE FROM _writes WHERE user = ?1 AND key > ?2 AND key <= ?3 AND length(key) = length(?2) AND key <> ?4 \
+             AND (seq IS NULL OR seq <= ?5) RETURNING created",
+        )
+        .map_err(write_storage)?;
+    let removed = statement
+        .query_map(rusqlite::params![keyed.user.id.as_str(), above.as_str(), last.as_str(), keyed.key.as_str(), since], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(write_storage)?;
+    let mut created = Vec::new();
+    for text in removed.into_iter().flatten() {
+        let list: Vec<(String, String)> = ferrobase_json::from_str(&text)
+            .map_err(|error| write_storage(format!("the stored creates of a job write key do not parse: {error}")))?;
+        // Only the creates move: the deletes and the ids of a removed place are of that place.
+        created.extend(Touched::parse(list).created);
+    }
     Ok(created)
 }
 
@@ -3675,7 +3719,7 @@ pub(crate) fn finish_batch(
         return Err(WriteError::Storage(format!("the sequence number moved during the batch: it used {seq}, and stored {stored}")));
     }
     if let Some(keyed @ Keyed { user, key, hash, replace }) = key {
-        let replaced = replace.as_ref().map(|ids| replace_key(&tx, keyed, ids, stored_answer)).transpose()?;
+        let replaced = replace.as_ref().map(|replaced| replace_key(&tx, keyed, replaced, stored_answer)).transpose()?;
         let created = replaced.as_deref().or(stored_answer.created);
         tx.execute(
             "INSERT INTO _writes (user, key, hash, seq, answer, created, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -3984,6 +4028,8 @@ enum OffboardEnd {
 /// Stores a decided refusal under its key, in its own small transaction: the batch's transaction is
 /// rolled back and holds nothing. A failure is logged and the refusal still goes to the caller; a retry
 /// then runs the batch again, which refuses again.
+/// A refused write of a diverged job run does not replace the key at its place (`INSERT OR IGNORE`): nothing
+/// committed, so the old key still matches what is stored, and no key above it is removed.
 fn store_refusal(conn: &mut Connection, user: &User, key: &WriteKey, hash: &PayloadHash, at: i64, error: &WriteError) {
     let stored = (|| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4021,7 +4067,8 @@ pub(crate) fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, an
         let seq = i64::try_from(seq).map_err(write_storage)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
         // A key of a divergence replaces the stored one here too.
-        let created = replace.as_ref().map(|ids| replace_key(&tx, keyed, ids, StoredAnswer { answer, created: None })).transpose()?;
+        let new = StoredAnswer { answer, created: None };
+        let created = replace.as_ref().map(|replaced| replace_key(&tx, keyed, replaced, new)).transpose()?;
         tx.execute(
             "INSERT OR IGNORE INTO _writes (user, key, hash, seq, answer, created, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, answer, created, at],
@@ -10498,14 +10545,19 @@ impl Database {
         let user = User::server("".into(), String::new());
         let wanted = (collection.to_string(), id.to_string());
         self.with_reader(|conn| {
-            for number in 0_u32.. {
-                let key = JobWriteKey::Order { job: job.to_string(), number }.stored();
-                let row: Option<Option<String>> = conn
-                    .query_row("SELECT created FROM _writes WHERE user = ?1 AND key = ?2", [user.id.as_str(), key.as_str()], |r| r.get(0))
-                    .optional()
-                    .map_err(|error| QueryError::Storage(error.to_string()))?;
-                let Some(created) = row else { return Ok(false) };
-                let Some(created) = created else { continue };
+            // The keys of all the places of the job: a place can have no key (a failed write, or a removed stale key).
+            let (first, last) = (place_key(job, 0), place_key(job, u32::MAX));
+            let storage = |error: rusqlite::Error| QueryError::Storage(error.to_string());
+            let mut statement = conn
+                .prepare(
+                    "SELECT created FROM _writes WHERE user = ?1 AND key >= ?2 AND key <= ?3 AND length(key) = length(?2) \
+                     AND created IS NOT NULL",
+                )
+                .map_err(storage)?;
+            let rows =
+                statement.query_map([user.id.as_str(), first.as_str(), last.as_str()], |row| row.get::<_, String>(0)).map_err(storage)?;
+            for row in rows {
+                let created = row.map_err(storage)?;
                 let created: Vec<(String, String)> = ferrobase_json::from_str(&created)
                     .map_err(|error| QueryError::Storage(format!("the stored creates of a job write key do not parse: {error}")))?;
                 if created.contains(&wanted) {

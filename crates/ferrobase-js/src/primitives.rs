@@ -8,12 +8,12 @@
 //! request may do from the scope of the call that it serves. A view name can only narrow it (a request of the global
 //! `db` is refused in a hook).
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use ferrobase_data::{
-    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, FindQuery,
+    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Cut, Database, DbError, ExpandPlan, FindQuery,
     HookSession, JobChecked, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants,
     PackageName, Piece, QueryError, ReadOptionError, ReadOptions, ReadShape, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply,
     TxRequest, User, UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
@@ -81,15 +81,20 @@ pub(crate) struct RunIds {
 
 impl RunIds {
     /// The ids at the place of `key`, read on a reader connection; none for an own key and for no key.
-    async fn at(database: &Arc<Database>, key: Option<&JobWriteKey>) -> Result<RunIds, DbError> {
-        let Some(key) = key.filter(|key| key.number().is_some()).cloned() else { return Ok(RunIds::default()) };
-        let database = database.clone();
-        blocking(move || RunIds::read(&database, &key)).await
+    async fn at(database: &Arc<Database>, run: Option<&JobRun>, key: Option<&JobWriteKey>) -> Result<RunIds, DbError> {
+        let (database, run, key) = (database.clone(), run.cloned(), key.cloned());
+        blocking(move || RunIds::read(&database, run.as_ref(), key.as_ref())).await
     }
 
-    /// As [`RunIds::at`], on a blocking thread.
-    fn read(database: &Database, key: &JobWriteKey) -> Result<RunIds, DbError> {
+    /// As [`RunIds::at`], on a blocking thread. It comes before each write at a place, so it also marks the start of the
+    /// run (`JobRun::mark_start`) and notes a replaced key.
+    fn read(database: &Database, run: Option<&JobRun>, key: Option<&JobWriteKey>) -> Result<RunIds, DbError> {
+        let (Some(run), Some(key)) = (run, key.filter(|key| key.number().is_some())) else { return Ok(RunIds::default()) };
+        run.mark_start(database)?;
         let stored = database.stored_job_ids(key).map_err(|cause| DbError::from(&cause))?;
+        if stored.is_some() {
+            run.met_replaced.store(true, Ordering::SeqCst);
+        }
         Ok(RunIds { stored, made: Vec::new() })
     }
 
@@ -129,13 +134,18 @@ pub(crate) struct JobRun {
     next: Arc<AtomicU32>,
     /// True after a divergence (spec 11.4): the write at an order number was another write than the stored one. From
     /// then on a write with no key of its own goes out as a new write that replaces the key of its number.
-    diverged: Arc<AtomicBool>,
+    /// Holds the place of the first divergence.
+    diverged: Arc<OnceLock<u32>>,
+    /// The number of the last commit before the run wrote at a place (`mark_start`).
+    since: Arc<OnceLock<u64>>,
+    /// True when the run read a key that an earlier diverged run replaced.
+    met_replaced: Arc<AtomicBool>,
 }
 
 impl JobRun {
     /// A run of the job `id` whose writes count from 0.
     pub(crate) fn new(id: String) -> JobRun {
-        JobRun { id, next: Arc::new(AtomicU32::new(0)), diverged: Arc::new(AtomicBool::new(false)) }
+        JobRun { id, next: Arc::default(), diverged: Arc::default(), since: Arc::default(), met_replaced: Arc::default() }
     }
 
     /// The key of the next write: the job's own key, or the next order number (an own key takes no number). After a
@@ -150,7 +160,29 @@ impl JobRun {
 
     /// True after a divergence of the run.
     pub(crate) fn has_diverged(&self) -> bool {
-        self.diverged.load(Ordering::SeqCst)
+        self.diverged.get().is_some()
+    }
+
+    /// True after a divergence of this run, or when the run read a key that an earlier diverged run replaced: a create
+    /// of a row that the job made updates it then. The stale keys that the earlier run removed had such rows.
+    fn redoes(&self) -> bool {
+        self.has_diverged() || self.met_replaced.load(Ordering::SeqCst)
+    }
+
+    /// Keeps the number of the last commit before the run writes at its first place: the keys up to it are of earlier
+    /// runs. Each look-up of a key calls it, before the write of the key.
+    fn mark_start(&self, database: &Database) -> Result<(), DbError> {
+        if self.since.get().is_none() {
+            let seq = database.seq().map_err(|cause| DbError::from(&cause))?;
+            let _first_wins = self.since.set(seq);
+        }
+        Ok(())
+    }
+
+    /// The key that a write sends: one that replaces also removes the stale keys above the place of the divergence.
+    fn cut(&self, key: JobWriteKey) -> JobWriteKey {
+        let stale = self.diverged.get().zip(self.since.get()).map(|(place, since)| Cut { place: *place, since: *since });
+        key.with_cut(stale)
     }
 
     /// Takes `refusal`, the answer of the write with the key `key`: `key_reused` at an order number is a divergence
@@ -164,7 +196,7 @@ impl JobRun {
         if refusal.code != "key_reused" {
             return false;
         }
-        if !self.diverged.swap(true, Ordering::SeqCst) {
+        if self.diverged.set(number).is_ok() {
             tracing::warn!(
                 job_id = %self.id,
                 place = number,
@@ -1857,8 +1889,14 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
                 }
                 own => own,
             };
-            let commit =
-                transaction_key.map(|key| JobCommit { key: key.with_ids(made), result: result.unwrap_or_else(|| "null".to_string()) });
+            let commit = transaction_key.map(|key| {
+                let key = key.with_ids(made);
+                let key = match &outside.job {
+                    Some(run) => run.cut(key),
+                    None => key,
+                };
+                JobCommit { key, result: result.unwrap_or_else(|| "null".to_string()) }
+            });
             let reply = on_handle(tx, TxRequest::Commit { key: commit }, outside).await;
             if matches!(reply, TxReply::Committed(_)) {
                 deliver_published(outside, published);
@@ -1883,7 +1921,7 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
                 Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
             };
             // Read before the transaction holds the writer.
-            let ids = match RunIds::at(&outside.database, job_key.as_ref()).await {
+            let ids = match RunIds::at(&outside.database, outside.job.as_ref(), job_key.as_ref()).await {
                 Ok(ids) => ids,
                 Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
             };
@@ -2381,6 +2419,8 @@ async fn outside_request(
             // begins once, so a divergence must be known before the first send.
             let written = blocking(move || {
                 let events = vec![event];
+                // For its marks only: an event has no id.
+                RunIds::read(&database, run.as_ref(), key.as_ref())?;
                 let key = match key {
                     // After a divergence the key is not read: the write replaces what it holds.
                     Some(key @ JobWriteKey::Replace { .. }) => Some(key.replacing_events(&events)),
@@ -2391,6 +2431,10 @@ async fn outside_request(
                         _ => Some(key),
                     },
                     None => None,
+                };
+                let key = match &run {
+                    Some(run) => key.map(|key| run.cut(key)),
+                    None => key,
                 };
                 match key {
                     Some(key) => database.write_job_events(origin, events, &key, held),
@@ -2487,7 +2531,7 @@ async fn job_write(
     blocking(move || {
         let TxRequest::Write { ops, .. } = &mut request else { return Ok((request, ids)) };
         ids.take(&database, ops, &generated)?;
-        let as_updates = if again || run.has_diverged() { run_rows(&database, &run, ops)? } else { Vec::new() };
+        let as_updates = if again || run.redoes() { run_rows(&database, &run, ops)? } else { Vec::new() };
         let request = if as_updates.is_empty() { request } else { TxRequest::JobWrite { write: Box::new(request), as_updates } };
         Ok((request, ids))
     })
@@ -2546,10 +2590,7 @@ fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) 
         return Err(ended());
     }
     // First the ids of the place, so that the hash is of the ops that a run again sends.
-    let mut ids = match key.as_ref().filter(|key| key.number().is_some()) {
-        Some(key) => RunIds::read(database, key)?,
-        None => RunIds::default(),
-    };
+    let mut ids = RunIds::read(database, run.as_ref(), key.as_ref())?;
     ids.take(database, &mut ops, &generated)?;
     // A run again: a stored refusal is the answer, and a stored commit goes to the writer with no session and no guard,
     // and the writer gives its stored answer (the records as they were at the commit). Only this run writes the keys of
@@ -2572,16 +2613,24 @@ fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) 
         (Some(Ok(_)), key, _) => (key, true),
         (None, key, _) => (key, false),
     };
-    let key = key.map(|key| key.with_ids(ids.made));
     // After a divergence a create meets the row that an earlier run made with its id: it updates that row, so the run
-    // ends with the values of this run and no `conflict` (spec 11.4).
-    if let Some(run) = run.as_ref().filter(|run| run.has_diverged()) {
-        for place in run_rows(database, run, &ops)? {
-            if let Some(op) = ops.get_mut(place) {
-                op.create_as_update();
-            }
+    // ends with the values of this run and no `conflict` (spec 11.4). A replayed write goes to the writer as sent.
+    let updates = match run.as_ref().filter(|run| !replayed && run.redoes()) {
+        Some(run) => run_rows(database, run, &ops)?,
+        None => Vec::new(),
+    };
+    // The key of a write that changes so stores the hash of the ops as the code sent them, so a run again replays it.
+    let key = if updates.is_empty() { key } else { key.map(|key| key.replacing_write(&authority, &ops)) };
+    for place in updates {
+        if let Some(op) = ops.get_mut(place) {
+            op.create_as_update();
         }
     }
+    let key = key.map(|key| key.with_ids(ids.made));
+    let key = match &run {
+        Some(run) => key.map(|key| run.cut(key)),
+        None => key,
+    };
     Ok(Ready { authority, origin, ops, records, key, replayed })
 }
 
