@@ -1401,6 +1401,9 @@ pub(crate) struct State {
     requests: RefCell<Requests>,
     /// The promise of the function of each call that started on this runtime, by call.
     promises: RefCell<BTreeMap<u64, Persistent<Promise<'static>>>>,
+    /// The parsed context of each call that waits for its first turn, by call: the changes of a `beforeCommit` hook
+    /// (`Engine::parse_changes`).
+    parsed: RefCell<BTreeMap<u64, Persistent<Value<'static>>>>,
     /// The entry function of the calls, which `ferrobase:server` gives at its load.
     entry: RefCell<Option<Persistent<Function<'static>>>>,
     /// The original getters of `DataView.prototype`, taken before any script ran (`set_natives`).
@@ -1529,6 +1532,7 @@ impl State {
             next_request: Cell::new(0),
             requests: RefCell::default(),
             promises: RefCell::default(),
+            parsed: RefCell::default(),
             entry: RefCell::default(),
             views: RefCell::default(),
             descriptor: RefCell::default(),
@@ -2028,8 +2032,21 @@ impl State {
         self.promises.borrow().get(&call).cloned()
     }
 
-    /// Drops each JS value of the call `call`: its promise and its open requests. No JS that awaits them runs again.
+    /// Keeps `value`, the parsed context of the call `call`, for its first turn.
+    pub(crate) fn set_parsed(&self, call: u64, value: Persistent<Value<'static>>) {
+        let old = self.parsed.borrow_mut().insert(call, value);
+        drop(old);
+    }
+
+    /// Takes the parsed context of the call `call`, when it has one.
+    pub(crate) fn take_parsed(&self, call: u64) -> Option<Persistent<Value<'static>>> {
+        self.parsed.borrow_mut().remove(&call)
+    }
+
+    /// Drops each JS value of the call `call`: its promise, its parsed context and its open requests. No JS that awaits
+    /// them runs again.
     pub(crate) fn drop_call(&self, call: u64) {
+        drop(self.take_parsed(call));
         let promise = self.promises.borrow_mut().remove(&call);
         drop(promise);
         self.drop_requests(call);
@@ -2047,6 +2064,8 @@ impl State {
         drop(requests);
         let promises = std::mem::take(&mut *self.promises.borrow_mut());
         drop(promises);
+        let parsed = std::mem::take(&mut *self.parsed.borrow_mut());
+        drop(parsed);
         let entry = self.entry.borrow_mut().take();
         drop(entry);
         let views = self.views.borrow_mut().take();

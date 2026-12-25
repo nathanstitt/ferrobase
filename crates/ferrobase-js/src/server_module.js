@@ -2844,7 +2844,8 @@ async function runCall(kind, index, input) {
     if (typeof entry.run !== 'function') {
         throw new TypeErrorConstructor(`the ${kind} registration ${index} has no function`)
     }
-    const context = JSONParse(input)
+    // Rust parses the context of a `beforeCommit` hook before the call, and passes the value.
+    const context = typeof input === 'string' ? JSONParse(input) : input
     // A seat call can be nested in a `before` hook: it leaves the state of the outer call as it is.
     if (kind === 'seat') return runSeat(entry, context)
     // Read before the function runs: the function can change its context. Rust checks it again for each key.

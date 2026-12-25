@@ -400,6 +400,11 @@ pub trait HookTimer: Send + Sync {
     /// thread has a meaning. `None` when the clock cannot be read; then the caller counts wall time (fail closed).
     fn thread_cpu(&self) -> Option<Duration>;
 
+    /// The engine parsed the changes of a `beforeCommit` hook, on the calling thread (tests only): a clock of tests moves
+    /// here by the time of that parse.
+    #[cfg(any(test, feature = "test-support"))]
+    fn input_parsed(&self) {}
+
     /// True for a clock of tests whose limits are held: a limit comes only when the test moves the clock, never by
     /// real time. Then the end of a deadline that a session and the wait of a transaction get is the end on this
     /// clock, and no wait of the writer or of a session ends by the real clock. The default is false. Only in a build

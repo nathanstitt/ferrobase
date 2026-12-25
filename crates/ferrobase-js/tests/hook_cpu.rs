@@ -13,13 +13,13 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use ferrobase_data::{
-    HookCall, HookDeadline, HookError, HookLimits, HookOutcome, HookReply, HookSession, HookTimer, Limit, Op, Operation, ServerCode,
-    SystemTimer, TimeoutKind, WriteError,
+    HookCall, HookDeadline, HookError, HookInput, HookLimits, HookOutcome, HookReply, HookSession, HookTimer, Limit, Op, Operation,
+    RecordChange, RowId, ServerCode, SystemTimer, TimeoutKind, WriteError, test_id,
 };
 use ferrobase_js::{EngineCounts, Lease, Pool, PoolSettings};
 use support::{
-    MemoryTx, Nest, POOL_PRELUDE, TestTimer, alice, before_at, before_create, bundle, far, note, notes, on_thread, pool_schema,
-    pool_settings, pool_timed, seen, within_guard,
+    MemoryTx, Nest, POOL_PRELUDE, TestTimer, alice, before_at, before_commit_at, before_create, bundle, far, note, notes, on_thread,
+    pool_schema, pool_settings, pool_timed, seen, within_guard,
 };
 
 /// The name of the thread that serves the requests of a hook in a test with a moved CPU clock: in these tests the
@@ -548,4 +548,65 @@ fn the_end_of_the_call_ends_the_guards_before_the_wall_limit() {
     pool.open_for_tests("second");
     pool.open_for_tests("first");
     assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::GuardBatch }));
+}
+
+/// The CPU time of the parse of the changes on a `ParseTimer`: more than the budget of the call.
+const PARSE: Duration = Duration::from_millis(50);
+
+/// A held test timer on which the parse of the changes of a `beforeCommit` hook uses `PARSE` of CPU time.
+struct ParseTimer(Arc<TestTimer>);
+
+impl HookTimer for ParseTimer {
+    fn now(&self) -> std::time::Instant {
+        self.0.now()
+    }
+
+    fn thread_cpu(&self) -> Option<Duration> {
+        self.0.thread_cpu()
+    }
+
+    fn held(&self) -> bool {
+        self.0.held()
+    }
+
+    fn input_parsed(&self) {
+        self.0.advance(PARSE);
+    }
+}
+
+/// A `beforeCommit` call of the registration 0 over `count` created notes.
+fn before_commit_over(count: usize) -> HookCall {
+    let changes = (0..count)
+        .map(|at| RecordChange {
+            operation: Operation::Create,
+            id: RowId::from(test_id(&format!("n{at}"))),
+            record: Some(note(&format!("n{at}"), "title")),
+            old: None,
+        })
+        .collect();
+    HookCall { input: HookInput::BeforeCommit { changes }, ..before_commit_at(0) }
+}
+
+/// G115b: the changes of a `beforeCommit` hook are parsed before the CPU time of the call starts to count.
+#[test]
+fn the_parse_of_before_commit_changes_does_not_count_in_its_cpu() {
+    let timer = TestTimer::held();
+    let clock: Arc<dyn HookTimer> = Arc::new(ParseTimer(timer.clone()));
+    let body = "hooks.beforeCommit('notes/notes', ({ changes }) => { if (changes.length !== 20000) throw new Error('changes') })\n";
+    let pool = Pool::start_with_timer(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), pool_settings(1), clock).unwrap();
+    let deadline = HookDeadline { cpu: Some(Duration::from_millis(20)), wall: timer.now() + WALL };
+    let outcome = lease(&pool).call(before_commit_over(20_000), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Ok(HookReply::Done));
+    assert_eq!(outcome.cpu, Duration::ZERO, "the parse counted in the CPU time of the call");
+}
+
+/// The body of a `beforeCommit` hook counts in its CPU budget.
+#[test]
+fn a_before_commit_hook_that_spins_still_times_out() {
+    let pool = system_pool("hooks.beforeCommit('notes/notes', () => { for (;;) {} })\n", pool_settings(1));
+    let budget = Duration::from_millis(20);
+    // The wall end is the hang guard: only the CPU budget can end the loop in a passing run.
+    let outcome = lease(&pool).call(before_commit_over(1), &mut MemoryTx::default(), HookDeadline { cpu: Some(budget), wall: far() });
+    assert_eq!(outcome.reply, Err(HookError::Timeout(TimeoutKind::Cpu)));
+    assert!(outcome.cpu >= budget, "the call used {:?} of CPU time, less than its budget", outcome.cpu);
 }

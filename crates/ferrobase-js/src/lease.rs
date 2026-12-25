@@ -267,6 +267,11 @@ impl HookSession for Lease {
         let (reply, outcome, used) = span.in_scope(|| self.call_in_span(call, tx, deadline));
         record_end(&span, started, outcome);
         let cpu = used.unwrap_or_else(|| self.shared.timer.now().saturating_duration_since(timer_started));
+        // The value that the limits count. With no count of the engine it is the wall time, and the span says so.
+        span.record("cpu_us", u64::try_from(cpu.as_micros()).unwrap_or(u64::MAX));
+        if used.is_none() {
+            span.record("cpu_measured", false);
+        }
         HookOutcome { reply, cpu }
     }
 }
@@ -298,6 +303,8 @@ impl Lease {
                     duration_us = tracing::field::Empty,
                     outcome = tracing::field::Empty,
                     reason = tracing::field::Empty,
+                    cpu_us = tracing::field::Empty,
+                    cpu_measured = tracing::field::Empty,
                 )
             };
         }

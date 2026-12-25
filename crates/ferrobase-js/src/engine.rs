@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{HookTimer, PackageName, SystemTimer};
+use ferrobase_data::{HookKind, HookTimer, PackageName, SystemTimer};
 use rquickjs::object::Property;
 use rquickjs::{
     Array, ArrayBuffer, AsyncContext, AsyncRuntime, Ctx, Function, Module, Object, Persistent, Promise, Value, promise::PromiseState,
@@ -596,6 +596,37 @@ impl Unit {
             .await
     }
 
+    /// Parses the context of a `beforeCommit` hook that `action` starts, and keeps the value for its first turn: its
+    /// changes can be many, and their parse is no work of the hook (G115b). The wall end of the call and the memory
+    /// limit of the runtime still hold it. Gives the end of the call when the parse fails.
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))]
+    async fn parse_changes(
+        &self,
+        call: u64,
+        action: &Action,
+        (control, deadline): (&Control, Instant),
+        timer: &dyn HookTimer,
+    ) -> Option<CallEnd> {
+        let Action::Enter { target: CallTarget::Hook { kind: HookKind::BeforeCommit, .. }, input } = action else {
+            return None;
+        };
+        // The watchdog sees the parse as work of the call.
+        control.set_running(Some((call, deadline)));
+        let failed = self
+            .context
+            .with(|ctx| match ctx.json_parse(input.as_str()) {
+                Ok(value) => {
+                    self.state.set_parsed(call, Persistent::save(&ctx, value));
+                    None
+                }
+                Err(error) => Some(call_end_of_error(&ctx, error)),
+            })
+            .await;
+        #[cfg(feature = "test-support")]
+        timer.input_parsed();
+        failed
+    }
+
     /// Runs `action`, then the job queue until it is empty or the interrupt fired. `idle()` returns at the first job
     /// that throws and leaves the later jobs (facts file, section 13.1, J9), so it is called again; the first job
     /// error is kept. After an interrupt no more JS runs: a job of the queue could run thousands of steps before its
@@ -609,7 +640,12 @@ impl Unit {
                         return Some(CallEnd::LoadFailed("the runtime has no entry function".to_string()));
                     };
                     let (kind, index) = target.parts();
-                    let called = entry.restore(&ctx).and_then(|entry| entry.call::<_, Promise>((kind, index, input)));
+                    // A context that was parsed before the turn goes in place of its text.
+                    let parsed = self.state.take_parsed(call);
+                    let called = entry.restore(&ctx).and_then(|entry| match parsed {
+                        Some(value) => entry.call::<_, Promise>((kind, index, value.restore(&ctx)?)),
+                        None => entry.call::<_, Promise>((kind, index, input)),
+                    });
                     match called {
                         Ok(promise) => {
                             self.state.set_promise(call, Persistent::save(&ctx, promise));
@@ -1423,6 +1459,12 @@ impl Engine {
         // ends too.
         let counted = !shared || self.calls.get(&top).is_some_and(|call| call.begun.cpu.is_some());
         let timer = self.start.timer.clone();
+        // Before the clocks of the turn are read: the parse is no CPU time of the call. Its wall time counts.
+        if let Some(unit) = self.unit_of(id)
+            && let Some(end) = unit.parse_changes(id, &action, (&self.control, deadline), &*timer).await
+        {
+            return self.finish(id, end).await;
+        }
         let (turn_wall, turn_cpu) = (timer.now(), timer.thread_cpu());
         // The turn limit of a shared thread counts the CPU time of the turn, with a wall backstop of three turn limits
         // from the start of the turn (ruling 17 of g88).
