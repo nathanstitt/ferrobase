@@ -7,6 +7,7 @@ mod audit_log;
 mod audit_registry;
 mod auth_delete;
 mod auth_events;
+mod build_hook;
 mod call_limits;
 mod capabilities;
 mod channels;

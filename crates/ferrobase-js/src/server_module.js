@@ -456,6 +456,11 @@ function offboardOf(P) {
 function hooksOf(P) {
     return ObjectFreeze({
         offboard: offboardOf(P),
+        // The build hook of the package: it has no collection and no operation. The server calls it one time at the first
+        // start of a new build, in one transaction with full authority. Rust refuses a second one (`build_twice`).
+        build(run) {
+            register(P, 'build', 'hooks.build', null, null, null, null, run)
+        },
         guard(collection, operation, run) {
             register(P, 'guard', 'hooks.guard', collection, operation, null, null, run)
         },
@@ -2876,6 +2881,7 @@ async function runCall(kind, index, input) {
     if (kind === 'listener') return runListener(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
     if (kind === 'offboard') return runOffboard(entry, context)
+    if (kind === 'build') return runBuild(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
@@ -2901,6 +2907,21 @@ function deepFreeze(value) {
     const keys = ReflectOwnKeys(value)
     for (let i = 0; i < keys.length; i++) deepFreeze(value[keys[i]])
     return ObjectFreeze(value)
+}
+
+/**
+ * A build hook (`hooks.build`): `run(ctx)` with `ctx = { db, buildId, previousBuildId, package }`, inside one
+ * `db.transaction` of the global `db` (full authority). `build.done` then writes the done-mark in that transaction, so
+ * the mark and the work of the hook commit together, or neither does.
+ */
+async function runBuild(entry, context) {
+    const P = entry.P
+    await P.db.transaction(async (tx) => {
+        defineValue(context, 'db', tx)
+        await entry.run(ObjectFreeze(context))
+        await askIn(P, { __proto__: null, op: 'build.done', name: 'build.done', view: 'tx', as: null })
+    })
+    return { __proto__: null, result: 'null', record: null }
 }
 
 /**

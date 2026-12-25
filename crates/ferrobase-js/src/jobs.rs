@@ -1376,7 +1376,7 @@ fn stack_of(failure: &CallError) -> &str {
 
 /// The stored error of a failed attempt (spec 11.4) without the stack: the message of a throw; `out_of_memory`;
 /// `runtime_recreated: <reason>`; `runtime_thread_abandoned`; else the outcome and the reason.
-fn error_text(failure: &CallError) -> String {
+pub(crate) fn error_text(failure: &CallError) -> String {
     match failure {
         CallError::Thrown { message, .. } => message.clone(),
         CallError::OutOfMemory => "out_of_memory".to_string(),

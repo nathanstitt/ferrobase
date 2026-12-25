@@ -12,6 +12,7 @@ pub mod audit_read;
 mod authority;
 pub mod authorizer;
 mod build_identity;
+mod build_runs;
 mod capture;
 pub mod connection;
 mod cron;

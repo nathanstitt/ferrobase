@@ -1129,6 +1129,10 @@ pub(crate) fn finish_backend(
         if std::env::var_os("FERROBASE_TEST_REFUSE_JOB_ENDS").is_some() {
             database.refuse_job_ends_for_tests(true);
         }
+        // The build hooks of a new build (G67), with the services attached and before any socket, job or schedule of this
+        // start. The job rows and the `after` rows that they commit wait for the runners below. A failed hook does not stop
+        // the start.
+        run_build_hooks_in_place(&pool);
         // The after runner beside the job runner (ruling 8 of g88): the places, the backlog level and the kind of the pool,
         // the attempts and the delays of the jobs.
         let after = jobs.for_after_of(pool.settings());
@@ -1186,6 +1190,25 @@ pub(crate) fn finish_backend(
                 Err(stop) => Err(StartFailure::NotStopped(Box::new(failure), stop)),
             }
         }
+    }
+}
+
+/// [`Pool::run_build_hooks`] from synchronous code on a thread of the runtime (the end of a start, the install of a
+/// reload). `block_in_place` hands the queue of a worker to another worker meanwhile. A current-thread runtime has no
+/// other worker, so nothing could drive the calls: it is logged, and no mark is written. Each command of the binary has
+/// a multi-thread runtime.
+pub(crate) fn run_build_hooks_in_place(pool: &Arc<Pool>) {
+    if pool.registrations().builds.is_empty() {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(pool.run_build_hooks()));
+        }
+        _ => tracing::error!(
+            event = "build_hook_failed",
+            "build_hook_failed: the build hooks cannot run on this runtime; they run at the next start"
+        ),
     }
 }
 

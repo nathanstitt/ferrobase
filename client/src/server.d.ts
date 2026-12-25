@@ -715,10 +715,31 @@ declare module 'ferrobase:server' {
         readonly dryRun: boolean
     }
 
+    /** The context of a build hook (`hooks.build`). */
+    export interface BuildContext {
+        /** The transaction of the hook, with full authority and no user. */
+        readonly db: Tx
+        /** The `buildId` of the build that runs, as `build.json` holds it (`dev` for `ferrobase dev`). */
+        readonly buildId: string
+        /** The `buildId` at which the hook of this package last ran to its end; `null` when it never did. */
+        readonly previousBuildId: string | null
+        /** The name of the package of the hook. */
+        readonly package: string
+    }
+
     type Run<C> = (context: C) => void | Promise<void>
 
     /** The registration of hooks. It works only while the entry module loads. The collection alone gives `A`. */
     export const hooks: {
+        /**
+         * The build hook of the package: it runs one time at the first start of a new build (`buildId`), and after a
+         * `SIGHUP` reload or a package operation that gives a new build. It runs in one transaction with full authority:
+         * its writes and its done-mark commit together. A hook that fails (a throw, a limit) leaves nothing, does not stop
+         * the server, and runs again at the next start. A package has at most one (a second is the load error
+         * `build_twice`). The limits are `--call-limit-ms` and `--transaction-limit-ms`, and the calls that wait on a peer
+         * (`fetch`, `mail`) throw: enqueue a job for slow work.
+         */
+        build(run: Run<BuildContext>): void
         guard<A extends Address>(collection: A, operation: 'create', run: Run<GuardCreateContext<NoInfer<A>>>): void
         guard<A extends Address>(collection: A, operation: 'update', run: Run<GuardUpdateContext<NoInfer<A>>>): void
         guard<A extends Address>(collection: A, operation: 'delete', run: Run<GuardDeleteContext<NoInfer<A>>>): void

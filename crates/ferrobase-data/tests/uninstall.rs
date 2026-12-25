@@ -143,6 +143,7 @@ fn fill(conn: &Connection) -> rusqlite::Result<()> {
     for package in ["extra", "extras", "demo"] {
         conn.execute("INSERT INTO _kv (package, key, value, updated_at) VALUES (?1, 'k', 'v', 0)", params![package])?;
         conn.execute("INSERT INTO _kv_limits (package, key, count, window_end) VALUES (?1, 'k', 1, 0)", params![package])?;
+        conn.execute("INSERT INTO _package_builds(package, build_id, done_at) VALUES (?1, 'b', 0)", params![package])?;
         conn.execute(
             "INSERT INTO _cron (package, name, spec, job, payload, next_at, updated_at) VALUES (?1, 'c', '* * * * *', 'j', '{}', 0, 0)",
             params![package],
@@ -211,6 +212,7 @@ fn file_fields() -> Vec<(CollectionName, String)> {
 fn demo_dump(conn: &Connection) -> Vec<String> {
     const QUERIES: &[&str] = &[
         "SELECT * FROM _kv WHERE package = 'demo' ORDER BY key",
+        "SELECT * FROM _package_builds WHERE package = 'demo'",
         "SELECT * FROM _cron WHERE package = 'demo' ORDER BY name",
         "SELECT * FROM _route_codes WHERE package = 'demo' ORDER BY id",
         "SELECT * FROM _jobs WHERE package = 'demo' ORDER BY id",
@@ -299,7 +301,20 @@ fn owned_lists_each_object_and_count() {
     let mut expected = names.triggers.to_vec();
     expected.sort();
     assert_eq!(triggers, expected, "the FTS triggers");
-    for table in ["_kv", "_kv_limits", "_cron", "_route_codes", "_jobs", "_tombstones", "_seeded", "_secrets", "_packages", "_file_refs"] {
+    let tables = [
+        "_kv",
+        "_kv_limits",
+        "_cron",
+        "_route_codes",
+        "_jobs",
+        "_package_builds",
+        "_tombstones",
+        "_seeded",
+        "_secrets",
+        "_packages",
+        "_file_refs",
+    ];
+    for table in tables {
         assert!(owned.core_rows.get(table).is_some_and(|rows| *rows > 0), "{table}: {:?}", owned.core_rows);
     }
     assert_eq!(owned.core_rows["_jobs"], 5, "a job in each state, and an after row");
@@ -336,6 +351,7 @@ fn uninstall_removes_only_the_core_rows_of_the_package() {
                 "SELECT count(*) FROM _cron WHERE package = 'extra'",
                 "SELECT count(*) FROM _route_codes WHERE package = 'extra'",
                 "SELECT count(*) FROM _jobs WHERE package = 'extra'",
+                "SELECT count(*) FROM _package_builds WHERE package = 'extra'",
                 "SELECT count(*) FROM _tombstones WHERE collection = 'extra/items'",
                 "SELECT count(*) FROM _seeded WHERE package = 'extra' OR collection = 'extra/items'",
                 "SELECT count(*) FROM _secrets WHERE key = 'pkg.extra.apiKey'",

@@ -466,6 +466,8 @@ impl Target for ServeTarget {
         hub.set_generation(current.schema_version.clone(), client_build_id);
         hub.close_stale();
         self.record_app_rows(app.as_deref());
+        // The build hooks of the new build (G67), after the swap: a request of the new build can come before they end.
+        crate::backend::run_build_hooks_in_place(&current.pool);
         Ok(())
     }
 }

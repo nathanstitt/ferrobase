@@ -77,6 +77,9 @@ pub enum RegistrationKind {
     /// The seed of a package, which the entry of the build registers with the hidden function `__registerSeed` (plan 4d).
     /// Only `Pool::run_seed` calls it.
     Seed,
+    /// `hooks.build`: the build hook of a package. It has no collection and no operation; at most one for each package.
+    /// Only `Pool::run_build_hooks` calls it.
+    Build,
     /// `registries.provide` (part 3c-1): `name` is the registry; a data entry has the JSON text of its value in `payload`
     /// and the fault that the JS half found in `spec`; a function entry has `function` true.
     Registry,
@@ -105,6 +108,7 @@ impl RegistrationKind {
             "route" => Some(RegistrationKind::Route),
             "migrationStep" => Some(RegistrationKind::MigrationStep),
             "seed" => Some(RegistrationKind::Seed),
+            "build" => Some(RegistrationKind::Build),
             "guard" => Some(RegistrationKind::Guard),
             "before" => Some(RegistrationKind::Before),
             "beforeCommit" => Some(RegistrationKind::BeforeCommit),
@@ -139,6 +143,7 @@ impl RegistrationKind {
             RegistrationKind::Route => "routes",
             RegistrationKind::MigrationStep => "migration step",
             RegistrationKind::Seed => "seed",
+            RegistrationKind::Build => "hooks.build",
             RegistrationKind::Registry => "registries.provide",
             RegistrationKind::Rpc => "rpc.define",
             RegistrationKind::Channel | RegistrationKind::ChannelRule => "channels.define",
@@ -301,6 +306,8 @@ pub struct Registrations {
     pub migration_steps: BTreeMap<String, (usize, Option<usize>)>,
     /// The index of the seed of each package that has one.
     pub seeds: BTreeMap<PackageName, usize>,
+    /// The index of the build hook of each package that has one.
+    pub builds: BTreeMap<PackageName, usize>,
     /// The entries of each registry, in the order of the calls.
     pub registries: BTreeMap<String, Vec<RegistryEntry>>,
     /// The functions of `rpc.define`, by `<package>.<name>`.
@@ -434,6 +441,7 @@ impl Registrations {
             cron: BTreeMap::new(),
             migration_steps: BTreeMap::new(),
             seeds: BTreeMap::new(),
+            builds: BTreeMap::new(),
             registries: BTreeMap::new(),
             functions: BTreeMap::new(),
             channels: BTreeMap::new(),
@@ -666,6 +674,15 @@ impl Registrations {
                     return Err(refuse_with(
                         "seed_twice",
                         format!("the package {} registers its seed twice", registration.package),
+                        &registration.position,
+                    ));
+                }
+            }
+            (RegistrationKind::Build, _, _, _) => {
+                if self.builds.insert(registration.package.clone(), index).is_some() {
+                    return Err(refuse_with(
+                        "build_twice",
+                        format!("the package {} calls hooks.build twice", registration.package),
                         &registration.position,
                     ));
                 }
@@ -983,6 +1000,12 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
     if raw.kind == RegistrationKind::Seed {
         if !raw.function {
             return Err(refuse(format!("{function}: the seed is not a function"), &checked.position));
+        }
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Build {
+        if !raw.function {
+            return Err(refuse(format!("{function}: the build hook is not a function"), &checked.position));
         }
         return Ok(checked);
     }

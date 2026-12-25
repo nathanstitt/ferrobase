@@ -90,7 +90,8 @@ fn check_owned(
 
 /// The core tables that hold rows by the name of the package: the table, the count and the delete. `_packages` has its
 /// own delete, [`crate::packages::remove_on`].
-const BY_PACKAGE: [(&str, &str, &str); 5] = [
+const BY_PACKAGE: [(&str, &str, &str); 6] = [
+    ("_package_builds", "SELECT count(*) FROM _package_builds WHERE package = ?1", "DELETE FROM _package_builds WHERE package = ?1"),
     ("_kv", "SELECT count(*) FROM _kv WHERE package = ?1", "DELETE FROM _kv WHERE package = ?1"),
     ("_kv_limits", "SELECT count(*) FROM _kv_limits WHERE package = ?1", "DELETE FROM _kv_limits WHERE package = ?1"),
     ("_cron", "SELECT count(*) FROM _cron WHERE package = ?1", "DELETE FROM _cron WHERE package = ?1"),

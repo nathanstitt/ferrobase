@@ -867,6 +867,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Route => "route",
         RegistrationKind::MigrationStep => "migrationStep",
         RegistrationKind::Seed => "seed",
+        RegistrationKind::Build => "build",
         RegistrationKind::Registry => "registry",
         RegistrationKind::Rpc => "rpc",
         RegistrationKind::Channel => "channel",

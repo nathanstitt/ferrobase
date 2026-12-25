@@ -382,6 +382,22 @@ async fn an_install_on_a_running_server_serves_the_new_collection() {
     assert_eq!(get(&serving.url("/api/extra/hello")), (200, b"extra 1.0.0".to_vec()));
 }
 
+/// G67: an install and an upgrade on a running server run the build hook of a package of the new build, after the swap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_operation_runs_the_hook_of_the_new_build() {
+    let fixture = Arc::new(Fixture::new());
+    let code = fixture.root.path().join("extra-1.0.0/server/index.ts");
+    let hooked = std::fs::read_to_string(&code).unwrap().replace("import { routes }", "import { hooks, routes }")
+        + "hooks.build(async ({ db, previousBuildId }) => { await db.create('extra/items', { title: previousBuildId ?? 'first' }) })\n";
+    std::fs::write(&code, hooked).unwrap();
+    let mut serving = fixture.serve(&[], &[]);
+    fixture.op_async(&["install", &fixture.spec("extra-1.0.0")]).await.done();
+    serving.wait_line(|line| line.contains("ferrobase.build_hook"));
+    let conn = database(fixture.data());
+    assert_eq!(strings(&conn, "SELECT title FROM extra_items", []), [["first"]]);
+    assert_eq!(strings(&conn, "SELECT package FROM _package_builds", []), [["extra"]]);
+}
+
 /// S2 (ruling 43): a write that waits behind the hold of the writer commits against the new schema, after the swap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_held_by_the_hold_commits_against_the_new_schema() {

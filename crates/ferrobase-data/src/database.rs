@@ -2120,6 +2120,9 @@ pub(crate) struct Batch {
     /// The marks of the record of seeding that the transaction wrote (`seed.mark`): it commits when it is above 0, as for a
     /// KV write, because a put that changes no field still sets the run of its row.
     pub(crate) seeded_written: usize,
+    /// The done-marks of build hooks that the transaction wrote (`TxRequest::BuildDone`): it commits when it is above 0,
+    /// also when the hook changed no row.
+    pub(crate) build_marks: usize,
     /// The events of packages that the commit writes as audit rows (`crate::audit::write_rows`): the transaction commits
     /// when it has one, also with no other change. At most [`crate::audit::MAX_AUDIT_EVENTS`].
     pub(crate) events: Vec<crate::audit::AuditEvent>,
@@ -2136,6 +2139,7 @@ impl Batch {
             jobs_added: 0,
             kv_written: 0,
             seeded_written: 0,
+            build_marks: 0,
             events: Vec::new(),
         }
     }
@@ -4736,6 +4740,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     conn.execute_batch(crate::package_lock::PACKAGE_LOCK_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::package_ops::PACKAGE_OPS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::seeded::SEEDED_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::build_runs::PACKAGE_BUILDS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(DEPARTURES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(HORIZONS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -7704,6 +7709,14 @@ impl Database {
     /// `QueryError` of SQLite.
     pub fn stale_seeded(&self, package: &str, env: &str, run: i64) -> Result<Vec<crate::seeded::SeededRow>, QueryError> {
         self.with_reader(|conn| crate::seeded::stale_on(conn, package, env, run).map_err(storage))
+    }
+
+    /// The build id of the done-mark of the build hook of `package`; `None` when the hook has not run to its end.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn build_done(&self, package: &str) -> Result<Option<String>, QueryError> {
+        self.with_reader(|conn| crate::build_runs::done_on(conn, package).map_err(storage))
     }
 
     /// The (package, env) pairs that have the row `id` of `collection` in `_seeded`.

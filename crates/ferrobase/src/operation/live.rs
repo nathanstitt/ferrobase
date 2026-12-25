@@ -1348,6 +1348,10 @@ impl Operations {
             std::panic::panic_any("the task of the operation panicked after the commit (test fault)");
         }
 
+        // The build hooks of the new build (G67), after the swap: a request of the new build can come before they end. A
+        // failed hook does not change the result of the operation.
+        pool.run_build_hooks().await;
+
         // Step 7: the end of the release (the hold made it), then the drain of the old pool (ruling 30). A stop cuts the
         // drain (ruling 51); it cannot skip the release, which the hold ran.
         let releases = std::mem::take(&mut *releases.lock().unwrap_or_else(PoisonError::into_inner));

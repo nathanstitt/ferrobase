@@ -622,6 +622,15 @@ pub enum TxRequest {
         /// The number of the run in `_seed_runs`.
         run: i64,
     },
+    /// The end of a build hook (`hooks.build`): sets the done-mark of `package` at `build_id` in the open transaction, so
+    /// the mark and the work of the hook commit together. The answer is [`TxReply::Done`]. A guard gets
+    /// `unavailable_here`; only the call of a build hook makes it.
+    BuildDone {
+        /// The package of the hook.
+        package: PackageName,
+        /// The build whose hook ran.
+        build_id: String,
+    },
     /// `tx.audit.event` (design `docs/specs/2026-12-22-audit-core-design.md`, section 12): the event joins the commit of
     /// the explicit transaction, and its row is written with that commit, or not at all. The answer is [`TxReply::Done`];
     /// a bad collection and more events than one commit holds get `audit_event`, and the transaction goes on. A hook and a

@@ -1801,7 +1801,7 @@ The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `i
 
 ### Uninstall
 
-An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_kv_limits` (the counters of `kv.limit`), `_cron`, `_jobs`, `_route_codes`, `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
+An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_kv_limits` (the counters of `kv.limit`), `_cron`, `_jobs`, `_route_codes`, `_package_builds` (the done-mark of the build hook), `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
 
 An uninstall needs a `down` section in each applied file (`uninstall_needs_down`). A package that has none cannot be uninstalled: restore a backup, or fix the database by hand outside Ferrobase.
 
@@ -6306,6 +6306,26 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 - **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under the call limits (`--call-limit-ms` of CPU time and `--call-wall-limit-ms` of wall time), as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
 - **`channels.publish`** returns when the message is in the queues of the connections. `from` is `null`. It throws `unknown_channel`, `channel_name_package` (a channel of another package), `invalid_channel_key` (a key that a `chsub` cannot have; a channel with a row rule needs a row id) and `message_too_large` (over the `maxBytes` of the channel). It works in an `after` hook, a job, a route, a function and a channel rule. At the load, in a guard, in a `before` or a `beforeCommit` hook, in a data step and in a seed it throws `unavailable_here`: a guard, a `before` or a `beforeCommit` hook and a data step run inside a write that can roll back.
 - **In a transaction.** Inside `db.transaction`, a publish waits for the commit and is dropped on a rollback. This holds only for a publish that the callback awaits: a publish that runs after the callback ended (a promise that the callback did not await) goes out at once. One transaction holds at most `channels.queueMessages` publishes (256 by default). One more throws `rate_limited`; the publishes that the transaction holds still go out at its commit.
+
+### The build hook
+
+`hooks.build(handler)` registers work that a package does one time for each new build, for example a change of its stored data that a new version of its code needs. A package has at most one: a second is the load error `build_twice`.
+
+```ts
+import { hooks } from 'ferrobase:server'
+
+hooks.build(async ({ db, buildId, previousBuildId, package: name }) => {
+    // `db` is one transaction with full authority.
+    await db.create('notes/log', { text: `${name}: ${previousBuildId ?? 'none'} -> ${buildId}` })
+})
+```
+
+The server runs the hook of each package, in the load order of the packages, when the done-mark of the package is not the `buildId` of the build that runs (see "What `build.json` holds"). A new package, a restore of an older database and a change to an older build run it too. `ferrobase dev` has the `buildId` `dev` for every change of the code. Thus `dev` runs a hook one time for each data directory.
+
+- **When.** At a start, the hooks run before the server binds its socket and before jobs and cron start. A `SIGHUP` reload and a package operation on a running server run them right after the new build takes over. A request of the new build can come before a hook ends. A route that needs the work of the hook must check for it.
+- **The transaction.** `db` is one transaction with full authority and no user. The writes of the hook and the done-mark commit together. A write runs its hooks, and a `jobs.enqueue` waits for the commit.
+- **The limits.** The call has the limits of a job run (`--call-limit-ms`, `--call-wall-limit-ms`) and its transaction has `--transaction-limit-ms`. The hook runs inside a transaction, so `fetch`, `mail` and the other calls that wait on a peer throw. Enqueue a job for slow work.
+- **A failure.** A throw, a limit or a stop of the server leaves no write and no done-mark. The server logs the `error` event `build_hook_failed` and serves. The hook runs again at the next start, reload or operation. The result of an operation does not change. Each run has the span `ferrobase.build_hook` with `package`, `build_id`, `previous_build_id`, `duration_us`, `outcome` and `reason`.
 
 ### The four hook kinds
 

@@ -148,6 +148,9 @@ pub(crate) struct Outside {
     /// The environment and the run of the call when it is a seed (`TopTarget::Seed`); `None` for each other call. The seed
     /// requests of `ctx.put` take them from here, never from the text of the request.
     pub(crate) seed: Option<crate::seed::SeedRunInfo>,
+    /// The package and the build id of the call when it is a build hook (`TopTarget::Build`); `None` for each other call.
+    /// `build.done` takes them from here, never from the text of the request.
+    pub(crate) build: Option<(PackageName, String)>,
     /// The commit sequence of a call of `rpc.define`: each commit of the call records its sequence here. `None` for each
     /// other call.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
@@ -214,6 +217,8 @@ enum Request {
         /// The id of the row.
         id: RowId,
     },
+    /// `build.done`: the done-mark of a build hook, in its open transaction. Only the call of a build hook is served.
+    BuildDone,
     /// `db.auditLog(query)`: a page of the audit log, on a reader. Full authority reads each row; a user reads as the
     /// reader that the users row of that user gives, read in the read transaction of the page (`crate::audit_log`).
     AuditLog {
@@ -762,6 +767,8 @@ fn parse(
             collection: collection_of(&message, &name)?,
             id: RowId::from(text_of(&message, "id", &name)?),
         },
+        // The end of the callback of a build hook: no field but the view.
+        "build.done" => Request::BuildDone,
         // `channels.publish`: the JS half sends the data as JSON text; Rust checks the channel, the key and the size
         // again (`serve_publish`).
         "publish" => Request::Publish {
@@ -1453,6 +1460,7 @@ pub(crate) fn hook_request(
             refuse(unavailable(name, "a guard, a hook or a data step reads no secret: secrets.get works in a route, a job or an after run"))
         }
         (_, _, Request::Seed { .. }) => refuse(unavailable(name, "only the transaction of a seed can send a seed request")),
+        (_, _, Request::BuildDone) => refuse(unavailable(name, ONLY_A_BUILD_HOOK)),
         (_, _, Request::AuditLog { .. }) => refuse(unavailable(
             name,
             "a guard, a hook or a data step does not read the audit log: read it in a route, a job or an after run",
@@ -1615,6 +1623,7 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
             return Answer::Reply(serve_seed(outside, &name, view, in_transaction, (mark, collection, id)).await);
         }
         Request::Publish { channel, data } => return Answer::Reply(serve_publish(scope, outside, &name, &channel, data)),
+        Request::BuildDone => return Answer::Reply(serve_build_done(outside, &name, view, in_transaction).await),
         Request::AuditLog { authority, query } => {
             return Answer::Text(serve_audit_log(outside, &name, in_transaction.is_some(), authority, query).await);
         }
@@ -1642,6 +1651,7 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         (_, _, Request::PackageSecret { .. }) => TxReply::Failed(invalid(&name, "a request of a secret was not served first")),
         (_, _, Request::Seed { .. }) => TxReply::Failed(invalid(&name, "a seed request was not served first")),
         (_, _, Request::Publish { .. }) => TxReply::Failed(invalid(&name, "a publish request was not served first")),
+        (_, _, Request::BuildDone) => TxReply::Failed(invalid(&name, "the end of a build hook was not served first")),
         (_, _, Request::AuditLog { .. }) => TxReply::Failed(invalid(&name, "a read of the audit log was not served first")),
         (_, _, Request::Read(_)) => TxReply::Failed(invalid(&name, "a read request was not served first")),
         (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
@@ -1811,6 +1821,21 @@ async fn serve_read(reads: &mut UserReads, outside: &Outside, name: &str, view: 
             Ok(json!({ "done": true }))
         }
     }
+}
+
+/// The refusal of `build.done` from a call that is not the build hook of its package.
+const ONLY_A_BUILD_HOOK: &str = "only a build hook can end a build hook, in its own transaction";
+
+/// `build.done`: the done-mark of a build hook, on its open transaction, for the package and the build of the call. Any
+/// other call, another package, and a request outside the transaction get `unavailable_here`.
+async fn serve_build_done(outside: &Outside, name: &str, view: View, in_transaction: Option<Arc<TxHandle>>) -> TxReply {
+    let (Some((package, build_id)), Some(tx), View::Transaction) = (&outside.build, in_transaction, view) else {
+        return TxReply::Failed(unavailable(name, ONLY_A_BUILD_HOOK));
+    };
+    if *package != outside.package {
+        return TxReply::Failed(unavailable(name, ONLY_A_BUILD_HOOK));
+    }
+    on_handle(tx, TxRequest::BuildDone { package: package.clone(), build_id: build_id.clone() }, outside).await
 }
 
 /// `seed.owned` and `seed.mark` of `ctx.put` (plan 4d, ruling 26): served on the open transaction of a seed call, for the
@@ -2139,6 +2164,8 @@ async fn outside_request(
         TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
             Err(unavailable("db", "the seed requests work only in the transaction of ctx.put"))
         }
+        // As the seed requests: `parse` makes it only as `Request::BuildDone`.
+        TxRequest::BuildDone { .. } => Err(unavailable("db", ONLY_A_BUILD_HOOK)),
     };
     answer.unwrap_or_else(TxReply::Failed)
 }

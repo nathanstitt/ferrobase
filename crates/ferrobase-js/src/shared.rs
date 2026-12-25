@@ -139,6 +139,15 @@ pub enum TopTarget {
         /// The environment and the run number.
         run: crate::seed::SeedRunInfo,
     },
+    /// The build hook of a package (`hooks.build`): each attempt finds it in the table of its own place's generation, or
+    /// fails with `CallError::UnknownJob("build <package>")`. `build.done` takes the package and the build id from here,
+    /// never from the JS text.
+    Build {
+        /// The package whose hook runs.
+        package: PackageName,
+        /// The build whose hook runs.
+        build_id: String,
+    },
 }
 
 /// One top-level call for a shared thread.
@@ -1623,6 +1632,11 @@ impl Place {
                 Some(index) => CallTarget::Seed { index: *index },
                 None => return Attempt::Ended(Err(CallError::UnknownJob(format!("seed {package}")))),
             },
+            // The build hook of the package in the table of this place's generation.
+            TopTarget::Build { package, .. } => match self.generation.registrations.builds.get(package) {
+                Some(index) => CallTarget::Build { index: *index },
+                None => return Attempt::Ended(Err(CallError::UnknownJob(format!("build {package}")))),
+            },
         };
         // The package of the call is the package of the registration of its target: a request of a global (the shared
         // natives) has no package of its own, and Rust serves it for this one.
@@ -2020,6 +2034,10 @@ impl Place {
             TopTarget::Seed { run, .. } => Some(run.clone()),
             _ => None,
         };
+        let build = match &call.target {
+            TopTarget::Build { package, build_id } => Some((package.clone(), build_id.clone())),
+            _ => None,
+        };
         let seq = call.seq.clone();
         // The memory for which the place was given: the one of the runtime of the call.
         let memory_bytes = self.memory.unwrap_or_else(|| pool.call_memory_bytes());
@@ -2036,6 +2054,7 @@ impl Place {
             grants,
             registrations,
             seed,
+            build,
             seq,
             memory_bytes,
         };

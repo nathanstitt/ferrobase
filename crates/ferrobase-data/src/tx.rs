@@ -92,6 +92,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
                 Some(unavailable("a guard cannot read or change the record of seeding"))
             }
+            TxRequest::BuildDone { .. } => Some(unavailable("a guard cannot write the mark of a build hook")),
             // Raw SQL needs full authority (spec section 6.5); a guard's handle is the caller's view.
             TxRequest::Sql { .. } => Some(unavailable("a guard cannot run raw SQL: its database handle is the caller's view")),
             TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } | TxRequest::Aggregate { authority, .. }
@@ -154,6 +155,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Kv(op) => self.kv(&op),
             TxRequest::SeedOwned { package, env, collection, id } => self.seed_owned(&package, &env, &collection, &id),
             TxRequest::SeedMark { package, env, collection, id, run } => self.seed_mark(&package, &env, &collection, &id, run),
+            TxRequest::BuildDone { package, build_id } => self.build_done(&package, &build_id),
             TxRequest::AuditEvent(event) => self.event(event),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
@@ -311,6 +313,18 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         match crate::seeded::mark_on(self.w.conn, package.as_str(), env, &collection.to_string(), id.as_str(), run) {
             Ok(()) => {
                 self.w.batch.seeded_written += 1;
+                TxReply::Done
+            }
+            Err(error) => self.fail(write_storage(error)),
+        }
+    }
+
+    /// `BuildDone`: sets the done-mark of the build hook of `package` in the transaction. It counts in `Batch::build_marks`,
+    /// so the transaction commits for it also when the hook changed no row.
+    fn build_done(&mut self, package: &PackageName, build_id: &str) -> TxReply {
+        match crate::build_runs::mark_on(self.w.conn, package.as_str(), build_id, self.w.clock.now_ms()) {
+            Ok(()) => {
+                self.w.batch.build_marks += 1;
                 TxReply::Done
             }
             Err(error) => self.fail(write_storage(error)),
@@ -620,9 +634,10 @@ pub(crate) fn serve_transaction(
         // enqueue is a change (plan 2, E10): a transaction that only enqueued commits.
         (Stop::Commit(reply, _, keyed), None) if !crate::jobs::commits(feed, &batch) => {
             // The mark of a seeded row is no change of a record: it commits with no stamp and no new number, so a put of the
-            // values that a row has gives no client a change (plan 4d, review 1 of Task 5).
-            let marked = if batch.seeded_written > 0 {
-                tx.commit().map_err(|error| write_storage(format!("the commit of a seed mark failed: {error}")))
+            // values that a row has gives no client a change (plan 4d, review 1 of Task 5). The done-mark of a build hook is
+            // the same.
+            let marked = if batch.seeded_written > 0 || batch.build_marks > 0 {
+                tx.commit().map_err(|error| write_storage(format!("the commit of a mark failed: {error}")))
             } else {
                 roll_back(tx, origin);
                 Ok(())
