@@ -119,6 +119,18 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
     }
 }
 
+/// The id of the job with the name and the key of `job` that waits or runs. The index of `_jobs` dedupes `waiting` rows
+/// only (`Database::enqueue_job_if_idle`).
+pub(crate) fn active_on(conn: &Connection, job: &NewJob) -> Result<Option<String>, DbError> {
+    conn.query_row(
+        "SELECT id FROM _jobs WHERE package = ?1 AND name = ?2 AND key = ?3 AND state IN ('waiting', 'running') LIMIT 1",
+        params![job.package, job.name, job.key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| storage(&error))
+}
+
 /// The most bytes of the stored error of a job: 8 KiB (spec 11.1).
 pub const MAX_JOB_ERROR: usize = 8 * 1024;
 
@@ -131,6 +143,8 @@ pub struct ClaimedJob {
     pub package: String,
     /// The name of the job.
     pub name: String,
+    /// The key of the enqueue, when it had one.
+    pub key: Option<String>,
     /// The payload as JSON text.
     pub payload: String,
     /// The runs that started, this one included.
@@ -192,7 +206,7 @@ pub(crate) enum JobAnswer {
 /// The claim of spec 11.3, a constant: the due waiting job with the lowest `run_at`, then id.
 const CLAIM: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
      WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
-     RETURNING id, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user";
+     RETURNING id, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, key";
 
 /// The mark of a claimed row: its three columns, all set or none (the table's `CHECK`).
 fn mark_of(session: Option<String>, actor: Option<String>, user: Option<String>) -> Option<CommitMark> {
@@ -224,6 +238,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                         attempts: row.get(4)?,
                         origin: row.get(5)?,
                         mark: mark_of(row.get(6)?, row.get(7)?, row.get(8)?),
+                        key: row.get(9)?,
                     })
                 })
                 .optional()

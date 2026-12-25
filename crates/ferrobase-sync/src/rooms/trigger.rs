@@ -1,0 +1,234 @@
+//! The after-append trigger (spec 2d section 15.3; plan 2d-3 Task 16; rulings 18 and 19). After an append to a document
+//! whose field has a trigger (`ServerCode::yjs_triggers`), a timer of its delay on the rooms' clock starts; a later
+//! append starts it again. When it ends, and at park, the Yjs writer task enqueues the job of the trigger, unless a job
+//! of the document waits or runs; then the end of that job ([`Rooms::trigger_ran`]) enqueues the next one. The job marks
+//! the document (`notified_seq`), so a document above its mark is enqueued again at each start: at least once.
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use ferrobase_data::{
+    Database, NewJob, Origin, ServerCode,
+    yjs::{DocTarget, DocumentId, StoreError, YjsTrigger, trigger_job_name},
+};
+use serde_json::json;
+
+use super::{Room, Rooms, locked, timers::Timers};
+use crate::server::blocking;
+
+/// The server code of the hub, which the rooms read weakly: the server code holds a service that holds the rooms.
+pub(crate) type CodeSlot = Weak<RwLock<Arc<dyn ServerCode>>>;
+
+/// The triggers of a hub.
+#[derive(Default)]
+pub(crate) struct Triggers {
+    code: OnceLock<CodeSlot>,
+    timers: Mutex<Timers>,
+    /// The documents that the writer enqueues now.
+    due: Mutex<Vec<DocumentId>>,
+    /// The documents whose enqueue waits for the end of a job.
+    deferred: Mutex<HashSet<DocumentId>>,
+    /// Set by `queue_pending_triggers_at_start`; the writer takes it.
+    scan: AtomicBool,
+}
+
+/// What a pass did.
+enum Pass {
+    /// The job is enqueued, or there is nothing to notify.
+    Done,
+    /// A job of the document waits or runs.
+    Held,
+    /// The store is busy or read-only: the pass runs again after the delay.
+    Again,
+}
+
+/// One pass: the job of `document`, when it has appends that are not notified. `request_id` is of the enqueue: the job
+/// is not of one append.
+fn enqueue(database: &Database, triggers: &[YjsTrigger], document: &DocumentId, request_id: String) -> Result<Pass, StoreError> {
+    let state = database.yjs_text_state(document)?;
+    if state.seq <= state.notified_seq {
+        return Ok(Pass::Done);
+    }
+    let Some(trigger) = trigger_of(triggers, &state.target) else { return Ok(Pass::Done) };
+    let target = &state.target;
+    let payload = json!({
+        "target": {"collection": target.collection.to_string(), "id": target.record.as_str(), "field": target.field},
+        "seq": state.seq,
+        "fromSeq": state.notified_seq,
+    });
+    let job = NewJob {
+        package: trigger.collection.package().map_or_else(String::new, |package| package.as_str().to_string()),
+        name: trigger_job_name(&trigger.collection, &trigger.field),
+        payload: payload.to_string(),
+        key: Some(document.as_str().to_string()),
+        delay_ms: 0,
+    };
+    match database.enqueue_job_if_idle(&Origin::new(request_id, None), job) {
+        Ok(true) => Ok(Pass::Done),
+        Ok(false) => Ok(Pass::Held),
+        Err(error) if matches!(error.code, "server_busy" | "read_only") => Ok(Pass::Again),
+        Err(error) => Err(StoreError::Storage(error.message)),
+    }
+}
+
+fn trigger_of<'a>(triggers: &'a [YjsTrigger], target: &DocTarget) -> Option<&'a YjsTrigger> {
+    triggers.iter().find(|trigger| trigger.collection == target.collection && trigger.field == target.field)
+}
+
+impl Rooms {
+    /// The server code of the hub, for its triggers; set once, when the hub is made.
+    pub(crate) fn attach_code(&self, code: CodeSlot) {
+        let _ = self.triggers.code.set(code);
+    }
+
+    fn triggers_of_code(&self) -> Vec<YjsTrigger> {
+        let Some(slot) = self.triggers.code.get().and_then(Weak::upgrade) else { return Vec::new() };
+        let code = slot.read().unwrap_or_else(PoisonError::into_inner).clone();
+        code.yjs_triggers()
+    }
+
+    /// The delay of the trigger of the field of `target`, when it has one.
+    fn trigger_delay(&self, target: &DocTarget) -> Option<Duration> {
+        let triggers = self.triggers_of_code();
+        trigger_of(&triggers, target).map(|trigger| trigger.delay.unwrap_or(self.limits().append_delay))
+    }
+
+    fn start_trigger(&self, document: &DocumentId, delay: Duration) {
+        Timers::start(&self.triggers.timers, self, document, delay, Rooms::trigger_due);
+        self.notify_changed();
+    }
+
+    /// Starts the trigger timer of the document of `room` again, after an append, when its field has a trigger.
+    pub(crate) fn arm_room_trigger(&self, room: &Arc<Room>) {
+        let Ok(opened) = room.opened() else { return };
+        if let Some(delay) = self.trigger_delay(&opened.target) {
+            self.start_trigger(room.document(), delay);
+        }
+    }
+
+    /// As [`Rooms::arm_room_trigger`] for a document with no loaded room: its target comes from the store.
+    pub(crate) async fn arm_trigger(&self, document: &DocumentId) {
+        if self.triggers_of_code().is_empty() {
+            return;
+        }
+        let Ok(database) = self.database() else { return };
+        let id = document.clone();
+        // A document that is gone has no trigger.
+        let Ok(Ok(state)) = blocking(move || database.yjs_text_state(&id)).await else { return };
+        if let Some(delay) = self.trigger_delay(&state.target) {
+            self.start_trigger(document, delay);
+        }
+    }
+
+    fn trigger_due(&self, document: DocumentId, number: u64) {
+        if locked(&self.triggers.timers).ended(&document, number) {
+            self.queue_trigger(document);
+        }
+    }
+
+    fn queue_trigger(&self, document: DocumentId) {
+        locked(&self.triggers.due).push(document);
+        self.wake.notify_one();
+    }
+
+    /// The documents whose job the writer enqueues now.
+    pub(crate) fn take_triggers(&self) -> Vec<DocumentId> {
+        std::mem::take(&mut *locked(&self.triggers.due))
+    }
+
+    /// True when a trigger timer of `document` ran: a park enqueues its job now.
+    pub(crate) fn stop_trigger(&self, document: &DocumentId) -> bool {
+        locked(&self.triggers.timers).stop(document)
+    }
+
+    /// The job of the trigger of `document` ended: appends during it get one more job. A timer that runs does it at its
+    /// end.
+    pub fn trigger_ran(&self, document: &DocumentId) {
+        if locked(&self.triggers.deferred).remove(document) && !locked(&self.triggers.timers).runs(document) {
+            self.queue_trigger(document.clone());
+        }
+    }
+
+    /// One trigger pass of `document`, on the writer task.
+    pub(crate) async fn fire_trigger(&self, document: DocumentId) {
+        let Ok(database) = self.database() else { return };
+        let (triggers, request_id) = (self.triggers_of_code(), self.new_version_id());
+        // Before the enqueue: a job that ends during it finds the document.
+        locked(&self.triggers.deferred).insert(document.clone());
+        let id = document.clone();
+        let passed = blocking(move || enqueue(&database, &triggers, &id, request_id)).await;
+        if !matches!(passed, Ok(Ok(Pass::Held))) {
+            locked(&self.triggers.deferred).remove(&document);
+        }
+        match passed {
+            // A document that is gone has no job.
+            Ok(Ok(Pass::Done | Pass::Held) | Err(StoreError::UnknownDocument(_))) => {}
+            Ok(Ok(Pass::Again) | Err(StoreError::Busy)) => self.start_trigger(&document, self.limits().append_delay),
+            Ok(Err(error)) => tracing::warn!(
+                parent: None,
+                document = %document.as_str(),
+                code = error.code(),
+                "the job of a trigger was not enqueued; the next append or start tries again"
+            ),
+            Err(_) => tracing::warn!(parent: None, document = %document.as_str(), "a trigger pass failed"),
+        }
+        self.count_trigger_pass();
+    }
+
+    /// Asks the writer to enqueue the job of each document whose appends are not notified.
+    pub(crate) fn queue_pending_triggers_at_start(&self) {
+        if self.triggers_of_code().is_empty() {
+            return;
+        }
+        self.triggers.scan.store(true, Ordering::Release);
+        // With no runtime here, the writer starts at the first open and runs the pass then.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.start_writer();
+        }
+        self.wake.notify_one();
+    }
+
+    /// The start scan, on the writer task, when it was asked for.
+    pub(crate) async fn scan_pending_triggers(&self) {
+        if !self.triggers.scan.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(database) = self.database() else { return };
+        let fields: Vec<_> = self.triggers_of_code().into_iter().map(|trigger| (trigger.collection, trigger.field)).collect();
+        match blocking(move || database.yjs_pending_triggers(&fields)).await {
+            Ok(Ok(pending)) => pending.into_iter().for_each(|(document, ..)| self.queue_trigger(document)),
+            Ok(Err(StoreError::Busy)) => {
+                let at = self.now().saturating_add(self.limits().append_delay);
+                let wait = self.clock().sleep_until(i64::try_from(at.as_millis()).unwrap_or(i64::MAX));
+                let rooms = self.this();
+                ferrobase_spawn::spawn(async move {
+                    wait.await;
+                    if let Some(rooms) = rooms.upgrade() {
+                        rooms.queue_pending_triggers_at_start();
+                    }
+                });
+            }
+            _ => tracing::warn!(code = "storage", "the documents of the triggers were not read; each one runs after its next append"),
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Rooms {
+    /// The time when the trigger timer of `document` ends (ms from the Unix epoch), when one runs.
+    #[must_use]
+    pub fn trigger_deadline(&self, document: &DocumentId) -> Option<i64> {
+        locked(&self.triggers.timers).deadline(document)
+    }
+
+    /// The trigger passes that ended so far.
+    #[must_use]
+    pub fn trigger_passes(&self) -> usize {
+        self.hooks.trigger_passes.load(Ordering::SeqCst)
+    }
+}

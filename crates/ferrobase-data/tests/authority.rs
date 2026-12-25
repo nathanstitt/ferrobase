@@ -540,6 +540,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::wait_for_writer_end", Bound::NoRows),
     // `_jobs` holds no record of a collection: an enqueue is server code's own, with full authority by design.
     ("database::Database::enqueue_job", Bound::NoRows),
+    ("database::Database::enqueue_job_if_idle", Bound::NoRows),
     ("database::Database::job_wake", Bound::NoRows),
     ("database::Database::commit_wake", Bound::NoRows),
     // The commands of the job runner read and write `_jobs` only (plan 2, Task 3).

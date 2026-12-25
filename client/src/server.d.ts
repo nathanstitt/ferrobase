@@ -979,6 +979,16 @@ declare module 'ferrobase:server' {
         readonly field: string
     }
 
+    /**
+     * The payload of a `yjs.onAppend` job: the document, its sequence, and the sequence that the last run with no error
+     * saw.
+     */
+    export interface YjsAppendPayload {
+        readonly target: YjsTarget
+        readonly seq: number
+        readonly fromSeq: number
+    }
+
     /** A kept version of a document. `createdBy` is `null` for a version of server code with full authority. */
     export interface YjsVersion {
         readonly id: string
@@ -1025,6 +1035,17 @@ declare module 'ferrobase:server' {
             readonly share: { readonly collection: string; readonly id: string }
             readonly expiresAt: number
         }): Promise<string>
+        /**
+         * Registers the one after-append trigger of a `yjs` field of this package (`'<collection>.<field>'`), while the
+         * entry module loads. `handler` runs as a job when no append came for `delayMs` (at least 1,000; default
+         * `yjs.appendDelayMs`), and before the document parks. It runs at least one time for each append, one run at a
+         * time for each document, and its own appends do not trigger it again. `ctx.payload` is its first argument.
+         */
+        onAppend(
+            field: string,
+            handler: (payload: YjsAppendPayload, ctx: JobContext<YjsAppendPayload>) => unknown,
+            options?: { readonly delayMs?: number }
+        ): void
     }
 
     /** The database with full authority. */

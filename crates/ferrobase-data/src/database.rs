@@ -3676,8 +3676,10 @@ pub(crate) enum WriterCommand {
         origin: Origin,
         job: crate::jobs::NewJob,
         claim: Option<Arc<WriteClaim>>,
+        /// True: a `running` job of the key stops the insert too (`Database::enqueue_job_if_idle`).
+        unless_running: bool,
         span: crate::TraceContext,
-        reply: Sender<Result<String, DbError>>,
+        reply: Sender<Result<crate::jobs::Enqueued, DbError>>,
     },
     /// A KV write outside a transaction: its own small write transaction on `_kv` only (a counted limit hit: on
     /// `_kv_limits` only), with no sequence number and no `Commit` (ruling 20). `claim` is the claim of the request of a
@@ -3945,15 +3947,19 @@ fn enqueue_alone(
     job: &crate::jobs::NewJob,
     now_ms: i64,
     claim: Option<&WriteClaim>,
-    seed: Option<&SeedSource>,
-    next_job: &AtomicU64,
+    new_id: impl FnOnce() -> String,
+    unless_running: bool,
 ) -> Result<crate::jobs::Enqueued, DbError> {
     if claim.is_some_and(|claim| !claim.begin()) {
         tracing::debug!(request_id = %origin.request_id, "the caller of an enqueue ended before the writer reached it; it does not run");
         return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its enqueue".into())));
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
-    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &crate::jobs::new_job_id(now_ms, seed, next_job))?;
+    // One writer: no claim of a job comes between the check and the insert.
+    if unless_running && let Some(id) = crate::jobs::active_on(&tx, job)? {
+        return Ok(crate::jobs::Enqueued { id, added: false });
+    }
+    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &new_id())?;
     // The commit step: a call that ended (and could not wait) leaves no job; the drop of `tx` rolls it back.
     claim_commit(claim).map_err(|error| DbError::from(&error))?;
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
@@ -4858,10 +4864,11 @@ fn writer_loop(
                 drop(session);
                 let _ = reply.send(answer);
             }
-            WriterCommand::Enqueue { origin, job, claim, span, reply } => {
+            WriterCommand::Enqueue { origin, job, claim, unless_running, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref(), seed.as_deref(), &next_job);
+                let new_id = || crate::jobs::new_job_id(now, seed.as_deref(), &next_job);
+                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref(), new_id, unless_running);
                 if answer.as_ref().is_ok_and(|enqueued| enqueued.added) {
                     tools.wake_jobs(1);
                 }
@@ -4870,7 +4877,7 @@ fn writer_loop(
                     died = true;
                     break;
                 }
-                let _ = reply.send(answer.map(|enqueued| enqueued.id));
+                let _ = reply.send(answer);
             }
             WriterCommand::Kv { op, claim, span, reply } => {
                 let _entered = span.enter();
@@ -6803,8 +6810,29 @@ impl Database {
     /// `invalid_row` for a payload above [`crate::MAX_JOB_PAYLOAD`] bytes; `server_error` when the caller ended first;
     /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
     pub fn enqueue_job(&self, origin: &Origin, job: crate::jobs::NewJob, claim: Option<Arc<WriteClaim>>) -> Result<String, DbError> {
+        self.send_enqueue(origin, job, claim, false).map(|enqueued| enqueued.id)
+    }
+
+    /// As [`Database::enqueue_job`] for a job with a key, but it adds no row when a job of the package, the name and the
+    /// key waits or runs. True when it added the job (spec 15.3: one job at a time for each document).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::enqueue_job`].
+    pub fn enqueue_job_if_idle(&self, origin: &Origin, job: crate::jobs::NewJob) -> Result<bool, DbError> {
+        self.send_enqueue(origin, job, None, true).map(|enqueued| enqueued.added)
+    }
+
+    fn send_enqueue(
+        &self,
+        origin: &Origin,
+        job: crate::jobs::NewJob,
+        claim: Option<Arc<WriteClaim>>,
+        unless_running: bool,
+    ) -> Result<crate::jobs::Enqueued, DbError> {
         let (reply, answer) = mpsc::channel();
-        let command = WriterCommand::Enqueue { origin: origin.clone(), job, claim, span: crate::TraceContext::capture(), reply };
+        let span = crate::TraceContext::capture();
+        let command = WriterCommand::Enqueue { origin: origin.clone(), job, claim, unless_running, span, reply };
         self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }

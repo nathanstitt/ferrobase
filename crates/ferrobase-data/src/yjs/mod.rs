@@ -193,7 +193,26 @@ pub struct Loaded {
     pub notified_seq: u64,
 }
 
-/// The marks of the derived text of a document (`Database::yjs_text_state`).
+/// The after-append trigger of one `yjs` field, as the server code registered it (`ServerCode::yjs_triggers`, spec
+/// 15.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YjsTrigger {
+    /// The collection of the field, of the package that registered the trigger.
+    pub collection: CollectionName,
+    /// The `yjs` field.
+    pub field: String,
+    /// The pause after the last append; `None` for `yjs.appendDelayMs`.
+    pub delay: Option<std::time::Duration>,
+}
+
+/// The name of the job of the trigger of `field` of `collection`. It has a `/`, which `jobs.define` refuses, so no other
+/// job has it (ruling 18).
+#[must_use]
+pub fn trigger_job_name(collection: &CollectionName, field: &str) -> String {
+    format!("yjs:{collection}.{field}")
+}
+
+/// The marks of a document (`Database::yjs_text_state`): for the derived text and for the after-append trigger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextState {
     /// The field that holds the document.
@@ -202,6 +221,8 @@ pub struct TextState {
     pub seq: u64,
     /// The sequence that the derived text holds.
     pub text_seq: u64,
+    /// The sequence up to which the after-append trigger ran.
+    pub notified_seq: u64,
 }
 
 /// The share of a batch of a share connection (spec 14.5).

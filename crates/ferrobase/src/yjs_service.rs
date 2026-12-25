@@ -10,7 +10,7 @@ use ferrobase_data::{
     CheckOperation, CollectionName, Database, Row, RowId, Value,
     yjs::{AppendRefusal, BatchSource, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow},
 };
-use ferrobase_js::{AppYjs, Pool, RestoreCopy, YjsCallError, YjsCaller, YjsErrorCode, YjsFuture};
+use ferrobase_js::{AppYjs, Pool, RestoreCopy, TriggerRun, YjsCallError, YjsCaller, YjsErrorCode, YjsFuture};
 use ferrobase_sync::{
     rooms::{AppendOptions, Rooms, ServerAppendError},
     server::Hub,
@@ -176,6 +176,7 @@ impl Service {
         update: Bytes,
         expect_seq: Option<u64>,
         version: Option<String>,
+        run: Option<Arc<TriggerRun>>,
     ) -> Result<u64, YjsCallError> {
         let rooms = self.rooms.clone();
         let mut options = AppendOptions {
@@ -214,6 +215,7 @@ impl Service {
                     return Err(YjsCallError::PartialApply { cause: cause_of(failure), seq, applied, slices: count });
                 }
             };
+            record(run.as_deref(), &target, seq);
             options = next;
         }
         Ok(seq)
@@ -225,12 +227,22 @@ impl Service {
         target: DocTarget,
         version: String,
         expect_seq: Option<u64>,
+        run: Option<Arc<TriggerRun>>,
     ) -> Result<u64, YjsCallError> {
         let source = source_of(caller.clone());
         let (service, of) = (self.clone(), target.clone());
         let state = blocking(move || service.version_state(&caller, &of, &version)).await?;
         let options = AppendOptions { expect_seq, version_label: None, notify_from: None, check_server_id: false, source };
-        self.rooms.server_restore(&target, state.to_vec(), options).await.map_err(refused)
+        let seq = self.rooms.server_restore(&target, state.to_vec(), options).await.map_err(refused)?;
+        record(run.as_deref(), &target, seq);
+        Ok(seq)
+    }
+}
+
+/// Records an append of the run of a trigger.
+fn record(run: Option<&TriggerRun>, target: &DocTarget, seq: u64) {
+    if let Some(run) = run {
+        run.appended(target, seq);
     }
 }
 
@@ -263,8 +275,13 @@ impl AppYjs for HubYjs {
         update: Bytes,
         expect_seq: Option<u64>,
         version: Option<String>,
+        run: Option<Arc<TriggerRun>>,
     ) -> YjsFuture<u64> {
-        self.run(self.service.clone().apply(caller, target, update, expect_seq, version))
+        self.run(self.service.clone().apply(caller, target, update, expect_seq, version, run))
+    }
+
+    fn trigger_ran(&self, document: DocumentId) {
+        self.service.rooms.trigger_ran(&document);
     }
 
     fn create_version(&self, caller: YjsCaller, target: DocTarget, label: Option<String>, kind: VersionKind) -> YjsFuture<(String, u64)> {
@@ -282,8 +299,15 @@ impl AppYjs for HubYjs {
         self.read(move |service| service.delete_version(&caller, &target, &id))
     }
 
-    fn restore(&self, caller: YjsCaller, target: DocTarget, version: String, expect_seq: Option<u64>) -> YjsFuture<u64> {
-        self.run(self.service.clone().restore(caller, target, version, expect_seq))
+    fn restore(
+        &self,
+        caller: YjsCaller,
+        target: DocTarget,
+        version: String,
+        expect_seq: Option<u64>,
+        run: Option<Arc<TriggerRun>>,
+    ) -> YjsFuture<u64> {
+        self.run(self.service.clone().restore(caller, target, version, expect_seq, run))
     }
 
     fn share_target(&self, caller: YjsCaller, target: DocTarget, share: (CollectionName, RowId), edit: bool) -> YjsFuture<DocumentId> {

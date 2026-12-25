@@ -74,12 +74,14 @@ pub(crate) struct JobRun {
     /// True after a divergence (spec 11.4): the write at an order number was another write than the stored one. From
     /// then on a write with no key of its own goes out as a new write, with no key and no number.
     diverged: Arc<AtomicBool>,
+    /// The record of the run when the job is a `yjs.onAppend` trigger.
+    pub(crate) trigger: Option<Arc<crate::yjs::TriggerRun>>,
 }
 
 impl JobRun {
     /// A run of the job `id` whose writes count from 0.
-    pub(crate) fn new(id: String) -> JobRun {
-        JobRun { id, next: Arc::new(AtomicU32::new(0)), diverged: Arc::new(AtomicBool::new(false)) }
+    pub(crate) fn new(id: String, trigger: Option<Arc<crate::yjs::TriggerRun>>) -> JobRun {
+        JobRun { id, next: Arc::new(AtomicU32::new(0)), diverged: Arc::new(AtomicBool::new(false)), trigger }
     }
 
     /// The key of the next write: the job's own key, or the next order number (an own key takes no number); no key
@@ -152,6 +154,11 @@ pub(crate) struct Outside {
 }
 
 impl Outside {
+    /// The record of the run of a `yjs.onAppend` trigger, when the call is one.
+    pub(crate) fn trigger(&self) -> Option<&Arc<crate::yjs::TriggerRun>> {
+        self.job.as_ref().and_then(|run| run.trigger.as_ref())
+    }
+
     /// Records the sequence of a commit that the call made (ruling 5).
     fn note_commit(&self, seq: u64) {
         if let Some(record) = &self.seq {
@@ -1278,6 +1285,9 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
             let reply = on_handle(tx, TxRequest::Commit { key: commit }, outside).await;
             if matches!(reply, TxReply::Committed(_)) {
                 deliver_published(outside, published);
+                if let Some(trigger) = outside.trigger() {
+                    trigger.committed();
+                }
             }
             reply
         }
@@ -1295,6 +1305,9 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
                 Ok(Stored::Begin(job_key)) => job_key,
                 Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
             };
+            if let Some(trigger) = outside.trigger() {
+                trigger.begun();
+            }
             match begin(outside, actor.as_ref()).await {
                 Ok(tx) => {
                     *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound, published: Vec::new() };
@@ -1572,7 +1585,7 @@ async fn outside_request(
             // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
             // that ended before the writer reached it is not stored.
             // The JS half checks the pair (package, job) too; this check holds when a request skips it.
-            if outside.registrations.job_of(&outside.package, &job.name).is_none() {
+            if !outside.registrations.defines(&outside.package, &job.name) {
                 Err(error(
                     "unknown_job",
                     format!("jobs.enqueue: the package {} defines no job named {}", outside.package.as_str(), job.name),

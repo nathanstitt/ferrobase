@@ -14,7 +14,7 @@ use ferrobase_data::files::Files;
 use ferrobase_data::{
     Authority, Busy, Commit, Database, DbError, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable,
     HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest,
-    TxServer, User, WriteError, write_error,
+    TxServer, User, WriteError, write_error, yjs::YjsTrigger,
 };
 
 use crate::after::{self, Backlog};
@@ -1987,6 +1987,12 @@ fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {
 }
 
 impl ServerCode for Pool {
+    fn yjs_triggers(&self) -> Vec<YjsTrigger> {
+        let registrations = self.shared.current().registrations.clone();
+        let entries = registrations.yjs_triggers.values();
+        entries.map(|entry| YjsTrigger { collection: entry.collection.clone(), field: entry.field.clone(), delay: entry.delay }).collect()
+    }
+
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
         // A retired pool takes no new call (ruling 30 of plan 4c): the write is refused as busy, and its client sends it
         // again to the current generation.

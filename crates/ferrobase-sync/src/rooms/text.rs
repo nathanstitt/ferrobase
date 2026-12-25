@@ -3,8 +3,8 @@
 //! it ends, and at park, the Yjs writer task writes the text of the committed state (ruling 47: never the room's
 //! document, which also holds batches with no commit) into the derived field.
 //!
-//! The timers are by document, not by room, so a timer outlives a park and an append of a row transaction needs no room.
-use std::{sync::Arc, time::Duration};
+//! The timers are by document ([`Timers`]), so an append of a row transaction needs no room.
+use std::sync::Arc;
 
 use ferrobase_data::{
     Authority, CollectionName, Database, FieldType, Op, QueryError, Schema, Value, WriteError, YjsText,
@@ -16,6 +16,7 @@ use super::{
     Room, Rooms,
     compact::{ApplyBudget, committed_copy, weight_of_load},
     locked,
+    timers::Timers,
 };
 use crate::server::blocking;
 
@@ -135,48 +136,27 @@ impl Rooms {
         }
     }
 
-    /// The end of one text delay from now, and the wait until it.
-    fn text_wait(&self) -> (Duration, impl Future<Output = ()> + Send + use<>) {
+    /// The wait of one text delay from now.
+    fn text_wait(&self) -> impl Future<Output = ()> + Send + use<> {
         let at = self.now().saturating_add(self.limits().text_delay);
-        (at, self.clock().sleep_until(i64::try_from(at.as_millis()).unwrap_or(i64::MAX)))
+        self.clock().sleep_until(i64::try_from(at.as_millis()).unwrap_or(i64::MAX))
     }
 
     /// Starts the text timer of `document` again. It needs a tokio runtime.
     pub(crate) fn arm_text(&self, document: &DocumentId) {
-        let (at, wait) = self.text_wait();
-        let (rooms, id) = (self.this(), document.clone());
-        let mut timers = locked(&self.text_timers);
-        timers.last = timers.last.saturating_add(1);
-        let number = timers.last;
-        let task = ferrobase_spawn::spawn(async move {
-            wait.await;
-            if let Some(rooms) = rooms.upgrade() {
-                rooms.text_due(id, number);
-            }
-        });
-        let at_ms = i64::try_from(at.as_millis()).unwrap_or(i64::MAX);
-        if let Some((_, old, _)) = timers.running.insert(document.clone(), (number, task.abort_handle(), at_ms)) {
-            old.abort();
-        }
-        drop(timers);
+        Timers::start(&self.text_timers, self, document, self.limits().text_delay, Rooms::text_due);
         self.notify_changed();
     }
 
     /// Stops the text timer of `document`: its text is written now.
     pub(crate) fn cancel_text(&self, document: &DocumentId) {
-        if let Some((_, timer, _)) = locked(&self.text_timers).running.remove(document) {
-            timer.abort();
-        }
+        locked(&self.text_timers).stop(document);
     }
 
     /// The timer `number` of `document` has ended: the writer writes the text, unless a later timer took its place.
     fn text_due(&self, document: DocumentId, number: u64) {
-        {
-            let mut timers = locked(&self.text_timers);
-            if timers.running.get(&document).is_none_or(|(running, _, _)| *running != number) {
-                return;
-            }
-            timers.running.remove(&document);
+        if !locked(&self.text_timers).ended(&document, number) {
+            return;
         }
         locked(&self.texts).push(document);
         self.wake.notify_one();
@@ -222,7 +202,7 @@ impl Rooms {
     /// Queues the pass of a document whose text is behind its appends and that has no timer (ruling 63): a stop during
     /// the delay lost it.
     pub(crate) fn queue_stale_text(&self, document: &DocumentId) {
-        if locked(&self.text_timers).running.contains_key(document) {
+        if locked(&self.text_timers).runs(document) {
             return;
         }
         locked(&self.texts).push(document.clone());
@@ -245,7 +225,7 @@ impl Rooms {
             Ok(Err(StoreError::Busy)) => {
                 // Ruling 65: tried again after the text delay. The wait starts before the failure is counted, so that
                 // a test that moves its clock after the count ends it.
-                let wait = self.text_wait().1;
+                let wait = self.text_wait();
                 let rooms = self.this();
                 ferrobase_spawn::spawn(async move {
                     wait.await;
@@ -265,14 +245,6 @@ impl Rooms {
     /// The time when the text timer of `document` ends (ms from the Unix epoch), when one runs.
     #[must_use]
     pub fn text_deadline(&self, document: &DocumentId) -> Option<i64> {
-        locked(&self.text_timers).running.get(document).map(|(_, _, at_ms)| *at_ms)
+        locked(&self.text_timers).deadline(document)
     }
-}
-
-/// The running text timers, by document.
-#[derive(Default)]
-pub(crate) struct TextTimers {
-    last: u64,
-    /// Each running timer: its number, its task and the time when it ends (ms from the Unix epoch).
-    running: std::collections::HashMap<DocumentId, (u64, tokio::task::AbortHandle, i64)>,
 }

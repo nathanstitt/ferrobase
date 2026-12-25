@@ -1070,6 +1070,10 @@ pub(crate) fn finish_backend(
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         // A seed run starts none: a fire of a schedule is a time of the system, and a snapshot must not hold it.
+        // After the recovery of the job runner: a job that a stop cut is `waiting` again, so no second one is enqueued.
+        if !seeded {
+            hub.enqueue_pending_triggers();
+        }
         let cron = if seeded {
             None
         } else {

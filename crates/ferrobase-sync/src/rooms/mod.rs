@@ -21,6 +21,8 @@ mod server_copy;
 pub mod share;
 pub(crate) mod socket;
 mod text;
+mod timers;
+mod trigger;
 mod writer;
 
 use std::{
@@ -209,6 +211,8 @@ struct Hooks {
     checkpoints: std::sync::atomic::AtomicUsize,
     /// The text passes that ended.
     text_passes: std::sync::atomic::AtomicUsize,
+    /// The trigger passes that ended.
+    trigger_passes: std::sync::atomic::AtomicUsize,
     /// The batches of server code that rooms took into their queues.
     server_batches: std::sync::atomic::AtomicUsize,
     /// The next row write of a text pass is busy (`fail_next_text_write`).
@@ -256,7 +260,9 @@ pub struct Rooms {
     /// The documents of the rooms that parked, whose checkpoints the writer writes.
     parks: Mutex<Vec<DocumentId>>,
     /// The running text timers (`text`).
-    text_timers: Mutex<text::TextTimers>,
+    text_timers: Mutex<timers::Timers>,
+    /// The after-append triggers (`trigger`).
+    triggers: trigger::Triggers,
     /// The documents whose text the writer writes (spec 17).
     texts: Mutex<Vec<DocumentId>>,
     /// Set by `write_stale_texts`; the writer takes it and queues the documents with an old text.
@@ -321,6 +327,7 @@ impl Rooms {
             notices: Mutex::new(Vec::new()),
             parks: Mutex::new(Vec::new()),
             text_timers: Mutex::default(),
+            triggers: trigger::Triggers::default(),
             texts: Mutex::new(Vec::new()),
             stale_texts: AtomicBool::new(false),
             wake: Arc::new(Notify::new()),
@@ -855,6 +862,13 @@ impl Rooms {
     fn count_text_pass(&self) {
         #[cfg(feature = "test-support")]
         self.hooks.text_passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify_changed();
+    }
+
+    /// Counts a trigger pass that ended (a test reading).
+    fn count_trigger_pass(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.trigger_passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.notify_changed();
     }
 

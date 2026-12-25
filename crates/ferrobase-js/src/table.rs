@@ -1,7 +1,9 @@
 //! The registration table of the load of a server bundle (spec 6.1 and 7.2).
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
-use ferrobase_data::{CollectionName, HookTable, Operation, PackageAccess, PackageGrants, PackageName, Schema};
+use ferrobase_data::{
+    CollectionName, FieldType, HookTable, Operation, PackageAccess, PackageGrants, PackageName, Schema, yjs::trigger_job_name,
+};
 use serde_json::Value;
 
 use crate::channels::{
@@ -17,6 +19,9 @@ use crate::registries::{
 use crate::routes::{MAX_ROUTE_PATH_BYTES, RouteEntry, RouteMethod, RoutePattern, RouteTable};
 use crate::rpc::{FunctionEntry, FunctionScope, MAX_FUNCTION_NAME_CHARS, function_name_ok};
 use crate::{CronSpec, LoadError, StackMap};
+
+/// The least `delayMs` of `yjs.onAppend` (spec 15.3).
+pub const MIN_TRIGGER_DELAY_MS: u64 = 1_000;
 
 /// The longest schedule text of `cron.schedule`, in bytes.
 pub const MAX_CRON_SPEC_BYTES: usize = 256;
@@ -81,6 +86,9 @@ pub enum RegistrationKind {
     /// (`port`, `maxLine`, `maxFrame`, `idleMs`, `closeReply`, `hasConnect`), and `function` true when `onFrame` is a
     /// function (plan 3c-2, ruling 10).
     Listener,
+    /// `yjs.onAppend` (spec 2d section 15.3): `collection` is `<collection>.<field>` and `payload` the text of
+    /// `delayMs`. Its function is a job of the package with the reserved name `yjs:<collection>.<field>` (ruling 18).
+    YjsTrigger,
 }
 
 impl RegistrationKind {
@@ -103,6 +111,7 @@ impl RegistrationKind {
             "channel" => Some(RegistrationKind::Channel),
             "channelRule" => Some(RegistrationKind::ChannelRule),
             "listener" => Some(RegistrationKind::Listener),
+            "yjsTrigger" => Some(RegistrationKind::YjsTrigger),
             _ => None,
         }
     }
@@ -126,6 +135,7 @@ impl RegistrationKind {
             RegistrationKind::Rpc => "rpc.define",
             RegistrationKind::Channel | RegistrationKind::ChannelRule => "channels.define",
             RegistrationKind::Listener => "listeners.define",
+            RegistrationKind::YjsTrigger => "yjs.onAppend",
         }
     }
 
@@ -207,6 +217,8 @@ pub struct Registration {
     pub channel_rule: Option<ChannelRuleOf>,
     /// The registry of a `registries.provide` call.
     pub registry: Option<String>,
+    /// The trigger of a `yjs.onAppend` call.
+    pub trigger: Option<YjsTriggerEntry>,
     /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
     pub step_down: bool,
     /// The index of the function in the runtime: the order of the call in the load.
@@ -229,6 +241,19 @@ pub struct CronEntry {
     pub job: String,
     /// The payload of that job as JSON text, at most `MAX_JOB_PAYLOAD` bytes.
     pub payload: String,
+}
+
+/// One trigger of `yjs.onAppend`, checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YjsTriggerEntry {
+    /// The collection of the field, of the package of the registration.
+    pub collection: CollectionName,
+    /// The `yjs` field.
+    pub field: String,
+    /// The option `delayMs`; `None` for `yjs.appendDelayMs`.
+    pub delay: Option<Duration>,
+    /// The name of the job of the trigger.
+    pub job_name: String,
 }
 
 /// One entry of a registry, as the bundle gave it.
@@ -268,6 +293,8 @@ pub struct Registrations {
     pub channels: BTreeMap<String, ChannelEntry>,
     /// The listeners of `listeners.define`, by `<package>.<name>`.
     pub listeners: BTreeMap<String, ListenerEntry>,
+    /// The triggers of `yjs.onAppend`, by (package, `<collection>.<field>`). Each one is in `jobs` too.
+    pub yjs_triggers: BTreeMap<(PackageName, String), YjsTriggerEntry>,
 }
 
 impl Registrations {
@@ -286,6 +313,13 @@ impl Registrations {
     #[must_use]
     pub fn job_of(&self, package: &PackageName, name: &str) -> Option<usize> {
         self.jobs.get(&(package.clone(), name.to_string())).copied()
+    }
+
+    /// True when `jobs.define` of `package` defines the job `name`: a job that server code may enqueue and schedule. The
+    /// job of a trigger is not one.
+    #[must_use]
+    pub fn defines(&self, package: &PackageName, name: &str) -> bool {
+        self.job_of(package, name).and_then(|index| self.all.get(index)).is_some_and(|job| job.kind == RegistrationKind::Job)
     }
 
     /// The schedule `name` of `package`.
@@ -344,6 +378,7 @@ impl Registrations {
             functions: BTreeMap::new(),
             channels: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            yjs_triggers: BTreeMap::new(),
         };
         for (index, registration) in raw.into_iter().enumerate() {
             if registration.kind == RegistrationKind::Listener {
@@ -380,7 +415,8 @@ impl Registrations {
     fn check_cron_jobs(&self) -> Result<(), LoadError> {
         for registration in &self.all {
             let Some(entry) = &registration.cron else { continue };
-            if !self.jobs.contains_key(&(registration.package.clone(), entry.job.clone())) {
+            // The job of a trigger is not one of `jobs.define`: a schedule does not run it.
+            if !self.defines(&registration.package, &entry.job) {
                 return Err(refuse(
                     format!(
                         "cron.schedule: the schedule `{}` runs the job `{}`, which no jobs.define defines",
@@ -498,6 +534,19 @@ impl Registrations {
                         format!("jobs.define: the job `{job}` is defined twice in the package {}", registration.package),
                         &registration.position,
                     ));
+                }
+            }
+            (RegistrationKind::YjsTrigger, _, _, _) if registration.trigger.is_some() => {
+                if let Some(entry) = &registration.trigger {
+                    let field = format!("{}.{}", entry.collection, entry.field);
+                    if self.yjs_triggers.insert((registration.package.clone(), field.clone()), entry.clone()).is_some() {
+                        return Err(refuse_with(
+                            "yjs_trigger_taken",
+                            format!("yjs.onAppend: yjs_trigger_taken: the field `{field}` has a trigger already"),
+                            &registration.position,
+                        ));
+                    }
+                    self.jobs.insert((registration.package.clone(), entry.job_name.clone()), index);
                 }
             }
             (RegistrationKind::MigrationStep, _, _, Some(key)) => {
@@ -690,6 +739,7 @@ fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>
         channel: None,
         channel_rule: None,
         registry,
+        trigger: None,
         step_down: false,
         index,
         position: raw.position.clone(),
@@ -743,6 +793,7 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         channel: None,
         channel_rule: None,
         registry: None,
+        trigger: None,
         step_down: false,
         index,
         position,
@@ -807,6 +858,10 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         if !raw.function {
             return Err(refuse(format!("{function}: the seat rule is not a function"), &checked.position));
         }
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::YjsTrigger {
+        checked.trigger = Some(check_trigger(&raw, schema, function, &checked.position)?);
         return Ok(checked);
     }
     if raw.kind == RegistrationKind::Route {
@@ -920,6 +975,32 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
 
 fn checked_name(down: bool) -> &'static str {
     if down { "down" } else { "up" }
+}
+
+/// The checks of a `yjs.onAppend` call: a `yjs` field of the calling package (ruling 70: the call takes the one
+/// trigger slot of the field, so no other package takes it), a `delayMs` of at least 1,000 and a function.
+fn check_trigger(raw: &RawRegistration, schema: &Schema, function: &str, position: &str) -> Result<YjsTriggerEntry, LoadError> {
+    let address = raw.collection.as_deref().unwrap_or_default();
+    let own = address.rsplit_once('.').and_then(|(collection, field)| {
+        let collection = CollectionName::parse(collection).ok().filter(|found| found.package() == Some(&raw.package))?;
+        let found = schema.collections.get(&collection)?.fields.get(field)?;
+        matches!(found.field_type, FieldType::Yjs(_)).then(|| (collection, field.to_string()))
+    });
+    let Some((collection, field)) = own else {
+        return Err(refuse(format!("{function}: `{}` is not a `yjs` field of the package {}", shown(address), raw.package), position));
+    };
+    let delay =
+        match raw.payload.as_deref() {
+            None => None,
+            Some(text) => Some(text.parse().ok().filter(|ms| *ms >= MIN_TRIGGER_DELAY_MS).map(Duration::from_millis).ok_or_else(|| {
+                refuse(format!("{function}: delayMs must be a whole number of at least {MIN_TRIGGER_DELAY_MS}"), position)
+            })?),
+        };
+    if !raw.function {
+        return Err(refuse(format!("{function}: the handler of `{}` is not a function", shown(address)), position));
+    }
+    let job_name = trigger_job_name(&collection, &field);
+    Ok(YjsTriggerEntry { collection, field, delay, job_name })
 }
 
 /// The checks of a `cron.schedule` call, in the order of its arguments: the name, the schedule, the job, the payload.

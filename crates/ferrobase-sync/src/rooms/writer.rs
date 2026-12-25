@@ -176,10 +176,13 @@ impl Rooms {
         if self.take_stale_texts_wanted() {
             self.queue_stale_texts().await;
         }
+        // The documents that it queues are in the `triggers` of this round.
+        self.scan_pending_triggers().await;
         let notices = self.take_notices();
         let parks = self.take_parks();
         let texts = self.take_texts();
-        let mut worked = !notices.is_empty() || !parks.is_empty() || !texts.is_empty();
+        let triggers = self.take_triggers();
+        let mut worked = !notices.is_empty() || !parks.is_empty() || !texts.is_empty() || !triggers.is_empty();
         for (document, appended) in notices {
             // A notice is an append (a row transaction) or a reload: the text waits its delay again. A document with no
             // loaded room has no field to read here; the pass reads it.
@@ -187,9 +190,11 @@ impl Rooms {
             let room = self.room(&document).filter(|room| !room.keep_notice(&appended));
             let Some(room) = room.filter(|room| room.opened().is_ok()) else {
                 self.arm_text(&document);
+                self.arm_trigger(&document).await;
                 continue;
             };
             self.arm_room_text(&room);
+            self.arm_room_trigger(&room);
             let rooms = self.clone();
             let _ = blocking(move || {
                 let mut work = room.work();
@@ -201,7 +206,13 @@ impl Rooms {
         for document in texts {
             self.write_text(document).await;
         }
+        for document in triggers {
+            self.fire_trigger(document).await;
+        }
         for document in parks {
+            if self.stop_trigger(&document) {
+                self.fire_trigger(document.clone()).await;
+            }
             self.cancel_text(&document);
             self.write_text(document.clone()).await;
             self.park_checkpoint(document).await;
@@ -313,6 +324,7 @@ impl Rooms {
                 work.log_rows = work.log_rows.saturating_add(1);
                 // Before the answers: a sender that has its ack finds the timer running.
                 self.arm_room_text(room);
+                self.arm_room_trigger(room);
                 self.send_commit(room, batch, seq, merged);
                 if std::mem::take(&mut work.flight_dropped) {
                     self.rebuild(room, &mut work);

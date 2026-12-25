@@ -6,7 +6,11 @@
 //! transaction: the stored parts come from the transaction ([`TxRequest::YjsLoad`]) and the batch goes to it
 //! ([`TxRequest::YjsAppend`]).
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use bytes::Bytes;
 use ferrobase_data::{
@@ -34,6 +38,82 @@ pub enum YjsCaller {
     Full,
 }
 
+/// The appends that one run of a `yjs.onAppend` job made to its own document (spec 15.3: they do not trigger it again).
+/// The run keeps them in memory and marks them only when it ends with no error, so a run that fails marks nothing.
+#[derive(Debug)]
+pub struct TriggerRun {
+    target: DocTarget,
+    marks: Mutex<Marks>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Marks {
+    /// The sequence up to which the run covers the document: the `seq` of its payload, then each append of its own that
+    /// follows with no gap. An append of another source makes a gap, so a later run gets it.
+    covered: u64,
+    /// `covered` with the appends of the open transaction.
+    pending: u64,
+}
+
+impl PartialEq for TriggerRun {
+    fn eq(&self, other: &TriggerRun) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl TriggerRun {
+    /// The run of the job with `payload`, `{ target, seq, fromSeq }`; `None` when it is not one.
+    pub(crate) fn of_payload(payload: &str) -> Option<TriggerRun> {
+        let payload: Value = serde_json::from_str(payload).ok()?;
+        let target = payload.get("target")?;
+        let text = |key: &str| target.get(key).and_then(Value::as_str);
+        let target = DocTarget {
+            collection: CollectionName::parse(text("collection")?).ok()?,
+            record: RowId::from(text("id")?),
+            field: text("field")?.to_string(),
+        };
+        let seq = payload.get("seq")?.as_u64()?;
+        Some(TriggerRun { target, marks: Mutex::new(Marks { covered: seq, pending: seq }) })
+    }
+
+    fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
+        self.marks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The sequence that the run covers.
+    pub(crate) fn covered(&self) -> u64 {
+        self.marks().covered
+    }
+
+    /// An append of the run to `target` committed with the document sequence `seq`.
+    pub fn appended(&self, target: &DocTarget, seq: u64) {
+        let mut marks = self.marks();
+        if *target == self.target && seq == marks.covered + 1 {
+            marks.covered = seq;
+        }
+    }
+
+    /// A transaction of the run begins.
+    pub(crate) fn begun(&self) {
+        let mut marks = self.marks();
+        marks.pending = marks.covered;
+    }
+
+    /// The open transaction of the run appended to `target` with the document sequence `seq`.
+    fn appended_in_tx(&self, target: &DocTarget, seq: u64) {
+        let mut marks = self.marks();
+        if *target == self.target && seq == marks.pending + 1 {
+            marks.pending = seq;
+        }
+    }
+
+    /// The open transaction of the run committed.
+    pub(crate) fn committed(&self) {
+        let mut marks = self.marks();
+        marks.covered = marks.covered.max(marks.pending);
+    }
+}
+
 /// The future of a call of [`AppYjs`].
 pub type YjsFuture<T> = Pin<Box<dyn Future<Output = Result<T, YjsCallError>> + Send>>;
 
@@ -54,7 +134,7 @@ pub trait AppYjs: Send + Sync {
     /// The committed full state and its document sequence; with `seq`, the state at that sequence.
     fn state(&self, caller: YjsCaller, target: DocTarget, seq: Option<u64>) -> YjsFuture<(Bytes, u64)>;
     /// Appends `update` through the room of the document, in slices when it is large. `version` is the label of a
-    /// `before_apply` version. The answer is the new document sequence.
+    /// `before_apply` version. The answer is the new document sequence. `run` records each committed slice.
     fn apply(
         &self,
         caller: YjsCaller,
@@ -62,15 +142,25 @@ pub trait AppYjs: Send + Sync {
         update: Bytes,
         expect_seq: Option<u64>,
         version: Option<String>,
+        run: Option<Arc<TriggerRun>>,
     ) -> YjsFuture<u64>;
+    /// The job of the trigger of `document` ended: appends during it can make one more job.
+    fn trigger_ran(&self, document: DocumentId);
     /// Writes a version of the committed state; the answer is its id and its sequence.
     fn create_version(&self, caller: YjsCaller, target: DocTarget, label: Option<String>, kind: VersionKind) -> YjsFuture<(String, u64)>;
     /// The versions of the document.
     fn versions(&self, caller: YjsCaller, target: DocTarget) -> YjsFuture<Vec<VersionRow>>;
     /// Deletes a version; false when the document has none with the id.
     fn delete_version(&self, caller: YjsCaller, target: DocTarget, id: String) -> YjsFuture<bool>;
-    /// Restores a version as new edits; the answer is the new document sequence.
-    fn restore(&self, caller: YjsCaller, target: DocTarget, version: String, expect_seq: Option<u64>) -> YjsFuture<u64>;
+    /// Restores a version as new edits; the answer is the new document sequence. `run` records it.
+    fn restore(
+        &self,
+        caller: YjsCaller,
+        target: DocTarget,
+        version: String,
+        expect_seq: Option<u64>,
+        run: Option<Arc<TriggerRun>>,
+    ) -> YjsFuture<u64>;
     /// The document of a share token: `not_found` when the share row is not there, `unknown_document` when the document
     /// is not. A user must have the right that the token gives (the update rule when `edit`, else the read rule), or
     /// `not_allowed`.
@@ -362,11 +452,12 @@ async fn run(
         ("yjs.apply", None) => {
             let (expect_seq, label) = (request.optional_seq("expectSeq")?, request.optional_text("version")?);
             let update = bytes.ok_or_else(|| request.broken("update"))?;
-            done(json!(service.apply(caller, target, update, expect_seq, label).await?))
+            done(json!(service.apply(caller, target, update, expect_seq, label, outside.trigger().cloned()).await?))
         }
         ("yjs.restore", None) => {
             let version = request.text("version")?;
-            done(json!(service.restore(caller, target, version, request.optional_seq("expectSeq")?).await?))
+            let expect_seq = request.optional_seq("expectSeq")?;
+            done(json!(service.restore(caller, target, version, expect_seq, outside.trigger().cloned()).await?))
         }
         ("yjs.createVersion", None) => {
             let kind = version_kind(&request)?;
@@ -382,7 +473,7 @@ async fn run(
                 return Err(YjsCallError::new("update_too_large", "an update in a transaction is at most one slice"));
             }
             service.scan(&update)?;
-            let loaded = load(&tx, &caller, target).await?;
+            let loaded = load(&tx, &caller, target.clone()).await?;
             expect(&loaded, expect_seq)?;
             let batch = copy_of(service.clone(), loaded, move |service, loaded| {
                 service.copy_apply(loaded, &update)?;
@@ -398,12 +489,12 @@ async fn run(
                 Ok(Batch { data: update.to_vec(), version, database_id: None, document: loaded.document.clone() })
             })
             .await?;
-            done(json!(append(&tx, &caller, batch).await?))
+            done(json!(append_recorded(outside, &tx, &caller, &target, batch).await?))
         }
         ("yjs.restore", Some(tx)) => {
             let (version, expect_seq) = (request.text("version")?, request.optional_seq("expectSeq")?);
             // The load checks the update rule; the version is read in the transaction, which can have made it.
-            let loaded = load(&tx, &caller, target).await?;
+            let loaded = load(&tx, &caller, target.clone()).await?;
             let read = TxRequest::YjsVersionState { document: loaded.document.clone(), id: version };
             let state = match on_handle_claimed(tx.clone(), read, WriteClaim::new()).await {
                 TxReply::YjsVersionState(state) => state,
@@ -418,7 +509,7 @@ async fn run(
                 Ok(Batch { data, version: Some(version), database_id, document: loaded.document.clone() })
             })
             .await?;
-            done(json!(append(&tx, &caller, batch).await?))
+            done(json!(append_recorded(outside, &tx, &caller, &target, batch).await?))
         }
         ("yjs.createVersion", Some(tx)) => {
             let (kind, label) = (version_kind(&request)?, request.optional_text("label")?);
@@ -503,6 +594,21 @@ struct Batch {
     version: Option<VersionWrite>,
     database_id: Option<u64>,
     document: DocumentId,
+}
+
+/// [`append`], and the run of a trigger records it.
+async fn append_recorded(
+    outside: &Outside,
+    tx: &Arc<TxHandle>,
+    caller: &YjsCaller,
+    target: &DocTarget,
+    batch: Batch,
+) -> Result<u64, YjsCallError> {
+    let seq = append(tx, caller, batch).await?;
+    if let Some(run) = outside.trigger() {
+        run.appended_in_tx(target, seq);
+    }
+    Ok(seq)
 }
 
 /// Appends `batch` to the transaction; the answer is the new document sequence.

@@ -265,9 +265,18 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
     MapSet(table, index, { __proto__: null, kind, operation, run, connect, P })
-    if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)
-    // A function rule of a channel names its registration by this index (`channelRuleSpec`).
+    if (kind === 'job' && typeof job === 'string') MapSet(P.jobNames, job, true)    // A function rule of a channel names its registration by this index (`channelRuleSpec`).
     return index
+}
+
+// The function of a trigger runs as a job: `runCall` compares the kind of the entry with the kind of the call.
+function registerTrigger(P, field, handler, options) {
+    const name = 'yjs.onAppend'
+    const delay = yjsOption(name, options, 'delayMs', (_name, value) => (typeof value === 'number' ? `${value}` : '<not a number>'))
+    const run = typeof handler === 'function' ? (ctx) => handler(ctx.payload, ctx) : handler
+    // The record names the field as its collection and the delay as its payload.
+    const index = register(P, 'yjsTrigger', name, field, null, null, null, run, null, null, delay)
+    MapSet(table, index, { __proto__: null, kind: 'job', operation: null, run, connect: undefined, P })
 }
 
 /**
@@ -1007,6 +1016,7 @@ function yjsOf(P) {
         deleteVersion: inCallOnly('yjs.deleteVersion', (target, version) => yjsDeleteVersion(P, target, version)),
         restore: inCallOnly('yjs.restore', (target, version, options) => yjsRestore(P, target, version, options)),
         shareToken: inCallOnly('yjs.shareToken', (options) => yjsShareToken(P, options)),
+        onAppend: (field, handler, options) => registerTrigger(P, field, handler, options),
     })
 }
 

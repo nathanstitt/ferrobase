@@ -613,6 +613,11 @@ pub struct Busy;
 
 /// What the sync server and the binary hold: the server code of the app.
 pub trait ServerCode: Send + Sync {
+    /// The after-append triggers of the `yjs` fields (spec 15.3); none with no server code.
+    fn yjs_triggers(&self) -> Vec<crate::yjs::YjsTrigger> {
+        Vec::new()
+    }
+
     /// A session for the batch when it can need one (a collection of `ops` has a guard or a `before` hook, or the
     /// bundle has a `beforeCommit` hook); `None` when it cannot.
     ///

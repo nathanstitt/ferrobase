@@ -79,6 +79,15 @@ pub enum TopTarget {
         /// The name of `jobs.define`.
         name: String,
     },
+    /// The job of a `yjs.onAppend` trigger: a [`TopTarget::Job`] whose own appends the run records.
+    Trigger {
+        /// The package of the trigger.
+        package: PackageName,
+        /// The reserved name of its job.
+        name: String,
+        /// The appends of this run.
+        run: Arc<crate::yjs::TriggerRun>,
+    },
     /// A route function: the entry that the request matched. The attempt compares it with the entry at its index in the
     /// table of the generation of its place, and fails closed on any difference (ruling 31).
     Route {
@@ -1389,10 +1398,12 @@ impl Place {
         let target = match &call.target {
             TopTarget::After { index } => CallTarget::After { index: *index },
             // The table of this place's generation, not the one of the first place of the call.
-            TopTarget::Job { package, name } => match self.generation.registrations.job_of(package, name) {
-                Some(index) => CallTarget::Job { index },
-                None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
-            },
+            TopTarget::Job { package, name } | TopTarget::Trigger { package, name, .. } => {
+                match self.generation.registrations.job_of(package, name) {
+                    Some(index) => CallTarget::Job { index },
+                    None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
+                }
+            }
             // The entry is of the table that the request matched. The table of this place must have the same entry at
             // the same index (method, pattern, `public`, `stream`), else the call fails: it must never run another
             // function than the one that the request matched.
@@ -1492,7 +1503,11 @@ impl Place {
         let mut scope = CallScope::Outside;
         // The writes of a job run count from 0 in each attempt (plan 2, Task 2B): an attempt whose thread ended before
         // the call started made no write.
-        let job = call.job.clone().map(JobRun::new);
+        let trigger = match &call.target {
+            TopTarget::Trigger { run, .. } => Some(run.clone()),
+            _ => None,
+        };
+        let job = call.job.clone().map(|id| JobRun::new(id, trigger));
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();

@@ -700,7 +700,10 @@ impl Database {
     /// `unknown_document`; `storage`; `server_busy` when a stop round stopped the read.
     pub fn yjs_text_state(&self, document: &DocumentId) -> Result<TextState, StoreError> {
         self.with_reader(|conn| {
-            Ok(known(conn, document).and_then(|row| Ok(TextState { target: target_of(row.target)?, seq: row.seq, text_seq: row.text_seq })))
+            Ok(known(conn, document).and_then(|row| {
+                let target = target_of(row.target)?;
+                Ok(TextState { target, seq: row.seq, text_seq: row.text_seq, notified_seq: row.notified_seq })
+            }))
         })
         .map_err(read_failure)?
     }

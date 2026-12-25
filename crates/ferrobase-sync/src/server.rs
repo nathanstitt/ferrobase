@@ -693,7 +693,8 @@ pub struct Hub {
     pub(crate) aggregate_permits: Arc<Semaphore>,
     /// The server code of the app: the guards and hooks of a client batch run on it. `NoServerCode` until
     /// `attach_server_code`.
-    server_code: RwLock<Arc<dyn ServerCode>>,
+    /// Shared with the rooms, which read the after-append triggers of it.
+    server_code: Arc<RwLock<Arc<dyn ServerCode>>>,
     /// The call service: it finds a function and runs a `call`. `NoCalls` until `attach_calls`.
     calls: RwLock<Arc<dyn Calls>>,
     /// The channel service: it finds a channel and runs its function rules. `NoChannels` until `attach_channels`.
@@ -912,6 +913,9 @@ impl Hub {
     pub fn with_config(config: HubConfig) -> Arc<Hub> {
         let HubConfig { limits, allowed_origins, local_origins, write_key_retention, generation_checks } = config;
         let limits_yjs = limits.yjs.clone();
+        let server_code: Arc<RwLock<Arc<dyn ServerCode>>> = Arc::new(RwLock::new(Arc::new(NoServerCode)));
+        let rooms = Rooms::new(limits_yjs);
+        rooms.attach_code(Arc::downgrade(&server_code));
         Arc::new(Hub {
             connections: Connections::default(),
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
@@ -936,7 +940,7 @@ impl Hub {
             authenticator: OnceLock::new(),
             timer: OnceLock::new(),
             share_verifier: OnceLock::new(),
-            server_code: RwLock::new(Arc::new(NoServerCode)),
+            server_code,
             calls: RwLock::new(Arc::new(NoCalls)),
             channels: RwLock::new(Arc::new(NoChannels)),
             channel_table: Arc::default(),
@@ -945,7 +949,7 @@ impl Hub {
             decided_calls: watch::Sender::new(0),
             stop: watch::Sender::new(None),
             tasks: Mutex::new(JoinSet::new()),
-            rooms: Rooms::new(limits_yjs),
+            rooms,
         })
     }
 
@@ -1408,6 +1412,12 @@ impl Hub {
     /// pass writes rows, so call it after `attach`, and after the server code of the database can run those writes.
     pub fn write_stale_texts(&self) {
         self.rooms.write_stale_texts();
+    }
+
+    /// Enqueues the after-append job of each document whose appends are not notified (spec 15.3). Call it at a start,
+    /// after `attach`, `attach_server_code` and the recovery of the job runner.
+    pub fn enqueue_pending_triggers(&self) {
+        self.rooms.queue_pending_triggers_at_start();
     }
 
     /// The schema version that `ready` reports now, or `None` before `attach`.
