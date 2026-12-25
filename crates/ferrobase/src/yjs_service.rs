@@ -8,7 +8,7 @@ use std::{future::Future, sync::Arc};
 use bytes::Bytes;
 use ferrobase_data::{
     CheckOperation, CollectionName, Database, Row, RowId, Value,
-    yjs::{BatchSource, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow},
+    yjs::{AppendRefusal, BatchSource, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow},
 };
 use ferrobase_js::{AppYjs, Pool, RestoreCopy, YjsCallError, YjsCaller, YjsErrorCode, YjsFuture};
 use ferrobase_sync::{
@@ -57,6 +57,14 @@ fn refused(failure: ServerAppendError) -> YjsCallError {
 
 fn stored(failure: &StoreError) -> YjsCallError {
     YjsCallError::new(failure.code(), "the store refused the call")
+}
+
+/// The refusal of a version write in its transaction.
+fn unwritten(refusal: AppendRefusal) -> YjsCallError {
+    match refusal {
+        AppendRefusal::NotAllowed => YjsCallError::new("not_allowed", "the caller has not the right on the row"),
+        _ => YjsCallError::new("unknown_document", "the row or its document is not there"),
+    }
 }
 
 fn cause_of(failure: ServerAppendError) -> YjsErrorCode {
@@ -131,8 +139,27 @@ impl Service {
         };
         let created_at = self.database.clock().now_ms();
         let row = VersionRow { id: id.clone(), seq, kind, label, created_by, created_at };
-        self.database.yjs_create_version(&document, row, state).map_err(|failure| stored(&failure))?;
+        // For a user the store checks the rule again in the transaction of the write.
+        match caller {
+            YjsCaller::User(user) => {
+                self.database
+                    .yjs_create_version_for(user, &document, row, state)
+                    .map_err(|failure| stored(&failure))?
+                    .map_err(unwritten)?;
+            }
+            YjsCaller::Full => self.database.yjs_create_version(&document, row, state).map_err(|failure| stored(&failure))?,
+        }
         Ok((id, seq))
+    }
+
+    fn delete_version(&self, caller: &YjsCaller, target: &DocTarget, id: &str) -> Result<bool, YjsCallError> {
+        let document = self.document(caller, target, CheckOperation::Update)?;
+        match caller {
+            YjsCaller::User(user) => {
+                self.database.yjs_delete_version_for(user, &document, id).map_err(|failure| stored(&failure))?.map_err(unwritten)
+            }
+            YjsCaller::Full => self.database.yjs_delete_version(&document, id).map_err(|failure| stored(&failure)),
+        }
     }
 
     fn version_state(&self, caller: &YjsCaller, target: &DocTarget, version: &str) -> Result<Bytes, YjsCallError> {
@@ -252,28 +279,22 @@ impl AppYjs for HubYjs {
     }
 
     fn delete_version(&self, caller: YjsCaller, target: DocTarget, id: String) -> YjsFuture<bool> {
-        self.read(move |service| {
-            let document = service.document(&caller, &target, CheckOperation::Update)?;
-            service.database.yjs_delete_version(&document, &id).map_err(|failure| stored(&failure))
-        })
+        self.read(move |service| service.delete_version(&caller, &target, &id))
     }
 
     fn restore(&self, caller: YjsCaller, target: DocTarget, version: String, expect_seq: Option<u64>) -> YjsFuture<u64> {
         self.run(self.service.clone().restore(caller, target, version, expect_seq))
     }
 
-    fn share_target(&self, target: DocTarget, share: (CollectionName, RowId)) -> YjsFuture<DocumentId> {
+    fn share_target(&self, caller: YjsCaller, target: DocTarget, share: (CollectionName, RowId), edit: bool) -> YjsFuture<DocumentId> {
         self.read(move |service| {
             let exists = service.database.yjs_share_exists(&share.0, &share.1).map_err(|failure| stored(&failure))?;
             if !exists {
                 return Err(YjsCallError::new("not_found", "the share row is not there"));
             }
-            service.document(&YjsCaller::Full, &target, CheckOperation::Read)
+            let operation = if edit { CheckOperation::Update } else { CheckOperation::Read };
+            service.document(&caller, &target, operation)
         })
-    }
-
-    fn version_state(&self, caller: YjsCaller, target: DocTarget, version: String) -> YjsFuture<Bytes> {
-        self.read(move |service| service.version_state(&caller, &target, &version))
     }
 
     fn slice_bytes(&self) -> usize {

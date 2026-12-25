@@ -1284,7 +1284,22 @@ pub async fn start_with_bundle(
     clock: Arc<dyn Clock>,
     timer: Arc<dyn HookTimer>,
 ) -> (TestServer, Arc<Pool>) {
-    let parts = single(schema_json);
+    start_with_bundle_of(&[(PACKAGE, schema_json)], bundle, settings, clock, timer).await
+}
+
+/// As [`start_with_bundle`], with the schema of each package of `schemas` (the package and its compiled schema).
+///
+/// # Panics
+///
+/// When the pool does not start.
+pub async fn start_with_bundle_of(
+    schemas: &[(&str, &str)],
+    bundle: Bundle,
+    settings: PoolSettings,
+    clock: Arc<dyn Clock>,
+    timer: Arc<dyn HookTimer>,
+) -> (TestServer, Arc<Pool>) {
+    let parts: Vec<Part> = schemas.iter().map(|(package, json)| ((*package).to_string(), (*json).to_string(), Peers::default())).collect();
     let schema = Arc::new(test_schema(&parts));
     let pool_timer = timer.clone();
     let pool = match ferrobase_spawn::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {

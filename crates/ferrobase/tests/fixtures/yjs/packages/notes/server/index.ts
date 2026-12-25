@@ -19,6 +19,11 @@ routes.post('/yjs', async (request, ctx) => {
                 return await yjs.apply(target, body, { expectSeq: number('expectSeq'), version: text('version') })
             case 'createVersion':
                 return await yjs.createVersion(target, { label: text('label') })
+            case 'createRestore': {
+                const made = await yjs.createVersion(target)
+                await yjs.apply(target, body)
+                return await yjs.restore(target, made.id)
+            }
             case 'versions':
                 return await yjs.versions(target)
             case 'deleteVersion':

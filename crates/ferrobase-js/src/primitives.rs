@@ -1610,7 +1610,7 @@ async fn outside_request(
             answered
         }
         // `parse` makes none of these: a `yjs` request outside a transaction goes to the service (`yjs::serve`).
-        TxRequest::YjsAppend(_) | TxRequest::YjsLoad { .. } | TxRequest::YjsVersion(_) => {
+        TxRequest::YjsAppend(_) | TxRequest::YjsLoad { .. } | TxRequest::YjsVersion(_) | TxRequest::YjsVersionState { .. } => {
             Err(unavailable("yjs", "this request works only in a transaction"))
         }
         TxRequest::Commit { .. } | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
@@ -1809,7 +1809,7 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
         TxReply::Kv(answer) => Ok(kv_answer(answer)),
         TxReply::YjsAppended(appended) => Ok(appended_value(appended)),
         // The server reads a loaded document itself: its state never goes to the JS half as this answer.
-        TxReply::YjsLoaded(_) => Err(serde::ser::Error::custom("a loaded document has no JSON form")),
+        TxReply::YjsLoaded(_) | TxReply::YjsVersionState(_) => Err(serde::ser::Error::custom("a loaded document has no JSON form")),
         TxReply::Failed(refusal) => Ok(error_value(refusal)),
     };
     value

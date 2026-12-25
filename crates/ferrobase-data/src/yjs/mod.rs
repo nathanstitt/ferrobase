@@ -5,7 +5,7 @@ mod settle;
 mod store;
 
 pub(crate) use settle::{fill_new, settle, yjs_fields};
-pub(crate) use store::{YjsAnswer, YjsOp, append_on, load_for_write_on, version_on, yjs_alone};
+pub(crate) use store::{YjsAnswer, YjsOp, append_on, load_for_write_on, version_on, version_state_on, yjs_alone};
 
 use rusqlite::{Connection, OptionalExtension};
 

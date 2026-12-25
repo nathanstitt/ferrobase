@@ -78,10 +78,18 @@ impl Rooms {
     /// # Errors
     /// `InvalidUpdate`, `Gone`, `ServerBusy` or `Storage`.
     pub fn server_slices(&self, document: &DocumentId, update: &[u8]) -> Result<Vec<Vec<u8>>, ServerAppendError> {
+        // The size first: an update that no state can hold is not read.
+        if len_of(update) > self.limits().max_state_bytes {
+            return Err(ServerAppendError::TooLarge);
+        }
         let loaded = self.stored(document)?;
         let (doc, server_id, _weight) = self.copy_of(&loaded)?;
         let vector = doc.state_vector().map_err(|_| ServerAppendError::Storage)?;
         self.check_server_id(&vector, update, server_id)?;
+        // The split holds a copy of the update and one entry for each struct.
+        let scan = scan_update(update, &self.limits().read_limits).map_err(|_| ServerAppendError::InvalidUpdate)?;
+        let weight = len_of(update).saturating_add(weight_of(&scan));
+        let _split = self.apply_budget().take(weight).ok_or(ServerAppendError::ServerBusy)?;
         split_update(update, self.slice_bytes(), &vector).map_err(|_| ServerAppendError::InvalidUpdate)
     }
 

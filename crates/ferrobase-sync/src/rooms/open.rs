@@ -254,6 +254,8 @@ impl Rooms {
         let limits = self.limits().read_limits.clone();
         #[cfg(feature = "test-support")]
         let (fails, gate) = (self.take_failing_load(), self.take_held_load());
+        #[cfg(feature = "test-support")]
+        let read_gate = self.take_held_loaded();
         #[cfg(not(feature = "test-support"))]
         let fails = false;
         let (loader, rooms) = (room.clone(), self.this());
@@ -283,8 +285,15 @@ impl Rooms {
                 .await
                 .unwrap_or(Err(OpenRefusal::Storage))
             };
-            loader.end_load(outcome);
+            #[cfg(feature = "test-support")]
+            if let Some(gate) = read_gate {
+                gate.wait().await;
+            }
+            let missed = loader.end_load(outcome);
             if let Some(rooms) = rooms.upgrade() {
+                if let Some(appended) = missed {
+                    rooms.notice_again(loader.document(), &appended);
+                }
                 rooms.idle_if_unused(&loader);
             }
         });

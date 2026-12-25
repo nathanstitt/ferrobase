@@ -297,6 +297,22 @@ async fn broadcast(client: &mut Client) -> u64 {
     update.seq
 }
 
+/// As [`broadcast`], for an `update` over `yjs.chunkBytes`: reads its chunks (spec 12.4), acks them and gives the
+/// document sequence.
+async fn chunked_broadcast(client: &mut Client, document: &str) -> u64 {
+    loop {
+        let chunk = next_yjs(client).await;
+        assert_eq!(chunk.kind, FrameKind::Chunk, "{chunk:?}");
+        let (header, _) = ChunkHeader::read(&chunk.payload).unwrap();
+        assert_eq!(header.inner, FrameKind::Update);
+        if header.index + 1 == header.count {
+            let ack = chunk_ack_payload(header.transfer, header.index).to_vec();
+            client.send_yjs(&frame(FrameKind::ChunkAck, document, 0, ack)).await;
+            return chunk.seq;
+        }
+    }
+}
+
 /// Sends `data` as the chunks of one `update` with the counter `seq`, `size` bytes each, and reads each `chunk_ack`.
 async fn send_chunked(client: &mut Client, document: &str, seq: u64, transfer: u32, data: &[u8], size: usize) {
     let parts: Vec<&[u8]> = data.chunks(size).collect();
@@ -529,7 +545,7 @@ async fn update_too_large_outside_the_first_diff() {
     assert!(settle(&mut b, &document).await.is_empty());
     clock.advance(WINDOW);
     assert_eq!(ack(&mut b, 1).await, 1);
-    assert_eq!(broadcast(&mut a).await, 1);
+    assert_eq!(chunked_broadcast(&mut a, &document).await, 1);
     // After the first diff, a chunked update over the bound is refused.
     send_chunked(&mut b, &document, 2, 2, &item(B_ID, 120, Some((B_ID, 119)), &large), 100).await;
     let frames = settle(&mut b, &document).await;
@@ -666,7 +682,7 @@ async fn a_client_id_of_2_pow_53_plus_the_server_id_is_refused_before_any_engine
     send(&mut a, &document, 3, item((1 << 53) - 1, 0, None, "x")).await;
     clock.advance(WINDOW);
     assert_eq!(ack(&mut a, 3).await, 1);
-    assert_eq!(broadcast(&mut b).await, 1);
+    assert_eq!(chunked_broadcast(&mut b, &document).await, 1);
 }
 
 /// W15: a client delete of clocks of the server id beyond the room's state is `invalid_update` before any engine decode;

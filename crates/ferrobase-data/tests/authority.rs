@@ -768,6 +768,8 @@ const ENTRIES: &[(&str, Bound)] = &[
         "yjs::store::Database::yjs_create_version",
         Bound::Unruled("writes `_yjs_versions` only, for the sync service that checked the right"),
     ),
+    ("yjs::store::Database::yjs_create_version_for", Bound::User),
+    ("yjs::store::Database::yjs_delete_version_for", Bound::User),
     ("yjs::store::Database::yjs_versions", Bound::Unruled("reads `_yjs_versions` only, for the sync service that checked the right")),
     ("yjs::store::Database::yjs_version_state", Bound::Unruled("reads `_yjs_versions` only, for the sync service that checked the right")),
     (

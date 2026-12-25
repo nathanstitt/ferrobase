@@ -2,15 +2,17 @@
 //! `yjs.textDelayMs` with no append, and at park, with one row update; the same text moves only the mark.
 use std::time::Duration;
 
+use ferrobase_data::Extractor;
 use ferrobase_data::{
     Authority, Clock as _, CollectionName, RowId, Value as Scalar, yjs::AppendBatch, yjs::BatchSource, yjs::DocTarget, yjs::DocumentId,
 };
 use ferrobase_sync::{
     limits::{HubConfig, Limits, YjsLimits},
-    rooms::AppendOptions,
+    rooms::{AppendOptions, ServerAppendError},
     test_support::{Client, Frame, Held, TestClock, TestServer, start_with_config_and_clock, test_id},
-    yjs_wire::{FrameKind, YjsFrame},
+    yjs_wire::{ChunkHeader, FrameKind, YjsFrame, chunk_ack_payload, read_state_reply},
 };
+use ferrobase_yjs::{YDoc, apply_with_roots, extract_text};
 use serde_json::{Value, json};
 
 /// `docs`: every user reads and writes; the root text `t` of `body` goes to the derived `body_text`, which the search
@@ -475,6 +477,131 @@ async fn a_store_notice_for_a_loading_room_starts_the_timer() {
         }
     };
     assert_eq!(reply.kind, FrameKind::StateReply);
+}
+
+/// The next binary frame; the `commit` text frames of appends are skipped.
+async fn binary(client: &mut Client) -> YjsFrame {
+    loop {
+        if let Frame::Binary(frame) = client.next_frame().await {
+            return frame;
+        }
+    }
+}
+
+/// A chunked `update` transfer of the server: its transfer number, its chunk count and its payload, with no ack.
+async fn chunked_update(client: &mut Client) -> (u32, u32, Vec<u8>) {
+    let mut payload = Vec::new();
+    loop {
+        let frame = binary(client).await;
+        assert_eq!(frame.kind, FrameKind::Chunk, "the frame has {} bytes", frame.payload.len());
+        let (header, data) = ChunkHeader::read(&frame.payload).unwrap();
+        assert_eq!(header.inner, FrameKind::Update);
+        payload.extend_from_slice(data);
+        if header.index + 1 == header.count {
+            assert_eq!(u64::try_from(payload.len()).unwrap(), header.total_bytes);
+            return (header.transfer, header.count, payload);
+        }
+    }
+}
+
+/// Appends a text of 300,000 letters by `client_id` in the store, compacts it away and gives the notice.
+async fn append_and_prune(server: &TestServer, client_id: u64, root: &str) {
+    let appended = append_in_store(server, "d1", text_update(client_id, root, &"a".repeat(300_000)));
+    let (state, seq) = server.hub.rooms().committed_state(&document("d1")).unwrap();
+    server.database.yjs_compact(&document("d1"), seq, state).unwrap();
+    server.hub.rooms().store_notice(&appended);
+}
+
+/// Review M3: a row that a compaction pruned goes as the full state, in chunks when it is large; a later one waits for
+/// the end of the transfer.
+#[tokio::test]
+async fn a_pruned_row_of_a_transaction_goes_in_chunks() {
+    let (server, _clock) = serve(YjsLimits::default()).await;
+    insert(&server, "d2");
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut client, "d1").await;
+    assert_eq!(binary(&mut client).await.kind, FrameKind::StateReply);
+    let id = ferrobase_sync::yjs_wire::ulid_bytes(&document("d1")).unwrap();
+    append_and_prune(&server, 7, "t").await;
+    let (transfer, count, first) = chunked_update(&mut client).await;
+    append_and_prune(&server, 8, "u").await;
+    settle(&server).await;
+    let ack = chunk_ack_payload(transfer, count - 1).to_vec();
+    client.send_yjs(&YjsFrame { kind: FrameKind::ChunkAck, document: id, seq: 0, payload: ack.into() }).await;
+    let (_, _, second) = chunked_update(&mut client).await;
+    let doc = YDoc::new(1);
+    for update in [first, second] {
+        let scanned = doc.scan(&update).unwrap();
+        assert!(!apply_with_roots(&doc, &scanned).unwrap().pending);
+    }
+    for root in ["t", "u"] {
+        assert_eq!(extract_text(&doc, &Extractor::parse(&format!("text:{root}")).unwrap()).unwrap().len(), 300_000, "{root}");
+    }
+}
+
+/// Review I2: a notice that comes after the load read the store, and before the room is open, reaches the joiner.
+#[tokio::test]
+async fn a_notice_of_a_commit_after_the_read_of_a_load_reaches_the_joiner() {
+    let (server, _clock) = serve(YjsLimits::default()).await;
+    insert(&server, "d2");
+    let gate = server.hub.rooms().hold_next_loaded();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut client, "d1").await;
+    gate.reached().await;
+    let appended = append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    server.hub.rooms().store_notice(&appended);
+    settle(&server).await;
+    gate.release();
+    // The writer can rebuild the room before the joiner is in it or after: the text is in the reply or in an `update`.
+    let reply = binary(&mut client).await;
+    assert_eq!(reply.kind, FrameKind::StateReply);
+    let doc = YDoc::new(1);
+    let read = |update: &[u8]| {
+        assert!(!apply_with_roots(&doc, &doc.scan(update).unwrap()).unwrap().pending);
+        extract_text(&doc, &Extractor::parse("text:t").unwrap()).unwrap()
+    };
+    let mut found = read(read_state_reply(&reply.payload).unwrap().diff);
+    if found.is_empty() {
+        let update = binary(&mut client).await;
+        assert_eq!((update.kind, update.seq), (FrameKind::Update, 1));
+        found = read(&update.payload);
+    }
+    assert_eq!(found, "quokka");
+}
+
+/// Review M2: an update that is over `yjs.maxStateBytes` is refused before it is split.
+#[tokio::test]
+async fn an_apply_over_the_state_limit_is_refused_before_it_is_split() {
+    let (server, _clock) = serve(YjsLimits { max_state_bytes: 1_000, ..YjsLimits::default() }).await;
+    let rooms = server.hub.rooms();
+    let large = text_update(7, "t", &"a".repeat(2_000));
+    assert_eq!(rooms.server_slices(&document("d1"), &large), Err(ServerAppendError::TooLarge));
+    assert!(rooms.server_slices(&document("d1"), &text_update(7, "t", &"a".repeat(500))).is_ok());
+}
+
+/// Review M2: the split takes its memory from the apply budget.
+#[tokio::test]
+async fn the_split_of_an_apply_takes_its_memory_from_the_apply_budget() {
+    let (server, _clock) = serve(YjsLimits { apply_budget_bytes: 1_000, ..YjsLimits::default() }).await;
+    let rooms = server.hub.rooms();
+    let large = text_update(7, "t", &"a".repeat(2_000));
+    assert_eq!(rooms.server_slices(&document("d1"), &large), Err(ServerAppendError::ServerBusy));
+    assert!(rooms.server_slices(&document("d1"), &text_update(7, "t", &"a".repeat(500))).is_ok());
+    assert_eq!(rooms.apply_used(), 0);
+}
+
+/// Review M6: a restore on the copy of a row transaction takes its memory from the apply budget.
+#[tokio::test]
+async fn a_restore_in_a_transaction_takes_its_memory_from_the_apply_budget() {
+    for (budget, refused) in [(1_000_000, true), (YjsLimits::default().apply_budget_bytes, false)] {
+        let (server, _clock) = serve(YjsLimits { apply_budget_bytes: budget, ..YjsLimits::default() }).await;
+        append_in_store(&server, "d1", text_update(7, "t", &"a".repeat(300_000)));
+        let loaded = server.database.yjs_load(&document("d1")).unwrap();
+        let (state, _) = server.hub.rooms().committed_state(&document("d1")).unwrap();
+        let restored = server.hub.rooms().copy_restore(&loaded, &state);
+        assert_eq!(matches!(restored, Err(ServerAppendError::ServerBusy)), refused, "{budget}");
+        assert_eq!(restored.is_ok(), !refused, "{budget}");
+    }
 }
 
 /// Ruling 65: a start scan that finds the store busy is tried again after the text delay, with no open and no append.

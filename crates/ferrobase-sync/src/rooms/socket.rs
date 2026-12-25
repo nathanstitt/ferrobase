@@ -265,17 +265,26 @@ impl ConnYjs {
         true
     }
 
-    /// Queues the held frames of `document`: its `state_reply` went out whole. The merged awareness goes first (as few
+    /// Queues the held frames of `document`: its transfer went out whole. The merged awareness goes first (as few
     /// frames as fit), then the `update` frames in order, then the newest role change. `role` is the read-only flag and
     /// the stickiness of the connection in the room now: a role frame that does not agree with it (of an old entry of
     /// the document, before an open again) is dropped, so the flag that the client keeps is the room's.
-    fn release_held(&mut self, document: [u8; 16], role: Option<(bool, bool)>) {
-        let Some(held) = self.held.remove(&document) else { return };
-        for part in held.awareness.parts(MAX_FRAME_BYTES - HEADER_BYTES) {
+    ///
+    /// An `update` over `chunk_bytes` is given back to send as chunks; the frames after it stay held.
+    fn release_held(&mut self, document: [u8; 16], role: Option<(bool, bool)>, chunk_bytes: usize) -> Option<Vec<u8>> {
+        let mut held = self.held.remove(&document)?;
+        for part in std::mem::take(&mut held.awareness).parts(MAX_FRAME_BYTES - HEADER_BYTES) {
             self.pending.push(encode_frame(&YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(part) }));
         }
-        self.pending.extend(held.updates.into_iter().map(|(_, frame)| frame));
+        while let Some((_, frame)) = held.updates.pop_front() {
+            if frame.len() > HEADER_BYTES.saturating_add(chunk_bytes) {
+                self.held.insert(document, held);
+                return Some(frame);
+            }
+            self.pending.push(frame);
+        }
         self.pending.extend(held.role.into_iter().filter(|frame| agrees_with(frame, role)));
+        None
     }
 
     /// The held `update` frames of all documents.
@@ -556,7 +565,7 @@ impl Connection {
                         tracing::warn!("an awareness snapshot of a room does not decode; it is dropped");
                     }
                 }
-                self.send_state_reply(done.document, seq, payload);
+                self.send_payload(FrameKind::StateReply, done.document, seq, payload);
                 if !self.yjs.outbound.contains_key(&done.document) {
                     self.release_room_frames(done.document);
                 }
@@ -631,22 +640,28 @@ impl Connection {
                 self.yjs.held.entry(decoded.document).or_default().updates.push_back((decoded.seq, frame));
                 return;
             }
+            // A large `update` goes as chunks (spec 12.4); the later frames of the document are held until it is done.
+            FrameKind::Update if decoded.payload.len() > self.hub.rooms().limits().chunk_bytes => {
+                self.send_payload(FrameKind::Update, decoded.document, decoded.seq, decoded.payload.to_vec());
+                return;
+            }
             _ => {}
         }
         self.yjs.pending.push(frame);
     }
 
-    /// Queues a `state_reply`: one frame when its payload fits in `yjs.chunkBytes`, else the chunks of the window.
-    fn send_state_reply(&mut self, document: [u8; 16], seq: u64, payload: Vec<u8>) {
+    /// Queues a `state_reply` or an `update`: one frame when its payload fits in `yjs.chunkBytes`, else the chunks of the
+    /// window.
+    fn send_payload(&mut self, kind: FrameKind, document: [u8; 16], seq: u64, payload: Vec<u8>) {
         let limits = self.hub.rooms().limits();
         if payload.len() <= limits.chunk_bytes {
-            let frame = YjsFrame { kind: FrameKind::StateReply, document, seq, payload: Bytes::from(payload) };
+            let frame = YjsFrame { kind, document, seq, payload: Bytes::from(payload) };
             self.yjs.pending.push(encode_frame(&frame));
             return;
         }
         let transfer = self.yjs.next_transfer;
         self.yjs.next_transfer = transfer.wrapping_add(1).max(1);
-        match ChunkSender::new(FrameKind::StateReply, document, seq, transfer, Bytes::from(payload), limits) {
+        match ChunkSender::new(kind, document, seq, transfer, Bytes::from(payload), limits) {
             Ok(sender) => {
                 let last = self.hub.rooms().now();
                 self.yjs.outbound.insert(document, Outbound { sender, last });
@@ -663,7 +678,7 @@ impl Connection {
         }
     }
 
-    /// Queues the next chunks of the `state_reply` of `document`; after the last one, the frames that it held.
+    /// Queues the next chunks of the transfer of `document`; after the last one, the frames that it held.
     fn send_window(&mut self, document: [u8; 16]) {
         if self.yjs.send_window(document) {
             self.release_room_frames(document);
@@ -673,7 +688,11 @@ impl Connection {
     /// Queues the held frames of `document` (`ConnYjs::release_held`), with the role of the connection in the room now.
     fn release_room_frames(&mut self, document: [u8; 16]) {
         let role = self.yjs.open.get(&document).and_then(|id| self.hub.rooms().role_of(self.id, id));
-        self.yjs.release_held(document, role);
+        let chunk_bytes = self.hub.rooms().limits().chunk_bytes;
+        let Some(large) = self.yjs.release_held(document, role, chunk_bytes) else { return };
+        if let Ok(frame) = decode_frame(&large) {
+            self.send_payload(FrameKind::Update, document, frame.seq, frame.payload.to_vec());
+        }
     }
 
     /// A `chunk_ack` of a chunked `state_reply`: the window moves on.

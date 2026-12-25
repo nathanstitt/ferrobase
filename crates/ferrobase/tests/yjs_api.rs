@@ -208,7 +208,14 @@ async fn scene() -> Scene {
         ..PoolSettings::default()
     };
     let jobs = JobSettings::for_pool(&pool);
-    let built = server_code::start_built("yjs", pool, jobs).await;
+    // The schema of the app: the collections of `notes` and of `other`.
+    let app = server_code::fixture_copy_of(&server_code::fixture_dir("yjs"));
+    let bundle = server_code::built_bundle(app.path()).await;
+    let notes = server_code::compiled_schema(app.path()).await;
+    let script = ferrobase_build::build_schema_bundle(app.path(), "other").await.unwrap();
+    let other = ferrobase_log::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT));
+    let other = other.await.unwrap().unwrap();
+    let built = server_code::start_built_of(app, &[("notes", &notes), ("other", &other)], bundle, pool, jobs).await;
     ferrobase::yjs_service::attach(&built.pool, &built.server.hub, &built.server.database);
     let key = Arc::new(FixedKey);
     built.pool.attach_token_key(key.clone());
@@ -872,6 +879,118 @@ async fn a_large_apply_in_a_transaction_is_update_too_large() {
     assert!(scene.rows("d1").is_empty());
     ok_of(scene.apply("d1", &[("tx", "ctx"), ("title", "j15")], first(9, &"a".repeat(SLICE_BYTES - 100))).await);
     assert_eq!((scene.titled("j15"), scene.rows("d1").len()), (1, 1));
+}
+
+/// Review M1: the size of an update in a transaction is checked before the update is read.
+#[tokio::test]
+async fn a_large_update_in_a_transaction_is_not_read() {
+    let scene = scene().await;
+    let answer = scene.apply("d1", &[("tx", "ctx")], vec![0xff; SLICE_BYTES + 1]).await;
+    assert_eq!(code_of(&answer), "update_too_large");
+    assert_eq!(code_of(&scene.apply("d1", &[("tx", "ctx")], vec![0xff; 100]).await), "invalid_update");
+}
+
+/// Review I1: a caller makes a share token only with the right that the token gives.
+#[tokio::test]
+async fn share_token_needs_the_right_of_its_role() {
+    let scene = scene().await;
+    let row = json!({"id": test_id("d3"), "body": document_of("d3"), "owner": "nobody"});
+    scene.write(json!([{"op": "insert", "collection": "notes/docs", "row": row}])).await;
+    let share = test_id("s1");
+    let soon = (ferrobase_data::Clock::now_ms(&*scene.built.clock) + 3_600_000).to_string();
+    // alice reads `d2` and cannot update it; alice cannot read `d3`.
+    for (role, name) in [("edit", "d2"), ("edit", "d3"), ("read", "d3")] {
+        let mut more = vec![("role", role), ("share", share.as_str()), ("expiresAt", soon.as_str())];
+        for way in [None, Some("ctx")] {
+            more.extend(way.map(|tx| ("tx", tx)));
+            let answer = scene.call("share", name, &more, Vec::new()).await;
+            assert_eq!(code_of(&answer), "not_allowed", "{role} {name} {way:?}");
+        }
+        more.truncate(3);
+        more.push(("tx", "admin"));
+        ok_of(scene.call("share", name, &more, Vec::new()).await);
+    }
+    ok_of(scene.call("share", "d2", &[("role", "read"), ("share", &share), ("expiresAt", &soon)], Vec::new()).await);
+}
+
+/// Review M7: the share row is of the package that makes the token; the document can be of another package.
+#[tokio::test]
+async fn a_package_shares_a_document_of_another_package() {
+    let scene = scene().await;
+    scene.seed("d1", first(7, "shared")).await;
+    let grant = test_id("g1");
+    scene.write(json!([{"op": "insert", "collection": "other/grants", "row": {"id": grant, "doc": test_id("d1")}}])).await;
+    let soon = (ferrobase_data::Clock::now_ms(&*scene.built.clock) + 3_600_000).to_string();
+    let id = test_id("d1");
+    let query = [("op", "share"), ("id", &id), ("shareCollection", "other/grants"), ("share", &grant), ("expiresAt", &soon)];
+    let token = ok_of(request(&scene.client, &scene.base, "other", &query, Vec::new()).await);
+    let (mut client, ready) = Client::hello_with_share(scene.built.server.port, token.as_str().unwrap()).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let document = ulid_bytes(&DocumentId::from(document_of("d1"))).unwrap();
+    client.send_yjs(&YjsFrame { kind: FrameKind::StateRequest, document, seq: 0, payload: Bytes::from(vec![0]) }).await;
+    let reply = client.next_binary().await;
+    let state = read_state_reply(&reply.payload).unwrap();
+    assert_eq!((state.read_only, text_of(&[state.diff.to_vec()], "t")), (true, "shared".to_string()));
+}
+
+/// The owner of the row `name` changes to bob while a version write waits at the writer.
+async fn answer_after_the_owner_changed(scene: &Scene, name: &str, op: &str, more: &[(&str, &str)]) -> Value {
+    let database = &scene.built.server.database;
+    let path: String = database.read_for_tests(|conn| conn.query_row("PRAGMA database_list", [], |row| row.get(2))).unwrap();
+    let (held, release) = database.hold_next_write_for_tests("yjs");
+    let call = ferrobase_log::spawn(scene.call(op, name, more, Vec::new()));
+    guard("the held write", held).await.unwrap();
+    // The writer holds the command and has no transaction open: another connection writes the row.
+    let outside = ferrobase_data::connection::open(path).unwrap();
+    assert_eq!(outside.execute("UPDATE notes_docs SET owner = ?1 WHERE id = ?2", [test_id("bob"), test_id(name)]).unwrap(), 1);
+    drop(release);
+    guard("the call", call).await.unwrap()
+}
+
+/// Review M5: the right of `createVersion` is checked in the transaction of the version write.
+#[tokio::test]
+async fn create_version_checks_the_right_in_its_write() {
+    let scene = scene().await;
+    scene.seed("d1", first(7, "a")).await;
+    let answer = answer_after_the_owner_changed(&scene, "d1", "createVersion", &[]).await;
+    assert_eq!(code_of(&answer), "not_allowed", "{answer}");
+    assert!(scene.versions("d1").is_empty());
+}
+
+/// Review M5: the right of `deleteVersion` is checked in the transaction of the delete.
+#[tokio::test]
+async fn delete_version_checks_the_right_in_its_write() {
+    let scene = scene().await;
+    scene.seed("d1", first(7, "a")).await;
+    let version = ok_of(scene.call("createVersion", "d1", &[], Vec::new()).await)["id"].as_str().unwrap().to_string();
+    let answer = answer_after_the_owner_changed(&scene, "d1", "deleteVersion", &[("version", &version)]).await;
+    assert_eq!(code_of(&answer), "not_allowed", "{answer}");
+    assert_eq!(scene.versions("d1").len(), 1);
+}
+
+/// Review M6: a restore in a transaction reads a version that the transaction made.
+#[tokio::test]
+async fn a_restore_reads_a_version_of_its_transaction() {
+    let scene = scene().await;
+    scene.seed("d1", first(7, "a")).await;
+    let answer = scene.call("createRestore", "d1", &[("tx", "ctx")], item(7, 1, At::After(7, 0), "b")).await;
+    ok_of(answer);
+    assert_eq!(scene.text("d1", "t"), "a");
+}
+
+/// Review M6: the version before an apply or a restore names the user who asked for it.
+#[tokio::test]
+async fn a_version_before_a_change_names_its_user() {
+    let scene = scene().await;
+    scene.seed("d1", first(7, "a")).await;
+    ok_of(scene.apply("d1", &[("version", "before")], item(7, 1, At::After(7, 0), "b")).await);
+    ok_of(scene.apply("d1", &[("version", "before"), ("tx", "ctx")], item(7, 2, At::After(7, 1), "c")).await);
+    let id = scene.built.server.database.yjs_versions(&DocumentId::from(document_of("d1"))).unwrap()[0].id.clone();
+    ok_of(scene.call("restore", "d1", &[("version", &id)], Vec::new()).await);
+    ok_of(scene.call("restore", "d1", &[("version", &id), ("tx", "ctx")], Vec::new()).await);
+    let versions = scene.built.server.database.yjs_versions(&DocumentId::from(document_of("d1"))).unwrap();
+    let by: Vec<_> = versions.iter().map(|version| version.created_by.as_ref().map(|user| user.as_str().to_string())).collect();
+    assert_eq!(by, vec![Some(test_id("alice")); 4], "{versions:?}");
 }
 
 /// J16.

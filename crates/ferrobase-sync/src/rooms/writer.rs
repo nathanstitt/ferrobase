@@ -182,7 +182,9 @@ impl Rooms {
         for (document, appended) in notices {
             // A notice is an append (a row transaction) or a reload: the text waits its delay again. A document with no
             // loaded room has no field to read here; the pass reads it.
-            let Some(room) = self.room(&document).filter(|room| room.opened().is_ok()) else {
+            // A room that still loads keeps the notice: the writer takes it again when the load ends.
+            let room = self.room(&document).filter(|room| !room.keep_notice(&appended));
+            let Some(room) = room.filter(|room| room.opened().is_ok()) else {
                 self.arm_text(&document);
                 continue;
             };

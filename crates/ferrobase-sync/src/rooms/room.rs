@@ -103,6 +103,9 @@ pub(crate) struct Inner {
     /// The batches of the room that are not committed or refused yet (a copy of the count of the work lock): a room
     /// with one does not park.
     pub(crate) uncommitted: usize,
+    /// The sequences of the store notices that came while the room was in `Loading`: its load can have read the store
+    /// before those commits, so the writer takes the notice again when the load ends. Empty for a reload.
+    pub(crate) missed: Option<Vec<u64>>,
 }
 
 /// The frames of a room that wait for the end of its access recheck (ruling 50).
@@ -186,6 +189,7 @@ impl Room {
             last_use,
             park: None,
             uncommitted: 0,
+            missed: None,
         };
         Room {
             document,
@@ -472,9 +476,9 @@ impl Room {
     }
 
     /// Ends the load: the room is `Open` with `opened`, or `Broken` with `failure` (also a loaded room whose document is
-    /// poisoned: its document goes). Each waiting open goes on.
-    pub(crate) fn end_load(&self, outcome: Result<Opened, OpenRefusal>) {
-        {
+    /// poisoned: its document goes). Each waiting open goes on. It gives the notice that came during the load.
+    pub(crate) fn end_load(&self, outcome: Result<Opened, OpenRefusal>) -> Option<Vec<u64>> {
+        let missed = {
             let mut inner = self.lock();
             match outcome {
                 Ok(opened) => {
@@ -487,8 +491,20 @@ impl Room {
                     inner.state = RoomState::Broken;
                 }
             }
-        }
+            inner.missed.take()
+        };
         self.loaded.send_replace(true);
+        missed
+    }
+
+    /// Keeps the store notice of `appended` when the room still loads; false when it does not.
+    pub(crate) fn keep_notice(&self, appended: &[u64]) -> bool {
+        let mut inner = self.lock();
+        if !matches!(inner.state, RoomState::Loading) {
+            return false;
+        }
+        inner.missed.get_or_insert_default().extend_from_slice(appended);
+        true
     }
 
     /// Puts the document of a rebuild in place of the one in memory; the state does not change.

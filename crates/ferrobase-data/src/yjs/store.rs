@@ -18,10 +18,10 @@ pub(crate) enum YjsOp {
     Append(Vec<AppendBatch>),
     /// `Database::yjs_compact`.
     Compact { document: DocumentId, seq: u64, state: Vec<u8> },
-    /// `Database::yjs_create_version`.
-    CreateVersion { document: DocumentId, row: VersionRow, state: Vec<u8> },
-    /// `Database::yjs_delete_version`.
-    DeleteVersion { document: DocumentId, id: String },
+    /// `Database::yjs_create_version`; with a `user`, `Database::yjs_create_version_for`.
+    CreateVersion { document: DocumentId, row: VersionRow, state: Vec<u8>, user: Option<User> },
+    /// `Database::yjs_delete_version`; with a `user`, `Database::yjs_delete_version_for`.
+    DeleteVersion { document: DocumentId, id: String, user: Option<User> },
     /// `Database::yjs_mark_notified`.
     MarkNotified { document: DocumentId, seq: u64 },
     /// `Database::yjs_mark_text`.
@@ -34,6 +34,8 @@ pub(crate) enum YjsAnswer {
     Appended(Vec<Appended>),
     /// A write with no result.
     Done,
+    /// The user of a version write does not pass the update rule of the row, or the row is gone: nothing was written.
+    Refused(AppendRefusal),
     /// Whether a delete found its row.
     Deleted(bool),
     /// The end of a compaction.
@@ -208,12 +210,17 @@ pub(crate) fn append_on(
         return Ok(Err(AppendRefusal::DatabaseChanged));
     }
     if let Some(version) = &batch.version {
+        // A batch with a version is a server append or a restore: it has one user, or none.
+        let created_by = match &batch.source {
+            BatchSource::Users(users) => users.first().map(|user| user.id.as_str()),
+            BatchSource::Server { .. } | BatchSource::Share(_) => None,
+        };
         let inserted = insert_version(
             conn,
             batch.document.as_str(),
             &version.id,
             (row.seq, &version.state),
-            (version.kind, version.label.as_deref(), None),
+            (version.kind, version.label.as_deref(), created_by),
             now_ms,
         );
         match inserted {
@@ -237,6 +244,34 @@ pub(crate) fn append_on(
             .map_err(storage)?;
     }
     Ok(Ok(next))
+}
+
+/// [`refusal_of`] for the user of a version write; none for full authority.
+fn refusal_of_user(
+    conn: &Connection,
+    schema: &Schema,
+    target: &(String, String, String),
+    user: Option<User>,
+) -> Result<Option<AppendRefusal>, StoreError> {
+    match user {
+        Some(user) => refusal_of(conn, schema, target, &BatchSource::Users(vec![user])),
+        None => Ok(None),
+    }
+}
+
+/// The sequence and the state of the version `id` of `document`.
+pub(crate) fn version_state_on(conn: &Connection, document: &DocumentId, id: &str) -> Result<(u64, Vec<u8>), StoreError> {
+    known(conn, document)?;
+    let found = conn
+        .prepare_cached("SELECT seq, state FROM _yjs_versions WHERE document = ?1 AND id = ?2")
+        .and_then(|mut statement| {
+            statement
+                .query_row(rusqlite::params![document.as_str(), id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+                .optional()
+        })
+        .map_err(storage)?;
+    let (seq, state) = found.ok_or_else(|| StoreError::UnknownVersion(id.to_string()))?;
+    Ok((unsigned(seq)?, state))
 }
 
 /// Inserts a version row: (`seq`, `state`), (`kind`, `label`, `created_by`).
@@ -314,14 +349,20 @@ pub(crate) fn yjs_alone(conn: &mut Connection, schema: &Schema, op: YjsOp, now_m
             let after = known(&tx, &document)?;
             YjsAnswer::Compacted(Compacted { written: true, log_bytes: after.log_bytes, log_rows: after.log_rows })
         }
-        YjsOp::CreateVersion { document, row, state } => {
-            known(&tx, &document)?;
+        YjsOp::CreateVersion { document, row, state, user } => {
+            let target = known(&tx, &document)?.target;
+            if let Some(refusal) = refusal_of_user(&tx, schema, &target, user)? {
+                return Ok(YjsAnswer::Refused(refusal));
+            }
             let by = row.created_by.as_ref().map(UserId::as_str);
             insert_version(&tx, document.as_str(), &row.id, (row.seq, &state), (row.kind, row.label.as_deref(), by), row.created_at)?;
             YjsAnswer::Done
         }
-        YjsOp::DeleteVersion { document, id } => {
-            known(&tx, &document)?;
+        YjsOp::DeleteVersion { document, id, user } => {
+            let target = known(&tx, &document)?.target;
+            if let Some(refusal) = refusal_of_user(&tx, schema, &target, user)? {
+                return Ok(YjsAnswer::Refused(refusal));
+            }
             let deleted = tx
                 .prepare_cached("DELETE FROM _yjs_versions WHERE document = ?1 AND id = ?2")
                 .and_then(|mut statement| statement.execute(rusqlite::params![document.as_str(), id]))
@@ -464,7 +505,7 @@ impl Database {
     pub fn yjs_append(&self, batches: Vec<AppendBatch>) -> Result<Vec<Appended>, StoreError> {
         match written(self, YjsOp::Append(batches))? {
             YjsAnswer::Appended(appended) => Ok(appended),
-            YjsAnswer::Done | YjsAnswer::Deleted(_) | YjsAnswer::Compacted(_) => {
+            YjsAnswer::Done | YjsAnswer::Refused(_) | YjsAnswer::Deleted(_) | YjsAnswer::Compacted(_) => {
                 Err(StoreError::Storage("the writer gave another answer to an append".into()))
             }
         }
@@ -482,7 +523,7 @@ impl Database {
     pub fn yjs_compact(&self, document: &DocumentId, seq: u64, state: Vec<u8>) -> Result<Compacted, StoreError> {
         match written(self, YjsOp::Compact { document: document.clone(), seq, state })? {
             YjsAnswer::Compacted(compacted) => Ok(compacted),
-            YjsAnswer::Done | YjsAnswer::Appended(_) | YjsAnswer::Deleted(_) => {
+            YjsAnswer::Done | YjsAnswer::Refused(_) | YjsAnswer::Appended(_) | YjsAnswer::Deleted(_) => {
                 Err(StoreError::Storage("the writer gave another answer to a compaction".into()))
             }
         }
@@ -529,7 +570,30 @@ impl Database {
     ///
     /// `unknown_document`; `conflict` for a used version id; `storage`, `read_only`, `server_busy`.
     pub fn yjs_create_version(&self, document: &DocumentId, row: VersionRow, state: Vec<u8>) -> Result<(), StoreError> {
-        written(self, YjsOp::CreateVersion { document: document.clone(), row, state }).map(|_| ())
+        written(self, YjsOp::CreateVersion { document: document.clone(), row, state, user: None }).map(|_| ())
+    }
+
+    /// [`Database::yjs_create_version`] for a user: the update rule of the row is checked in the transaction of the
+    /// write. The inner error is the refusal.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::yjs_create_version`].
+    pub fn yjs_create_version_for(
+        &self,
+        user: &User,
+        document: &DocumentId,
+        row: VersionRow,
+        state: Vec<u8>,
+    ) -> Result<Result<(), AppendRefusal>, StoreError> {
+        match written(self, YjsOp::CreateVersion { document: document.clone(), row, state, user: Some(user.clone()) })? {
+            YjsAnswer::Done => Ok(Ok(())),
+            YjsAnswer::Refused(refusal) => Ok(Err(refusal)),
+            // No other answer comes for a version write.
+            YjsAnswer::Appended(_) | YjsAnswer::Deleted(_) | YjsAnswer::Compacted(_) => {
+                Err(StoreError::Storage("the writer gave another answer to a version".into()))
+            }
+        }
     }
 
     /// The versions of a document, oldest first, with no state.
@@ -577,26 +641,8 @@ impl Database {
     ///
     /// `unknown_document`; `not_found` for no version with the id; `storage`, `server_busy`.
     pub fn yjs_version_state(&self, document: &DocumentId, id: &str) -> Result<(u64, Vec<u8>), StoreError> {
-        self.with_reader(|conn| {
-            Ok((|| {
-                // `with_reader` runs this in one read transaction.
-                let tx = conn;
-                known(tx, document)?;
-                let found = tx
-                    .prepare_cached("SELECT seq, state FROM _yjs_versions WHERE document = ?1 AND id = ?2")
-                    .and_then(|mut statement| {
-                        statement
-                            .query_row(rusqlite::params![document.as_str(), id], |row| {
-                                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-                            })
-                            .optional()
-                    })
-                    .map_err(storage)?;
-                let (seq, state) = found.ok_or_else(|| StoreError::UnknownVersion(id.to_string()))?;
-                Ok((unsigned(seq)?, state))
-            })())
-        })
-        .map_err(read_failure)?
+        // `with_reader` runs this in one read transaction.
+        self.with_reader(|conn| Ok(version_state_on(conn, document, id))).map_err(read_failure)?
     }
 
     /// Deletes a version of a document; false when it had none with the id.
@@ -605,8 +651,24 @@ impl Database {
     ///
     /// `unknown_document`, `storage`, `read_only`, `server_busy`.
     pub fn yjs_delete_version(&self, document: &DocumentId, id: &str) -> Result<bool, StoreError> {
-        match written(self, YjsOp::DeleteVersion { document: document.clone(), id: id.to_string() })? {
+        match written(self, YjsOp::DeleteVersion { document: document.clone(), id: id.to_string(), user: None })? {
             YjsAnswer::Deleted(deleted) => Ok(deleted),
+            YjsAnswer::Done | YjsAnswer::Refused(_) | YjsAnswer::Appended(_) | YjsAnswer::Compacted(_) => {
+                Err(StoreError::Storage("the writer gave another answer to a delete".into()))
+            }
+        }
+    }
+
+    /// [`Database::yjs_delete_version`] for a user: the update rule of the row is checked in the transaction of the
+    /// delete. The inner error is the refusal.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::yjs_delete_version`].
+    pub fn yjs_delete_version_for(&self, user: &User, document: &DocumentId, id: &str) -> Result<Result<bool, AppendRefusal>, StoreError> {
+        match written(self, YjsOp::DeleteVersion { document: document.clone(), id: id.to_string(), user: Some(user.clone()) })? {
+            YjsAnswer::Deleted(deleted) => Ok(Ok(deleted)),
+            YjsAnswer::Refused(refusal) => Ok(Err(refusal)),
             YjsAnswer::Done | YjsAnswer::Appended(_) | YjsAnswer::Compacted(_) => {
                 Err(StoreError::Storage("the writer gave another answer to a delete".into()))
             }

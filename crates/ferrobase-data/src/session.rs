@@ -513,6 +513,14 @@ pub enum TxRequest {
     /// A version of a document with its full state, in the open transaction. The answer is [`TxReply::Done`]. A guard
     /// gets `unavailable_here`.
     YjsVersion(Box<NewVersion>),
+    /// The state of a version of a document as the open transaction sees it (its own versions too). The answer is
+    /// [`TxReply::YjsVersionState`]; a guard gets `unavailable_here`.
+    YjsVersionState {
+        /// The document.
+        document: crate::yjs::DocumentId,
+        /// The id of the version.
+        id: String,
+    },
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
@@ -563,6 +571,8 @@ pub enum TxReply {
     YjsAppended(crate::yjs::Appended),
     /// The answer of `YjsLoad`.
     YjsLoaded(Box<crate::yjs::Loaded>),
+    /// The answer of `YjsVersionState`.
+    YjsVersionState(Vec<u8>),
     /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as
     /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
     /// survives a crash of the process; a power loss can lose it (spec section 8.10).

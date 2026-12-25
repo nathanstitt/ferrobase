@@ -182,6 +182,8 @@ struct Hooks {
     failing_loads: std::sync::atomic::AtomicUsize,
     /// The gate that the next load waits at before it reads (`hold_next_load`).
     held_load: Mutex<Option<LoadGate>>,
+    /// The gate that the next load waits at after it read the store (`hold_next_loaded`).
+    held_loaded: Mutex<Option<LoadGate>>,
     /// The next encode of a `state_reply` acts as on a poisoned document (`poison_next_encode`).
     poisoned_encode: std::sync::atomic::AtomicBool,
     /// The gate that the next append call of the writer waits at (`hold_next_append`).
@@ -760,6 +762,15 @@ impl Rooms {
         self.wake.notify_one();
     }
 
+    /// Queues again the notice of `appended` that a loading room kept; an empty one is a reload.
+    pub(crate) fn notice_again(&self, document: &DocumentId, appended: &[u64]) {
+        let mut notices: Vec<_> = appended.iter().map(|seq| (document.clone(), Some(*seq))).collect();
+        if notices.is_empty() {
+            notices.push((document.clone(), None));
+        }
+        self.push_notices(notices);
+    }
+
     /// The documents whose rooms the writer reloads now, each one time, with the sequences that row transactions appended.
     fn take_notices(&self) -> Vec<(DocumentId, Vec<u64>)> {
         let mut at = HashMap::new();
@@ -915,6 +926,18 @@ impl Rooms {
     /// The gate of `hold_next_load`, once.
     pub(crate) fn take_held_load(&self) -> Option<LoadGate> {
         locked(&self.hooks.held_load).take()
+    }
+
+    /// The next load waits at the gate that this gives after it read the store and before the room is open (a test hook).
+    pub fn hold_next_loaded(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_loaded) = Some(gate.clone());
+        gate
+    }
+
+    /// The gate of `hold_next_loaded`, once.
+    pub(crate) fn take_held_loaded(&self) -> Option<LoadGate> {
+        locked(&self.hooks.held_loaded).take()
     }
 
     /// The next append call of the writer waits at the gate that this gives, with its batches taken (a test hook).

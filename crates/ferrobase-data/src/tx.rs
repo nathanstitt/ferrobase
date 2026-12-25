@@ -89,7 +89,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::YjsAppend(_) | TxRequest::YjsVersion(_) => {
                 Some(unavailable("a guard cannot write a Yjs document: a guard reads only"))
             }
-            TxRequest::YjsLoad { .. } => Some(unavailable("a guard cannot load a Yjs document")),
+            TxRequest::YjsLoad { .. } | TxRequest::YjsVersionState { .. } => Some(unavailable("a guard cannot load a Yjs document")),
             TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
                 Some(unavailable("a guard cannot read or change the record of seeding"))
             }
@@ -156,6 +156,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::YjsAppend(batch) => self.yjs_append(batch),
             TxRequest::YjsLoad { target, user } => self.yjs_load_for_write(&target, user.as_ref()),
             TxRequest::YjsVersion(version) => self.yjs_version(&version),
+            TxRequest::YjsVersionState { document, id } => self.yjs_version_state_in_tx(&document, &id),
             TxRequest::SeedOwned { package, env, collection, id } => self.seed_owned(&package, &env, &collection, &id),
             TxRequest::SeedMark { package, env, collection, id, run } => self.seed_mark(&package, &env, &collection, &id, run),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
@@ -302,6 +303,20 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 field: None,
                 reason: None,
             }),
+            Err(error) => self.fail(WriteError::Storage(error.to_string())),
+        }
+    }
+
+    /// `TxRequest::YjsVersionState`: the state of a version, read in the transaction.
+    fn yjs_version_state_in_tx(&mut self, document: &crate::yjs::DocumentId, id: &str) -> TxReply {
+        if self.w.cap.is_none() {
+            return unavailable("a Yjs version works only in an explicit transaction (db.transaction)");
+        }
+        match crate::yjs::version_state_on(self.w.conn, document, id) {
+            Ok((_, state)) => TxReply::YjsVersionState(state),
+            Err(error @ (crate::yjs::StoreError::UnknownVersion(_) | crate::yjs::StoreError::UnknownDocument(_))) => {
+                TxReply::Failed(DbError { code: error.code(), message: error.to_string(), field: None, reason: None })
+            }
             Err(error) => self.fail(WriteError::Storage(error.to_string())),
         }
     }

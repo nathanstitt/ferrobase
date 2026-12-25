@@ -7,7 +7,7 @@ routes.post('/yjs', async (request) => {
     const target = { collection: 'notes/docs', id: query.get('id') ?? '', field: 'body' }
     try {
         if (query.get('op') === 'share') {
-            const share = { collection: 'notes/shares', id: query.get('share') ?? '' }
+            const share = { collection: query.get('shareCollection') ?? 'notes/shares', id: query.get('share') ?? '' }
             const expiresAt = Number(query.get('expiresAt'))
             return Response.json({ ok: await yjs.shareToken({ document: target, role: 'read', share, expiresAt }) })
         }

@@ -4,7 +4,7 @@ use std::{path::Path, sync::Arc};
 
 use ferrobase_data::{HookTimer, TestClock};
 use ferrobase_js::{Bundle, JobSettings, Jobs, Pool, PoolSettings};
-use ferrobase_sync::test_support::{TestServer, start_with_bundle};
+use ferrobase_sync::test_support::{PACKAGE, TestServer, start_with_bundle_of};
 
 #[path = "package_server.rs"]
 pub mod package_server;
@@ -170,9 +170,20 @@ pub async fn start_built_with(
     pool_settings: PoolSettings,
     job_settings: JobSettings,
 ) -> Built {
+    start_built_of(app, &[(PACKAGE, schema_json)], bundle, pool_settings, job_settings).await
+}
+
+/// As `start_built_with`, with the compiled schema of each package of `schemas`.
+pub async fn start_built_of(
+    app: tempfile::TempDir,
+    schemas: &[(&str, &str)],
+    bundle: Bundle,
+    pool_settings: PoolSettings,
+    job_settings: JobSettings,
+) -> Built {
     let clock = Arc::new(TestClock::at(START_MS));
     let timer = LimitTimer::new();
-    let (server, pool) = start_with_bundle(schema_json, bundle.clone(), pool_settings.clone(), clock.clone(), timer.clone()).await;
+    let (server, pool) = start_with_bundle_of(schemas, bundle.clone(), pool_settings.clone(), clock.clone(), timer.clone()).await;
     pool.hold_limits_for_tests();
     let jobs = Jobs::start(pool.clone(), server.database.clone(), job_settings).unwrap_or_else(|error| panic!("{error}"));
     Built { server, pool, jobs, clock, timer, app, bundle, pool_settings, job_settings }

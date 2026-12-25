@@ -72,11 +72,9 @@ pub trait AppYjs: Send + Sync {
     /// Restores a version as new edits; the answer is the new document sequence.
     fn restore(&self, caller: YjsCaller, target: DocTarget, version: String, expect_seq: Option<u64>) -> YjsFuture<u64>;
     /// The document of a share token: `not_found` when the share row is not there, `unknown_document` when the document
-    /// is not. It checks no user rule.
-    fn share_target(&self, target: DocTarget, share: (CollectionName, RowId)) -> YjsFuture<DocumentId>;
-    /// The state of a version of the document of `target`, after the update rule of `caller`: `not_found` when the
-    /// document has no such version.
-    fn version_state(&self, caller: YjsCaller, target: DocTarget, version: String) -> YjsFuture<Bytes>;
+    /// is not. A user must have the right that the token gives (the update rule when `edit`, else the read rule), or
+    /// `not_allowed`.
+    fn share_target(&self, caller: YjsCaller, target: DocTarget, share: (CollectionName, RowId), edit: bool) -> YjsFuture<DocumentId>;
     /// The largest update that one batch holds.
     fn slice_bytes(&self) -> usize;
     /// A new version id.
@@ -360,7 +358,7 @@ async fn run(
             let versions = service.versions(caller, target).await?;
             done(versions.iter().map(version_value).collect())
         }
-        ("yjs.shareToken", _) => done(share_token(outside, &*service, &request, target).await?),
+        ("yjs.shareToken", _) => done(share_token(outside, &*service, &request, caller, target).await?),
         ("yjs.apply", None) => {
             let (expect_seq, label) = (request.optional_seq("expectSeq")?, request.optional_text("version")?);
             let update = bytes.ok_or_else(|| request.broken("update"))?;
@@ -379,10 +377,11 @@ async fn run(
         ("yjs.apply", Some(tx)) => {
             let (expect_seq, label) = (request.optional_seq("expectSeq")?, request.optional_text("version")?);
             let update = bytes.ok_or_else(|| request.broken("update"))?;
-            service.scan(&update)?;
+            // The size first: a large update is not read.
             if update.len() > service.slice_bytes() {
                 return Err(YjsCallError::new("update_too_large", "an update in a transaction is at most one slice"));
             }
+            service.scan(&update)?;
             let loaded = load(&tx, &caller, target).await?;
             expect(&loaded, expect_seq)?;
             let batch = copy_of(service.clone(), loaded, move |service, loaded| {
@@ -403,8 +402,13 @@ async fn run(
         }
         ("yjs.restore", Some(tx)) => {
             let (version, expect_seq) = (request.text("version")?, request.optional_seq("expectSeq")?);
-            let state = service.version_state(caller.clone(), target.clone(), version).await?;
+            // The load checks the update rule; the version is read in the transaction, which can have made it.
             let loaded = load(&tx, &caller, target).await?;
+            let read = TxRequest::YjsVersionState { document: loaded.document.clone(), id: version };
+            let state = match on_handle_claimed(tx.clone(), read, WriteClaim::new()).await {
+                TxReply::YjsVersionState(state) => state,
+                other => return Err(failure_of(other)),
+            };
             expect(&loaded, expect_seq)?;
             let batch = copy_of(service.clone(), loaded, move |service, loaded| {
                 let restored = service.copy_restore(loaded, &state)?;
@@ -523,7 +527,13 @@ async fn append(tx: &Arc<TxHandle>, caller: &YjsCaller, batch: Batch) -> Result<
 
 /// `yjs.shareToken` (spec 14.5; ruling 53 as amended): a signed token of the package that calls, for a share row of
 /// that package. The document can belong to another package.
-async fn share_token(outside: &Outside, service: &dyn AppYjs, request: &Request<'_>, target: DocTarget) -> Result<Value, YjsCallError> {
+async fn share_token(
+    outside: &Outside,
+    service: &dyn AppYjs,
+    request: &Request<'_>,
+    caller: YjsCaller,
+    target: DocTarget,
+) -> Result<Value, YjsCallError> {
     let edit = match request.text("role")?.as_str() {
         "edit" => true,
         "read" => false,
@@ -551,7 +561,7 @@ async fn share_token(outside: &Outside, service: &dyn AppYjs, request: &Request<
     })
     .to_string();
     let owner = target.collection.package().map_or("core", PackageName::as_str).to_string();
-    service.share_target(target, (collection, id)).await?;
+    service.share_target(caller, target, (collection, id), edit).await?;
     let key = outside.pool.token_key().ok_or_else(|| unavailable(request.name, "no key is attached"))?;
     let package = outside.package.as_str();
     let sign = SignRequest { purpose: SHARE_PURPOSE, subject: package, data: &data, ttl_ms };
