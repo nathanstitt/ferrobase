@@ -1481,7 +1481,7 @@ mod tests {
     /// is a line that does not read the value of the header; the one read is `parse_bearer` in [`bearer`]. A new line
     /// fails the test, so a person must look at it. Comment lines are not code.
     const HEADER_LINES: [&str; 3] = [
-        "ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, RETRY_AFTER, SET_COOKIE,",
+        "ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH,",
         ".filter(|(name, _)| *name != AUTHORIZATION && *name != COOKIE)",
         "if headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {",
     ];

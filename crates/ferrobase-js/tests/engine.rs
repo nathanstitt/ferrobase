@@ -468,9 +468,11 @@ fn a_nested_call_on_a_write_runtime_runs_while_its_parent_waits() {
     driver.started(1);
     let (request, _) = driver.request(1);
     driver.begin_with(&thread, 2, Some(1), hook(1), input, far);
-    assert_eq!(driver.run(2), CallEnd::Done { result: "null".to_string(), record: Some("{\"id\":\"r\",\"title\":\"b\"}".to_string()) });
+    // The answer of a before hook holds only the fields that the hook changed.
+    let patch = |set: &str| Some(format!("{{\"set\":{set},\"removed\":[]}}"));
+    assert_eq!(driver.run(2), CallEnd::Done { result: "null".to_string(), record: patch("{\"title\":\"b\"}") });
     thread.answer(1, request, "null".to_string()).unwrap();
-    assert_eq!(driver.ended(1), CallEnd::Done { result: "null".to_string(), record: Some("{\"id\":\"r\"}".to_string()) });
+    assert_eq!(driver.ended(1), CallEnd::Done { result: "null".to_string(), record: patch("{}") });
     // A cut of the nested call while its parent waits ends the parent too, and the runtime is made again (Task 12
     // fix round 1, a ruling of spec 7.3): the lost wake-up of facts section 7, item 9, cannot occur, as the parent
     // does not wait.
