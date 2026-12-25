@@ -253,7 +253,9 @@ fn a_pool_of_the_start_shares_its_counts() {
         let runtime = tokio_runtime();
         let (of_start, other) = (EngineCounts::new(), EngineCounts::new());
         let leak = "jobs.define('leak', () => { __test.leak(); return 'leak' })\n";
-        let settings = |counts: &Arc<EngineCounts>| PoolSettings { counts: counts.clone(), ..shared_settings(1, 2) };
+        // No idle runtime: the runtime of each leak is dropped at the end of its call, so it is kept aside and counted
+        // then, not kept idle.
+        let settings = |counts: &Arc<EngineCounts>| PoolSettings { counts: counts.clone(), idle_runtimes: 0, ..shared_settings(1, 2) };
         let pools = [pool_with(leak, settings(&of_start)), pool_with(leak, settings(&of_start)), pool_with(leak, settings(&other))];
         for (index, pool) in pools.iter().enumerate() {
             let result = job_result(&spawn_job(&runtime, pool, "leak", Duration::from_secs(3600)), "the leak");

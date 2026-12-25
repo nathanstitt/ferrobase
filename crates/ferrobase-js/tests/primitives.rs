@@ -992,10 +992,34 @@ hooks.guard('notes/notes', 'update', async () => {{
     assert!(server.get(&authors(), "a1").is_none());
 }
 
+/// The bound of a hold of the writer in the tests of two calls with an open transaction: the transaction limit of the
+/// pool (G107). The limits of the database are one hour, so a move of the clock past this bound ends the hold and not
+/// the transaction.
+const HOLD_BOUND: Duration = Duration::from_secs(1);
+
+/// The server of `body` for a test where a call starts while another call holds a transaction open: the pool's bound
+/// of a hold is `HOLD_BOUND`, and the limits of the database are one hour.
+fn hold_server(body: &str) -> Server {
+    let settings = PoolSettings { guard_limits: HookLimits { db_transaction: HOLD_BOUND, ..HookLimits::default() }, ..settings() };
+    let hour = support::HOUR;
+    let hook_limits = HookLimits { record: hour, commit: hour, transaction: hour, wall: hour, db_transaction: hour, ..HookLimits::default() };
+    let options = Options { hook_limits, ..options() };
+    server_with(body, settings, options)
+}
+
+impl Server {
+    /// Moves the clock past the bound of the hold of the writer and wakes the held limits: a call that holds a
+    /// transaction open no longer holds the starts of its thread back (G107), and the transaction goes on.
+    fn pass_the_hold(&self) {
+        self.timer.advance(HOLD_BOUND + Duration::from_millis(1));
+        self.pool.wake_limits_for_tests();
+    }
+}
+
 #[test]
 fn two_calls_on_one_shared_thread_have_each_their_own_writer_scope() {
     let (n1, owner) = (test_id("n1"), test_id("alice"));
-    let server = server(&format!(
+    let server = hold_server(&format!(
         "jobs.define('a', () => db.transaction(async (tx) => {{
     await tx.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'a' }})
     let code = 'ran'
@@ -1012,6 +1036,8 @@ jobs.define('b', async () => {{
     let runtime = tokio_runtime();
     let a = server.job(&runtime, "a", "null");
     seen(&server.pool, "wait:a");
+    // A's open transaction holds the starts of the thread back until the bound of its hold (G107).
+    server.pass_the_hold();
     let b = server.job(&runtime, "b", "null");
     assert_eq!(within_guard(&b, "the result of B"), Ok("\"read\"".to_string()));
     server.pool.open_for_tests("a");
@@ -1170,19 +1196,22 @@ fn the_end_of_a_call_rolls_back_its_open_transaction_and_the_writer_goes_on() {
     memory.write(&alice(), vec![insert(note("n2", "alice", false, "n2"))]).unwrap();
     assert!(memory.get(&notes(), "n1").is_none());
     // (b) The end of the thread.
-    let ended = server(&ending_jobs());
+    // A's open transaction holds the starts of the thread back until the bound of its hold (G107).
+    let ended = hold_server(&ending_jobs());
     let runtime = tokio_runtime();
     let a = ended.job(&runtime, "hold", "null");
     seen(&ended.pool, "wait:hold");
+    ended.pass_the_hold();
     let b = ended.job(&runtime, "panic", "null");
     assert_eq!(within_guard(&b, "the result of B"), Err(CallError::Recreated("panic")));
     assert_eq!(within_guard(&a, "the result of A"), Err(CallError::Recreated("panic")));
     ended.write(&alice(), vec![insert(note("n2", "alice", false, "n2"))]).unwrap();
     assert!(ended.get(&notes(), "n1").is_none());
     // (c) The memory of another call ends no transaction.
-    let other = server(&ending_jobs());
+    let other = hold_server(&ending_jobs());
     let a = other.job(&runtime, "keep", "null");
     seen(&other.pool, "wait:keep");
+    other.pass_the_hold();
     let b = other.job(&runtime, "fill", "null");
     assert_eq!(within_guard(&b, "the result of B"), Err(CallError::OutOfMemory));
     other.pool.open_for_tests("keep");

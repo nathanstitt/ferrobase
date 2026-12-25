@@ -94,7 +94,8 @@ pub use pages::FrameAncestors;
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{
-    Pool, PoolCounts, PoolError, PoolId, PoolKey, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions,
+    AFTER_RUNS_PER_THREAD, DEFAULT_IDLE_RUNTIMES, Pool, PoolCounts, PoolError, PoolId, PoolKey, PoolSettings, RouteHold, SeedTimers,
+    SessionFor, WAIT_GUARD, default_after_calls, default_server_sessions,
 };
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;

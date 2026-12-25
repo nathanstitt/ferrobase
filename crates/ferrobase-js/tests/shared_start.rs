@@ -315,7 +315,11 @@ impl TxServer {
 /// The pool settings of the hold tests: one shared thread of 8 places, no idle runtime (each start is a load), and the
 /// transaction limit of the pool (the bound of a hold) 1 s.
 fn hold_settings() -> PoolSettings {
-    PoolSettings { guard_limits: HookLimits { db_transaction: Duration::from_secs(1), ..HookLimits::default() }, ..shared_settings(1, 8) }
+    PoolSettings {
+        guard_limits: HookLimits { db_transaction: Duration::from_secs(1), ..HookLimits::default() },
+        idle_runtimes: 0,
+        ..shared_settings(1, 8)
+    }
 }
 
 /// The code of the hold tests: job `tx` holds a transaction open at the gate `w`, job `a` marks its start.
@@ -487,6 +491,8 @@ fn twenty_transactions_behind_gated_loads_get_no_refusal() {
     let runtime = tokio_runtime();
     let settings = PoolSettings {
         guard_limits: HookLimits { db_transaction: Duration::from_secs(1), ..HookLimits::default() },
+        // Each start is a load: no idle runtime.
+        idle_runtimes: 0,
         ..shared_settings(1, 32)
     };
     let server = TxServer::start(TX_BURST, settings, Duration::from_secs(1));

@@ -89,8 +89,10 @@ fn the_need_of_a_pool() {
         shared_call_memory_bytes: 16 * 1024 * 1024,
         ..PoolSettings::default()
     };
-    assert_eq!(pool_need_bytes(&settings), 6 * 134_217_728 + 2 * 16_777_216);
-    assert_eq!(pool_need_bytes(&settings), 6 * 128 * MIB + 2 * 16 * MIB);
+    // The library default keeps 2 idle runtimes on each shared thread (`DEFAULT_IDLE_RUNTIMES`), and each holds one place.
+    assert_eq!(settings.idle_runtimes, 2);
+    assert_eq!(pool_need_bytes(&settings), 6 * 134_217_728 + 2 * 2 * 16_777_216);
+    assert_eq!(pool_need_bytes(&settings), 6 * 128 * MIB + 2 * 2 * 16 * MIB);
 }
 
 /// G105 fix round 1: each shared thread keeps its idle runtimes (`PoolSettings::kept_runtimes`), and each holds one call
