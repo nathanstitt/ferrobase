@@ -2355,6 +2355,32 @@ function makeView(P, view, as, prefix, actor = null) {
             }
         },
     }
+    // `db.auditLog(query)`: the module's `db` (and `db.as(user)`), `ctx.db` of a route and `ctx.admin.db`. A transaction
+    // has none: the call holds the writer. Rust reads each field of the query again.
+    if (view === 'global' || view === 'admin' || view === 'route') {
+        defineValue(functions, 'auditLog', async (query) => {
+            checkScope(name('auditLog'), view)
+            if (query !== undefined && query !== null && !isPlainObject(query)) {
+                throw typeError(name('auditLog'), 'the query must be a plain object')
+            }
+            const fields = { query: query === undefined || query === null ? null : plainValue(query, 'query') }
+            const page = await request('auditLog', 'auditLog', fields)
+            return { rows: page.rows, next: page.next }
+        })
+    }
+    // `db.audit.event(event)` (audit design 12): the global `db`, `ctx.admin.db` (each also with `withActor`) and the handle
+    // of a transaction, never with `as`. Outside a transaction it is a commit of its own; in one it joins that commit. The
+    // package of the row is the package of this module: Rust takes it from the natives, never from the event. Rust checks
+    // each value again.
+    const events = (view === 'global' || view === 'admin' || view === 'tx') && as === null
+    const event = async (fields) => {
+        checkScope(name('audit.event'), view)
+        if (!isPlainObject(fields)) throw typeError(name('audit.event'), 'the event must be a plain object: { kind, collection, record, detail }')
+        const value = plainValue(fields, 'event')
+        // Outside a transaction of a job run the event takes the next order number, as Rust gives it a key.
+        writeScope(view, null)
+        await request('audit.event', 'auditEvent', { event: value })
+    }
     if (as === null && actor === null) {
         defineValue(functions, 'as', (user) => makeView(P, view, userArg(`${prefix}.as`, user), prefix))
     }
@@ -2371,6 +2397,11 @@ function makeView(P, view, as, prefix, actor = null) {
     const guarded = {}
     const keys = ReflectOwnKeys(functions)
     for (let i = 0; i < keys.length; i++) defineValue(guarded, keys[i], inCallOnly(name(keys[i]), functions[keys[i]]))
+    if (events) {
+        const audit = {}
+        defineValue(audit, 'event', inCallOnly(name('audit.event'), event))
+        defineValue(guarded, 'audit', ObjectFreeze(audit))
+    }
     return ObjectFreeze(guarded)
 }
 
@@ -2510,7 +2541,7 @@ function makeViews(P) {
 
 /** A `db` whose each function throws `unavailable_here` with the text `why`. */
 function stubDb(why) {
-    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'read', 'as', 'withActor', 'transaction']
+    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'read', 'as', 'withActor', 'transaction', 'auditLog']
     const stub = {}
     for (let i = 0; i < names.length; i++) {
         const name = `db.${names[i]}`
@@ -2518,6 +2549,11 @@ function stubDb(why) {
             throw unavailable(name, why)
         })
     }
+    const audit = {}
+    defineValue(audit, 'event', () => {
+        throw unavailable('db.audit.event', why)
+    })
+    defineValue(stub, 'audit', ObjectFreeze(audit))
     return ObjectFreeze(stub)
 }
 

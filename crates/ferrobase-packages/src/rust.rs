@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use ferrobase_data::AuditReaders;
 use ferrobase_data::{AUDIT_REGISTRATION, AuditRegistration, AuditSet, PackageName, Peers, Schema};
 use ferrobase_js::Catalogue;
 
 use crate::manifest::{
     ClientParts, CompiledManifest, ConfigKey, ConfigType, Ctx, HelpTokenSource, MANIFEST_FORMAT, ManifestCsp, ManifestError, Nav,
-    PackageKind, SecretKey, SettingsScreen, capabilities_of, check_client, check_description, check_name, check_native_modules,
-    check_settings, clip, is_listener_name, is_native_module, is_plain_relative,
+    PackageKind, SecretKey, ServerStarts, SettingsScreen, capabilities_of, check_client, check_description, check_name,
+    check_native_modules, check_settings, clip, is_listener_name, is_native_module, is_plain_relative,
 };
 use crate::version::{PackageVersion, VersionRange};
 
@@ -124,11 +125,18 @@ pub struct PackageDecl {
 pub struct AuditDecl {
     /// The short name of a collection of this package.
     pub collection: &'static str,
-    /// The fields to record. At least 1, at most 64.
+    /// The fields to record. With `redact`, at least 1, at most 64.
     pub fields: &'static [&'static str],
+    /// The fields whose change is recorded with no value: the old and the new value of each one is the marker
+    /// `{"_redacted": true}`. A redacted field may have a field read rule. `&[]`: none.
+    pub redact: &'static [&'static str],
     /// A required relation field of the collection. After the record is deleted, its audit rows are readable by each
-    /// user who can read the row that this field names. `None`: only a superuser reads them.
+    /// user who can read the row that this field names. `None`: only a superuser and, with `Managers`, each manager read
+    /// them.
     pub parent: Option<&'static str>,
+    /// Who reads the rows besides a superuser: `Rule` (the readers of the record, or of the parent after a delete), or
+    /// `Managers` (also each manager, for each row of the collection).
+    pub readers: AuditReaders,
 }
 
 /// One private table of a Rust package that holds values sealed with a package key (ruling 4 of plan mail-1b). The
@@ -319,8 +327,10 @@ fn client_of(ctx: &Ctx, decl: &PackageDecl, config: &BTreeMap<String, ConfigKey>
         slot_types: BTreeMap::new(),
         slots: BTreeMap::new(),
         public_routes: client.public_routes.map(str::to_string),
+        // The whole companion is client code (ruling 15 of plan wrong-side-imports): a decl names no folder.
+        only: Vec::new(),
     };
-    check_client(ctx, &parts, config)?;
+    check_client(ctx, &parts, config, &ServerStarts::default())?;
     let native_modules = check_native_modules(ctx, client.native_modules.iter().map(|module| (*module).to_string()).collect())?;
     Ok((parts, native_modules))
 }
@@ -610,7 +620,9 @@ pub fn audit_registrations(package: &PackageName, decl: &PackageDecl) -> Vec<Aud
             package: package.clone(),
             collection: audit.collection.to_string(),
             fields: audit.fields.iter().map(|field| (*field).to_string()).collect(),
+            redact: audit.redact.iter().map(|field| (*field).to_string()).collect(),
             parent: audit.parent.map(str::to_string),
+            readers: audit.readers,
         })
         .collect()
 }

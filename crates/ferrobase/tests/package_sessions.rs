@@ -97,9 +97,16 @@ impl Scene {
         let data = ferrobase_testlog::private_tempdir();
         let templates = Arc::new(Templates::load(None, AUTH_TEMPLATES).unwrap());
         let clock = Arc::new(auth.clock().clone());
-        let mail =
-            MailService::open(&MailSettings::default(), data.path(), templates, "a.example", AuthCredentials::new("probe.secret"), clock)
-                .unwrap();
+        let mail = MailService::open(
+            &MailSettings::default(),
+            data.path(),
+            templates,
+            "a.example",
+            AuthCredentials::new("probe.secret"),
+            clock,
+            None,
+        )
+        .unwrap();
         pool.attach_mail(mail.clone());
         pool.attach_sessions(Arc::new(PackageSessionsService::of(auth.auth(), mail)));
         let current = pool.clone();

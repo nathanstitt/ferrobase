@@ -53,8 +53,9 @@ pub fn exec_on_utc() -> Option<ExitCode> {
     if let Some(arg0) = args.next() {
         command.arg0(arg0);
     }
-    // Stdio and the other descriptors are inherited as they are; the environment is inherited, plus `TZ`.
-    command.args(args).env("TZ", ZONE);
+    // Stdio and the other descriptors are inherited as they are; the environment is inherited, plus `TZ` and the zone of
+    // the caller (ruling 25 of plan test-e2e: `test e2e` gives it back to Playwright).
+    command.args(args).env("TZ", ZONE).env(CALLER_ZONE_ENV, kept_zone(std::env::var_os("TZ").as_deref()));
     #[cfg(feature = "test-support")]
     if std::env::var_os(SHOW_REEXEC_ENV).is_some() {
         eprintln!("{REEXEC_LINE}");
@@ -97,6 +98,46 @@ fn name_after_binary() {
     }
 }
 
+/// The private variable in which the exec keeps the `TZ` of the caller: `unset` when the caller had none, else `set:` and
+/// the value. Only `ferrobase test e2e` reads it, and gives the zone back to its Playwright child (plan test-e2e, ruling
+/// 25); the engine stays on UTC.
+pub const CALLER_ZONE_ENV: &str = "FERROBASE_CALLER_TZ";
+
+/// The value of [`CALLER_ZONE_ENV`] for the `TZ` `zone` of the caller.
+#[cfg(unix)]
+fn kept_zone(zone: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    match zone {
+        None => "unset".into(),
+        Some(zone) => {
+            let mut kept = std::ffi::OsString::from("set:");
+            kept.push(zone);
+            kept
+        }
+    }
+}
+
+/// The `TZ` of the caller of this process: `None` when the caller had none. With no kept value, the process started
+/// with `TZ=UTC` and did not exec, so the caller had `UTC`. A kept value of another form counts as none kept.
+#[cfg(unix)]
+#[must_use]
+pub fn caller_zone() -> Option<std::ffi::OsString> {
+    caller_zone_of(std::env::var_os(CALLER_ZONE_ENV).as_deref())
+}
+
+/// [`caller_zone`] of the kept value `kept`.
+#[cfg(unix)]
+fn caller_zone_of(kept: Option<&std::ffi::OsStr>) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Some(kept) = kept else { return Some(ZONE.into()) };
+    if kept.as_bytes() == b"unset" {
+        return None;
+    }
+    match kept.as_bytes().strip_prefix(b"set:") {
+        Some(zone) => Some(std::ffi::OsStr::from_bytes(zone).to_os_string()),
+        None => Some(ZONE.into()),
+    }
+}
+
 /// No system other than unix can exec in place. The process does not go on in the host zone: it starts only with
 /// `TZ=UTC` set.
 #[cfg(not(unix))]
@@ -107,4 +148,22 @@ pub fn exec_on_utc() -> Option<ExitCode> {
     }
     eprintln!("error: set TZ=UTC to start ferrobase on this system (server JS runs on UTC)");
     Some(ExitCode::FAILURE)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    use super::{ZONE, caller_zone_of, kept_zone};
+
+    #[test]
+    fn the_kept_zone_gives_back_the_zone_of_the_caller() {
+        let odd = OsStr::from_bytes(b"zone-\xff");
+        for zone in [None, Some(OsStr::new("")), Some(OsStr::new("Europe/Berlin")), Some(odd)] {
+            let kept = kept_zone(zone);
+            assert_eq!(caller_zone_of(Some(&kept)).as_deref(), zone, "{kept:?}");
+        }
+        assert_eq!(caller_zone_of(None).as_deref(), Some(OsStr::new(ZONE)), "no exec: the caller had UTC");
+        assert_eq!(caller_zone_of(Some(OsStr::new("other"))).as_deref(), Some(OsStr::new(ZONE)));
+    }
 }

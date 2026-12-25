@@ -912,7 +912,7 @@ fn the_readme_has_an_email_section() {
         "`{ name, type, bytes }`",
         "mails a minute",
         "`POST /_test/mail`",
-        "`server.mail.captured()`",
+        "`server.mail({ to?, kind?, settle? })`",
         "`too_many_recipients`",
         "`attachment_too_large`",
         "`routeMemoryMb`",

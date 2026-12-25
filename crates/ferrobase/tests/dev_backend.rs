@@ -218,6 +218,27 @@ async fn a_server_file_that_throws_then_its_fix() {
     assert_eq!(clear["kind"], "backend", "{clear}");
 }
 
+/// Plan wrong-side-imports, ruling 18: server code that imports a file of a `client.only` folder fails the backend with
+/// `client_code_imported` and the chain; the fix runs it again.
+#[tokio::test]
+async fn a_client_only_import_fails_the_backend_then_its_fix() {
+    let manifest = std::fs::read_to_string(example().join("packages/notes/manifest.ts")).unwrap();
+    assert!(manifest.contains("client: {"), "{manifest}");
+    let manifest = manifest.replacen("client: {", "client: {\n        only: ['client'],", 1);
+    let files = [("packages/notes/manifest.ts", manifest.as_str()), ("packages/notes/client/x.ts", "export const x = 'client'\n")];
+    let mut h = Harness::start(&example(), &files, |_| {}).await;
+    let original = h.read(SERVER);
+    h.send_one(h.write(SERVER, &format!("import {{ x }} from '../client/x'\n{original}\nlog.info(x)\n")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let message = message.unwrap_or_default();
+    // The event carries the message of the error, not its code.
+    assert!(message.contains("client code cannot be imported by server code"), "{message}");
+    assert!(message.contains("import chain: packages/notes/server/index.ts > packages/notes/client/x.ts"), "{message}");
+    h.send_one(h.write(SERVER, &original.replace(HOOK_RETURN, HOOK_NEW)));
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+}
+
 #[tokio::test]
 async fn a_rule_change_gives_a_new_schema_version_and_reload() {
     let mut h = start().await;

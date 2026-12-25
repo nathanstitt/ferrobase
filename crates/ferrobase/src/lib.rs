@@ -87,6 +87,8 @@ pub mod shard;
 pub mod shard_settings;
 mod static_files;
 pub mod store_service;
+#[cfg(unix)]
+pub mod test_e2e_command;
 #[cfg(feature = "test-support")]
 pub mod test_hooks;
 #[cfg(feature = "test-support")]
@@ -1167,11 +1169,14 @@ impl AuthServe {
     /// (the route `/api/{*rest}` is in the router of the routes of the packages), nothing at the open.
     #[must_use]
     pub fn product() -> AuthServe {
-        AuthServe {
-            timer: Arc::new(ferrobase_sync::time::SystemTimer),
-            api: Box::new(ferrobase_auth::http::api_without_rest),
-            opened: Box::new(|_| ()),
-        }
+        AuthServe::product_on(Arc::new(ferrobase_sync::time::SystemTimer))
+    }
+
+    /// [`AuthServe::product`] on `timer`: `test-server` gives the shifted clock that `/_test/clock` moves (plan
+    /// test-e2e, Task 5b), so the expiry of sessions, tokens and links follows it.
+    #[must_use]
+    pub fn product_on(timer: Arc<dyn Timer>) -> AuthServe {
+        AuthServe { timer, api: Box::new(ferrobase_auth::http::api_without_rest), opened: Box::new(|_| ()) }
     }
 }
 
@@ -1299,7 +1304,8 @@ struct Started {
     hub: Arc<Hub>,
     /// The web files; a reload replaces them.
     site: Arc<static_files::Site>,
-    /// The HTTP listener on 127.0.0.1; `None` for a supervised instance, which binds no socket.
+    /// The HTTP listener on 127.0.0.1; `None` for a supervised instance, which binds no socket, and for `Listen::Bound`,
+    /// whose caller holds its listener.
     listener: Option<tokio::net::TcpListener>,
     seq: u64,
     build_id: String,
@@ -1309,9 +1315,8 @@ struct Started {
     ota: Option<Arc<ota::OtaService>>,
     /// The `updates` of the ready line (`ready_updates`), when the server serves updates.
     updates: Option<serde_json::Map<String, serde_json::Value>>,
-    /// The start of the seed clock in ms and `seed.utcOffsetMinutes` when this start seeded (`test-server` of an app that a
-    /// package seeds), for the `seed` of the ready line.
-    seed_start: Option<(i64, i16)>,
+    /// The seed when this start seeded (`test-server` of an app that a package seeds), for the `seed` of the ready line.
+    seed: Option<seed_snapshot::SeedReady>,
     /// The auth service of the database (1c): the hub checks each `hello` token with it.
     auth: Arc<Auth>,
     /// The files service: the file routes and the hourly trim use it.
@@ -1466,20 +1471,43 @@ struct StartParts {
     convert: Option<Arc<ferrobase_convert::service::Convert>>,
 }
 
-/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With no
-/// `port` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` (which only the
+/// The HTTP port of a start (plan test-e2e, ruling 1a).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Listen {
+    /// `serve`: the start binds 127.0.0.1 and this port (0 for a free one).
+    Bind(u16),
+    /// `test-server`: the caller has bound 127.0.0.1 and this port and serves it. Each check is the one of `Bind`; the
+    /// start binds no HTTP socket.
+    Bound(u16),
+    /// A supervised instance: no HTTP port.
+    None,
+}
+
+impl Listen {
+    /// The port of the checks: the one of `Bind` or `Bound`; `None` for a supervised instance.
+    fn port(self) -> Option<u16> {
+        match self {
+            Listen::Bind(port) | Listen::Bound(port) => Some(port),
+            Listen::None => None,
+        }
+    }
+}
+
+/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users. With
+/// `Listen::None` (a supervised instance), it binds no socket: `tls.mode` on or a bind in `listeners.bind` (which only the
 /// supervisor can give) refuses the start, a JS listener of the bundle refuses it with `listener_in_shard`, and each
 /// listener of an active Rust package gets a channel source that the listener socket of the shard feeds (plan 9-1,
-/// rulings 19 and 20).
+/// rulings 19 and 20). With `Listen::Bound` it is the start of `Listen::Bind` with no HTTP listener.
 async fn start(
     app_dir: &Path,
     data: &Path,
-    port: Option<u16>,
+    listen: Listen,
     source_maps: bool,
     prebuilt: Option<&Path>,
     mut settings: Settings,
     parts: StartParts,
 ) -> anyhow::Result<Started> {
+    let port = listen.port();
     let StartParts { auth_timer, counts, held, supervisor, convert: shard_convert } = parts;
     let timer = hook_timer(&settings);
     // The one convert service of the process; a worker is this binary again (`convert-worker`). Each backend, each live
@@ -1505,6 +1533,10 @@ async fn start(
     // Auth takes the layers; the settings of the packages are read after the app loads (ruling 12).
     let package_layers = layers.clone();
     let mut auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // Only the harness of `test-server` holds the throttles (plan test-e2e, Task 5c); `serve` and `dev` count them.
+    if let Some(harness) = &settings.harness {
+        auth_inputs.throttles = harness.throttles;
+    }
     // A bad backup key, or an S3 target with a schedule and no key, stops the start before the long steps. `test-server`
     // has no backup service.
     if settings.harness.is_none() {
@@ -1541,7 +1573,8 @@ async fn start(
         tracing::info!(count = refilled.fetched.len(), "npm_store_refilled: the store had no entry of {}", refilled.fetched.join(", "));
     }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
-    let app = App::load_in(app_dir, data, &auth_inputs.settings.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth_inputs.settings);
+    let app = App::load_in(app_dir, data, &roles, rust.clone(), &operator).await?;
     // Rulings 8, 9, 20 and 28 of plan 4c: the refusals of the set of packages on a read-only open (a refused start writes
     // nothing), then the marks of the operations of a process that died and the removal of the build directories that no
     // operation holds. `test-server` starts on a new directory and has none of these.
@@ -1652,12 +1685,17 @@ async fn start(
     // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
     // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
     // a directory with data (an in-place run on the first backend) is never `Some` here.
-    let mut seed_start = None;
-    if let Some(on) = &settings.seed_on_start
-        && seed_snapshot::has_seed(&inputs.app)
-    {
-        seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts).await?;
-        seed_start = Some((on.start_ms, on.utc_offset_minutes));
+    let seeded = settings.seed_on_start.as_ref().filter(|_| seed_snapshot::has_seed(&inputs.app));
+    // Plan test-e2e, ruling 7: at each open of the test server (its start and each reset) the shifted clock goes to the
+    // start of the seed clock, so that it agrees with the rows of the snapshot; with no seed, to the real time. Nothing of
+    // this open has read the clock yet: the pool, the writer, the files and the jobs start below (F22).
+    if let Some(harness) = &settings.harness {
+        harness.clock.set(seeded.map_or_else(|| ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock), |on| on.start_ms));
+    }
+    let mut seed = None;
+    if let Some(on) = seeded {
+        let started = seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts, &timer).await?;
+        seed = Some(seed_snapshot::SeedReady::of_start(on, started)?);
     }
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
@@ -1804,7 +1842,13 @@ async fn start(
         opened,
         &inputs,
         &auth_inputs,
-        &backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: push_settings, convert: &convert },
+        &backend::ServiceSettings {
+            files: &settings.files,
+            mail: &settings.mail,
+            push: push_settings,
+            convert: &convert,
+            keep_mail: test_server::mail_kept(&settings),
+        },
         pre_migration.as_ref(),
     )
     .map_err(StartFailure::into_error)?;
@@ -1939,13 +1983,7 @@ async fn start(
     // first generation was made before the database opened, so it gets the writer's generation now, before a package's
     // `start` can write.
     live.replace(Arc::new(live.current().with_write_stamp(database.write_generation())));
-    let code_of_live = {
-        let live = Arc::downgrade(&live);
-        rust_runtime::pinned_code(move || {
-            let current = live.upgrade()?.current();
-            Some((current.pool.clone() as Arc<dyn ferrobase_data::ServerCode>, current.write_stamp))
-        })
-    };
+    let code_of_live = live::pinned_code_of(&live);
     // The TLS service starts before the listeners of the packages bind and before the packages start (mail-1a, ruling 14):
     // a listener with a TLS mode needs its resolver, and it serves the static names of the active packages too. A failure
     // stops the start before the ready line, with the message of the error. Each later failure of the start ends it.
@@ -2135,11 +2173,11 @@ async fn start(
         .install(&auth)?;
         let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
         let control = backend::start_control(auth.clone(), data).await?;
-        let listener = match port {
-            Some(port) => Some(
+        let listener = match listen {
+            Listen::Bind(port) => Some(
                 tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?,
             ),
-            None => None,
+            Listen::Bound(_) | Listen::None => None,
         };
         anyhow::Ok((backup, control, listener, operations))
     }
@@ -2196,7 +2234,7 @@ async fn start(
         reloader,
         ota,
         updates,
-        seed_start,
+        seed,
         auth,
         files,
         mailer,
@@ -2424,7 +2462,7 @@ mod tests {
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         // A build of a fresh app: no data directory, so no operator rows.
-        let loaded = crate::app::App::load(app.path(), &[], Default::default()).await.unwrap();
+        let loaded = crate::app::App::load(app.path(), &crate::core_package::ManagerRoles::NONE, Default::default()).await.unwrap();
         super::build_web(
             &loaded,
             Default::default(),

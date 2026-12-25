@@ -753,6 +753,7 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("test support only (feature `test-support`): prepares a statement under the read layer and runs nothing"),
     ),
     ("database::Database::wait_readers_free_for_tests", Bound::NoRows),
+    ("database::Database::idle_readers_when_free_for_tests", Bound::NoRows),
     ("database::Database::leave_read_only", Bound::NoRows),
     ("database::Database::hold_next_write_for_tests", Bound::NoRows),
     (
@@ -770,6 +771,32 @@ const ENTRIES: &[(&str, Bound)] = &[
     (
         "authorizer::install",
         Bound::Unruled("sets the layers of the authorizer chain of a connection: it reads and writes no row, it can only refuse more"),
+    ),
+    // Lane audit-read: the read API and the events of the audit log (spec 12 of the audit design).
+    ("audit_read::Database::attach_audit_reader", Bound::NoRows),
+    (
+        "audit_read::Database::audit_log",
+        Bound::Unruled(
+            "the read API of the audit log: the caller (full authority, or `audit_log_as` after its check) names the reader, `All` or `Managers`; reads `audit` only",
+        ),
+    ),
+    (
+        "audit_read::Database::audit_log_as",
+        Bound::Unruled(
+            "the read API of the audit log for a user: the attached check reads the reader from the row of the user in the read transaction; reads `audit` only",
+        ),
+    ),
+    (
+        "database::Database::write_events",
+        Bound::Unruled("writes `audit` event rows only, with the actor of the origin as a record write; no row of a collection"),
+    ),
+    (
+        "database::Database::write_job_events",
+        Bound::Unruled("writes `audit` event rows and `_writes` (the job write key of the events) only; no row of a collection"),
+    ),
+    (
+        "database::Database::stored_job_events",
+        Bound::Unruled("reads `_writes` only (the stored result of the events of a job key), a table of the server"),
     ),
     (
         "audit::trim_step",

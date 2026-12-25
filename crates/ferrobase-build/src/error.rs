@@ -487,7 +487,11 @@ pub enum BuildError {
     #[error("server_dir_removed: the app has the directory server/; move its code to packages/<name>/server/")]
     ServerDirRemoved,
     /// Web code imports a file under `packages/<p>/server/` or the `ferrobase:server` module.
-    #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only){}", chain_text(chain))]
+    #[error(
+        "{importer} imports {import}: server code cannot be imported by the app (it runs on the server only){}{}",
+        chain_text(chain),
+        hint.as_deref().map_or_else(String::new, |hint| format!("; hint: {hint}"))
+    )]
     ServerCodeImported {
         /// The importing file, relative to the app.
         importer: String,
@@ -496,6 +500,26 @@ pub enum BuildError {
         /// The import chain: from the route or client file at the start of the graph to the importer, then the server
         /// file or `ferrobase:server`, each as an error names it. Empty when the importer is no module of the graph (the
         /// entry, or the `load` hook, which knows no importer).
+        chain: Vec<String>,
+        /// How to fix it, when the build knows: a file that server code reaches only by an inline type import is fixed
+        /// by `import type` in that server file, and one that it reaches only by an inline type re-export by
+        /// `export type`.
+        hint: Option<Box<str>>,
+    },
+    /// Server code imports client code (G77 of plan wrong-side-imports): a fixed client module (`react-native`, `one`,
+    /// `react-dom` but its `server` and `static` forms, `ferrobase:packages`), or a file in a client-only folder. The
+    /// build judges the import before the target loads, so this error comes before an error of the target's text.
+    #[error("{importer} imports {import}: client code cannot be imported by server code ({why}){}", chain_text(chain))]
+    ClientCodeImported {
+        /// The importing file, as an error names it.
+        importer: String,
+        /// The import as written, escaped.
+        import: String,
+        /// Why the target is client code: `react-native is a client module`, or the client-only folder. A `Box<str>`
+        /// keeps the variant smaller than `FileRefused`, so that `BuildError` keeps its size.
+        why: Box<str>,
+        /// The import chain: from the first file of the entry to the importer, then the target (a file as an error
+        /// names it, else the import as written).
         chain: Vec<String>,
     },
     /// App code reads `process.env` or `import.meta.env` as a whole object, which the web build cannot define safely.
@@ -1060,6 +1084,7 @@ impl BuildError {
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
+            BuildError::ClientCodeImported { .. } => "client_code_imported",
             BuildError::EnvObject { .. } => "env_object",
             BuildError::EnvFile { .. } => "env_file_invalid",
             BuildError::Tsconfig { .. } => "tsconfig_unreadable",
@@ -1204,6 +1229,7 @@ impl BuildError {
                 vec![whole(chain.first().map(String::as_str))]
             }
             BuildError::ServerCodeImported { importer, .. }
+            | BuildError::ClientCodeImported { importer, .. }
             | BuildError::ServerImportsSchema { importer, .. }
             | BuildError::ServerImportOutsidePackage { importer }
             | BuildError::UnsupportedImport { importer, .. }
@@ -1409,7 +1435,8 @@ mod tests {
             BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
-            BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()] },
+            BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()], hint: None },
+            BuildError::ClientCodeImported { importer: text(), import: text(), why: "x".into(), chain: vec![text()] },
             BuildError::EnvObject { file: text(), line: 1, column: 1, object: "process.env" },
             BuildError::EnvFile { file: text(), line: 1, reason: text() },
             BuildError::Tsconfig { file: text(), reason: text() },
@@ -1510,6 +1537,7 @@ mod tests {
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }
+                | BuildError::ClientCodeImported { .. }
                 | BuildError::EnvObject { .. }
                 | BuildError::EnvFile { .. }
                 | BuildError::Tsconfig { .. }

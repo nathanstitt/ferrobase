@@ -16,8 +16,13 @@ const CORE: [(&str, &str); 9] = [
     ("0006_app_passwords.sql", "ee3b894c3cd02bd24bae4a3ba7806b53c3b0c8f603d65d082e2660532de47f70"),
     // user-deleted-state: the column users.deleted (spec 1c, section 6a).
     ("0007_users_deleted.sql", "dd74bf08ca92ef2140873b68588e257eaeaf9d0a8ef97feb42528786f075e14d"),
-    // audit-core: the core collection audit.
-    ("0008_audit.sql", "cbc88dc1601e6a6a30e58b6f0fa8fead77c012e070fef5ab4ab7d6b18f28ab9e"),
+    // audit-core: the core collection audit. audit-read edited it in place (ruling R-S1: the op `event`, the columns
+    // `kind`, `detail` and `package`, a null `collection`, `record` and `changes`, and the (`at`, `_seq`) indexes; then,
+    // in Task 3, the index (`kind`, `at`, `_seq`) of the read API, `collection` after `_seq` in the indexes of the time
+    // and of the actor, `id` after `_seq` in the index of the collection, and `op` last in the indexes of the time and
+    // of the collection). 0008 is not released yet, so this pin can change; a dev database that applied the old 0008
+    // must be made again.
+    ("0008_audit.sql", "f793b59eebfca4b874ff3be73d54d2656be382266112d61621776304b455298b"),
     // package-sessions: the column users.demo_package (the demo marker, R10).
     ("0009_users_demo_package.sql", "4c3225ecf414a263add0b392c483fb69f3ffdc0e8f1b749a51d949fb6b6ff54e"),
 ];

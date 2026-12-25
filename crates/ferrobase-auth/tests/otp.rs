@@ -4,12 +4,12 @@
 use std::time::Duration;
 
 use ferrobase_auth::{
-    mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind, OTP_LOOKUPS, OTP_LOOKUPS_PER_CLIENT},
+    mail::{DropReason, DroppedMail, MAIL_QUEUE, MAIL_WORKERS, MailKind, OTP_LOOKUPS, OTP_LOOKUPS_PER_CLIENT},
     secrets::MacLabel,
     test_support::{Reply, SettingsPatch, TestAuth, TestUser},
     totp,
 };
-use ferrobase_data::{Clock as _, test_id};
+use ferrobase_data::{Clock as _, WriteError, test_id};
 use serde_json::{Value, json};
 
 /// One minute.
@@ -584,6 +584,57 @@ async fn otp_lookups_are_bounded() {
     auth.auth().otp_requests_settled().await;
     assert_eq!(auth.auth().otp_lookup_counts(), (bound + 1, 1 + over), "the positive control: a task after the release");
     assert_eq!(rows(), i64::try_from(OTP_LOOKUPS + 1).expect("a count"));
+}
+
+/// Plan test-e2e, Task 5c (fix round 1, item 2): an R22 over the bound of the lookups gets no task, and the mailer gets
+/// a note with its target and the reason `lookup_bound`. A held task gives no note yet (the control).
+#[tokio::test]
+async fn an_otp_request_over_the_lookup_bound_notes_its_target() {
+    let auth = TestAuth::start(otp_on().set("http.trustedProxy", "127.0.0.1/32")).await;
+    let (reached, release) = auth.auth().hold_otp_lookups();
+    for n in 0..OTP_LOOKUPS {
+        request_from(&auth, &format!("198.51.101.{n}"), &format!("held{n}@example.test")).await;
+    }
+    let reached = reach(reached, OTP_LOOKUPS).await;
+    assert_eq!(auth.dropped_mails(), Vec::new(), "no note for a held task");
+    request_from(&auth, "198.51.102.1", "Late@Example.test").await;
+    let late = DroppedMail { to: Some("late@example.test".to_string()), kind: MailKind::Otp, reason: DropReason::LookupBound };
+    assert_eq!(auth.dropped_mails(), vec![late]);
+    drop(release);
+    drop(reached);
+    auth.auth().otp_requests_settled().await;
+}
+
+/// Plan test-e2e, Task 5c (fix round 1, item 3): R22 for text that is no address sends no mail and gives a note with no
+/// target and the reason `unknown_target`.
+#[tokio::test]
+async fn an_otp_request_with_no_valid_address_notes_a_dropped_mail() {
+    let auth = TestAuth::start(otp_on()).await;
+    issued(&request(&auth, "not an address").await);
+    auth.auth().otp_requests_settled().await;
+    assert_eq!(auth.dropped_mails(), vec![DroppedMail { to: None, kind: MailKind::Otp, reason: DropReason::UnknownTarget }]);
+}
+
+/// Plan test-e2e, Task 5c (fix round 2, item 4): a storage error in the task of R22 gives a note with the target and
+/// the reason `failed`. The control: before the fault the only note is the `unknown_target` of the first request, and
+/// after it the full list is that note and the `failed` one.
+#[tokio::test]
+async fn an_otp_request_that_fails_in_its_task_notes_a_failed_mail() {
+    let auth = TestAuth::start(otp_on()).await;
+    issued(&request(&auth, "nobody@example.test").await);
+    auth.auth().otp_requests_settled().await;
+    let control = DroppedMail { to: Some("nobody@example.test".to_string()), kind: MailKind::Otp, reason: DropReason::UnknownTarget };
+    assert_eq!(auth.dropped_mails(), vec![control.clone()], "the control");
+    auth.database()
+        .system_write(Vec::new(), |tx| {
+            tx.execute_batch("CREATE TRIGGER test_no_otp BEFORE INSERT ON _otp BEGIN SELECT RAISE(ABORT, 'test'); END")
+                .map_err(WriteError::from)
+        })
+        .expect("the trigger");
+    issued(&request(&auth, "Broken@Example.test").await);
+    auth.auth().otp_requests_settled().await;
+    let failed = DroppedMail { to: Some("broken@example.test".to_string()), kind: MailKind::Otp, reason: DropReason::Failed };
+    assert_eq!(auth.dropped_mails(), vec![control, failed]);
 }
 
 /// Review 30, item 4: a flood of refused R22 requests writes one log line for each window of class M, not one for each

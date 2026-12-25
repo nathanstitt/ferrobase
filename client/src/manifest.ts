@@ -50,6 +50,8 @@ export interface ManifestDefinition {
         slotTypes?: Record<string, string>
         /** Entries for slots, by `<definer>.<name>`: one entry or a list of at most 16. */
         slots?: Record<string, SlotEntryDefinition | SlotEntryDefinition[]>
+        /** At most 16 folders of client code (`client/`, `ui`) that server code may not import. No default. */
+        only?: string[]
     }
     nativeModules?: string[]
     /**

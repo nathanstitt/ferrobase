@@ -848,7 +848,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. A syntax error of uniwind's CSS entry in a native build (`build-native` and `dev --native`) is also `css_error`, with its line and column; a syntax error of a stylesheet that the entry imports stays `tailwind_error` with no line. |
 | `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. `invalid_route_file` is also a route file of a package that is in its `routes` and its `publicRoutes` as one real file (see "The mount"). |
 | `route_conflict_package`, `route_public_dir_missing` | `route_conflict_package` has three causes (see "The mount"). A route of the shell is at the mount of a package or below it. A mount of routes holds a mount of public routes. A mount starts at a reserved name. `route_public_dir_missing`: a package has `client.publicRoutes`, and the app has no `ferrobase.packageRoutes.publicDir`. The message names the package and the key. |
-| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. The message of `server_code_imported` names the importer and the import chain from the start of the graph (a route or another client file) to the server file (`a > b > c`). `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
+| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. The message of `server_code_imported` names the importer and the import chain from the start of the graph (a route or another client file) to the server file (`a > b > c`). For the web and native builds, server code is each file under `packages/<p>/server/`, and each file of the package that the server entry, the seed or a data step imports by a relative path, at any depth. `import type` and `export type … from` are no import here, and the walk does not go into a `client.only` folder. An inline type import (`import { type X } from`, `export { type X } from`) counts, because the server build keeps it as a bare import and so runs the file. A file that server code reaches only through such an import is server code. The message then gives a hint: in the server file, write `import type` (or `export type`). A relative value import of a `shared/` file from server code also makes that file server code. To use a `shared/` file from both sides, import it in server code by the npm name of the package (`@acme/notes/shared/…`). `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
 | `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
 | `tsconfig_unreadable`, `tsconfig_outside_app` | The tsconfig. |
 | `tailwind_error`, `uniwind_error`, `package_missing`, `unsupported_version`, `build_script_failed` | Tailwind and uniwind (also: `DEBUG` set in the environment of a Tailwind build). |
@@ -882,6 +882,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `package_import_optional_use` | A use of the binding of a `?optional` import that is not a member with a fixed name or a presence test (for example `cal ?? x` or `const { a } = cal`). |
 | `package_npm_name_taken` | Two installed packages have one npm name, or `ferrobase.optionalPackages` gives an installed package another npm name than it has. The load of the package set stops. |
 | `package_exports`, `app_optional_packages` | The load of the package set stops. `package_exports`: the `exports` of a package's `package.json` has a bad shape, or the file cannot be read or is not JSON. `app_optional_packages`: `ferrobase.optionalPackages` of the app's `package.json` is not an object of package names with npm names, or it gives two packages one npm name. |
+| `app_client_only` | `ferrobase.clientOnly` of the app's `package.json` is wrong (see "The shell: `ferrobase.clientOnly`"). It is not a list of at most 16 folders. Or a folder is not a relative path of normal parts, has a part that starts with `.`, is given two times, or is inside another folder of the list. Or a folder does not exist, is not a directory, or is, holds or is inside `packages/`, `node_modules/` or `public/` (also through a link). The load of the package set stops. The message names the field. |
 | `app_package_routes` | `ferrobase.packageRoutes` of the app's `package.json` is wrong (see "The mount"). It is not an object with only the keys `dir` and `publicDir`. Or a directory has a bad form, or a path of the core would hide it. Or the two URL paths overlap. Or a URL path overlaps a declared top-level path of an installed Rust package. The load of the package set stops. A build that mounts the routes of a package also checks the form of the key, with the same code. The message names the field. |
 
 The server bundle (the server entry of each package and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from the entry. A warning does not stop the build.
@@ -898,6 +899,7 @@ The server bundle (the server entry of each package and what it imports) has the
 | `server_install_script` | A warning, not an error. A package of the server bundle has a `preinstall`, `install` or `postinstall` script, and no native addon. Ferrobase never runs an install script. The message gives the script and its text. | If the package needs the result of the script, it does not work on the server: use another package. Else no action is necessary. |
 | `server_cross_package_import` | A file of one package imports a file of another package: by a relative path, by a link, or through a file that belongs to no package. The message names the importer, its package, the import and the package that owns the file. | A file of a package: import the module by the npm name of its package, as an entry of its `exports` (see "Imports between packages"). A file that belongs to no package (for example `lib/x.ts`): remove its import of the package file. Or move the shared code to an npm module. |
 | `package_import_not_pure` | A server file imports an entry of another package, and the imports of that entry reach `ferrobase:server`. The code of that package would run with its own instance for a call of the importer. The message names the import and the files from the entry to the module that imports `ferrobase:server` (`a -> b -> c`). | Import only a pure module of the peer: a module whose imports never reach `ferrobase:server`. Move the code that needs `ferrobase:server` out of the entry. |
+| `client_code_imported` | Server code imports client code. Client code is `react-native`, `one`, `ferrobase:packages`, or `react-dom` (each with its submodules). It is also each file in a `client.only` folder of a package (see "Packages: client code") and in a `ferrobase.clientOnly` folder of the app (see "The shell: `ferrobase.clientOnly`"). `react-dom/server` and `react-dom/static` stay allowed, and so do their `server.*` and `static.*` forms (such as `react-dom/server.browser` and `react-dom/static.edge`), for example to render the HTML of a mail. `react` and its submodules stay allowed too. Server code is each module of the server bundle: the server entry, the seed, the data steps, each file that they import (also of `shared/`), and each npm module that they bundle. The build refuses the import before it reads the target, also when the module is not installed, so this error comes before an error of the target's text. A value import counts also when its names are used only as types. A `require()` counts also in a `try` block: an npm module that does `try { require('react-dom') } catch {}` is refused. The message names the importer, the import, why the target is client code, and the import chain from the entry. | Move the code to `shared/`, or import it as a type (`import type`). `import type` and `export type … from` are always no import. `import { type X }` is also no import for a fixed client module, a relative path, or the npm name of a package of the app. `export { type X } from` is no import only for a fixed client module or a relative path. In all other cases, the build can refuse the form, so write `import type` or `export type`. Move code that needs a client module to the client. |
 | `server_import_outside_package` | A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports `ferrobase:server`. The module is the instance of one package. | Import `ferrobase:server` only from a file under `packages/<name>/`. |
 | `server_dir_removed` | The app has the directory `server/`. The server code of an app is in its packages. | Move the code to `packages/<name>/server/` and set `server` in the manifest of the package. |
 
@@ -1071,7 +1073,7 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 { "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] }, "reactCompiler": false, "iosBundleId": "org.example.fixture", "seed": { "clock": "today" } } }
 ```
 
-The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `optionalPackages` (see "The shell: `ferrobase.optionalPackages`"), `packageRoutes` (see "The mount"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
+The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `optionalPackages` (see "The shell: `ferrobase.optionalPackages`"), `packageRoutes` (see "The mount"), `clientOnly` (see "The shell: `ferrobase.clientOnly`"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
 
 `reactCompiler` turns React Compiler on (`true`, the default) or off (`false`) for `build`, `build-native` and `serve`. Another value is the error `react_compiler_config`. See "React Compiler".
 
@@ -1336,6 +1338,18 @@ The server applies pending migrations at the next start. It refuses to start whe
 A `search` of a collection (see "Search") is part of the schema. The generator writes its objects: the system column `_doc`, the index and three triggers. A first `search`, a removed one, or a change of its fields, analyzer or prefix index rebuilds the table and the index, and keeps each `_doc`. The index is filled from the rows in the migration, and a fill reads every row of the table, so the generator prints one line for each fill, for example `note: the up step of packages/notes/migrations/0005_search.sql fills the search index of notes_notes: it reads every row of the table`. With `--json`, `fills` names the tables that the up step fills and `downFills` the tables that the down step fills.
 
 SQL in a migration (and any SQL of an app) writes a text value in single quotes: `'draft'`. Ferrobase turns SQLite's double-quoted text off on each connection, so `"draft"` is always a name. A name that does not exist is then an error (`no such column: "draft"`), not a text value. In SQLite's default, a migration that rebuilds a table and copies a column that the table lacks copies the column's name as text into each row, with no error. A migration that wrote a text value in double quotes must use single quotes.
+
+### Indexes
+
+A collection declares its indexes in `schema.ts`, for example `indexes: [{ fields: ['owner', 'at'] }, { fields: ['slug'], unique: true }]`. The schema check refuses an index when:
+
+- it has no field, or another index of the collection has the same fields;
+- a field does not exist, is a `json` field, or occurs more than once;
+- it is unique and holds a field with a read rule;
+- it names `id` first or in a unique index. In a plain index, `id` is allowed only right after `_seq`, or as the last field of an index with no `_seq` before it;
+- it names `_seq` first, names `_seq` in a unique index, or names `_seq` more than once.
+
+`_seq` is the sequence number of the commit. A plain index can end with `id` or with `_seq`: then the rows with equal values of the other fields read in that order. Fields can come after `_seq`. They are covering fields: they are never keys of the order, but a read takes their values from the index and does not read the row. `id` can come right after `_seq` (the full order), with covering fields after it. For example, the core collection `audit` has `(collection, at, _seq, id, op)`.
 
 ### Decisions
 
@@ -2056,7 +2070,7 @@ Core has no seed. The packages that have a seed run in dependency order: a packa
 
 ### The clock and the ids
 
-In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at 12:00:00.000 UTC of the UTC day of the run, so a seed can write dates relative to today. With a day, `seed.clock = 2026-03-15` (`YYYY-MM-DD`, from 1970-01-01 to 9999-12-31), the clock starts at 12:00:00.000 UTC of that day on each run, so a test of dates relative to "today" gets the same dates on each day. At UTC noon the local date is that day from UTC−11 to UTC+11. Another value stops the start with `invalid_config`, and the text names `seed.clock` and where it was set. The start of the clock is in the snapshot key, so each day gets a snapshot of its own. The ready line of `ferrobase test-server` of an app with a seed has `"seed": {"day": "2026-03-15", "startMs": 1773576000000, "utcOffsetMinutes": 0}`: the UTC day and the start of the seed clock (`2026-01-01` and its midnight for `fixed`), and the setting `seed.utcOffsetMinutes` (see "Seed dates"); `startServer` gives it as `server.seed`. Each start that seeds reads `seed.clock` the same way: `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`. When two inputs give it, the first of this list wins: `--set seed.clock=...` (`ferrobase dev` only), the process env `FERROBASE_SEED_CLOCK`, the `.env` file (`<data>/.env`, or `--env-file` of `dev`), the configuration file `[seed] clock` (`<data>/ferrobase.toml`; `ferrobase seed` only, as `dev` and `test-server` read no configuration file), then `ferrobase.seed.clock` in the app's `package.json`. `test-server` has a new data directory, so it reads the env and `package.json` only. A script of the app can give the local date of the developer, as `FERROBASE_SEED_CLOCK=$(date +%F)`: in the American evening, `today` is already the next UTC day. The time part of an id does not follow the clock: ids stay the same on each day.
+In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at 12:00:00.000 UTC of the UTC day of the run, so a seed can write dates relative to today. With a day, `seed.clock = 2026-03-15` (`YYYY-MM-DD`, from 1970-01-01 to 9999-12-31), the clock starts at 12:00:00.000 UTC of that day on each run, so a test of dates relative to "today" gets the same dates on each day. At UTC noon the local date is that day from UTC−11 to UTC+11. Another value stops the start with `invalid_config`, and the text names `seed.clock` and where it was set. The start of the clock is in the snapshot key, so each day gets a snapshot of its own. The ready line of `ferrobase test-server` of an app with a seed has `"seed": {"day": "2026-03-15", "startMs": 1773576000000, "utcOffsetMinutes": 0, "env": "test", "key": "<key>"}`: the UTC day and the start of the seed clock (`2026-01-01` and its midnight for `fixed`), the setting `seed.utcOffsetMinutes` (see "Seed dates"), the environment and the snapshot key; `startServer` gives it as `server.seed`, and `/_test/reset` answers the same `seed`. Each start that seeds reads `seed.clock` the same way: `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`. When two inputs give it, the first of this list wins: `--set seed.clock=...` (`ferrobase dev` and `ferrobase test-server`), the process env `FERROBASE_SEED_CLOCK`, the `.env` file (`<data>/.env`, or `--env-file` of `dev`), the configuration file `[seed] clock` (`<data>/ferrobase.toml`; `ferrobase seed` only, as `dev` and `test-server` read no configuration file), then `ferrobase.seed.clock` in the app's `package.json`. `test-server` has a new data directory, so it reads `--set`, the env and `package.json` only. A script of the app can give the local date of the developer, as `FERROBASE_SEED_CLOCK=$(date +%F)`: in the American evening, `today` is already the next UTC day. The time part of an id does not follow the clock: ids stay the same on each day.
 
 When a server holds the data directory, `ferrobase seed` sends the run to that server (`seed.run`, see "Commands"). The run then uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not those of the env of the command. With `seed.clock = today`, the day is the UTC day of the run. To seed with another clock or offset, stop the server, or restart it with the new settings.
 
@@ -2067,7 +2081,7 @@ When a server holds the data directory, `ferrobase seed` sends the run to that s
 Write most dates of a seed relative to one anchor day, so the data stays fresh: a task that is due tomorrow is due tomorrow on each day that you seed. A fixed date is also permitted.
 
 - **The anchor day** is the UTC day of the start of the seed clock: the day of `seed.clock = today` or `seed.clock = YYYY-MM-DD`, and `2026-01-01` for `fixed`. It is the same for each package of a run. It does not move when `Date` moves.
-- **Midnight** of the anchor day is UTC midnight minus `seed.utcOffsetMinutes`. The setting is a whole number of minutes from -840 to 840; the default is 0 (UTC). For UTC+1 set `60`, for UTC−5 set `-300`. It has the inputs of `seed.clock`, in the same order: `--set seed.utcOffsetMinutes=...` (`ferrobase dev` only), the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, the `.env` file, `[seed] utcOffsetMinutes` in `<data>/ferrobase.toml` (`ferrobase seed` only), then `ferrobase.seed.utcOffsetMinutes` in `package.json` (a number or a string). Another value stops the start with `invalid_config`, and the text names the key and where it was set. The offset is in the snapshot key.
+- **Midnight** of the anchor day is UTC midnight minus `seed.utcOffsetMinutes`. The setting is a whole number of minutes from -840 to 840; the default is 0 (UTC). For UTC+1 set `60`, for UTC−5 set `-300`. It has the inputs of `seed.clock`, in the same order: `--set seed.utcOffsetMinutes=...` (`ferrobase dev` and `ferrobase test-server`), the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, the `.env` file, `[seed] utcOffsetMinutes` in `<data>/ferrobase.toml` (`ferrobase seed` only), then `ferrobase.seed.utcOffsetMinutes` in `package.json` (a number or a string). Another value stops the start with `invalid_config`, and the text names the key and where it was set. The offset is in the snapshot key.
 - **A moment** is an interval from midnight: a sign, then `<n>d`, `<n>h`, `<n>m` in this order, each at most once, at least one of them, with at most 6 digits each. For example `-1d`, `+10m`, `+1d10m`, `+2h30m`. A day is 24 hours. Hours above 23 and minutes above 59 are permitted. The text has at most 32 characters and no space. `ctx.clock.at(interval)` gives the ms since the epoch, which is the value of a `date` field. The value is always a whole minute.
 - **A day** (`YYYY-MM-DD`, for a `text` field) comes from `ctx.clock.dayAt(spec)`. `spec` has one of three forms:
   - `{ days }`: the anchor day plus `days`.
@@ -2142,7 +2156,7 @@ A database is empty when one of these is true:
 
 A restore replaces the `files/` directory and the `secret.key` of the data directory with those of the snapshot. When the database is empty and the environment or the `.env` file gives the master key (`FERROBASE_SECRET_KEY`), `ferrobase dev --seed` and `ferrobase test-server` refuse to start (`seed_key_from_env`). The reason: the snapshot holds secrets that its own key wraps, and a start with another key cannot open them. Remove the variable for a start that seeds.
 
-The key is the SHA-256 of: the executable, the environment, the start of the clock, `seed.utcOffsetMinutes`, the migrations, the schemas, the name, kind and version of each package, the server bundle, and each file of each `seed-assets/`. A change of one of these makes a new snapshot. A change of a file that no seed reads does not. Of the settings, only `seed.clock` (as the start of the clock) and `seed.utcOffsetMinutes` are in the key. Other settings, secrets and the env of the process are not in the key: a seed that reads one of them can get an old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
+The key is the SHA-256 of: the executable, the environment, the start of the clock, `seed.utcOffsetMinutes`, the migrations, the schemas, the name, kind and version of each package, the server bundle, each file of each `seed-assets/`, and the package settings that the seed gets (`pkg.<package>.<key>`, such as the env `FERROBASE_PKG_<PACKAGE>_<KEY>`). A change of one of these makes a new snapshot. A change of a file that no seed reads does not. The package secrets, the auth settings (such as `auth.urls.*`), the other settings and the other env values are not in the key, so no value of a secret is in a cache path: a seed that reads a changed secret or auth setting reuses the old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
 
 ### Commands
 
@@ -2160,7 +2174,7 @@ There is no `--dry-run`: a re-run of an environment is the check, because it cha
 
 Exit 0: done. Exit 1: an error. Exit 2: a usage error. `--json` prints the report (`env`, `run`, `state`, `seeded`, `deleted`, `kept`, `released`, `jobsRun`) as one JSON document. For a run in place, `jobsRun` is 0: the jobs that the rows set off run as normal server work.
 
-`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. `server.mail.captured()` gives the last 100 mails that the server captured, from the control route `/_test/mail` (see "Captured mail in tests" in "Email"). A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
+`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. `server.mail()` gives the mails that the server captured, from the control route `/_test/mail` (see "Captured mail in tests" in "Email"). A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
 
 ### A demo that removes the rows of visitors
 
@@ -2194,6 +2208,31 @@ export default defineSeed(async (ctx) => {
 A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000 rows match: it does not give a part of them. Set a `limit` (1 to 10,000) and read in pages, as the example above does. To port a seed that uses dates, set `seed.clock` to `today` (or to a day `YYYY-MM-DD` for the same dates on each run) and write them with `ctx.clock.at` and `ctx.clock.dayAt` (see "Seed dates"). To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
 
 The example app has a seed in `example/packages/notes/seed.ts`: the user `ann@example.test` and three notes, and ten more in the environment `dev`.
+
+## Web e2e: `ferrobase test e2e`
+
+```sh
+ferrobase test e2e --app . -- -c playwright.config.ts
+```
+
+The command builds the web app one time, then runs `<app>/node_modules/.bin/playwright test` with the arguments after `--`. Node and Playwright are tools of the app project: install `@playwright/test` (or `flashwright-test`) there. Without `node_modules/.bin/playwright` the command exits with code 2 and says so. `--app` is `.` when you leave it out. Playwright runs in the current directory, with the stdin, stdout and stderr of the command, and with these values in its env:
+
+- `FERROBASE_BIN`: the path of the `ferrobase` binary that runs the command.
+- `FERROBASE_APP`: the app directory.
+- `FERROBASE_PREBUILT`: the build.
+- `FERROBASE_PREBUILT_APP`: the realpath of `--app`, the app of the build.
+
+The command starts no server. The fixture of `@ferrobase/playwright` (see `playwright/README.md`) starts one `test-server` for each worker, with `--prebuilt` on that build. A fixture option `app` or `binary` wins over the env values. The build is always of `--app`. A fixture option `app` that names another app (another realpath than `FERROBASE_PREBUILT_APP`) makes the start of its server fail with an error: the fixture never serves the build of another app. The build is in a private temporary directory (mode 0700). The command removes it when Playwright has ended, also after a signal.
+
+The signals:
+
+- SIGTERM: the command sends SIGTERM to Playwright and waits for its end.
+- SIGINT: the command sends nothing and waits for Playwright. A Ctrl-C of a terminal goes to the whole process group, so Playwright gets it from the terminal and stops its run with its teardown. A second Ctrl-C stops Playwright at once, with no teardown. A SIGINT to the pid of `ferrobase` alone does not stop Playwright: send it to the process group (`kill -INT -<pgid>`), or send SIGTERM.
+- A signal during the build, or after the build and before Playwright starts, stops the run. No Playwright runs, and the exit code is 128 + the signal number.
+
+The exit code is the code of Playwright. When a signal ended Playwright, it is 128 + the signal number (143 for SIGTERM), as a shell gives it. A failed build exits with 1 and prints the errors as `ferrobase build` does.
+
+Playwright gets the environment of the caller of `ferrobase`, with its `TZ`. The engine of `ferrobase` runs on UTC: when `TZ` has another value, the binary starts itself again with `TZ=UTC`, and keeps the first value in the private variable `FERROBASE_CALLER_TZ`. The command gives Playwright that first value, or no `TZ` when the caller had none, and does not pass `FERROBASE_CALLER_TZ` on. So Playwright and its browsers run in the zone that they have under `playwright test` alone, and the test servers that they start run on UTC.
 
 ## Rust packages
 
@@ -2877,6 +2916,7 @@ client: {
     nav: { label: 'Notes', icon: 'notebook', order: 10 },
     settings: [{ id: 'general', label: 'General', component: 'settings/general' }],
     helpTokens: { 'notes-host': { setting: 'host' } },
+    only: ['client/'],
 },
 nativeModules: ['react-native-mmkv'],
 ```
@@ -2885,6 +2925,9 @@ nativeModules: ['react-native-mmkv'],
 - `client.publicRoutes` is the directory of the public routes: pages that open with no session, such as a share link. It has no default: a package must name it. It cannot be the directory of `client.routes`, and neither directory can be inside the other (`manifest_client`). The public routes mount below `ferrobase.packageRoutes.publicDir` of the app (see "The mount").
 - `client.help` is the directory of the help topics. The default is `help`, when that directory exists.
 - A path of `client` (`routes`, `publicRoutes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
+- `client.only` lists the folders of the package that hold client code only. Server code cannot import a file in these folders. The server build refuses such an import with `client_code_imported`, by each path to the file: a relative path, a tsconfig alias, the own npm name, a file of `shared/`, `export * from`, and an entry of the package that another package imports (also when its `exports` give the entry, and also with `?optional`). A type-only import (`import type`, `export type`) is no import. There is no default: no key gives no folder.
+- Each folder of `client.only` is relative to the package. One trailing `/` is allowed (`client/` is `client`). The list has at most 16 folders. No globs. A folder must exist and be a directory inside the package, else the error is `manifest_path`. A folder cannot be given two times, and cannot be inside another folder of the list. A part cannot start with `.` or be `node_modules`. A folder cannot be, hold or be inside `server/` or the `migrations` folder. A folder cannot hold the `server` entry, the `seed` or the `schema` file. A link is judged by its real directory. These errors are `manifest_client`. The field is `client.only` or `client.only[<i>]`.
+- The message of `client_code_imported` says `packages/<p>/<folder> is a client-only folder of the package <p> (client.only)`.
 - `client.slotTypes` declares the client slots of the package, and `client.slots` gives entries to slots. See "Client slots" below.
 - `ferrobase package check` does not run the client checks. Each client build runs them: an error in a help file shows at the first build.
 - A package from npm has client code too. The build reads an npm package of the base set through its link `node_modules/<npm>`, never through a store of the package manager. An operator package from npm is in the module tree of the data directory, usually outside the app: it is an operator package for these rules. Its bare imports resolve in the tree. `react` and the other one-copy packages (their scripts and their other files, such as CSS) resolve from the app, for the package and for each of its dependencies, also when the data directory is inside the app.
@@ -3237,6 +3280,19 @@ The key is optional. Only a `?optional` import in the shell needs it, and no oth
 - An installed package with another npm name than the list gives is `package_npm_name_taken`. An item whose npm name another installed package has is `package_npm_name_taken` too.
 - A plain import in the shell of a package of the list is `package_import_optional`, installed or not.
 - The rules of "The optional import" apply.
+
+### The shell: `ferrobase.clientOnly`
+
+The key is optional. It names the folders of the app (outside `packages/`) that hold client code only. Server code reaches a file of the shell through a tsconfig alias or a relative path. A server file that imports a file in one of these folders fails the server build with `client_code_imported`, by each path to the file:
+
+```json
+{ "ferrobase": { "clientOnly": ["components", "app"] } }
+```
+
+- Each folder is relative to the app. One trailing `/` is allowed (`components/` is `components`). The list has at most 16 folders. No globs. `null` is the same as no key.
+- A folder must exist and be a directory. A folder cannot be given two times, and cannot be inside another folder of the list. A folder cannot be `.`, or be, hold or be inside `packages/`, `node_modules/` or `public/`. A part cannot start with `.`. A link is judged by its real directory. A bad value is `app_client_only`.
+- The message of `client_code_imported` says `<folder> is a client-only folder of the app (ferrobase.clientOnly)`.
+- A type-only import (`import type { X }`) is no import.
 
 ### Types and tools
 
@@ -3609,7 +3665,7 @@ When a manager removes the membership, the user gets a delete of the row in its 
 
 ## The audit log
 
-The audit log records who changed a record, what changed, and when. It is not the auth event log (`_auth_events`, R48, `ctx.auth.events`; see "Auth"). A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`.
+The audit log records who changed a record, what changed, and when. Server code can also write an event into it, for example "invoice sent" (see "Events"). It is not the auth event log (`_auth_events`, R48, `ctx.auth.events`; see "Auth"). A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`. Its section 12 has the read side: the readers, redact, events and the read API.
 
 ### Register a collection
 
@@ -3619,50 +3675,151 @@ A JS package gives one entry to the core registry `ferrobase.audit` for each col
 import { registries } from 'ferrobase:server'
 
 registries.provide('ferrobase.audit', { collection: 'notes', fields: ['title', 'done'], parent: 'project' })
+registries.provide('ferrobase.audit', { collection: 'keys', fields: ['name'], redact: ['secret'], readers: 'managers' })
 ```
 
-A Rust package gives the same data in its `PackageDecl`:
+A Rust package gives the same data in its `PackageDecl`, as `audit: AUDIT`:
 
 ```rust
-audit: &[AuditDecl { collection: "notes", fields: &["title", "done"], parent: Some("project") }],
+use ferrobase_packages::rust::{AuditDecl, AuditReaders};
+
+const AUDIT: &[AuditDecl] = &[
+    AuditDecl { collection: "notes", fields: &["title", "done"], redact: &[], parent: Some("project"), readers: AuditReaders::Rule },
+    AuditDecl { collection: "keys", fields: &["name"], redact: &["secret"], parent: None, readers: AuditReaders::Managers },
+];
 ```
 
 - `collection` is the short name of a collection of the same package. A core collection (such as `users`) cannot be registered.
-- `fields` names 1 to 64 fields. A system column (`id`, `_seq`, `_version`, `_doc`) and a field with a field read rule cannot be registered: one audit row has one read rule for all its values.
-- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see below).
+- `fields` names the fields to record, with their values.
+- `redact` names the fields to record with no value (see "Redacted fields"). In JS it is optional: with no `redact`, no field is redacted. `fields` and `redact` together name 1 to 64 fields. One of the two lists can be empty. A field cannot be in both lists.
+- A system column (`id`, `_seq`, `_version`, `_doc`) cannot be registered. A field of `fields` cannot have a field read rule: one audit row has one read rule for all its values. A field of `redact` can have a field read rule, because a row never holds its value.
+- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see "Read the rows"). Each reader of a row reads its `parent` column, so a `parent` that is in `redact`, or that has a field read rule, is refused.
+- `readers` is `rule` (the default) or `managers`. With `rule`, the readers of the record read its rows. With `managers`, each manager also reads each row of the collection (see "Who reads the rows").
 - Each collection has at most one registration. A bundle has at most 64 entries, for all its JS packages together. A Rust package has at most 64 declarations.
 
-A wrong entry refuses the JS bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with the same code.
+A JS entry of a wrong shape (an unknown member, a member of a wrong type, or a `readers` that is not `rule` or `managers`) refuses the bundle at load with `registry_value`. An entry that fails a check against the schema (each other rule above) refuses the bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with `audit_registration`.
 
 ### What a row holds
 
 | Field | Contents |
 |---|---|
 | `at` | The time of the commit, in ms |
-| `op` | `create`, `update` or `delete` |
-| `collection` | The address of the collection, `<package>/<short name>` |
-| `record` | The id of the record |
-| `parent` | The value of the `parent` field (for a delete: the last value), or null |
-| `actor_kind` | `user`, `system`, `cli` (the control socket) or `job` (a job or a cron run) |
+| `op` | `create`, `update`, `delete`, or `event` (an event of server code) |
+| `collection` | The address of the collection, `<package>/<short name>`. Null for an event with no collection |
+| `record` | The id of the record. Null for an event with no record |
+| `parent` | The value of the `parent` field (for a delete: the last value), or null. Always null for an event |
+| `actor_kind` | `user`, `system`, `cli` or `job` (see "Who made a change") |
 | `actor` | The user id when `actor_kind` is `user`, else null |
-| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value |
+| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value. Null for an event |
+| `kind` | The kind of an event, for example `invoice.sent`. Null for a record row |
+| `detail` | The JSON object of an event. Null for a record row |
+| `package` | The package of the server code that wrote an event. Null for a record row and for an event of the core |
 
 - A commit writes at most one row for each record. Two changes of one record in one transaction give one row, with the first old value and the last new value. A create and a delete in one transaction give no row.
 - An update that changes no registered field gives no row.
 - Raw SQL writes and the cascades of foreign keys give rows too.
 - A value of more than 1 KiB of JSON is stored as `{"_truncated": <bytes>}`.
-- A write of a client, RPC, a route or a channel records the caller as the actor. An impersonated write records the target user. To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
+- To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
 - Only the core writes `audit`. A client write, a full-authority record write, raw SQL and the SQL of a package that write `audit` fail with `audit_read_only`.
+
+The indexes of `audit` are `(collection, record, at)`, `(collection, parent, at)`, `(at, _seq, collection, op)`, `(collection, at, _seq, id, op)`, `(actor, at, _seq, collection)` and `(kind, at, _seq)`, and the system index on `_seq`. The fields after `_seq` are covering fields (see "Indexes").
+
+### Redacted fields
+
+A field of `redact` records that it changed, and when, but not its value.
+
+- The old and the new value of a redacted field are each the marker `{"_redacted": true}`. So its entry in `changes` is `[{"_redacted":true},{"_redacted":true}]`.
+- A create and a delete write the marker for each redacted field. An update writes it only for a redacted field that changed. So an update still shows that the field changed, and when.
+- The marker is the same for each value. A row does not show the value, its length, or whether it is null.
+
+### Who made a change
+
+`actor_kind` and `actor` come from the write:
+
+| Write | `actor_kind` | `actor` |
+|---|---|---|
+| A client write, an RPC, a route or a channel, with a signed-in caller | `user` | the caller |
+| A caller with an API token | `user` | the user of the token |
+| A caller with an app password | `user` | the user of the app password |
+| A caller with a session that a package made for a user | `user` | that user. The row has no mark of the package |
+| An impersonated write | `user` | the target user, as all other users see it |
+| Server code with `db.withActor(u)` or `PackageData::with_actor(u)` | `user` | `u` |
+| A job or a cron run, also through `db.as(u)` | `job` | null |
+| An `after` hook, a seed, and a full-authority `PackageData` with no `with_actor` | `system` | null |
+| The control socket (`ferrobase auth ...`) | `cli` | null |
+| An admin HTTP op of a superuser | `system` | null |
+
+`db.as(u)` in a job sets the rules of the write, not its actor: the job did the write. For a write that must name a user, use `db.withActor(u)`.
+
+### Events
+
+Server code writes an event of the audit log with `db.audit.event` (JS) or `PackageData::audit_event` (Rust):
+
+```ts
+await db.audit.event({ kind: 'invoice.sent', collection: 'invoices', record: invoice.id, detail: { to: invoice.email } })
+```
+
+- An event is one row with `op` `event`. It gets the time, the commit number and the actor of its commit, and the package of the code that wrote it. No client message can write an event or set `kind`, `detail`, `package` or `actor`.
+- `kind` matches `^[a-z][a-z0-9_.-]{0,63}$`.
+- `detail` is a JSON object of at most 1 KiB of JSON text.
+- `collection` is optional. It is the short name of a collection of the same package. The full address of an own collection (`<package>/<short name>`) is accepted too. A collection of another package is refused.
+- `record` is optional, 1 to 255 bytes, and needs `collection`.
+- An event never has a `parent`, and the readers of a record never read an event (see "Who reads the rows").
+- A commit holds at most 64 events.
+- Outside a transaction, an event is a commit of its own. In `db.transaction`, an event joins the commit of the transaction, and a rollback writes no row.
+- In a job run, an event outside a transaction takes the next write key of the run, as a record write does. So a run again of the job does not write the event two times.
+- An event with a record counts in the cap of that record (`audit.maxPerRecord`), with the record rows.
+- A bad event fails with `audit_event`, and nothing is written. An actor that is not an enabled user fails with `unknown_actor`.
+- JS: the module's `db`, `db.withActor(u)`, `ctx.admin.db` and the `tx` of their `db.transaction` have `audit.event`. `db.as(u)` and `ctx.db` of a route do not have it. A hook and a guard fail with `unavailable_here`: an event joins no savepoint.
+- Rust: `PackageData::audit_event(AuditEventInput { kind, collection, record, detail })` returns `()`. It is a commit of its own. Its actor is the user of `with_actor`, else the user of a user handle, else `system`.
 
 ### Read the rows
 
-Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API. `audit` has no relation field, so no `expand` reaches it.
+Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API (`db.get`, `db.find`) or with the pages of the audit log (see "Read the log in server code"). `audit` has no relation field, so no `expand` reaches it.
 
 - A `sub` or an aggregate on `audit` must have `collection` equal to one value in its `where`. Else it fails with `audit_collection_required`. Example: `collection` is `notes/notes`, `record` is in the ids that the screen shows, ordered by `at`.
-- **The read rule.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record, as it is now. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
-- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only a superuser reads them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
-- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
 - The rule reads other tables, so a subscription on `audit` is queried again after a commit that changes the record collection, its parent collection, a table of their rules or `users`. It holds at most 10 000 rows.
+
+### Who reads the rows
+
+The read rule of `audit` gives each row to these readers, as the rules and the roles are now:
+
+- **The readers of the record.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
+- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only the managers (with `readers: 'managers'`) and a superuser read them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
+- **A manager** is a user whose role is in `auth.managerRoles` and in `auth.roles` (the start refuses a manager role that is not in `auth.roles`). With `readers: 'managers'`, each manager reads each row of the collection, also when the record and its parent are gone. Each manager also reads the events with no collection, and the events of a `managers` collection. A role change closes the sync connection of the user (`session_changed`), and it counts at once for a page of the read API.
+- **An event** is never read through the rule of a record. A superuser reads each event. A manager reads an event with no collection or of a `managers` collection. An event of any other collection is read only by a superuser.
+- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
+- **An API token** never reads as a manager or as a superuser, on each read path: sync, `db.get`, `db.find`, `db.read` and the read API. A token of a manager or of a superuser reads only the rows of the records that the token can read, and the rows of a deleted record whose `parent` row the token can read. A sign-in session, an impersonation session and `db.as(user)` read as the user.
+
+### Read the log in server code
+
+`db.auditLog(query)` (JS) and `PackageData::audit_log(&AuditQuery)` (Rust) give one page of the audit log, newest first:
+
+```ts
+const page = await db.auditLog({ collections: ['notes/notes'], ops: ['delete'], limit: 50 })
+const next = page.next === null ? null : await db.auditLog({ collections: ['notes/notes'], ops: ['delete'], before: page.next })
+```
+
+- The order is `at DESC, _seq DESC, id DESC`. `next` is the cursor of the next page, or null after the last page. The cursor is opaque: give it back in `before` as it came.
+- All filters are optional, and a row must pass each filter that is given. An empty list is no filter.
+  - `actor`: a user id, 1 to 255 bytes.
+  - `collections`: at most 64 addresses.
+  - `record`: 1 to 255 bytes. It needs exactly one collection.
+  - `from` (included) and `to` (not included): times in ms. `from` must be less than `to`.
+  - `ops`: at most 4 of `create`, `update`, `delete` and `event`.
+  - `kinds`: at most 64 event kinds, each with the pattern of `kind`.
+  - `limit`: 1 to 200. The default is 50.
+- Who reads what:
+  - Full authority (the module's `db`, `ctx.admin.db`, a `system()` handle in Rust) reads all rows.
+  - `db.as(user)`, `ctx.db` of a route, and a user handle in Rust read as that user. The server reads the `users` row of the user again in the read transaction of each page. So a disable, a delete and a role change count at once.
+  - A superuser reads all rows.
+  - A manager reads the rows of each collection with `readers: 'managers'`, and the events with no collection. A collection of the query that the manager does not read gives no row, not an error.
+  - Each other user gets `forbidden`, also a disabled or a deleted user.
+- `ctx.db` of a route (and a Rust handle of a route caller) also refuses, with `forbidden`, a caller with an API token and a session that is not a sign-in or an impersonation session. `db.as(user)` names no session, so only the `users` row counts. The other read paths of `audit` (sync, `db.get`, `db.find`, `db.read`) use the same list of session kinds: an API token gets no row there as a manager or as a superuser (see "Who reads the rows").
+- In a route, `ctx.db.auditLog` and `ctx.admin.db.auditLog` read the caller again first: a caller whose session ended gets `session_ended`.
+- Other codes: `audit_query` (a bad query), `audit_cursor` (a `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a hook, a guard, a data step, or while a transaction of the call is open).
+
+The cost. On 1 000 000 rows, each form of query in the bench reads a page in 0.3 to 5.5 ms (mean). The worst form of the actor filter is an actor with many rows and few rows in the asked collections: the read goes through the index of the actor, to the end of that actor's rows in the time range, but it reads the collection from the index and no row. In the bench (an actor with about 6000 rows, 14 or 0 rows in the collection), a page took 1.4 to 2.2 ms. The bound grows with the rows of one actor in `audit.keepDays`. The design, section 12, has the full table.
 
 ### Retention
 
@@ -3670,8 +3827,8 @@ A core timer runs the trim every hour. Each step deletes at most 1000 rows in on
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes |
-| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record |
+| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes, also an event |
+| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record. The events of a record count with its rows. An event with no record has no cap |
 
 A value out of its range stops the start.
 
@@ -3681,10 +3838,14 @@ A user delete keeps the `users` row with `deleted` set to true, and with its nam
 
 ### Package removal and schema changes
 
-- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped.
+- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped, and each event that the package wrote (by `package`), also an event with no collection.
 - A package migration that drops a collection removes the audit rows of that collection, in the migration transaction. Thus a later collection with the same name never shows the old rows.
 - A migration that renames a collection removes the rows of the old name, as a drop does. The runner cannot tell a rename from a drop and an add. The renamed collection starts with no history.
 - When a removal deletes rows, a client cursor from before it gets a full read, so the client drops the rows.
+
+### A dev database from before the read side
+
+The read side changed the core migration `0008_audit.sql` in place: the new columns, the nullable columns, `op` `event`, and the new indexes. This migration is not released. A dev database that applied the old `0008` must be made again: delete its data directory, or use a new one. The start refuses the old database with `changed_checksum`. The reads of the audit log also name indexes that the old database does not have.
 
 ## Filters and rules as JSON
 
@@ -4822,10 +4983,10 @@ In a job, a call that throws is tried again by the job rules. Only `mail_failed`
 
 The capture transport builds the mail and makes the same checks as SMTP, also `mail.maxMessageBytes`. A mail that these checks refuse is not captured.
 
-`ferrobase test-server` has the control route `POST /_test/mail`. Send the body `{}` with `Content-Type: application/json`, from a loopback address. The route gives the last 100 captured mails, the oldest first, as `{ transport, mails }`, in the form of the capture file. With `mail.transport` set to `smtp` the list is empty. In `@ferrobase/client/testing`, `server.mail.captured()` gives the same list with camelCase fields: `replyTo`, `replyToName` and `fromName`. `serve` and `dev` do not have this route. A captured mail holds live links and tokens, so use the route only in tests.
+`ferrobase test-server` has the control route `POST /_test/mail`. It gives the last 1,000 captured mails, the oldest first, as `{ mails, dropped }`. Each mail has the fields of its line with camelCase names: `replyTo`, `replyToName`, `fromName`, `recipients`, `headers` and `attachments`. With `mail.transport` set to `smtp` the list is empty. In `@ferrobase/client/testing`, `server.mail({ to?, kind?, settle? })` gives the same list (see `client/README.md`). `serve` and `dev` do not have this route. A captured mail holds live links and tokens, so use the route only in tests.
 
 ```ts
-const [last] = (await server.mail.captured()).slice(-1)
+const [last] = (await server.mail({ kind: 'app' })).slice(-1)
 expect(last?.recipients?.bcc).toEqual([{ address: 'archive@example.test' }])
 expect(last?.headers?.['X-Ferrobase-Origin']).toBe('package/notes')
 ```
@@ -6078,7 +6239,7 @@ An other form is `listener_needs_tls`: a JS listener has no TLS until a later ve
 
 `ferrobase dev` and `ferrobase test-server` bind each JS listener that no `--listen` value names on `127.0.0.1` with a free port. A `--listen` value wins. `test-server` binds on `127.0.0.1` only: a `--listen` value with another address is refused. The line `listener_bound` has `source`: `value` for a `--listen` value and `default` for an automatic bind. In `@ferrobase/client/testing`, `server.listeners['notes.hello']` is `{ host, port }`, and a test connects with `node:net`. In `test-server`, the idle limit and the frame limit of a connection run on the clock of the harness, so `server.clock.advance(ms)` moves them. The call limit runs on the real timer. A port below 1024 needs the capability `CAP_NET_BIND_SERVICE` on Linux (see "Rust packages", "Ports below 1024"); the error is `listener_bind`.
 
-**The settings.** Each key is a flag of `serve`, `dev` and `test-server`, and a key of the env, the `.env` file and the configuration file.
+**The settings.** Each key is a flag of `serve`, `dev` and `test-server`, and a key of the env, the `.env` file and the configuration file. `test-server` has a new data directory, so it reads no `.env` file and no configuration file.
 
 | Key | Flag | Default | Largest | Meaning |
 |---|---|---|---|---|

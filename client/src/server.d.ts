@@ -278,14 +278,142 @@ declare module 'ferrobase:server' {
         as(user: User): UserDb
         sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
     }
-    export interface Db extends Tx {
-        /** The same API with the rules of `user` on every read and write, and `read` outside a transaction. It has no `sql`. */
-        as(user: User): UserReadDb
+
+    /** The operation of a row of the audit log: a record write, or an event of the code (`event`). */
+    export type AuditOp = 'create' | 'update' | 'delete' | 'event'
+
+    /**
+     * A query of `auditLog`. Each field is optional; `undefined`, `null` and an empty list are no filter, and the filters
+     * are ANDed. `actor` is a user id (1 to 255 bytes). `collections` holds at most 64 addresses; `record` (1 to 255
+     * bytes) needs exactly one collection. `from` (inclusive) and `to` (exclusive) are times in ms, and `from` must be
+     * less than `to`. `ops` holds at most 4 operations (a repeated one counts). `kinds` holds at most 64 event kinds
+     * (`^[a-z][a-z0-9_.-]{0,63}$`). `limit` is 1 to 200 (50 when not given). `before` is the `next` of a page, as it
+     * came (the text is opaque): the next page starts after its last row.
+     */
+    export interface AuditQuery {
+        readonly actor?: string | null
+        readonly collections?: readonly Address[] | null
+        readonly record?: string | null
+        readonly from?: number | null
+        readonly to?: number | null
+        readonly ops?: readonly AuditOp[] | null
+        readonly kinds?: readonly string[] | null
+        readonly limit?: number | null
+        readonly before?: string | null
+    }
+
+    /** A row of the audit log: a row of the `audit` collection. */
+    export interface AuditRow {
+        readonly id: string
+        /** The time of the write, in ms. */
+        readonly at: number
+        readonly op: AuditOp
+        /** The address of the collection; null for an event of no collection. */
+        readonly collection: string | null
+        /** The id of the record; null for an event of no record. */
+        readonly record: string | null
+        /** The value of the `parent` field of the registration (the last value for a delete); always null for an event. */
+        readonly parent: string | null
+        /**
+         * `user` (a caller, an API token, an app password, an impersonated write (the target), or a user that
+         * `withActor` named), `job` (a job or a cron run, also through `db.as(user)`), `cli` (the control socket), else
+         * `system` (an `after` hook, a seed, an admin HTTP op of a superuser, and full authority with no `withActor`).
+         */
+        readonly actor_kind: 'user' | 'system' | 'cli' | 'job'
+        /** The user id when `actor_kind` is `user`; else null. */
+        readonly actor: string | null
+        /**
+         * The changed fields of a record write: each name with its old and its new value; null for an event. A redacted
+         * field has the marker `{ _redacted: true }` as its old and its new value.
+         */
+        readonly changes: { readonly [field: string]: readonly [unknown, unknown] } | null
+        /** The kind of an event; null for a record write. */
+        readonly kind: string | null
+        /** The JSON object of an event; null for a record write. */
+        readonly detail: unknown
+        /** The package of the code that wrote an event; null for a record write and for an event of the core. */
+        readonly package: string | null
+        readonly _seq: number
+        readonly _version: number
+    }
+
+    /** A page of the audit log, newest first. `next` is the cursor of the next page; null when this page is the last. */
+    export interface AuditPage {
+        readonly rows: readonly AuditRow[]
+        readonly next: string | null
+    }
+
+    /** The read of the audit log of a `db`. A transaction has none. */
+    export interface AuditDb {
+        /**
+         * A page of the audit log, newest first (by `at`, then `_seq`, then `id`). The `db` of full authority (the module's
+         * `db`, `ctx.admin.db`) reads each row. `db.as(user)` and `ctx.db` of a route read as the reader of the users row of
+         * the user, read again in the read transaction of each page: a superuser reads each row; a manager (a role that is
+         * in `auth.managerRoles` and in `auth.roles`) reads the rows of the collections registered with
+         * `readers: 'managers'` and the events of no collection (a collection of the query that a manager does not read
+         * gives no row); a disabled or deleted user, and each other user, is refused with `forbidden`. `ctx.db` of a route
+         * also refuses an API token and a session that is not a sign-in or an impersonation session (`forbidden`). This
+         * refusal covers each read path of `audit`: through sync, `db.find`, `db.get` and `db.read`, an API token gets no
+         * row as a manager or as a superuser, only the rows of the records that it can read (and of a deleted record whose
+         * `parent` row it can read). In a route, `ctx.db` and
+         * `ctx.admin.db` read the caller again first: `session_ended` when the session of the caller ended, `server_busy`
+         * when it could not be read. Other codes: `audit_query` (a bad query), `audit_cursor` (a
+         * `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a hook, a guard, a
+         * data step, or while a transaction of the call is open). A query that is not a plain object throws a `TypeError`.
+         */
+        auditLog(query?: AuditQuery | null): Promise<AuditPage>
+    }
+
+    /** An event of the code for the audit log (`db.audit.event`). */
+    export interface AuditEvent {
+        /** `^[a-z][a-z0-9_.-]{0,63}$`, for example `invoice.sent`. */
+        readonly kind: string
+        /**
+         * The short name of a collection of this package (or its address `<package>/<short>`), stored as its address. A
+         * collection of another package is refused. An event of a collection that is registered with `readers: 'managers'`
+         * is read by each manager; an event of another registered collection only by a superuser.
+         */
+        readonly collection?: string | null
+        /**
+         * The id of the record that the event is about: 1 to 255 bytes. It needs `collection`. The event counts in the
+         * cap of the rows of that record (`audit.maxPerRecord`). An event never has a `parent`.
+         */
+        readonly record?: string | null
+        /** A JSON object of at most 1024 bytes of JSON text. */
+        readonly detail: { readonly [key: string]: unknown }
+    }
+
+    /** The write of an event of the audit log. Only the `db` of full authority and its transaction have it. */
+    export interface AuditEventDb {
+        readonly audit: {
+            /**
+             * Writes `event` as a row of the audit log (`op` `event`), with the package of this code, the time, the commit
+             * number and the actor of its commit: the caller, the user of `withActor(userId)`, `job` for a job or a cron
+             * run, else `system`. Outside a transaction it is a commit of its own; on the handle of a transaction it joins
+             * that commit, and a rollback leaves no row. The promise settles when the row is written (outside a
+             * transaction) or when the event joined the transaction. A superuser reads each event; a manager reads an event
+             * with no collection or of a `readers: 'managers'` collection; the readers of a record never read an event.
+             * In a job run, an event outside `db.transaction` takes the next write key of the run, as a record write does:
+             * a run again does not write it again. Codes:
+             * `audit_event` (a bad kind, detail, collection or record, or more than 64 events in one commit),
+             * `unknown_actor`, `unavailable_here` (in a hook and a guard: an event joins no savepoint). A value that is
+             * not a plain object throws a `TypeError`.
+             */
+            event(event: AuditEvent): Promise<void>
+        }
+    }
+
+    export interface Db extends Tx, AuditDb, AuditEventDb {
+        /**
+         * The same API with the rules of `user` on every read and write, `read` outside a transaction, and the read of the
+         * audit log as `user`. It has no `sql`.
+         */
+        as(user: User): UserReadDb & AuditDb
         /**
          * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
          * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
          */
-        transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
+        transaction<T>(run: (tx: Tx & AuditEventDb) => Promise<T>, options?: WriteOptions): Promise<T>
     }
     /** The `db` of full authority of server code: the module's `db`, `ctx.db` of a job, an `after` hook and a registry function, and `ctx.admin.db`. */
     export interface AdminDb extends Db {
@@ -755,7 +883,7 @@ declare module 'ferrobase:server' {
         readonly user: Public extends true ? User | null : User
         /** The caller's session; `null` in a public route with no caller. */
         readonly session: Public extends true ? CallSession | null : CallSession
-        readonly db: CallerDb & ReadDb
+        readonly db: CallerDb & ReadDb & AuditDb
         readonly admin: { readonly db: AdminDb }
         /**
          * The auth of the call: `events` reads the auth event log for the caller (in a public route with no caller, a call
@@ -1013,22 +1141,41 @@ declare module 'ferrobase:server' {
      * record while that user can read the record; a superuser reads all rows.
      *
      * The server refuses the bundle at load (`audit_registration`) when `collection` is not a collection of this
-     * package, when two entries name the same collection, when a field is not a field of the collection, is a system
-     * column or occurs two times, when a field has a field read rule, or when `parent` is not a required relation field
-     * of the collection. A bundle has at most 64 entries, for all its packages together.
+     * package, when two entries name the same collection, when a field of `fields` or `redact` is not a field of the
+     * collection, is a system column or occurs two times, when a field is in `fields` and in `redact`, when a field of
+     * `fields` has a field read rule, when `fields` and `redact` together have 0 or more than 64 fields, or when
+     * `parent` is not a required relation field of the collection, is in `redact`, has a field read rule (each reader of
+     * a row reads its `parent`), points to a collection of another package, or points to a collection that each
+     * signed-in user reads while not each user reads the record. An entry of a wrong shape (an unknown member, or a
+     * member of a wrong type or value) refuses the bundle with `registry_value`. A bundle has at most 64 entries, for all
+     * its packages together.
      */
     export interface AuditDecl {
         /** The short name of a collection of this package. */
         readonly collection: string
-        /** The fields to record: at least 1, at most 64. */
+        /** The fields to record. `fields` can be empty when `redact` is not. */
         readonly fields: readonly string[]
+        /**
+         * The fields whose change is recorded with no value. The old and the new value of each one is the marker
+         * `{ _redacted: true }`, so a row does not show the value, its length, or whether it is null. A create and a
+         * delete write the marker for each redacted field; an update writes it only for a field that changed. A redacted
+         * field can have a field read rule. Not given: no field.
+         */
+        readonly redact?: readonly string[]
         /**
          * A required relation field of the collection. After the record is deleted, its rows are readable by each user who
          * can read the row that this field names. Name a parent only when each user who reads the parent row can also read
          * the record: else the history of a deleted record goes to users who could not read the record. With no parent,
-         * only a superuser reads the rows of a deleted record.
+         * only a superuser and, with `readers: 'managers'`, each manager read the rows of a deleted record.
          */
         readonly parent?: string
+        /**
+         * Who reads the rows, besides a superuser. `'rule'` (the default): each user who can read the record (or, after
+         * its delete, the parent row). `'managers'`: also each manager (a role that is in `auth.managerRoles` and in
+         * `auth.roles`), for each row of the collection, also after the delete of the record. The server refuses the
+         * bundle at load (`registry_value`) for any other value.
+         */
+        readonly readers?: 'rule' | 'managers'
     }
 
     /**

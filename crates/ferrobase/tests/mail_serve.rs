@@ -168,7 +168,8 @@ fn smtp_settings(port: u16, username: Option<&str>) -> MailSettings {
 fn service(settings: &MailSettings, credentials: &Arc<AuthCredentials>) -> Arc<MailService> {
     let data = ferrobase_testlog::private_tempdir();
     let templates = Arc::new(Templates::load(None, AUTH_TEMPLATES).unwrap());
-    MailService::open(settings, data.path(), templates, "a.example", credentials.clone(), Arc::new(ferrobase_data::SystemClock)).unwrap()
+    MailService::open(settings, data.path(), templates, "a.example", credentials.clone(), Arc::new(ferrobase_data::SystemClock), None)
+        .unwrap()
 }
 
 /// V4: a refusal of the server is one warning with the kind and the code, one event `mail.failed` with the kind, and no

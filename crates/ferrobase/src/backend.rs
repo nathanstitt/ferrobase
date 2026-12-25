@@ -73,6 +73,9 @@ pub(crate) struct AuthInputs {
     /// auth service gets them.
     wrapped: Vec<PackageWrapped>,
     pub timer: Arc<dyn Timer>,
+    /// Whether the auth service of each backend counts the limits of spec 14.2. `Counted` from [`AuthInputs::new`]; only
+    /// the start of a harness (`ferrobase test-server`) sets the value of its harness (plan test-e2e, Task 5c).
+    pub throttles: ferrobase_auth::throttle::Throttles,
 }
 
 impl AuthInputs {
@@ -96,6 +99,7 @@ impl AuthInputs {
             first: std::sync::Mutex::new(Some(master)),
             wrapped,
             timer,
+            throttles: ferrobase_auth::throttle::Throttles::Counted,
         }
     }
 
@@ -276,7 +280,7 @@ impl BackendInputs {
     /// build or load, migrations that cannot be read.
     pub(crate) async fn load(
         app_dir: &Path,
-        manager_roles: &[String],
+        manager_roles: &crate::core_package::ManagerRoles,
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
@@ -286,7 +290,8 @@ impl BackendInputs {
     }
 
     /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
-    /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c).
+    /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c) and
+    /// the audit set.
     /// `operator` is the rows of `_packages` of the data directory (ruling 36 of plan 4c), or `&[]` with no data directory.
     ///
     /// # Errors
@@ -295,7 +300,7 @@ impl BackendInputs {
     pub(crate) async fn load_reading(
         app_dir: &Path,
         read: &mut BTreeSet<PathBuf>,
-        manager_roles: &[String],
+        manager_roles: &crate::core_package::ManagerRoles,
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
@@ -730,7 +735,10 @@ pub(crate) fn start_backend_with(
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
-    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert };
+    // `dev` keeps no captured mail in memory (plan test-e2e, owner answer 1): the mails hold live links and tokens. A `dev`
+    // start has no harness, so `mail_kept` gives `None`: the one rule of `test_server::mail_kept` and its test cover it.
+    let keep_mail = crate::test_server::mail_kept(settings);
+    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert, keep_mail };
     let mut backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.
@@ -987,14 +995,16 @@ pub(crate) fn open_backend_checking(
     })
 }
 
-/// What [`finish_backend`] opens the services with: the settings of files, mail and push, and the one convert service
-/// that the backend shares.
+/// What [`finish_backend`] opens the services with: the settings of files, mail and push, the one convert service that
+/// the backend shares, and the number of captured mails that the mail service keeps in memory (`MailService::open`):
+/// `Some` only for a start of `ferrobase test-server` ([`crate::test_server::mail_kept`]).
 #[derive(Clone, Copy)]
 pub(crate) struct ServiceSettings<'a> {
     pub(crate) files: &'a FileSettings,
     pub(crate) mail: &'a MailSettings,
     pub(crate) push: &'a PushSettings,
     pub(crate) convert: &'a Arc<ferrobase_convert::service::Convert>,
+    pub(crate) keep_mail: Option<usize>,
 }
 
 /// The last steps of a start: migrate, make the auth tables and set the guard, compare, read the schema version, attach
@@ -1012,7 +1022,7 @@ pub(crate) fn finish_backend(
     with: &ServiceSettings<'_>,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
-    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert } = *with;
+    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, keep_mail } = *with;
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source, channels } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
@@ -1042,8 +1052,9 @@ pub(crate) fn finish_backend(
         // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
         let credentials = AuthCredentials::new(PASSWORD_KEY);
         let hello = auth.settings.public_url.host_str().unwrap_or("localhost");
-        let mail = MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock())
-            .map_err(StartFailure::After)?;
+        let mail =
+            MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock(), keep_mail)
+                .map_err(StartFailure::After)?;
         let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
         // Each backend runs user deletes (`serve`, `dev` and the seed runs): the CLI with no server opens no backend, so it
         // has no source and refuses them (plan offboard, F7). The start of the Rust packages fills the table of the source
@@ -1211,6 +1222,7 @@ fn open_auth(
         repeat_keys: inputs.repeat_keys.clone(),
         env: inputs.env.clone(),
         package_wrapped: inputs.wrapped.clone(),
+        throttles: inputs.throttles,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.
@@ -1279,6 +1291,7 @@ pub(crate) fn open_for_operation(
             "localhost",
             AuthCredentials::new(PASSWORD_KEY),
             database.clock(),
+            None,
         )?;
         // These writes come before the backup set of the operation, and that is safe: `schema::install` makes only the auth
         // tables and triggers that a started server has already; `master.settle` in `open_auth` finishes a key rotation
@@ -1886,7 +1899,7 @@ mod tests {
     /// the field module, so a change of the fields of a schema needs it.
     async fn write_types(app: &Path) {
         // No data directory: no operator rows.
-        crate::types_command::write_types(&App::load(app, &[], compiled_in()).await.unwrap()).unwrap();
+        crate::types_command::write_types(&App::load(app, &crate::core_package::ManagerRoles::NONE, compiled_in()).await.unwrap()).unwrap();
     }
 
     /// The Rust packages of this binary, as a start of the product gives them: the example has peers on them (`drive`
@@ -1898,7 +1911,7 @@ mod tests {
     /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
     /// they hold no operator rows.
     async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load(app, &[], compiled_in(), Arc::default(), &[], None).await
+        BackendInputs::load(app, &crate::core_package::ManagerRoles::NONE, compiled_in(), Arc::default(), &[], None).await
     }
 
     /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that

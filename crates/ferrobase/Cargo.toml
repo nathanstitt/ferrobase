@@ -30,6 +30,7 @@ test-support = [
     "ferrobase-config/test-support",
     "ferrobase-packages/test-support",
     "ferrobase-pkg-dav?/test-support",
+    "ferrobase-pkg-fbtest?/test-support",
     "ferrobase-pkg-mailproto?/test-support",
     # The test operations of the hidden `convert-worker` command.
     "ferrobase-convert/test-support",
@@ -159,9 +160,10 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only. `fs` and `user`: the umask and the owner of the data
 # directory (review 11, item 2); `user` is also the owner of the directory of the development CA. `process`: the
-# safe `prctl(PR_SET_NAME)` of `utc_zone`, which names the process after its binary again after the exec.
+# safe `prctl(PR_SET_NAME)` of `utc_zone`, which names the process after its binary again after the exec. `signal`: the
+# safe `kill` with which `ferrobase test e2e` sends a SIGTERM on to Playwright.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user", "process"] }
+nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user", "process", "signal"] }
 
 [dev-dependencies]
 rquickjs.workspace = true

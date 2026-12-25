@@ -432,12 +432,16 @@ The type `DavAddressbookEntry` (`dav.addressbooks`) is declared too. Its entries
 import { startServer } from '@ferrobase/client/testing'
 
 const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
-await server.clock.advance(60_000) // moves the clock of jobs, cron and timers
+await server.clock.advance(60_000) // moves the clock of jobs, cron, timers and auth
 await server.jobs.idle() // no schedule is due and no job runs
 await server.hooks.settled() // no `after` hook is queued or running
 const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
+
+The options of `startServer` are `app` (required), `prebuilt`, `env`, `settings`, `throttles` and `binary`. `prebuilt` is a directory that `ferrobase build` made (`--prebuilt`): the server then builds nothing. Without `prebuilt`, the server builds the web app one time into a private temporary directory, and each reset uses that build. `env`, `settings` and `throttles` are below.
+
+The server is a child process of the test (`server.pid` is its process id). It stops when its stdin closes, so it stops also when the test process dies by SIGKILL.
 
 `server.signIn({ role })` makes a user with that role (default `member`; the role must be one of `auth.roles` of the app) and gives `{ id, token, fetch }`. `fetch` is `server.fetch` with `Authorization: Bearer <token>`, so a test calls a private route as a signed-in user:
 
@@ -486,7 +490,7 @@ export default defineSeed(async (ctx) => {
 
 `startServer({ app, env })` passes `env` as `--env` (without it: the setting `seed.env`, else `test`). An app that has a seed starts with the seeded rows of that environment, which the server restores from a snapshot after the first start. The ids are the same at each run and on each machine, so a test can write them as literals.
 
-A seed writes its dates relative to the anchor day of the run with `ctx.clock` (`day`, `utcOffsetMinutes`, `at(interval, day?)`, `dayAt(spec)`). `@ferrobase/client/seed` also exports `at(interval, anchor)` and `dayAt(spec, anchor)` and the types `SeedAnchor`, `SeedInterval` and `DaySpec`. They have no Node import, so a test in Node, a browser test and a seed can all import them. `server.seed` is `{ day, startMs, utcOffsetMinutes }` from the ready line (`undefined` when the app has no seed), and it fits `SeedAnchor`, so a test computes the value that the seed wrote:
+A seed writes its dates relative to the anchor day of the run with `ctx.clock` (`day`, `utcOffsetMinutes`, `at(interval, day?)`, `dayAt(spec)`). `@ferrobase/client/seed` also exports `at(interval, anchor)` and `dayAt(spec, anchor)` and the types `SeedAnchor`, `SeedInterval` and `DaySpec`. They have no Node import, so a test in Node, a browser test and a seed can all import them. `server.seed` is `{ day, startMs, utcOffsetMinutes, env, key }` from the ready line (`undefined` when the app has no seed), and it fits `SeedAnchor`, so a test computes the value that the seed wrote:
 
 ```ts
 import { at, dayAt } from '@ferrobase/client/seed'
@@ -500,4 +504,63 @@ In Node, a bad interval or spec throws `RangeError`, and a wrong type throws `Ty
 
 `server.signInAs(email)` gives `{ id, token, fetch }` for a user that exists, with no password. It is for tests that run in Node. A native e2e test signs in with the password of the seed through the sign-in screen of the app. See "Seed data" in the main README.
 
-The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address. `serve` and `dev` have no control route. The clock moves the jobs, the cron and the timers. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.
+`server.session(email, { cookie: true })` gives the same, and `setCookie`: the `Set-Cookie` of the refresh token, as a browser sign-in gives it (`__Host-fb_refresh=…; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=…`). The refresh token is only in that value. A browser test puts the cookie in the jar of its browser context. At its start, the web client refreshes the session with the cookie, but only when its localStorage names a last user and has no sign-out mark. `webSessionKeys(url)` gives these two keys for the server URL of the web client: `user` (put the user id there) and `signedOut`. `@ferrobase/playwright` does both steps in `signInPage`.
+
+`server.sessionClaim(email)` is for a browser that must not get the control token. It makes the same session, but its answer has `claim` in place of the cookie: a code of 32 random bytes. `POST /_test/claim` with the JSON body `{"code": claim}` and no control token answers the `Set-Cookie` of that session one time. A code that is used, unknown, or older than 30 s on the server clock gets 403 `forbidden`, and `server.reset()` ends each code. The route keeps the other checks of the control routes: a loopback peer, the server's own host, and JSON. A Playwright test posts the code through `context.request`, so the cookie lands in the jar of the context.
+
+The server captures its mail and its push, and sends none:
+
+- `server.mail({ to?, kind?, settle? })` gives the captured mails, the oldest first: `{ to, kind, subject, text, html, link, replyTo }`. `kind` is `app` for a mail of server code, and `invite`, `reset`, `verify`, `email_change` (and the other kinds of auth) for a mail of auth. The server keeps the last 1,000 mails. `server.reset()` empties them. A mail of auth goes through a queue after the request that caused it. With `settle: true` (the default), the server first waits until that queue is empty and no mail of it is in progress, then reads the mails. The wait ends when the queue drains: it does not wait for a mail that no request queued. With `settle: false` it reads at once. A mail of server code is there when `mail.send` has answered. Its `to` is the first `to` address, and it also has the fields that it uses of `replyToName`, `fromName`, `recipients` (`{ to, cc?, bcc? }`, each a list of `{ address, name? }`; a `bcc` address is only here), `headers` and `attachments` (`{ name, type, bytes, sha256 }`, never the content).
+- `server.droppedMail({ to?, kind?, settle? })` gives the mails that auth did not send and that no error reports, the oldest first, with the same filters and settle: `{ to, kind, reason }`. `to` is the address in lower case (`null` when the request named no valid address, or the user has no address). `reason` is one of `DROP_REASONS`:
+  - `throttled`: a limit of class M stopped it. Only when the throttles count (see below).
+  - `unknown_target`: no user can take the mail. This is a password reset or a sign-in code for an address of no user, a request that named no valid address, or a mail to a user with no address: an email verification, an invite sent again, or a manager's reset link with `sendMail` and no `sendTo`. The route sends no mail, and its answer does not show it.
+  - `queue_full`: the mail queue of auth was full.
+  - `lookup_bound`: a sign-in code request got no task, because too many lookups ran at one time.
+  - `render_failed`: the mail templates did not render the mail.
+  - `failed`: the lookup of a password reset or a sign-in code request failed after the answer (a storage error or a failure of the random source).
+
+  Out of scope: a notice that no request asked for (the impersonation notice, the password-changed notice), and a mail dropped at shutdown.
+
+  A test reads this list, so it does not wait for a mail that will not come. The server keeps the last 1,000. `server.reset()` empties them.
+- `server.push()` gives the last 100 captured pushes: `{ at, device, user, platform, environment, bundle, payload }`, with no device token.
+
+`server.stats()` gives `{ openSockets, droppedMails }`: the number of open sync sockets, and the number of mails that auth dropped since the start or the last reset (also those past the last 1,000 of `droppedMail()`).
+
+The auth throttles (the limits of spec 14.2: sign-in failures, mail requests, requests of each client address) are held by default. One test worker is one client address, and a long suite on one worker passes the limits of one address: 30 mail requests in 15 minutes, 3 mails to one address in an hour, 600 requests in 5 minutes. With the throttles held, each request passes and nothing counts. The limits of the connections of package listeners, and the database counters of the wrong codes of a second factor, still apply. A test of a limit turns the throttles on:
+
+- `startServer({ app, throttles: true })` counts them from the start (`--set test.throttles=on`).
+- `server.reset({ throttles: true })` counts them in the new database only. The next `server.reset()` goes back to the value of the start.
+
+`serve` and `dev` always count their throttles, and refuse the key `test.throttles`.
+
+`server.records` reads and writes records with full authority, as server code does. Validation, the constraints and the hooks of the server code apply. The rules do not apply. `get(collection, id)` gives the record or `null`. `create(collection, data)` gives the stored record, with a new id when `data` has none. `update(collection, id, data)` changes the fields of `data`. `delete(collection, id)` deletes the record. A refusal rejects with the code of the server (`invalid_row`, `rejected`, `not_found`, …). The auth tables are protected: an update of `users` that sets `superuser`, `disabled`, `email` or `username` is refused with 403 `forbidden`, a create in `users` is refused with 403 `forbidden`, and a private table (a name that starts with `_`, such as `_credentials`) cannot be named (400 `bad_request`). Make users with `server.signIn()` or a seed.
+
+The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address that sends JSON to the server's own host with the control token: `test-server` makes a random token at each start (the same across resets) and prints it only in its ready line, as `controlToken`. Each control call sends it in the header `x-ferrobase-control` (`CONTROL_HEADER`); a call with no token or another token gets 403 `forbidden`. The harness reads the token from the ready line and sends it. The token is a secret of the run: never send it from a browser, so that it is never in a trace or a report. The one route with no token is `/_test/claim` (see `sessionClaim` above). `serve` and `dev` have no control route: each `/_test/` path gets the answer of a path that does not exist. The clock moves the jobs, the cron, the timers and auth. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.
+
+`server.seed` is `{ day, startMs, utcOffsetMinutes, env, key }` for an app that has a seed: the UTC day and the start of the seed clock, the setting `seed.utcOffsetMinutes`, the seed environment, and the key of the snapshot. `server.setupToken` is the setup token while no user is a superuser: `POST /api/auth/setup` with it makes the first superuser. It is the bare token, also when `auth.urls.setup` is set.
+
+`server.reset()` puts the server back at its start under the same URL: the seed snapshot (or an empty database), and a new setup token. Open sync sockets close with 1012. `server.reset({ throttles: true })` also counts the auth throttles in the new database (see above). It gives `{ seed, setupToken }` of the new database, and `server.seed` and `server.setupToken` give them from then on:
+
+```ts
+afterEach(async () => {
+    await server.reset()
+})
+```
+
+`settings` gives settings to the server, each one as `--set <key>=<value>`. The server sets `mail.*`, `push.*`, `tls.*`, `http.publicUrl` and `listeners.*` itself, and refuses them. A link template must have the origin of the server, and its port is not known before the start. Write `{origin}` at the start of the template, and the server puts in `http://127.0.0.1:<port>`. This works in `auth.urls.reset`, `verify`, `emailChange`, `invite`, `setup` and `oauthReturn`:
+
+```ts
+const server = await startServer({ app, settings: { 'auth.urls.invite': '{origin}/invite#token={token}' } })
+// The invite mail has the link http://127.0.0.1:<port>/invite#token=fb_invite_…
+```
+
+The clocks:
+
+- At the start and at each reset, the clock of the server is at `server.seed.startMs`. With no seed, it is at the real time. The auth writes of a seed use the clock that auth reads in that process: the users, keys and tokens of a snapshot have seed-clock times, near `startMs`, and an in-place seed run (`ferrobase seed` against a running test server) writes on the server clock, with each advance.
+- A snapshot with `seed.clock` `fixed` keeps its day for ever. With `today`, the day is in the key, so a new day makes a new snapshot.
+- Auth reads the clock of the server too. `server.clock.advance(ms)` moves the end of sessions (`auth.sessionMaxDays`, `auth.sessionIdleDays`), of access tokens (`auth.accessTokenSeconds`), and of invite, reset and other links. A reset sets the clock for auth as for the rest of the server.
+- TOTP: the server checks a code against its own clock. Make the code at `await server.clock.now()`, not at the `Date.now()` of Node, or a code made after an advance is refused.
+- OIDC: the server checks the `iat` and `exp` of an ID token against its own clock. A mock provider signs its tokens with the server time (`await server.clock.now()`), or a token made after an advance is refused as not yet valid or expired.
+- `server.clock.now()` gives the time of the server. This harness does not change the clock of the browser (`@ferrobase/playwright` sets it by default). A test that needs the browser to show the dates of the server sets it: `page.clock.setSystemTime(await server.clock.now())`.
+- The client judges the `expiresAt` of each access token on the server clock. At each token (a sign-in, a refresh, a `token` frame, an impersonation), it keeps the offset: the `iat` of the token (a second of the server clock) minus the local time. It then compares `expiresAt` with the local time plus that offset. So a browser clock that is far from the server clock (a seed clock in the past, a wrong device clock) does not make each token look ended, and the client makes no renewal for each call. The offset is short by the delay of the answer, at most some seconds. After an advance of the server clock only, the offset is old: the client can think that its token is still valid, and the server refuses it (401 `token_expired`). The client then refreshes, which takes a new offset, or signs out when the session has ended.
+- Files stay on the clock of the server. A test that mixes the "today" of the server and of the browser must set the browser clock.
