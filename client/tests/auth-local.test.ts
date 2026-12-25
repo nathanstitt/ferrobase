@@ -1042,6 +1042,121 @@ describe('a sign-out and the read of its refresh token (G141)', () => {
             expect([...storage.values.keys()]).toEqual([])
         }
     })
+
+    it('a store that does not order its calls: a sign-in during the read of a sign-out writes after the read', async () => {
+        for (const [signOut, path] of signOuts) {
+            let sessions = 0
+            const refreshBodies: unknown[] = []
+            const fake = fakeFetch({
+                '/api/auth/sign-in': () => {
+                    sessions += 1
+                    return json(answer('A', `s${sessions}`))
+                },
+                '/api/auth/refresh': (_path, init) => {
+                    refreshBodies.push(JSON.parse(String(init?.body)))
+                    return json(answer('A', 's1'))
+                },
+            })
+            const storage = lateReadStorage()
+            const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+            await auth.signIn('a', 'pw')
+            // A held listener: the sign-in comes while the sign-out runs, and after its read started.
+            const listening = deferred<void>()
+            auth.onSignOut(() => listening.promise)
+            const hold = deferred<void>()
+            storage.control.hold = hold
+            const signingOut = signOut(auth)
+            const signIn = auth.signIn('a', 'pw').catch(() => null)
+            // The sign-in gets to its write of the new refresh token.
+            for (let turn = 0; turn < 5; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+            hold.resolve()
+            await signIn
+            listening.resolve()
+            const result = await signingOut
+            expect(await result.server).toEqual({ serverEnded: true, error: null })
+            expect(refreshBodies).toEqual([{ refreshToken: 'fb_rt_s1' }])
+            expect(fake.count(path)).toBe(1)
+        }
+    })
+})
+
+/**
+ * A store that does not order its calls, and records when each starts and ends. The first write of `lateValue` is held
+ * until `late` resolves; a read is held while `read` is set.
+ */
+function recordingStorage(lateValue: string) {
+    const inner = memoryStorage()
+    const events: string[] = []
+    const late = deferred<void>()
+    const writing = deferred<void>()
+    const control = { read: null as { started: () => void; end: Promise<void> } | null }
+    let held = false
+    return {
+        events,
+        late,
+        writing,
+        control,
+        async get(key: string) {
+            const hold = control.read
+            control.read = null
+            const value = await inner.get(key)
+            if (hold !== null) {
+                events.push('read starts')
+                hold.started()
+                await hold.end
+                events.push('read ends')
+            }
+            return value
+        },
+        async set(key: string, value: string | null) {
+            if (value === lateValue && !held) {
+                held = true
+                writing.resolve()
+                await late.promise
+            }
+            events.push(`set ${value}`)
+            await inner.set(key, value)
+        },
+    }
+}
+
+describe('the repair of a late write (review of G141)', () => {
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    it('waits for a read of its key that runs', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        let refreshes = 0
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1_000)),
+            '/api/auth/refresh': () => {
+                refreshes += 1
+                return json({ ...answer('A', 's1'), refreshToken: `fb_rt_s1_${refreshes + 1}` })
+            },
+        })
+        const storage = recordingStorage('fb_rt_s1_2')
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+        await auth.signIn('a', 'pw')
+        const first = auth.accessToken().catch(() => null)
+        await storage.writing.promise
+        await vi.advanceTimersByTimeAsync(1_000)
+        await first
+        // A later write of the key, then a read that runs while the late write lands.
+        await auth.signIn('a', 'pw')
+        const started = deferred<void>()
+        const end = deferred<void>()
+        storage.control.read = { started: () => started.resolve(), end: end.promise }
+        const second = auth.accessToken()
+        await started.promise
+        storage.events.length = 0
+        storage.late.resolve()
+        await settle()
+        end.resolve()
+        await second
+        await settle()
+        expect(storage.events.slice(0, 3)).toEqual(['set fb_rt_s1_2', 'read ends', 'set fb_rt_s1'])
+    })
 })
 
 describe('the stores of the auth module (review of Task 19)', () => {

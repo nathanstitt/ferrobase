@@ -38,7 +38,7 @@ import { type ProviderHelpers, providerHelpers } from './provider.ts'
 import { type PushHelpers, pushHelpers } from './push.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
-import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
+import { inKeyOrder, type KeyOrder, keyOrdered, keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
 import { clockOffsetOf, sessionOfToken } from './token-claims.ts'
 
 export type {
@@ -137,14 +137,24 @@ export const REQUEST_TIMEOUT_MS = 30_000
 export const STORAGE_TIMEOUT_MS = 10_000
 
 /**
+ * `store` as the auth module uses it: the calls of one key run in order, and each has a time limit. A call waits for the
+ * one before it at most that long; the store can then still run that one.
+ */
+function orderedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
+    const order = inKeyOrder()
+    return keyOrdered(timedStorage(store, timeoutMs, order), order)
+}
+
+/**
  * `store` with a time limit on each operation: an operation that does not settle in `timeoutMs` fails with `storage`.
  * A late failure of the operation is then dropped (it is no unhandled rejection).
  *
  * A write can land after a later write of the same key was asked for: after its time limit, or after a sign-out or a
  * sign-in wrote the key again (review of Task 20, item 2). Then the value of the latest write is written again, so a
- * late refresh token never stays after the removal of a sign-out.
+ * late refresh token never stays after the removal of a sign-out. That write runs in `order`, as each other call of the
+ * key.
  */
-function timedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
+function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder): TokenStorage {
     // The latest write of each key, in the order of the calls.
     const latest = new Map<string, { value: string | null }>()
     const limited = <T>(work: Promise<T>, what: string): Promise<T> => {
@@ -161,12 +171,18 @@ function timedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
         const work = store.set(key, value)
         work.then(
             () => {
-                const newest = latest.get(key)
-                if (newest !== undefined && newest !== mine) store.set(key, newest.value).catch(() => undefined)
+                if (latest.get(key) !== mine) rewrite(key)
             },
             () => undefined
         )
         return work
+    }
+    // The value is read when the write starts: a write that was asked for before it is not undone.
+    const rewrite = (key: string) => {
+        order(key, async () => {
+            const newest = latest.get(key)
+            if (newest !== undefined) await limited(store.set(key, newest.value), 'answer a write')
+        }).catch(() => undefined)
     }
     return {
         get: (key) => limited(store.get(key), 'answer a read'),
@@ -320,8 +336,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const base = options.url.replace(/\/+$/, '')
     const fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
     const storageTimeoutMs = options.storageTimeoutMs ?? STORAGE_TIMEOUT_MS
-    const storage = timedStorage(options.storage ?? memoryStorage(), storageTimeoutMs)
-    const plainStorage = timedStorage(options.plainStorage ?? localStorageOf() ?? memoryStorage(), storageTimeoutMs)
+    const storage = orderedStorage(options.storage ?? memoryStorage(), storageTimeoutMs)
+    const plainStorage = orderedStorage(options.plainStorage ?? localStorageOf() ?? memoryStorage(), storageTimeoutMs)
     const store = createAuthStore()
     const keys = keysOf(base)
     const signOutListeners = new Set<() => void | Promise<void>>()
@@ -384,17 +400,6 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return run
     }
 
-    // Settles when each read of the refresh token that started has ended. A removal waits for it: a delete during the
-    // read of a sign-out made that read fail, and the server call did not go out (G141). Each read has the time limit of
-    // `storage`, so the wait has a bound.
-    let refreshReads: Promise<unknown> = Promise.resolve()
-    function getRefresh(): Promise<string | null> {
-        const read = storage.get(keys.refresh)
-        refreshReads = Promise.allSettled([refreshReads, read]).then(() => undefined)
-        return read
-    }
-    const removeRefresh = () => refreshReads.then(() => storage.set(keys.refresh, null))
-
     // Keeps a session answer of the generation `began`: the refresh token (when the body has one) in `storage` and the
     // user in `plainStorage`, then the access token in memory and the state. The generation is checked before the
     // writes, after each write, and before the state: a sign-out or a sign-in that came while the store wrote takes the
@@ -406,7 +411,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (answer.refreshToken !== undefined) {
                 await storage.set(keys.refresh, answer.refreshToken)
                 if (began !== generation) {
-                    await removeRefresh()
+                    await storage.set(keys.refresh, null)
                     return false
                 }
             }
@@ -435,7 +440,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         access = null
         acting.drop()
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
-        await inOrder(removeRefresh).catch((error: unknown) => globalThis.reportError?.(error))
+        await inOrder(() => storage.set(keys.refresh, null)).catch((error: unknown) => globalThis.reportError?.(error))
     }
 
     // The user that a refresh which starts now is for, or null when none is known. At a cold start the id comes from the
@@ -480,7 +485,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 if (began === generation && store.fields.state !== 'signedOut') await ended()
                 return null
             }
-            const token = await getRefresh()
+            const token = await storage.get(keys.refresh)
             const body = token === null ? {} : { refreshToken: token }
             let answer: unknown
             try {
@@ -700,7 +705,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             }
         }
         const marked = await step(async () => plainStorage.set(signedOutKey, (await user) ?? '1'))
-        await step(removeRefresh)
+        await step(() => storage.set(keys.refresh, null))
         // The id of another user is of their tab, which signed in since: it stays.
         await step(async () => {
             const own = await user
@@ -716,7 +721,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // The stored refresh token, for the server call of a sign-out. A store that fails makes the call fail with `storage`,
     // which the result's `server` reports (review of Task 18).
     function readRefresh(): Promise<string | null> {
-        const read = getRefresh().catch((error: unknown) => {
+        const read = storage.get(keys.refresh).catch((error: unknown) => {
             throw new FerrobaseError('storage', `The refresh token cannot be read: ${error instanceof Error ? error.message : String(error)}`)
         })
         // The server call awaits it; until then a failure is not an unhandled rejection.
@@ -849,7 +854,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 // Nothing to refresh with: no stored token (native, a script), and no user of an earlier session in this
                 // store (web: no cookie of ours is likely). R3 would answer `invalid_refresh` (a 401, which a browser
                 // reports as a console error), so the state is `signedOut` with no request.
-                if (store.fields.lastUserId === null && (await getRefresh()) === null) {
+                if (store.fields.lastUserId === null && (await storage.get(keys.refresh)) === null) {
                     if (store.fields.state === 'unknown') store.update({ state: 'signedOut' })
                     return
                 }

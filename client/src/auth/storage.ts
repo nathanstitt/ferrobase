@@ -5,13 +5,41 @@
 /**
  * A key-value store of text. `set(key, null)` removes the key.
  *
- * The calls of one key run in order: a `set` of a key waits for a `get` of it that runs. So a `get` that started before a
- * `set` gives the old value, and it does not throw because of that `set` (G141: a delete that ran during a read of the
- * Android key store made the read fail).
+ * The client runs the calls of one key in order ({@link keyOrdered}), so a store does not have to (G141: a delete that
+ * ran during a read of the Android key store made the read fail).
  */
 export interface TokenStorage {
     get(key: string): Promise<string | null>
     set(key: string, value: string | null): Promise<void>
+}
+
+/** Runs `call` after each earlier call of `key` has ended. */
+export type KeyOrder = <T>(key: string, call: () => Promise<T>) => Promise<T>
+
+/** A new {@link KeyOrder}. It waits as long as the earlier call runs, so give it calls that have a time limit. */
+export function inKeyOrder(): KeyOrder {
+    // The end of the last call of each key that runs.
+    const last = new Map<string, Promise<void>>()
+    return <T>(key: string, call: () => Promise<T>): Promise<T> => {
+        // A call of an idle key starts at once: a removal of a token does not wait for a later turn.
+        const previous = last.get(key)
+        const run = previous === undefined ? new Promise<T>((resolve) => resolve(call())) : previous.then(call)
+        const forget = () => {
+            if (last.get(key) === end) last.delete(key)
+        }
+        // A failure is the caller's (`run`); the next call of the key runs after it too.
+        const end: Promise<void> = run.then(forget, forget)
+        last.set(key, end)
+        return run
+    }
+}
+
+/** `store` with the calls of one key in `order`. */
+export function keyOrdered(store: TokenStorage, order: KeyOrder = inKeyOrder()): TokenStorage {
+    return {
+        get: (key) => order(key, () => store.get(key)),
+        set: (key, value) => order(key, () => store.set(key, value)),
+    }
 }
 
 /** A {@link TokenStorage} in memory: nothing lives past the process. The default `storage`. */
