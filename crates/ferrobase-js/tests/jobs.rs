@@ -9,7 +9,7 @@
 use crate::data_support;
 use crate::support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrobase_data::{
@@ -109,6 +109,19 @@ fn server_before(
     change: impl FnOnce(JobSettings) -> JobSettings,
     before: impl FnOnce(&Database),
 ) -> Server {
+    let start = |pool, database, job_settings| Jobs::start(pool, database, job_settings).unwrap();
+    server_on(schema_json, code, settings, change, before, start)
+}
+
+/// As [`server_before`], with the runner that `start` makes from the pool of the server.
+fn server_on(
+    schema_json: &str,
+    code: &str,
+    settings: PoolSettings,
+    change: impl FnOnce(JobSettings) -> JobSettings,
+    before: impl FnOnce(&Database),
+    start: impl FnOnce(Arc<Pool>, Arc<Database>, JobSettings) -> Arc<Jobs>,
+) -> Server {
     assert_eq!(schema_json, SCHEMA, "the tests of this file have one schema");
     let events = collect_events();
     let timer = TestTimer::held();
@@ -133,7 +146,7 @@ fn server_before(
     before(&db);
     let db = Arc::new(db);
     pool.attach(db.clone());
-    let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
+    let jobs = start(pool.clone(), db.clone(), job_settings);
     Server { _dir: dir, db, pool, jobs, clock, timer, events }
 }
 
@@ -1318,6 +1331,44 @@ async fn a_job_name_runs_at_most_its_concurrency_at_once() {
     server.idle().await;
     assert_eq!(server.runs(), 4);
     assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}
+
+/// A run that still runs on the old pool after a swap counts for the cap: the new pool takes no second run of its name.
+/// Mutation: only the runs of the current pool count → the second run of `slow` starts on the new pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_on_an_old_pool_counts_for_the_concurrency() {
+    let current: Arc<Mutex<Option<Arc<Pool>>>> = Arc::default();
+    let source = current.clone();
+    let server = server_on(
+        SCHEMA,
+        CAPPED,
+        settings(),
+        |job_settings| job_settings,
+        |_| {},
+        move |pool, database, job_settings| {
+            *source.lock().unwrap() = Some(pool);
+            let source = Arc::new(move || source.lock().unwrap().clone().expect("a pool"));
+            Jobs::start_with_source(source, database, job_settings).unwrap()
+        },
+    );
+    let a = server.enqueue("slow", "{\"gate\":\"a\"}");
+    seen(&server.pool, "wait:a");
+    let code = bundle(&format!("{PRELUDE}{CAPPED}"));
+    let new = Pool::start_with_timer(code, Arc::new(schema()), settings(), server.timer.clone()).unwrap();
+    new.attach(server.db.clone());
+    *current.lock().unwrap() = Some(new.clone());
+    let b = server.enqueue("slow", "{\"gate\":\"b\"}");
+    // `other` is due after `b`: the claim that takes it saw `b` and did not take it.
+    let other = server.enqueue_after("other", "{\"gate\":\"o\"}", 1);
+    server.advance(ms(1));
+    seen(&new, "wait:o");
+    assert_eq!(server.states(&[&a, &b, &other]), ["running", "waiting", "running"]);
+    server.pool.open_for_tests("a");
+    seen(&new, "wait:b");
+    new.open_for_tests("b");
+    new.open_for_tests("o");
+    server.idle().await;
+    assert_eq!(server.runs(), 3);
 }
 
 /// With the cap full and another row of the name due, the runner waits for the end of the run: it claims no more. The

@@ -1058,7 +1058,7 @@ RETURNING id, name, payload, attempts, origin
 ```
 
 - The writer is single, so one claim gives a job to one run. With no due job, the runner gives the place and the permit back and waits for an event: the wake of an enqueue, or the `run_at` of the next waiting job. It reads the time and waits through the `Clock` of `Options`, which gets a `sleep_until`; a test clock ends that wait when the test moves the time.
-- `jobs.define(name, run, { concurrency })` (1 to 1,000; no value is no cap) caps the runs of one (package, name) at one time. `?full` is the JSON array of the full names; the runner counts them from the claim to the end of the row. The wait of an idle runner uses the `run_at` of the next job of a free name.
+- `jobs.define(name, run, { concurrency })` (1 to 1,000; no value is no cap) caps the runs of one (package, name) at one time. `?full` is the JSON array of the full names; the runner counts them from the claim to the end of the row. The wait of an idle runner uses the `run_at` of the next job of a free name. A full name with a large backlog costs a read of its due rows for each claim.
 - A claimed job whose name the current bundle does not define is set to `failed` with the error `unknown_job`, and logged at `error`.
 - A claim that fails (a storage error) makes the runner wait on the clock: 1 s after the first failure, twice as long after each next one, at most 60 s, and 0 again after a claim that works. Each wait logs one `error` event `job_claim_failed` with `backoff_ms`; the runner never loops on a failing claim.
 - Order is not guaranteed.

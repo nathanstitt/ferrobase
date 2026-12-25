@@ -611,8 +611,8 @@ async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
 }
 
 /// A claim of the runner: counted in `Inner::in_claim` from before the claim; its drop counts the end. After `got_job`, it
-/// is counted in `Inner::runs` and for its job name in `Inner::per_name` too; after `on_pool`, in `Inner::on_pools` too, from before the run to after the end of
-/// its row.
+/// is counted in `Inner::runs` and for its job name in `Inner::per_name` too; after `on_pool`, in `Inner::on_pools` too,
+/// from before the run to after the end of its row.
 struct Claim {
     inner: Arc<Inner>,
     pool: Option<PoolKey>,
