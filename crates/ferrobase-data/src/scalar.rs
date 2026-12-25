@@ -738,6 +738,16 @@ mod tests {
         assert_eq!(serde_json::to_string(&one).unwrap(), "1");
     }
 
+    /// The scan finds the number token in a nested object and in a key with an escape, as the parse reads each.
+    #[test]
+    fn a_nested_or_escaped_number_token_reads_as_the_parse_reads_it() {
+        for text in [r#"[{"$serde_json::private::Number":"1"}]"#, r#"{"$serde_json::private::Num\u0062er":"1"}"#] {
+            let stored = stored_json(text);
+            let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert!(matches!(&stored, Value::Json(json) if *json == parsed), "{text}: {stored:?}, the parse {parsed:?}");
+        }
+    }
+
     /// Ruling R25: serde_json's `raw_value` feature is on in the product (axum and swc turn it on), and then a parse reads
     /// an object whose first key is the raw-value token in its own way. Such a text reads as the parse of this build reads
     /// it, with the feature on and with it off.
