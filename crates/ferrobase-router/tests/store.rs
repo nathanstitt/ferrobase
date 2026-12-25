@@ -467,7 +467,6 @@ async fn t22_hostname_rows() {
     // Only a verified row can be the primary (plan 9-3, ruling 13): a pending row is `NotVerified`, and nothing changes.
     let refused = store.set_primary(&acme.id, Some("a.example")).await;
     assert!(matches!(refused, Err(StoreError::NotVerified)), "{refused:?}");
-    assert_eq!(StoreError::NotVerified.code(), "not_verified");
     assert!(store.hostnames_of(&acme.id).await.unwrap().iter().all(|row| !row.primary));
     let verify = NameCheck { state: NameState::Verified, at: 800, fails: 0 };
     for (name, org) in [("a.example", &acme.id), ("b.example", &acme.id), ("old.example", &beta.id)] {
@@ -734,4 +733,18 @@ async fn t26_last_operation_of_a_kind() {
     let last = store.last_operation(&acme.id, "upgrade_copy").await.unwrap().unwrap();
     assert_eq!((last.id, last.org.as_str(), last.kind.as_str()), (second, acme.id.as_str(), "upgrade_copy"));
     assert!(store.last_operation(&acme.id, "package").await.unwrap().is_none(), "no row of that kind");
+}
+
+/// The fault of the tests fails the reads of the mail domains of one org only: a read of its host names does not use
+/// the count. Twin: the next read of its mail domains fails, and the one after it passes.
+#[tokio::test]
+async fn the_failed_read_of_mail_domains_is_not_used_by_host_names() {
+    let dir = private_dir();
+    let store = Store::open_file(&file_in(&dir)).unwrap();
+    let acme = store.create_org(new_org("acme"), 1).await.unwrap();
+    store.fail_mail_domain_reads_of_org(1);
+    let hosts = store.hostnames_of(&acme.id).await;
+    assert!(hosts.is_ok(), "{hosts:?}");
+    assert!(store.mail_domains_of(&acme.id).await.is_err());
+    assert!(store.mail_domains_of(&acme.id).await.is_ok());
 }

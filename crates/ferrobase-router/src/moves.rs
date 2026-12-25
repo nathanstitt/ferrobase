@@ -309,13 +309,22 @@ fn listed_databases(files: &[String]) -> BTreeSet<&str> {
 ///
 /// The error of the system.
 fn strip_unlisted(dir: &std::os::fd::OwnedFd, files: &[String]) -> std::io::Result<()> {
+    strip_unlisted_racing(dir, files, &mut || {})
+}
+
+/// [`strip_unlisted`], with `after_list` run after each list of the names (the seam of the test of a name that goes
+/// between the list and the check).
+fn strip_unlisted_racing(dir: &std::os::fd::OwnedFd, files: &[String], after_list: &mut dyn FnMut()) -> std::io::Result<()> {
     let wanted = listed_databases(files);
     loop {
         let names = fsat::names_first(dir, wanted.len() + fsat::LIST_BATCH)?;
+        after_list();
         let mut extra: Vec<&std::ffi::CString> = Vec::new();
         for name in &names {
             let listed = wanted.contains(fsat::text_of(name).as_str());
-            if !listed || fsat::facts_at(dir, fsat::os(name))?.map(|facts| facts.kind) != Some(fsat::Kind::File) {
+            // A name that went since the list needs nothing.
+            let kind = fsat::facts_at(dir, fsat::os(name))?.map(|facts| facts.kind);
+            if kind.is_some_and(|kind| !listed || kind != fsat::Kind::File) {
                 extra.push(name);
             }
         }
@@ -323,6 +332,7 @@ fn strip_unlisted(dir: &std::os::fd::OwnedFd, files: &[String]) -> std::io::Resu
             return Ok(());
         }
         for name in extra {
+            // A name that went since the check is done too: `remove_tree` gives no error for it.
             fsat::remove_tree(dir, fsat::os(name))?;
         }
         std::fs::File::from(dir.try_clone()?).sync_all()?;
@@ -1153,8 +1163,6 @@ impl Inner {
                 .map_err(|error| format!("the old plan: {error}"))?;
             if changed {
                 tracing::warn!(org = %slug, plan = %change.before, from = %change.applied, "the org has its plan before the move again");
-            } else {
-                tracing::info!(org = %slug, plan = %change.before, "the plan of the org changed after the move began, so the revert keeps that plan");
             }
         }
         let row = match self.store.org_by_slug(slug).await {
@@ -1162,6 +1170,10 @@ impl Inner {
             Ok(None) => return Err("the org has no row".to_string()),
             Err(error) => return Err(format!("the row of the org: {error}")),
         };
+        // A row with the old plan and no change now is a retry after a run that put it back: nothing changed it since.
+        if let Some(change) = note.plan.as_ref().filter(|change| change.before != change.applied && row.plan != change.before) {
+            tracing::info!(org = %slug, plan = %change.before, "the plan of the org changed after the move began, so the revert keeps that plan");
+        }
         let (Some(key), Some(hash)) = (note.build.as_deref(), note.hash.as_deref()) else { return Ok(()) };
         if row.build_key.as_deref() == Some(key) && row.inputs_hash.as_deref() == Some(hash) {
             return Ok(());
@@ -1532,5 +1544,30 @@ fn close_kind(closed: &Closed) -> &'static str {
     match closed {
         Closed::Done => "close",
         Closed::Ended(exit) => end_kind(exit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_unlisted_racing;
+    use crate::{fsat, private_temp::private_tempdir};
+
+    /// A name that goes between the list and the check is no error: a listed database file and another file that are
+    /// gone leave the strip done. Twin: the files that stay are the listed ones.
+    #[test]
+    fn a_name_that_goes_after_the_list_is_no_error() {
+        let dir = private_tempdir("strip").unwrap();
+        for name in ["data.sqlite", "logs.sqlite", "extra"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let fd = fsat::open_dir_path(dir.path()).unwrap();
+        let listed = ["data.sqlite".to_string(), "logs.sqlite".to_string()];
+        let stripped = strip_unlisted_racing(&fd, &listed, &mut || {
+            for name in ["logs.sqlite", "extra"] {
+                let _ = std::fs::remove_file(dir.path().join(name));
+            }
+        });
+        assert!(stripped.is_ok(), "{stripped:?}");
+        assert!(dir.path().join("data.sqlite").is_file());
     }
 }

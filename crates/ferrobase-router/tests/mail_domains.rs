@@ -84,11 +84,11 @@ impl Mail {
     }
 
     /// The lines of `[router]` with the table `[router.mail]` of the fixture.
-    fn lines(router: &str, mail: &str) -> String {
+    pub(crate) fn lines(router: &str, mail: &str) -> String {
         format!("{router}\n[router.mail]\nmxHostname = \"{MX}\"\n{mail}\n")
     }
 
-    async fn start_with(world: World, router: &str, mail: &str, tls: Option<Arc<RouterTls>>) -> Mail {
+    pub(crate) async fn start_with(world: World, router: &str, mail: &str, tls: Option<Arc<RouterTls>>) -> Mail {
         let settings = Arc::new(world.settings_with(&Mail::lines(router, mail), "").unwrap());
         let dns = Arc::new(FakeDns::new());
         let clock = TestClock::at(NOW_MS);
@@ -658,9 +658,42 @@ async fn d11_org_changed_reads_the_table_after_a_failed_read() {
     for (slug, domain, fail) in [("a", DOMAIN, true), ("b", "b.example", false)] {
         mail.world.store.change_org(slug, OrgChange::Status(OrgStatus::Suspended), "suspended", NOW_MS, None).await.unwrap();
         let org = mail.org(slug).await;
-        mail.world.store.fail_name_reads_of_org(usize::from(fail));
+        mail.world.store.fail_mail_domain_reads_of_org(usize::from(fail));
         assert!(mail.domains.org_changed(&org).await.is_ok(), "{slug}");
         assert_eq!(mail.domains.table().mx_route(domain), Some(MxRoute::Suspended(slug.into())), "{slug}: the table follows");
     }
-    mail.world.store.fail_name_reads_of_org(0);
+    mail.world.store.fail_mail_domain_reads_of_org(0);
+}
+
+/// One change of a mail domain reads the orgs and each name table one time, and so does a change of an org with more
+/// than one domain.
+#[tokio::test]
+async fn d12_one_read_of_each_list_for_each_refresh() {
+    let world = World::start().await;
+    let tls_clock = TestClock::at(NOW_MS);
+    let server = AcmeServer::start(Arc::new(tls_clock.clone())).await;
+    let roots = Roots::Only(vec![server.directory_root()]);
+    let router = format!("[router.tls]\nmode = \"acme\"\ndirectory = \"{}\"\n", server.directory_url());
+    let settings = world.settings_with(&Mail::lines(&router, ""), "").unwrap();
+    let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(tls_clock.clone()), &roots).await.unwrap().unwrap());
+    let mail = Mail::start_with(world, &router, "", Some(Arc::clone(&tls))).await;
+    mail.world.ready("a", 1).await;
+    for domain in [DOMAIN, "b.example", "c.example"] {
+        mail.verified("a", domain).await;
+    }
+    let since = |before: [usize; 3]| -> [usize; 3] {
+        let now = mail.world.store.list_reads();
+        std::array::from_fn(|list| now[list] - before[list])
+    };
+    let before = mail.world.store.list_reads();
+    mail.remove("a", DOMAIN).await.unwrap();
+    assert_eq!(since(before), [1, 1, 1], "a remove");
+    let org = mail.org("a").await;
+    let before = mail.world.store.list_reads();
+    mail.domains.org_changed(&org).await.unwrap();
+    assert_eq!(since(before), [1, 1, 1], "a change of an org with two domains");
+    let stored: BTreeSet<String> =
+        RouterCertStore::new(mail.world.store.clone()).names().unwrap().into_iter().map(|row| row.name).collect();
+    assert!(stored.contains("mail.b.example") && stored.contains("mail.c.example"), "{stored:?}");
+    tls.end().await;
 }

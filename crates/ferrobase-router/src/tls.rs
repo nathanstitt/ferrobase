@@ -17,7 +17,7 @@
 //! with no certificate (its hello fails: fail-closed) and writes one `error` line; the next router start asks for the
 //! name again. There is no admin op for this: restart the router.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -62,7 +62,7 @@ use crate::{
     },
     hostnames::HostTable,
     settings::{RouterSettings, TlsMode},
-    store::{OperationRow, OrgRow, OrgStatus, Store, StoreError},
+    store::{NameRow, OperationRow, OrgRow, OrgStatus, Store, StoreError},
     tls_store::RouterCertStore,
 };
 
@@ -138,23 +138,38 @@ impl RouterNames {
     }
 }
 
-/// The [`RouterNames`] of `settings` and `store` now.
+/// The lists of the store that the names of the router come from: one change reads each of them one time.
+pub(crate) struct NameLists {
+    /// Each org, by its id.
+    pub(crate) orgs: HashMap<String, OrgRow>,
+    /// Each custom host name.
+    pub(crate) hostnames: Vec<NameRow>,
+    /// Each mail domain.
+    pub(crate) mail_domains: Vec<NameRow>,
+}
+
+/// Each org of `store`, by its id.
 ///
 /// # Errors
 /// A failure of the store.
-pub(crate) async fn router_names(settings: &RouterSettings, store: &Store) -> Result<RouterNames, StoreError> {
-    let orgs = store.orgs().await?;
+pub(crate) async fn orgs_by_id(store: &Store) -> Result<HashMap<String, OrgRow>, StoreError> {
+    Ok(store.orgs().await?.into_iter().map(|org| (org.id.clone(), org)).collect())
+}
+
+/// The [`RouterNames`] of `settings` and `lists`.
+pub(crate) fn router_names(settings: &RouterSettings, lists: &NameLists) -> RouterNames {
+    let orgs = &lists.orgs;
     let slug_name = |org: &OrgRow| format!("{}.{}", org.slug, settings.base_domain);
-    let mut wanted: BTreeSet<String> = orgs.iter().filter(|org| has_name(org)).map(slug_name).collect();
+    let mut wanted: BTreeSet<String> = orgs.values().filter(|org| has_name(org)).map(slug_name).collect();
     let waiting = orgs
-        .iter()
+        .values()
         .filter(|org| !org.purged && !org.hidden && matches!(org.status, OrgStatus::Archived | OrgStatus::Purging))
         .map(slug_name)
         .collect();
     wanted.extend(settings.mail.mx_hostname.iter().cloned());
-    wanted.extend(crate::hostnames::Hostnames::wanted_tls_names(store).await?);
-    wanted.extend(crate::mail_domains::MailDomains::wanted_tls_names(store).await?);
-    Ok(RouterNames { wanted, waiting })
+    wanted.extend(crate::hostnames::tls_names(orgs, &lists.hostnames));
+    wanted.extend(crate::mail_domains::tls_names(orgs, &lists.mail_domains));
+    RouterNames { wanted, waiting }
 }
 
 /// True when the org `org` has a TLS name (9-3 ruling 4): `active` or `suspended`, not hidden and not purged. The
@@ -180,6 +195,33 @@ impl RouterTls {
         clock: Arc<dyn Clock>,
         roots: &Roots,
     ) -> Result<Option<RouterTls>, RouterTlsError> {
+        RouterTls::start_with(settings, store, clock, roots, false).await
+    }
+
+    /// As [`RouterTls::start`], for the start of the router: no certificate is ordered until [`RouterTls::end_start`], so
+    /// a name that the work of the start hides or releases is never ordered. The router accepts no connection before that,
+    /// so no validation could end earlier.
+    ///
+    /// # Errors
+    /// As [`RouterTls::start`].
+    pub async fn start_held(
+        settings: &RouterSettings,
+        store: &Store,
+        clock: Arc<dyn Clock>,
+        roots: &Roots,
+    ) -> Result<Option<RouterTls>, RouterTlsError> {
+        RouterTls::start_with(settings, store, clock, roots, true).await
+    }
+
+    /// [`RouterTls::start`], or [`RouterTls::start_held`] when `held`. A start that is not held never holds a renewal
+    /// task, so no task of it counts a wait of a held order.
+    async fn start_with(
+        settings: &RouterSettings,
+        store: &Store,
+        clock: Arc<dyn Clock>,
+        roots: &Roots,
+        held: bool,
+    ) -> Result<Option<RouterTls>, RouterTlsError> {
         let base = settings.base_domain.clone();
         let cert_store = Arc::new(RouterCertStore::new(store.clone()));
         let shared: Arc<dyn CertStore> = cert_store.clone();
@@ -196,7 +238,7 @@ impl RouterTls {
             }
         };
         let config = TlsConfig { domains, mode, clock, packages: vec![OWNER.to_owned()], max_names: settings.tls.max_names };
-        let (tls, guard) = Tls::start(config).await?;
+        let (tls, guard) = if held { Tls::start_held(config).await? } else { Tls::start(config).await? };
         let resolver: Arc<dyn ResolvesServerCert> =
             if acme { Arc::new(tls.resolver()) } else { Arc::new(FrontResolver::new(tls.resolver(), &base)) };
         let config = server_config_of(Arc::clone(&resolver), vec![b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()])?;
@@ -207,9 +249,22 @@ impl RouterTls {
         Ok(Some(started))
     }
 
+    /// The end of the work of the start: releases the TLS name of each org of `purged` (a purge that a stop cut), then
+    /// lets the service order.
+    pub async fn end_start(&self, purged: &[String]) {
+        for slug in purged {
+            if let Err(error) = self.release(&self.org_name(slug)).await {
+                tracing::error!(org = %slug, code = error.code(), "the TLS name of a purged org cannot be released");
+            }
+        }
+        self.tls.allow_orders();
+    }
+
     /// The names of ruling 4 at the start (ACME mode).
     async fn start_names(&self, settings: &RouterSettings, store: &Store) -> Result<(), RouterTlsError> {
-        let names = router_names(settings, store).await?;
+        let lists =
+            NameLists { orgs: orgs_by_id(store).await?, hostnames: store.hostnames().await?, mail_domains: store.mail_domains().await? };
+        let names = router_names(settings, &lists);
         for name in &names.wanted {
             self.request_logged(name).await;
         }

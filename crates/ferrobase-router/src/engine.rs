@@ -521,7 +521,10 @@ impl Engine {
     }
 
     /// The names of `builds/`, at most 10 000; another entry is not listed. The read stops after 10 001 names, so with
-    /// more entries the list holds the lowest names of those that were read, not of the whole directory.
+    /// more entries the list holds the lowest names of those that were read, not of the whole directory: which builds it
+    /// holds depends on the order in which the file system gives the names, and can differ between two calls. Effect over
+    /// the bound: the sweep does not delete a build that is not listed, the start does not delete an unfinished build that
+    /// is not listed, and `restore_build` answers that such a build is gone, so the open builds it again.
     pub async fn list_builds(&self) -> Result<Vec<BuildName>, PrivError> {
         let (root, ids, stats) = (Arc::clone(&self.root), self.ids, self.read_stats());
         joined(

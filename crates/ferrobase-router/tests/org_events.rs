@@ -16,13 +16,16 @@ use ferrobase_router::{
     org_events::{MAX_PER_WINDOW, POLL_GAP, POLL_RETRY, RATE_WINDOW},
     store::NameState,
     supervise::client::MAX_ANSWER,
+    tls::RouterTls,
+    tls_store::RouterCertStore,
 };
 use ferrobase_shard_protocol::OrgEvent;
-use ferrobase_sync::test_support::HANG_GUARD;
+use ferrobase_sync::test_support::{HANG_GUARD, TestClock};
 use ferrobase_testlog::Capturing;
+use ferrobase_tls::{acme_http::Roots, store::CertStore as _, test_acme::AcmeServer};
 
 use crate::{
-    front::Attached,
+    front::{Attached, World},
     mail_domains::{BASE, DOMAIN, Mail},
 };
 
@@ -336,6 +339,66 @@ async fn e6_poll_ends_at_close() {
     came(shard.fake.event_polls_came(polls + 1), "the next open polls again").await;
     came(mail.events.answers(3), "the router handled the answer").await;
     assert_eq!(mail.host_row("late.example").await.map(|row| row.1), Some(NameState::Pending), "the queue of the shard stays");
+}
+
+/// E11 (final review M3): a close of the org while a release waits for its refresh does not cut it: the table of the
+/// front and the TLS name follow the release.
+#[tokio::test]
+async fn e11_a_close_does_not_cut_a_release_before_its_refresh() {
+    let world = World::start().await;
+    let tls_clock = TestClock::at(1_700_000_000_000);
+    let server = AcmeServer::start(Arc::new(tls_clock.clone())).await;
+    let roots = Roots::Only(vec![server.directory_root()]);
+    let router = format!("[router.tls]\nmode = \"acme\"\ndirectory = \"{}\"\n", server.directory_url());
+    let settings = world.settings_with(&Mail::lines(&router, ""), "").unwrap();
+    let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(tls_clock.clone()), &roots).await.unwrap().unwrap());
+    let mail = Mail::start_with(world, &router, "", Some(Arc::clone(&tls))).await;
+    let shard = mail.open("a", 1, 0).await;
+    mail.run(AdminOp::OrgHostnameAdd { slug: "a".into(), name: SHOP.into() }).await.unwrap();
+    mail.dns.set_cname(SHOP, Lookup::Records(vec![format!("a.{BASE}")]));
+    mail.run(AdminOp::OrgHostnameVerify { slug: "a".into(), name: SHOP.into() }).await.unwrap();
+    let stored = || RouterCertStore::new(mail.world.store.clone()).names().unwrap().into_iter().any(|row| row.name == SHOP);
+    assert!(stored() && mail.hostnames.table().slug_of(SHOP).is_some(), "the twin: the verified name routes");
+
+    let held = came(mail.hostnames.hold_refresh(), "the test holds the refresh").await;
+    let entered = mail.hostnames.refresh_count();
+    shard.fake.push_events("a", vec![release("hostname", SHOP)]);
+    came(mail.hostnames.refreshes_entered(entered + 1), "the release waits for its refresh").await;
+    came(mail.world.lifecycle.close("a"), "the close ends").await.unwrap();
+    came(mail.events.running_at_most(0), "the poll ends at the close").await;
+    drop(held);
+    // The refresh that waits goes first: the lock of the refresh is fair.
+    drop(came(mail.hostnames.hold_refresh(), "the refresh ends").await);
+    assert_eq!(mail.hostnames.table().slug_of(SHOP), None, "the table follows the release");
+    assert!(!stored(), "the TLS name follows the release");
+    tls.end().await;
+}
+
+/// E12: a poll that fails again and again has one `warn` line in a minute, with the count of the failures.
+#[tokio::test]
+async fn e12_one_warn_a_minute_for_failed_polls() {
+    let capture = Capturing::start();
+    let mail = Mail::start("", "").await;
+    let shard = mail.open("a", 1, 0).await;
+    {
+        let mut state = shard.fake.state();
+        state.answer_bytes = Some(10);
+        state.events_at_once = true;
+    }
+    let start = mail.events_clock.now_ms();
+    let retry = i64::try_from(POLL_RETRY.as_millis()).unwrap();
+    shard.fake.push_events("a", Vec::new());
+    for n in 1..=13_u32 {
+        came(mail.events.answers(u64::from(n)), "the failed poll is handled").await;
+        came(mail.events_clock.sleeping_until(start + i64::from(n) * retry), "the poll waits after the failure").await;
+        if n < 13 {
+            mail.events_clock.advance(POLL_RETRY);
+        }
+    }
+    let lines: Vec<_> =
+        capture.all().into_iter().filter(|event| event.message.contains("the poll of the events of the org failed")).collect();
+    let counts: Vec<_> = lines.iter().map(|line| line.field("failures")).collect();
+    assert_eq!(counts, [Some("1"), Some("12")], "{lines:?}");
 }
 
 /// E8 (checklist 19): a claim of a mail domain past `router.mail.domainsPerOrg` is refused with one `warn`; the twin:

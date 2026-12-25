@@ -33,7 +33,10 @@ use ferrobase_router::{
     tls::RouterTls,
 };
 use ferrobase_shard_protocol::preamble;
-use ferrobase_sync::{test_support::TestClock, time::Timer};
+use ferrobase_sync::{
+    test_support::{HANG_GUARD, TestClock},
+    time::Timer,
+};
 use ferrobase_tls::acme_http::Roots;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
@@ -237,7 +240,10 @@ impl Mx {
     async fn conns(&self) -> Vec<ListenConn> {
         let mut all = Vec::new();
         for index in 0..self.world.started() {
-            all.extend(self.world.shard(index).await.fake.listen_connections());
+            let fake = &self.world.shard(index).await.fake;
+            // The answer of the client does not wait for `QUIT`: each relay has ended when its connection has.
+            guarded(fake.listen_ended_came(fake.listen_connections().len())).await;
+            all.extend(fake.listen_connections());
         }
         all
     }
@@ -339,7 +345,8 @@ fn body_of(lines: usize) -> Vec<u8> {
 
 /// The bytes that the shard reads for one message from `from` to `recipients` (all accepted) with `body`.
 fn relayed(from: &str, recipients: &[&str], body: &[u8]) -> Vec<u8> {
-    let mut bytes = format!("EHLO {MX}\r\nMAIL FROM:<{from}>\r\n").into_bytes();
+    // The relay says the name of `Mx::ready_client` (ruling 22b).
+    let mut bytes = format!("EHLO client.example\r\nMAIL FROM:<{from}>\r\n").into_bytes();
     for recipient in recipients {
         bytes.extend_from_slice(format!("RCPT TO:<{recipient}>\r\n").as_bytes());
     }
@@ -357,7 +364,7 @@ fn org_of(conn: &ListenConn) -> &str {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// X1 (rulings 22 and 23): a message to `u@a.example` (verified for `a`): the shard reads the preamble of the listener
-/// `mail.smtp` with the client's address and `-`, then `EHLO <mxHostname>`, `MAIL FROM`, `RCPT`, `DATA`, the exact
+/// `mail.smtp` with the client's address and `-`, then `EHLO` with the client's name, `MAIL FROM`, `RCPT`, `DATA`, the exact
 /// bytes of the body (a stuffed dot stays stuffed) and `QUIT`; the client gets `250`. No spool file stays.
 #[tokio::test]
 async fn x1_one_org() {
@@ -924,25 +931,66 @@ async fn x12_pipelined_commands_after_the_data() {
 }
 
 /// X13 (fix round 1, M1): the outcome is kept once the shard answered the end of the data. A shard that gives no answer
-/// to `QUIT` changes nothing: `QUIT` has its own limit of 5 s, and the client gets one `250`. The twin: x1, where the
-/// shard answers `QUIT`.
+/// to `QUIT` delays nothing: the client gets one `250` at once, and `QUIT` then has its own limit of 5 s. The twin: x1,
+/// where the shard answers `QUIT`.
 #[tokio::test]
-async fn x13_quit_does_not_change_the_outcome() {
+async fn x13_quit_does_not_delay_the_answer() {
     let script = SmtpScript { stall_quit: ["a".to_owned()].into(), ..SmtpScript::default() };
     let mx = Mx::start("", &[("a", Shape::Active, &[("a.example", true)])], script).await;
     let mut client = mx.ready_client().await;
     client.send("s@sender.example", &["u@a.example"], b"one\r\n").await;
+    // The clock does not move: an answer that waits for `QUIT` does not come.
+    let mut answer = [0_u8; OK.len()];
+    let read = tokio::time::timeout(HANG_GUARD, client.io.read_exact(&mut answer)).await;
+    assert!(matches!(read, Ok(Ok(_))), "the answer does not wait for QUIT: {read:?}");
+    assert_eq!(answer, OK.as_bytes(), "the shard took the message");
     let shard = mx.world.shard(0).await;
     guarded(shard.fake.listen_quit_came(1)).await;
-    guarded(mx.clock.sleeping(1)).await;
-    assert_eq!(mx.waits(), 1, "QUIT waits on its own limit");
+    // The limit of `QUIT` and the limit of the next command of the client.
+    guarded(mx.clock.sleeping(2)).await;
+    assert_eq!(mx.waits(), 2, "QUIT waits on its own limit");
     mx.clock.advance(QUIT_TIME - MS);
-    assert_eq!(mx.waits(), 1, "not before 5 s");
+    assert_eq!(mx.waits(), 2, "not before 5 s");
     mx.clock.advance(MS);
-    assert_eq!(mx.waits(), 0, "at 5 s");
-    assert_eq!(client.answer().await, OK, "the shard took the message");
+    assert_eq!(mx.waits(), 1, "at 5 s");
+    guarded(shard.fake.listen_ended_came(1)).await;
     assert_eq!(client.say("NOOP").await, OK, "one answer only");
     mx.assert_spool_empty("after the answer");
+}
+
+/// X16 (ruling 22b): the relay says the client's own `EHLO` or `HELO` name when it is a DNS name or an address literal;
+/// else the literal of the client's address, never the name of the router. A null sender too.
+#[tokio::test]
+async fn x16_the_helo_name_of_the_client() {
+    let mx = Mx::start("", &[("a", Shape::Active, &[("a.example", true)])], SmtpScript::default()).await;
+    let long = format!("{}.example", "a".repeat(64));
+    const OWN: &str = "[127.0.0.1]";
+    let cases: [(&str, &str, &str); 9] = [
+        ("EHLO", "client.b.example", "client.b.example"),
+        ("HELO", "[192.0.2.7]", "[192.0.2.7]"),
+        ("EHLO", "[IPv6:2001:db8::1]", "[IPv6:2001:db8::1]"),
+        ("EHLO", "a\rb.example", OWN),
+        ("EHLO", "two words", OWN),
+        ("EHLO", &long, OWN),
+        ("EHLO", "bücher.example", OWN),
+        ("EHLO", "[192.0.2.300]", OWN),
+        ("HELO", "a_b.example", OWN),
+    ];
+    for (verb, given, _) in cases {
+        let mut client = mx.client().await;
+        let answer = client.say(&format!("{verb} {given}")).await;
+        assert!(answer.starts_with("250"), "{given:?}: {answer:?}");
+        assert_eq!(client.deliver("", &["u@a.example"], b"one\r\n").await, OK, "{given:?}");
+        assert_eq!(client.say("QUIT").await, BYE);
+    }
+    let said: Vec<String> = mx
+        .conns()
+        .await
+        .iter()
+        .map(|conn| String::from_utf8_lossy(&conn.bytes).split("\r\n").next().unwrap_or_default().to_owned())
+        .collect();
+    let want: Vec<String> = cases.iter().map(|(_, _, want)| format!("EHLO {want}")).collect();
+    assert_eq!(said, want);
 }
 
 /// X14 (fix round 1, M2): one connection takes at most `MAX_COMMANDS` command lines (100 more than ten transactions of
@@ -988,7 +1036,8 @@ async fn x15_drain_of_a_refused_message() {
     // The wait of the drain ended at 120 s; the wait of the read goes when the session runs again (so 0 or 1 here).
     assert!(mx.waits() <= 1, "at 120 s: {} waits", mx.waits());
     let answer = client.answer().await;
-    assert!(answer.starts_with("421 "), "the drain stopped at 120 s: {answer:?}");
+    let ended = "421 4.4.2 The refused message did not end in time, closing the connection\r\n";
+    assert_eq!(answer, ended, "the drain stopped at 120 s");
     assert_eq!(client.rest().await, b"");
     mx.assert_spool_empty("after the drain");
 }

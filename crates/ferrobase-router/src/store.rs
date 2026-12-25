@@ -672,6 +672,9 @@ pub struct Store {
     /// The count of the next reads of the rows of an org's names that fail (a fault of the tests).
     #[cfg(feature = "test-support")]
     failing_name_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// The counts of the reads of each whole list: the orgs, the host names, the mail domains (for the tests).
+    #[cfg(feature = "test-support")]
+    list_reads: Arc<[std::sync::atomic::AtomicUsize; 3]>,
 }
 
 impl fmt::Debug for Store {
@@ -725,6 +728,8 @@ impl Store {
             reader: Arc::new(Mutex::new(reader)),
             #[cfg(feature = "test-support")]
             failing_name_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(feature = "test-support")]
+            list_reads: Arc::default(),
         })
     }
 
@@ -858,6 +863,8 @@ impl Store {
     ///
     /// A failure of the store.
     pub async fn orgs(&self) -> Result<Vec<OrgRow>, StoreError> {
+        #[cfg(feature = "test-support")]
+        self.count_list_read(0);
         self.read(|conn| {
             let mut statement = conn.prepare_cached(concat!(org_columns!(), " ORDER BY slug"))?;
             let rows = statement.query_map([], |row| Ok(org_from_row(row)))?;
@@ -1667,8 +1674,12 @@ impl Store {
     /// The rows of the name table `table`: of the org `org` (an org id), or of each org.
     async fn names_of(&self, table: &'static NameSql, org: Option<&str>) -> Result<Vec<NameRow>, StoreError> {
         #[cfg(feature = "test-support")]
-        if org.is_some() && self.take_failing_name_read() {
+        if org.is_some() && std::ptr::eq(table, &MAIL_DOMAINS) && self.take_failing_name_read() {
             return Err(StoreError::Closed);
+        }
+        #[cfg(feature = "test-support")]
+        if org.is_none() {
+            self.count_list_read(if std::ptr::eq(table, &HOSTNAMES) { 1 } else { 2 });
         }
         let org = org.map(str::to_owned);
         self.read(move |conn| {
@@ -2007,14 +2018,27 @@ impl Store {
         self.write(|conn| Ok(conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?)).await
     }
 
-    /// The next `count` reads of the names of one org (`mail_domains_of`, `hostnames_of`) fail with
-    /// [`StoreError::Closed`] (a fault of the tests); a read of the names of each org does not fail.
+    /// The next `count` reads of the mail domains of one org (`mail_domains_of`) fail with [`StoreError::Closed`] (a
+    /// fault of the tests); a read of its host names, and of the mail domains of each org, does not fail.
     #[cfg(feature = "test-support")]
-    pub fn fail_name_reads_of_org(&self, count: usize) {
+    pub fn fail_mail_domain_reads_of_org(&self, count: usize) {
         self.failing_name_reads.store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// True when this read of the names of one org must fail (and counts it).
+    /// The counts so far of the reads of each whole list: the orgs, the host names, the mail domains.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn list_reads(&self) -> [usize; 3] {
+        std::array::from_fn(|list| self.list_reads[list].load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Counts a read of the whole list `list` ([`Store::list_reads`]).
+    #[cfg(feature = "test-support")]
+    fn count_list_read(&self, list: usize) {
+        self.list_reads[list].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// True when this read of the mail domains of one org must fail (and counts it).
     #[cfg(feature = "test-support")]
     fn take_failing_name_read(&self) -> bool {
         use std::sync::atomic::Ordering;

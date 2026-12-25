@@ -9,13 +9,13 @@
 //! `STARTTLS`: a byte that the client sent after it goes to the TLS handshake (which fails on it), never to the shard as
 //! plain text.
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
+    io::{AsyncWrite, AsyncWriteExt as _},
     sync::watch,
 };
 
 use super::{
     LAST_WRITE, PLAIN_COMMANDS, PLAIN_LINE, PLAIN_TIME, bounded,
-    line::{Line, LineReader},
+    line::{Line, LineReader, Peek},
     stopped,
 };
 use ferrobase_sync::time::Timer;
@@ -52,7 +52,7 @@ enum End {
 /// ends (after `421` for a limit, or after `221`).
 pub(super) async fn dialog<I>(mut io: I, name: &str, timer: &dyn Timer, cut: &mut watch::Receiver<bool>) -> Option<I>
 where
-    I: AsyncRead + AsyncWrite + Unpin,
+    I: Peek + AsyncWrite,
 {
     let deadline = timer.sleep(PLAIN_TIME);
     let end = tokio::select! {
@@ -74,7 +74,7 @@ where
 /// The commands of the dialog, up to its end.
 async fn steps<I>(io: &mut I, name: &str) -> End
 where
-    I: AsyncRead + AsyncWrite + Unpin,
+    I: Peek + AsyncWrite,
 {
     let greeting = format!("220 {name} ESMTP\r\n");
     if io.write_all(greeting.as_bytes()).await.is_err() {

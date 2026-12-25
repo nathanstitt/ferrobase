@@ -45,7 +45,7 @@ use crate::{
     lifecycle::Lifecycle,
     settings::RouterSettings,
     store::{HostCheck, NameAdd, NameRow, NameState, OrgRow, OrgStatus, Store, StoreError},
-    tls::{RouterTls, has_name, router_names},
+    tls::{NameLists, RouterTls, has_name, orgs_by_id, router_names},
 };
 
 /// The first label of the mail host of a domain: its TLS name is `mail.<domain>` (9-3 ruling 18).
@@ -474,27 +474,8 @@ impl MailDomains {
         if domains.is_empty() {
             return Ok(());
         }
-        self.reload_table_logged().await;
-        for domain in domains {
-            let _one = self.inner.refresh.lock().await;
-            self.follow_tls_locked(&domain).await;
-        }
+        self.refresh_all(&domains).await;
         Ok(())
-    }
-
-    /// The TLS names that the router must hold for the mail domains (ACME mode, 9-3 rulings 4 and 18): `mail.<domain>`
-    /// of each `verified` domain of an org with a name.
-    ///
-    /// # Errors
-    /// A failure of the store.
-    pub async fn wanted_tls_names(store: &Store) -> Result<Vec<String>, StoreError> {
-        let orgs: HashMap<String, OrgRow> = store.orgs().await?.into_iter().map(|org| (org.id.clone(), org)).collect();
-        let rows = store.mail_domains().await?;
-        Ok(rows
-            .into_iter()
-            .filter(|row| row.state == NameState::Verified && orgs.get(&row.org).is_some_and(has_name))
-            .map(|row| format!("{MAIL_HOST_LABEL}{}", row.name))
-            .collect())
     }
 
     /// One run of the checks again (9-3 ruling 11): each row whose time came is proved again, `ROWS_AT_ONCE` at a
@@ -615,9 +596,42 @@ impl MailDomains {
     /// After a committed change of `domain`: the table of the MX route, then the TLS name `mail.<domain>` (ACME mode),
     /// from the store. A name that the router still wants for another reason is not released.
     async fn refresh(&self, domain: &str) {
+        self.refresh_all(&[domain.to_owned()]).await;
+    }
+
+    /// [`MailDomains::refresh`] for each domain of `domains`, with one read of each list of the store.
+    async fn refresh_all(&self, domains: &[String]) {
         let _one = self.inner.refresh.lock().await;
-        self.reload_table_locked_logged().await;
-        self.follow_tls_locked(domain).await;
+        let (orgs, mail_domains) = match self.reload_table_locked().await {
+            Ok(lists) => lists,
+            Err(error) => {
+                tracing::error!(error = %error, "the store cannot read the mail domains; the table of the MX route and their TLS names did not change");
+                return;
+            }
+        };
+        let Some(tls) = self.inner.tls.as_ref().filter(|tls| tls.is_acme()) else { return };
+        let hostnames = match self.inner.store.hostnames().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::error!(error = %error, "the store cannot read the names of the router; the TLS name did not change");
+                return;
+            }
+        };
+        let router = router_names(&self.inner.settings, &NameLists { orgs, hostnames, mail_domains });
+        for domain in domains {
+            let name = format!("{MAIL_HOST_LABEL}{domain}");
+            let wanted = router.wanted.contains(&name);
+            let done = if wanted {
+                tls.request(&name).await
+            } else if router.releases(&name) {
+                tls.release(&name).await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = done {
+                tracing::error!(name, wanted, code = error.code(), "the TLS name of a mail domain did not change");
+            }
+        }
     }
 
     /// Reads the table of the MX route again; a failure is logged (the table does not change).
@@ -633,52 +647,33 @@ impl MailDomains {
         }
     }
 
-    /// Makes the TLS name `mail.<domain>` follow the domain `domain` (ACME mode); the caller holds the lock of the
-    /// refresh.
-    async fn follow_tls_locked(&self, domain: &str) {
-        let Some(tls) = self.inner.tls.as_ref().filter(|tls| tls.is_acme()) else { return };
-        let names = match router_names(&self.inner.settings, &self.inner.store).await {
-            Ok(names) => names,
-            Err(error) => {
-                tracing::error!(error = %error, "the store cannot read the names of the router; the TLS name did not change");
-                return;
-            }
-        };
-        let name = format!("{MAIL_HOST_LABEL}{domain}");
-        let wanted = names.wanted.contains(&name);
-        let done = if wanted {
-            tls.request(&name).await
-        } else if names.releases(&name) {
-            tls.release(&name).await
-        } else {
-            Ok(())
-        };
-        if let Err(error) = done {
-            tracing::error!(name, wanted, code = error.code(), "the TLS name of a mail domain did not change");
-        }
-    }
-
     async fn reload_table(&self) -> Result<(), StoreError> {
         let _one = self.inner.refresh.lock().await;
-        self.reload_table_locked().await
+        self.reload_table_locked().await.map(drop)
     }
 
-    /// Reads the table of the MX route from the store; the caller holds the lock of the refresh.
-    async fn reload_table_locked(&self) -> Result<(), StoreError> {
-        let orgs: HashMap<String, OrgRow> = self.inner.store.orgs().await?.into_iter().map(|org| (org.id.clone(), org)).collect();
-        let map = self
-            .inner
-            .store
-            .mail_domains()
-            .await?
-            .into_iter()
+    /// Reads the table of the MX route from the store, and gives the lists that it read; the caller holds the lock of
+    /// the refresh.
+    async fn reload_table_locked(&self) -> Result<(HashMap<String, OrgRow>, Vec<NameRow>), StoreError> {
+        let orgs = orgs_by_id(&self.inner.store).await?;
+        let rows = self.inner.store.mail_domains().await?;
+        let map = rows
+            .iter()
             .filter(|row| row.state == NameState::Verified)
             .filter_map(|row| {
                 let org = orgs.get(&row.org).filter(|org| has_name(org))?;
-                Some((row.name, TableEntry { slug: org.slug.clone(), suspended: org.status == OrgStatus::Suspended }))
+                Some((row.name.clone(), TableEntry { slug: org.slug.clone(), suspended: org.status == OrgStatus::Suspended }))
             })
             .collect();
         self.inner.table.replace(map);
-        Ok(())
+        Ok((orgs, rows))
     }
+}
+
+/// The TLS names that the router must hold for the mail domains `rows` (ACME mode, 9-3 rulings 4 and 18):
+/// `mail.<domain>` of each `verified` domain of an org of `orgs` with a name.
+pub(crate) fn tls_names<'a>(orgs: &'a HashMap<String, OrgRow>, rows: &'a [NameRow]) -> impl Iterator<Item = String> + 'a {
+    rows.iter()
+        .filter(|row| row.state == NameState::Verified && orgs.get(&row.org).is_some_and(has_name))
+        .map(|row| format!("{MAIL_HOST_LABEL}{}", row.name))
 }

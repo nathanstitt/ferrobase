@@ -34,13 +34,13 @@ use std::{
 
 use ferrobase_tls::conn_cap::ConnPermit;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+    io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     sync::watch,
 };
 
 use super::{
     Inner, LAST_WRITE, MAIL_HANDSHAKE, bounded,
-    line::{Line, LineReader},
+    line::{Line, LineReader, Peek},
     relay::{self, Job, Outcome},
     spool::SpoolFile,
 };
@@ -131,9 +131,9 @@ const NO_RECIPIENTS: &[u8] = b"503 5.5.1 No valid recipients\r\n";
 const TLS_ACTIVE: &[u8] = b"503 5.5.1 TLS already active\r\n";
 
 /// A stream of a connection: plain, or TLS after `STARTTLS`.
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+trait Stream: Peek + AsyncWrite + Send {}
 
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+impl<T: Peek + AsyncWrite + Send> Stream for T {}
 
 /// The reads and writes of one connection.
 struct Conn {
@@ -147,7 +147,11 @@ struct Conn {
 impl Conn {
     /// One command line (see the module doc of [`LineReader`] for the STARTTLS boundary).
     async fn command(&mut self) -> Line {
-        self.reader.line(&mut self.io, MAX_LINE, 0).await
+        if self.tls {
+            self.reader.line_past_tls(&mut self.io, MAX_LINE, 0).await
+        } else {
+            self.reader.line(&mut self.io, MAX_LINE, 0).await
+        }
     }
 
     /// The next bytes of the data: the held bytes of the reader first, else one read of at most [`DATA_READ`]; empty
@@ -202,7 +206,8 @@ struct Session {
     inner: Arc<Inner>,
     port: MailPort,
     peer: SocketAddr,
-    helo: bool,
+    /// The name that the relays say (ruling 22b); `None` before `EHLO` or `HELO`.
+    helo: Option<String>,
     transaction: Option<Transaction>,
     transactions: usize,
 }
@@ -217,12 +222,12 @@ pub(super) async fn session<I>(
     _early: ConnPermit,
     cut: &mut watch::Receiver<bool>,
 ) where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    I: Peek + AsyncWrite + Send + 'static,
 {
     let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
     let mut conn = Conn { io: Box::new(io), reader: LineReader::default(), tls: false };
     let mut answer = format!("220 {} ESMTP\r\n", inner.greeting).into_bytes();
-    let mut session = Session { inner, port, peer, helo: false, transaction: None, transactions: 0 };
+    let mut session = Session { inner, port, peer, helo: None, transaction: None, transactions: 0 };
     let mut commands = 0_usize;
     loop {
         let timer = Arc::clone(&session.inner.timer);
@@ -275,12 +280,12 @@ impl Session {
         match verb.to_ascii_uppercase().as_str() {
             "EHLO" | "HELO" if rest.is_empty() => Next::Answer(SYNTAX.to_vec()),
             "EHLO" => {
-                self.helo = true;
+                self.helo = Some(relay::helo_name(rest, self.peer.ip()));
                 self.transaction = None;
                 Next::Answer(self.ehlo(tls).into_bytes())
             }
             "HELO" => {
-                self.helo = true;
+                self.helo = Some(relay::helo_name(rest, self.peer.ip()));
                 self.transaction = None;
                 Next::Answer(format!("250 {}\r\n", self.inner.greeting).into_bytes())
             }
@@ -315,7 +320,7 @@ impl Session {
 
     /// `MAIL FROM:<path> [SIZE=n] [BODY=7BIT|8BITMIME] [SMTPUTF8]`.
     fn mail(&mut self, rest: &str) -> Next {
-        if !self.helo {
+        if self.helo.is_none() {
             return Next::Answer(HELO_FIRST.to_vec());
         }
         if self.transaction.is_some() {
@@ -389,7 +394,7 @@ impl Session {
         let Some(true) = bounded(&*timer, COMMAND_TIME, cut, conn.write(READY)).await else { return None };
         let accept = self.inner.acceptor.accept(conn.io);
         let Some(Ok(tls)) = bounded(&*timer, MAIL_HANDSHAKE, cut, accept).await else { return None };
-        self.helo = false;
+        self.helo = None;
         self.transaction = None;
         Some(Conn { io: Box::new(tls), reader: LineReader::default(), tls: true })
     }
@@ -494,6 +499,8 @@ impl Session {
     /// Relays the message of `file` to each org of `transaction` at the same time, and gives the one answer.
     async fn relay_all(&self, transaction: &Transaction, file: &SpoolFile, cut: &watch::Receiver<bool>) -> Vec<u8> {
         let Some(message) = file.reader() else { return LATER.to_vec() };
+        // `MAIL`, which made the transaction, needs `EHLO` or `HELO` first.
+        let Some(helo) = self.helo.as_deref() else { return LATER.to_vec() };
         let groups: Vec<(&str, Vec<String>)> = transaction
             .orgs
             .iter()
@@ -509,12 +516,12 @@ impl Session {
                     slug: group.0,
                     recipients: &group.1,
                     mail_from: &transaction.mail_from,
-                    helo: &self.inner.greeting,
+                    helo,
                     listener: &self.port.listener,
                     peer: self.peer,
                     message: message.clone(),
                 };
-                Box::pin(relay::relay(&self.inner.lifecycle, &*self.inner.timer, cut.clone(), job))
+                Box::pin(relay::relay(&self.inner.lifecycle, Arc::clone(&self.inner.timer), cut.clone(), job))
                     as Pin<Box<dyn Future<Output = Outcome> + Send + '_>>
             })
             .collect();

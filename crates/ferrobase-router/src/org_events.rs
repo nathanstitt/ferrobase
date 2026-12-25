@@ -19,9 +19,8 @@
 //! - At most one check that a claim started runs for each org (two lookups); a further claim adds its `pending` row,
 //!   and the check loop checks it later.
 //! - An answer is at most 1 MiB (the client of the shard refuses a larger one; one `warn`, and its events are lost).
-//! - A claim whose task stops at a close after the commit of its row loses its event and its refresh. This is safe: a
-//!   claim never verifies, so the row is `pending` and does not route; the next refresh or the next start reads the
-//!   table and the TLS names again from the store.
+//! - Each event is applied on a task of its own, so a close of the org, which stops the poll, does not cut it between
+//!   the commit of its change and its refresh. The events that the poll did not start yet are lost with the close.
 //! - No log line holds the text of an event: only its org, its known kind and the code of a refusal.
 //!
 //! Each change takes the org lock of the org (checklist 1), through [`Hostnames`] and [`MailDomains`].
@@ -252,9 +251,13 @@ impl OrgEvents {
     }
 
     /// The loop of the poll of `slug`.
-    async fn run(&self, slug: &str, handle: &ShardHandle) {
+    async fn run(self: &Arc<Self>, slug: &str, handle: &ShardHandle) {
         let client = handle.client(Arc::clone(&self.timer));
         let gap = i64::try_from(POLL_GAP.as_millis()).unwrap_or(i64::MAX);
+        let window = i64::try_from(RATE_WINDOW.as_millis()).unwrap_or(i64::MAX);
+        // One `warn` in a minute for the failed polls, with the count of the failures since the line before it.
+        let mut warned = None;
+        let mut failures = 0_u64;
         loop {
             let started = self.timer.now_ms();
             let answer = tokio::select! {
@@ -272,7 +275,11 @@ impl OrgEvents {
                     true
                 }
                 Err(error) => {
-                    tracing::warn!(org = %slug, failure = failure_kind(&error), "the poll of the events of the org failed; it polls again after a wait");
+                    failures += 1;
+                    if due(&mut warned, self.timer.now_ms(), window) {
+                        tracing::warn!(org = %slug, failure = failure_kind(&error), failures, "the poll of the events of the org failed; it polls again after a wait (one warn in a minute)");
+                        failures = 0;
+                    }
                     true
                 }
             };
@@ -300,7 +307,7 @@ impl OrgEvents {
 
     /// The events of one answer of `slug`: the rate limit, then each event in order. The checks that the claims start
     /// run at once (at most 8 lookups at once), and the answer ends after them.
-    async fn apply(&self, slug: &str, answer: EventsAnswer) {
+    async fn apply(self: &Arc<Self>, slug: &str, answer: EventsAnswer) {
         let (taken, over, warn) = self.admit(slug, answer.events, answer.dropped);
         if warn.dropped {
             tracing::warn!(org = %slug, "the shard dropped events of the org (its queue was full); the names of those events did not change");
@@ -310,7 +317,18 @@ impl OrgEvents {
         }
         let mut checks = Vec::new();
         for event in taken {
-            let Some(check) = self.apply_one(slug, event).await else { continue };
+            // On a task of its own: a close of the org, which stops this poll, does not cut an event between the commit
+            // of its change and its refresh.
+            let (events, owned) = (Arc::clone(self), slug.to_owned());
+            let applied = ferrobase_spawn::spawn(async move { events.apply_one(&owned, event).await });
+            let check = match applied.await {
+                Ok(check) => check,
+                Err(error) => {
+                    tracing::error!(org = %slug, panicked = error.is_panic(), "an event of the org was not applied");
+                    None
+                }
+            };
+            let Some(check) = check else { continue };
             checks.extend(self.start_check(slug, check));
         }
         for check in checks {

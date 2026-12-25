@@ -19,7 +19,7 @@ use ferrobase_router::{
     org_files::{OrgFiles, SET_FILE},
     privileged::sha256_file,
     settings::RouterSettings,
-    store::{NameState, OrgChange, OrgRow, OrgStatus, PENDING_REPLACE_MS},
+    store::{NameState, OrgChange, OrgRow, OrgStatus, PENDING_REPLACE_MS, Store},
     tls::{RouterTls, TlsHooks, serve_http01},
     tls_store::RouterCertStore,
 };
@@ -240,6 +240,7 @@ async fn h2_name_rules() {
         ".",
         "-shop.example",
         "shop-.example",
+        "x-.example.test",
         "sh_op.example",
         "*.example",
         "*.shop.example",
@@ -615,6 +616,39 @@ async fn h10_cert_follows_the_row() {
     assert!(!has(&names, "other.example"), "the restart releases the name of a pending row");
     assert!(has(&names, "a.example.test"));
     again.end().await;
+}
+
+/// The counts of the reads of each whole list (orgs, host names, mail domains) from `before` to now.
+fn reads_since(store: &Store, before: [usize; 3]) -> [usize; 3] {
+    let now = store.list_reads();
+    std::array::from_fn(|list| now[list] - before[list])
+}
+
+/// One change reads the orgs and each name table one time, and so does a change of an org with more than one name.
+#[tokio::test]
+async fn h10b_one_read_of_each_list_for_each_refresh() {
+    let world = World::start().await;
+    let tls_clock = TestClock::at(NOW_MS);
+    let server = AcmeServer::start(Arc::new(tls_clock.clone())).await;
+    let roots = Roots::Only(vec![server.directory_root()]);
+    let settings = world.settings_with(&acme_lines(&server), "").unwrap();
+    let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(tls_clock.clone()), &roots).await.unwrap().unwrap());
+    let names = Names::start_with(world, &acme_lines(&server), "", Some(Arc::clone(&tls))).await;
+    names.world.ready("a", 1).await;
+    for name in ["n1.example", "n2.example", "n3.example"] {
+        names.add("a", name).await.unwrap();
+        names.cname_to(name, "a");
+        names.verify("a", name).await.unwrap();
+    }
+    let before = names.world.store.list_reads();
+    names.remove("a", "n1.example").await.unwrap();
+    assert_eq!(reads_since(&names.world.store, before), [1, 1, 1], "a remove");
+    let org = names.org("a").await;
+    let before = names.world.store.list_reads();
+    names.hostnames.org_changed(&org).await.unwrap();
+    assert_eq!(reads_since(&names.world.store, before), [1, 1, 1], "a change of an org with two names");
+    assert!(stored_names(&names).contains("n2.example") && stored_names(&names).contains("n3.example"));
+    tls.end().await;
 }
 
 /// H11 (ruling 9, checklist 19): an org holds at most `router.hostnames.perOrg` (5) names: the sixth add is `limit`;

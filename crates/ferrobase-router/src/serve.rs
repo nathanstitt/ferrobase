@@ -248,7 +248,8 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     if removed > 0 {
         tracing::warn!(removed, "the start removed spool files that an earlier router left");
     }
-    let tls = RouterTls::start(&settings, &store, Arc::new(ferrobase_data::SystemClock), &Roots::System).await?.map(Arc::new);
+    // The orders wait until the work of the start ended (`end_start` below).
+    let tls = RouterTls::start_held(&settings, &store, Arc::new(ferrobase_data::SystemClock), &Roots::System).await?.map(Arc::new);
     // The custom host names (9-3 rulings 9 to 14): the table of the front, and their checks again on the timer.
     let dns: Arc<dyn DnsLookup> = Arc::new(HickoryDns::new(settings.dns.resolver)?);
     let hostnames = Hostnames::start(store.clone(), Arc::clone(&settings), dns, Arc::clone(&timer), lifecycle.clone(), tls.clone()).await?;
@@ -305,12 +306,9 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     rollouts.resume_after_start().await;
     drop(ferrobase_spawn::spawn_detached(async move { rollouts.run_until_idle().await }));
     // A purge that a stop cut releases the TLS name of its org too (9-3 ruling 4).
+    // Only now: the service orders no certificate before the work of the start ended.
     if let Some(tls) = &tls {
-        for slug in admin.resume_purges() {
-            if let Err(error) = tls.release(&tls.org_name(slug)).await {
-                tracing::error!(org = %slug, code = error.code(), "the TLS name of a purged org cannot be released");
-            }
-        }
+        tls.end_start(admin.resume_purges()).await;
     }
     // B2: a restore that fails later (for example while the root helper is lost) is tried again with no restart.
     let admin = Arc::new(admin);

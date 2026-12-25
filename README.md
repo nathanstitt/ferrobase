@@ -7299,7 +7299,7 @@ With `tls-alpn-01`, the ACME server connects to port 443 of each name. Thus `rou
 
 **Files mode.** The certificate must cover `<base>` and `*.<base>`, else the start fails. The key must have no access for the group and others, and the certificate must have no write access for them. Each file is at most 1 MiB. The router reads the files again every 5 minutes. A bad new pair keeps the last good pair. Custom host names need `acme` mode, or a proxy in front of a plain front. In `files` mode with TLS on the front, their commands get `not_configured`.
 
-**ACME mode.** The router gets one certificate for each name. It does not use a wildcard certificate or the DNS-01 challenge. The names are:
+**ACME mode.** The router gets one certificate for each name. It does not use a wildcard certificate or the DNS-01 challenge. At a start, it orders no certificate until the work of the start ended (a cut operation is restored, and a cut purge ends), so it never orders a name that this work releases. The names are:
 
 - `<base>` and `www.<base>`;
 - `<slug>.<base>` of each active or suspended org that is not hidden;
@@ -7381,6 +7381,11 @@ kind = "implicit"
 listener = "mailproto.imaps"
 
 [[router.mail.ports]]
+bind = "0.0.0.0:465"
+kind = "implicit"
+listener = "mailproto.submissions"
+
+[[router.mail.ports]]
 bind = "0.0.0.0:587"
 kind = "submission"
 listener = "mailproto.submission"
@@ -7388,7 +7393,7 @@ listener = "mailproto.submission"
 [[router.mail.ports]]
 bind = "0.0.0.0:25"
 kind = "mx"
-listener = "mailproto.mx"
+listener = "mailproto.smtp"
 ```
 
 | Key of `[router.mail]` | Default | Meaning |
@@ -7426,11 +7431,11 @@ The router writes each message into `control/spool/` (files 0600), and removes i
 **What a mail package must do:**
 
 - Remove duplicate messages by `Message-ID`.
-- Accept that an `mx` delivery is a plain session with the address of the client and the `HELO` name of the router. It has no data about the TLS of the client.
+- Accept that an `mx` delivery is a plain session with the address of the client. It has no data about the TLS of the client. The router says the `EHLO` or `HELO` name of the client when that name is a DNS name or an address literal. Else it says the address literal of the client (`[192.0.2.1]`, `[IPv6:2001:db8::1]`). It never says the name of the router, because SPF of a null sender uses this name.
 - On a `StartTls` listener, when `TlsInfo.started_in_front` is true, send no greeting and offer no `STARTTLS`. The client sends `EHLO` again. `Conn::can_start_tls` is false.
 - Read the server name `-` as a plain connection.
 
-The mail listeners of `mailproto` are placeholders in this version.
+Of the listeners of `mailproto`, only `smtp` serves SMTP in this version. `submission`, `submissions` and `imaps` close each connection.
 
 ### Moves
 
@@ -7458,12 +7463,16 @@ When the restore fails too, the org is not available, and the router tries again
 A rollout gives the orgs another `ferrobase` binary, one org after the other in the order of the slugs. Put the binary into `<root>/bin/` with the name `ferrobase-<SHA-256 of the file, 64 lower case hex>`:
 
 ```bash
+# Helper mode: run as root.
 install -m 0755 -o root ./ferrobase "/srv/ferrobase-router/bin/ferrobase-$(sha256sum ./ferrobase | cut -d' ' -f1)"
+# Direct mode: run as the router's uid.
+install -m 0755 ./ferrobase "/srv/ferrobase-router/bin/ferrobase-$(sha256sum ./ferrobase | cut -d' ' -f1)"
+
 ferrobase-router --root /srv/ferrobase-router upgrade start --binary <sha256> --parallel 2
 ferrobase-router --root /srv/ferrobase-router upgrade status
 ```
 
-In `Helper` mode `bin/` is 0755 of root. In `Direct` mode it is 0700 of the router's uid. A binary is a regular file of root with the mode 0755, one link and no setuid or setgid bit, on a file system with no `noexec`. The router checks its hash before it starts a shard from it. Only the owner of `bin/` can change these bytes.
+In `Helper` mode `bin/` is 0755 of root. In `Direct` mode it is 0700 of the router's uid. A binary is a regular file of the owner of `bin/` (root in `Helper` mode, the router's uid in `Direct` mode), with no write bit for the group or others, no setuid or setgid bit and one link, on a file system with no `noexec`. The router checks its hash before it starts a shard from it. Only the owner of `bin/` can change these bytes.
 
 | Command | What it does |
 |---|---|

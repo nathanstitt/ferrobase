@@ -737,7 +737,8 @@ async fn f12_the_host_is_one_valid_host() {
     assert_eq!(echo.line, "GET /abs?q HTTP/1.1", "an absolute URI that names the host passes in origin form");
     let fake = &world.shard(0).await.fake;
     let before = fake.state().http_requests.len();
-    let bad: [&[u8]; 7] = [
+    let bad: [&[u8]; 8] = [
+        b"GET / HTTP/1.1\r\nHost: x-.example.test\r\nConnection: close\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: a.example.test\r\nHost: a.example.test\r\nConnection: close\r\n\r\n",
         b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: a_b.example.test\r\nConnection: close\r\n\r\n",

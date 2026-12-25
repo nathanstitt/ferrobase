@@ -81,7 +81,9 @@ struct Core {
     clock: Arc<dyn Clock>,
     resolver: CertResolver,
     stop: watch::Sender<bool>,
-    /// The count of sleeps that a renewal task entered (a renewal sleep or a back-off sleep).
+    /// False while the orders are held ([`Tls::start_held`]).
+    allowed: watch::Sender<bool>,
+    /// The count of waits that a renewal task entered (a renewal sleep, a back-off sleep, or the wait of a held order).
     waiting: watch::Sender<usize>,
     /// The count of failed orders.
     failures: watch::Sender<u64>,
@@ -117,6 +119,17 @@ impl Core {
         let sleep = self.clock.sleep_until(at_ms);
         self.waiting.send_modify(|count| *count += 1);
         self.until_stop(sleep).await.is_some()
+    }
+
+    /// Waits until orders are allowed; `false` when the stop comes first. A wait counts as a sleep.
+    async fn orders_allowed(&self) -> bool {
+        let mut allowed = self.allowed.subscribe();
+        if *allowed.borrow() {
+            return true;
+        }
+        self.waiting.send_modify(|count| *count += 1);
+        // The sender lives in `self`.
+        self.until_stop(allowed.wait_for(|allowed| *allowed)).await.is_some()
     }
 }
 
@@ -166,6 +179,24 @@ impl Tls {
     /// Files: the error of the source or of the checks (`Chain`, `Key`, `KeyMismatch`, `NotNamed(domain)`, `Ended`,
     /// `NotYetValid`). Both modes: `Store`.
     pub async fn start(config: TlsConfig) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
+        Tls::start_with(config, true).await
+    }
+
+    /// As [`Tls::start`], but no certificate is ordered until [`Tls::allow_orders`]: for a caller that still releases
+    /// names after the start. The stored certificates are served, and a name can be asked for and released.
+    ///
+    /// # Errors
+    /// As [`Tls::start`].
+    pub async fn start_held(config: TlsConfig) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
+        Tls::start_with(config, false).await
+    }
+
+    /// Ends the hold of [`Tls::start_held`]: each name that waits is ordered. With no hold it changes nothing.
+    pub fn allow_orders(&self) {
+        self.core.allowed.send_replace(true);
+    }
+
+    async fn start_with(config: TlsConfig, allowed: bool) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
         let TlsConfig { domains, mode, clock, packages, max_names } = config;
         let mut names: Vec<String> = Vec::new();
         for domain in &domains {
@@ -178,6 +209,7 @@ impl Tls {
             clock,
             resolver: CertResolver::new(names.clone()),
             stop: watch::channel(false).0,
+            allowed: watch::channel(allowed).0,
             waiting: watch::channel(0).0,
             failures: watch::channel(0).0,
             checks: watch::channel(0).0,
@@ -696,6 +728,9 @@ impl Renewal {
             let now = self.core.clock.now_ms();
             let due = current.map_or(now, |(not_before, not_after)| renew_at(not_before, not_after)).max(earliest);
             if due > now && !self.core.sleep_until(due).await {
+                return;
+            }
+            if !self.core.orders_allowed().await {
                 return;
             }
             let Some(turn) = self.core.until_stop(self.acme.order.lock()).await else {

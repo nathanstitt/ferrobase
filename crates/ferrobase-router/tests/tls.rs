@@ -17,8 +17,8 @@ use ferrobase_router::{
     front::Front,
     hostnames::HostTable,
     settings::RouterSettings,
-    store::{OrgChange, OrgRow, Store},
-    tls::{HSTS, RouterTls, RouterTlsError, TlsHooks, serve_http01},
+    store::{OrgChange, OrgRow, OrgStatus, Store},
+    tls::{HSTS, OWNER, RouterTls, RouterTlsError, TlsHooks, serve_http01},
     tls_store::RouterCertStore,
 };
 use ferrobase_sync::test_support::TestClock;
@@ -27,7 +27,7 @@ use ferrobase_tls::{
     TlsError,
     acme_http::Roots,
     conn_cap::ConnCap,
-    store::{CertRow, CertStore},
+    store::{CertRow, CertStore, NameRow},
     test_acme::AcmeServer,
 };
 use rustls::{
@@ -205,8 +205,13 @@ async fn start_front(
     roots: &Roots,
     tcp: TcpListener,
 ) -> Result<TlsFront, RouterTlsError> {
-    let address = tcp.local_addr().unwrap();
     let tls = Arc::new(RouterTls::start(&settings, &world.store, Arc::new(clock.clone()), roots).await?.expect("TLS is on"));
+    Ok(front_over(world, settings, tls, tcp))
+}
+
+/// The front on `tcp` with the listener of `tls`.
+fn front_over(world: &World, settings: RouterSettings, tls: Arc<RouterTls>, tcp: TcpListener) -> TlsFront {
+    let address = tcp.local_addr().unwrap();
     let handshake_clock = TestClock::at(NOW_MS);
     let listener = tls.listener(tcp, &settings, Arc::new(handshake_clock.clone()));
     let (started, cap) = (listener.started_watch(), listener.cap());
@@ -214,7 +219,7 @@ async fn start_front(
     let front = Front::new(world.lifecycle.clone(), Arc::clone(&settings), Arc::clone(&world.timer));
     let serving = front.clone();
     let task = ferrobase_spawn::spawn(async move { serving.serve_tls(listener).await });
-    Ok(TlsFront { tls, settings, address, started, cap, handshake_clock, front, task })
+    TlsFront { tls, settings, address, started, cap, handshake_clock, front, task }
 }
 
 /// Accepts each certificate: the test reads the leaf and checks it itself.
@@ -911,4 +916,34 @@ async fn t16_cut_start_releases_the_old_mx_name_once() {
     }
     let errors: Vec<_> = log.all().into_iter().filter(|event| event.level == tracing::Level::ERROR).collect();
     assert_eq!(errors.len(), 0, "no error line: {errors:?}");
+}
+
+/// T17 (final review F32): the router orders no certificate before the work of its start ended. The org `a` has a
+/// stored name with no certificate and a purge that a stop cut, so the start releases the name: the ACME server never
+/// gets an order for it. Twin: the other names are ordered after the end of the start.
+#[tokio::test]
+async fn t17_no_order_before_the_start_ends() {
+    let world = World::start().await;
+    let clock = TestClock::at(NOW_MS);
+    let acme = Acme::start(&clock).await;
+    world.ready("a", 1).await;
+    world.ready("b", 2).await;
+    world.store.change_org("a", OrgChange::Status(OrgStatus::Purging), "purging", NOW_MS, None).await.unwrap();
+    let row = NameRow { name: "a.example.test".into(), package: OWNER.into(), added_at_ms: NOW_MS };
+    RouterCertStore::new(world.store.clone()).add_name(&row).unwrap();
+    let (tcp, address) = bind().await;
+    acme.route_tls(&[BASE, "www.example.test", "a.example.test", "b.example.test"], address);
+    let settings = settings(&world, &acme.lines(""), "");
+    let tls = RouterTls::start_held(&settings, &world.store, Arc::new(clock.clone()), &acme.roots).await.unwrap().unwrap();
+    let front = front_over(&world, settings, Arc::new(tls), tcp);
+
+    // Each of the four order tasks sleeps: it waits for the end of the start, or for its renewal.
+    renewals_sleep(&front.tls, 4).await;
+    assert_eq!(acme.issued_names(), [] as [&str; 0], "no order before the end of the start");
+    assert_eq!(acme.requests(), 0, "the server got no request");
+
+    front.tls.end_start(&["a".to_owned()]).await;
+    acme.issued_at_least(3).await;
+    assert_eq!(acme.issued_names(), ["b.example.test", BASE, "www.example.test"], "the twin: and never a.<base>");
+    front.tls.end().await;
 }

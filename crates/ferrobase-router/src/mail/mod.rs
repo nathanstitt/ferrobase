@@ -49,6 +49,7 @@ mod splice;
 pub mod spool;
 mod submission;
 
+pub use line::Peek;
 pub use refuse::refuse_line;
 pub use route::{Route, Routed};
 pub use spool::Spool;
@@ -188,7 +189,7 @@ impl MailFront {
     /// are taken here, before the first read.
     pub fn admit<I>(&self, io: I, peer: SocketAddr, port: &MailPort) -> Option<Connection>
     where
-        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        I: Peek + AsyncWrite + Send + 'static,
     {
         if (port.kind == PortKind::Mx && self.inner.spool.is_none()) || *self.inner.stop.borrow() {
             return None;
@@ -256,7 +257,7 @@ impl Inner {
     /// address, which goes when the org is known.
     async fn connection<I>(self: Arc<Self>, io: I, peer: SocketAddr, port: MailPort, early: ConnPermit)
     where
-        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        I: Peek + AsyncWrite + Send + 'static,
     {
         let mut cut = self.cut.subscribe();
         let io = match port.kind {

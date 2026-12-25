@@ -2,15 +2,20 @@
 //!
 //! The router opens the org (at most [`OPEN_WAIT`]), connects to the listener socket of its shard, writes the one
 //! preamble with the listener of the port, the client's address and the server name `-` (the session is plain: ruling
-//! 23), and runs one SMTP client session in at most [`RELAY_TIME`]: the greeting, `EHLO <mxHostname>`, `MAIL FROM`,
-//! the `RCPT` lines of the org, `DATA`, the bytes of the spool file (stuffed as the client sent them), and `.`. When the
-//! outcome is known, `QUIT` follows in at most [`QUIT_TIME`]: its answer, or no answer, does not change the outcome.
+//! 23), and runs one SMTP client session in at most [`RELAY_TIME`]: the greeting, `EHLO` with the client's name
+//! (ruling 22b: [`helo_name`]), `MAIL FROM`, the `RCPT` lines of the org, `DATA`, the bytes of the spool file (stuffed as
+//! the client sent them), and `.`. When the outcome is known, the router sends `QUIT`, and a task of its own waits at
+//! most [`QUIT_TIME`] for the answer: the client does not wait, and no answer changes the outcome.
 //!
 //! The outcome of an org ([`Outcome`]): a `2xx` at the end of the data is [`Outcome::Accepted`]; a `4xx` at any step, a
 //! time limit, no shard, an org that does not open, or an answer that is not SMTP is [`Outcome::Later`]; a `5xx` is
 //! [`Outcome::Refused`] with its line. When each `RCPT` gets a `5xx`, no `DATA` is sent and the first such line is the
 //! outcome. A log line names the org and the step only: never an address or a byte of the message.
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use ferrobase_sync::time::Timer;
 use tokio::{
@@ -25,10 +30,10 @@ use crate::lifecycle::Lifecycle;
 /// The longest wait for the open of the org of a relay (ruling 22).
 pub const OPEN_WAIT: Duration = Duration::from_secs(60);
 
-/// The longest relay session to one org, from the connect to the end of `QUIT` (ruling 22).
+/// The longest relay session to one org, from the connect to the answer of the end of the data (ruling 22).
 pub const RELAY_TIME: Duration = Duration::from_secs(90);
 
-/// The longest wait for the answer of `QUIT`, after the outcome is known (fix round 1, M1).
+/// The longest wait for the send of `QUIT`, and then for its answer, after the outcome is known (fix round 1, M1).
 pub const QUIT_TIME: Duration = Duration::from_secs(5);
 
 /// The longest line of an answer of a shard that the relay reads.
@@ -59,7 +64,7 @@ pub(super) struct Job<'a> {
     pub recipients: &'a [String],
     /// The `MAIL FROM` line, with no CRLF.
     pub mail_from: &'a str,
-    /// The name of `EHLO`: `router.mail.mxHostname`.
+    /// The name of `EHLO`: the client's own name ([`helo_name`]).
     pub helo: &'a str,
     /// The listener of the port (`<package>.<listener>`).
     pub listener: &'a str,
@@ -70,8 +75,8 @@ pub(super) struct Job<'a> {
 }
 
 /// Relays `job` with the limits on `timer`; `cut` ends it ([`Outcome::Later`]).
-pub(super) async fn relay(lifecycle: &Lifecycle, timer: &dyn Timer, mut cut: watch::Receiver<bool>, job: Job<'_>) -> Outcome {
-    let Some(Ok(org)) = bounded(timer, OPEN_WAIT, &mut cut, lifecycle.get(job.slug)).await else {
+pub(super) async fn relay(lifecycle: &Lifecycle, timer: Arc<dyn Timer>, mut cut: watch::Receiver<bool>, job: Job<'_>) -> Outcome {
+    let Some(Ok(org)) = bounded(&*timer, OPEN_WAIT, &mut cut, lifecycle.get(job.slug)).await else {
         tracing::warn!(org = job.slug, step = "open", "the MX relay to an org did not run; the message gets 451");
         return Outcome::Later;
     };
@@ -84,10 +89,16 @@ pub(super) async fn relay(lifecycle: &Lifecycle, timer: &dyn Timer, mut cut: wat
         let outcome = session(&mut reads, &job).await?;
         Ok::<_, Step>((reads, outcome))
     };
-    let outcome = match bounded(timer, RELAY_TIME, &mut cut, session).await {
+    match bounded(&*timer, RELAY_TIME, &mut cut, session).await {
         Some(Ok((mut reads, outcome))) => {
-            // The outcome is known: `QUIT` has its own limit, and a shard that does not answer it changes nothing.
-            let _ = bounded(timer, QUIT_TIME, &mut cut, reads.command("QUIT")).await;
+            // The outcome is known, and a shard that does not take or answer `QUIT` changes nothing. `QUIT` goes out
+            // now; the task waits for the answer, so the client does not. It holds the org until then.
+            if let Some(Ok(())) = bounded(&*timer, QUIT_TIME, &mut cut, reads.send("QUIT")).await {
+                ferrobase_spawn::spawn(async move {
+                    let _ = bounded(&*timer, QUIT_TIME, &mut cut, reads.answer()).await;
+                    drop(org);
+                });
+            }
             outcome
         }
         Some(Err(step)) => {
@@ -98,9 +109,7 @@ pub(super) async fn relay(lifecycle: &Lifecycle, timer: &dyn Timer, mut cut: wat
             tracing::warn!(org = job.slug, step = "time", "the MX relay to an org ended on its time limit; the message gets 451");
             Outcome::Later
         }
-    };
-    drop(org);
-    outcome
+    }
 }
 
 /// The step of a relay that failed with no SMTP answer.
@@ -192,6 +201,26 @@ fn not_ok(answer: &Answer, class: u16) -> Option<Outcome> {
     }
 }
 
+/// The name that the relay says to a shard (ruling 22b), from the argument `given` of the client's `EHLO` or `HELO`.
+///
+/// The name is `given` when it is a DNS name or an address literal (`[192.0.2.1]`, `[IPv6:2001:db8::1]`); else the
+/// literal of `client`. It is never the name of the router, as the shard checks SPF of a null sender with this name.
+pub(super) fn helo_name(given: &str, client: IpAddr) -> String {
+    let literal = given.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
+    let good = match literal {
+        Some(literal) => match literal.get(..5) {
+            Some(tag) if tag.eq_ignore_ascii_case("IPv6:") => literal[5..].parse::<Ipv6Addr>().is_ok(),
+            _ => literal.parse::<Ipv4Addr>().is_ok(),
+        },
+        None => ferrobase_shard_protocol::is_dns_name(given),
+    };
+    match client {
+        _ if good => given.to_owned(),
+        IpAddr::V4(address) => format!("[{address}]"),
+        IpAddr::V6(address) => format!("[IPv6:{address}]"),
+    }
+}
+
 /// The line of a 5xx answer of a shard for the client: printable ASCII only, at most [`REFUSAL_TEXT`] bytes.
 fn refusal_text(line: &str) -> String {
     line.chars().filter(|char| (' '..='~').contains(char)).take(REFUSAL_TEXT).collect()
@@ -254,8 +283,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Reads<S> {
 
     /// Writes `command` and its CRLF, and reads its answer.
     async fn command(&mut self, command: &str) -> Result<Answer, Step> {
-        self.shard.write_all(format!("{command}\r\n").as_bytes()).await.map_err(|_| Step::Write)?;
-        self.shard.flush().await.map_err(|_| Step::Write)?;
+        self.send(command).await?;
         self.answer().await
+    }
+
+    /// Writes `command` and its CRLF.
+    async fn send(&mut self, command: &str) -> Result<(), Step> {
+        self.shard.write_all(format!("{command}\r\n").as_bytes()).await.map_err(|_| Step::Write)?;
+        self.shard.flush().await.map_err(|_| Step::Write)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::helo_name;
+
+    /// Ruling 22b: the literal of an IPv6 client has the `IPv6:` tag, and of an IPv4 client none. Twin: a good name
+    /// stays.
+    #[test]
+    fn the_literal_of_the_client_address() {
+        let v6 = "2001:db8::5".parse().unwrap();
+        assert_eq!(helo_name("no name", v6), "[IPv6:2001:db8::5]");
+        assert_eq!(helo_name("no name", "192.0.2.9".parse().unwrap()), "[192.0.2.9]");
+        assert_eq!(helo_name("[ipv6:::1]", v6), "[ipv6:::1]");
+        assert_eq!(helo_name("host.example", v6), "host.example");
     }
 }

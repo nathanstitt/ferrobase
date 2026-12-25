@@ -397,9 +397,10 @@ async fn m1b_custom_name_and_mail_host() {
 }
 
 /// M2 (rulings 18 and 20, checklist 12 and 35): no server name, the apex, `www`, `mxHostname`, a reserved slug, an
-/// `archived-` slug, an unknown slug, a suspended org, a hidden org, an archived org and a purging org: the handshake ends (the wildcard of the files) and
-/// each gets the same bytes, the IMAP line on `imaps` and the SMTP line on `submissions` and `submission`. A foreign
-/// name with no certificate fails the handshake. The twin `a.<base>` reaches the shard; no other connection does.
+/// `archived-` slug, an unknown slug, a suspended org, a hidden org, an archived org and a purging org: the handshake
+/// ends (the wildcard of the files) and each gets the same bytes, the IMAP line on `imaps` and the SMTP line on
+/// `submissions` and `submission`. A foreign name with no certificate fails the handshake. The twin `a.<base>` reaches
+/// the shard; no other connection does.
 #[tokio::test]
 async fn m2_no_org_names_refuse() {
     assert_eq!(refuse_line("mail.imaps"), IMAP_REFUSAL);

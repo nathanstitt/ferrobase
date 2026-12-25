@@ -38,7 +38,7 @@ use crate::{
     lifecycle::Lifecycle,
     settings::{RouterSettings, TlsMode},
     store::{HostCheck, NameAdd, NameRow, NameState, OrgRow, OrgStatus, Store, StoreError},
-    tls::{RouterTls, has_name, router_names},
+    tls::{NameLists, RouterTls, has_name, orgs_by_id, router_names},
 };
 
 /// The most DNS lookups at once (9-3 ruling 11, checklist 19).
@@ -62,12 +62,6 @@ pub const CHECK_TICK: Duration = Duration::from_secs(5 * 60);
 /// The rows that one run of the checks proves at once: each proof makes two lookups.
 const ROWS_AT_ONCE: usize = MAX_LOOKUPS / 2;
 
-/// The longest name, in bytes (9-3 ruling 9).
-const MAX_NAME: usize = 253;
-
-/// The longest label, in bytes.
-const MAX_LABEL: usize = 63;
-
 /// The start of the name of the TXT record of a proof.
 pub const TXT_LABEL: &str = "_ferrobase.";
 
@@ -90,18 +84,8 @@ pub enum NameRefusal {
 /// A [`NameRefusal`].
 pub fn check_name(raw: &str, base: &str, mx: Option<&str>) -> Result<String, NameRefusal> {
     let name = normal_name(raw);
-    if name.is_empty() || name.len() > MAX_NAME || name.parse::<IpAddr>().is_ok() {
-        return Err(NameRefusal::Invalid);
-    }
-    let labels: Vec<&str> = name.split('.').collect();
-    let good_label = |label: &&str| {
-        !label.is_empty()
-            && label.len() <= MAX_LABEL
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    };
-    if labels.len() < 2 || !labels.iter().all(good_label) {
+    // Two labels or more; [`is_dns_name`] has the rule of each label and of the length (`normal_name` gave lower case).
+    if !name.contains('.') || !ferrobase_shard_protocol::is_dns_name(&name) || name.parse::<IpAddr>().is_ok() {
         return Err(NameRefusal::Invalid);
     }
     let base = normal_name(base);
@@ -196,6 +180,9 @@ struct Inner {
     refresh: tokio::sync::Mutex<()>,
     /// The count of runs of [`Hostnames::check_due`] that ended.
     rounds: watch::Sender<u64>,
+    /// The count of refreshes that asked for the lock of the refresh (for the tests).
+    #[cfg(feature = "test-support")]
+    refreshes: watch::Sender<u64>,
 }
 
 /// The custom host names of the router. A clone shares them.
@@ -273,6 +260,8 @@ impl Hostnames {
             table: HostTable::default(),
             refresh: tokio::sync::Mutex::new(()),
             rounds: watch::Sender::new(0),
+            #[cfg(feature = "test-support")]
+            refreshes: watch::Sender::new(0),
         };
         let hostnames = Hostnames { inner: Arc::new(inner) };
         // A purge that a stop cut frees the names of its org here (the start of the TLS service released their
@@ -315,6 +304,27 @@ impl Hostnames {
         let mut rounds = self.inner.rounds.subscribe();
         // The sender lives in `self`.
         let _ = rounds.wait_for(|count| *count >= n).await;
+    }
+
+    /// Holds the lock of the refresh until the drop of the answer: no refresh ends before it. The lock is fair.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_refresh(&self) -> impl Drop + '_ {
+        self.inner.refresh.lock().await
+    }
+
+    /// The count of refreshes after a change that asked for the lock of the refresh.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn refresh_count(&self) -> u64 {
+        *self.inner.refreshes.borrow()
+    }
+
+    /// Ends when at least `n` refreshes after a change asked for the lock of the refresh.
+    #[cfg(feature = "test-support")]
+    pub async fn refreshes_entered(&self, n: u64) {
+        let mut refreshes = self.inner.refreshes.subscribe();
+        // The sender lives in `self`.
+        let _ = refreshes.wait_for(|count| *count >= n).await;
     }
 
     /// The slug host of `slug`: the name that its proof names.
@@ -560,25 +570,8 @@ impl Hostnames {
             })
         };
         let Ok(names) = names else { return Ok(()) };
-        for name in names {
-            self.refresh(&name).await;
-        }
+        self.refresh_all(&names).await;
         Ok(())
-    }
-
-    /// The names that the TLS service must hold at the start (ACME mode): each `verified` name of an org with a TLS
-    /// name.
-    ///
-    /// # Errors
-    /// A failure of the store.
-    pub async fn wanted_tls_names(store: &Store) -> Result<Vec<String>, StoreError> {
-        let orgs: HashMap<String, OrgRow> = store.orgs().await?.into_iter().map(|org| (org.id.clone(), org)).collect();
-        let rows = store.hostnames().await?;
-        Ok(rows
-            .into_iter()
-            .filter(|row| row.state == NameState::Verified && orgs.get(&row.org).is_some_and(has_name))
-            .map(|row| row.name)
-            .collect())
     }
 
     /// One run of the checks again (9-3 ruling 11): each row whose time came is proved again, `ROWS_AT_ONCE` at a
@@ -704,54 +697,75 @@ impl Hostnames {
 
     /// After a committed change of `name`: the table of the front, then its TLS name (ACME mode), from the store.
     async fn refresh(&self, name: &str) {
-        let _one = self.inner.refresh.lock().await;
-        if let Err(error) = self.reload_table_locked().await {
-            tracing::error!(error = %error, "the store cannot read the host names; the table of the front did not change");
+        self.refresh_all(&[name.to_owned()]).await;
+    }
+
+    /// [`Hostnames::refresh`] for each name of `names`, with one read of each list of the store.
+    async fn refresh_all(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
         }
+        #[cfg(feature = "test-support")]
+        self.inner.refreshes.send_modify(|count| *count += 1);
+        let _one = self.inner.refresh.lock().await;
+        let (orgs, hostnames) = match self.reload_table_locked().await {
+            Ok(lists) => lists,
+            Err(error) => {
+                tracing::error!(error = %error, "the store cannot read the host names; the table of the front and their TLS names did not change");
+                return;
+            }
+        };
         let Some(tls) = self.inner.tls.as_ref().filter(|tls| tls.is_acme()) else { return };
-        // The rule of the start (fix round 2 F4): a name that the router still wants for another reason (for example the
-        // MX host) is not released.
-        let names = match router_names(&self.inner.settings, &self.inner.store).await {
-            Ok(names) => names,
+        let mail_domains = match self.inner.store.mail_domains().await {
+            Ok(rows) => rows,
             Err(error) => {
                 tracing::error!(error = %error, "the store cannot read the names of the router; the TLS name did not change");
                 return;
             }
         };
-        let wanted = names.wanted.contains(name);
-        let done = if wanted {
-            tls.request(name).await
-        } else if names.releases(name) {
-            tls.release(name).await
-        } else {
-            Ok(())
-        };
-        if let Err(error) = done {
-            tracing::error!(name, wanted, code = error.code(), "the TLS name of a host name did not change");
+        // The rule of the start (fix round 2 F4): a name that the router still wants for another reason (for example the
+        // MX host) is not released.
+        let router = router_names(&self.inner.settings, &NameLists { orgs, hostnames, mail_domains });
+        for name in names {
+            let wanted = router.wanted.contains(name);
+            let done = if wanted {
+                tls.request(name).await
+            } else if router.releases(name) {
+                tls.release(name).await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = done {
+                tracing::error!(name, wanted, code = error.code(), "the TLS name of a host name did not change");
+            }
         }
     }
 
     async fn reload_table(&self) -> Result<(), StoreError> {
         let _one = self.inner.refresh.lock().await;
-        self.reload_table_locked().await
+        self.reload_table_locked().await.map(drop)
     }
 
-    /// Reads the table of the front from the store; the caller holds the lock of the refresh.
-    async fn reload_table_locked(&self) -> Result<(), StoreError> {
-        let orgs: HashMap<String, OrgRow> = self.inner.store.orgs().await?.into_iter().map(|org| (org.id.clone(), org)).collect();
-        let map = self
-            .inner
-            .store
-            .hostnames()
-            .await?
-            .into_iter()
+    /// Reads the table of the front from the store, and gives the lists that it read; the caller holds the lock of the
+    /// refresh.
+    async fn reload_table_locked(&self) -> Result<(HashMap<String, OrgRow>, Vec<NameRow>), StoreError> {
+        let orgs = orgs_by_id(&self.inner.store).await?;
+        let rows = self.inner.store.hostnames().await?;
+        let map = rows
+            .iter()
             .filter(|row| row.state == NameState::Verified)
             .filter_map(|row| {
                 let org = orgs.get(&row.org)?;
-                Some((row.name, HostEntry { slug: org.slug.clone(), named: has_name(org) }))
+                Some((row.name.clone(), HostEntry { slug: org.slug.clone(), named: has_name(org) }))
             })
             .collect();
         self.inner.table.replace(map);
-        Ok(())
+        Ok((orgs, rows))
     }
+}
+
+/// The names that the TLS service must hold for the custom host names `rows` (ACME mode): each `verified` name of an
+/// org of `orgs` with a TLS name.
+pub(crate) fn tls_names<'a>(orgs: &'a HashMap<String, OrgRow>, rows: &'a [NameRow]) -> impl Iterator<Item = String> + 'a {
+    rows.iter().filter(|row| row.state == NameState::Verified && orgs.get(&row.org).is_some_and(has_name)).map(|row| row.name.clone())
 }

@@ -1619,6 +1619,37 @@ async fn c2_twin_plan_now_opens_with_the_new_build() {
     assert_eq!(opens[1].1.prebuilt, old_prebuilt.parent().unwrap().join(row.build_key.unwrap()));
 }
 
+/// A retry of the restores after a revert that put the old plan back does not say that the plan changed after the move
+/// began: nothing changed it. The twin, with that line, is `r1_a_plan_change_during_a_reverted_move_stays`.
+#[tokio::test]
+async fn c2b_a_retried_restore_of_a_plan_move_says_nothing_of_a_later_plan() {
+    ferrobase_testlog::keep_call_sites_open();
+    let capture = Capturing::start();
+    let world = World::start("cap = 3\n", "").await;
+    built_and_open(&world, "a").await;
+    let refusal = ("files.maxUploadMb".to_string(), "50".to_string(), (500, "open_failed".to_string()));
+    let s0 = world.shard(0).await;
+    s0.fake.state().refuse_set = Some(refusal.clone());
+    s0.fake.state().refuse_open.insert("a".to_string(), (500, "open_failed".to_string()));
+    world.template().refuse_set = Some(refusal);
+    for _ in 0..2 {
+        world.template().refuse_next_open.push_back((500, "open_failed".to_string()));
+    }
+    let admin =
+        Admin::start(world.store.clone(), &world.settings, Arc::new(world.lifecycle.clone()), Arc::clone(&world.timer)).await.unwrap();
+    let answer = admin.run(AdminOp::OrgPlan { slug: "a".into(), plan: "bigger".into(), now: true }).await;
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(world.operations("a").await, [op("move", "restoring", false)], "the reopen failed too");
+    assert_eq!(world.store.org_by_slug("a").await.unwrap().unwrap().plan, "shared", "the old plan is back");
+
+    world.template().refuse_next_open.clear();
+    let retry = Admin::start(world.store.clone(), &world.settings, Arc::new(world.ops.clone()), Arc::clone(&world.timer)).await.unwrap();
+    assert_eq!(guarded(retry.retry_restores()).await, ["a"]);
+    assert_eq!(world.operations("a").await, [op("move", "reverted", true)]);
+    let later = capture.all().into_iter().filter(|event| event.message.contains("changed after the move began")).count();
+    assert_eq!(later, 0);
+}
+
 /// The open in `world` of an org `slug` of the plan `shared` with a request in flight, and the move of it with
 /// `Target::Placement` on its own task, which waits for that request (the drain of a move). Gives the request and the
 /// move after the snapshot came.
