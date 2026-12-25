@@ -120,6 +120,8 @@ pub const TOTAL_SQL_FUNCTIONS: &[&str] = &[
     "current_date",      // No argument: the clock.
     "current_time",      // No argument: the clock.
     "current_timestamp", // No argument: the clock.
+    // With `localtime`, the date functions raise only when the C `localtime_r` fails. SQLite gives it a time from 1970
+    // to 2038 also for a value of another year (`toLocaltime`), so no value of a row makes it fail.
     "date",              // A bad time value gives NULL; the result is short.
     "datetime",          // As `date`.
     "dense_rank",        // A position in the window.
@@ -1614,10 +1616,11 @@ mod tests {
     /// Why `upper` and `trim` are not total: their own buffers can pass the length limit of a read.
     #[test]
     fn upper_and_trim_raise_at_the_length_limit() {
-        const CAP: usize = 64 * 1024;
+        // The length limit of a read is the store limit also for a small call.
+        const LIMIT: usize = crate::connection::MAX_STORED_VALUE_BYTES;
         let conn = crate::connection::open_in_memory().unwrap();
-        let _limits = crate::user_read::ReadLimits::install(&conn, CAP).unwrap();
-        let long = "x".repeat(CAP);
+        let _limits = crate::user_read::ReadLimits::install(&conn, 64 * 1024).unwrap();
+        let long = "x".repeat(LIMIT);
         for text in ["SELECT length(upper(?1))", "SELECT length(lower(?1))", "SELECT length(trim('x', ?1))"] {
             let outcome: rusqlite::Result<i64> = conn.query_row(text, [&long], |row| row.get(0));
             assert!(outcome.is_err(), "{text}: {outcome:?}");

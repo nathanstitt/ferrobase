@@ -370,37 +370,66 @@ fn a_read_builds_no_value_above_the_store_limit() {
 /// rests on that. When this test fails after a new SQLite, the barrier of `read_fragment` holds no more.
 #[test]
 fn the_barrier_is_still_a_barrier_on_the_bundled_sqlite() {
-    let conn = ferrobase_data::connection::open_in_memory().unwrap();
-    let version: String = conn.query_row("SELECT sqlite_version()", [], |row| row.get(0)).unwrap();
-    conn.execute_batch(
-        r#"CREATE TABLE "lines" ("id" TEXT PRIMARY KEY NOT NULL, "company" TEXT, "account" TEXT, "date" TEXT, "debit" INTEGER) STRICT;
-           CREATE INDEX "ix_amount" ON "lines" ("account", "date", "debit");
-           INSERT INTO "lines" VALUES ('v', 'c1', 'a1', '2025-03-04', 1), ('h', 'c2', 'a1', '2025-03-05', 424242);"#,
-    )
-    .unwrap();
-    let fragment = |seek: &str, barrier: &str| {
-        format!(
-            r#"(SELECT r."account" AS account, r."date" AS date, r."debit" AS debit FROM main."lines" AS r
-                WHERE (+r."company" COLLATE BINARY IN (?1)){seek}{barrier})"#
-        )
-    };
-    let count = |fragment: &str| {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path(), Rule::OneField, INDEXES[2], Row::Hidden);
+    let version: String = db.with_writer(|conn| conn.query_row("SELECT sqlite_version()", [], |row| row.get(0))).unwrap().unwrap();
+    // The fragment as the read layer makes it for a text that can raise.
+    let made = |seek: Option<&Expr>| db.barred_fragment_for_tests(&reader(), &name("lines"), seek).unwrap();
+    let barrier = " LIMIT -1)";
+    let count = |fragment: &str, values: &[SqlValue]| {
         let sql = format!("SELECT count(*) FROM {fragment} AS t WHERE t.account = 'a1' AND t.date >= '2025-03-01' AND {BAD} = 1");
-        conn.query_row(&sql, ["c1"], |row| row.get::<_, i64>(0))
+        let values = values.to_vec();
+        db.with_writer(move |conn| conn.query_row(&sql, rusqlite::params_from_iter(values), |row| row.get::<_, i64>(0))).unwrap()
     };
-    let open = count(&fragment("", ""));
-    assert!(open.is_err(), "SQLite {version} no longer runs an outer term before the rule: {open:?}");
-    let barred = count(&fragment("", " LIMIT -1"));
-    assert!(matches!(barred, Ok(1)), "SQLite {version} pushes an outer term into a LIMIT subquery: {barred:?}");
-    let plan = |sql: &str| -> Vec<String> {
-        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        statement.query_map(["c1"], |row| row.get(3)).unwrap().map(Result::unwrap).collect()
+    let (barred, values) = made(None);
+    let open = barred.strip_suffix(barrier).map(|text| format!("{text})"));
+    let open = open.unwrap_or_else(|| panic!("the fragment has no barrier: {barred}"));
+    let answer = count(&open, &values);
+    assert!(answer.is_err(), "SQLite {version} no longer runs an outer term before the rule: {answer:?}");
+    let answer = count(&barred, &values);
+    assert!(matches!(answer, Ok(8)), "SQLite {version} pushes an outer term into a LIMIT subquery: {answer:?}");
+    let plan = |fragment: &str, values: Vec<SqlValue>| -> Vec<String> {
+        let sql = format!("EXPLAIN QUERY PLAN SELECT count(*) FROM {fragment} AS t WHERE abs(t.debit) > 0");
+        db.with_writer(move |conn| {
+            let mut statement = conn.prepare(&sql).unwrap();
+            statement.query_map(rusqlite::params_from_iter(values), |row| row.get(3)).unwrap().map(Result::unwrap).collect()
+        })
+        .unwrap()
     };
-    let lines = plan(&format!("SELECT count(*) FROM {} AS t WHERE abs(t.debit) > 0", fragment("", " LIMIT -1")));
+    let lines = plan(&barred, values);
     assert!(lines.iter().any(|line| line == "CO-ROUTINE t"), "SQLite {version} flattens a LIMIT subquery: {lines:?}");
-    let seek = r#" AND (r."account" = 'a1')"#;
-    let lines = plan(&format!("SELECT count(*) FROM {} AS t WHERE abs(t.debit) > 0", fragment(seek, " LIMIT -1")));
+    let seek: Expr = serde_json::from_str(r#"{"account":{"_eq":"a1"}}"#).unwrap();
+    let (sought, values) = made(Some(&seek));
+    assert!(sought.ends_with(barrier), "the fragment with a seek has no barrier: {sought}");
+    let lines = plan(&sought, values);
     assert!(lines.iter().any(|line| line.starts_with("SEARCH r USING")), "SQLite {version}: no index for a seek: {lines:?}");
+}
+
+/// The filter of `read.table` runs inside the barrier: a text of it that is longer than a quiet bound value is refused.
+#[test]
+fn a_long_literal_of_a_seek_is_refused() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path(), Rule::OneField, INDEXES[0], Row::Absent);
+    let bound = 64 * 1024;
+    let read_with = |filter: serde_json::Value| {
+        let seek: Expr = serde_json::from_value(filter).unwrap();
+        read(&db, &pieces("SELECT count(*) AS n FROM §R§ AS t", &Piece::TableWhere(name("lines"), seek)), &[])
+    };
+    for length in [bound, bound + 1] {
+        let long = "x".repeat(length);
+        for filter in [
+            serde_json::json!({"account": {"_eq": long}}),
+            serde_json::json!({"account": {"_in": ["a1", long]}}),
+            serde_json::json!({"_or": [{"_not": {"date": {"_gte": long}}}, {"account": {"_eq": "a1"}}]}),
+        ] {
+            let answer = read_with(filter);
+            if length == bound {
+                assert!(answer.is_ok(), "{answer:?}");
+            } else {
+                assert!(answer.as_ref().is_err_and(|error| error.contains("longer than 65536 bytes")), "{answer:?}");
+            }
+        }
+    }
 }
 
 /// The read paths with no SQL text of the caller: the filter language, the sort, the expansion, the aggregate and a

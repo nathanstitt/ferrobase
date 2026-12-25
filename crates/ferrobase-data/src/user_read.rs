@@ -89,7 +89,7 @@ use crate::{
     },
     read_fragment::{ReadScope, fragment, fragment_where},
     read_scan::{ScanRefusal, TableNames, name_check, names_raising_function, scan_pieces},
-    scalar::User,
+    scalar::{Scalar, User},
     schema::{Collection, Schema},
     session::{DbError, Limit},
 };
@@ -220,10 +220,29 @@ fn raises(piece: &Piece, values: &[SqlValue]) -> bool {
     }
 }
 
+/// True when a text literal of `filter` is longer than [`MAX_QUIET_VALUE_BYTES`].
+fn holds_long_text(filter: &Expr) -> bool {
+    let long = |value: &Scalar| matches!(value, Scalar::Text(text) if text.len() > MAX_QUIET_VALUE_BYTES);
+    match filter {
+        Expr::Value(value) => long(value),
+        Expr::In(of, values) => holds_long_text(of) || values.iter().any(long),
+        Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+            holds_long_text(a) || holds_long_text(b)
+        }
+        Expr::Not(a) | Expr::IsNull(a) => holds_long_text(a),
+        Expr::And(items) | Expr::Or(items) => items.iter().any(holds_long_text),
+        Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Masked { .. } => false,
+    }
+}
+
 /// Checks the filter of `read.table`, which runs inside the barrier: fields of the collection (no `json` field), no
-/// user value, and no field with a field read rule (the number of rows would tell its hidden value).
+/// user value, no field with a field read rule (the number of rows would tell its hidden value), and no long text (it
+/// is a value of the statement inside the barrier, with the bound of [`MAX_QUIET_VALUE_BYTES`]).
 fn check_seek(collection: &Collection, seek: &Expr) -> Result<(), String> {
     seek.check(&collection.fields, false).map_err(|error| format!("is not valid: {error}"))?;
+    if holds_long_text(seek) {
+        return Err(format!("holds a text that is longer than {MAX_QUIET_VALUE_BYTES} bytes"));
+    }
     match seek.row_fields().into_iter().find(|name| collection.fields.get(*name).is_some_and(|field| field.read.is_some())) {
         Some(name) => Err(format!("names the field \"{name}\", which has a read rule")),
         None => Ok(()),

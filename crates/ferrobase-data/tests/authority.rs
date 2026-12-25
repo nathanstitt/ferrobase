@@ -748,6 +748,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::begin_user_read", Bound::User),
     ("database::Database::fragment_for_tests", Bound::User),
     ("database::Database::fragments_for_tests", Bound::User),
+    ("database::Database::barred_fragment_for_tests", Bound::User),
     ("database::Database::fragment_rows_for_tests", Bound::User),
     ("database::Database::read_once_for_tests", Bound::User),
     ("database::Database::read_capped_for_tests", Bound::User),

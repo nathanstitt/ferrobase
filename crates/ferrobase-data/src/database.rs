@@ -7882,6 +7882,32 @@ impl Database {
         .map_err(|error| DbError::from(&error))
     }
 
+    /// The fragment of `collection` for `user` in a statement whose text can raise, with the filter `seek` of
+    /// `read.table`: its text and its values.
+    ///
+    /// # Errors
+    ///
+    /// As `fragment`, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn barred_fragment_for_tests(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        seek: Option<&Expr>,
+    ) -> Result<(String, Vec<SqlValue>), DbError> {
+        let schema = self.schema();
+        self.with_reader(|conn| {
+            let mut scope = crate::read_fragment::ReadScope::new(user.clone());
+            scope.next_statement(true);
+            let made = match seek {
+                Some(seek) => crate::read_fragment::fragment_where(conn, &schema, collection, seek, &mut scope)?,
+                None => crate::read_fragment::fragment(conn, &schema, collection, &mut scope)?,
+            };
+            Ok((made.sql, scope.values().to_vec()))
+        })
+        .map_err(|error| DbError::from(&error))
+    }
+
     /// The rows of `SELECT * FROM <fragment>` for `user`, in one read (one reader, one `BEGIN`): each column as the JSON
     /// value of `db.sql` (a hidden field is null).
     ///
