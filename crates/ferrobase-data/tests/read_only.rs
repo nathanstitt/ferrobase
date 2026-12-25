@@ -87,7 +87,7 @@ fn write_each(db: &Database, tag: &str) -> Vec<(&'static str, String)> {
         ("system", code(db.system_write(insert(&format!("{tag}-s")), |_| Ok(())), write_code)),
         ("kv", code(db.kv(kv_set(tag), None), |e| e.code.to_string())),
         ("enqueue", code(db.enqueue_job(&origin(), job, None), |e| e.code.to_string())),
-        ("jobs", code(db.claim_job(), write_code)),
+        ("jobs", code(db.claim_job("[]"), write_code)),
         ("code", code(db.code_issue("demo", &format!("{tag}-code"), "p", "s", [7; 32], i64::MAX, None, None), |e| e.code.to_string())),
         ("cron", code(db.cron_sync("demo", Vec::new()), |e| e.code.to_string())),
         ("sql", code(db.sql(origin(), "UPDATE demo_notes SET title = 'raw'", &[]), |e| e.code.to_string())),

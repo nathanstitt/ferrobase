@@ -1278,3 +1278,99 @@ async fn the_runner_waits_for_after() {
     server.pool.open_for_tests("a");
     server.idle().await;
 }
+
+/// The job `slow` waits at the gate of its payload, with a cap of one run; `other` has no cap.
+const CAPPED: &str = "jobs.define('slow', async ({ payload }) => { await __test.wait(payload.gate); await db.create('notes/results', { name: payload.gate }) }, { concurrency: 1 })
+jobs.define('other', async ({ payload }) => { await __test.wait(payload.gate); await db.create('notes/results', { name: payload.gate }) })
+";
+
+impl Server {
+    /// The states of the rows with these ids, in the order of `ids`; `gone` for a deleted row.
+    fn states(&self, ids: &[&String]) -> Vec<String> {
+        let rows = self.job_rows();
+        ids.iter().map(|id| rows.iter().find(|row| row.id == **id).map_or_else(|| "gone".to_string(), |row| row.state.clone())).collect()
+    }
+}
+
+/// The cap is per name: each run of `slow` waits for the one before it, and `other`, due after all of them, runs beside
+/// the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_name_runs_at_most_its_concurrency_at_once() {
+    let server = server_with_jobs(SCHEMA, CAPPED);
+    // Each job is due 1 ms after the one before it, so the order of the claims is fixed.
+    let a = server.enqueue("slow", "{\"gate\":\"a\"}");
+    let b = server.enqueue_after("slow", "{\"gate\":\"b\"}", 1);
+    let c = server.enqueue_after("slow", "{\"gate\":\"c\"}", 2);
+    let other = server.enqueue_after("other", "{\"gate\":\"o\"}", 3);
+    server.advance(ms(3));
+    let ids = [&a, &b, &c, &other];
+    seen(&server.pool, "wait:a");
+    seen(&server.pool, "wait:o");
+    assert_eq!(server.states(&ids), ["running", "waiting", "waiting", "running"]);
+    server.pool.open_for_tests("a");
+    seen(&server.pool, "wait:b");
+    assert_eq!(server.states(&ids), ["gone", "running", "waiting", "running"]);
+    server.pool.open_for_tests("b");
+    seen(&server.pool, "wait:c");
+    assert_eq!(server.states(&ids), ["gone", "gone", "running", "running"]);
+    server.pool.open_for_tests("c");
+    server.pool.open_for_tests("o");
+    server.idle().await;
+    assert_eq!(server.runs(), 4);
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}
+
+/// With the cap full and another row of the name due, the runner waits for the end of the run: it claims no more. The
+/// rows are there before the runner starts, so no wake of an enqueue comes. Mutation: the wait takes the next run time
+/// of each name (`next_job_at`) → the time is past, and the runner claims again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_name_does_not_make_the_runner_spin() {
+    let enqueue_two = |db: &Database| {
+        for gate in ["a", "b"] {
+            let job = NewJob {
+                package: "notes".to_string(),
+                name: "slow".to_string(),
+                payload: format!("{{\"gate\":\"{gate}\"}}"),
+                key: None,
+                delay_ms: 0,
+            };
+            db.enqueue_job(&Origin::new("jobs-test".to_string(), None), job, None).unwrap();
+        }
+    };
+    let server = server_before(SCHEMA, CAPPED, settings(), |job_settings| job_settings, enqueue_two);
+    tokio::time::timeout(HANG_GUARD, server.jobs.rests_for_tests(1)).await.expect("the runner did not wait");
+    let claims = server.jobs.claims_for_tests();
+    assert_eq!(claims, 2, "one claim got a job, and one found no free job");
+    // A claim is a command of the writer. A runner that spins sends many while these commands pass the same queue.
+    for _ in 0..500 {
+        server.db.with_writer(|_| {}).unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(server.jobs.claims_for_tests(), claims);
+    assert_eq!(server.job_rows().iter().filter(|row| row.state == "waiting").count(), 1, "{:?}", server.job_rows());
+    server.pool.open_for_tests("a");
+    server.pool.open_for_tests("b");
+    server.idle().await;
+    assert_eq!(server.runs(), 2);
+}
+
+/// `concurrency` is a whole number from 1 to 1,000; each other value refuses the load.
+#[test]
+fn a_bad_concurrency_refuses_the_load() {
+    let load = |value: &str| {
+        let code = format!("{PRELUDE}jobs.define('slow', () => {{}}, {{ concurrency: {value} }})\n");
+        Pool::start_with_timer(bundle(&code), Arc::new(schema()), settings(), TestTimer::held()).map(drop)
+    };
+    for value in ["0", "1.5", "1001", "'2'", "null"] {
+        let error = match load(value) {
+            Ok(()) => panic!("the load with concurrency {value} did not fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("jobs.define: the concurrency of the job `slow` must be a whole number from 1 to 1000"), "{value}: {error}");
+    }
+    for value in ["1", "1000", "undefined"] {
+        if let Err(error) = load(value) {
+            panic!("the load with concurrency {value} failed: {error}");
+        }
+    }
+}

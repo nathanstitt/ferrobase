@@ -580,7 +580,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::end_job", Bound::NoRows),
     ("database::Database::recover_jobs", Bound::NoRows),
     ("database::Database::next_job_at", Bound::NoRows),
+    ("database::Database::next_job_at_free", Bound::NoRows),
     ("database::Database::failed_jobs", Bound::NoRows),
+    ("database::Database::refuse_job_ends_for_tests", Bound::NoRows),
     ("database::Database::clock", Bound::NoRows),
     ("database::Database::row_limits", Bound::NoRows),
     // It sets the owner role of the writer's SQL function (plan mail-1b, ruling R19); it reads no row.

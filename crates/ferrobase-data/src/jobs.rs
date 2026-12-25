@@ -172,8 +172,8 @@ pub enum JobEnd {
 /// A command of the job runner on the writer (`WriterCommand::Jobs`).
 #[derive(Debug)]
 pub(crate) enum JobCommand {
-    /// The claim of the next due job.
-    Claim,
+    /// The claim of the next due job whose full name is not in `full`, a JSON array of `package NUL name` texts.
+    Claim { full: String },
     /// The end of the run of the job `id`.
     End { id: String, end: JobEnd },
     /// The recovery after a stop: each `running` row, with true when its attempts are at its limit.
@@ -189,9 +189,11 @@ pub(crate) enum JobAnswer {
     Recovered(usize),
 }
 
-/// The claim of spec 11.3, a constant: the due waiting job with the lowest `run_at`, then id.
+/// The claim of spec 11.3, a constant: the due waiting job with the lowest `run_at`, then id, whose
+/// full name is not in the JSON array `?2`.
 const CLAIM: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
-     WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
+     WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?1 \
+         AND (package || char(0) || name) NOT IN (SELECT value FROM json_each(?2)) ORDER BY run_at, id LIMIT 1) \
      RETURNING id, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user";
 
 /// The mark of a claimed row: its three columns, all set or none (the table's `CHECK`).
@@ -213,9 +215,9 @@ const STOPPED: &str = "server_stopped: the server stopped during the attempt";
 pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> Result<JobAnswer, WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     let answer = match command {
-        JobCommand::Claim => {
+        JobCommand::Claim { full } => {
             let claimed = tx
-                .query_row(CLAIM, [now_ms], |row| {
+                .query_row(CLAIM, params![now_ms, full], |row| {
                     Ok(ClaimedJob {
                         id: row.get(0)?,
                         package: row.get(1)?,
@@ -346,6 +348,16 @@ pub(crate) fn failed_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, St
 /// The `run_at` of the next waiting job.
 pub(crate) fn next_run_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
     conn.query_row("SELECT min(run_at) FROM _jobs WHERE state = 'waiting'", [], |row| row.get(0))
+}
+
+/// The `run_at` of the next waiting job whose full name is not in `full_json` (as [`CLAIM`] skips them).
+pub(crate) fn next_run_at_free(conn: &Connection, full_json: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT min(run_at) FROM _jobs WHERE state = 'waiting' \
+         AND (package || char(0) || name) NOT IN (SELECT value FROM json_each(?1))",
+        [full_json],
+        |row| row.get(0),
+    )
 }
 
 /// Deletes each `failed` or `replaced` row (a final state) whose last change is before `before_ms` (the trim; spec

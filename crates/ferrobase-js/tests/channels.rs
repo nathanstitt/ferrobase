@@ -548,6 +548,7 @@ fn raw(kind: RegistrationKind, path: &str, operation: Option<&str>, payload: Opt
         spec: None,
         payload: payload.map(str::to_string),
         attempts: None,
+        concurrency: None,
         method: None,
         path: (kind != RegistrationKind::Job).then(|| path.to_string()),
         public: None,

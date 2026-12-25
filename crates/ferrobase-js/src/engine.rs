@@ -1729,6 +1729,7 @@ mod table_key_tests {
             spec: None,
             payload: None,
             attempts: None,
+            concurrency: None,
             method: Some("GET".to_string()),
             path: Some("/a".to_string()),
             public: Some(1.0),

@@ -87,7 +87,7 @@ fn two_packages_keep_their_waiting_jobs_apart() {
 fn a_claim_gives_the_package() {
     let fx = open();
     fx.db.enqueue_job(&origin("a"), job("crm", "digest", None), None).unwrap();
-    let claimed = fx.db.claim_job().unwrap().expect("a due job");
+    let claimed = fx.db.claim_job("[]").unwrap().expect("a due job");
     assert_eq!((claimed.package.as_str(), claimed.name.as_str()), ("crm", "digest"));
 }
 
@@ -98,7 +98,7 @@ fn a_waiting_job_of_another_package_is_no_twin() {
     let retry = || ferrobase_data::JobEnd::Retry { run_at_ms: 1, error: "again".into() };
     let fx = open();
     let crm = fx.db.enqueue_job(&origin("a"), job("crm", "digest", Some("k")), None).unwrap();
-    assert_eq!(fx.db.claim_job().unwrap().expect("due").id, crm);
+    assert_eq!(fx.db.claim_job("[]").unwrap().expect("due").id, crm);
     fx.db.enqueue_job(&origin("b"), job("notes", "digest", Some("k")), None).unwrap();
     assert_eq!(fx.db.end_job(&crm, retry()).unwrap(), None, "no twin of the same package");
     let states: Vec<(String, String)> = rows(&fx).into_iter().map(|(package, _, state)| (package, state)).collect();
@@ -106,7 +106,7 @@ fn a_waiting_job_of_another_package_is_no_twin() {
 
     let fx = open();
     let crm = fx.db.enqueue_job(&origin("a"), job("crm", "digest", Some("k")), None).unwrap();
-    fx.db.claim_job().unwrap().expect("due");
+    fx.db.claim_job("[]").unwrap().expect("due");
     let twin = fx.db.enqueue_job(&origin("b"), job("crm", "digest", Some("k")), None).unwrap();
     assert_eq!(fx.db.end_job(&crm, retry()).unwrap(), Some(twin));
 }

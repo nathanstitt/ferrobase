@@ -1585,6 +1585,7 @@ impl State {
         let path = text("path", MAX_ROUTE_PATH_BYTES)?;
         let scope = text("scope", MAX_FIELD_NAME_BYTES)?;
         let attempts: Option<f64> = record.get::<_, Value>("attempts")?.as_number();
+        let concurrency: Option<f64> = record.get::<_, Value>("concurrency")?.as_number();
         let public: Option<f64> = record.get::<_, Value>("public")?.as_number();
         let stream: Option<f64> = record.get::<_, Value>("stream")?.as_number();
         let function = record.get::<_, Value>("function")?.as_bool().unwrap_or(false);
@@ -1600,6 +1601,7 @@ impl State {
             spec,
             payload,
             attempts,
+            concurrency,
             method,
             path,
             public,

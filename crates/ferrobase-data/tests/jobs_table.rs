@@ -294,3 +294,18 @@ fn a_closure_that_writes_a_job_row_wakes_the_runner_and_a_read_does_not() {
     assert!(wake.has_changed().unwrap(), "a closure that added a due job did not wake the runner");
     assert_eq!(*wake.borrow_and_update(), start + 1);
 }
+
+/// The claim skips each full name `package NUL name`: with `app/x` full, the younger `app/y` runs.
+#[test]
+fn the_claim_skips_a_full_name() {
+    let fx = open();
+    let x = fx.db.enqueue_job(&origin("a"), job("x", None, 0), None).unwrap();
+    // Due later than `x` by its id and its time: the claim takes `x` first when nothing is full.
+    let y = fx.db.enqueue_job(&origin("b"), job("y", None, 0), None).unwrap();
+    let older = x.clone();
+    fx.db.with_writer(move |conn| conn.execute("UPDATE _jobs SET run_at = run_at - 1 WHERE id = ?1", [older]).unwrap()).unwrap();
+    let full = r#"["app\u0000x"]"#;
+    assert_eq!(fx.db.claim_job(full).unwrap().expect("a free due job").id, y);
+    assert_eq!(fx.db.claim_job(full).unwrap(), None, "the other due job has a full name");
+    assert_eq!(fx.db.claim_job("[]").unwrap().expect("no name is full").id, x);
+}

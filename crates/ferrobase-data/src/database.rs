@@ -7635,13 +7635,14 @@ impl Database {
 
     /// Claims the next due job (spec 11.3): the waiting job with the lowest `run_at` (then id) whose `run_at` is at or
     /// before the writer's time becomes `running`, and its `attempts` goes up by one. `None` when no job is due. The
-    /// writer is single, so one claim gives a job to one run.
+    /// writer is single, so one claim gives a job to one run. A job whose full name is in `full_json` (a JSON array of
+    /// `package NUL name` texts: the names at their `concurrency`) is skipped.
     ///
     /// # Errors
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
-    pub fn claim_job(&self) -> Result<Option<crate::jobs::ClaimedJob>, WriteError> {
-        match self.job_command(crate::jobs::JobCommand::Claim)? {
+    pub fn claim_job(&self, full_json: &str) -> Result<Option<crate::jobs::ClaimedJob>, WriteError> {
+        match self.job_command(crate::jobs::JobCommand::Claim { full: full_json.to_string() })? {
             crate::jobs::JobAnswer::Claimed(claimed) => Ok(claimed),
             other => Err(write_storage(format!("the claim of a job got the answer {other:?}"))),
         }
@@ -7706,6 +7707,15 @@ impl Database {
     /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
     pub fn next_job_at(&self) -> Result<Option<i64>, QueryError> {
         self.with_reader(|conn| crate::jobs::next_run_at(conn).map_err(storage))
+    }
+
+    /// As [`Database::next_job_at`], without the jobs whose full name is in `full_json` (as [`Database::claim_job`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::next_job_at`].
+    pub fn next_job_at_free(&self, full_json: &str) -> Result<Option<i64>, QueryError> {
+        self.with_reader(|conn| crate::jobs::next_run_at_free(conn, full_json).map_err(storage))
     }
 
     /// Sends one command of the job runner to the writer and waits for its answer.

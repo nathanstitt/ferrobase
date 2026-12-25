@@ -262,7 +262,7 @@ function putText(record, key, value, limit) {
 }
 
 // `connect` is the `onConnect` of a listener (undefined for each other kind); the table entry keeps it beside `run`.
-function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope, connect) {
+function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope, connect, concurrency) {
     const record = {
         __proto__: null,
         kind,
@@ -278,6 +278,7 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
         stream: isStream === undefined ? null : isStream,
         scope: null,
         attempts,
+        concurrency: concurrency === undefined ? null : concurrency,
         function: typeof run === 'function',
         position: callerPosition(),
         tooLong: null,
@@ -334,6 +335,14 @@ function attemptsOf(options) {
     const attempts = options.attempts
     if (attempts === undefined) return null
     return typeof attempts === 'number' ? attempts : NaN
+}
+
+/** The `concurrency` option as Rust reads it, as `attemptsOf`. */
+function concurrencyOf(options) {
+    if (options === null || typeof options !== 'object') return null
+    const concurrency = options.concurrency
+    if (concurrency === undefined) return null
+    return typeof concurrency === 'number' ? concurrency : NaN
 }
 
 /** The text of a log argument. A log call must never change a result, so each failure gives a fixed text. */
@@ -469,7 +478,11 @@ function hooksOf(P) {
 function jobsOf(P) {
     return ObjectFreeze({
         define(name, run, options) {
-            register(P, 'job', 'jobs.define', null, null, name, attemptsOf(options), run)
+            register(
+                P, 'job', 'jobs.define', null, null, name, attemptsOf(options), run,
+                null, null, null, null, null, undefined, undefined, null, undefined,
+                concurrencyOf(options)
+            )
         },
         enqueue: inCallOnly('jobs.enqueue', (name, payload, options) => enqueue(P, name, payload, options)),
     })

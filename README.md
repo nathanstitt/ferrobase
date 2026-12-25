@@ -6071,6 +6071,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 
 - `jobs.enqueue(name, payload, { delay, key, package })` returns the id of the job. In a transaction (a `before` hook, a `beforeCommit` hook, `db.transaction`) the job exists only when the transaction commits. A second enqueue with the same package, name and key, while the first waits, does nothing and returns the id of the first.
 - `package` enqueues a job of another installed package. The job runs as a job of that package: its code, its grants and its attempts. No declaration is needed. An unknown package or job gives `unknown_job`. The server logs `job_enqueued_cross`.
+- `concurrency` caps the runs of one job name at one time (1 to 1,000). A job that hangs then holds only its own places. With no value there is no cap.
 - A job has a run at least one time for one enqueue. A failure, a stop of the server or the end of its thread can make it run again, so a job must be safe to run again. Each write of a run has a write key, so a run that starts again does not repeat a write that committed.
 - When the server cannot store the end of a run, the row stays `running` until the next start, the log gets `job_end_failed`, a fresh seed fails, and `server.jobs.idle()` of a test rejects with `job_end_failed`.
 - A run that fails goes back to waiting after 10 s, then 20 s, 40 s and so on, up to `--job-retry-max-ms`. After the last attempt the job is `failed`, with its error, and stays for `--failed-job-retention-days`.

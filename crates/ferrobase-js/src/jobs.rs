@@ -3,11 +3,13 @@
 //! One runner task takes a job permit (a semaphore of `JobSettings::concurrency`), then a place of the class `Job` on a
 //! shared thread, then claims the next due job on the writer. With a job it spawns the run and loops. With none it
 //! gives the place and the permit back and waits for the first of: the wake of an enqueue (`Database::job_wake`), the
-//! end of a run, and the `run_at` of the next waiting job on the writer's clock. A run is one top-level call on its
+//! end of a run, and the `run_at` of the next waiting job on the writer's clock. A job name at the `concurrency` of its
+//! `jobs.define` is full: the claim and that wait skip its rows. A run is one top-level call on its
 //! place (`Place::run`); its end deletes the row, sets it back to `waiting` at its retry time, or sets it to `failed`.
 //!
 //! The lock order is the one of the pool: the place, then a write runtime (inside the call), then the writer.
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -123,6 +125,9 @@ struct Inner {
     database: Arc<Database>,
     clock: Arc<dyn Clock>,
     settings: JobSettings,
+    /// The claimed runs of each job name, by (package, name), from the claim to after the end of its row
+    /// (`jobs.define` `concurrency`). A name with no run has no entry.
+    per_name: std::sync::Mutex<HashMap<(String, String), u32>>,
     permits: Arc<Semaphore>,
     /// The claims of the runner: counted from before the claim to after the end of the row, so that a `running` row
     /// is always counted (`idle` reads it). A claim that finds no due job is counted too, while it is in flight.
@@ -131,6 +136,10 @@ struct Inner {
     runs: AtomicUsize,
     /// The runs that ended (their row was changed after the run).
     ended: AtomicU64,
+    /// The claims that the runner sent to the writer.
+    claims_made: AtomicU64,
+    /// The times that the runner began to wait for an event, after a claim that found no free due job.
+    rests: AtomicU64,
     /// The claims that failed.
     claims_failed: AtomicU64,
     /// The runs whose end the writer refused.
@@ -200,10 +209,13 @@ impl Jobs {
             on_pools: std::sync::Mutex::new(Vec::new()),
             database,
             settings,
+            per_name: std::sync::Mutex::new(HashMap::new()),
             permits: Arc::new(Semaphore::new(settings.concurrency.max(1))),
             in_claim: AtomicUsize::new(0),
             runs: AtomicUsize::new(0),
             ended: AtomicU64::new(0),
+            claims_made: AtomicU64::new(0),
+            rests: AtomicU64::new(0),
             claims_failed: AtomicU64::new(0),
             unended: std::sync::Mutex::new(UnendedRuns::default()),
             waits_for_after: AtomicU64::new(0),
@@ -304,6 +316,19 @@ impl Jobs {
     #[cfg(feature = "test-support")]
     pub fn ended_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
         self.counted_for_tests(count, |inner| &inner.ended)
+    }
+
+    /// The claims that the runner sent to the writer since it started.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn claims_for_tests(&self) -> u64 {
+        self.inner.claims_made.load(Ordering::SeqCst)
+    }
+
+    /// Resolves when the runner began at least `count` times to wait, after a claim that found no free due job.
+    #[cfg(feature = "test-support")]
+    pub fn rests_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.rests)
     }
 
     /// Resolves when at least `count` claims failed.
@@ -415,6 +440,15 @@ fn attempts_limit(registrations: &Registrations, settings: &JobSettings, package
         .unwrap_or(settings.attempts)
 }
 
+/// The `concurrency` of the `jobs.define` of a job in its package; `None` is no cap.
+fn concurrency_limit(registrations: &Registrations, package: &str, name: &str) -> Option<u32> {
+    PackageName::parse(package)
+        .ok()
+        .and_then(|package| registrations.job_of(&package, name))
+        .and_then(|index| registrations.all.get(index))
+        .and_then(|registration| registration.concurrency)
+}
+
 /// Runs `work` on tokio's blocking pool; the error is its text. A panic of the work is an error too.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     // The work runs in the context of its caller (the span of a run, the subscriber of the runner).
@@ -456,9 +490,13 @@ async fn run_loop(inner: Arc<Inner>) {
             continue;
         }
         let mut claim = Claim::new(&inner);
+        // The claim and the wait after it skip the same names. A run of one of them that ends after this read sends to
+        // `ends`, which is read above, so the wait sees it.
+        let full = inner.full_names();
+        inner.claims_made.fetch_add(1, Ordering::SeqCst);
         let claimed = blocking({
-            let database = inner.database.clone();
-            move || Ok(database.claim_job())
+            let (database, full) = (inner.database.clone(), full.clone());
+            move || Ok(database.claim_job(&full))
         })
         .await;
         // A claim that the writer refuses as busy met a writer that has stopped (the stop of the server): it is no fault
@@ -477,7 +515,7 @@ async fn run_loop(inner: Arc<Inner>) {
         match claimed {
             Ok(Some(job)) => {
                 backoff = None;
-                claim.got_job();
+                claim.got_job(&job.package, &job.name);
                 inner.bump_state();
                 #[cfg(feature = "test-support")]
                 inner.hold_claim().await;
@@ -528,7 +566,7 @@ async fn run_loop(inner: Arc<Inner>) {
         drop((place, permit, claim));
         let next = blocking({
             let database = inner.database.clone();
-            move || database.next_job_at().map_err(|error| error.to_string())
+            move || database.next_job_at_free(&full).map_err(|error| error.to_string())
         })
         .await
         .unwrap_or_else(|error| {
@@ -541,6 +579,8 @@ async fn run_loop(inner: Arc<Inner>) {
                 None => std::future::pending().await,
             }
         };
+        inner.rests.fetch_add(1, Ordering::SeqCst);
+        inner.bump_state();
         tokio::select! {
             woken = wake.changed() => {
                 if woken.is_err() {
@@ -571,25 +611,28 @@ async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
 }
 
 /// A claim of the runner: counted in `Inner::in_claim` from before the claim; its drop counts the end. After `got_job`, it
-/// is counted in `Inner::runs` too; after `on_pool`, in `Inner::on_pools` too, from before the run to after the end of
+/// is counted in `Inner::runs` and for its job name in `Inner::per_name` too; after `on_pool`, in `Inner::on_pools` too, from before the run to after the end of
 /// its row.
 struct Claim {
     inner: Arc<Inner>,
     pool: Option<PoolKey>,
-    run: bool,
+    /// The (package, name) of the job, after `got_job`.
+    run: Option<(String, String)>,
 }
 
 impl Claim {
     fn new(inner: &Arc<Inner>) -> Claim {
         inner.in_claim.fetch_add(1, Ordering::SeqCst);
-        Claim { inner: inner.clone(), pool: None, run: false }
+        Claim { inner: inner.clone(), pool: None, run: None }
     }
 
     /// Counts the claim as a run: the claim got a job.
-    fn got_job(&mut self) {
-        if !self.run {
+    fn got_job(&mut self, package: &str, name: &str) {
+        if self.run.is_none() {
             self.inner.runs.fetch_add(1, Ordering::SeqCst);
-            self.run = true;
+            let job = (package.to_string(), name.to_string());
+            *self.inner.per_name().entry(job.clone()).or_insert(0) += 1;
+            self.run = Some(job);
         }
     }
 
@@ -618,8 +661,17 @@ impl Drop for Claim {
                 }
             }
         }
-        if self.run {
+        if let Some(job) = self.run.take() {
             self.inner.runs.fetch_sub(1, Ordering::SeqCst);
+            if let Entry::Occupied(mut count) = self.inner.per_name().entry(job) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
+            }
+            // After the count of the name: the runner that wakes sees the free name. In the drop, so a run that panics
+            // wakes it too.
+            self.inner.run_ends.send_modify(|value| *value += 1);
         }
         self.inner.in_claim.fetch_sub(1, Ordering::SeqCst);
         self.inner.bump_state();
@@ -642,6 +694,23 @@ impl Inner {
             unended.last.pop_front();
         }
         unended.last.push_back(run);
+    }
+
+    fn per_name(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), u32>> {
+        self.per_name.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The job names at their `concurrency` in the current pool, as the JSON array of `package NUL name` texts that the
+    /// claim skips.
+    fn full_names(&self) -> String {
+        let registrations = self.pool().registrations();
+        let full: Vec<String> = self
+            .per_name()
+            .iter()
+            .filter(|((package, name), runs)| concurrency_limit(&registrations, package, name).is_some_and(|limit| **runs >= limit))
+            .map(|((package, name), _)| format!("{package}\0{name}"))
+            .collect();
+        serde_json::Value::from(full).to_string()
     }
 
     /// The pool of the source now.
@@ -733,7 +802,6 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
         }
     });
     inner.ended.fetch_add(1, Ordering::SeqCst);
-    inner.run_ends.send_modify(|value| *value += 1);
     drop(permit);
     drop(claim);
 }

@@ -753,7 +753,7 @@ declare module 'ferrobase:server' {
 
     /** Jobs: `define` works only while the entry module loads; `enqueue` returns the id of the job. */
     export const jobs: {
-        define<P = unknown>(name: string, run: Run<JobContext<P>>, options?: { readonly attempts?: number }): void
+        define<P = unknown>(name: string, run: Run<JobContext<P>>, options?: { readonly attempts?: number; readonly concurrency?: number }): void
         enqueue(
             name: string,
             payload: unknown,

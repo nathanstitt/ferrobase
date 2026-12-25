@@ -24,6 +24,9 @@ pub const MAX_CRON_SPEC_BYTES: usize = 256;
 /// The largest number of attempts that `jobs.define` accepts.
 pub const MAX_JOB_ATTEMPTS: u32 = 100;
 
+/// The largest `concurrency` that `jobs.define` accepts.
+pub const MAX_JOB_CONCURRENCY: u32 = 1000;
+
 /// The largest number of registrations of one load. A load with more fails with `LoadError::Registration`.
 pub const MAX_REGISTRATIONS: usize = 10_000;
 
@@ -173,6 +176,8 @@ pub struct RawRegistration {
     /// The `attempts` option of a job: `None` when it is not given; NaN when it is not a number, or the options are
     /// not an object.
     pub attempts: Option<f64>,
+    /// The `concurrency` option of a job, as `attempts`.
+    pub concurrency: Option<f64>,
     /// The method of a route as `server_module.js` names it (`GET`); `None` for any other kind.
     pub method: Option<String>,
     /// The path pattern of a route; `None` for any other kind, or when the argument is not a text.
@@ -210,6 +215,8 @@ pub struct Registration {
     pub job: Option<String>,
     /// The `attempts` option of a job, when it is given.
     pub attempts: Option<u32>,
+    /// The `concurrency` option of a job, when it is given: the most runs of this job name at one time.
+    pub concurrency: Option<u32>,
     /// The schedule of a `cron.schedule` call.
     pub cron: Option<CronEntry>,
     /// The route of a `routes.*` call.
@@ -748,6 +755,7 @@ fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>
         operation: None,
         job: None,
         attempts: None,
+        concurrency: None,
         cron: None,
         route: None,
         rpc: None,
@@ -804,6 +812,7 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         operation: None,
         job: None,
         attempts: None,
+        concurrency: None,
         cron: None,
         route: None,
         rpc: None,
@@ -928,9 +937,18 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         }
         checked.attempts = match raw.attempts {
             None => None,
-            Some(attempts) => Some(job_attempts(attempts).ok_or_else(|| {
+            Some(attempts) => Some(whole_from_one(attempts, MAX_JOB_ATTEMPTS).ok_or_else(|| {
                 refuse(
                     format!("{function}: the attempts of the job `{job}` must be a whole number from 1 to {MAX_JOB_ATTEMPTS}"),
+                    &checked.position,
+                )
+            })?),
+        };
+        checked.concurrency = match raw.concurrency {
+            None => None,
+            Some(concurrency) => Some(whole_from_one(concurrency, MAX_JOB_CONCURRENCY).ok_or_else(|| {
+                refuse(
+                    format!("{function}: the concurrency of the job `{job}` must be a whole number from 1 to {MAX_JOB_CONCURRENCY}"),
                     &checked.position,
                 )
             })?),
@@ -1317,7 +1335,7 @@ fn route_flag(flag: Option<f64>, name: &str, function: &str, position: &str) -> 
     }
 }
 
-/// `attempts` as a whole number from 1 to `MAX_JOB_ATTEMPTS`.
-fn job_attempts(attempts: f64) -> Option<u32> {
-    (1..=MAX_JOB_ATTEMPTS).find(|whole| f64::from(*whole) == attempts)
+/// `value` as a whole number from 1 to `max`.
+fn whole_from_one(value: f64, max: u32) -> Option<u32> {
+    (1..=max).find(|whole| f64::from(*whole) == value)
 }
