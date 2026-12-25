@@ -28,8 +28,8 @@ const INSTALL: &str = "install @playwright/test (or flashwright-test) in the app
 /// The stand-in of Playwright. Only builtins of bash, so that the empty `PATH` of the test commands is enough. A trapped
 /// signal ends the `read` with a status above 128, and the loop reads again; the end of stdin ends it with 99. Bash
 /// looks for a trapped signal before the system call of the `read`, and a signal that comes between that check and the
-/// call runs its trap only when the call returns, that is when the next line comes. So a test does not wait for the
-/// output of a trap before it sends the next line.
+/// call runs its trap only when the call returns, that is when the next line comes. So after a signal a test always sends
+/// a line, and it does not wait for the output of a trap before it sends that line.
 const STUB: &str = r#"#!/bin/bash
 record='@RECORD@'
 on_term() {
@@ -207,6 +207,16 @@ impl Run {
         stdin.flush().unwrap();
     }
 
+    /// Sends an empty line, which the stand-in ignores, so that a trap that waits for its `read` runs (see STUB). The
+    /// stand-in may have ended already, and with it each reader of the pipe: that is no failure.
+    fn wake(&mut self) {
+        match self.stdin.as_mut().unwrap().write_all(b"\n") {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(error) => self.fail(&format!("cannot write to the stand-in: {error}")),
+        }
+    }
+
     fn pid(&self) -> Pid {
         Pid::from_raw(i32::try_from(self.child.id()).unwrap())
     }
@@ -341,6 +351,9 @@ fn a_sigterm_goes_to_playwright_and_the_build_directory_goes() {
     let mut run = Run::start(&app, &[], &[]);
     run.stdout_line("ready");
     kill(run.pid(), Signal::SIGTERM).unwrap();
+    // The signal is at the stand-in when this line comes, so the stand-in gets the line of `wake` after it (see STUB).
+    run.stderr_line("SIGTERM: sent to Playwright");
+    run.wake();
     let (code, output) = run.end();
     assert_eq!(code, Some(143), "a death by SIGTERM is 128 + 15:\n{output}");
     let signals: Vec<String> = app.record().into_iter().filter(|line| line.starts_with("signal=")).collect();

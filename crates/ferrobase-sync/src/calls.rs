@@ -1,9 +1,9 @@
 //! The bridge from the hub to the server code that runs a function (spec 8). The hub finds the function and its scope,
 //! counts the call in flight, and hands the call to a [`Calls`]; the binary implements it over the live pool, so this
 //! crate needs no JS runtime outside its test support.
-use std::{future::Future, net::IpAddr, pin::Pin};
+use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc};
 
-use ferrobase_data::{CommitMark, User};
+use ferrobase_data::{CallSeq, CommitMark, User};
 
 use crate::{
     auth::{Binding, Scopes},
@@ -45,6 +45,9 @@ pub struct CallRequest {
     /// The address of the client, which the server computes one time (with its trusted proxies) at the upgrade of the
     /// socket or for the request of the data API; `None` for a socket with no peer address.
     pub client: Option<IpAddr>,
+    /// The record of the commits of the call. The call service writes each commit into it, and the caller keeps its own
+    /// `Arc`, so the answer of a call whose future panicked still has its `seq`.
+    pub commits: Arc<CallSeq>,
 }
 
 impl std::fmt::Debug for CallRequest {

@@ -680,7 +680,7 @@ async fn next_request(stream: &mut UnixStream, helper: &Helper) -> Option<Reques
         }
         Err(ReadError::Closed | ReadError::Io(_)) => return None,
     };
-    match serde_json::from_slice::<Request>(&body) {
+    match ferrobase_json::from_slice::<Request>(&body) {
         Ok(request) => {
             #[cfg(feature = "test-support")]
             if let Some(requests) = &helper.requests {

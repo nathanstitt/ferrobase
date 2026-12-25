@@ -237,7 +237,7 @@ impl Inner {
         if last.state != UPGRADE_COPIED || last.ended_at.is_none() {
             return None;
         }
-        if let Some(Ok(note)) = last.detail.as_deref().map(serde_json::from_str::<CopyNote>) {
+        if let Some(Ok(note)) = last.detail.as_deref().map(ferrobase_json::from_str::<CopyNote>) {
             return Some(CopiedUpgrade { id: last.id, note });
         }
         tracing::error!(org = %row.slug, operation = last.id, "the note of a pre-open copy cannot be read; the open does not check it");

@@ -188,7 +188,7 @@ pub(crate) fn sign(key: &dyn TokenKey, package: &str, request: &SignRequest<'_>,
     if !(MIN_TTL_MS..=MAX_TOKEN_TTL_MS).contains(&request.ttl_ms) {
         return Err(malformed("a ttl is 1 second to 30 days"));
     }
-    let data: Value = serde_json::from_str(request.data).map_err(|_| malformed("the data is not JSON"))?;
+    let data: Value = ferrobase_json::from_str(request.data).map_err(|_| malformed("the data is not JSON"))?;
     let expires_at = now_ms.checked_add(request.ttl_ms).ok_or_else(|| malformed("the clock is at its end"))?;
     let text = |value: &str| serde_json::to_string(value).map_err(|_| malformed("a text cannot be written"));
     let payload = format!(
@@ -227,7 +227,7 @@ pub(crate) fn verify(key: &dyn TokenKey, package: &str, text: &str, purpose: &st
         return Err(invalid_token());
     }
     let bytes = BASE64URL_NOPAD.decode(payload.as_bytes()).map_err(|_| invalid_token())?;
-    let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(&bytes) else { return Err(invalid_token()) };
+    let Ok(Value::Object(mut fields)) = ferrobase_json::from_slice::<Value>(&bytes) else { return Err(invalid_token()) };
     let (Some(Value::String(made_for)), Some(Value::String(subject)), Some(data), Some(expires_at)) =
         (fields.remove("p"), fields.remove("s"), fields.remove("d"), fields.remove("e").and_then(|value| Value::as_i64(&value)))
     else {

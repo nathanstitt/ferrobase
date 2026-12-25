@@ -425,7 +425,7 @@ impl OldBuild {
 
     /// The build of the note `detail`.
     fn parse(detail: Option<&str>) -> OldBuild {
-        let value: Value = detail.and_then(|detail| serde_json::from_str(detail).ok()).unwrap_or(Value::Null);
+        let value: Value = detail.and_then(|detail| ferrobase_json::from_str(detail).ok()).unwrap_or(Value::Null);
         let text = |name: &str| value.get(name).and_then(Value::as_str).map(str::to_string);
         OldBuild { key: text("build"), hash: text("hash") }
     }

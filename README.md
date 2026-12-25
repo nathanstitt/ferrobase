@@ -288,6 +288,7 @@ The codes:
 | `not_allowed` | 403 | An impersonation session or an API token; server code with no user of the call, or with no right over the target |
 | `reauth_required` | 403 | R57 and `auth.removeSelf` with no fresh step-up proof |
 | `conflict` | 409 | A reassign clashes with a unique index. `error.detail` is `{ field, index, package }` |
+| `write_too_large` | 413 | The rows that the delete changes are over `writes.maxChangeBytes` (see "What bounds the memory of one write") |
 | `offboard_refused` | 409 | A package refused. `error.detail` is `{ package, reason, message }` |
 | `last_owner`, `last_superuser` | 409 | The delete would remove the last owner or the last enabled superuser |
 | `offboard_failed` | 500 | A hook threw, timed out, hit the memory limit or gave bad counts; a Rust step failed. `error.detail` is `{ package }`; the cause goes to the server log only |
@@ -1509,7 +1510,7 @@ Each command takes `--context <name>`, `--json` and `--verbose`. `--ndjson` is f
 - **Dry run.** `--dry-run` runs each step of the write and then rolls back (see "The v1 API"). A dry run has no key: `--dry-run` with `--idempotency-key` is a usage error.
 - **The record of a write.** The server reads it after the commit, so it can show a later write of another user. With a token that has no `read`, the document has no `record` or `records` key, and a note on stderr says so.
 - **Decisions.** The client never asks a question. `record delete` without `--yes` stops with exit 3 (`decision_needed`) and sends nothing.
-- **Calls.** The client never sends a call again. A failed call has the error form with no `seq`. A function that writes and then throws can have committed its writes, so read the data again before you call it again.
+- **Calls.** The client never sends a call again. A failed call that committed before it failed has its `seq` in the error document: that write stayed. A function that writes and then throws can have committed its writes, so read the data again before you call it again.
 - **Routes.** The path must be below `/api/<package>/`, and not below `/api/ferrobase/`. The client sends a `GET` or `HEAD` again after a network error, and never another method. The scope rule of package routes applies (see "The scopes of an API token").
 - **Output files.** `route --output <file>` and `file download --output <file>` refuse a file that exists (`file_exists`, exit 1); `--force` replaces it. `file download` with no `--output` writes to the current directory with the name that the server gives. The user who uploaded the file chose that name, so the client removes each path part, puts a `_` before a name that starts with `.` (`.bashrc` gives `_.bashrc`), and never replaces a file that exists: `--force` with no `--output` is a usage error (exit 2). The bytes go to a temp file (mode 0600) beside the target, which is renamed at the end and removed after an error. `--output -` writes the bytes to stdout; it cannot be used with `--json`.
 
@@ -1572,7 +1573,7 @@ When the server cannot be reached, `logout` keeps the local copy and gives exit 
 | 9 | The result is not known: the connection ended after the request was sent |
 
 - stdout holds the result only. Notes, warnings and the text of an error go to stderr.
-- With `--json`, stdout has exactly one JSON document, also for an error and for a usage error. A success document has `"format": 1`. An error document is `{"error": {"code", "message", "hint", "status", "requestId"}}`, and each of the five keys is always there (`null` when the client does not know the value). A usage error has the code `usage`.
+- With `--json`, stdout has exactly one JSON document, also for an error and for a usage error. A success document has `"format": 1`. An error document is `{"error": {"code", "message", "hint", "status", "requestId", "seq"}}`, and each of the six keys is always there (`null` when the client does not know the value). `seq` is the commit sequence of a request that wrote before it failed (the `seq` of the error body, or the `Ferrobase-Seq` header of a route). A usage error has the code `usage`.
 - `record list --all --ndjson` writes one line `{"record": …}` for each record. The last line is `{"end": {"format": 1, "count": n}}` or `{"error": …}`, so a cut stream is visible. `--all` with `--json` is a usage error that names `--ndjson`.
 - Without `--json`, `status`, `login`, `logout` and `context use` and `remove` print one `key: value` line for each key; the other commands print the document as indented JSON with no `format`. A control character of a text from the server is printed as an escape.
 - **Version rule.** A new key can come at any time, and a reader must ignore a key that it does not know. A removed key, or a new meaning of a key, is a new `format`. The error document follows the same rule.
@@ -1592,7 +1593,7 @@ When the server cannot be reached, `logout` keeps the local copy and gives exit 
 | `record batch` | `seq`, `ids`, `records` |
 | A record write with `--dry-run` | The same keys with `dryRun: true` in place of `seq` |
 | `call` | `value`, `seq` (null when the call wrote nothing) |
-| `route` | `status`, `contentType`, and `body` (JSON or text), `bodyBase64` (bytes that are not UTF-8) or `path` |
+| `route` | `status`, `contentType`, `seq` (the `Ferrobase-Seq` of the answer; null when the route wrote nothing), and `body` (JSON or text), `bodyBase64` (bytes that are not UTF-8) or `path` |
 | `file upload` | `file` (`id`, `name`, `size`, `type`) |
 | `file download` | `file` (`id`, `name`, `size`, `type`), `path` |
 
@@ -1631,14 +1632,14 @@ curl -X POST "$SERVER/api/ferrobase/v1/records/query" -H "Authorization: Bearer 
 - **Writes.** `ops` are the ops of the socket `write`: `{"op": "insert", "collection", "row"}` (the row with its `id`, a ULID), `{"op": "update", "collection", "id", "set"}`, and `{"op": "delete", "collection", "id"}`. An insert with no `id` is `invalid_request`. `ids` has the id of each op, in order. `records` has one entry for each insert and update, read after the commit as the user: `null` for a row that the user cannot read. The raw stored row never leaves the server.
 - **Keys.** A real write needs `Idempotency-Key`: 16 to 64 characters of `[A-Za-z0-9_-]`. No key, a key of another form, or two `Idempotency-Key` headers is `invalid_request`. The server keeps the key for 7 days, in the database. A repeat of the key gives the same `seq` and `ids`, and reads `records` again (the state of now, and `null` for a row that is gone). The same key with another body is `key_reused` (409). A stored refusal answers again with the status of its stored code.
 - **Dry run.** `dryRun: true` runs the types, the rules, the guards, the `before` hooks and the `beforeCommit` hooks, as a real write does. Then it rolls back in place of the commit. `after` hooks do not run, and a job that a hook enqueued goes with the rollback. The records are read in the open transaction, with the read rules. A dry run with `Idempotency-Key` is `invalid_request`, and a dry run stores nothing under any key. It is not a promise: another write can come between it and the real write.
-- **Calls.** The body is the arguments, as JSON; an empty body is `null`. A call runs at most one time, with the limits of a call on the socket (see "Calls of server functions"). An unknown function is 404 `unknown_function`; a timeout is 504 `timeout`. A failed call keeps the error form with no `seq`, also when the function wrote before it threw: read the data again.
+- **Calls.** The body is the arguments, as JSON; an empty body is `null`. A call runs at most one time, with the limits of a call on the socket (see "Calls of server functions"). An unknown function is 404 `unknown_function`; a timeout is 504 `timeout`. A failed call has the error form. When the function wrote before it failed, its error has `seq`, the commit sequence of its last write: that write stayed. With no `seq`, the call committed nothing.
 - **Files.** The v1 paths call the handlers of `/api/files` (see "Files"), with the owner check and the transport rule of those handlers. The v1 download takes a bearer only: it takes no signed URL, and it gives no anonymous read of a file in a `public` field. Use `/api/files/<id>` for those.
 - **Request ids.** Each answer has the header `X-Request-Id`, with one id for each request. Each error body with status 500 (`storage`, `server_error` of the caller check, a read, a write, a call or a file path) has `requestId`, the same id. Give it to the operator: the log line of the fault has it.
 - **The limit of each credential.** Each credential (an API token or a session) has 50 requests a second, with a burst of 200, and at most 16 requests in flight. More is 429 `rate_limited` with `Retry-After: 1`. A request keeps its place until both its work and its answer end; a download keeps it until the last byte. The server tracks at most 10,000 credentials and forgets the one with the oldest last use. The limit is in memory, so it starts empty after a restart. It reads a monotonic time, as the socket does, so a step of the system clock does not change it. It applies to each v1 path, the file paths too.
 - **Bodies.** The body of a `records` path or a `call` path has at most 1 MiB; a larger one is 413 `too_large`, and the server closes the connection. Such a body that does not arrive in 60 s is 408 `request_timeout`. The body of `POST files` has the limits of `POST /api/files` (see "Files"): at most `files.maxUploadMb` (default 100 MiB; a larger file is 413 `too_large` with `limit`), and an upload that sends no data for 30 s is 408 `upload_idle`.
 - **The log line.** The server writes one line for each v1 request, at `info`, with the target `ferrobase::data_api` and the event `data_api`. It has `request_id`, `user`, `credential` (`token:<public id>` or `session:<id>`, never the token text), `route` (a fixed name: `records.query`, `records.get`, `records.aggregate`, `records.write`, `call`, `files.upload`, `files.download`, `unknown` for an unknown path, `method` for a method that the path does not take), `collection` (only when the schema has it), `function`, `status`, `code` and `ms`. It has no body, filter, argument or record. For a download, `ms` ends when the head of the answer goes out.
 
-The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "retryAfter"?, "requestId"?}}`. `field` and `reason` come with a refused write (`reason` is the app's code of a `rejected`). `requestId` comes with a 500.
+The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "retryAfter"?, "requestId"?, "seq"?}}`. `field` and `reason` come with a refused write (`reason` is the app's code of a `rejected`). `requestId` comes with a 500. `seq` comes with a failed call that committed before it failed.
 
 | Status | Codes |
 |---|---|
@@ -1649,7 +1650,7 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
 | 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
-| 413 | `too_large` (for `POST files` with `limit`, the most bytes) |
+| 413 | `too_large` (for `POST files` with `limit`, the most bytes), `write_too_large` (a write or a call over `writes.maxChangeBytes`) |
 | 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow` |
 | 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
 | 500 | `storage`, `server_error` (a fixed message and `requestId`; the log has the cause) |
@@ -2350,6 +2351,8 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 
 **The client address.** Before a route of `/api/<package>/`, a top-level path or a shared path gets its request, the server inserts `ferrobase_js::ClientAddress` (`address`, `network`) into the request extensions. A route reads it with `request.extensions().get::<ClientAddress>()`. It is the address of the class-R limit of that request, with the rule of "Behind a reverse proxy". A Rust package must never read `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP` itself to find the client: an untrusted peer can write each of them. The server does not remove these headers from the request of a Rust package, because a Rust package is compiled-in code that the server trusts.
 
+**No `Ferrobase-Seq`.** A JS route answer has the header `Ferrobase-Seq` after a commit, so that a Ferrobase client can wait until it reads its own write. A route or a top-level path of a Rust package does not get it: these serve clients outside Ferrobase (DAV, mail clients), which do not read it.
+
 **The call of one package.** `PackagePool::call_registry_of(name, package, input, caller)` calls the function entries of the registry `name` that the package `package` gave, in the order of registration, on the generation that is current at its start. It runs no entry of another package. A package with no entry gives an empty list. The errors are those of `call_registry`. `PackagePool::of(pool)` makes the handle from a pool, for the binary. `PackagePool::pool_key()` gives the identity of the pool (`PoolKey::same` compares two). A live operation makes a new pool, whose generations count from 0 again, so a cache of a package keys on the pool and its generation.
 
 **Registry types.** A Rust package can give the types of its registries to JS packages. The trait method is `RustPackage::registry_types(&self) -> Option<&'static str>`. The default gives `None`. The text is a module augmentation. After optional lines of `//` comments, it starts with `declare module 'ferrobase:server' {` and holds `interface Registries {`, with its closing `}` on a line of its own. A member inside has a quoted name, and the name must be a registry of the package's declaration. The start refuses another form or another name with `manifest_registry_types`, so the types of a package never name the registry of another package. `ferrobase types` adds, for each Rust peer (required or optional) of a JS package that gives a text, one comment line `// The registries of the Rust package <peer>.` and the text at the end of the declaration file of that JS package. A JS package that has no such peer does not get them. The build sees a change of the text as a stale declaration file (`server_types_stale`). A member type must not have a line that is only `}`.
@@ -2414,7 +2417,7 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 - `system()` gives a `PackageData` with full authority. No rule and no guard runs. The hooks run. Use it only where the package has its own access logic for the write. Put a comment at each call that says what the call skips and why it is safe.
 - `PackageData` has `get`, `find`, `insert`, `update`, `delete` and `batch` (one writer command, all or nothing). `batch_also(ops, also)` runs the ops and then the function `also` on the package's own private tables (static SQL only), in one transaction: all of it commits or none of it. `collection_def(collection)` gives the schema of a collection that the package can address. It has four checks: `can_read`, `can_create`, `can_update` and `can_delete`. A check on a `system()` handle runs the address check first, so it can be `Address`, or `Validation` for an address that does not parse. It does not read the id. After that check it is `true` and it reads no row. Thus it is `true` also for a row that does not exist.
 - A write that gives a version (`update` and `delete` take `Some(version)`) is refused with `stale` when the row has another `_version`. A row that the user cannot read is `not_found`, also with a wrong version.
-- A refusal is a `DataError`: `Rule`, `Hook { code, field }` (the core gives no HTTP status for a hook), `HookFailed`, `Conflict`, `Validation`, `Stale`, `NotFound`, `Busy`, `Address` and `Storage`. A write with no pool (the server starts or stops) is `Busy`.
+- A refusal is a `DataError`: `Rule`, `Hook { code, field }` (the core gives no HTTP status for a hook), `HookFailed`, `Conflict`, `Validation`, `Stale`, `NotFound`, `Busy`, `TooLarge` (`write_too_large`), `Address` and `Storage`. A write with no pool (the server starts or stops) is `Busy`.
 
 **What a package can address.** A package addresses the core collections, its own, the collections of its required peers and the collections of its installed optional peers. It also addresses a collection that a peer package gave in a data registry that the declaration of the package has. The registry value holds the address as a text, at a depth of 32 or less, and the package that gave the value owns the collection. Any other collection is `collection_not_addressable`. The raw SQL handle does not get the registry rule.
 
@@ -3599,11 +3602,11 @@ notes.insert({ id: newId(), title: 'Milk', private: false, owner: '0616C69636500
 - An insert takes `InferInsert`: a field with a default, or a field that can hold `null`, can be left out. A field whose value is `undefined` counts as left out, also in an update. The new row shows the defaults at once.
 - `_version` comes from the server. A write never sends it, so a row read from the collection can be spread into an update.
 - To read related rows with a list (joins, includes, `expand`), make the collections with `createFerrobaseCollection` in place of `createCollection(ferrobaseCollection(...))`. See "Related rows".
-- A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
+- A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, a `text` above its `maxBytes`, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
 
 A hook of the server code gets its row type from `ferrobase types`: see "Server code".
 
-A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. In a `json` value, the hook gets back normalized number text (`1.50` becomes `1.5`), and object keys that look like integers move first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
+A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. A `json` value that a hook reads or sets and changes is stored as JavaScript writes it: with normalized number text (`1.50` becomes `1.5`), and with object keys that look like integers first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A `json` value that no hook changed keeps its stored text (see "The rows of a hook"). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
 
 ## Ids
 
@@ -4326,7 +4329,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 | Answer | The write | The screen |
 |---|---|---|
 | `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
-| `rule_denied`, `invalid_row`, `rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
+| `rule_denied`, `invalid_row`, `rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `write_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
 | `storage`, `hook_timeout`, `server_busy` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
 | `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
 | A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
@@ -4436,7 +4439,7 @@ const byOwner = createCollection(
 ### Rules and limits
 
 - **The read rule applies.** The server counts only the rows that the user may read. Two users can see two different counts.
-- **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time.
+- **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time. This rule applies to the authority of a user only (an `agg` frame, `POST records/aggregate`, `db.as(user).aggregate`, `ctx.db` of a route): server code with full authority (`db.aggregate`, `tx.aggregate`, `ctx.admin.db.aggregate`, and `ctx.db.aggregate` of a hook: `before`, `beforeCommit`, `offboard`) can group by and measure such a field, because no rule applies to it.
 - A group field is `id` or a field of kind text, enum, bool, int, date or relation. A `real` field and a `json` field cannot group rows. `sum` and `avg` of a `date` field are refused. The types cannot tell a `real` from an `int`, or a `date` from an `int`, so the server refuses these two cases with `invalid_aggregate`.
 - A text group field (text, enum, relation) groups by bytes, as filters and orders compare text: "Foo" and "foo" are two groups.
 - `key` is reserved: a group field or a measure cannot be named `key`.
@@ -4756,6 +4759,15 @@ Limits that an app can see:
 - `unregistered_collection` (from the client, before anything is sent): a path goes through a collection that was not made with `createFerrobaseCollection` on this connection.
 - `too_many_rows`: the limits above. The error names its cause in `FerrobaseError.limit`: `answer` (the rows of one answer; the client splits the values, so only a value too large alone is refused), `subscription` (a key subscription on a dependent collection holds at most 10 000 rows in all its values) or `connection` (the 100 000 rows of the connection). For `subscription` and `connection` a split does not help: the values of that frame are refused at once, and go again once at the next `ready`. At the first answer, the load rejects. Later (when writes grow a set past its limits), the subscription ends and the rows stay; see "Sync errors".
 - A second `createFerrobaseCollection` of the same collection on one connection replaces the first, with a console warning. This keeps a module hot reload working.
+
+## The size limit of a text
+
+`text({ maxBytes: 10_000 })` sets the most bytes that the text of a field can have. It is an integer from 1 to 2^53 - 1. With no `maxBytes`, the field has no limit of its own.
+
+- **The count is UTF-8 bytes, not characters.** `é` is 2 bytes and most emoji are 4 bytes or more. A limit of characters in the user interface is the job of the app. A lone surrogate counts 3 bytes, the bytes of U+FFFD: when server code writes such a text, the server stores U+FFFD for it. The server refuses a client write that holds a lone surrogate, as a whole frame (`invalid_message`).
+- **Each write is checked.** A text above the limit is `invalid_row`. The client refuses it before it sends the write. The server checks each write again, also a write of server code. The database has a `CHECK`, which also binds raw SQL.
+- **A `default`** above the limit is refused when the server loads the schema.
+- **Migrations.** A migration that lowers the limit, or adds one, fails when a stored text is above it, and rolls back. No text is cut. A down migration back to a lower limit fails in the same way.
 
 ## Files
 
@@ -5915,7 +5927,7 @@ A client calls a server function with a `call` frame. A function is a `rpc.defin
 - **Known limit: registry functions.** A registry function that a function calls is its own top call, as it is from a route. Its writes are not in the `seq` of the call, and the server does not check them again as the caller.
 - **A swap.** A call runs on the generation of the server code that it started on. A swap during the call does not stop it. The close 4005 of the swap ends the socket, and the answer is lost (`unknown_outcome`).
 
-A frame that is not valid gives an `error` frame with the id of the call (`invalid_message`, `rate_limited`, `not_ready`). The other refusals are in a `callResult` with `ok` false: `insufficient_scope`, `unknown_function`, `too_many_calls` and `id_in_use`. So are the failures of the function (see "Sync errors"). The error of a function has one of the codes of a route. These are `rejected` (with its `reason` and `field`), `invalid_row`, `rule_denied`, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `rate_limited`, `server_busy`, `hook_timeout` and `session_ended`. Any other error is `server_error` with a fixed message, also an error of the server that the function did not make. The log has the full text.
+A frame that is not valid gives an `error` frame with the id of the call (`invalid_message`, `rate_limited`, `not_ready`). The other refusals are in a `callResult` with `ok` false: `insufficient_scope`, `unknown_function`, `too_many_calls` and `id_in_use`. So are the failures of the function (see "Sync errors"). The error of a function has one of the codes of a route. These are `rejected` (with its `reason` and `field`), `invalid_row`, `rule_denied`, `insufficient_scope`, `not_found`, `conflict`, `too_large`, `write_too_large`, `rate_limited`, `server_busy`, `hook_timeout` and `session_ended`. Any other error is `server_error` with a fixed message, also an error of the server that the function did not make. The log has the full text. A function that runs out of memory is logged as `rpc_failed`.
 
 ### Channels
 
@@ -6065,6 +6077,47 @@ export async function mayDelete(user: User, id: string): Promise<boolean> {
 }
 ```
 
+`fields` makes a read return less data. `db.get(collection, id, { fields })` and `db.find(collection, { fields, ... })` give each record with only `id`, `_version` and the fields in the list. The TypeScript type of the record has only those keys. An empty list gives `id` and `_version`. `where` and `orderBy` can use fields that are not in the list. An item of `expand` is a path, which gives the full related records, or `{ path, fields }`, which gives only those fields of the related records. A field rule applies as in a read with no list: a field that the reader cannot see is not in the record. These lists are not correct and give `invalid_request`: a name that the collection does not have, a name two times, and a path with a field list that is two times in `expand`. `id` and `_version` are always in the record, so you can put them in the list, and they change nothing. An entry that is not a text throws `TypeError`.
+
+```ts
+import { db } from 'ferrobase:server'
+
+export async function titles(): Promise<string[]> {
+    const notes = await db.find('notes/notes', {
+        fields: ['title'],
+        where: { private: { _eq: false } },
+        orderBy: [{ field: 'count', direction: 'desc' }],
+        expand: [{ path: 'author', fields: ['name'] }],
+    })
+    return notes.map((note) => note.title)
+}
+```
+
+`maxBytes` sets the most bytes that `db.find` can read. It is an integer from 1 to 2^53 - 1, and at most the memory limit of the call. A value that is not a finite number throws `TypeError`. A finite number that is not an integer, or that is out of this range, is `invalid_request`. A value above the memory limit of the call is also `invalid_request`, and its message gives the limit. The bound counts the stored bytes of the columns that the read selects: the fields of `fields` (all the fields with no list), `id`, `_version`, and the fields that a field read rule reads. A text or a blob counts its length in bytes, a number counts 8, and null counts 0. The read measures each row before it copies the row. When the next row does not fit, the read gives no rows and throws `result_too_large`. You can catch this error. Its message gives the bound and the stored bytes of the next row, but not the id of the row. A row that the read rule hides from the reader is not measured. A text field has a size limit only when it has `maxBytes` (see "The size limit of a text"), so use `fields` to read only the small fields. `limit` keeps its function: a read that stops at `limit` before a row that does not fit is no error. With no `limit`, the read checks the bytes at each row and the count of 10,000 rows at the end. So a find of more than 10,000 rows can throw `result_too_large` and not `too_many_rows`. `maxBytes` and `expand` cannot be used together: TypeScript refuses them, and at run time they throw `TypeError`.
+
+**The default byte bound.** Each `db.get` and `db.find` of server code has a byte bound, also with no `maxBytes`: a quarter of the memory limit of the call. The memory limit is 16 MiB for a call on a shared thread (`--shared-call-memory-mb`), so the default bound is 4 MiB. A route call and an `rpc.define` call of a package with `routeMemoryMb` use that memory. A guard, a hook and a data step use the memory of a write runtime (`--runtime-memory-mb`, 128 MiB). The bound counts the stored bytes, as `maxBytes` does. A read above it throws `result_too_large`, which you can catch. Its message gives the default bound, for example `the rows pass the default read bound 4194304 (call memory / 4)`. The message gives `maxBytes` only when the read has a `maxBytes`. The bound is a quarter because the call holds the answer as JSON text and as JS strings at the same time, and a JS string can take 2 bytes for each UTF-8 byte of a text. Thus a read of large rows does not use all the memory of the call (`out_of_memory`, which you cannot catch). A `maxBytes` can be larger than the default bound, up to the memory limit of the call. A read with a larger bound can end the call with `out_of_memory`.
+
+**The default bound of `expand`.** A find with `expand` has no `maxBytes`. Its root rows have a bound of an eighth of the memory limit of the call. Its related rows (all the paths together, counted as JSON) have a bound of an eighth of the memory limit, and at most 16 MiB. When the root rows pass their bound, the find throws `result_too_large`, and its message gives `call memory / 8`. When the related rows of a path pass their bound, the find also throws `result_too_large`, and its message gives the path and the bound. A path with more than 10,000 related rows throws `too_many_rows`, with the path in the message. A back path with a parent that has more than 1,000 children that the reader can read also throws `too_many_rows`, with the path in the message: each list has all the readable children. You can catch these errors. The find never leaves out the related rows of a path because of their size or their count. An `expand` key is absent in only these cases:
+
+- A forward path: the link is null, or the reader cannot read the related record. The two cases look the same.
+- Any path, with `db.as(user)` and `ctx.db` of a user: the path goes to a collection whose read rule has `exists` (a dependent collection). This is a rule of authorization: the find gives no key for the path, and for each path below it, in every record.
+
+A back path whose parent has no readable child gives an empty list, never an absent key.
+
+```ts
+import { db } from 'ferrobase:server'
+
+export async function recentTitles(): Promise<string[]> {
+    try {
+        const notes = await db.find('notes/notes', { fields: ['title'], maxBytes: 4 << 20, limit: 100 })
+        return notes.map((note) => note.title)
+    } catch (error) {
+        if ((error as { code?: string }).code === 'result_too_large') return []
+        throw error
+    }
+}
+```
+
 `newId()` makes a ULID, as `newId` of `@ferrobase/client` does. `log` writes an event (see "The log").
 
 ```ts
@@ -6155,6 +6208,26 @@ export const signIns = rpc.define('notes.signIns', async (args: { user: string }
 
 `pages.frameAncestors(pattern, fn)` lets other sites frame the page documents whose path matches `pattern`. Like `routes`, it works only while the entry module loads. At each load of a matched page, `serve` calls `fn({ params, path }, { params, admin })` with no user, and the answer (`'any'`, `'none'` or a list of origins) becomes the `frame-ancestors` part of the policy of that page. Each failure gives `'none'`. The full rules are in "A page in a frame of another site".
 
+#### What a write of server code gives back
+
+- `db.batch` returns nothing and reads no record back.
+- `db.create` and `db.update` give the record. With `{ record: false }` in the options they read none and give `undefined`, so a write beside a large row does not hold that row in the call. This `record` is a flag of the options; the `record` of a `create` op of `batch` is the row. `delete`, `batch` and `db.transaction` refuse it. An unknown key in the options of a write is a `TypeError`.
+- Outside a transaction, a write whose record does not fit in the memory of the call is still committed. It throws a `FerrobaseError` with the code `written_not_sent`, which the code can catch; `seq` is the sequence of the commit. A reply text longer than half the memory of the call is not sent. In that text, each non-ASCII UTF-16 code unit counts as 6 bytes. Read the row again, or write with `record: false`. A job run again gets the same error. Inside a transaction or a hook, running out of memory ends the call, and the transaction rolls back.
+
+#### Stored `json` values
+
+A `json` value that the server reads from the database stays its stored text until code needs the value. Reads, replies and the sync feed send the JSON of the stored text in compact form (no whitespace between tokens; the number text and the key order stay). The stored text itself stays as it is, and a hook gets the exact stored text. An update that does not name the field does not parse it, and does not check its depth and numbers again.
+
+#### The commit sequence of a call
+
+A call that committed a write names the commit, so that a client can wait until it reads its own write. The value is the largest commit sequence of the writes of the call.
+
+- A route answer of any status has the header `Ferrobase-Seq`. When the route sets `Access-Control-Allow-Origin`, the server adds the name to `Access-Control-Expose-Headers`.
+- The error body of a route, of a v1 `call` (see "The v1 API") and of a `callResult` has `seq`.
+- The CLI prints the `seq` of a route answer and of an error (see "Remote exit codes and JSON").
+
+These get no sequence: a call with no signed-in caller; the call of `pages.frameAncestors`; a route of a Rust package; and `POST /api/files` and v1 `POST files`, whose upload is not a commit with a sequence.
+
 #### Sessions from a route
 
 A route of a package can sign a visitor in (see "Auth", "Sessions from a package route"). Any package may do it: no capability and no grant. Two routes do it: one mails a code, one takes the code back and starts the session.
@@ -6232,6 +6305,15 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 | `after` | After the commit, outside the transaction, from a run that the commit stored | Do slow work, write, enqueue jobs. A run that fails runs again (see "`after` hooks are durable"). Its errors do not change the write |
 
 The order is fixed: the guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
+
+#### The rows of a hook
+
+This applies to the rows of each hook: `record`, `old`, `values` and `changes`.
+
+- **A `json` field is parsed at its first read.** It comes as its text, and it is an accessor property: the first read parses it, and each later read gives the same value. A field that no code reads costs no parse. A read costs one parse, and in a `before` hook also one `JSON.stringify` to see if the value changed.
+- **The answer of a `before` hook** has only the fields that the hook set, changed or deleted. A `json` field that it did not read keeps its exact stored text, so `1.50` stays `1.50`, and an integer above 2^53 that raw SQL stored stays exact. A field that it read, whose `JSON.stringify` equals the stored text, is not changed. Thus a change that JSON drops (a key set to `undefined`) is no change, and is not refused.
+- `ctx.record = {...}` is allowed. It sends the whole record.
+- **`jsonBytes(record, field)`** of `ferrobase:server` gives the size in bytes (UTF-8) of a `json` field with no parse. For a field that no code read or set, it is the size of the stored text; after a read or a set, the size of its `JSON.stringify`. A field that the record does not have is 0. A `record` that is not an object, or a `field` that is not a string, is a `TypeError`.
 
 ### `after` hooks are durable
 
@@ -6380,6 +6462,8 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 A call of a function (`rpc.define`, over the sync socket) takes a route place too. It counts in `--route-calls`, and it waits at most `--route-wait-ms` (then `server_busy`). It uses at most `--call-limit-ms` of CPU time and `--call-wall-limit-ms` of wall time (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
 
 **The call limits count CPU time.** These calls can use 10 s of CPU time (`--call-limit-ms`): a route call, an `after` run, a job run, a function call (`rpc.define`) and a channel function rule. The time in which the call waits (for the database, a `fetch`, a place on the CPU) does not count. Many calls take turns on one shared thread, and each call counts only the CPU time of its own turns. A call that runs again on a new thread, after its thread ended, gets a new CPU budget. The wall backstop counts from its first start, so it still bounds the call. A new attempt of an `after` run or of a job is a new call, with a new CPU budget and a new wall backstop. A call also ends at 30 s of wall time (`--call-wall-limit-ms`, by default three times the call limit). Thus a call that waits for ever still ends. The span of a call that passed a limit names the limit in its field `reason`. The reason is `cpu` for the CPU limit, `call` for the wall backstop and `turn` for the turn limit. A listener call and a registry call use their own limits in the same way. They count CPU time, with a wall backstop of three times the limit. A Rust function and a Rust rule have no CPU meter: they end at the wall backstop. The limit of JS with no `await` on a shared thread is `--shared-turn-limit-ms` (1 s). It counts the CPU time of the turn too, with a wall backstop of three times the limit. If the CPU clock of a thread cannot be read, the limit counts wall time. A `stream` route keeps its wall limit (`--route-stream-limit-ms`). A seed call keeps its own limit (`seed.limitMs`).
+
+The CPU time of a hook includes the parse of each `json` field that it reads, not of a field that it does not read (see "The rows of a hook").
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
@@ -6701,6 +6785,7 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 
 | Limit | Value | When it is passed |
 |---|---|---|
+| Change bytes of one transaction | 256 MiB (`writes.maxChangeBytes`, `--writes-max-change-bytes`; at least 1 MiB) | `write_too_large` (see "What bounds the memory of one write") |
 | Frame from a client | 1 MiB | The server sends close 1009, then reads and drops the rest of the frame until the client closes |
 | Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
 | Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
@@ -6788,6 +6873,20 @@ The offline queue's limits and constants (exported by `@ferrobase/client`; see "
 | `MAX_WRITE_WAIT_MS` | 60 000, only without a queue |
 
 `serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the app (not with `--prebuilt`), it writes the output to `<data>/build` and keeps the React Compiler cache in `<data>/cache`. The next start, and each reload build of `SIGHUP`, reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private. When the build refuses `<data>/cache` (`cache_dir_invalid`: for example, a file has that name, or the app directory is `<data>/cache`), the server starts all the same: the log has one line at the level `warn` with `code=cache_dir_invalid` and the reason, and the build runs with no cache.
+
+### What bounds the memory of one write
+
+- **The request.** A route body has at most `routes.bodyLimitMb` (1 MiB, at most 256 MiB), a sync frame and the body of a v1 `records` or `call` path at most 1 MiB.
+- **The JS runtime.** What server code builds for a write is in the memory of its runtime: 16 MiB for a call on a shared thread (a route, a function, a job, an `after` hook) and 128 MiB for a write runtime (the other hooks). See "Limits and their flags".
+- **`writes.maxChangeBytes`** (`--writes-max-change-bytes`, `FERROBASE_WRITES_MAX_CHANGE_BYTES`): the most change bytes of one transaction. The default is 268435456 (256 MiB). A value under 1048576 (1 MiB) stops the start. `dev` and `test-server` have no flag. `ferrobase auth` with no server uses the configured value. A file of an org of the router cannot raise it.
+
+**What the cap counts:** the old and new values of each changed row (the bytes of each text and blob, 8 for a number, 0 for null), with the rows of foreign-key actions and of raw SQL. The updates that stamp the version of a row, and those of a set-null action, count too. So a raw insert counts about 3 times its row bytes, a raw update or a set-null change about 4 times, and a delete its old row bytes. A user delete counts each reassigned row (old, new and stamp), so a user with very much data can need a larger cap to be deleted. Migrations and package operations have no cap.
+
+**Over the cap,** the whole transaction rolls back with `write_too_large`; the message has the count and the cap. HTTP gives 413. The sync socket gives the code, and the client does not send the write again. Server code gets a `FerrobaseError` that it can catch. A job that does not catch it fails. A write in a hook that is over the cap fails the whole transaction, also when the hook catches the error.
+
+**The worst case of one write** is the cap times the memory factor of its kind. Measured: a cascade delete of a client adds 1.01 times the stored bytes of heap; a delete in a job adds 1.7 to 2.4 times the stored bytes of process memory.
+
+**`after` hooks add memory that the cap does not count.** The cap skips the tables that start with `_`, and the payloads of the `after` runs are in `_jobs`: at most one payload for each hooked row and hook (for an update it holds the new and the old row). Measured for a delete with 20 MiB stored: 67 MB of added heap with an `after` hook (3.2 times the stored bytes), 43.5 MB with none (2.1 times).
 
 ### The memory limit of server code is not exact
 

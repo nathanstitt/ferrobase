@@ -27,6 +27,7 @@
 //   bridge of a primitive); Rust holds the resolve and reject functions, and resolves the promise in a turn of the call.
 // - setEntry(run): gives Rust the entry function of the calls, `run(kind, index, input)`, one time at the load.
 // - newId(): a ULID that Rust makes; the ids of one runtime go up.
+// - utf8Length(text): the bytes of the UTF-8 of `text`, with no copy in JS (`jsonBytes` and the size checks).
 // - buildJson: not a function; the JSON text of the build identity of the bundle, which this module parses one time.
 // - inCall(): true while the JS of a call runs (false at the load).
 // - test: the natives of the object `__test`, only in a build with the feature `test-support`.
@@ -200,7 +201,10 @@ const MAX_CRON_PAYLOAD_UNITS = 256 * 1024
 // The longest text of one log field, in UTF-16 units. Rust also cuts each field to 8 KiB of UTF-8.
 const MAX_LOG_UNITS = 8 * 1024
 
-/** The error of a primitive (spec 14.1): an `Error` with `code`, `message`, and `field` and `reason` when they apply. */
+/**
+ * The error of a primitive (spec 14.1): an `Error` with `code`, `message`, and `field` and `reason` when they apply.
+ * `seq` is the sequence of the commit of a write whose record was not sent (`written_not_sent`), and only there.
+ */
 class FerrobaseError extends ErrorConstructor {
     constructor(code, message, options) {
         super(message)
@@ -208,6 +212,7 @@ class FerrobaseError extends ErrorConstructor {
         defineValue(this, 'code', code)
         if (options !== undefined && options.field !== undefined) defineValue(this, 'field', options.field)
         if (options !== undefined && options.reason !== undefined) defineValue(this, 'reason', options.reason)
+        if (options !== undefined && options.seq !== undefined) defineValue(this, 'seq', options.seq)
     }
 }
 
@@ -1656,14 +1661,44 @@ function typeError(name, message) {
     return new TypeErrorConstructor(`${name}: ${message}`)
 }
 
+// The options of a write: `key` for each write, and `record` only for a write that gives a record (create, update).
+const KEY_OPTION = ObjectFreeze(['key'])
+const RECORD_OPTIONS = ObjectFreeze(['key', 'record'])
+
+/** The names of `allowed` as text: `key`, or `key and record`. */
+function optionNames(allowed) {
+    let text = ''
+    for (let i = 0; i < allowed.length; i++) text = i === 0 ? allowed[i] : `${text} and ${allowed[i]}`
+    return text
+}
+
+/**
+ * Refuses each own key of the write options `options` that is not in `allowed`, with a `TypeError` that names it and
+ * the options (decision D4 of G121): a typo such as `records` must not be ignored, or the record comes back after all.
+ * `record` on a write that gives no record (delete, batch, a transaction) has its own text (ruling R18).
+ */
+function checkWriteOptions(name, options, allowed) {
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        let known = false
+        for (let j = 0; j < allowed.length; j++) if (allowed[j] === own[i]) known = true
+        if (known) continue
+        if (own[i] === 'record') throw typeError(name, `record is not an option here: it gives no record; the options are ${optionNames(allowed)}`)
+        throw typeError(name, `${StringSlice(StringConstructor(own[i]), 0, 64)} is not an option of a write; the options are ${optionNames(allowed)}`)
+    }
+}
+
 /**
  * The own key of a write of a job run, from the options of the write (`{ key }`), or null. A key outside a job run, a
- * key of a write in a transaction, and a key that is not a write key are a `TypeError` that names `key`.
+ * key of a write in a transaction, and a key that is not a write key are a `TypeError` that names `key`. An option
+ * that is not in `allowed` is a `TypeError` too (`checkWriteOptions`).
  */
-function writeKeyOption(name, view, options) {
+function writeKeyOption(name, view, options, allowed) {
     if (options === undefined) return null
     if (options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
-    const key = options.key
+    checkWriteOptions(name, options, allowed)
+    // An own data property only, as the other options: a key on the prototype or a getter is no key of this write.
+    const key = ownOption(name, options, 'key')
     if (key === undefined) return null
     if (!jobRun) throw typeError(name, 'only a job run has write keys: key works in a job only')
     if (view === 'tx') throw typeError(name, 'a write in a transaction has the key of its transaction: give key to db.transaction')
@@ -1671,6 +1706,19 @@ function writeKeyOption(name, view, options) {
         throw typeError(name, 'the key must be 16 to 64 characters of A-Z, a-z, 0-9, "_" and "-"')
     }
     return key
+}
+
+/**
+ * Whether a create or an update gives its record (decision D1 of G121): true with no options and with no `record`;
+ * `{ record: false }` reads and gives none, so a write beside a large row does not parse that row into the call. A
+ * `record` that is not a boolean is a `TypeError` that names it. `writeKeyOption` checked the options object first.
+ */
+function recordOption(name, options) {
+    if (options === undefined) return true
+    const record = ownOption(name, options, 'record')
+    if (record === undefined) return true
+    if (typeof record !== 'boolean') throw typeError(name, 'record must be true or false')
+    return record
 }
 
 /** Appends `value` to the array `list` with no call of a replaceable method. */
@@ -1768,6 +1816,141 @@ function writeValue(name, record) {
     return out
 }
 
+// The state of each `json` field of a hook row, by its getter, so that `jsonBytes` can take the size of a field that no
+// code read.
+const lazyFields = new WeakMap()
+const LazyFieldGet = uncurry(WeakMap.prototype.get)
+const LazyFieldSet = uncurry(WeakMap.prototype.set)
+
+/** The `json` field `key` of a hook row as an accessor: `text` is parsed at the first read, and each read gives one value. */
+function lazyField(record, key, text) {
+    const field = { __proto__: null, text, read: false, value: undefined }
+    const get = () => {
+        if (!field.read) {
+            field.value = JSONParse(field.text)
+            field.read = true
+        }
+        return field.value
+    }
+    // As a write of a data property: a frozen record refuses it, and an object that inherits the record gets its own.
+    function set(value) {
+        if (this !== record) return defineValue(this, key, value)
+        if (ObjectIsFrozen(record)) throw new TypeErrorConstructor(`'${key}' is read-only`)
+        field.value = value
+        field.read = true
+    }
+    LazyFieldSet(lazyFields, get, field)
+    ReflectDefineProperty(record, key, { __proto__: null, get, set, enumerable: true, configurable: true })
+}
+
+/** A row of a hook input: each `{ t: i }` (no other value of a row is an object) is the field of the text `texts[i]`. */
+function hookRecord(wire, texts) {
+    if (!isPlainObject(wire)) return
+    const keys = ObjectKeys(wire)
+    for (let i = 0; i < keys.length; i++) {
+        const value = wire[keys[i]]
+        if (value !== null && typeof value === 'object') lazyField(wire, keys[i], texts[value.t])
+    }
+}
+
+/** The rows of the context of a `guard`, `before`, `beforeCommit` or `after` call (`hook_input.rs`). */
+function hookRows(context) {
+    const texts = context.texts
+    if (texts === undefined) return
+    ReflectDeleteProperty(context, 'texts')
+    hookRecord(context.record, texts)
+    hookRecord(context.old, texts)
+    hookRecord(context.values, texts)
+    const changes = context.changes
+    if (!ArrayIsArray(changes)) return
+    for (let i = 0; i < changes.length; i++) {
+        hookRecord(changes[i].record, texts)
+        hookRecord(changes[i].old, texts)
+    }
+}
+
+/** The own getter of a property descriptor; a `get` that app code put on `Object.prototype` is not one. */
+function getterOf(property) {
+    return ReflectGetOwnPropertyDescriptor(property, 'get') === undefined ? undefined : property.get
+}
+
+/**
+ * The record of a create or update `before` hook as it is before the hook runs, for `recordPatch`: `was` holds the getter
+ * of each `json` field and the value of each other field, which is a primitive.
+ */
+function recordBefore(record) {
+    const was = { __proto__: null }
+    const keys = ObjectKeys(record)
+    for (let i = 0; i < keys.length; i++) {
+        const property = ReflectGetOwnPropertyDescriptor(record, keys[i])
+        const get = getterOf(property)
+        defineValue(was, keys[i], get === undefined ? property.value : get)
+    }
+    return { __proto__: null, record, keys, was }
+}
+
+/**
+ * Whether the JSON of `value` is `text`. It is compared before the strict copy of `plainValue`, which costs more than
+ * the parse: a value that did not change is not copied. A value with no JSON (a cycle) is not `text`.
+ */
+function writesAs(value, text) {
+    try {
+        return JSONStringify(value) === text
+    } catch {
+        return false
+    }
+}
+
+/**
+ * The answer of a create or update `before` hook: `{ set, removed }`, the fields that the hook set and the names of those
+ * it deleted; Rust keeps each other field as it was, so a `json` field that no code read is not parsed or written again.
+ * A read field whose JSON is its text did not change. A record that the hook replaced is sent whole.
+ */
+function recordPatch(before, record) {
+    const set = { __proto__: null }
+    const removed = nullList()
+    const whole = record === before.record ? null : recordValue('the record of a before hook', record)
+    const keys = ReflectOwnKeys(whole === null ? record : whole)
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]
+        if (typeof key !== 'string') continue
+        if (whole !== null) {
+            defineValue(set, key, whole[key])
+            continue
+        }
+        const had = ReflectGetOwnPropertyDescriptor(before.was, key) !== undefined
+        const was = had ? before.was[key] : undefined
+        if (typeof was === 'function' && getterOf(ReflectGetOwnPropertyDescriptor(record, key)) === was) {
+            const field = LazyFieldGet(lazyFields, was)
+            if (field.read && !writesAs(field.value, field.text)) defineValue(set, key, plainValue(field.value, key))
+            continue
+        }
+        const value = record[key]
+        if (had && value === was) continue
+        defineValue(set, key, plainValue(value, key))
+    }
+    const kept = whole === null ? record : whole
+    for (let i = 0; i < before.keys.length; i++) {
+        if (ReflectGetOwnPropertyDescriptor(kept, before.keys[i]) === undefined) append(removed, before.keys[i])
+    }
+    return { __proto__: null, set, removed }
+}
+
+/**
+ * The UTF-8 bytes of the JSON of `record[field]`: of a `json` field of a hook row that no code read or set, those of its
+ * text, with no parse; of each other value, those of `JSON.stringify`. A field that the record does not have is 0.
+ */
+function jsonBytes(record, field) {
+    if (record === null || typeof record !== 'object') throw typeError('jsonBytes', 'the record must be an object')
+    if (typeof field !== 'string') throw typeError('jsonBytes', 'the field must be a string')
+    const property = ReflectGetOwnPropertyDescriptor(record, field)
+    if (property === undefined) return 0
+    const get = getterOf(property)
+    const lazy = get === undefined ? undefined : LazyFieldGet(lazyFields, get)
+    const text = lazy !== undefined && !lazy.read ? lazy.text : JSONStringify(record[field])
+    return text === undefined ? 0 : native.utf8Length(text)
+}
+
 function collectionArg(name, collection) {
     if (typeof collection !== 'string') throw typeError(name, 'the collection must be a string')
     return collection
@@ -1843,19 +2026,120 @@ function listOption(name, options, key, nullAllowed) {
     return plainValue(list, key)
 }
 
+/**
+ * The value of the own property `key` of `object`, which must be a data property (`label` names it in the error); a
+ * missing property gives `undefined`. A getter is never run: it would run app code while the request is half made.
+ */
+function ownData(name, object, key, label) {
+    const descriptor = ReflectGetOwnPropertyDescriptor(object, key)
+    if (descriptor === undefined) return undefined
+    if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) throw typeError(name, `${label} must be a data property`)
+    return descriptor.value
+}
+
+/** The kind of a value that is not a field name, for an error message. The value itself is not shown. */
+function kindOf(value) {
+    if (value === undefined || value === null) return StringConstructor(value)
+    return `a ${typeof value}`
+}
+
+/**
+ * The length of the array `list`, from its own `length` descriptor, so that a Proxy's `get` is never asked; `label`
+ * names the list in the error.
+ */
+function ownLength(name, list, label) {
+    const length = ownData(name, list, 'length', `${label}.length`)
+    if (typeof length !== 'number') throw typeError(name, `${label} must be an array`)
+    return length
+}
+
+/**
+ * The copy of a list of field names, made in ONE pass over the original: each entry is read once, from its own data
+ * descriptor, checked to be a string, and that same value goes into the copy (an array with no prototype). A second read
+ * (the copy of `plainValue`) could get another value from a Proxy than the check saw. An error names the entry.
+ */
+function copyFieldNames(name, list, label) {
+    if (!ArrayIsArray(list)) throw typeError(name, `${label} must be an array of field names`)
+    const length = ownLength(name, list, label)
+    const out = nullList()
+    for (let i = 0; i < length; i++) {
+        const entry = ownData(name, list, StringConstructor(i), `${label}[${i}]`)
+        if (typeof entry !== 'string') throw typeError(name, `${label}[${i}] is ${kindOf(entry)}, not a field name`)
+        append(out, entry)
+    }
+    return out
+}
+
+/** The `fields` option of a read: a list of field names, or null when it is not given. The data core checks each name. */
+function fieldsOption(name, options) {
+    const fields = ownOption(name, options, 'fields')
+    if (fields === undefined || fields === null) return null
+    return copyFieldNames(name, fields, 'fields')
+}
+
+/**
+ * The copy of one item of `expand`, made in one pass as `copyFieldNames`: a path, or a plain object whose own keys are
+ * exactly `path` (a string) and `fields` (an array of field names), both data properties, for the fields of the last
+ * node of the path. A symbol key, another key and an accessor are refused.
+ */
+function copyExpandItem(name, item, label) {
+    if (typeof item === 'string') return item
+    const why = 'an expand item is a path or an object { path, fields }'
+    if (!isPlainObject(item)) throw typeError(name, `${label} is ${kindOf(item)}: ${why}`)
+    const keys = ReflectOwnKeys(item)
+    for (let k = 0; k < keys.length; k++) {
+        if (typeof keys[k] !== 'string') throw typeError(name, `${label} has a symbol key: ${why}`)
+        if (keys[k] !== 'path' && keys[k] !== 'fields') throw typeError(name, `${label} has the key ${StringSlice(keys[k], 0, 64)}: ${why}`)
+    }
+    const path = ownData(name, item, 'path', `${label}.path`)
+    if (typeof path !== 'string') throw typeError(name, `${label}.path must be a string`)
+    const fields = ownData(name, item, 'fields', `${label}.fields`)
+    if (fields === undefined) throw typeError(name, `${label} has no fields: ${why}`)
+    return { __proto__: null, path, fields: copyFieldNames(name, fields, `${label}.fields`) }
+}
+
+/** The `expand` option of `db.find`: a list of paths and `{ path, fields }` objects, or null when it is not given. */
+function expandOption(name, options) {
+    const expand = ownOption(name, options, 'expand')
+    if (expand === undefined || expand === null) return null
+    if (!ArrayIsArray(expand)) throw typeError(name, 'expand must be an array')
+    const length = ownLength(name, expand, 'expand')
+    const out = nullList()
+    for (let i = 0; i < length; i++) {
+        const label = `expand[${i}]`
+        append(out, copyExpandItem(name, ownData(name, expand, StringConstructor(i), label), label))
+    }
+    return out
+}
+
 function findOptions(name, collection, options) {
-    const out = { where: null, orderBy: null, limit: null, expand: null }
+    const out = { where: null, orderBy: null, limit: null, expand: null, fields: null, maxBytes: null }
     if (options === undefined || options === null) return out
     if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
     out.where = whereOption(name, collection, options)
     out.orderBy = listOption(name, options, 'orderBy', false)
-    out.expand = listOption(name, options, 'expand', true)
+    out.expand = expandOption(name, options)
+    out.fields = fieldsOption(name, options)
     const limit = ownOption(name, options, 'limit')
     if (limit !== undefined) {
         if (typeof limit !== 'number' || !NumberIsFinite(limit)) throw typeError(name, 'limit must be a number')
         out.limit = limit
     }
+    const maxBytes = ownOption(name, options, 'maxBytes')
+    if (maxBytes !== undefined && maxBytes !== null) {
+        if (typeof maxBytes !== 'number' || !NumberIsFinite(maxBytes)) throw typeError(name, 'maxBytes must be a number')
+        // The expand path bounds its related rows by their JSON bytes, a second unit (ruling R8).
+        if (out.expand !== null) throw typeError(name, 'maxBytes cannot be given with expand')
+        out.maxBytes = maxBytes
+    }
     return out
+}
+
+/** The options of `db.get`: `fields`, or `{ fields: null }` when no options are given. */
+function getOptions(name, options) {
+    if (options === undefined || options === null) return { fields: null }
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    return { fields: fieldsOption(name, options) }
 }
 
 /** The options of `db.aggregate`: `where`, `groupBy` and `measures`, as the `agg` frame has them. */
@@ -1881,19 +2165,24 @@ function opValue(name, item) {
 
 /**
  * Sends one request and gives the answer object; an answer with an error throws its `FerrobaseError`. An answer that
- * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
+ * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random. `parse` reads the answer
+ * text: `JSONParse`, or `native.parseWritten` for a committed write, whose answer `{ notSent: true }` says that the
+ * rows did not fit in the call.
  */
-async function askVia(send, message) {
+async function askVia(send, message, parse = JSONParse) {
     // The request and each value nested in it are copied into objects and arrays with no prototype, so that a `toJSON` that
     // the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
     const request = safeCopy(message, 0, null)
-    const answer = JSONParse(await send(JSONStringify(request)))
+    const answer = parse(await send(JSONStringify(request)))
     if (answer.diverged === true) jobRunId = null
+    // The message comes from Rust, as the message of the guard of a reply too long to send does.
+    if (answer.notSent === true) throw new FerrobaseError('written_not_sent', answer.message, { seq: answer.seq })
     if (answer.error !== undefined) {
         const error = answer.error
         throw new FerrobaseError(error.code, error.message, {
             field: error.field === null ? undefined : error.field,
             reason: error.reason === null ? undefined : error.reason,
+            seq: typeof error.seq === 'number' ? error.seq : undefined,
         })
     }
     return answer
@@ -1908,8 +2197,8 @@ function ask(message) {
 }
 
 /** `askVia` with the native of the package `P`: Rust knows the package of the request, and the JS does not say it. */
-function askIn(P, message) {
-    return askVia(P.request, message)
+function askIn(P, message, parse) {
+    return askVia(P.request, message, parse)
 }
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
@@ -2273,24 +2562,30 @@ function newReadSession(P, id, as, send) {
  */
 function makeView(P, view, as, prefix, actor = null) {
     const name = (fn) => `${prefix}${as === null || view === 'route' ? '' : '.as(user)'}${actor === null ? '' : '.withActor(userId)'}.${fn}`
-    const request = (fn, op, fields) => {
+    const request = (fn, op, fields, parse) => {
         const message = { op, name: name(fn), view, as }
         if (actor !== null) defineValue(message, 'actor', actor)
         const keys = ReflectOwnKeys(fields)
         for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
-        return askIn(P, message)
+        return askIn(P, message, parse)
     }
-    // `key` is the own key of a write of a job run, or null (`writeKeyOption`).
+    // A write of these views is committed when its answer comes, so a record that does not fit in the call is the
+    // catchable `written_not_sent` (G121-(2)). In `tx` and `ctx` the write is not committed yet: running out of memory
+    // there ends the call, and the transaction rolls back (ruling R16).
+    const committed = view === 'global' || view === 'route' || view === 'admin'
+    // `key` is the own key of a write of a job run, or null (`writeKeyOption`). With `records` false the answer has no
+    // record: Rust reads none, and a key of a job stores none.
     // The checks of the write are done: it takes its order number and its ids (`writeScope`, `assignIds`), then sends.
-    const write = async (fn, ops, key) => {
+    const write = async (fn, ops, key, records) => {
         assignIds(view, ops, writeScope(view, key))
-        return (await request(fn, 'write', { ops, key })).written
+        return (await request(fn, 'write', { ops, key, records }, committed ? native.parseWritten : JSONParse)).written
     }
     // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
     const functions = {
-        async get(collection, id) {
+        async get(collection, id, options) {
             checkScope(name('get'), view)
             const fields = { collection: collectionArg(name('get'), collection), id: idArg(name('get'), id) }
+            defineValue(fields, 'fields', getOptions(name('get'), options).fields)
             return (await request('get', 'get', fields)).record
         },
         async find(collection, options) {
@@ -2311,25 +2606,31 @@ function makeView(P, view, as, prefix, actor = null) {
             checkScope(name('create'), view)
             collectionArg(name('create'), collection)
             const row = writeValue(name('create'), record)
-            const key = writeKeyOption(name('create'), view, options)
-            return (await write('create', [{ create: collection, record: row }], key))[0]
+            const key = writeKeyOption(name('create'), view, options, RECORD_OPTIONS)
+            const records = recordOption(name('create'), options)
+            const written = await write('create', [{ create: collection, record: row }], key, records)
+            return records ? written[0] : undefined
         },
         async update(collection, target, set, options) {
             checkScope(name('update'), view)
             const op = { update: collectionArg(name('update'), collection), id: idArg(name('update'), target), set: writeValue(name('update'), set) }
-            return (await write('update', [op], writeKeyOption(name('update'), view, options)))[0]
+            const key = writeKeyOption(name('update'), view, options, RECORD_OPTIONS)
+            const records = recordOption(name('update'), options)
+            const written = await write('update', [op], key, records)
+            return records ? written[0] : undefined
         },
         async delete(collection, target, options) {
             checkScope(name('delete'), view)
             const op = { delete: collectionArg(name('delete'), collection), id: idArg(name('delete'), target) }
-            await write('delete', [op], writeKeyOption(name('delete'), view, options))
+            await write('delete', [op], writeKeyOption(name('delete'), view, options, KEY_OPTION), false)
         },
+        // A batch reads and gives no record (G118): its rows can be many and large, and the caller has the ids.
         async batch(items, options) {
             checkScope(name('batch'), view)
             if (!ArrayIsArray(items)) throw typeError(name('batch'), 'the argument must be an array of ops')
             const ops = []
             for (let i = 0; i < items.length; i++) append(ops, opValue(name('batch'), items[i]))
-            await write('batch', ops, writeKeyOption(name('batch'), view, options))
+            await write('batch', ops, writeKeyOption(name('batch'), view, options, KEY_OPTION), false)
         },
         async sql(strings, ...values) {
             if (as !== null) throw unavailable(name('sql'), 'raw SQL needs full authority; db.as(user) has no sql')
@@ -2433,7 +2734,7 @@ function transactionOf(P, view, caller, fullName, actor = null) {
     return async function (run, options) {
         if (typeof run !== 'function') throw typeError(fullName, 'the argument must be a function')
         checkScope(fullName, view)
-        const key = writeKeyOption(fullName, view, options)
+        const key = writeKeyOption(fullName, view, options, KEY_OPTION)
         // The transaction takes its order number as the first run did, also when its key holds an answer.
         const scope = writeScope(view, key)
         // The actor of `db.withActor` goes with the begin: the commit of the transaction records it.
@@ -2788,8 +3089,8 @@ async function runSeed(entry, context) {
 /**
  * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
  * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
- * update `before` hook the JSON text of the record after the call. The function of the registration runs at once, so
- * that its synchronous part is in the first turn of the call.
+ * update `before` hook the JSON text of `recordPatch`. The function of the registration runs at once, so that its
+ * synchronous part is in the first turn of the call.
  */
 async function runCall(kind, index, input) {
     const entry = MapGet(table, index)
@@ -2802,6 +3103,9 @@ async function runCall(kind, index, input) {
     const context = JSONParse(input)
     // A seat call can be nested in a `before` hook: it leaves the state of the outer call as it is.
     if (kind === 'seat') return runSeat(entry, context)
+    if (kind === 'guard' || kind === 'before' || kind === 'beforeCommit' || kind === 'after') hookRows(context)
+    const answers = kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')
+    const given = answers && isPlainObject(context.record) ? recordBefore(context.record) : null
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
     // An `after` run is a stored run too (ruling 7 of g88): its id is `run.id`, and its writes have keys as a job's. An
     // `after` id is no ULID, so its ids come from the ULID that Rust gives in `__afterIds` (`after::IDS_FIELD`), which
@@ -2842,10 +3146,8 @@ async function runCall(kind, index, input) {
     const value = await entry.run(context)
     const result = JSONStringify(value)
     let record = null
-    if (kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')) {
-        // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
-        if (isPlainObject(context.record)) record = JSONStringify(recordValue('the record of a before hook', context.record))
-    }
+    // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
+    if (given !== null && isPlainObject(context.record)) record = JSONStringify(recordPatch(given, context.record))
     return { __proto__: null, result: result === undefined ? 'null' : result, record }
 }
 
@@ -2961,6 +3263,7 @@ export function bind() {
         auth: authApiOf(P),
         reject,
         newId,
+        jsonBytes,
         log: logOf(P),
         build: buildIdentity,
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),

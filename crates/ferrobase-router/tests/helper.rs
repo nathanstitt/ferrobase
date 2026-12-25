@@ -2963,9 +2963,12 @@ fn g42_an_entry_swapped_after_its_check_is_bad_path_and_changes_nothing() {
     std::fs::write(data.join("f"), "f").unwrap();
     let raced = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
         if name == "l" {
-            std::fs::remove_file(data.join("l")).unwrap();
-            std::os::unix::fs::symlink("elsewhere", data.join("l")).unwrap();
-            std::os::unix::fs::lchown(data.join("l"), None, Some(foreign)).unwrap();
+            // The new link is made while the checked one still exists, so it has another inode: a file system can give
+            // the inode of a removed link to the next new one at once.
+            let next = root.join("orgs/l.next");
+            std::os::unix::fs::symlink("elsewhere", &next).unwrap();
+            std::os::unix::fs::lchown(&next, None, Some(foreign)).unwrap();
+            std::fs::rename(&next, data.join("l")).unwrap();
         }
     });
     assert_eq!(raced.map(|_| ()), Err(PrivError::Code(Code::BadPath)), "a link swapped for another link");

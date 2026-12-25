@@ -314,7 +314,7 @@ fn code_of(bytes: &[u8], ended: bool) -> Option<String> {
     if !ended || bytes.len() > PEEK_BYTES {
         return None;
     }
-    let answer: ferrobase_shard_protocol::ErrorAnswer = serde_json::from_slice(bytes).ok()?;
+    let answer: ferrobase_shard_protocol::ErrorAnswer = ferrobase_json::from_slice(bytes).ok()?;
     Some(answer.error.code)
 }
 

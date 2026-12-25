@@ -1,5 +1,6 @@
-//! Ruling 12: the client crate depends on no server crate. Of the workspace crates, only `ferrobase-client-tls` and
-//! `ferrobase-spawn` may come in its `[dependencies]`.
+//! Ruling 12: the client crate depends on no server crate. Of the workspace crates, only `ferrobase-client-tls`,
+//! `ferrobase-spawn` and `ferrobase-json` (the JSON parse boundary, which depends only on serde and serde_json) may come
+//! in its `[dependencies]`.
 
 use std::collections::BTreeSet;
 
@@ -19,6 +20,6 @@ fn no_server_crate() {
     let dependencies = dependencies();
     assert!(dependencies.contains("clap"), "the read found the dependencies: {dependencies:?}");
     let ours: BTreeSet<_> = dependencies.iter().filter(|name| name.starts_with("ferrobase")).map(String::as_str).collect();
-    let allowed = BTreeSet::from(["ferrobase-client-tls", "ferrobase-spawn"]);
+    let allowed = BTreeSet::from(["ferrobase-client-tls", "ferrobase-spawn", "ferrobase-json"]);
     assert!(ours.is_subset(&allowed), "workspace crates other than {allowed:?}: {ours:?}");
 }

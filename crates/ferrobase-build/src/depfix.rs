@@ -145,7 +145,7 @@ fn package_version(path: &str, name: &str) -> Result<Version, BuildError> {
         let is_root = dir == root;
         if is_root || file.is_file() {
             let json = std::fs::read_to_string(&file).map_err(|error| fail(format!("cannot read it: {error}"))).and_then(|text| {
-                serde_json::from_str::<serde_json::Value>(&text).map_err(|error| fail(format!("it is not JSON: {error}")))
+                ferrobase_json::from_str::<serde_json::Value>(&text).map_err(|error| fail(format!("it is not JSON: {error}")))
             });
             match json {
                 Ok(json) if json.get("name").and_then(serde_json::Value::as_str) == Some(name) => {

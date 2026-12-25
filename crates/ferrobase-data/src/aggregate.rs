@@ -4,14 +4,16 @@
 //!
 //! [`Collection::check_aggregate`] checks a request (spec section 8.2). It does not depend on the user:
 //! a field with a read rule can never be a group field or a measure's field, so neither the refusal nor
-//! a result can tell a hidden value. `Database::query_aggregate` runs the one statement of spec section
-//! 8.3 and converts the values by spec section 8.4.
+//! a result can tell a hidden value. Server code with full authority may aggregate such a field
+//! (`Collection::check_aggregate_for`), because no rule applies to it. `Database::query_aggregate` runs
+//! the one statement of spec section 8.3 and converts the values by spec section 8.4.
 use std::collections::BTreeMap;
 
 use rusqlite::types::ValueRef;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    authority::Authority,
     database::QueryError,
     rule::ROW_ALIAS,
     scalar::{MAX_INT, Scalar, Value},
@@ -224,11 +226,11 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Collection {
-    /// The field `name` for an aggregate: known and without a read rule.
-    fn aggregate_field(&self, name: &str) -> Result<&Field, AggregateError> {
+    /// The field `name` for an aggregate: known, and without a read rule unless `full` (full authority).
+    fn aggregate_field(&self, name: &str, full: bool) -> Result<&Field, AggregateError> {
         match self.fields.get(name) {
             None => Err(AggregateError::UnknownField { field: name.to_string() }),
-            Some(field) if field.read.is_some() => Err(AggregateError::HiddenField { field: name.to_string() }),
+            Some(field) if field.read.is_some() && !full => Err(AggregateError::HiddenField { field: name.to_string() }),
             Some(field) => Ok(field),
         }
     }
@@ -244,6 +246,21 @@ impl Collection {
     ///
     /// The first problem found.
     pub fn check_aggregate(&self, query: &AggregateQuery) -> Result<(), AggregateError> {
+        self.check_aggregate_with(query, false)
+    }
+
+    /// `check_aggregate` for `authority`: with a user, the same check; with full authority (server code), a group field
+    /// or a measure's field may also have a field read rule, because no rule applies to full authority.
+    ///
+    /// # Errors
+    ///
+    /// The first problem found.
+    pub(crate) fn check_aggregate_for(&self, query: &AggregateQuery, authority: &Authority) -> Result<(), AggregateError> {
+        self.check_aggregate_with(query, matches!(authority, Authority::Full))
+    }
+
+    /// The check of `check_aggregate`; `full` lets a field with a read rule through.
+    fn check_aggregate_with(&self, query: &AggregateQuery, full: bool) -> Result<(), AggregateError> {
         if query.measures.is_empty() {
             return Err(AggregateError::NoMeasures);
         }
@@ -260,7 +277,7 @@ impl Collection {
             if name == "key" {
                 return Err(AggregateError::KeyGroupField);
             }
-            let field = self.aggregate_field(name)?;
+            let field = self.aggregate_field(name, full)?;
             if matches!(field.field_type, FieldType::Real | FieldType::Json) {
                 return Err(AggregateError::GroupKind { field: name.clone(), kind: field.field_type.name() });
             }
@@ -270,7 +287,7 @@ impl Collection {
                 (None, AggregateFn::Count) => {}
                 (None, function) => return Err(AggregateError::FieldNeeded { function }),
                 (Some(name), function) => {
-                    let field = self.aggregate_field(name)?;
+                    let field = self.aggregate_field(name, full)?;
                     let takes = match function {
                         AggregateFn::Count => true,
                         AggregateFn::Sum | AggregateFn::Avg => matches!(field.field_type, FieldType::Int | FieldType::Real),
@@ -291,19 +308,24 @@ impl Collection {
         Ok(())
     }
 
-    /// `check_aggregate`, and the request in the form that the SQL of an aggregate takes
+    /// `check_aggregate_for`, and the request in the form that the SQL of an aggregate takes
     /// (`CheckedAggregate`).
-    pub(crate) fn checked_aggregate<'a>(&'a self, query: &'a AggregateQuery) -> Result<CheckedAggregate<'a>, AggregateError> {
-        self.check_aggregate(query)?;
+    pub(crate) fn checked_aggregate<'a>(
+        &'a self,
+        query: &'a AggregateQuery,
+        authority: &Authority,
+    ) -> Result<CheckedAggregate<'a>, AggregateError> {
+        self.check_aggregate_for(query, authority)?;
         Ok(CheckedAggregate { collection: self, query })
     }
 }
 
-/// An aggregate request that `Collection::check_aggregate` accepted: the only form in which a request
+/// An aggregate request that `Collection::check_aggregate_for` accepted: the only form in which a request
 /// reaches the SQL text (`CheckedAggregate::statement`). Each group field and each measure's field is a
-/// field of the collection's validated schema with no read rule, so its quoted name is safe in SQL text
-/// and its column holds the real value; each SQL function comes from [`AggregateFn`]. Only
-/// `Collection::checked_aggregate` makes one.
+/// field of the collection's validated schema, so its quoted name is safe in SQL text; each SQL function
+/// comes from [`AggregateFn`]. Its column holds the real value: for a user, no such field has a read rule;
+/// for full authority, a field may have one, and the source of `condition_in` is then the plain table, whose
+/// column holds the stored value. Only `Collection::checked_aggregate` makes one.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CheckedAggregate<'a> {
     collection: &'a Collection,
@@ -533,7 +555,7 @@ mod tests {
     fn the_statement_without_groups_has_no_group_by() {
         let collection = things();
         let query = AggregateQuery { group_by: vec![], measures: every_measure() };
-        let checked = collection.checked_aggregate(&query).unwrap();
+        let checked = collection.checked_aggregate(&query, &Authority::Full).unwrap();
         assert_eq!(
             checked.statement("\"demo_things\" AS r", "(1) AND (1)"),
             "SELECT COUNT(*), COUNT(r.\"t\"), SUM(r.\"n\"), CAST(SUM(r.\"n\") AS REAL) / COUNT(r.\"n\"), AVG(r.\"r\"), \
@@ -545,7 +567,7 @@ mod tests {
     fn the_statement_with_groups_orders_text_by_bytes_and_null_first() {
         let collection = things();
         let query = AggregateQuery { group_by: vec!["t".into(), "n".into()], measures: vec![measure(AggregateFn::Count, None, "rows")] };
-        let checked = collection.checked_aggregate(&query).unwrap();
+        let checked = collection.checked_aggregate(&query, &Authority::Full).unwrap();
         assert_eq!(
             checked.statement("\"demo_things\" AS r", "(1) AND (1)"),
             "SELECT r.\"t\", r.\"n\", COUNT(*) FROM \"demo_things\" AS r WHERE (1) AND (1) \
@@ -560,7 +582,7 @@ mod tests {
         let user = crate::scalar::test_user(crate::test_id("alice"), "member");
         let sql = collection.filter_sql("demo_things", &filter, &user);
         let query = AggregateQuery { group_by: vec!["t".into()], measures: vec![measure(AggregateFn::Sum, Some("n"), "sumN")] };
-        let checked = collection.checked_aggregate(&query).unwrap();
+        let checked = collection.checked_aggregate(&query, &Authority::User(user.clone())).unwrap();
         let condition = format!("(1) AND ({})", sql.condition);
         let statement = checked.statement(&sql.source, &condition);
         // The source is the derived table with the masked column; the filter reads only that column.
@@ -587,8 +609,8 @@ mod tests {
                 measure(AggregateFn::Sum, Some("n"), "sumN"),
             ],
         };
-        assert_eq!(collection.checked_aggregate(&query).unwrap().int_sum_measure().as_deref(), Some("avgN"));
+        assert_eq!(collection.checked_aggregate(&query, &Authority::Full).unwrap().int_sum_measure().as_deref(), Some("avgN"));
         let none = AggregateQuery { group_by: vec![], measures: vec![measure(AggregateFn::Count, None, "rows")] };
-        assert_eq!(collection.checked_aggregate(&none).unwrap().int_sum_measure(), None);
+        assert_eq!(collection.checked_aggregate(&none, &Authority::Full).unwrap().int_sum_measure(), None);
     }
 }

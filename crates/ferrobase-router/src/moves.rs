@@ -1364,7 +1364,7 @@ impl Inner {
                 let to = operation
                     .detail
                     .as_deref()
-                    .and_then(|detail| serde_json::from_str::<ClosedNote>(detail).ok())
+                    .and_then(|detail| ferrobase_json::from_str::<ClosedNote>(detail).ok())
                     .and_then(|note| note.binary)
                     .map(|change| change.to)
                     .filter(|_| state == MOVE_DONE);
@@ -1373,7 +1373,7 @@ impl Inner {
                 }
             }
             MOVE_CLOSED | OPERATION_RESTORING => {
-                let Some(note) = operation.detail.as_deref().and_then(|detail| serde_json::from_str::<ClosedNote>(detail).ok()) else {
+                let Some(note) = operation.detail.as_deref().and_then(|detail| ferrobase_json::from_str::<ClosedNote>(detail).ok()) else {
                     entry.set(Route::Closed);
                     // R6: one line for the row, not one at each retry of the restores.
                     if !self.bad_notes.lock().unwrap_or_else(PoisonError::into_inner).insert(id) {

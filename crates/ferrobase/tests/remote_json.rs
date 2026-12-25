@@ -10,8 +10,8 @@ use crate::{
     remote_support::{RemoteApp, credential_file, run, run_with_stdin},
 };
 
-/// The five keys of the object of each error document.
-const ERROR_KEYS: [&str; 5] = ["code", "message", "hint", "status", "requestId"];
+/// The six keys of the object of each error document (`seq` since owner decision D13).
+const ERROR_KEYS: [&str; 6] = ["code", "message", "hint", "status", "requestId", "seq"];
 
 /// The documents of the stdout of `output`.
 fn documents(output: &Output) -> Vec<Value> {
@@ -52,7 +52,7 @@ impl Checks {
         doc
     }
 
-    /// A failure: the exit code `exit`, and an error document with the five keys and the code `code`.
+    /// A failure: the exit code `exit`, and an error document with the six keys and the code `code`.
     fn failure(&mut self, label: &str, output: &Output, expected: (i32, &str)) {
         self.error_case((label, "failure"), output, expected);
     }
@@ -62,7 +62,7 @@ impl Checks {
         self.error_case((label, "usage"), output, (2, "usage"));
     }
 
-    /// An error document of the case `(label, kind)` with the exit code `exit`, the five keys and the code `code`.
+    /// An error document of the case `(label, kind)` with the exit code `exit`, the six keys and the code `code`.
     fn error_case(&mut self, (label, kind): (&str, &'static str), output: &Output, (exit, code): (i32, &str)) {
         let Some(doc) = self.one((label, kind), output) else { return };
         let keys: BTreeSet<&str> = doc["error"].as_object().map_or_default(|error| error.keys().map(String::as_str).collect());
@@ -70,7 +70,7 @@ impl Checks {
         let expected = (Some(exit), Some(code), BTreeSet::from(ERROR_KEYS), BTreeSet::from(["error"]));
         if (output.status.code(), doc["error"]["code"].as_str(), keys, top) != expected {
             self.problems
-                .push(format!("{label}: expected exit {exit} and the error {code} with the five keys: {:?} {doc}", output.status.code()));
+                .push(format!("{label}: expected exit {exit} and the error {code} with the six keys: {:?} {doc}", output.status.code()));
         }
     }
 }
@@ -88,7 +88,7 @@ fn broken_contexts(home: &Path) {
 
 /// J2 (spec test 9): for each command of step 1 with `--json` and a closed stdin (`login --token-stdin` reads its token
 /// from stdin), a success, a failure and a usage error each give exactly one JSON document on stdout: `format` 1 on
-/// success, the five error keys on failure. `record list --all --json` is a usage error that names `--ndjson`.
+/// success, the six error keys on failure. `record list --all --json` is a usage error that names `--ndjson`.
 #[test]
 fn each_command_gives_one_document() {
     let app = RemoteApp::start();

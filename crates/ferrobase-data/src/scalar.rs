@@ -1,5 +1,5 @@
 //! The values of a row, and the literal values of a rule.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -83,14 +83,23 @@ fn type_name(field_type: &FieldType) -> String {
 /// normalized for its field first (the write path's `normalize_value`). The one rule for a row value
 /// (of an insert, an update or a hook) and for a default: the int and date ranges, the enum values,
 /// the depth and the numbers of a json value, and text without a NUL character (SQL text functions stop at a NUL, and
-/// no SQL literal can hold one).
+/// no SQL literal can hold one). A text also stays within the `max_bytes` of its field.
 pub(crate) fn value_problem(field: &Field, value: &Value) -> Option<String> {
+    if let (FieldType::Text, Some(max), Value::Text(text)) = (&field.field_type, field.max_bytes, value) {
+        let bytes = text.len();
+        if u64::try_from(bytes).map_or(true, |bytes| bytes > max) {
+            return Some(format!("is {bytes} bytes of text; the most is {max}"));
+        }
+    }
     let fits = match (&field.field_type, value) {
         (_, Value::Null) => return (!field.nullable()).then(|| "cannot be null".into()),
         (FieldType::Int, Value::Int(int)) => (-MAX_INT..=MAX_INT).contains(int),
         (FieldType::Date, Value::Int(ms)) => (-MAX_DATE..=MAX_DATE).contains(ms),
         (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
         (FieldType::Json, Value::Json(json)) => json_fits(json),
+        // A stored value is not checked again (ruling R1 of G118): an update that does not name the field builds no
+        // value of it.
+        (FieldType::Json, Value::StoredJson(_)) => true,
         (FieldType::Text | FieldType::Relation { .. }, Value::Text(text)) => !text.contains('\0'),
         (FieldType::File(_), Value::Text(text)) => crate::names::is_ulid(text),
         (FieldType::Real, Value::Real(_)) | (FieldType::Bool, Value::Bool(_)) => true,
@@ -171,9 +180,127 @@ fn scalar_from_json(value: serde_json::Value) -> Result<Scalar, serde_json::Valu
     }
 }
 
+/// The value of a `json` field as SQLite stored it: its JSON text, kept until code needs the value. A row can hold
+/// megabytes of JSON, and a write or a reassign that does not name the field must not build a value of it.
+///
+/// Only `Value::from_stored` makes one, after `stored_json` checked the text with the parse of today but with no value
+/// built (see `Checked`), so the text is always valid JSON. A clone shares the text.
+#[derive(Debug, Clone)]
+pub struct StoredJson(Arc<str>);
+
+/// The value of the stored text of a `json` field. `ferrobase_json::check_text` refuses a key that serde_json reads as
+/// its own marker; then the check accepts exactly what a parse into a `serde_json::Value` accepts: also its recursion
+/// limit and its check of `\u` escapes.
+fn stored_json(text: &str) -> Result<Value, serde_json::Error> {
+    ferrobase_json::check_text(text.as_bytes())?;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    Checked::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(Value::StoredJson(StoredJson(Arc::from(text))))
+}
+
+impl StoredJson {
+    /// The JSON text.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+
+    /// The JSON value, parsed from the text on each call.
+    ///
+    /// # Errors
+    ///
+    /// The error of the parse. The check accepts what the parse accepts, so a value that `Value::from_stored` made is
+    /// expected not to fail. Callers still map the error.
+    pub fn value(&self) -> Result<serde_json::Value, serde_json::Error> {
+        ferrobase_json::from_str(self.text())
+    }
+}
+
+/// The JSON of the parsed value, so that it is the JSON of before the text was kept (compact, each number with its
+/// text). The value lives only while it is written.
+impl Serialize for StoredJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        self.value().map_err(S::Error::custom)?.serialize(serializer)
+    }
+}
+
+/// A JSON value that was checked and not kept. It goes through `deserialize_any`, as the Deserialize of
+/// `serde_json::Value` does, so it has the same recursion limit and the same check of strings. `IgnoredAny` skips a value
+/// with neither check, so it accepts a text that a parse refuses.
+struct Checked;
+
+impl<'de> Deserialize<'de> for Checked {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Checked, D::Error> {
+        deserializer.deserialize_any(CheckedVisitor)
+    }
+}
+
+struct CheckedVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CheckedVisitor {
+    type Value = Checked;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_i128<E>(self, _: i128) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_u128<E>(self, _: u128) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_unit<E>(self) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_none<E>(self) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Checked, D::Error> {
+        Checked::deserialize(deserializer)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<Checked, A::Error> {
+        while items.next_element::<Checked>()?.is_some() {}
+        Ok(Checked)
+    }
+
+    /// Also a number: with `arbitrary_precision`, serde_json gives a number as a map of one entry to its text.
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<Checked, A::Error> {
+        while fields.next_entry::<Checked, Checked>()?.is_some() {}
+        Ok(Checked)
+    }
+}
+
 /// One value of a row. In JSON it is the plain value: null, a boolean, a number, a string, or for a
 /// `json` field any JSON value.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Value {
     /// Null.
@@ -188,6 +315,31 @@ pub enum Value {
     Text(String),
     /// The value of a `json` field. SQLite stores it as its JSON text.
     Json(serde_json::Value),
+    /// The value of a `json` field as read from the database: its text, not yet parsed.
+    StoredJson(StoredJson),
+}
+
+/// Written by hand for `StoredJson`: two stored values are equal when their texts are, else (and against `Json`) when
+/// their parsed values are (`serde_json::Value`'s `==`, which compares a number by its text). A text that does not parse
+/// is equal to nothing. Each other pair compares as a derive would.
+impl PartialEq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Real(a), Value::Real(b)) => a == b,
+            (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Json(a), Value::Json(b)) => a == b,
+            (Value::StoredJson(a), Value::StoredJson(b)) => {
+                a.text() == b.text() || a.value().is_ok_and(|a| b.value().is_ok_and(|b| a == b))
+            }
+            (Value::StoredJson(stored), Value::Json(json)) | (Value::Json(json), Value::StoredJson(stored)) => {
+                stored.value().is_ok_and(|stored| stored == *json)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Written by hand, for the reason given on `Scalar`'s Deserialize. See `Value::from_json`: any JSON
@@ -245,7 +397,7 @@ impl Value {
                 }
                 Value::Text(t.to_string())
             }
-            (ValueRef::Text(t), FieldType::Json) => Value::Json(serde_json::from_str(text(t)?).map_err(StoredValueError::Json)?),
+            (ValueRef::Text(t), FieldType::Json) => stored_json(text(t)?).map_err(StoredValueError::Json)?,
             (other, expected) => return Err(StoredValueError::Mismatch { stored: other.data_type(), expected: expected.name() }),
         })
     }
@@ -278,7 +430,7 @@ impl TryFrom<&Value> for Scalar {
             Value::Int(value) => Scalar::Int(*value),
             Value::Real(value) => Scalar::Real(*value),
             Value::Text(value) => Scalar::Text(value.clone()),
-            Value::Json(_) => return Err(NotAScalar),
+            Value::Json(_) | Value::StoredJson(_) => return Err(NotAScalar),
         })
     }
 }
@@ -402,6 +554,7 @@ impl rusqlite::ToSql for Value {
             Value::Real(value) => ToSqlOutput::Owned(Sql::Real(*value)),
             Value::Text(value) => ToSqlOutput::Borrowed(ValueRef::Text(value.as_bytes())),
             Value::Json(value) => ToSqlOutput::Owned(Sql::Text(value.to_string())),
+            Value::StoredJson(json) => ToSqlOutput::Borrowed(ValueRef::Text(json.text().as_bytes())),
         })
     }
 }
@@ -420,7 +573,8 @@ mod tests {
     #[test]
     fn a_file_value_is_null_or_a_ulid() {
         let options = crate::schema::FileOptions { public: false, max_bytes: None, types: vec![], thumbs: vec![] };
-        let field = Field { field_type: FieldType::File(options), required: false, default: None, read: None, write: None };
+        let field =
+            Field { field_type: FieldType::File(options), required: false, default: None, read: None, write: None, max_bytes: None };
         let ulid = "01J00000000000000000000000";
         assert_eq!(value_problem(&field, &Value::Null), None);
         assert_eq!(value_problem(&field, &Value::Text(ulid.into())), None);
@@ -464,5 +618,113 @@ mod tests {
         ] {
             assert!(Value::from_stored(field_type, value).is_err(), "{field_type:?} {value:?}");
         }
+    }
+
+    fn stored_json(text: &str) -> Value {
+        Value::from_stored(&FieldType::Json, ValueRef::Text(text.as_bytes())).unwrap()
+    }
+
+    /// G123 with G118: only a json field reads as `StoredJson`. A stored text stays `Value::Text`, so `value_problem`
+    /// still checks it against the `max_bytes` of its field.
+    #[test]
+    fn a_stored_text_is_checked_against_its_max_bytes() {
+        let field = Field { field_type: FieldType::Text, required: false, default: None, read: None, write: None, max_bytes: Some(3) };
+        let fits = Value::from_stored(&FieldType::Text, ValueRef::Text(b"abc")).unwrap();
+        let over = Value::from_stored(&FieldType::Text, ValueRef::Text(b"abcd")).unwrap();
+        assert!(matches!(over, Value::Text(_)), "{over:?}");
+        assert_eq!(value_problem(&field, &fits), None);
+        assert_eq!(value_problem(&field, &over).as_deref(), Some("is 4 bytes of text; the most is 3"));
+    }
+
+    /// `[` and `]`, each `depth` times.
+    fn nested(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    #[test]
+    fn a_stored_json_text_stays_text() {
+        let value = stored_json(r#"{"b":[1,2]}"#);
+        let Value::StoredJson(json) = &value else { panic!("not stored json: {value:?}") };
+        assert_eq!(json.text(), r#"{"b":[1,2]}"#);
+        assert_eq!(serde_json::to_string(&value).unwrap(), r#"{"b":[1,2]}"#);
+    }
+
+    /// The scan accepts exactly what a parse accepts: a text 200 deep (above serde_json's recursion limit of 128) and a
+    /// lone surrogate fail, although a scan with `IgnoredAny` passes both.
+    #[test]
+    fn a_stored_text_that_is_not_json_fails_as_before() {
+        let deep = nested(200);
+        for text in ["not json", deep.as_str(), r#""\ud800""#] {
+            let result = Value::from_stored(&FieldType::Json, ValueRef::Text(text.as_bytes()));
+            assert!(matches!(result, Err(StoredValueError::Json(_))), "{text}: {result:?}");
+            assert!(serde_json::from_str::<serde_json::Value>(text).is_err(), "{text}");
+        }
+        for text in [deep.as_str(), r#""\ud800""#] {
+            assert!(serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn stored_json_equals_the_parsed_value() {
+        let spaced = stored_json(r#"{ "a" : 1 }"#);
+        assert_eq!(spaced, Value::Json(serde_json::json!({"a": 1})));
+        assert_eq!(Value::Json(serde_json::json!({"a": 1})), spaced);
+        assert_ne!(stored_json("[1]"), Value::Json(serde_json::json!([2])));
+        assert_eq!(stored_json(r#"{"a":1}"#), stored_json(r#"{ "a":1 }"#));
+        assert_ne!(stored_json(r#"{"a":1}"#), stored_json(r#"{"a":2}"#));
+        assert_ne!(stored_json("1"), Value::Int(1));
+    }
+
+    #[test]
+    fn a_stored_json_is_no_rule_operand() {
+        assert_eq!(Scalar::try_from(&stored_json("[1]")), Err(NotAScalar));
+    }
+
+    /// Ruling R1: a stored json value is not checked again for its depth and its numbers.
+    #[test]
+    fn a_deep_stored_json_fits_its_field() {
+        let field = Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, max_bytes: None };
+        let deep = nested(70);
+        assert_eq!(value_problem(&field, &stored_json(&deep)), None);
+        let parsed: serde_json::Value = serde_json::from_str(&deep).unwrap();
+        assert!(value_problem(&field, &Value::Json(parsed)).is_some());
+    }
+
+    #[test]
+    fn a_stored_json_binds_its_text() {
+        use rusqlite::{ToSql, types::ToSqlOutput};
+        let value = stored_json(r#"{ "a" : 1 }"#);
+        let bound = value.to_sql().unwrap();
+        assert!(matches!(bound, ToSqlOutput::Borrowed(ValueRef::Text(text)) if text == br#"{ "a" : 1 }"#), "{bound:?}");
+    }
+
+    /// The JSON of a stored value is the JSON of its parsed value, as before the text was kept: compact, and with the
+    /// text of each number.
+    #[test]
+    fn a_stored_json_serializes_as_its_parsed_value() {
+        let text = r#"{ "a" : 1.50 }"#;
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        let written = serde_json::to_string(&stored_json(text)).unwrap();
+        assert_eq!(written, serde_json::to_string(&parsed).unwrap());
+        assert_eq!(written, r#"{"a":1.50}"#);
+    }
+
+    /// A stored text with a token key of serde_json is refused, at each depth, at each place in its object and with an
+    /// escape in the key: a parse would read such an object as other JSON. The twin: the token as a string value is text.
+    #[test]
+    fn a_stored_text_with_a_token_key_is_refused() {
+        for text in [
+            r#"{"$serde_json::private::Number":"1"}"#,
+            r#"[{"$serde_json::private::Number":"1"}]"#,
+            r#"{"a":1,"$serde_json::private::Number":"1"}"#,
+            r#"{"$serde_json::private::Num\u0062er":"1"}"#,
+            r#"{"$serde_json::private::RawValue":"[1]"}"#,
+            r#"{"$serde_json::private::RawValue":5}"#,
+        ] {
+            let result = Value::from_stored(&FieldType::Json, ValueRef::Text(text.as_bytes()));
+            assert!(matches!(result, Err(StoredValueError::Json(_))), "{text}: {result:?}");
+        }
+        let twin = stored_json(r#"["$serde_json::private::Number","$serde_json::private::RawValue"]"#);
+        assert!(matches!(twin, Value::StoredJson(_)), "{twin:?}");
     }
 }

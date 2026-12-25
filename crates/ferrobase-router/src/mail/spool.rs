@@ -25,10 +25,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use nix::{
-    fcntl::{OFlag, openat},
-    sys::stat::Mode,
-};
+use nix::fcntl::{OFlag, openat};
 
 use crate::fsat::{self, Kind};
 
@@ -162,7 +159,7 @@ impl Spool {
     fn create_at(&self, name: &str) -> io::Result<SpoolFile> {
         let c_name = fsat::component(OsStr::new(name))?;
         let flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let fd = openat(self.inner.dir.as_fd(), c_name.as_c_str(), flags, Mode::from_bits_truncate(FILE_MODE)).map_err(fsat::io_error)?;
+        let fd = openat(self.inner.dir.as_fd(), c_name.as_c_str(), flags, fsat::mode_of(FILE_MODE)?).map_err(fsat::io_error)?;
         // From here the drop removes the file, also when the mode cannot be set.
         let file = SpoolFile { spool: self.clone(), name: Some(c_name), file: Some(Arc::new(File::from(fd))), reserved: 0, written: 0 };
         if let Some(open) = &file.file {

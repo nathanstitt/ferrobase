@@ -67,9 +67,19 @@ impl ApiError {
     /// answer (one id for each request), so that an operator finds the log line of the fault.
     #[must_use]
     pub fn response_of(&self, request_id: &str) -> Response {
+        self.response_with_seq(request_id, None)
+    }
+
+    /// As [`ApiError::response_of`], with `seq` in the body when the request committed before it failed: the writes
+    /// stayed, and the client must know (owner ruling (5) of Task 5, the rule of the RPC error body).
+    #[must_use]
+    pub fn response_with_seq(&self, request_id: &str, seq: Option<u64>) -> Response {
         let mut error = self.body();
         if self.status == 500 {
             error["requestId"] = json!(request_id);
+        }
+        if let Some(seq) = seq {
+            error["seq"] = json!(seq);
         }
         error_answer(self.status, &error, self.retry_after)
     }
@@ -145,6 +155,7 @@ pub fn write_status(code: &str) -> u16 {
         "invalid_row" | "rejected" => 422,
         "not_found" | "unknown_collection" => 404,
         "conflict" | "taken" | "stale" | "referenced" | "key_reused" => 409,
+        "write_too_large" => 413,
         "server_busy" | "hook_timeout" | "read_only" => 503,
         // storage, server_error, and a code that a client write never gives.
         _ => 500,
@@ -330,6 +341,7 @@ mod tests {
             // A stored refusal has the status of its stored code.
             WriteError::Stored { code, .. } => (write_status(code), code, (write_status(code) == 503).then_some(1)),
             WriteError::ReadOnly => (503, "read_only", Some(1)),
+            WriteError::TooLarge { .. } => (413, "write_too_large", None),
             // `WriteError` is `#[non_exhaustive]`, so this crate needs a wildcard: a value with no row above fails the
             // test on its status 0.
             _ => (0, "a variant with no row in this test", None),
@@ -395,6 +407,7 @@ mod tests {
             (WriteError::KeyReused, 409, "key_reused"),
             (WriteError::Busy, 503, "server_busy"),
             (WriteError::ReadOnly, 503, "read_only"),
+            (WriteError::TooLarge { bytes: 9, cap: 8 }, 413, "write_too_large"),
             (WriteError::Storage("disk I/O error in /secret/path".into()), 500, "storage"),
             (WriteError::ServerError("panic in /secret/path".into()), 500, "server_error"),
             (stored("rejected"), 422, "rejected"),
@@ -411,6 +424,7 @@ mod tests {
             assert_eq!(write_status(name), 409, "{name}");
         }
         assert_eq!(write_status("hook_timeout"), 503);
+        assert_eq!(write_status("write_too_large"), 413);
         let rejected =
             of_write(&WriteError::Rejected { reason: "guard_no".into(), message: "no".into(), field: Some("title".into()) }, "api-1");
         assert_eq!((rejected.field.as_deref(), rejected.reason.as_deref()), (Some("title"), Some("guard_no")));

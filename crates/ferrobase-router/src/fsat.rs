@@ -489,7 +489,7 @@ pub fn chmod_fd(fd: impl AsFd, mode: u32) -> io::Result<()> {
 }
 
 /// The `Mode` of the mode bits `mode` (`mode_t` is `u16` on macOS).
-fn mode_of(mode: u32) -> io::Result<Mode> {
+pub(crate) fn mode_of(mode: u32) -> io::Result<Mode> {
     narrow(mode).and_then(Mode::from_bits).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a mode of 12 bits was expected"))
 }
 

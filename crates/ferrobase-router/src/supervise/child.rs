@@ -391,7 +391,7 @@ async fn wait_ready(inner: &Inner, handle: &ShardHandle, ready: oneshot::Receive
     let Ok(line) = line else {
         return Err(SuperviseError::Ended(Box::new(handle.ended().await)));
     };
-    let good = serde_json::from_str::<Ready>(&line).is_ok_and(|ready| {
+    let good = ferrobase_json::from_str::<Ready>(&line).is_ok_and(|ready| {
         ready.event == READY_EVENT
             && ready.config_socket == handle.config
             && ready.http_socket == handle.http

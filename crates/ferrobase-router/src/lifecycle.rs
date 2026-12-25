@@ -1102,7 +1102,7 @@ impl Inner {
                 return None;
             }
         };
-        let detail: serde_json::Value = serde_json::from_str(event.detail.as_deref()?).ok()?;
+        let detail: serde_json::Value = ferrobase_json::from_str(event.detail.as_deref()?).ok()?;
         detail.get("from").and_then(serde_json::Value::as_str).map(str::to_string)
     }
 

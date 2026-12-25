@@ -936,12 +936,17 @@ fn value_of(row: Option<&Row>, field: &str) -> Value {
 }
 
 /// The JSON of a recorded value: the value, or `{"_truncated": <bytes>}` when its JSON text is longer than
-/// [`MAX_VALUE_BYTES`].
+/// [`MAX_VALUE_BYTES`]. A stored json value counts its stored text, with no parse (ruling R3 of G118).
 ///
 /// # Errors
 ///
 /// `storage` when the value does not convert to JSON.
 fn recorded(value: &Value) -> Result<serde_json::Value, WriteError> {
+    if let Value::StoredJson(stored) = value
+        && stored.text().len() > MAX_VALUE_BYTES
+    {
+        return Ok(serde_json::json!({ "_truncated": stored.text().len() }));
+    }
     let json = serde_json::to_value(value).map_err(|e| write_storage(format!("a value of an audit row does not convert to JSON: {e}")))?;
     let bytes = json.to_string().len();
     Ok(if bytes > MAX_VALUE_BYTES { serde_json::json!({ "_truncated": bytes }) } else { json })

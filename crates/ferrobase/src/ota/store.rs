@@ -985,7 +985,7 @@ impl Store {
             let Some(id) = name.to_str().filter(|name| is_update_id(name)) else { continue };
             let dir = self.update_dir(id);
             let Ok(text) = std::fs::read_to_string(dir.join("native.json")) else { continue };
-            let Ok(native) = serde_json::from_str::<NativeManifest>(&text) else { continue };
+            let Ok(native) = ferrobase_json::from_str::<NativeManifest>(&text) else { continue };
             if native.platform != platform.as_str() || native.bytecode_version.is_none() || native.launch != HBC_LAUNCH {
                 continue;
             }
@@ -1073,7 +1073,7 @@ impl Store {
         };
         read_hold(&self.root);
         no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
-        let index: Index = serde_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
+        let index: Index = ferrobase_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
         index.check().map_err(&invalid)?;
         let damaged = self.damaged(&index);
         if strict == Strict::Yes
@@ -1166,7 +1166,7 @@ impl Store {
         let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("{platform} {fingerprint} names the update {id}, which the store does not hold ({error})"))?;
         let native: NativeManifest =
-            serde_json::from_str(&text).map_err(|error| format!("the native.json of the update {id} does not read: {error}"))?;
+            ferrobase_json::from_str(&text).map_err(|error| format!("the native.json of the update {id} does not read: {error}"))?;
         if native.platform != platform || native.fingerprint.as_deref() != Some(fingerprint) {
             return Err(format!(
                 "the update {id} is filed under {platform} {fingerprint}, but it is a bundle of {} {}",
@@ -1526,7 +1526,8 @@ impl Store {
     fn release_fits(&self, update_id: &str, record: &LinkedSet) -> Result<(), String> {
         let path = self.update_dir(update_id).join("native.json");
         let text = std::fs::read_to_string(&path).map_err(|error| format!("its native.json cannot be read ({error})"))?;
-        let native = serde_json::from_str::<NativeManifest>(&text).map_err(|error| format!("its native.json does not read ({error})"))?;
+        let native =
+            ferrobase_json::from_str::<NativeManifest>(&text).map_err(|error| format!("its native.json does not read ({error})"))?;
         let used = native.ios_link_set.ok_or("its native.json has no iosLinkSet")?;
         ferrobase_build::check_linked(record, &used).map_err(|error| error.to_string())
     }
@@ -1628,7 +1629,7 @@ impl Store {
             Err(error) => return Err(io("read", &path)(error)),
         };
         no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
+        let value: serde_json::Value = ferrobase_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
         LinkedSet::from_json(&value).map(Some).map_err(OtaError::LinkSet)
     }
 

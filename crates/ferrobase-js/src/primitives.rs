@@ -7,15 +7,16 @@
 //! `db.transaction`); `as` is the user of `db.as(user)`, or null. The host does not trust the view: it decides what a
 //! request may do from the scope of the call that it serves. A view name can only narrow it (a request of the global
 //! `db` is refused in a hook).
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession,
-    JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, Piece,
-    QueryError, ReadOptions, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, UserRead, Value as RowValue,
-    WriteClaim, WriteKey, Written, condition_from_str,
+    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, FindQuery,
+    HookSession, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName,
+    Piece, QueryError, ReadOptionError, ReadOptions, ReadShape, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User,
+    UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -148,12 +149,13 @@ pub(crate) struct Outside {
     /// The environment and the run of the call when it is a seed (`TopTarget::Seed`); `None` for each other call. The seed
     /// requests of `ctx.put` take them from here, never from the text of the request.
     pub(crate) seed: Option<crate::seed::SeedRunInfo>,
-    /// The commit sequence of a call of `rpc.define`: each commit of the call records its sequence here. `None` for each
-    /// other call.
+    /// The record of the call (`TopCall::seq`): each commit of the call records its sequence here. `None` for a call
+    /// that has no record.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
     /// The memory limit of the runtime of the call: the route memory of its package for a route call or an `rpc.define`
     /// call of a package with `routeMemoryMb`, else the memory of a call on a shared thread
-    /// (`PoolSettings::shared_call_memory_bytes`). It is the cap of a `read.all` of the call (ruling 17 of user-sql-read).
+    /// (`PoolSettings::shared_call_memory_bytes`). It is the cap of a `read.all` of the call (ruling 17 of user-sql-read),
+    /// and the call memory that bounds each `get` and `find` (`ReadShape::memory_bytes`, owner answer O3).
     pub(crate) memory_bytes: usize,
 }
 
@@ -431,26 +433,83 @@ fn limit_of(value: Option<&Value>, name: &str) -> Result<Option<usize>, DbError>
     }
 }
 
-/// The expand plan of `db.find`, from the paths as a `sub` has them, made against the schema as a `sub` makes it (the
-/// plan depends on the schema and the paths only, never on a user or a row).
-fn expand_of(
-    value: Option<&Value>,
-    schema: Option<&Schema>,
-    collection: &CollectionName,
-    name: &str,
-) -> Result<Option<ExpandPlan>, DbError> {
-    let paths = match value {
-        None | Some(Value::Null) => return Ok(None),
+/// A list of field names (`fields` of `db.get` and `db.find`, and of an expand item); `None` when it is not given. The
+/// JS half checks the type first; a list that is not of strings still comes here from a request that skipped the JS
+/// half, so it is `invalid_request` (the second layer), never ignored. The data core checks each name against the schema.
+fn fields_of(value: Option<&Value>, name: &str) -> Result<Option<Vec<String>>, DbError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid(name, "an expand path is text")))
-            .collect::<Result<Vec<_>, _>>()?,
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid_read(name, "fields: each entry is a field name")))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(invalid_read(name, "fields must be a list of field names")),
+    }
+}
+
+/// One item of `expand`: a path, or an object with exactly the keys `path` and `fields` (ruling R5). Any other form is
+/// `invalid_request`, as `fields_of`: an unknown key is refused, never ignored.
+fn expand_item(item: &Value, name: &str) -> Result<(String, Option<Vec<String>>), DbError> {
+    const WHY: &str = "expand: each item is a path or an object { path, fields }";
+    match item {
+        Value::String(path) => Ok((path.clone(), None)),
+        Value::Object(object) => {
+            if object.len() != 2 || !object.contains_key("path") || !object.contains_key("fields") {
+                return Err(invalid_read(name, WHY));
+            }
+            let path = object.get("path").and_then(Value::as_str).ok_or_else(|| invalid_read(name, WHY))?;
+            let Some(fields) = fields_of(object.get("fields"), name)? else {
+                return Err(invalid_read(name, WHY));
+            };
+            Ok((path.to_string(), Some(fields)))
+        }
+        _ => Err(invalid_read(name, WHY)),
+    }
+}
+
+/// The expand plan of a find, and the field list of each path that has one (`ReadShape::expand_fields`).
+type ExpandOption = (Option<ExpandPlan>, Vec<(String, Vec<String>)>);
+
+/// The expand plan of `db.find`, from the paths as a `sub` has them, made against the schema as a `sub` makes it (the
+/// plan depends on the schema and the paths only, never on a user or a row), and the field list of each path that has
+/// one. The plan and the lists come from the same items, so each path of a list is a node of the plan. A path with a
+/// list that is given more than once (also once as a text) is refused (ruling R5).
+fn expand_of(value: Option<&Value>, schema: Option<&Schema>, collection: &CollectionName, name: &str) -> Result<ExpandOption, DbError> {
+    let items = match value {
+        None | Some(Value::Null) => return Ok((None, Vec::new())),
+        Some(Value::Array(items)) => items.iter().map(|item| expand_item(item, name)).collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err(invalid(name, "expand is a list of paths")),
     };
+    let paths: Vec<String> = items.iter().map(|(path, _)| path.clone()).collect();
+    let mut lists = Vec::new();
+    for (path, fields) in items {
+        let Some(fields) = fields else { continue };
+        if paths.iter().filter(|other| **other == path).count() > 1 {
+            return Err(DbError::from(&QueryError::InvalidReadOption(ReadOptionError::PathTwice { path })));
+        }
+        lists.push((path, fields));
+    }
     let Some(schema) = schema else {
         return Err(unavailable(name, "the database is not attached to the pool"));
     };
-    schema.expand_plan(collection, &paths).map(Some).map_err(|cause| DbError::from(&QueryError::InvalidExpand(cause)))
+    let plan = schema.expand_plan(collection, &paths).map_err(|cause| DbError::from(&QueryError::InvalidExpand(cause)))?;
+    Ok((Some(plan), lists))
+}
+
+/// `maxBytes` of `db.find`, or `None` when it is not given. The JS half checks that it is a finite number; the data
+/// core's range is an integer from 1 to 2^53 - 1 (ruling R10), so a fraction, a negative number, 0 or a larger number
+/// is `invalid_request`.
+fn max_bytes_of(value: Option<&Value>, name: &str) -> Result<Option<u64>, DbError> {
+    let max = ferrobase_data::MAX_INT.unsigned_abs();
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(bytes) if (1..=max).contains(&bytes) => Ok(Some(bytes)),
+            _ => Err(DbError::from(&QueryError::InvalidReadOption(ReadOptionError::MaxBytesRange { max }))),
+        },
+        Some(_) => Err(invalid(name, "maxBytes is a number")),
+    }
 }
 
 /// The group fields and the measures of `db.aggregate`, in the JSON shape of the `agg` frame. The data core checks the
@@ -467,7 +526,7 @@ fn aggregate_of(message: &Map<String, Value>, name: &str) -> Result<AggregateQue
     };
     let measures = match message.get("measures") {
         None | Some(Value::Null) => Vec::new(),
-        Some(value) => serde_json::from_value::<Vec<Measure>>(value.clone()).map_err(|cause| refusal(format!("measures: {cause}")))?,
+        Some(value) => ferrobase_json::from_value::<Vec<Measure>>(value.clone()).map_err(|cause| refusal(format!("measures: {cause}")))?,
     };
     Ok(AggregateQuery { group_by, measures })
 }
@@ -593,10 +652,22 @@ fn read_kind_of(message: &Map<String, Value>, name: &str) -> Result<ReadKind, Db
     })
 }
 
-/// Parses one request of the package `package`, which can address what `access` says.
-fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Arc<PackageAccess>) -> Result<Parsed, DbError> {
+/// The memory limit of a runtime as the bound of the reads of its calls (`ReadShape::memory_bytes`); `None` for 0.
+/// A pool never gives `None`: `Pool::start` refuses a memory limit of 0.
+pub(crate) fn read_memory(memory_bytes: usize) -> Option<NonZeroU64> {
+    NonZeroU64::new(u64::try_from(memory_bytes).unwrap_or(u64::MAX))
+}
+
+/// Parses one request of the package `package`, which can address what `access` says. `memory_bytes` is the memory limit
+/// of the call that sends it: it bounds each `get` and `find` (owner answer O3).
+fn parse(
+    text: &str,
+    schema: Option<&Schema>,
+    (package, access): (&PackageName, &Arc<PackageAccess>),
+    memory_bytes: Option<NonZeroU64>,
+) -> Result<Parsed, DbError> {
     let mut message: Map<String, Value> =
-        serde_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
+        ferrobase_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
     let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
     let view = match message.get("view").and_then(Value::as_str) {
         Some("global") => View::Global,
@@ -631,16 +702,26 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             authority,
             collection: collection_of(&message, &name)?,
             id: RowId::from(text_of(&message, "id", &name)?),
+            fields: fields_of(message.get("fields"), &name)?,
+            memory_bytes,
         }),
         "find" => {
             let collection = collection_of(&message, &name)?;
+            let (expand, expand_fields) = expand_of(message.get("expand"), schema, &collection, &name)?;
+            let shape = ReadShape {
+                fields: fields_of(message.get("fields"), &name)?,
+                expand_fields,
+                max_bytes: max_bytes_of(message.get("maxBytes"), &name)?,
+                memory_bytes,
+            };
             Request::Data(TxRequest::Find {
                 authority,
                 filter: filter_of(message.get("where"), &name)?,
                 order: order_of(message.get("orderBy"), &name)?,
                 limit: limit_of(message.get("limit"), &name)?,
-                expand: expand_of(message.get("expand"), schema, &collection, &name)?,
+                expand,
                 collection,
+                shape,
             })
         }
         "aggregate" => Request::Data(TxRequest::Aggregate {
@@ -660,7 +741,11 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
                 .filter(|(_, item)| item.get("generated") == Some(&Value::Bool(true)))
                 .map(|(place, _)| place)
                 .collect();
-            Request::Data(TxRequest::Write { authority, ops })
+            // Fail closed (ruling R5): a write with no flag is refused, never served with a default.
+            let Some(Value::Bool(records)) = message.get("records") else {
+                return Err(invalid(&name, "a write has a boolean records"));
+            };
+            Request::Data(TxRequest::Write { authority, ops, records: *records })
         }
         "check" => {
             let Some(user) = user_of(message.get("user"), &name)? else {
@@ -732,7 +817,7 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
         // again (`serve_publish`).
         "publish" => Request::Publish {
             channel: text_of(&message, "channel", &name)?.to_string(),
-            data: serde_json::from_str(text_of(&message, "data", &name)?)
+            data: ferrobase_json::from_str(text_of(&message, "data", &name)?)
                 .map_err(|cause| invalid(&name, &format!("the data is not JSON: {cause}")))?,
         },
         // `db.auditLog(query)`: on the global `db` (and `db.as(user)`), `ctx.db` of a route and `ctx.admin.db`; never on a
@@ -1374,7 +1459,7 @@ pub(crate) fn secret_in_lease(
     if !text.contains("\"token.") && !text.contains("\"code.") {
         return None;
     }
-    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None, who.0, who.1).ok()? else { return None };
+    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None, (who.0, who.1), None).ok()? else { return None };
     let answer = match (scope, &secret) {
         (CallScope::Hook, Secret::Sign { .. } | Secret::Verify { .. }) => token_value(pool, who.0, &name, &secret),
         (CallScope::Hook, _) => Err(unavailable(&name, CODES_NOT_HERE)),
@@ -1390,14 +1475,16 @@ pub(crate) fn secret_in_lease(
 
 /// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
 /// as its user (`get` and `find` only); a hook reads and writes in the transaction of its write. A request of the
-/// global `db`, a `tx` request and the begin or end of a transaction are refused.
+/// global `db`, a `tx` request and the begin or end of a transaction are refused. `memory_bytes` is the memory limit of
+/// the runtime of the call (`RuntimeSettings::memory_bytes`): it bounds each read (owner answer O3).
 pub(crate) fn hook_request(
     scope: &CallScope,
     request: &str,
     schema: Option<&Schema>,
     who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
+    memory_bytes: Option<NonZeroU64>,
 ) -> Result<TxRequest, String> {
-    let parsed = match parse(request, schema, who.0, who.1) {
+    let parsed = match parse(request, schema, (who.0, who.1), memory_bytes) {
         Ok(parsed) => parsed,
         // A seat rule learns nothing from a request, not even why its form is wrong.
         Err(_) if matches!(scope, CallScope::Seat) => return Err(error_text(&unavailable("a request", SEAT_IS_PURE))),
@@ -1441,11 +1528,11 @@ pub(crate) fn hook_request(
         (CallScope::Guard { .. } | CallScope::Hook, _, Request::Begin | Request::Commit | Request::Rollback) => {
             refuse(unavailable(name, "a guard or a hook cannot open or end a transaction"))
         }
-        (CallScope::Guard { user }, _, Request::Data(TxRequest::Get { collection, id, .. })) => {
-            Ok(TxRequest::Get { authority: Authority::User(user.clone()), collection, id })
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Get { collection, id, fields, memory_bytes, .. })) => {
+            Ok(TxRequest::Get { authority: Authority::User(user.clone()), collection, id, fields, memory_bytes })
         }
-        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, expand, .. })) => {
-            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit, expand })
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, expand, shape, .. })) => {
+            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit, expand, shape })
         }
         (CallScope::Guard { .. }, _, Request::Data(TxRequest::Kv(_))) => {
             refuse(unavailable(name, "a guard reads the request; it cannot read or change KV"))
@@ -1491,7 +1578,7 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
         return answer;
     }
     let schema = outside.database.schema();
-    let ruled = match parse(request, Some(&schema), &outside.package, &outside.access) {
+    let ruled = match parse(request, Some(&schema), (&outside.package, &outside.access), read_memory(outside.memory_bytes)) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
             Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref())
                 .and_then(|()| refuse_ungranted_sql(&parsed.request, &parsed.name, &outside.package, &outside.grants))
@@ -1500,6 +1587,7 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
         },
         Err(refusal) => Err(refusal),
     };
+    let diverged = || outside.job.as_ref().is_some_and(JobRun::has_diverged);
     let text = match ruled {
         Ok(parsed) => match serve_parsed((scope, reads), outside, parsed).await {
             Answer::Reply(reply) => {
@@ -1512,26 +1600,33 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
             }
             Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
             Answer::Text(text) => text,
+            // A write reply says `diverged` itself, in its one serialization.
+            Answer::Written(written) => return written_text(&written, diverged(), outside.memory_bytes),
         },
         Err(refusal) => reply_text(&TxReply::Failed(refusal)),
     };
-    if !outside.job.as_ref().is_some_and(JobRun::has_diverged) {
-        return text;
-    }
-    match serde_json::from_str::<Map<String, Value>>(&text) {
-        Ok(mut answer) => {
-            answer.insert("diverged".to_string(), Value::Bool(true));
-            Value::Object(answer).to_string()
-        }
-        Err(_) => text,
-    }
+    if diverged() { with_diverged(text) } else { text }
+}
+
+/// The answer `text` of a run that diverged and that is not a write reply, with `diverged: true`. It keeps the default
+/// form: only a write reply is read by `parseWritten` and measured by the guard, so only it is ASCII (ruling R44 of
+/// g118). An answer that ferrobase_json refuses (a stored row with a token key of serde_json), or that is not a JSON
+/// object, fails closed as `server_error` and keeps the flag: without it, the JS half would give the rest of the run the
+/// ids of the first run.
+fn with_diverged(text: String) -> String {
+    let mut answer = match ferrobase_json::from_str::<Map<String, Value>>(&text) {
+        Ok(answer) => answer,
+        Err(cause) => error_map(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))),
+    };
+    answer.insert("diverged".to_string(), Value::Bool(true));
+    Value::Object(answer).to_string()
 }
 
 /// The answer to the request `{"op":"test.memory"}` of the tests (feature `test-support`): the memory limit of the
 /// call, `{"memoryBytes": n}`. `None` for each other request.
 #[cfg(feature = "test-support")]
 fn test_memory(outside: &Outside, request: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(request).ok()?;
+    let value: Value = ferrobase_json::from_str(request).ok()?;
     (value.get("op")?.as_str()? == "test.memory").then(|| json!({ "memoryBytes": outside.memory_bytes }).to_string())
 }
 
@@ -1544,6 +1639,8 @@ enum Answer {
     Replayed(String),
     /// The answer text of a request of `tokens` or `codes`.
     Text(String),
+    /// A committed record write outside a transaction, with its sequence (`written_text`).
+    Written(Written),
 }
 
 async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside: &Outside, parsed: Parsed) -> Answer {
@@ -1633,7 +1730,23 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
                 Err(refusal) => TxReply::Failed(refusal),
             }
         }
-        (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated, actor.as_ref()).await,
+        // A record write keeps the sequence of its commit for its answer (`written_text`).
+        (None, _, Request::Data(TxRequest::Write { authority, ops, records })) => {
+            let target = Target {
+                authority,
+                origin: write_origin(outside, actor.as_ref()),
+                ops,
+                records,
+                key: job_key,
+                run: outside.job.clone(),
+                generated,
+            };
+            return match outside_write(outside, target).await {
+                Ok(written) => Answer::Written(written),
+                Err(refusal) => Answer::Reply(TxReply::Failed(refusal)),
+            };
+        }
+        (None, _, Request::Data(request)) => outside_request(outside, request, job_key, actor.as_ref()).await,
     };
     Answer::Reply(reply)
 }
@@ -1898,30 +2011,45 @@ fn write_origin(outside: &Outside, actor: Option<&ferrobase_data::UserId>) -> Or
     }
 }
 
-/// A request of a call outside a transaction: a read on a reader connection, a write through a server session. `key`
-/// is the key of a record write of a job run; `generated` the places of its create ops whose id the run made; `actor`
-/// the user that `db.withActor` named for a write or a raw statement.
+/// A record write of a call outside a transaction, through a server session (`write`). At the limit of the call, the
+/// call gives the claim up: before the writer begins the write, the blocking task then writes nothing, and a write that
+/// waits for the writer does not run; after it, the end of the call waits for this future (`Place::attempt`). When this
+/// future is dropped another way, the drop abandons the claim.
+async fn outside_write(outside: &Outside, target: Target) -> Result<Written, DbError> {
+    let claim = AbandonOnDrop(outside.claim.clone());
+    let held = claim.0.clone();
+    let written = write(outside.pool.clone(), outside.database.clone(), target, outside.ends, held).await;
+    drop(claim);
+    if let Ok(written) = &written {
+        outside.note_commit(written.seq);
+    }
+    written
+}
+
+/// A request of a call outside a transaction, other than a record write (`outside_write`): a read on a reader
+/// connection, an enqueue, a KV operation, a raw statement or an audit event. `key` is the key of an audit event of a job
+/// run; `actor` the user that `db.withActor` named for a raw statement or an event.
 async fn outside_request(
     outside: &Outside,
     request: TxRequest,
     key: Option<JobWriteKey>,
-    generated: Vec<usize>,
     actor: Option<&ferrobase_data::UserId>,
 ) -> TxReply {
     let database = outside.database.clone();
     let answer = match request {
-        TxRequest::Get { authority, collection, id } => {
-            blocking(move || database.get_record(&authority, &collection, &id).map(TxReply::Record).map_err(|cause| DbError::from(&cause)))
-                .await
-        }
-        TxRequest::Find { authority, collection, filter, order, limit, expand } => {
+        TxRequest::Get { authority, collection, id, fields, memory_bytes } => {
             blocking(move || {
-                match &expand {
-                    Some(plan) => database.find_records_expanded(&authority, &collection, filter.as_ref(), &order, limit, plan),
-                    None => database.find_records(&authority, &collection, filter.as_ref(), &order, limit),
-                }
-                .map(TxReply::Records)
-                .map_err(|cause| DbError::from(&cause))
+                database
+                    .get_record_shaped(&authority, &collection, &id, fields.as_deref(), memory_bytes)
+                    .map(TxReply::Record)
+                    .map_err(|cause| DbError::from(&cause))
+            })
+            .await
+        }
+        TxRequest::Find { authority, collection, filter, order, limit, expand, shape } => {
+            blocking(move || {
+                let query = FindQuery { filter: filter.as_ref(), order: &order, limit, expand: expand.as_ref(), shape: &shape };
+                database.find_records_shaped(&authority, &collection, &query).map(TxReply::Records).map_err(|cause| DbError::from(&cause))
             })
             .await
         }
@@ -1965,22 +2093,8 @@ async fn outside_request(
                 TxReply::SqlRows(rows)
             })
         }
-        TxRequest::Write { authority, ops } => {
-            let (pool, origin, ends) = (outside.pool.clone(), write_origin(outside, actor), outside.ends);
-            // At the limit of the call, the call gives the claim up: before the writer begins the write, the blocking
-            // task then writes nothing, and a write that waits for the writer does not run; after it, the end of the
-            // call waits for this future (`Place::attempt`). When this future is dropped another way, the drop abandons
-            // the claim.
-            let claim = AbandonOnDrop(outside.claim.clone());
-            let held = claim.0.clone();
-            let target = Target { authority, origin, ops, key, run: outside.job.clone(), generated };
-            let written = write(pool, database, target, ends, held).await;
-            drop(claim);
-            written.map(|written| {
-                outside.note_commit(written.seq);
-                TxReply::Written(written.records)
-            })
-        }
+        // Served by `serve_parsed` with `outside_write`: this arm is a defect of the caller, and it answers with an error.
+        TxRequest::Write { .. } => Err(invalid("db", "a record write was not served by outside_write")),
         TxRequest::Enqueue(job) => {
             // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
             // that ended before the writer reached it is not stored.
@@ -2067,6 +2181,8 @@ struct Target {
     authority: Authority,
     origin: Origin,
     ops: Vec<Op>,
+    /// True when the answer has the stored records (`TxRequest::Write::records`).
+    records: bool,
     key: Option<JobWriteKey>,
     /// The job run of the call, for a write with a key.
     run: Option<JobRun>,
@@ -2139,6 +2255,7 @@ struct Ready {
     authority: Authority,
     origin: Origin,
     ops: Vec<Op>,
+    records: bool,
     key: Option<JobWriteKey>,
     replayed: bool,
 }
@@ -2151,7 +2268,7 @@ fn ended() -> DbError {
 /// The reads of a record write before its server session: the stored answer of its key, and the creates of a run
 /// again (see `write`).
 fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) -> Result<Ready, DbError> {
-    let Target { authority, origin, mut ops, key, run, generated } = target;
+    let Target { authority, origin, mut ops, records, key, run, generated } = target;
     if claim.is_gone() {
         return Err(ended());
     }
@@ -2173,7 +2290,7 @@ fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) 
     if let Some(run) = run.as_ref().filter(|run| run.has_diverged()) {
         creates_as_updates(database, run, &mut ops, &generated)?;
     }
-    Ok(Ready { authority, origin, ops, key, replayed })
+    Ok(Ready { authority, origin, ops, records, key, replayed })
 }
 
 /// The guards (with a session and a user) and the write of a record write, on the blocking pool (see `write`).
@@ -2185,7 +2302,7 @@ fn with_session(
     ends: Instant,
     claim: &Arc<WriteClaim>,
 ) -> Result<Written, DbError> {
-    let Ready { authority, origin, ops, key, .. } = ready;
+    let Ready { authority, origin, ops, records, key, .. } = ready;
     let authority = &authority;
     if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
         let ids: Vec<(CollectionName, RowId)> = ops
@@ -2219,10 +2336,91 @@ fn with_session(
     }
     let session = session.map(|lease| -> Box<dyn HookSession> { Box::new(lease) });
     let written = match &key {
-        Some(key) => database.write_job_unless_gone(authority, origin, key, ops, session, claim.clone()),
-        None => database.write_unless_gone(authority, origin, ops, session, claim.clone()),
+        Some(key) => database.write_job_unless_gone(authority, origin, key, ops, session, records, claim.clone()),
+        None => database.write_unless_gone(authority, origin, ops, session, records, claim.clone()),
     };
     written.map_err(|cause| DbError::from(&cause))
+}
+
+/// The code of a committed write whose rows are not sent to the call (G121-(2)).
+const WRITTEN_NOT_SENT: &str = "written_not_sent";
+
+/// The message of `written_not_sent`. `parseWritten` gives the same text, so the two paths cannot drift.
+pub(crate) const WRITTEN_NOT_SENT_MESSAGE: &str =
+    "the write is committed, but its record does not fit in the memory of the call: read the row again, or write with { record: false }";
+
+/// The answer to a committed record write outside a transaction: `{"seq":N,"written":[…]}`, written straight from the
+/// rows with no `Value` tree, in ASCII only (`AsciiOnly`, ruling R31). The JS half parses it with `parseWritten`,
+/// which takes a parse that runs out of memory. An ASCII text is an 8-bit JS string of its own length, and the native
+/// reads it with no copy; so a text longer than half the call memory cannot parse in the call (its JS string and its
+/// parse each take about its length or more). It is not sent: the answer is the error `written_not_sent` with the seq
+/// and no rows (ruling R17). After a divergence of the job run the text has `"diverged":true` (`serve_outside`): it is
+/// written here, in the one serialization that the guard measures (ruling R43).
+fn written_text(written: &Written, diverged: bool, memory_bytes: usize) -> String {
+    #[derive(serde::Serialize)]
+    struct Reply<'a> {
+        seq: u64,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        diverged: bool,
+        written: &'a [Row],
+    }
+    match ascii_json(&Reply { seq: written.seq, diverged, written: &written.records }) {
+        Ok(text) if text.len() <= memory_bytes / 2 => text,
+        Ok(_) => {
+            let mut answer = json!({ "error": {
+                "code": WRITTEN_NOT_SENT,
+                "message": WRITTEN_NOT_SENT_MESSAGE,
+                "field": null,
+                "reason": null,
+                "seq": written.seq,
+            } });
+            if diverged {
+                answer["diverged"] = Value::Bool(true);
+            }
+            answer.to_string()
+        }
+        Err(cause) => error_text(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))),
+    }
+}
+
+/// The JSON text of `value` in ASCII only (`AsciiOnly`): the form of a write reply (`written_text`). Other answers
+/// keep the default form (ruling R44).
+///
+/// # Errors
+///
+/// The text of the serialization error of `value`.
+fn ascii_json(value: &impl serde::Serialize) -> Result<String, String> {
+    let mut text = Vec::new();
+    value.serialize(&mut serde_json::Serializer::with_formatter(&mut text, AsciiOnly)).map_err(|cause| cause.to_string())?;
+    String::from_utf8(text).map_err(|cause| cause.to_string())
+}
+
+/// A compact JSON formatter that writes each character above U+007F as `\uXXXX` (a surrogate pair above U+FFFF).
+/// Outside a string JSON has only ASCII, so a raw fragment needs the same escape only inside its strings.
+struct AsciiOnly;
+
+impl serde_json::ser::Formatter for AsciiOnly {
+    fn write_string_fragment<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, fragment: &str) -> std::io::Result<()> {
+        write_ascii(writer, fragment)
+    }
+
+    fn write_raw_fragment<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, fragment: &str) -> std::io::Result<()> {
+        write_ascii(writer, fragment)
+    }
+}
+
+/// Writes `fragment` with each character above U+007F as its UTF-16 escapes.
+fn write_ascii<W: ?Sized + std::io::Write>(writer: &mut W, fragment: &str) -> std::io::Result<()> {
+    let mut start = 0;
+    for (place, wide) in fragment.char_indices().filter(|(_, character)| !character.is_ascii()) {
+        writer.write_all(&fragment.as_bytes()[start..place])?;
+        let mut units = [0u16; 2];
+        for unit in wide.encode_utf16(&mut units).iter() {
+            write!(writer, "\\u{unit:04x}")?;
+        }
+        start = place + wide.len_utf8();
+    }
+    writer.write_all(&fragment.as_bytes()[start..])
 }
 
 /// The text of the answer to a request: a JSON object with one key that names the kind of the reply.
@@ -2297,7 +2495,12 @@ pub(crate) fn error_text(refusal: &DbError) -> String {
 }
 
 fn error_value(refusal: &DbError) -> Value {
-    json!({ "error": { "code": refusal.code, "message": refusal.message, "field": refusal.field, "reason": refusal.reason } })
+    Value::Object(error_map(refusal))
+}
+
+fn error_map(refusal: &DbError) -> Map<String, Value> {
+    let error = json!({ "code": refusal.code, "message": refusal.message, "field": refusal.field, "reason": refusal.reason });
+    Map::from_iter([("error".to_string(), error)])
 }
 
 /// The attached database of `pool`, or the refusal of a call of a pool with none.
@@ -2309,13 +2512,54 @@ pub(crate) fn attached(pool: &Pool) -> Result<Arc<Database>, String> {
 mod tests {
     use super::*;
 
+    /// Ruling R31: the write reply is ASCII only, each wide character as `\uXXXX` (a pair above U+FFFF), in a text
+    /// value, in a json value and in a key; a parse gives the same rows. After a divergence (ruling R43) the same text
+    /// has `diverged`, and the guard text has it too.
+    #[test]
+    fn the_write_reply_is_ascii_and_parses_to_the_same_rows() {
+        let text = "é € 😀 \" \\ \n";
+        let mut record = Row::new();
+        record.insert("title".to_string(), RowValue::Text(text.to_string()));
+        record.insert("data".to_string(), RowValue::Json(json!({ "ünï": text })));
+        let written = Written { seq: 7, records: vec![record] };
+        let rows = json!([{ "title": text, "data": { "ünï": text } }]);
+        for diverged in [false, true] {
+            let reply = written_text(&written, diverged, usize::MAX);
+            assert!(reply.is_ascii(), "{reply}");
+            assert!(reply.contains(r"\u00e9 \u20ac \ud83d\ude00"), "{reply}");
+            let parsed: Value = serde_json::from_str(&reply).unwrap();
+            let mut expected = json!({ "seq": 7, "written": rows });
+            if diverged {
+                expected["diverged"] = Value::Bool(true);
+            }
+            assert_eq!(parsed, expected);
+        }
+        let guarded: Value = serde_json::from_str(&written_text(&written, true, 0)).unwrap();
+        assert_eq!(
+            (&guarded["error"]["code"], &guarded["error"]["seq"], &guarded["diverged"]),
+            (&json!(WRITTEN_NOT_SENT), &json!(7), &json!(true))
+        );
+    }
+
+    /// Ruling R44: an answer of a diverged run that is not a write keeps the default form (raw UTF-8) and gets
+    /// `diverged`. A text that is not a JSON object fails closed: an error answer that still says `diverged`.
+    #[test]
+    fn a_diverged_answer_keeps_its_form_and_fails_closed() {
+        let marked = with_diverged(r#"{"records":[{"title":"é"}]}"#.to_string());
+        assert!(marked.contains('é'), "{marked}");
+        let parsed: Value = serde_json::from_str(&marked).unwrap();
+        assert_eq!(parsed, json!({ "records": [{ "title": "é" }], "diverged": true }));
+        let failed: Value = serde_json::from_str(&with_diverged("not json".to_string())).unwrap();
+        assert_eq!((&failed["error"]["code"], &failed["diverged"]), (&json!("server_error"), &json!(true)));
+    }
+
     /// The refusal code of `hook_request` for a raw SQL request of `view` in a hook of a package with no grant.
     fn hook_code(view: &str) -> String {
         let package = PackageName::parse("crm").unwrap();
         let access = Arc::new(PackageAccess::new(Default::default()));
         let grants = PackageGrants::default();
         let request = json!({ "view": view, "op": "sql", "text": "SELECT 1", "name": "db.sql" }).to_string();
-        let refusal = hook_request(&CallScope::Hook, &request, None, (&package, &access, &grants)).unwrap_err();
+        let refusal = hook_request(&CallScope::Hook, &request, None, (&package, &access, &grants), None).unwrap_err();
         serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"].as_str().unwrap().to_string()
     }
 
@@ -2341,16 +2585,60 @@ mod tests {
                 .to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
         for scope in &[CallScope::Hook, guard, CallScope::DataStep] {
-            let Err(refusal) = hook_request(scope, &publish, None, (&package, &access, &grants)) else {
+            let Err(refusal) = hook_request(scope, &publish, None, (&package, &access, &grants), None) else {
                 panic!("a publish in a lease must be refused")
             };
             assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "unavailable_here", "{refusal}");
             assert!(refusal.contains("beforeCommit"), "{refusal}");
         }
         let read = json!({ "view": "ctx", "op": "kv", "name": "kv.get", "as": null, "kind": "get", "key": "a" }).to_string();
-        assert!(hook_request(&CallScope::Hook, &read, None, (&package, &access, &grants)).is_ok());
+        assert!(hook_request(&CallScope::Hook, &read, None, (&package, &access, &grants), None).is_ok());
         let get = json!({ "view": "ctx", "op": "get", "name": "db.get", "as": null, "collection": "notes/notes", "id": "a" }).to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
-        assert!(hook_request(&guard, &get, None, (&package, &access, &grants)).is_ok());
+        assert!(hook_request(&guard, &get, None, (&package, &access, &grants), None).is_ok());
+    }
+
+    /// R5 of G118: `records` is a required boolean of a `write` message, so that a write with no flag fails closed and is
+    /// never served with a default.
+    #[test]
+    fn a_write_message_with_no_records_flag_is_refused() {
+        let package = PackageName::parse("notes").unwrap();
+        let access = Arc::new(PackageAccess::single(package.clone()));
+        let grants = PackageGrants::default();
+        let ops = json!([{ "update": "notes/notes", "id": "a", "set": { "title": "t" } }]);
+        let write = |records: Option<Value>| {
+            let mut message = json!({ "view": "ctx", "op": "write", "name": "db.batch", "as": null, "ops": ops });
+            if let Some(records) = records {
+                message["records"] = records;
+            }
+            hook_request(&CallScope::Hook, &message.to_string(), None, (&package, &access, &grants), None)
+        };
+        for records in [None, Some(Value::Null), Some(json!("false")), Some(json!(0))] {
+            let Err(refusal) = write(records.clone()) else { panic!("a write with records {records:?} must be refused") };
+            let refusal: Value = serde_json::from_str(&refusal).unwrap();
+            assert_eq!(refusal["error"]["code"], "server_error", "{refusal}");
+            assert!(refusal["error"]["message"].as_str().unwrap().contains("a write has a boolean records"), "{refusal}");
+        }
+        for records in [false, true] {
+            match write(Some(Value::Bool(records))) {
+                Ok(TxRequest::Write { records: parsed, .. }) => assert_eq!(parsed, records),
+                other => panic!("a write with records {records} must parse: {other:?}"),
+            }
+        }
+    }
+
+    /// R44 of g118: the answer of a run that diverged keeps `diverged: true`. An answer whose text the guard refuses (a
+    /// stored row with a token key of serde_json) fails closed as `server_error`, with the flag; the twin keeps its fields.
+    #[test]
+    fn a_diverged_answer_keeps_its_flag() {
+        let plain = serde_json::from_str::<Value>(&with_diverged(json!({ "record": { "a": 1 } }).to_string())).unwrap();
+        assert_eq!(plain, json!({ "record": { "a": 1 }, "diverged": true }));
+        for marker in ["$serde_json::private::RawValue", "$serde_json::private::Number"] {
+            let stored = json!({ "record": { "data": { marker: "{\"a\": 1}" } } }).to_string();
+            let answer = serde_json::from_str::<Value>(&with_diverged(stored)).unwrap();
+            assert_eq!(answer["diverged"], true, "{marker}: {answer}");
+            assert_eq!(answer["error"]["code"], "server_error", "{marker}: {answer}");
+            assert!(answer.get("record").is_none(), "{marker}: {answer}");
+        }
     }
 }

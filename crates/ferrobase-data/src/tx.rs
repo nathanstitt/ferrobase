@@ -25,7 +25,7 @@ use crate::{
     names::{CollectionName, PackageName, RowId},
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
-    server_read::{expanded_on, find_on, get_on},
+    server_read::{FindQuery, find_shaped_on, get_on},
     session::{DbError, HookAuthority, HookSession, Limit, Origin, TxReply, TxRequest, TxServer, WriteSource},
 };
 
@@ -121,17 +121,15 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     fn dispatch(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
         let (conn, schema) = (self.w.conn, self.w.schema);
         match request {
-            TxRequest::Get { authority, collection, id } => match get_on(conn, schema, &authority, &collection, &id) {
-                Ok(record) => TxReply::Record(record),
-                Err(error) => self.read_failure(error),
-            },
-            TxRequest::Find { authority, collection, filter, order, limit, expand } => {
-                let found = find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit);
-                let found = match &expand {
-                    Some(plan) => found.and_then(|rows| expanded_on(conn, schema, &authority, &collection, rows, plan)),
-                    None => found,
-                };
-                match found {
+            TxRequest::Get { authority, collection, id, fields, memory_bytes } => {
+                match get_on(conn, schema, &authority, &collection, &id, (fields.as_deref(), memory_bytes)) {
+                    Ok(record) => TxReply::Record(record),
+                    Err(error) => self.read_failure(error),
+                }
+            }
+            TxRequest::Find { authority, collection, filter, order, limit, expand, shape } => {
+                let query = FindQuery { filter: filter.as_ref(), order: &order, limit, expand: expand.as_ref(), shape: &shape };
+                match find_shaped_on(conn, schema, &authority, &collection, &query) {
                     Ok(records) => TxReply::Records(records),
                     Err(error) => self.read_failure(error),
                 }
@@ -148,7 +146,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                     Err(error) => self.failure(error),
                 }
             }
-            TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
+            TxRequest::Write { authority, ops, records } => self.write(&authority, ops, records, session),
             TxRequest::Sql { text, params, scope } => self.raw(&text, &params, scope.as_ref()),
             TxRequest::Enqueue(job) => self.enqueue(&job),
             TxRequest::Kv(op) => self.kv(&op),
@@ -162,8 +160,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
 
     /// A record write: its ops in order, in a savepoint, so that a write that fails leaves nothing of any of its
     /// ops and the caller can go on. A failure that is not a decision about the ops is also put in
-    /// `Batch::fatal`, so the transaction rolls back.
-    fn write(&mut self, authority: &Authority, ops: Vec<Op>, session: &mut dyn HookSession) -> TxReply {
+    /// `Batch::fatal`, so the transaction rolls back. With `wanted` false the answer has no record.
+    fn write(&mut self, authority: &Authority, ops: Vec<Op>, wanted: bool, session: &mut dyn HookSession) -> TxReply {
         let depth = self.origin.depth;
         if depth > self.w.limits.depth {
             let chain: Vec<String> = self.chain.iter().map(ToString::to_string).collect();
@@ -182,7 +180,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
-        let place = Place { origin: &self.origin, outer: self.outer, chain: &self.chain, guards_in_tx: true, records: true };
+        let place = Place { origin: &self.origin, outer: self.outer, chain: &self.chain, guards_in_tx: true, records: wanted };
         let mut records = Vec::new();
         let mut failure = None;
         for op in ops {
@@ -617,7 +615,10 @@ pub(crate) fn serve_transaction(
             // The mark of a seeded row is no change of a record: it commits with no stamp and no new number, so a put of the
             // values that a row has gives no client a change (plan 4d, review 1 of Task 5).
             let marked = if batch.seeded_written > 0 {
-                tx.commit().map_err(|error| write_storage(format!("the commit of a seed mark failed: {error}")))
+                // A commit with no `finish_batch`: the changes of the transaction can cancel out and still be over the cap.
+                feed.capture
+                    .check()
+                    .and_then(|()| tx.commit().map_err(|error| write_storage(format!("the commit of a seed mark failed: {error}"))))
             } else {
                 roll_back(tx, origin);
                 Ok(())
@@ -748,7 +749,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        database::{Commit, Options},
+        database::{Commit, Options, ReadShape},
         names::PackageName,
         scalar::{Row, Value},
         schema::Schema,
@@ -831,7 +832,10 @@ mod tests {
     fn writes_that_come_during_a_transaction_wait_and_run_after_it_in_order() {
         let (db, commits, _dir) = open();
         let tx = begin(&db);
-        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
+        assert!(matches!(
+            tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")], records: true }),
+            TxReply::Written(_)
+        ));
         let waiting: Vec<_> = ["w1", "w2", "w3"].into_iter().map(|id| queued(&db, id)).collect();
         let find = || TxRequest::Find {
             authority: Authority::Full,
@@ -840,6 +844,7 @@ mod tests {
             order: Vec::new(),
             limit: None,
             expand: None,
+            shape: ReadShape::default(),
         };
         assert_eq!(titles(tx.request(find())), vec![Value::Text("own".into())], "no queued write ran inside the transaction");
         let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
@@ -856,7 +861,10 @@ mod tests {
     fn a_commit_whose_answer_nobody_waits_for_stands_and_the_writer_goes_on() {
         let (db, commits, _dir) = open();
         let tx = begin(&db);
-        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
+        assert!(matches!(
+            tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")], records: true }),
+            TxReply::Written(_)
+        ));
         let (reply, answer) = mpsc::channel();
         drop(answer);
         tx.requests.send((TxRequest::Commit { key: None }, reply, None)).unwrap();

@@ -19,6 +19,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-log = "0.2"
 serde_json.workspace = true
+# The one JSON parse boundary: the stored fields of a log row parse through it.
+ferrobase-json = { path = "../ferrobase-json" }
 serde.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true

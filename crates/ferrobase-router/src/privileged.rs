@@ -997,7 +997,7 @@ fn lost(error: io::Error) -> PrivError {
 /// Reads one answer of the helper.
 async fn read_answer(stream: &mut UnixStream) -> Result<Answer, PrivError> {
     let body = wire::read_frame(stream, MAX_HELPER_FRAME, None).await.map_err(|error| PrivError::Lost(error.to_string()))?;
-    serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
+    ferrobase_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
 }
 
 /// The held control connection of one exchange. Its drop discards the connection (sets it to `None`, which closes
@@ -1052,7 +1052,7 @@ async fn read_answer_in(stream: &mut UnixStream, timer: &dyn Timer, seams: &Read
         }
         let body =
             wire::read_frame_rest(stream, first[0], MAX_HELPER_FRAME, timer).await.map_err(|error| PrivError::Lost(error.to_string()))?;
-        match serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))? {
+        match ferrobase_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))? {
             Answer::Progress {} => count(seams.progress.as_ref()),
             answer => return Ok(answer),
         }
@@ -1074,4 +1074,42 @@ async fn open_stream(root: &Path, expect: Expect) -> Result<UnixStream, PrivErro
         return Err(PrivError::PeerNotRoot(peer));
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    const BUILD_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// The answer of the control connection for a `sealed` frame whose inputs are `inputs` (JSON text).
+    async fn sealed_answer(inputs: &str) -> Result<Answer, PrivError> {
+        let body = format!(r#"{{"answer":"sealed","key":"{BUILD_ID}-0123456789abcdef","buildId":"{BUILD_ID}","inputs":{inputs}}}"#);
+        let (mut helper, mut router) = UnixStream::pair().unwrap();
+        let length = u32::try_from(body.len()).unwrap();
+        helper.write_all(&length.to_be_bytes()).await.unwrap();
+        helper.write_all(body.as_bytes()).await.unwrap();
+        read_answer_in(&mut router, &SystemTimer, &ReadSeams::default()).await
+    }
+
+    // The helper runs as root, but its answer still goes through the one JSON boundary: a `Sealed.inputs` with a
+    // serde_json token key is refused, not parsed a second time.
+    #[tokio::test]
+    async fn a_sealed_answer_with_a_token_key_in_its_inputs_is_refused() {
+        let twin = sealed_answer(r#"{"app":"[1]"}"#).await;
+        assert!(matches!(twin, Ok(Answer::Sealed { .. })), "the twin passes: {twin:?}");
+        // A key that only looks like the token (a space at its end) is an ordinary key, kept as it is.
+        let near = sealed_answer(r#"{"$serde_json::private::RawValue ":"[1]"}"#).await;
+        assert!(
+            matches!(&near, Ok(Answer::Sealed { inputs, .. }) if *inputs == serde_json::json!({"$serde_json::private::RawValue ": "[1]"})),
+            "a near-miss key passes unchanged: {near:?}"
+        );
+        let answer = sealed_answer(r#"{"$serde_json::private::RawValue":"[1]"}"#).await;
+        assert!(
+            matches!(&answer, Err(PrivError::Lost(message)) if message.contains("reserved")),
+            "a token key in the inputs is refused: {answer:?}"
+        );
+    }
 }

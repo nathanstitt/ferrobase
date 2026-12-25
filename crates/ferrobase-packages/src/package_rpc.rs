@@ -96,7 +96,7 @@ struct Pending {
 #[derive(Debug)]
 pub struct CallRecord {
     /// The commit sequence of the call, and the mark of a caller that a recheck found gone.
-    seq: CallSeq,
+    seq: Arc<CallSeq>,
     pending: Mutex<Pendings>,
     /// True once the call is over ([`CallRecord::end`] or [`CallRecord::abandon`] ran); [`RustCall::over`] waits on it.
     over: tokio::sync::watch::Sender<bool>,
@@ -114,11 +114,13 @@ impl CallRecord {
     /// A record with no commit.
     #[must_use]
     pub fn new() -> Arc<CallRecord> {
-        Arc::new(CallRecord {
-            seq: CallSeq::default(),
-            pending: Mutex::new(Pendings::default()),
-            over: tokio::sync::watch::channel(false).0,
-        })
+        CallRecord::recording(Arc::default())
+    }
+
+    /// A record whose commit sequence goes into `seq`, which the caller of the call holds too.
+    #[must_use]
+    pub fn recording(seq: Arc<CallSeq>) -> Arc<CallRecord> {
+        Arc::new(CallRecord { seq, pending: Mutex::new(Pendings::default()), over: tokio::sync::watch::channel(false).0 })
     }
 
     /// Opens the claim of one write. The write keeps the sender until its blocking closure ends.
@@ -353,10 +355,13 @@ impl CallerDb {
         let collection = self.call.collection(collection)?;
         let filter = match filter {
             Value::Null => None,
-            other => Some(
-                condition_from_str(&other.to_string())
-                    .map_err(|_| RustRpcError::new("invalid_expression", "the filter is not a valid condition"))?,
-            ),
+            // A Rust package can build the filter from any data, not only from checked JSON: the check refuses a token
+            // key before the text is parsed again.
+            other => {
+                let invalid = || RustRpcError::new("invalid_expression", "the filter is not a valid condition");
+                ferrobase_json::check_value(&other).map_err(|_| invalid())?;
+                Some(condition_from_str(&other.to_string()).map_err(|_| invalid())?)
+            }
         };
         let (db, user) = (self.call.cx.db().clone(), self.call.identity.user.clone());
         let read = ferrobase_spawn::spawn_blocking(move || db.find_for_user(&user, &collection, filter.as_ref())).await;
@@ -486,7 +491,7 @@ impl RustFunction {
         Fut: Future<Output = Result<R, RustRpcError>> + Send + 'static,
     {
         let handler: RustHandler = Arc::new(move |call: RustCall| -> PackageFuture<'static, Result<Value, RustRpcError>> {
-            match serde_json::from_value::<A>(call.args().clone()) {
+            match ferrobase_json::from_value::<A>(call.args().clone()) {
                 // The service has refused such arguments already (`args_fit`).
                 Err(_) => Box::pin(async { Err(RustRpcError::new("server_error", "the arguments do not fit this function")) }),
                 Ok(args) => {
@@ -499,7 +504,7 @@ impl RustFunction {
                 }
             }
         });
-        let args_fit: Arc<dyn Fn(&Value) -> bool + Send + Sync> = Arc::new(|args| serde_json::from_value::<A>(args.clone()).is_ok());
+        let args_fit: Arc<dyn Fn(&Value) -> bool + Send + Sync> = Arc::new(|args| ferrobase_json::from_value::<A>(args.clone()).is_ok());
         RustFunction { name, scope, args_ts, result_ts, args_fit, handler }
     }
 }

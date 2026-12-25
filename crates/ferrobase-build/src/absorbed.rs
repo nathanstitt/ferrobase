@@ -97,7 +97,7 @@ fn installed_names(app: &Path) -> Result<BTreeSet<String>, BuildError> {
         Err(error) => return Err(io("read", file)(error)),
     };
     let package: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
+        ferrobase_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
     let Some(package) = package.as_object() else {
         return Err(BuildError::AppPackageJson { reason: "the file is not a JSON object".to_owned() });
     };

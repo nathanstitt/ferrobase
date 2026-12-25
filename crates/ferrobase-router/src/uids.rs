@@ -607,7 +607,9 @@ fn change_error(step: &'static str, error: &io::Error) -> PrivError {
 }
 
 /// True when `now` is still the entry that the check of its batch saw as `found`: the same file (device and inode), the
-/// same kind, an owner that the walk may change, and for a regular file one link (fix round 1, I2).
+/// same kind, an owner that the walk may change, and for a regular file one link (fix round 1, I2). A new entry can get
+/// the inode of a removed one: it passes only with the same kind, such an owner and one link, so the walk may change it
+/// as it may change each entry of the tree.
 fn same_entry(now: &Facts, found: &Facts, ids: &UidMap) -> bool {
     now.id == found.id && now.kind == found.kind && ids.may_hold(now.uid) && (now.kind != Kind::File || now.nlink == 1)
 }

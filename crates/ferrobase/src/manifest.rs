@@ -141,7 +141,7 @@ async fn load_labeled(app: &Path, package_dir: &Path, file: &str, package: Optio
         .context("the manifest evaluation thread panicked")?;
     let json =
         evaluated.map_err(|failure| error("manifest_eval", failure.to_string().replace("a schema must be", "a manifest must be")))?;
-    let name = serde_json::from_str::<serde_json::Value>(&json)
+    let name = ferrobase_json::from_str::<serde_json::Value>(&json)
         .ok()
         .and_then(|value| value.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
         .filter(|name| ferrobase_build::is_package_directory(name))

@@ -1256,7 +1256,7 @@ async fn handle(request: Request<Incoming>, admin: Arc<Admin>, read: ReadSignal)
         Err(error) if error.is::<LengthLimitError>() => return Ok(failure(&too_large)),
         Err(_) => return Ok(failure(&AdminError::new("invalid_request", 400, "the body did not come whole"))),
     };
-    let op: AdminOp = match serde_json::from_slice(&body) {
+    let op: AdminOp = match ferrobase_json::from_slice(&body) {
         Ok(op) => op,
         Err(error) => {
             // The text of serde names a field, a variant or a type, and the place; the body holds no secret.
@@ -1312,7 +1312,9 @@ pub async fn call(root: &Path, op: &AdminOp) -> Result<AdminAnswer, CallError> {
     let answered = sender.send_request(request).await;
     let result = match answered {
         Ok(response) => match Limited::new(response.into_body(), MAX_ANSWER).collect().await {
-            Ok(body) => serde_json::from_slice::<AdminAnswer>(&body.to_bytes()).map_err(|error| CallError::BadAnswer(error.to_string())),
+            Ok(body) => {
+                ferrobase_json::from_slice::<AdminAnswer>(&body.to_bytes()).map_err(|error| CallError::BadAnswer(error.to_string()))
+            }
             Err(error) => Err(CallError::BadAnswer(error.to_string())),
         },
         Err(error) => Err(CallError::Closed(error)),

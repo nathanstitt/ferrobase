@@ -27,7 +27,7 @@ use crate::{
 /// `{"_session": "mfa"}`, `{"_session": "kind"}`, `{"_session": "package"}` and `{"_session": "reason"}` of a rule (1c
 /// spec section 22a; the last two from the package-sessions plan). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
-/// `thumbs` (part 1e-2).
+/// `thumbs` (part 1e-2); a `text` field can also have `maxBytes`.
 pub const FORMAT_VERSION: u64 = 6;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
@@ -289,6 +289,8 @@ pub struct Field {
     pub read: Option<Expr>,
     /// Who may change the field's value: a condition on the user and the row. `None`: every user who may write the row.
     pub write: Option<Expr>,
+    /// The most UTF-8 bytes of a text value; `None`: no limit. Only a text field has one.
+    pub max_bytes: Option<u64>,
 }
 
 impl Field {
@@ -887,16 +889,17 @@ const NULL_DEFAULT: &str = "a default cannot be null; leave the default out";
 const RELATION_DEFAULT: &str = "a relation field cannot have a default";
 const FILE_DEFAULT: &str = "a file field cannot have a default";
 
-/// The largest `maxBytes` of a file field: 2^53 - 1, the largest integer that a JavaScript number holds exactly.
-const MAX_FILE_BYTES: u64 = 9_007_199_254_740_991;
+/// The largest `maxBytes` of a file field and of a server find: 2^53 - 1, the largest integer that a JavaScript number
+/// holds exactly.
+pub(crate) const MAX_SAFE_INTEGER_BYTES: u64 = 9_007_199_254_740_991;
 
-/// The `maxBytes` of a file field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
-fn file_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
-    let refused = || format!("\"maxBytes\" must be null or an integer from 1 to {MAX_FILE_BYTES}");
+/// The `maxBytes` of a file or text field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
+fn field_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
+    let refused = || format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}");
     match json {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Number(number) => {
-            number.as_u64().filter(|bytes| (1..=MAX_FILE_BYTES).contains(bytes)).map(Some).ok_or_else(refused)
+            number.as_u64().filter(|bytes| (1..=MAX_SAFE_INTEGER_BYTES).contains(bytes)).map(Some).ok_or_else(refused)
         }
         _ => Err(refused()),
     }
@@ -1099,8 +1102,8 @@ fn compile_field(
         if public.is_some() {
             return Err(only("public", "file"));
         }
-        if max_bytes.is_some() {
-            return Err(only("maxBytes", "file"));
+        if max_bytes.is_some() && field_type != "text" {
+            return Err(only("maxBytes", "text or file"));
         }
         if types.is_some() {
             return Err(only("types", "file"));
@@ -1109,6 +1112,11 @@ fn compile_field(
             return Err(only("thumbs", "file"));
         }
     }
+    // A file field takes its own `maxBytes` into its options below.
+    let text_max_bytes = match &max_bytes {
+        Some(json) if field_type == "text" => field_max_bytes(json.clone())?,
+        _ => None,
+    };
     let field_type = match field_type.as_str() {
         "text" => FieldType::Text,
         "int" => FieldType::Int,
@@ -1118,7 +1126,7 @@ fn compile_field(
         "json" => FieldType::Json,
         "file" => FieldType::File(FileOptions {
             public: public.ok_or("a field of type file needs \"public\"")?,
-            max_bytes: file_max_bytes(max_bytes.ok_or("a field of type file needs \"maxBytes\"")?)?,
+            max_bytes: field_max_bytes(max_bytes.ok_or("a field of type file needs \"maxBytes\"")?)?,
             types: types.ok_or("a field of type file needs \"types\"")?,
             thumbs: thumbs.ok_or("a field of type file needs \"thumbs\"")?,
         }),
@@ -1145,7 +1153,7 @@ fn compile_field(
         other => return Err(format!("unknown type \"{other}\"")),
     };
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
-    Ok(Field { field_type, required, default, read, write })
+    Ok(Field { field_type, required, default, read, write, max_bytes: text_max_bytes })
 }
 
 /// Refuses an `offboard` value other than `reassign`, and the option on a field that is not a relation to the core
@@ -1164,11 +1172,20 @@ fn check_offboard(field: &Field, option: &str) -> Result<(), String> {
 
 /// The implicit `id` field of every collection. It has no field rules.
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, max_bytes: None }
 }
 
 /// The checks of one field that need no other collection.
 fn field_problem(field: &Field) -> Option<String> {
+    // The compiler makes neither case; a field that code builds fails closed here.
+    if let Some(max_bytes) = field.max_bytes {
+        if !matches!(field.field_type, FieldType::Text) {
+            return Some("\"maxBytes\" is only for a field of type text; the limit of a file is in its options".into());
+        }
+        if max_bytes == 0 {
+            return Some(format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}"));
+        }
+    }
     if let FieldType::Enum(values) = &field.field_type {
         if values.is_empty() {
             return Some("an enum needs at least one value".into());
@@ -1382,7 +1399,7 @@ impl Schema {
     /// Those of `from_compiled`, `ForeignCollection` and `OptionalPeerReference`.
     pub fn from_compiled_with_peers(package: &PackageName, json: &str, peers: &Peers) -> Result<Schema, SchemaError> {
         // The version first, so that a schema of another format gets the version message, not an error of its shape.
-        let version: VersionProbe = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        let version: VersionProbe = ferrobase_json::from_str(json).map_err(SchemaError::Parse)?;
         match version.format_version {
             Some(version) if version.as_u64() == Some(FORMAT_VERSION) => {}
             other => {
@@ -1393,7 +1410,7 @@ impl Schema {
             }
         }
         // From the text, not from a `serde_json::Value`: the rules keep a duplicate key (see `CompiledRules`).
-        let compiled: CompiledSchema = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        let compiled: CompiledSchema = ferrobase_json::from_str(json).map_err(SchemaError::Parse)?;
         let compiled_collections = compiled.collections.unique("collection").map_err(|message| SchemaError::Invalid {
             collection: package.to_string(),
             field: None,

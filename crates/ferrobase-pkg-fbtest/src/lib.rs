@@ -807,7 +807,7 @@ impl ferrobase_listen::Handler for Greet {
 /// `POST /api/fbtest/claim` with `{kind, value}`: sends a `Claim` of the name to the supervisor of the server (plan 9-1,
 /// ruling 22), as a package does when it verifies a domain. A server with no supervisor drops it.
 async fn claim(State(cx): State<Arc<PackageContext>>, body: String) -> Response {
-    let Ok(body) = serde_json::from_str::<Value>(&body) else {
+    let Ok(body) = ferrobase_json::from_str::<Value>(&body) else {
         return failure(StatusCode::BAD_REQUEST, "fbtest_claim", "the body is not JSON");
     };
     let (Some(kind), Some(value)) = (body["kind"].as_str(), body["value"].as_str()) else {
