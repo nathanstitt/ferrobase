@@ -20,7 +20,9 @@
 //!    the name pass would give that table word a plain `invalid_request`.
 //! 2. **The pass of each piece** (code `invalid_request`). A NUL byte is refused ([`ScanWhy::NulByte`]): SQLite
 //!    stops reading the statement at a NUL, so the scan must not read more than SQLite. A piece must end in plain
-//!    text, never inside a string, a quoted name, a blob or a comment ([`ScanWhy::Unterminated`]). A parameter mark
+//!    text, never inside a string, a quoted name, a blob or a comment ([`ScanWhy::Unterminated`]). The tokens start
+//!    by the byte classes of SQLite's own tokenizer, and a byte that starts no token of SQLite is refused
+//!    ([`ScanWhy::IllegalByte`]). A parameter mark
 //!    outside a string (`?`, `:x`, `@x`, `$x`, `#x`) is refused ([`ScanWhy::ParameterMark`]): Rust binds every value. A
 //!    word (a run of `[A-Za-z0-9_$]` and bytes ≥ 0x80), a quoted name or a whole string content that equals, in ASCII
 //!    case, a name of [`TableNames`] (a table, a view, or a virtual table module other than `json_each` and
@@ -117,6 +119,8 @@ pub enum ScanWhy {
     InternalName,
     /// A NUL byte: SQLite stops reading the statement there, so the scan must not read past it.
     NulByte,
+    /// A byte that starts no token of SQLite.
+    IllegalByte,
     /// A write word (the write pass).
     Write,
 }
@@ -127,7 +131,9 @@ impl ScanWhy {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Write => "forbidden_sql",
-            Self::Unterminated | Self::ParameterMark | Self::TableName | Self::InternalName | Self::NulByte => "invalid_request",
+            Self::Unterminated | Self::ParameterMark | Self::TableName | Self::InternalName | Self::NulByte | Self::IllegalByte => {
+                "invalid_request"
+            }
         }
     }
 
@@ -136,7 +142,7 @@ impl ScanWhy {
     pub const fn reason(self) -> Option<&'static str> {
         match self {
             Self::Write => Some("read_only"),
-            Self::Unterminated | Self::ParameterMark | Self::TableName | Self::InternalName | Self::NulByte => None,
+            Self::Unterminated | Self::ParameterMark | Self::TableName | Self::InternalName | Self::NulByte | Self::IllegalByte => None,
         }
     }
 }
@@ -164,6 +170,7 @@ impl fmt::Display for ScanRefusal {
             ScanWhy::TableName => "is the name of a table or view: read a table only through read.table",
             ScanWhy::InternalName => "starts with sqlite_, pragma_ or _, the names of internal tables",
             ScanWhy::NulByte => "is a NUL byte: SQLite stops reading the statement there",
+            ScanWhy::IllegalByte => "is a character that starts no token of SQLite",
             ScanWhy::Write => "is a write word: a read runs read statements only (write a column of that name with read.field)",
         };
         write!(f, "the word \"{}\" of piece {} at byte {} {because}", self.word, self.piece, self.at)
@@ -281,7 +288,7 @@ pub(crate) fn names_raising_function(name: &str) -> bool {
 
 /// True when the [`Token::Plain`] at the start of `rest` is white space or a comment, which SQLite skips.
 fn is_trivia(rest: &str) -> bool {
-    rest.starts_with(|c: char| c <= ' ' || c == '\u{feff}') || rest.starts_with("--") || rest.starts_with("/*")
+    rest.bytes().next().is_some_and(is_space_byte) || rest.starts_with('\u{feff}') || rest.starts_with("--") || rest.starts_with("/*")
 }
 
 /// Scans the text pieces of one statement: the write pass over all pieces, then the pass of each piece.
@@ -309,7 +316,7 @@ pub(crate) fn scan_piece(piece: usize, text: &str, names: &TableNames) -> Result
         return Err(ScanRefusal { piece, at, word: "\\0".to_owned(), why: ScanWhy::NulByte });
     }
     for token in Tokens::new(text) {
-        let (at, token) = token.map_err(|open| ScanRefusal { piece, at: open.at, word: open.word, why: ScanWhy::Unterminated })?;
+        let (at, token) = token.map_err(|open| ScanRefusal { piece, at: open.at, word: open.word, why: open.why })?;
         let refuse = |word: &str, why| ScanRefusal { piece, at, word: word.to_owned(), why };
         match token {
             Token::Mark(mark) => return Err(refuse(mark, ScanWhy::ParameterMark)),
@@ -382,10 +389,11 @@ enum Token<'a> {
     Plain,
 }
 
-/// A token that does not close in its piece (or a bad blob): its start and its opening.
+/// A token that does not close in its piece (or a bad blob), or a byte that starts no token: its start and its opening.
 struct Open {
     at: usize,
     word: String,
+    why: ScanWhy,
 }
 
 /// The tokens of a piece, each with its byte position. After an [`Open`] the iterator ends.
@@ -404,33 +412,65 @@ impl<'a> Tokens<'a> {
         let text = self.text;
         let bytes = text.as_bytes();
         let at = self.at;
-        let open = |word: &str| Open { at, word: word.to_owned() };
+        let open = |word: &str| Open { at, word: word.to_owned(), why: ScanWhy::Unterminated };
         let byte = bytes.get(at).copied().unwrap_or(b' ');
         let next = bytes.get(at + 1).copied();
         // At the start of a token, SQLite reads a byte order mark as white space, not as the start of a word.
         if text.get(at..).is_some_and(|rest| rest.starts_with('\u{feff}')) {
             return Ok((Token::Plain, at + '\u{feff}'.len_utf8()));
         }
-        match byte {
-            b'\'' => closed(text, at, 1, b'\'', true).map(|(content, end)| (Token::Text(content), end)).ok_or_else(|| open("'")),
-            b'"' => closed(text, at, 1, b'"', true).map(|(content, end)| (Token::Name(content), end)).ok_or_else(|| open("\"")),
-            b'`' => closed(text, at, 1, b'`', true).map(|(content, end)| (Token::Name(content), end)).ok_or_else(|| open("`")),
-            b'[' => closed(text, at, 1, b']', false).map(|(content, end)| (Token::Name(content), end)).ok_or_else(|| open("[")),
-            b'-' if next == Some(b'-') => find_from(text, at + 2, "\n").map(|end| (Token::Plain, end + 1)).ok_or_else(|| open("--")),
-            b'/' if next == Some(b'*') => find_from(text, at + 2, "*/").map(|end| (Token::Plain, end + 2)).ok_or_else(|| open("/*")),
-            b'?' | b':' | b'@' | b'#' | b'$' => {
-                let end = word_end(bytes, at + 1);
+        let name = |close: u8, doubled: bool, opening: &str| {
+            closed(text, at, 1, close, doubled).map(|(content, end)| (Token::Name(content), end)).ok_or_else(|| open(opening))
+        };
+        match Class::of(byte) {
+            Class::Space => Ok((Token::Plain, at + 1 + run(bytes, at + 1, is_space_byte))),
+            Class::Quote => match byte {
+                b'\'' => closed(text, at, 1, b'\'', true).map(|(content, end)| (Token::Text(content), end)).ok_or_else(|| open("'")),
+                b'"' => name(b'"', true, "\""),
+                _ => name(b'`', true, "`"),
+            },
+            Class::Quote2 => name(b']', false, "["),
+            Class::Minus if next == Some(b'-') => {
+                find_from(text, at + 2, "\n").map(|end| (Token::Plain, end + 1)).ok_or_else(|| open("--"))
+            }
+            Class::Slash if next == Some(b'*') => {
+                find_from(text, at + 2, "*/").map(|end| (Token::Plain, end + 2)).ok_or_else(|| open("/*"))
+            }
+            Class::VarNum | Class::VarAlpha | Class::Dollar => {
+                let end = at + 1 + run(bytes, at + 1, is_id_byte);
                 Ok((Token::Mark(text.get(at..end).unwrap_or("?")), end))
             }
-            byte if is_word_byte(byte) => {
-                let end = word_end(bytes, at);
+            // A number is a word too: SQLite reads a number with word bytes behind it as no token.
+            Class::X | Class::Kywd0 | Class::Kywd | Class::Id | Class::Digit | Class::Bom => {
+                let end = at + 1 + run(bytes, at + 1, is_id_byte);
                 let word = text.get(at..end).unwrap_or("");
                 if word.eq_ignore_ascii_case("x") && bytes.get(end) == Some(&b'\'') {
                     return blob(text, at, end);
                 }
                 Ok((Token::Word(word), end))
             }
-            _ => Ok((Token::Plain, at + 1)),
+            // Punctuation. `->` and `||` are one token.
+            Class::Minus if next == Some(b'>') => Ok((Token::Plain, at + 2)),
+            Class::Pipe if next == Some(b'|') => Ok((Token::Plain, at + 2)),
+            Class::Minus
+            | Class::Slash
+            | Class::Pipe
+            | Class::Lt
+            | Class::Gt
+            | Class::Eq
+            | Class::Bang
+            | Class::Lp
+            | Class::Rp
+            | Class::Semi
+            | Class::Plus
+            | Class::Star
+            | Class::Percent
+            | Class::Comma
+            | Class::And
+            | Class::Tilda
+            | Class::Dot => Ok((Token::Plain, at + 1)),
+            // Fail closed: a byte that the scan cannot read as SQLite does.
+            Class::Illegal | Class::Nul => Err(Open { at, word: byte.escape_ascii().to_string(), why: ScanWhy::IllegalByte }),
         }
     }
 }
@@ -460,13 +500,13 @@ impl<'a> Iterator for Tokens<'a> {
 /// The blob `X'…'` that starts at `at` (its quote is at `quote`): an even count of hex digits.
 fn blob(text: &str, at: usize, quote: usize) -> Result<(Token<'_>, usize), Open> {
     let Some(close) = find_from(text, quote + 1, "'") else {
-        return Err(Open { at, word: text.get(at..=quote).unwrap_or("X'").to_owned() });
+        return Err(Open { at, word: text.get(at..=quote).unwrap_or("X'").to_owned(), why: ScanWhy::Unterminated });
     };
     let digits = text.get(quote + 1..close).unwrap_or("");
     if digits.len() % 2 == 0 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok((Token::Plain, close + 1))
     } else {
-        Err(Open { at, word: text.get(at..=close).unwrap_or("X'").to_owned() })
+        Err(Open { at, word: text.get(at..=close).unwrap_or("X'").to_owned(), why: ScanWhy::Unterminated })
     }
 }
 
@@ -499,12 +539,210 @@ fn find_from(text: &str, from: usize, needle: &str) -> Option<usize> {
     text.get(from..)?.find(needle).map(|found| from + found)
 }
 
-/// The end of the run of word bytes that starts at `at`.
-fn word_end(bytes: &[u8], at: usize) -> usize {
-    bytes.get(at..).map_or(at, |rest| at + rest.iter().take_while(|&&byte| is_word_byte(byte) || byte == b'$').count())
+/// The count of bytes from `at` on that `goes_on` holds for.
+fn run(bytes: &[u8], at: usize, goes_on: fn(u8) -> bool) -> usize {
+    bytes.get(at..).map_or(0, |rest| rest.iter().take_while(|&&byte| goes_on(byte)).count())
 }
 
-/// A byte that starts or continues a word (`$` continues a word only).
-const fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+/// SQLite's `IdChar`: a byte that continues a word.
+fn is_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
+
+/// SQLite's `sqlite3Isspace`: a byte that continues white space. It holds 0x0B, which starts no white space
+/// ([`Class::Illegal`]).
+fn is_space_byte(byte: u8) -> bool {
+    matches!(byte, b'\t'..=b'\r' | b' ')
+}
+
+/// The class of a byte at the start of a token: the `CC_` classes of SQLite's tokenizer (`sqlite3GetToken`).
+#[derive(Debug, Clone, Copy)]
+enum Class {
+    X,
+    Kywd0,
+    Kywd,
+    Digit,
+    Dollar,
+    VarAlpha,
+    VarNum,
+    Space,
+    Quote,
+    Quote2,
+    Pipe,
+    Minus,
+    Lt,
+    Gt,
+    Eq,
+    Bang,
+    Slash,
+    Lp,
+    Rp,
+    Semi,
+    Plus,
+    Star,
+    Percent,
+    Comma,
+    And,
+    Tilda,
+    Dot,
+    Id,
+    Illegal,
+    Nul,
+    Bom,
+}
+
+impl Class {
+    /// The classes in the order of their numbers in SQLite.
+    const BY_NUMBER: [Class; 31] = [
+        Self::X,
+        Self::Kywd0,
+        Self::Kywd,
+        Self::Digit,
+        Self::Dollar,
+        Self::VarAlpha,
+        Self::VarNum,
+        Self::Space,
+        Self::Quote,
+        Self::Quote2,
+        Self::Pipe,
+        Self::Minus,
+        Self::Lt,
+        Self::Gt,
+        Self::Eq,
+        Self::Bang,
+        Self::Slash,
+        Self::Lp,
+        Self::Rp,
+        Self::Semi,
+        Self::Plus,
+        Self::Star,
+        Self::Percent,
+        Self::Comma,
+        Self::And,
+        Self::Tilda,
+        Self::Dot,
+        Self::Id,
+        Self::Illegal,
+        Self::Nul,
+        Self::Bom,
+    ];
+
+    /// A number with no class here is [`Class::Illegal`]: the scan refuses what it does not know.
+    fn of(byte: u8) -> Self {
+        let number = SQLITE_CLASS.get(usize::from(byte));
+        number.and_then(|number| Self::BY_NUMBER.get(usize::from(*number))).copied().unwrap_or(Self::Illegal)
+    }
+}
+
+/// `aiClass` of the bundled SQLite (a test compares it with the source).
+#[rustfmt::skip]
+const SQLITE_CLASS: [u8; 256] = [
+/*         x0  x1  x2  x3  x4  x5  x6  x7  x8  x9  xa  xb  xc  xd  xe  xf */
+/* 0x */   29, 28, 28, 28, 28, 28, 28, 28, 28,  7,  7, 28,  7,  7, 28, 28,
+/* 1x */   28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+/* 2x */    7, 15,  8,  5,  4, 22, 24,  8, 17, 18, 21, 20, 23, 11, 26, 16,
+/* 3x */    3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  5, 19, 12, 14, 13,  6,
+/* 4x */    5,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+/* 5x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2,  9, 28, 28, 28,  2,
+/* 6x */    8,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+/* 7x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2, 28, 10, 28, 25, 28,
+/* 8x */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+/* 9x */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+/* Ax */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+/* Bx */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+/* Cx */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+/* Dx */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+/* Ex */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 30,
+/* Fx */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The source of the SQLite that the build compiles in.
+    fn bundled_source() -> String {
+        let system = if cfg!(target_os = "macos") { "apple-darwin" } else { "unknown-linux-gnu" };
+        let target = format!("{}-{system}", std::env::consts::ARCH);
+        let made = std::process::Command::new(env!("CARGO"))
+            .args(["metadata", "--format-version", "1", "--offline", "--filter-platform", &target])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let metadata: serde_json::Value = serde_json::from_slice(&made.stdout).unwrap();
+        let package = metadata["packages"].as_array().unwrap().iter().find(|package| package["name"] == "libsqlite3-sys").unwrap();
+        let manifest = std::path::Path::new(package["manifest_path"].as_str().unwrap());
+        std::fs::read_to_string(manifest.with_file_name("sqlite3").join("sqlite3.c")).unwrap()
+    }
+
+    /// The numbers of the C array text between `opening` and `closing`, without its comments.
+    fn numbers(source: &str, opening: &str, closing: &str) -> Vec<u8> {
+        let (_, mut rest) = source.split_once(opening).unwrap();
+        rest = rest.split_once(closing).unwrap().0;
+        let mut code = String::new();
+        while let Some((before, comment)) = rest.split_once("/*") {
+            code.push_str(before);
+            rest = comment.split_once("*/").unwrap().1;
+        }
+        code.push_str(rest);
+        code.split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| item.strip_prefix("0x").map_or_else(|| item.parse(), |hex| u8::from_str_radix(hex, 16)).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_byte_classes_are_those_of_the_bundled_sqlite() {
+        let source = bundled_source();
+        let (_, classes) = source.split_once("static const unsigned char aiClass[] = {").unwrap();
+        assert_eq!(numbers(classes, "#ifdef SQLITE_ASCII", "#endif"), SQLITE_CLASS.to_vec(), "aiClass");
+        // `IdChar` is `sqlite3CtypeMap & 0x46`, `sqlite3Isspace` is `& 0x01`.
+        let ctype = numbers(&source, "sqlite3CtypeMap[256] = {", "};");
+        assert_eq!(ctype.len(), 256);
+        for (byte, bits) in (0..=u8::MAX).zip(ctype) {
+            assert_eq!(is_id_byte(byte), bits & 0x46 != 0, "IdChar of {byte:#04x}");
+            assert_eq!(is_space_byte(byte), bits & 0x01 != 0, "isspace of {byte:#04x}");
+        }
+    }
+
+    /// The tokens of `text` that are not white space or a comment, each as its word or the text from its start.
+    fn tokens(text: &str) -> Result<Vec<String>, ScanWhy> {
+        let mut found = Vec::new();
+        for token in Tokens::new(text) {
+            let (at, token) = token.map_err(|open| open.why)?;
+            let rest = &text[at..];
+            match token {
+                Token::Plain if is_trivia(rest) => {}
+                Token::Word(word) => found.push(word.to_owned()),
+                _ => found.push(rest.to_owned()),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Each ASCII character but NUL (which `scan_piece` refuses before the tokens), the byte order mark and a character
+    /// of 2, 3 and 4 bytes: the scan reads it as SQLite does, as white space, as a part of a word, or as no token.
+    #[test]
+    fn each_character_tokenizes_as_in_sqlite() {
+        let conn = crate::connection::open_in_memory().unwrap();
+        let column = |sql: String| conn.prepare(&sql).ok().map(|statement| statement.column_names().join(","));
+        for c in (1..=0x7f_u8).map(char::from).chain(['\u{feff}', 'é', '€', '𝄞']) {
+            let words = |names: &[&str]| Ok(names.iter().map(ToString::to_string).collect::<Vec<_>>());
+            let spaced = column(format!("SELECT 1 AS{c}z")).as_deref() == Some("z");
+            assert_eq!(tokens(&format!("AS{c}z")) == words(&["AS", "z"]), spaced, "{c:?} as white space");
+            let continued = column(format!("SELECT 1 AS {c}z")).as_deref() == Some("z");
+            assert_eq!(tokens(&format!("AS {c}z")) == words(&["AS", "z"]), continued, "{c:?} after a space");
+            let joined = format!("a{c}b");
+            let joins = column(format!("SELECT 1 AS {joined}")) == Some(joined.clone());
+            assert_eq!(tokens(&joined) == words(&[&joined]), joins, "{c:?} in a word");
+            let unrecognized =
+                conn.prepare(&format!("SELECT 1 {c}")).err().is_some_and(|error| error.to_string().contains("unrecognized token"));
+            let illegal = tokens(&format!(" {c}")) == Err(ScanWhy::IllegalByte);
+            // These start a token that is bad only with what follows them.
+            let bad_alone = "'\"`[!$@:#".contains(c);
+            assert_eq!(illegal, unrecognized && !bad_alone, "{c:?} as no token");
+        }
+    }
 }

@@ -35,6 +35,30 @@ fn a_nul_byte_is_refused_where_sqlite_stops() {
 }
 
 #[test]
+fn a_byte_that_starts_no_token_of_sqlite_is_refused() {
+    for (text, at) in [("SELECT 1 \\", 9), ("^", 0), ("x {", 2), ("}", 0), ("\u{7f}", 0), ("\u{b}", 0), ("1\u{1}", 1), ("[a]]", 3)] {
+        let refusal = refused(1, text);
+        assert_eq!((refusal.why, refusal.at), (ScanWhy::IllegalByte, at), "{text:?}: {refusal:?}");
+        assert_eq!(refusal.why.code(), "invalid_request");
+    }
+    // In a string, a quoted name and a comment each of them is text.
+    accepted("'\\^{}' \"\\^{}\" /* \\^{} */ -- \\^{}\n");
+}
+
+#[test]
+fn each_comment_and_quote_form_ends_where_sqlite_ends_it() {
+    for text in ["x -- y", "x /*", "x /*/", "x /* a *", "x'0'", "x'zz'", "`a``", "'a''", "\"a", "[a"] {
+        assert_eq!(refused(0, text).why, ScanWhy::Unterminated, "{text:?}");
+    }
+    for text in ["x /**/ y", "x /*/*/ y", "-- books_lines\n1", "'a''b'", "X'ab'", "`a``b`", "[a b]", "1 - -1", "8 / 2"] {
+        accepted(text);
+    }
+    for text in ["/**/books_lines", "--\nbooks_lines", "[books_lines]", "`books_lines`", "'a' books_lines", "1-books_lines"] {
+        assert_eq!(refused(0, text).why, ScanWhy::TableName, "{text:?}");
+    }
+}
+
+#[test]
 fn a_string_is_refused_only_when_it_equals_a_table_name() {
     // A LIKE pattern starts with `_` but names no table: allowed in a string, refused as a word or a quoted name.
     accepted("WHERE code LIKE '_1%' OR code LIKE 'a_%'");
@@ -93,8 +117,8 @@ fn doubled_quotes_stay_inside_the_token() {
     accepted("`a``books_lines`");
     assert_eq!(refused(0, "\"a\"\"b").why, ScanWhy::Unterminated);
     assert_eq!(refused(0, "'it''s").why, ScanWhy::Unterminated);
-    // `]` has no doubled form: `[a]]` is the name `a` and then a plain `]`.
-    accepted("[a]]");
+    // `]` has no doubled form: `[a]]` is the name `a` and then a `]`, which starts no token of SQLite.
+    assert_eq!(refused(0, "[a]]").why, ScanWhy::IllegalByte);
 }
 
 #[test]
