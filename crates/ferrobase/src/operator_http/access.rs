@@ -9,13 +9,13 @@ use ferrobase_auth::sessions::source_of;
 use ferrobase_auth::{Actor, Auth, AuthError, Caller};
 use ferrobase_sync::auth::{Binding, Identity, Scopes, SessionKind};
 
-use super::{GroupNeed, Logged, OpRoute, OperatorService, auth_refusal, no_route, stopped};
+use super::{GroupNeed, Logged, Need, OpRoute, OperatorService, auth_refusal, no_route, stopped};
 use crate::data_http::limit::InFlight;
 use crate::data_http::{DataApi, Refusal, caller_of, credential_of, rate_limited};
 use crate::routes_http::{admit_request, busy, refuse};
 
-/// The caller of an operator request after each check of ruling 3. The groups are read again for each request, from
-/// the users row, so a change of role or of the superuser flag applies at once.
+/// The caller of an operator request after each check of ruling 3. Each request reads the groups again from the users
+/// row. Thus a change of role or of the superuser flag applies at once.
 pub(crate) struct OperatorCaller {
     /// The auth service of the request.
     pub(crate) auth: Arc<Auth>,
@@ -35,11 +35,14 @@ pub(crate) struct OperatorCaller {
 ///
 /// # Errors
 ///
-/// The answer of the first check that refuses: the refusal of `admit_request` or of the bearer; `429 rate_limited`;
-/// for an unknown path or method, `404 not_found` or `405`; `403 insufficient_scope` for a token with no `admin` (or no
-/// `read` on a route that gives data); `403 not_allowed` for an impersonation session; `401 invalid_token` or
-/// `session_ended` for an ended credential; `403 forbidden` for a token whose user is not a superuser now, or for a
-/// caller that lacks the group need; `503 server_busy` with no auth service.
+/// The answer of the first check that refuses:
+/// - the refusal of `admit_request` or of the bearer, or `429 rate_limited`;
+/// - `404 not_found` or `405` for an unknown path or method;
+/// - `403 insufficient_scope` for a token with no `admin`, or with no `read` on a route that gives data;
+/// - `403 not_allowed` for an impersonation session;
+/// - `401 invalid_token` or `session_ended` for an ended credential;
+/// - `403 forbidden` for a token of a user who is not a superuser now, or for a caller that lacks the group need;
+/// - `503 server_busy` with no auth service.
 pub(crate) async fn checked(
     api: &DataApi,
     service: &OperatorService,
@@ -71,12 +74,33 @@ pub(crate) async fn checked(
     let Some(auth) = service.auth() else { return Err(Box::new(busy())) };
     let caller = caller_of_identity(&identity);
     let actor = actor_of(&auth, &caller, request_id).await?;
+    let source = source_of_request(&parts.headers, client);
+    if caller.kind == SessionKind::ApiToken && !matches!(actor, Actor::User { superuser: true, .. }) {
+        refused_change(&auth, need, &actor, &source).await;
+        return Err(Box::new(refuse(403, "forbidden", "the scope admin works only while the user is a superuser")));
+    }
     let groups = auth.operator_groups(&actor);
     if need.group == GroupNeed::Any && !groups.holds_any() {
+        refused_change(&auth, need, &actor, &source).await;
         return Err(Box::new(refuse(403, "forbidden", "the user holds no operator group")));
     }
-    let source = source_of_request(&parts.headers, client);
     Ok(OperatorCaller { auth, caller, actor, groups, source, place })
+}
+
+/// The bounded event of a change route that refused with `forbidden` before its body (ruling 12). The body names the
+/// group, so the row has none. A route with no event kind (a read, the test change) writes none. The write ends
+/// before the answer, so a refusal and its row are seen together.
+async fn refused_change(auth: &Arc<Auth>, need: Need, actor: &Actor, source: &Source) {
+    let Some(kind) = need.event else { return };
+    let (auth, actor, source) = (auth.clone(), actor.clone(), source.clone());
+    if let Err(error) = ferrobase_log::spawn_blocking(move || auth.operator_refused(&actor, kind, None, None, &source)).await {
+        tracing::warn!(
+            target: super::TARGET,
+            event = "operator_api_error",
+            %error,
+            "the event of a refused operator change was not written"
+        );
+    }
 }
 
 /// The caller of `identity`, as the auth service takes it: the session is the id of the binding.
@@ -87,8 +111,7 @@ fn caller_of_identity(identity: &Identity) -> Caller {
     Caller { user: identity.user.id.clone(), session, kind: identity.kind, scopes: identity.scopes }
 }
 
-/// The actor of `caller`, read on a blocking thread. A token passes only while its user is a superuser (the scope
-/// `admin`, as each admin route).
+/// The actor of `caller`, read on a blocking thread.
 async fn actor_of(auth: &Arc<Auth>, caller: &Caller, request_id: &str) -> Result<Actor, Refusal> {
     let (auth, by) = (auth.clone(), caller.clone());
     let read = ferrobase_log::spawn_blocking(move || {
@@ -104,9 +127,6 @@ async fn actor_of(auth: &Arc<Auth>, caller: &Caller, request_id: &str) -> Result
         Ok(Ok(Err(error)) | Err(error)) => return Err(auth_refusal(&error, request_id)),
         Err(error) => return Err(stopped(&error, request_id)),
     };
-    if caller.kind == SessionKind::ApiToken && !matches!(actor, Actor::User { superuser: true, .. }) {
-        return Err(Box::new(refuse(403, "forbidden", "the scope admin works only while the user is a superuser")));
-    }
     Ok(actor)
 }
 

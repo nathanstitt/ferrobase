@@ -1,7 +1,7 @@
-//! The scene of the operator route tests (plan G16 PR 2, Task 6): a `TestAuth` with the roles `owner` and `member`, where
-//! only `member` holds a group (`backups`), and the v1 router with the operator service over it. The router has no
-//! backend, so a request that reaches the work of a data path is `503 server_busy`. The clock of the router is the
-//! clock of the auth service: a test moves both with `clock().advance`.
+//! The scene of the operator route tests (plan G16 PR 2, Task 6). It has a `TestAuth` with the roles `owner` and
+//! `member`. Only `member` holds a group (`backups`). The v1 router has the operator service over the `TestAuth`.
+//! The router has no backend. Thus a request that reaches the work of a data path is `503 server_busy`. The router
+//! and the auth service use one clock: a test moves both with `clock().advance`.
 use std::net::SocketAddr;
 use std::sync::Arc;
 

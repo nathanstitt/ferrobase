@@ -1,13 +1,13 @@
 //! The operator routes of the v1 API below `/api/ferrobase/v1/operator/` (plan G16 PR 2, rulings 2, 3, 21 to 23). An
-//! app screen calls them as a signed-in user, or a script with an API token.
+//! app screen calls them as a signed-in user. A script calls them with an API token.
 //!
-//! Each request runs in this order: the checks of `access::checked` (the throttle and the rule of plain HTTP, the
-//! bearer, the limit of the credential, the scopes of a token, the refusal of an impersonation session, the actor and
-//! the group need), then the body, then the work on a blocking thread, then one log line. No body byte is read before
-//! each check passes. A change also runs `Auth::operator_step_up` after its group check.
+//! First, each request runs the checks of `access::checked`. These are the throttle, the rule of plain HTTP, the
+//! bearer and the limit of the credential. Then the scopes of a token, the refusal of an impersonation session, the
+//! actor and the group need. Next come the body, the work on a blocking thread, and one log line. The server reads
+//! no body byte before these checks pass. A change also runs `Auth::operator_step_up` after its group check.
 //!
 //! The log line has the target `ferrobase::operator_api` and the event `operator_api`. It never holds a body, a header
-//! value, a grant or a key value.
+//! value, a grant or a key value. An error line of the same target has the event `operator_api_error`.
 mod access;
 mod grants;
 #[cfg(feature = "test-support")]
@@ -59,10 +59,13 @@ impl OperatorService {
     }
 }
 
-/// The operator routes. The catch-all `operator/{*rest}` keeps an unknown operator path in the log of the operator API.
+/// The operator routes. The catch-alls `operator`, `operator/` and `operator/{*rest}` keep an unknown operator path in
+/// the log of the operator API.
 pub(crate) fn routes() -> Router<Arc<DataApi>> {
     let at = |path: &str| format!("{PREFIX}/operator/{path}");
     let router = Router::new()
+        .route(&format!("{PREFIX}/operator"), any(unknown))
+        .route(&at(""), any(unknown))
         .route(&at("me"), get(me).fallback(other_method_get))
         .route(&at("grants"), get(grants_list).post(grants_create).fallback(other_method_grants))
         .route(&at("grants/{id}"), delete(grants_revoke).fallback(other_method_delete))
@@ -99,6 +102,9 @@ pub(crate) struct Need {
     read: bool,
     /// The groups that the caller must hold.
     group: GroupNeed,
+    /// The auth event kind of a `forbidden` before the body of a change (ruling 12). A read has `None`. The test
+    /// change has `None` too, because it writes no event (ruling 22).
+    event: Option<&'static str>,
 }
 
 /// The group need of a route before its body is read.
@@ -127,13 +133,13 @@ impl OpRoute {
 
     /// The need of the route; `None` for an unknown path or method, which gives no data and runs no work.
     pub(crate) fn need(self) -> Option<Need> {
-        let need = |read, group| Some(Need { read, group });
+        let need = |read, group, event| Some(Need { read, group, event });
         match self {
-            OpRoute::Me | OpRoute::GrantsList => need(true, GroupNeed::None),
-            OpRoute::GrantsRevoke => need(false, GroupNeed::None),
-            OpRoute::GrantsCreate => need(false, GroupNeed::Any),
+            OpRoute::Me | OpRoute::GrantsList => need(true, GroupNeed::None, None),
+            OpRoute::GrantsRevoke => need(false, GroupNeed::None, None),
+            OpRoute::GrantsCreate => need(false, GroupNeed::Any, Some("operator.grant.created")),
             #[cfg(feature = "test-support")]
-            OpRoute::TestChange => need(false, GroupNeed::Any),
+            OpRoute::TestChange => need(false, GroupNeed::Any, None),
             OpRoute::Unknown | OpRoute::Method(_) => None,
         }
     }
@@ -249,7 +255,8 @@ pub(crate) fn refusal_of(refusal: &OperatorRefusal, request_id: &str) -> Respons
 
 fn refused(error: &AuthError, reason: Option<&str>, request_id: &str) -> Refusal {
     if error.status >= 500 {
-        tracing::error!(target: TARGET, code = error.code, cause = error.cause.as_deref().unwrap_or(""), request_id, "an operator request failed");
+        let cause = error.cause.as_deref().unwrap_or("");
+        tracing::error!(target: TARGET, event = "operator_api_error", code = error.code, cause, request_id, "an operator request failed");
     }
     let mut answer = ApiError::new(error.status, error.code, &error.message);
     answer.reason = reason.map(str::to_owned);
@@ -259,7 +266,7 @@ fn refused(error: &AuthError, reason: Option<&str>, request_id: &str) -> Refusal
 
 /// The `500 storage` of a blocking task that did not end.
 pub(crate) fn stopped(error: &tokio::task::JoinError, request_id: &str) -> Refusal {
-    tracing::error!(target: TARGET, %error, request_id, "the work of an operator request stopped");
+    tracing::error!(target: TARGET, event = "operator_api_error", %error, request_id, "the work of an operator request stopped");
     Box::new(ApiError::storage().response_of(request_id))
 }
 

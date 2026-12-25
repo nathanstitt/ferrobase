@@ -138,8 +138,10 @@ fn storage(error: impl std::fmt::Display) -> AuthError {
     AuthError::storage(format!("the step-up grants cannot be read or written: {error}"))
 }
 
-/// True when `name` has the form of a function name: `[a-z][a-z0-9_]{0,63}`.
-fn is_function_name(name: &str) -> bool {
+/// True when `name` has the form of a function name: `[a-z][a-z0-9_]{0,63}`. A grant matches its function by this
+/// text, so each route that names a function checks it here.
+#[must_use]
+pub fn is_function_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     name.len() <= FUNCTION_BYTES
         && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
@@ -221,7 +223,7 @@ impl Auth {
         let now = self.timer.now_ms();
         let group_name = group.name();
         if !self.operator_groups(actor).holds(&group) {
-            self.grant_refused(actor, &group_name, function.as_deref(), source, now);
+            self.operator_refused(actor, "operator.grant.created", Some(&group), function.as_deref(), source);
             return Err(AuthError::new("forbidden", 403, "the user does not hold the operator group"));
         }
         let until = now.saturating_add(i64::from(minutes) * MINUTE_MS).min(proof_until);
@@ -287,11 +289,20 @@ impl Auth {
         }
     }
 
-    /// The bounded event of a refused create (plan G16 PR 2, ruling 12), in its own write. A failure is a log line: the
-    /// refusal stands.
-    fn grant_refused(&self, actor: &Actor, group: &str, function: Option<&str>, source: &Source, now: i64) {
-        let (actor, group, function, source, bound) =
-            (actor.clone(), group.to_string(), function.map(str::to_string), source.clone(), self.failure_bound());
+    /// Writes the bounded event `kind` of a refused change (plan G16 PR 2, ruling 12), in its own write. The outcome is
+    /// `forbidden`. `group` is `None` when the route refused before it read the body that names the group. Then the
+    /// row has no group. The bound is the bound of a refused use of a grant: past it, a flood adds no rows. A failure
+    /// is a log line: the refusal stands.
+    pub fn operator_refused(&self, actor: &Actor, kind: &str, group: Option<&OperatorGroup>, function: Option<&str>, source: &Source) {
+        let now = self.timer.now_ms();
+        let (actor, event_kind, group, function, source, bound) = (
+            actor.clone(),
+            kind.to_string(),
+            group.map_or_default(OperatorGroup::name),
+            function.map(str::to_string),
+            source.clone(),
+            self.failure_bound(),
+        );
         let written = self.db.system_write(Vec::new(), move |tx| {
             let event = OperatorEvent {
                 at: now,
@@ -302,10 +313,10 @@ impl Auth {
                 outcome: "forbidden",
                 extra: serde_json::Value::Null,
             };
-            record_operator_refusal_in(tx, "operator.grant.created", event, bound)
+            record_operator_refusal_in(tx, &event_kind, event, bound)
         });
         if let Err(error) = written {
-            tracing::warn!(error = %error, "the event of a refused step-up grant was not written");
+            tracing::warn!(error = %error, kind, "the event of a refused operator change was not written");
         }
     }
 

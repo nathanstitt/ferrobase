@@ -253,7 +253,8 @@ pub struct OperatorEvent<'a> {
     pub actor: &'a Actor,
     /// The address and the user agent.
     pub source: &'a Source,
-    /// The name of the group of the call, such as `settings:backup`.
+    /// The name of the group of the call, such as `settings:backup`. An empty text is a refusal before the group was
+    /// read: the row has no group.
     pub group: &'a str,
     /// The function, when the call names one.
     pub function: Option<&'a str>,
@@ -277,8 +278,9 @@ fn operator_detail(kind: &str, event: &OperatorEvent<'_>) -> Result<serde_json::
         return Err(WriteError::Storage(format!("{kind:?} is not an operator event")));
     };
     // The readers of the events of a group match the group text of the row. A text that is not a group, such as
-    // `settings:` with no section, must never reach a row.
-    if OperatorGroup::parse(event.group).is_none() {
+    // `settings:` with no section, must never reach a row. An empty text is no group: the row gets `null`, which no
+    // group reader matches.
+    if !event.group.is_empty() && OperatorGroup::parse(event.group).is_none() {
         return Err(WriteError::Storage(format!("the group of the operator event {kind} is not an operator group")));
     }
     let extra = match &event.extra {
@@ -287,7 +289,8 @@ fn operator_detail(kind: &str, event: &OperatorEvent<'_>) -> Result<serde_json::
         _ => return Err(WriteError::Storage("the extra detail of an operator event must be a JSON object".into())),
     };
     let mut detail = serde_json::Map::new();
-    detail.insert("group".into(), Value::from(event.group));
+    let group = if event.group.is_empty() { Value::Null } else { Value::from(event.group) };
+    detail.insert("group".into(), group);
     detail.insert("fn".into(), event.function.map_or(Value::Null, Value::from));
     detail.insert("outcome".into(), Value::from(event.outcome));
     for (key, value) in extra {

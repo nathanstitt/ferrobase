@@ -10,7 +10,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::response::Response;
 use axum::routing::post;
 use ferrobase_auth::operator::OperatorGroup;
-use ferrobase_auth::operator_grants::{OperatorCall, StepUpNeed, StepUpProof};
+use ferrobase_auth::operator_grants::{OperatorCall, StepUpNeed, StepUpProof, is_function_name};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -44,14 +44,6 @@ async fn change_route(State(api): State<Arc<DataApi>>, ConnectInfo(peer): Connec
 
 async fn other_method_post(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::Method("POST"), peer, request).await
-}
-
-/// True for a function name of the form `[a-z][a-z0-9_]{0,63}`: the event of a grant use names it.
-fn is_function_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    name.len() <= 64
-        && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 /// The test change after the checks before the body: the body, the group of the body, then the step-up check.

@@ -15,6 +15,7 @@ use ferrobase_data::Clock as _;
 use serde_json::{Value, json};
 
 use crate::common::operator_scene::{OPERATOR_TARGET, OperatorScene, code, patch, refusal};
+use crate::remote_support::{RemoteApp, request};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -101,7 +102,7 @@ fn endless_body() -> Body {
 async fn each_route_refuses_before_the_body() {
     let scene = OperatorScene::start().await;
     // In the scene, the role `owner` holds no group.
-    let (_, signed) = scene.user("owner").await;
+    let (owner, signed) = scene.user("owner").await;
     let (root, _) = scene.superuser().await;
     let read_only = scene.auth.api_token(&root, &["read"]).await;
     let demoted = scene.auth.make_superuser().await;
@@ -118,9 +119,37 @@ async fn each_route_refuses_before_the_body() {
         assert_eq!(refusal(&answer), (403, "insufficient_scope"), "{method} {path}: a token with no admin");
         let answer = scene.send_body(method, path, Some(&demoted_token), &headers, endless_body()).await;
         assert_eq!(refusal(&answer), (403, "forbidden"), "{method} {path}: a token of a user who is not a superuser now");
+        assert_eq!(answer.2["error"]["message"], "the scope admin works only while the user is a superuser", "{method} {path}");
     }
-    let operator: Vec<_> = scene.auth.events().into_iter().filter(|event| event.event.starts_with("operator.")).collect();
-    assert!(operator.is_empty(), "no refusal before the body reads a grant or writes an event: {operator:?}");
+    // Ruling 12: each `forbidden` of `POST grants` before its body is one bounded event with no group. The test change
+    // writes none (ruling 22), a scope refusal writes none, and no grant is read.
+    let events = scene.auth.events();
+    let operator: Vec<_> = events.iter().filter(|event| event.event.starts_with("operator.")).collect();
+    assert!(operator.iter().all(|event| event.event == "operator.grant.created"), "{operator:?}");
+    let users: Vec<_> = operator.iter().map(|event| event.user.clone().unwrap_or_default()).collect();
+    let mut expected = vec![owner.id.clone(), owner.id.clone(), demoted.id.clone()];
+    let mut found = users.clone();
+    expected.sort();
+    found.sort();
+    assert_eq!(found, expected, "{operator:?}");
+    for event in &operator {
+        assert_eq!((event.detail["outcome"].as_str(), &event.detail["group"]), (Some("forbidden"), &Value::Null), "{event:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_flood_of_refused_grant_creates_is_bounded() {
+    let scene = OperatorScene::start_with(patch().set("auth.throttle.accountFailures", "2")).await;
+    let (owner, signed) = scene.user("owner").await;
+    for _ in 0..5 {
+        let answer = scene.send("POST", "operator/grants", Some(&signed.access_token), &[], Some(&json!({"group": "backups"}))).await;
+        assert_eq!(refusal(&answer), (403, "forbidden"));
+    }
+    let rows: Vec<_> = scene.auth.events().into_iter().filter(|event| event.event == "operator.grant.created").collect();
+    assert_eq!(rows.len(), 2, "the bound of the user: {rows:?}");
+    assert!(rows.iter().all(|row| row.user.as_deref() == Some(owner.id.as_str())), "{rows:?}");
+    let newest = rows.iter().max_by_key(|row| row.id).expect("a row");
+    assert_eq!(newest.detail["count"], json!(3), "the newest row counts the rest: {newest:?}");
 }
 
 #[tokio::test]
@@ -220,9 +249,46 @@ async fn the_test_change_runs_the_step_up_check() {
     assert_eq!((status, code(&body), reason(&body)), (403, "reauth_required", None), "a stale session proof");
 
     let off = OperatorScene::start_with(patch().set("api.tokenStepUp", "off")).await;
-    let (root, _) = off.superuser().await;
+    let (root, signed) = off.superuser().await;
     let token = off.auth.api_token(&root, &["read", "admin"]).await;
     assert_eq!(test_change(&off, &token, &[], &backups).await, (200, json!({"proof": "notRequired"})));
+    // `off` changes nothing else: a bad grant is refused, a session still needs its proof, and a demoted user's token
+    // is refused.
+    let (status, body) = test_change(&off, &token, &["fb_grant_x"], &backups).await;
+    assert_eq!((status, code(&body), reason(&body)), (403, "reauth_required", Some("grant_unknown")));
+    let demoted = off.auth.make_superuser().await;
+    let demoted_token = off.auth.api_token(&demoted, &["read", "admin"]).await;
+    off.set_superuser(&demoted, false).await;
+    let (status, body) = test_change(&off, &demoted_token, &[], &backups).await;
+    assert_eq!((status, code(&body)), (403, "forbidden"), "{body}");
+    off.auth.clock().advance(11 * MINUTE);
+    let (status, body) = test_change(&off, &signed.access_token, &[], &backups).await;
+    assert_eq!((status, code(&body), reason(&body)), (403, "reauth_required", None), "a stale session proof with off");
+}
+
+#[tokio::test]
+async fn the_grant_list_needs_no_step_up_and_shows_only_own_grants() {
+    let scene = OperatorScene::start().await;
+    let (member_user, member) = scene.user("member").await;
+    // A grant ends with the proof that made it. So the old session goes stale while a newer session's grant lives.
+    scene.auth.clock().advance(6 * MINUTE);
+    let fresh = scene.auth.sign_in(&member_user).await;
+    let (_, root) = scene.superuser().await;
+    let (_, root_id) = new_grant(&scene, &root, &json!({"group": "backups"})).await;
+    let (_, member_id) = new_grant(&scene, &fresh, &json!({"group": "backups"})).await;
+    let ids = |list: &Value| -> BTreeSet<String> {
+        list.as_array().expect("a list").iter().map(|row| row["id"].as_str().expect("an id").to_string()).collect()
+    };
+    scene.auth.clock().advance(5 * MINUTE);
+    let (status, _, me) = scene.send("GET", "operator/me", Some(&member.access_token), &[], None).await;
+    assert_eq!((status, &me["stepUp"]["validUntil"]), (200, &Value::Null), "the old session is stale: {me}");
+    let (status, _, list) = scene.send("GET", "operator/grants", Some(&member.access_token), &[], None).await;
+    assert_eq!(status, 200, "a stale proof still lists: {list}");
+    assert_eq!(ids(&list), BTreeSet::from([member_id.clone()]), "only the grants of the member");
+    let answer = scene.send("DELETE", &format!("operator/grants/{root_id}"), Some(&member.access_token), &[], None).await;
+    assert_eq!(refusal(&answer), (404, "not_found"), "the grant of another user");
+    let (status, _, list) = scene.send("GET", "operator/grants", Some(&root.access_token), &[], None).await;
+    assert_eq!((status, ids(&list)), (200, BTreeSet::from([root_id])), "the grant of the superuser stays");
 }
 
 #[tokio::test]
@@ -312,10 +378,18 @@ async fn an_unknown_operator_path_is_logged_by_the_operator_api() {
     let lines = scene.lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!((lines[0].field("route"), lines[0].field("status")), (Some("unknown"), Some("404")));
+    // The bare path and the path with a slash are operator paths too.
+    for path in ["operator", "operator/"] {
+        let answer = scene.send("POST", path, Some(&signed.access_token), &[], None).await;
+        assert_eq!(refusal(&answer), (404, "not_found"), "{path}");
+    }
+    let lines = scene.lines();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines.iter().all(|line| line.field("route") == Some("unknown")), "{lines:?}");
 
     let answer = scene.send("GET", "records/users/x", Some(&signed.access_token), &[], None).await;
     assert_eq!(answer.0, 503, "no backend: {}", answer.2);
-    assert_eq!(scene.lines().len(), 1, "a data path is not an operator path");
+    assert_eq!(scene.lines().len(), 3, "a data path is not an operator path");
     let data = scene.all_lines().into_iter().filter(|line| line.target == "ferrobase::data_api").count();
     assert_eq!(data, 1, "the data path has its own line");
     assert!(scene.all_lines().iter().all(|line| line.target != OPERATOR_TARGET || line.field("route") == Some("unknown")));
@@ -335,4 +409,16 @@ async fn a_patch_with_no_permissions_gives_a_member_no_group() {
     assert_eq!(body["groups"], json!([]));
     let answer = scene.send("POST", "operator/grants", Some(&signed.access_token), &[], Some(&json!({"group": "backups"}))).await;
     assert_eq!(refusal(&answer), (403, "forbidden"));
+}
+
+/// The wiring of `serve`: the instance gives the operator routes its own auth service.
+#[test]
+fn me_answers_through_the_wiring_of_serve() {
+    let app = RemoteApp::start();
+    let session = app.sign_in("opwire");
+    let (status, body) = request(app.url(), "GET", "/api/ferrobase/v1/operator/me", Some(&session.access), None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["user"]["id"], json!(RemoteApp::user_id("opwire")), "{body}");
+    let (status, body) = request(app.url(), "GET", "/api/ferrobase/v1/operator/me", None, None);
+    assert_eq!(status, 401, "the twin: no bearer: {body}");
 }
