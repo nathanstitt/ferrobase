@@ -4,10 +4,11 @@
 //! that set and never calls into the pool.
 use std::collections::BTreeMap;
 
-use serde_json::{Map, Value as Json, json};
+use serde_json::{Value as Json, json};
 
 use crate::capture::{HookedChange, hooked_changes};
 use crate::database::{CommitTools, Feed, WriteError, write_storage};
+use crate::hook_input::{Part, context_text};
 use crate::jobs::{AfterRow, insert_after_on, new_after_id};
 use crate::names::{CollectionName, PackageName};
 use crate::session::{HookAuthority, Operation, Origin, RecordChange, WriteSource};
@@ -88,30 +89,35 @@ fn user_value(user: &crate::scalar::User) -> Json {
     })
 }
 
-/// The part of the context that is the same for each hook of one change: `record`, `old` (for an update only),
-/// `user`, `authority`, `origin`, `seq`, `chain`, `depth` and `request_id`. `chain` and `depth` are those of the commit:
-/// the writes of the run are one level deeper, with the collection of the change added to the chain.
-fn change_context(
+/// The payload of the run of `hook` for one change: `record`, `old` (for an update only), `user`, `authority`, `origin`,
+/// `seq`, `chain`, `depth`, `request_id`, `hook`, and `texts` when a row has a `json` value. Each `json` value keeps its
+/// stored text, and no value of it is built (`hook_input`). `chain` and `depth` are those of the commit: the writes of
+/// the run are one level deeper, with the collection of the change added to the chain.
+fn payload_text(
     change: &RecordChange,
     origin: &Origin,
     authority: HookAuthority,
     seq: u64,
-) -> Result<Map<String, Json>, serde_json::Error> {
-    let mut context = Map::new();
+    hook: &HookRef,
+) -> Result<String, serde_json::Error> {
     // The record of a delete is its last row, as the listener of the JS runtime gives it.
     let record = change.record.as_ref().or(change.old.as_ref());
-    context.insert("record".to_string(), serde_json::to_value(record)?);
+    let mut parts = vec![("record", Part::Row(record))];
     if change.operation == Operation::Update {
-        context.insert("old".to_string(), serde_json::to_value(change.old.as_ref())?);
+        parts.push(("old", Part::Row(change.old.as_ref())));
     }
-    context.insert("user".to_string(), origin.caller.as_ref().map_or(Json::Null, user_value));
-    context.insert("authority".to_string(), Json::String(authority_text(authority).to_string()));
-    context.insert("origin".to_string(), Json::String(source_text(origin.source).to_string()));
-    context.insert("seq".to_string(), json!(seq));
-    context.insert("chain".to_string(), Json::Array(origin.chain.iter().map(|name| Json::String(name.to_string())).collect()));
-    context.insert("depth".to_string(), json!(origin.depth));
-    context.insert("request_id".to_string(), Json::String(origin.request_id.clone()));
-    Ok(context)
+    let chain = origin.chain.iter().map(|name| Json::String(name.to_string())).collect();
+    parts.extend([
+        ("user", Part::Value(origin.caller.as_ref().map_or(Json::Null, user_value))),
+        ("authority", Part::Value(Json::String(authority_text(authority).to_string()))),
+        ("origin", Part::Value(Json::String(source_text(origin.source).to_string()))),
+        ("seq", Part::Value(json!(seq))),
+        ("chain", Part::Value(Json::Array(chain))),
+        ("depth", Part::Value(json!(origin.depth))),
+        ("request_id", Part::Value(Json::String(origin.request_id.clone()))),
+        ("hook", Part::Value(json!({ "ordinal": hook.ordinal, "fingerprint": hook.fingerprint }))),
+    ]);
+    context_text(&parts)
 }
 
 /// The chain of the runs of a commit for the log: the chain of the commit and the collection of the first run.
@@ -131,11 +137,10 @@ fn log_skipped(collection: &CollectionName, operation: Operation, origin: &Origi
     );
 }
 
-/// One run before its row: the collection and the operation of its change, its context, and its hook.
+/// One run before its row: the collection of its change, the change, and its hook.
 struct Run<'a> {
     collection: &'a CollectionName,
-    operation: Operation,
-    context: &'a Map<String, Json>,
+    change: &'a RecordChange,
     hook: &'a HookRef,
 }
 
@@ -165,18 +170,10 @@ pub(crate) fn write_rows(
         return Ok(0);
     }
     let number = u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))?;
-    let mut contexts = Vec::new();
+    let mut changes = Vec::new();
     for hooked in hooked_changes(feed, commit.schema, |collection| feed.after.has_collection(collection)) {
         match hooked {
-            HookedChange::Read { collection, change } => {
-                if feed.after.hooks_of(&collection, change.operation).is_empty() {
-                    continue;
-                }
-                match change_context(&change, origin, authority, number) {
-                    Ok(context) => contexts.push((collection, change.operation, context)),
-                    Err(_) => log_skipped(&collection, change.operation, origin, seq),
-                }
-            }
+            HookedChange::Read { collection, change } => changes.push((collection, change)),
             HookedChange::Unreadable { collection, operation } => {
                 if !feed.after.hooks_of(&collection, operation).is_empty() {
                     log_skipped(&collection, operation, origin, seq);
@@ -184,17 +181,17 @@ pub(crate) fn write_rows(
             }
         }
     }
-    let runs: Vec<Run<'_>> = contexts
+    let runs: Vec<Run<'_>> = changes
         .iter()
-        .flat_map(|(collection, operation, context)| {
-            feed.after.hooks_of(collection, *operation).iter().map(move |hook| Run { collection, operation: *operation, context, hook })
+        .flat_map(|(collection, change)| {
+            feed.after.hooks_of(collection, change.operation).iter().map(move |hook| Run { collection, change, hook })
         })
         .collect();
     let Some(first) = runs.first() else { return Ok(0) };
     if origin.depth >= commit.depth_limit {
         tracing::error!(
             collection = %first.collection,
-            operation = first.operation.as_str(),
+            operation = first.change.operation.as_str(),
             seq,
             request_id = %origin.request_id,
             depth = origin.depth,
@@ -207,13 +204,11 @@ pub(crate) fn write_rows(
     }
     for (index, run) in runs.iter().enumerate() {
         let index = u32::try_from(index).map_err(|e| write_storage(format!("the commit {seq} has too many after runs: {e}")))?;
-        let mut payload = run.context.clone();
-        payload.insert("hook".to_string(), json!({ "ordinal": run.hook.ordinal, "fingerprint": run.hook.fingerprint }));
-        let payload = serde_json::to_string(&Json::Object(payload))
+        let payload = payload_text(run.change, origin, authority, number, run.hook)
             .map_err(|e| write_storage(format!("the context of an after run does not convert to JSON: {e}")))?;
         let row = AfterRow {
             package: run.hook.package.as_str().to_string(),
-            name: format!("{}:{}:{}", run.collection, run.operation.as_str(), run.hook.ordinal),
+            name: format!("{}:{}:{}", run.collection, run.change.operation.as_str(), run.hook.ordinal),
             payload,
         };
         let id = new_after_id(number, index, commit.seed, commit.next_id);

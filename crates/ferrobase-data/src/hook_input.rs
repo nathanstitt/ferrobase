@@ -1,16 +1,20 @@
 //! The JSON text of the context of a hook call or an `after` run. A row can hold megabytes of JSON, and a parse of it
 //! costs far more than a scan of its text. So a `json` value of a row goes as its text: the row has `{"t":i}` in its
 //! place, and `texts[i]` of the context is the text, which the runtime parses at the first read (`hookRecord` of
-//! `server_module.js`). No other value of a row is an object, so the marker cannot be read as data.
+//! `server_module.js`). No other value of a row is an object, so the marker cannot be read as data. The writer of the
+//! stored payload of an `after` run (`after_rows`) and the JS runtime both use it.
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use ferrobase_data::{RecordChange, Row, Value as RowValue};
 use serde::ser::{Error, Serialize, SerializeMap, Serializer};
 
+use crate::scalar::{Row, Value as RowValue};
+use crate::session::RecordChange;
+
 /// The value of one key of a context.
-pub(crate) enum Part<'a> {
+pub enum Part<'a> {
+    /// A value that holds no row.
     Value(serde_json::Value),
     /// A row, or null when there is none.
     Row(Option<&'a Row>),
@@ -19,7 +23,11 @@ pub(crate) enum Part<'a> {
 }
 
 /// The context with the keys of `parts` in their order, then `texts` when a row has a `json` value.
-pub(crate) fn context_text(parts: &[(&str, Part<'_>)]) -> Result<String, serde_json::Error> {
+///
+/// # Errors
+///
+/// A value does not convert to JSON.
+pub fn context_text(parts: &[(&str, Part<'_>)]) -> Result<String, serde_json::Error> {
     serde_json::to_string(&Context(parts))
 }
 

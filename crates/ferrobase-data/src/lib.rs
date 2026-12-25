@@ -22,6 +22,7 @@ pub mod expr;
 pub mod files;
 pub mod grants;
 pub mod guard;
+pub mod hook_input;
 mod jobs;
 pub mod keys;
 mod kv;
