@@ -503,9 +503,9 @@ enum Dedupe<'a> {
 /// The signature of an inbound message for the dedupe of the inbound path (Task 11 carry 2, R-MAIL-2).
 #[derive(Debug, Clone, Copy)]
 pub struct Signed<'a> {
-    /// The `b=` (base64) of the verified DKIM signature aligned with the From domain
-    /// ([`crate::auth_results::AuthResults::check_signed`]); `None` when the message has none, and then no copy is a
-    /// duplicate.
+    /// The signature key ([`crate::auth_results::AuthResults::check_signed`]): the `b=` (base64) of the verified DKIM
+    /// signature aligned with the From domain, then `:`, then the SHA-256 (lower-case hex) of the header block. `None`
+    /// when the message has none, and then no copy is a duplicate.
     pub dkim_b: Option<&'a str>,
     /// The oldest `received_at` of a row that counts, in milliseconds (7 days before the receipt).
     pub since_ms: i64,
@@ -514,11 +514,11 @@ pub struct Signed<'a> {
 /// The dedupe of the inbound path (R-MAIL-2): an inbound row of the mailbox, received at `signed.since_ms` or later,
 /// with the same `message_id` and the same `dkim_b`. A message with no `Message-ID` or no signature key has none.
 fn signed_duplicate_of(
-    store: Store<'_>,
+    data: &PackageData,
     mailbox: &str,
     message_id: Option<&str>,
     signed: Signed<'_>,
-) -> Result<Option<String>, StoreError> {
+) -> Result<Option<String>, DataError> {
     let (Some(message_id), Some(dkim_b)) = (message_id, signed.dkim_b) else { return Ok(None) };
     let filter = Expr::And(vec![
         eq("mailbox", mailbox),
@@ -527,8 +527,29 @@ fn signed_duplicate_of(
         eq("dkim_b", dkim_b),
         at_least("received_at", signed.since_ms),
     ]);
-    let found = store.data.find(MESSAGES, Some(&filter), &newest_first("received_at"), Some(1))?;
+    let found = data.find(MESSAGES, Some(&filter), &newest_first("received_at"), Some(1))?;
     Ok(found.first().and_then(|row| text(row, "id")).map(str::to_string))
+}
+
+/// Blocking. The duplicate of each mailbox of `mailboxes` (the dedupe of the inbound path, [`signed_duplicate_of`]),
+/// when each mailbox has one; `None` when a mailbox has none. The inbound path reads it before it stores the blob, so a
+/// retry whose copies are all duplicates writes no blob (M1 of the final review). [`store_copies`] reads the dedupe
+/// again in its transaction, so a copy stored between the two reads is still found.
+///
+/// # Errors
+/// The read errors of `data`.
+pub fn all_duplicates(
+    data: &PackageData,
+    mailboxes: &[String],
+    message_id: Option<&str>,
+    signed: Signed<'_>,
+) -> Result<Option<Vec<(String, CopyOutcome)>>, DataError> {
+    let mut outcomes = Vec::with_capacity(mailboxes.len());
+    for mailbox in mailboxes {
+        let Some(message) = signed_duplicate_of(data, mailbox, message_id, signed)? else { return Ok(None) };
+        outcomes.push((mailbox.clone(), CopyOutcome::Duplicate { message }));
+    }
+    Ok(Some(outcomes))
 }
 
 /// What one copy of a try writes: nothing (a duplicate), or its ops.
@@ -569,7 +590,7 @@ fn plan_copy(
     let message_id = parsed.message_id.as_deref();
     let duplicate = match dedupe {
         Dedupe::Blob => duplicate_of(store, (&target.mailbox, same_kind(draft)), message_id, blob)?,
-        Dedupe::Signed(signed) => signed_duplicate_of(store, &target.mailbox, message_id, signed)?,
+        Dedupe::Signed(signed) => signed_duplicate_of(store.data, &target.mailbox, message_id, signed)?,
     };
     if let Some(message) = duplicate {
         return Ok(Planned::Duplicate(message));

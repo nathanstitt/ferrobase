@@ -3030,7 +3030,7 @@ The built-in heuristics and their scores:
 - `postmaster@` or `abuse@` with no row gets no copy when no manager has a personal mailbox at the end of the data. The package writes one `info` line `mail_copy_skipped_no_admin`. When no other copy is left, the reply is `550 5.1.1`.
 - **The quota race (accepted).** The room of each mailbox is read before the transaction, not in it. Deliveries that run at the same time can each see room. So a mailbox can go over its quota by at most 4 messages of port 25 (`MAX_PARALLEL_DATA`), plus the webhook calls in flight, each of up to `maxMessageBytes`.
 
-**Duplicates.** A copy is a duplicate (`250`, not stored) only when its mailbox has an inbound row of the last 7 days with the same `Message-ID` and the same signature key. The signature key comes from the first DKIM signature that passes, whose `d=` is the `From` domain or a subdomain of it, that has no `l=`, and whose `h=` covers `Message-ID` and `From`. The key is the base64 `b=` of that signature, then `:`, then the SHA-256 (hex) of the header block of the received bytes. A message with no such signature, or with no `Message-ID`, is always stored. A copy with an added field that the signature does not cover gets another key, so it is stored.
+**Duplicates.** A copy is a duplicate (`250`, not stored) only when its mailbox has an inbound row of the last 7 days with the same `Message-ID` and the same signature key. The signature key comes from the first DKIM signature that passes, whose `d=` is the `From` domain or a subdomain of it, that has no `l=`, and whose `h=` covers `Message-ID` and `From`. The key is the base64 `b=` of that signature, then `:`, then the SHA-256 (hex) of the header block of the received bytes. A message with no such signature, or with no `Message-ID`, is always stored. A copy with an added field that the signature does not cover gets another key, so it is stored. Two copies of one signed message that arrive at the same time can both be stored: the check reads before the write, and a second stored copy is the safe failure. A retry whose copies are all duplicates stores no blob.
 
 **The webhook path.** The webhook inbound (`inbound = "webhook"`) comes in a later version; its route is not served now. It uses the same delivery. The provider accepted the message already, so a `reject` or a `tempfail` is stored as `junk`, and a header section over 256 KiB is stored as `junk` with the reason `header_too_large`. The size, empty and loop checks stay.
 
@@ -3046,6 +3046,8 @@ The built-in heuristics and their scores:
 **Push of new mail.** Each member user of the mailbox whose `profiles.notify` is `all` gets new mail in a push batch. A `junk` copy gives no push. Each `notifyBatch` (default `2m`), the batch sends one push for each user (see "Push"):
 
 - An entry whose message is no longer in the inbox, is `seen`, or is gone, is dropped.
+- The drain reads the members of each mailbox again. An entry of a user who is no longer a member, is a guest or deleted now, or whose `profiles.notify` is no longer `all`, is dropped.
+- A stop ends a drain that runs. Its entries stay, and their rows go back into the batch at the next start.
 - One entry gives the title `New mail from <sender name, else address>` and the subject as the body. More entries give the title `<n> new messages` and no body.
 - The push has the collapse key `mail` and the data `{ mailbox, message }` of the newest entry.
 - At most 100 entries of a user keep the sender and the subject; more entries count only.
@@ -3075,6 +3077,32 @@ The built-in heuristics and their scores:
 | `mail_discarded` | `info` line | A filter discarded a message |
 | `mail_copy_skipped_full` | `info` line | A full mailbox was left out at the end of the data |
 | `mail_copy_skipped_no_admin` | `info` line | A role address had no manager with a personal mailbox at the end of the data |
+| `mail_virus_found` | `info` line | ClamAV found a virus. The line has no virus name |
+| `mail_after_commit_failed` | `warn` line | A row of after-commit work cannot read its message, or a push row was not parked |
+| `mail_hook_failed` | `warn` line | An after-commit hook failed, or its `wants` check panicked |
+| `mail_auth_failed` | `warn` line | The auth checks of a message did not run. It names the transaction id and a code |
+| `mail_clamav_failed`, `mail_rspamd_failed` | `warn` line | A ClamAV scan or an rspamd check failed. It names a code and the transaction id |
+| `mail_store_stale`, `mail_delete_stale`, `mail_threads_stale`, `mail_extract_stale` | `warn` line | A write lost each retry to other writers |
+| `mail_smtp_spool_failed` | `warn` line | A write or a read of an SMTP spool file failed, or the free disk space cannot be read |
+| `mail_smtp_spool_full` | `debug` line | The data of a message did not fit in `spoolBudget` (`452 4.3.1`) |
+| `mail_smtp_data_refused`, `mail_smtp_rcpt_refused`, `mail_smtp_data_accepted` | `debug` line | A refused message (with the reply code), a refused recipient, an accepted message |
+| `mail_smtp_admins_failed`, `mail_smtp_quota_failed`, `mail_smtp_id_failed` | `warn` line | A read at RCPT, or the transaction id, failed (`451 4.3.0`) |
+| `mail_smtp_session`, `mail_smtp_session_end`, `mail_smtp_tls_failed`, `mail_smtp_starttls_idle`, `mail_smtp_write_idle` | `debug` line | A session started or ended, a STARTTLS handshake failed, or a write or STARTTLS took longer than the idle limit |
+| `mail_route_lookup_failed`, `mail_address_no_target`, `mail_member_role_unknown` | `warn` line | A read of the routing failed, an address has no mailbox and no group, or a member row has a role that is not known |
+| `mail_reconcile_failed`, `mail_reconcile_route_failed`, `mail_profile_failed`, `mail_specials_failed`, `mail_coverage_failed`, `mail_address_taken`, `mail_counters_failed`, `mail_email_name_invalid`, `mail_name_free_failed` | `warn` line | A step of the reconcile failed |
+| `mail_follow_failed`, `mail_follow_start_failed`, `mail_follow_step_failed`, `mail_follow_missing`, `mail_threads_failed` | `warn` line | A step of the follow of the data failed |
+| `mail_follow_lagged`, `mail_follow_resync` | `info` line | The follow fell behind and does a full pass, or starts again from the newest number |
+| `mail_pass_skipped` | `debug` line | A pass found no data handle |
+| `mail_extract_message_failed`, `mail_extract_scan_failed` | `warn` line | The text of a message, or the scan of the messages with no text, failed |
+| `mail_extract_registry_failed`, `mail_extract_no_queue`, `mail_extract_queue_full` | `debug` line | A `mailproto.extract` entry gave no text, or the extraction queue is taken or full (the start scan finds the message) |
+| `mail_delete_summary_failed` | `warn` line | The thread summary after a delete was not computed again |
+| `mail_html_cache_failed`, `mail_html_open_failed`, `mail_html_read_failed`, `mail_html_marker_left` | `warn` line | A step of the HTML view failed |
+| `mail_html_cache_stale` | `debug` line | The row changed; the next read makes the HTML cache |
+| `mail_message_read_failed`, `mail_raw_open_failed`, `mail_part_open_failed`, `mail_blob_read_failed` | `warn` line | A read of a message, its blob or a part failed |
+| `mail_push_skipped` | `debug` line | The context has no push service |
+| `mail_placeholder_closed`, `mail_router_no_instance` | `debug` line | A placeholder connection ended with an error, or the router made no instance |
+| `mail_state_mismatch` | `error` line | The start has another context than the router: it gets a new instance |
+| `mail_task_failed` | `warn` line | A task of the package ended with a panic |
 
 ## Packages: client code
 

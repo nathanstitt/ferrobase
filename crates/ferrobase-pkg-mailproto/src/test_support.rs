@@ -32,7 +32,7 @@ use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{DataParts, PackageData};
 use ferrobase_packages::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers, PushRequest};
 use ferrobase_packages::rust::audit_registrations;
-use ferrobase_packages::rust_package::{PackageContext, PoolSource, RustPackage, RustPackages, SeedContext, SeedEnd};
+use ferrobase_packages::rust_package::{BoundListener, PackageContext, PoolSource, RustPackage, RustPackages, SeedContext, SeedEnd};
 use ferrobase_sync::auth::SessionKind;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -350,17 +350,27 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_convert(settings: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, Some(test_convert()), HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), BTreeMap::new())), HarnessSecrets::of(&[])).await
+    }
+
+    /// As [`MailHarness::with_convert`], with the bound listeners `bound` in the context, so that the start of the
+    /// package serves them (C-M7 of the final review: a test of the stop order).
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn with_bound(settings: &[(&str, &str)], bound: BTreeMap<String, BoundListener>) -> MailHarness {
+        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), bound)), HarnessSecrets::of(&[])).await
     }
 
     /// The harness of each constructor.
     /// `registry`: the code of the JS pool, whether the registry calls have one place and no wait, and the registries of
-    /// the catalogue. `secrets`: the secret store of the context.
+    /// the catalogue. `convert`: the convert service and the bound listeners of a context that starts. `secrets`: the
+    /// secret store of the context.
     async fn build(
         settings: &[(&str, &str)],
         managers: &[&str],
         registry: Option<(&str, bool, &[RegistryDecl])>,
-        convert: Option<PackageConvert>,
+        convert: Option<(PackageConvert, BTreeMap<String, BoundListener>)>,
         secrets: HarnessSecrets,
     ) -> MailHarness {
         let compiled = DECL.schema.expect("the decl has a schema");
@@ -422,7 +432,7 @@ impl MailHarness {
             files: Some(Arc::clone(&files)),
         });
         let cx = Arc::new(match convert {
-            Some(convert) => cx.with_convert(convert),
+            Some((convert, bound)) => cx.with_convert(convert).with_bound(bound),
             None => cx,
         });
         register_offboard(&auth, &cx, offboard_scope);
@@ -662,6 +672,18 @@ impl MailHarness {
         }
         self.database().write_as(&Authority::Full, ops).expect("the group is written");
         id
+    }
+
+    /// Sets the `role` of the user `id` with full authority (for example a member made a guest).
+    ///
+    /// # Panics
+    /// When the write fails: this is a test helper.
+    pub fn set_role(&self, id: &str, role: &str) {
+        let users = CollectionName::parse("users").expect("the users collection");
+        let set: Row = [("role".to_string(), Value::Text(role.to_string()))].into_iter().collect();
+        let op = Op::Update { collection: users, id: ferrobase_data::RowId::from(id.to_string()), set };
+        self.database().write_as(&Authority::Full, vec![op]).expect("the role is written");
+        self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_string(), role.into());
     }
 
     /// A context of the seed of the package for the environment `env`, in a new run of `_seed_runs`, with the seed clock

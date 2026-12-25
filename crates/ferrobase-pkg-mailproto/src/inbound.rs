@@ -31,7 +31,9 @@ use crate::smtp::codec::{self, Reply};
 use crate::smtp::session::RcptRefusal;
 use crate::smtp::{Envelope, SessionLimits};
 use crate::store::blob::{RawError, RawSource, put_raw};
-use crate::store::deliver::{CopyMeta, CopyOutcome, CopyPlan, CopyTarget, QuotaMode, Signed, Store, StoreError, store_copies};
+use crate::store::deliver::{
+    CopyMeta, CopyOutcome, CopyPlan, CopyTarget, QuotaMode, Signed, Store, StoreError, all_duplicates, store_copies,
+};
 use crate::store::parse::{CalendarPart, ParsedMessage, PartEntry, parse_message};
 use crate::store::pending::PrivateWrite;
 use crate::store::trace::{Prepared, TraceInput, prepare, trace_block};
@@ -152,8 +154,6 @@ pub enum InboundOutcome {
         copies: Vec<(String, CopyOutcome)>,
         /// The recipients that were left out at the end of the data (a full mailbox, no admin).
         refused: Vec<(String, RcptRefusal)>,
-        /// The stored copies (not the duplicates).
-        stored: Vec<StoredCopy>,
     },
     /// Refused with a permanent error: the reply of the filter result, or of a check of the bytes.
     Rejected {
@@ -391,6 +391,25 @@ async fn store(inst: &Arc<MailInstance>, message: Message<'_>, (data, files): (P
         let refusal = refused.first().map_or(RcptRefusal::Unknown, |(_, refusal)| refusal.clone());
         return InboundOutcome::refused(&refusal.as_reply());
     }
+    // M1 of the final review: a retry whose copies are all duplicates stores no blob.
+    if dkim_b.is_some() {
+        let reader = data.clone();
+        let mailboxes: Vec<String> = targets.iter().map(|target| target.mailbox.clone()).collect();
+        let message_id = prepared.parsed.message_id.clone();
+        let key = dkim_b.clone();
+        let since_ms = now.saturating_sub(DEDUPE_WINDOW_MS);
+        let Some(duplicates) = blocking(id, "dedupe", move || {
+            let signed = Signed { dkim_b: key.as_deref(), since_ms };
+            all_duplicates(&reader, &mailboxes, message_id.as_deref(), signed).map_err(|error| error.code().to_string())
+        })
+        .await
+        else {
+            return InboundOutcome::StorageFailed;
+        };
+        if let Some(copies) = duplicates {
+            return InboundOutcome::Stored { copies, refused };
+        }
+    }
 
     let mut bytes = trace;
     bytes.extend_from_slice(&prepared.stripped);
@@ -442,13 +461,15 @@ async fn store(inst: &Arc<MailInstance>, message: Message<'_>, (data, files): (P
     if copies.iter().any(|(_, copy)| matches!(copy, CopyOutcome::Stored { .. })) {
         inst.after_commit.wake();
     }
-    let stored = stored_copies(id, &data, &copies, &parsed, &filter).await;
-    for copy in &stored {
-        if inst.extract_queue.try_send(copy.message.clone()).is_err() {
-            tracing::debug!(event = "mail_extract_queue_full", id = copy.message.as_str(), "the start scan finds the message");
+    // C-M2 of the final review: no read after the commit here. The after-commit work reads the copy again
+    // (`StoredCopy::load`), with the members of that time.
+    for (_, copy) in &copies {
+        let CopyOutcome::Stored { message, .. } = copy else { continue };
+        if inst.extract_queue.try_send(message.clone()).is_err() {
+            tracing::debug!(event = "mail_extract_queue_full", id = message.as_str(), "the start scan finds the message");
         }
     }
-    InboundOutcome::Stored { copies, refused, stored }
+    InboundOutcome::Stored { copies, refused }
 }
 
 /// The copies of a delivery (spec 11.2) after the room read of each (ruling 10): the admins are read again for an
@@ -576,48 +597,4 @@ impl CopiesJob {
             other => other.to_string(),
         })
     }
-}
-
-/// The [`StoredCopy`] of each stored copy, with the member users of its mailbox (a failed read: no users and one `warn`
-/// line; the copies are committed).
-async fn stored_copies(
-    id: &str,
-    data: &PackageData,
-    copies: &[(String, CopyOutcome)],
-    parsed: &ParsedMessage,
-    filter: &FilterResult,
-) -> Vec<StoredCopy> {
-    let stored: Vec<(String, String, String)> = copies
-        .iter()
-        .filter_map(|(mailbox, copy)| match copy {
-            CopyOutcome::Stored { message, thread } => Some((mailbox.clone(), message.clone(), thread.clone().unwrap_or_default())),
-            CopyOutcome::Duplicate { .. } => None,
-        })
-        .collect();
-    let mailboxes: Vec<String> = stored.iter().map(|(mailbox, _, _)| mailbox.clone()).collect();
-    let reader = data.clone();
-    let users = blocking(id, "members", move || {
-        let users_of =
-            |mailbox: &String| mailbox_users(&reader, mailbox).map(|users| users.into_iter().map(|(user, _)| user).collect::<Vec<_>>());
-        mailboxes.iter().map(users_of).collect::<Result<Vec<_>, _>>().map_err(|error| error.code().to_string())
-    })
-    .await
-    .unwrap_or_else(|| vec![Vec::new(); stored.len()]);
-    let auth = Arc::new(filter.auth.clone());
-    stored
-        .into_iter()
-        .zip(users)
-        .map(|((mailbox, message, thread), users)| StoredCopy {
-            message,
-            mailbox,
-            thread,
-            users,
-            verdict: filter.verdict,
-            from_address: parsed.from_address.clone(),
-            subject: parsed.subject.clone(),
-            parts: parsed.parts.clone(),
-            calendar: parsed.calendar.clone(),
-            auth: Some(Arc::clone(&auth)),
-        })
-        .collect()
 }

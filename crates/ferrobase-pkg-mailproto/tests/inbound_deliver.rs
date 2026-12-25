@@ -425,8 +425,11 @@ async fn the_dedupe_needs_the_same_verified_signature() {
     assert_eq!(first_ids.iter().next().cloned(), jobs.try_recv().ok(), "the stored copy reaches the extraction queue");
     let pending_before = after_commit_rows(&fx);
     assert!(pending_before > 0, "the stored copy has its pending rows");
+    assert!(fx.unattached().is_empty(), "the stored copy's blob is attached");
     let again = deliver(&fx, vec![ann()], signed.as_bytes()).await;
     assert_eq!(after_commit_rows(&fx), pending_before, "a duplicate writes no pending row (Task 12 carry 1)");
+    // M1 of the final review: a retry whose copies are all duplicates writes no blob.
+    assert!(fx.unattached().is_empty(), "a duplicate writes no blob: {:?}", fx.unattached());
     let again_copies = copies(&again);
     let [(_, CopyOutcome::Duplicate { message: same })] = again_copies.as_slice() else { panic!("a duplicate: {again:?}") };
     assert_eq!(BTreeSet::from([same.clone()]), first_ids, "the id of the stored copy");
@@ -949,7 +952,7 @@ fn each_outcome_has_its_reply() {
         let reply = outcome.reply(id);
         (reply.code, reply.status, reply.text.to_string())
     };
-    let stored = InboundOutcome::Stored { copies: Vec::new(), refused: Vec::new(), stored: Vec::new() };
+    let stored = InboundOutcome::Stored { copies: Vec::new(), refused: Vec::new() };
     let ok = (250, [2, 0, 0], format!("Ok {id}"));
     assert_eq!(reply(stored), ok);
     assert_eq!(reply(InboundOutcome::Discarded), ok);

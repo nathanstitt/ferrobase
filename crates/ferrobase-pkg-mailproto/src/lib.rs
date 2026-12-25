@@ -387,7 +387,8 @@ impl RustPackage for Mail {
     /// Gets the instance of `cx` (a bad setting stops the start and names the key), serves the bound listener `smtp` with
     /// the SMTP session of inbound mail and each other bound listener with the placeholder handler, each with the caps of
     /// `listen.maxConnections` and `listen.maxPerAddress`, and starts the tasks of the instance and the extraction task.
-    /// The handle stops each task and waits for it, then stops each listener.
+    /// The handle stops each listener first (with the grace of 5 s for a session in DATA), then stops each task and
+    /// waits for it (C-M5 of the final review: a message in DATA ends while the after-commit runner still runs).
     ///
     /// A context with no convert service stops the start (`mail_no_convert`): the text of an attachment comes only from
     /// the convert worker (ruling 21), and the server process never parses an attachment.

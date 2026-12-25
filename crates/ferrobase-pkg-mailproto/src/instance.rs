@@ -927,6 +927,13 @@ impl MailInstance {
         *self.stop.borrow()
     }
 
+    /// [`MailInstance::stopped`] for a test (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn tasks_stopped(&self) -> bool {
+        self.stopped()
+    }
+
     /// The stop of the tasks of the instance: it turns true at [`MailInstance::stop`].
     pub(crate) fn stop_watch(&self) -> watch::Receiver<bool> {
         self.stop.subscribe()

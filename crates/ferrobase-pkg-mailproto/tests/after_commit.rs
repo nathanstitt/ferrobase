@@ -539,6 +539,76 @@ async fn one_shared_row_decides_for_each_member() {
     assert!(rows_of(&fx.h, &m2).iter().all(|row| row.kind != "push"));
 }
 
+/// N2c (C-I1 of the final review): the drain reads the push users of each mailbox again. A message to `help` gives an
+/// entry to ann, bob and carol; before the drain, one of them stops being a push user. That user gets no push, and the
+/// twins (the other two members) get theirs. The cases: a member row removed (bob), a member made a guest (carol),
+/// `profiles.notify` set to `off` (ann), and a deleted user (carol). Each push row goes.
+#[tokio::test]
+async fn the_drain_reads_the_push_users_again() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1h")]).await.with_after_commit_paused());
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let system = fx.h.system();
+    let pushed_users = |h: &MailHarness, from: usize| -> BTreeSet<String> {
+        h.push()
+            .requests()
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|request| match &request.target {
+                AppPushTarget::Users(users) => users.clone(),
+                AppPushTarget::Devices(_) => Vec::new(),
+            })
+            .collect()
+    };
+    let round = |name: &'static str| {
+        let inst = Arc::clone(&inst);
+        let fx = &fx;
+        async move {
+            let message = one(&deliver(&inst, vec![help()], name, "Shared").await);
+            inst.after_commit.run_due(&inst).await;
+            let counts = [&fx.ann, &fx.bob, &fx.carol].map(|user| inst.push_batch.pending(user));
+            assert_eq!(counts, [1, 1, 1], "{name}: an entry for each push user");
+            message
+        }
+    };
+
+    // A removed member row: bob.
+    let m1 = round("n2g").await;
+    system.delete(MEMBERS, &test_id("h-bob"), None).expect("bob leaves help");
+    let before = fx.h.push().requests().len();
+    assert_eq!(inst.push_batch.drain(&inst).await, 2);
+    assert_eq!(pushed_users(&fx.h, before), BTreeSet::from([fx.ann.clone(), fx.carol.clone()]), "no push to a removed member");
+    assert!(rows_of(&fx.h, &m1).iter().all(|row| row.kind != "push"), "each push row is gone");
+    let member =
+        row(&[("id", text(&test_id("h-bob2"))), ("mailbox", text(&help_box())), ("user", text(&fx.bob)), ("role", text("member"))]);
+    system.insert(MEMBERS, member).expect("bob is back");
+
+    // A member made a guest: carol.
+    round("n2h").await;
+    fx.h.set_role(&fx.carol, "guest");
+    let before = fx.h.push().requests().len();
+    assert_eq!(inst.push_batch.drain(&inst).await, 2);
+    assert_eq!(pushed_users(&fx.h, before), BTreeSet::from([fx.ann.clone(), fx.bob.clone()]), "no push to a guest");
+    fx.h.set_role(&fx.carol, "member");
+
+    // `notify = off`: ann.
+    round("n2i").await;
+    system.update(PROFILES, &test_id("p-ann"), row(&[("notify", text("off"))]), None).expect("notify off");
+    let before = fx.h.push().requests().len();
+    assert_eq!(inst.push_batch.drain(&inst).await, 2);
+    assert_eq!(pushed_users(&fx.h, before), BTreeSet::from([fx.bob.clone(), fx.carol.clone()]), "no push with notify off");
+    system.update(PROFILES, &test_id("p-ann"), row(&[("notify", text("all"))]), None).expect("notify all");
+
+    // A deleted user: carol.
+    round("n2j").await;
+    fx.h.delete_user(&fx.carol).await;
+    let before = fx.h.push().requests().len();
+    assert_eq!(inst.push_batch.drain(&inst).await, 2);
+    assert_eq!(pushed_users(&fx.h, before), BTreeSet::from([fx.ann.clone(), fx.bob.clone()]), "no push to a deleted user");
+    assert!(keys(&fx.h).iter().all(|(kind, _, _)| kind != "push"), "each push row is gone: {:?}", keys(&fx.h));
+}
+
 /// N11 (ruling 23): `notifyBatch = 0s` starts with no panic, and a message gives one push after its commit with no
 /// drain call. The twin with `1h` has no push before the drain.
 #[tokio::test]
@@ -946,6 +1016,24 @@ async fn the_stop_ends_a_running_hook() {
     let (second, tasks) = fx.h.restart(&inst, tasks).await;
     gate.wait_dropped().await;
     stop(&second, tasks).await;
+}
+
+/// M3 of the final review: the stop ends a drain that runs. The drain task of the instance (`notifyBatch = 1s`) takes
+/// the entry of ann and holds at the pause point (as a slow push service). The stop ends the task in the hang guard; the
+/// drain gives its entry back, and its push row stays for the next start. No push went.
+#[tokio::test]
+async fn the_stop_ends_a_running_drain() {
+    let fx = fixture(MailHarness::start(&[("notifyBatch", "1s")]).await);
+    let inst = fx.h.offline_instance();
+    verdict(&inst, Verdict::Accept);
+    let pause = inst.push_batch.pause_drains();
+    let tasks = inst.start_after_commit();
+    let message = one(&deliver(&inst, vec![ann()], "m3-drain", "Held").await);
+    wait_drains(&pause, 1).await;
+    stop(&inst, tasks).await;
+    assert_eq!(inst.push_batch.pending(&fx.ann), 1, "the drain gave its entry back");
+    assert!(rows_of(&fx.h, &message).iter().any(|row| row.kind == "push"), "the push row stays");
+    assert!(fx.h.push().requests().is_empty(), "no push");
 }
 
 /// Waits until `count` drains of `pause` reached its pause point.

@@ -8,7 +8,8 @@
 //! sender and subject; more entries count only (security C27).
 //!
 //! At the drain, an entry whose message's one state row is no longer in the inbox of the mailbox, is `seen`, or is gone,
-//! is dropped. The title and body of a push hold the sender and the subject (spec 22.2); no log line holds them.
+//! is dropped. An entry of a user who is no longer a push user of the mailbox (not a member, a guest, deleted, or
+//! `profiles.notify` not `all`) is dropped too. The title and body of a push hold the sender and the subject (spec 22.2); no log line holds them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,7 +20,7 @@ use ferrobase_packages::package_data::{DataError, PackageData};
 use ferrobase_packages::package_handles::PushRequest;
 use tokio::sync::watch;
 
-use crate::after_commit::{AbortOnDrop, delete_rows};
+use crate::after_commit::{AbortOnDrop, copy_users, delete_rows};
 use crate::instance::MailInstance;
 use crate::rows::{FOLDERS, MESSAGES, STATES, eq, text};
 
@@ -347,14 +348,24 @@ fn decide(data: &PackageData, taken: Taken) -> Result<Vec<Decided>, String> {
     decide_rows(data, &taken).map_err(|error| error.code().to_string())
 }
 
-/// Blocking. The kept entries of each user of `taken`: the one state row of each message is read one time.
+/// Blocking. The kept entries of each user of `taken`: the one state row of each message is read one time. The push
+/// users of each mailbox are read again (C-I1 of the final review): an entry of a user who is no longer a member, who
+/// is a guest or deleted now, or whose `profiles.notify` is no longer `all`, is dropped.
 fn decide_rows(data: &PackageData, taken: &Taken) -> Result<Vec<Decided>, DataError> {
     let mut inboxes: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut push_users: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut live: BTreeMap<String, bool> = BTreeMap::new();
     let mut out = Vec::with_capacity(taken.len());
     for (user, entries) in taken {
         let mut kept = Vec::new();
         for entry in entries {
+            if !push_users.contains_key(&entry.mailbox) {
+                let (_, push) = copy_users(data, &entry.mailbox)?;
+                push_users.insert(entry.mailbox.clone(), push.into_iter().collect());
+            }
+            if !push_users.get(&entry.mailbox).is_some_and(|push| push.contains(user)) {
+                continue;
+            }
             if !inboxes.contains_key(&entry.mailbox) {
                 inboxes.insert(entry.mailbox.clone(), inbox_of(data, &entry.mailbox)?);
             }
@@ -414,6 +425,11 @@ pub(crate) async fn run_drain(inst: Arc<MailInstance>, mut stop: watch::Receiver
             _ = stop.wait_for(|stopped| *stopped) => return,
             () = tokio::time::sleep(every) => {}
         }
-        inst.push_batch.drain(&inst).await;
+        // M3 of the final review: a stop also ends a drain that runs (a slow push service); its guard gives the
+        // entries back, and their rows stay for the next start.
+        tokio::select! {
+            _ = stop.wait_for(|stopped| *stopped) => return,
+            _ = inst.push_batch.drain(&inst) => {}
+        }
     }
 }
