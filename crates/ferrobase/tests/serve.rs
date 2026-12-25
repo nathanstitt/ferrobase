@@ -173,7 +173,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .collect::<Result<_, _>>()
         .unwrap();
     // The tables of the database itself (the open makes `_jobs`, `_kv`, `_kv_limits`, `_cron`, `_route_codes`, `_packages`, `_departures`, `_horizons`, the record of
-    // seeding and the tables of files too), and none of a migration.
+    // seeding, the tables of files and the Yjs tables too), and none of a migration.
     assert_eq!(
         tables,
         [
@@ -196,7 +196,11 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
             "_seed_runs",
             "_seeded",
             "_tombstones",
-            "_writes"
+            "_writes",
+            "_yjs_checkpoints",
+            "_yjs_documents",
+            "_yjs_updates",
+            "_yjs_versions"
         ],
         "{stderr}"
     );

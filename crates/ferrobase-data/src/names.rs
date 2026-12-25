@@ -179,6 +179,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "user",
     "writes",
     "ws",
+    "yjs",
 ];
 
 /// The first word of a core table whose name starts with `_`: the text after the `_` up to the first character that is
