@@ -1934,6 +1934,28 @@ mod tests {
         (key.to_string(), value.to_string())
     }
 
+    /// `JsonOf` answers 415 for a body with no `Content-Type` or a type that is not JSON, as axum's `Json` did, and takes
+    /// `application/json` with parameters and `application/<name>+json`. The guard of the control routes refuses a type
+    /// that is not `application/json` first (403), so only this test reaches the 415.
+    #[tokio::test]
+    async fn json_of_answers_415_for_a_type_that_is_not_json() {
+        use axum::extract::FromRequest as _;
+        let read = |content_type: Option<&'static str>| async move {
+            let mut request = axum::http::Request::builder().method("POST").uri("/");
+            if let Some(value) = content_type {
+                request = request.header(header::CONTENT_TYPE, value);
+            }
+            let request = request.body(axum::body::Body::from("{\"advanceMs\":1}")).unwrap();
+            super::JsonOf::<super::ClockBody>::from_request(request, &()).await.err().map(|refusal| refusal.status)
+        };
+        for content_type in [None, Some("text/plain"), Some("application/jsonx"), Some("text/json")] {
+            assert_eq!(read(content_type).await, Some(StatusCode::UNSUPPORTED_MEDIA_TYPE), "{content_type:?}");
+        }
+        for content_type in ["application/json", "Application/JSON; charset=utf-8", "application/merge-patch+json"] {
+            assert_eq!(read(Some(content_type)).await, None, "{content_type}");
+        }
+    }
+
     /// Ruling 6a: a leading `{origin}` in the value of a link template becomes the origin of the test server; anywhere else,
     /// and in any other key (`oauthReturnNative` too), it stays as it is.
     #[test]

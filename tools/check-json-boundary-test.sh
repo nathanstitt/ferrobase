@@ -43,6 +43,22 @@ expect_pass() {
     fi
 }
 
+# expect_error <name> <path> <text> <closed>: with `closed` (the file or a directory above it) not readable, the check
+# exits 2 (an error, never a pass), also when a readable file comes after it.
+expect_error() {
+    tree "$2" "$3"
+    mkdir -p "$root/crates/zz/src"
+    printf 'fn b() {}\n' >"$root/crates/zz/src/lib.rs"
+    chmod 000 "$root/$4"
+    status=0
+    out=$("$check" "$root" 2>&1) || status=$?
+    chmod 700 "$root/$4"
+    if [ "$status" -ne 2 ]; then
+        echo "FAIL $1: the check exited $status, not 2: $out" >&2
+        failures=$((failures + 1))
+    fi
+}
+
 s=crates/x/src/lib.rs
 expect_fail from_str "$s" 'fn a(t: &str) {\n    let v: T = serde_json::from_str(t)?;\n}\n' 2
 expect_fail from_slice_turbofish "$s" 'fn a(b: &[u8]) {\n    let v = serde_json::from_slice::<T>(b);\n}\n' 2
@@ -73,7 +89,34 @@ expect_fail trailing_comment "$s" 'fn a(b: &[u8]) {\n    serde_json::from_slice:
 expect_fail a_changed_allowed_line crates/ferrobase-data/src/kv.rs 'fn a() {\n    if serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {\n    }\n}\n' 2
 expect_fail an_allowed_line_in_another_file "$s" 'fn a() {\n    if value.len() > MAX_KV_VALUE_BYTES || serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {\n    }\n}\n' 2
 expect_fail an_excluded_name_in_another_crate crates/x/src/testnet.rs 'fn a(t: &str) {\n    let v: T = serde_json::from_str(t)?;\n}\n' 2
+expect_fail cfg_field_then_fn "$s" 'struct S {\n    #[cfg(test)]\n    t: u8,\n}\nfn a(t: &str) {\n    serde_json::from_str::<T>(t);\n}\n' 6
+expect_fail cfg_field_of_a_struct_expression "$s" 'fn a(t: &str) -> S {\n    S {\n        #[cfg(feature = "test-support")]\n        t: 1,\n        v: serde_json::from_str(t).unwrap(),\n    }\n}\n' 5
+expect_fail cfg_clap_arg "$s" '#[derive(Parser)]\nstruct Args {\n    #[cfg(feature = "test-support")]\n    #[arg(long)]\n    fake: bool,\n}\nfn a(b: &[u8]) {\n    serde_json::from_slice::<T>(b);\n}\n' 8
+expect_fail cfg_statement "$s" 'fn a() -> u8 {\n    #[cfg(test)]\n    return 1\n}\nfn b(t: &str) {\n    serde_json::from_str::<T>(t);\n}\n' 6
+expect_fail cfg_match_arm "$s" 'fn a(x: X, t: &str) -> u8 {\n    match x {\n        #[cfg(test)]\n        X::A => 1,\n        X::B => 2,\n    }\n}\nfn b(t: &str) {\n    serde_json::from_str::<T>(t);\n}\n' 9
+expect_fail brace_in_a_trailing_comment "$s" '#[cfg(test)]\nmod tests {\n    fn b() {} // a {\n}\nfn a(t: &str) {\n    serde_json::from_str::<T>(t);\n}\n' 6
+expect_fail brace_in_a_block_comment "$s" '#[cfg(test)]\nmod tests {\n    fn b() {} /* { */\n}\nfn a(t: &str) {\n    serde_json::from_str::<T>(t);\n}\n' 6
+expect_fail ascribed_json_value_parse "$s" 'fn a(t: &str) {\n    let v: serde_json::Value = t.parse()?;\n}\n' 2
+expect_fail ascribed_value_parse "$s" 'use serde_json::Value;\nfn a(t: &str) {\n    let v: Value = t.parse().unwrap();\n}\n' 3
+expect_fail json_value_from_str "$s" 'fn a(t: &str) {\n    let v = serde_json::Value::from_str(t);\n}\n' 2
+expect_fail value_from_str "$s" 'use serde_json::{Map, Value};\nfn a(t: &str) {\n    let v = Value::from_str(t);\n}\n' 3
+expect_fail value_alias_parse "$s" 'use serde_json::Value as J;\nfn a(t: &str) {\n    let v = t.parse::<J>();\n}\n' 3
+expect_fail use_de "$s" 'use serde_json::de;\nfn a(t: &str) {\n    let v: T = de::from_str(t)?;\n}\n' 1
+expect_fail use_glob "$s" 'use serde_json::*;\n' 1
+expect_fail deserializer_new "$s" 'fn a(r: R) {\n    let d = serde_json::Deserializer::new(serde_json::de::IoRead::new(r));\n}\n' 2
+expect_fail stream_deserializer "$s" 'fn a(read: R) {\n    let s = serde_json::StreamDeserializer::new(read);\n}\n' 2
+expect_fail use_json_as "$s" 'use axum::Json as J;\nasync fn a(J(body): J<T>) {}\n' 1
+expect_fail use_json_as_in_a_block "$s" 'use axum::{\n    Json as J,\n    Router,\n};\n' 2
+expect_fail with_rejection "$s" 'async fn a(WithRejection(Json(b), _): WithRejection<Json<T>, E>) {}\n' 1
+expect_fail json_in_a_tuple "$s" 'async fn a((State(s), Json(b)): (State<S>, Json<T>)) {}\n' 1
+expect_error a_file_that_cannot_be_read "$s" 'fn a() {}\n' "$s"
+expect_error a_directory_that_cannot_be_read crates/x/src/sub/a.rs 'fn a(t: &str) {\n    serde_json::from_str::<T>(t);\n}\n' crates/x/src/sub
 
+expect_pass cfg_item_after_attributes "$s" '#[cfg(test)]\n#[allow(dead_code)]\n\nmod tests {\n    fn b(t: &str) {\n        serde_json::from_str::<T>(t).unwrap();\n    }\n}\n'
+expect_pass cfg_pub_async_fn "$s" '#[cfg(feature = "test-support")]\npub(crate) async fn b(t: &str) {\n    serde_json::from_str::<T>(t).unwrap();\n}\n'
+expect_pass cfg_field_only "$s" 'struct S {\n    #[cfg(test)]\n    t: Option<Json<T>>,\n}\n'
+expect_pass answer_types "$s" 'async fn a() -> Result<Json<T>, E> {\n    todo!()\n}\nfn b() -> AuthResult<Json<Value>> {\n    todo!()\n}\n'
+expect_pass header_value_from_str "$s" 'use serde_json::Value;\nfn a(t: &str) {\n    let h = HeaderValue::from_str(t);\n}\n'
 expect_pass ferrobase_json "$s" 'fn a(t: &str, v: Value) {\n    let a: T = ferrobase_json::from_str(t)?;\n    let b: T = ferrobase_json::from_value(v)?;\n    ferrobase_json::check_text(t.as_bytes())?;\n}\n'
 expect_pass comment "$s" '// serde_json::from_str does not refuse a token key.\n/// serde_json::Deserializer::from_slice too.\n'
 expect_pass test_module "$s" 'fn a() {}\n\n#[cfg(test)]\nmod tests {\n    fn b(t: &str) {\n        let v: Value = serde_json::from_str(t).unwrap();\n    }\n}\n'
