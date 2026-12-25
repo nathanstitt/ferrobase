@@ -609,8 +609,11 @@ mod tests {
 
     use crate::routes_http::{CallerRefusal, NoCallers};
 
-    /// A caller source that gives one API token with the scope `read` for each bearer.
-    struct OneToken;
+    /// A caller source that gives one API token with the scope `read` (and `write` when the field is true) for each
+    /// bearer.
+    struct OneToken {
+        write: bool,
+    }
 
     impl RouteCaller for OneToken {
         fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
@@ -619,8 +622,8 @@ mod tests {
 
         fn identity<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
             let kind = SessionKind::ApiToken;
-            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false);
-            let scopes = Some(Scopes { read: true, write: false, admin: false });
+            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
+            let scopes = Some(Scopes { read: true, write: self.write, admin: false });
             let binding = Binding::ApiToken("t1".to_owned());
             Box::pin(async move { Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None }) })
         }
@@ -629,7 +632,17 @@ mod tests {
     /// An API with no backend (each request that passes the checks is `503 server_busy`), the limit `settings` and `clock`.
     fn api_of(settings: LimitSettings, clock: TestClock) -> Arc<DataApi> {
         let backend: BackendSource = Arc::new(|| None);
-        Arc::new(DataApi::new(backend, Arc::new(OneToken), PlainHttpPeers::loopback_only(), Arc::new(clock)).with_limits(settings))
+        let caller = Arc::new(OneToken { write: false });
+        Arc::new(DataApi::new(backend, caller, PlainHttpPeers::loopback_only(), Arc::new(clock)).with_limits(settings))
+    }
+
+    /// An API with no backend and the standard limits, for a token that also has the scope `write`.
+    fn write_api() -> Arc<DataApi> {
+        let backend: BackendSource = Arc::new(|| None);
+        let caller = Arc::new(OneToken { write: true });
+        Arc::new(
+            DataApi::new(backend, caller, PlainHttpPeers::loopback_only(), Arc::new(TestClock::at(0))).with_limits(LimitSettings::STANDARD),
+        )
     }
 
     /// A request from a loopback peer with a bearer.
@@ -700,7 +713,7 @@ mod tests {
         let clock = TestClock::at(1_000_000);
         let time = StepTime::default();
         let backend: BackendSource = Arc::new(|| None);
-        let api = DataApi::new(backend, Arc::new(OneToken), PlainHttpPeers::loopback_only(), Arc::new(clock.clone()))
+        let api = DataApi::new(backend, Arc::new(OneToken { write: false }), PlainHttpPeers::loopback_only(), Arc::new(clock.clone()))
             .with_limits(one)
             .with_limit_time(Arc::new(time.clone()));
         let api = Arc::new(api);
@@ -710,6 +723,67 @@ mod tests {
         assert_eq!(answer_of(&api, query()).await.0, 429, "a step of the clock gives no refill");
         time.advance(Duration::from_secs(1));
         assert_eq!(answer_of(&api, query()).await.0, 503, "one second of the monotonic time gives one request");
+    }
+
+    /// The JSON text of `levels` objects with serde_json's `RawValue` token key, each under `inner` arrays. With the
+    /// `raw_value` feature on, a `Value` parse reads the string of a token key as JSON again, with a new depth limit.
+    fn token_nested(levels: usize, inner: usize) -> String {
+        (0..levels).fold("1".to_owned(), |text, _| {
+            let quoted = Value::String(text).to_string();
+            format!("{}{{\"$serde_json::private::RawValue\":{quoted}}}{}", "[".repeat(inner), "]".repeat(inner))
+        })
+    }
+
+    /// The answer of `POST call/notes.x` with `body`, on a thread with the stack of a tokio worker (2 MiB), as in the
+    /// binary.
+    fn call_answer_on_worker_stack(body: String) -> (u16, Option<String>, Option<String>) {
+        std::thread::scope(|scope| {
+            let worker = ferrobase_spawn::thread("token-call").stack_size(2 * 1024 * 1024).spawn_scoped(scope, move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let api = api_of(LimitSettings::STANDARD, TestClock::at(0));
+                runtime.block_on(answer_of(&api, request("POST", "/api/ferrobase/v1/call/notes.x", Body::from(body))))
+            });
+            worker.unwrap().join().unwrap()
+        })
+    }
+
+    /// A call body nested deeper than serde_json's limit of 128 through the `RawValue` token key is `400
+    /// invalid_request`, as a body nested 130 deep is (no backend: a body that parses is `503 server_busy`).
+    #[test]
+    fn a_call_body_nested_through_the_raw_value_token_is_invalid_request() {
+        let refused = (400, Some("invalid_request".to_owned()), None);
+        let plain = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+        assert_eq!(call_answer_on_worker_stack(plain), refused, "the twin: 130 plain levels");
+        let body = token_nested(17, 126);
+        assert!(body.len() as u64 <= BODY_LIMIT, "{} bytes", body.len());
+        assert_eq!(call_answer_on_worker_stack(body), refused, "17 token levels, about 2 150 deep");
+    }
+
+    /// A call body that is one `RawValue` token object is `400 invalid_request`: the parse must not put the JSON of
+    /// its string in its place.
+    #[test]
+    fn a_call_body_with_the_raw_value_token_key_is_invalid_request() {
+        let body = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#.to_owned();
+        assert_eq!(call_answer_on_worker_stack(body), (400, Some("invalid_request".to_owned()), None));
+    }
+
+    /// A keyed `records/write` of one insert whose row field `body` is `field`.
+    fn write_of(field: &str) -> Request {
+        let body = format!(r#"{{"ops":[{{"op":"insert","collection":"notes","row":{{"id":"r1","body":{field}}}}}]}}"#);
+        let mut request = request("POST", "/api/ferrobase/v1/records/write", Body::from(body));
+        request.headers_mut().insert(write::IDEMPOTENCY_KEY, HeaderValue::from_static("key-0000000000001"));
+        request
+    }
+
+    /// A write whose row field holds the `RawValue` token object is `400 invalid_request`: the parse must not put the
+    /// JSON of its string in its place. A key that only looks like the token passes the parse (no backend: `503`).
+    #[tokio::test]
+    async fn a_write_row_field_with_the_raw_value_token_key_is_invalid_request() {
+        let api = write_api();
+        let answer = answer_of(&api, write_of(r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#)).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (400, Some("invalid_request")), "the token key");
+        let answer = answer_of(&api, write_of(r#"{"$serde_json::private::RawValue ":"{\"a\":1}"}"#)).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (503, Some("server_busy")), "a key that only looks like the token");
     }
 
     /// M2: a GET path that does not decode to UTF-8 is the JSON `invalid_request`, after the caller check.

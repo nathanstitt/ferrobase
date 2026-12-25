@@ -88,6 +88,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
             TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
+            TxRequest::AuditEvent(_) => Some(unavailable("a guard cannot write an event of the audit log")),
             TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
                 Some(unavailable("a guard cannot read or change the record of seeding"))
             }
@@ -153,6 +154,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Kv(op) => self.kv(&op),
             TxRequest::SeedOwned { package, env, collection, id } => self.seed_owned(&package, &env, &collection, &id),
             TxRequest::SeedMark { package, env, collection, id, run } => self.seed_mark(&package, &env, &collection, &id, run),
+            TxRequest::AuditEvent(event) => self.event(event),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
         }
@@ -234,6 +236,19 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 TxReply::Failed(error)
             }
             Err(RawFailure::Fatal(error)) => self.fail(error),
+        }
+    }
+
+    /// `tx.audit.event` on an explicit transaction: the event joins its commit (`Batch::add_event`). A hook has none: an
+    /// event joins no savepoint, so a hook's event would stay after the rollback of the write that ran the hook. A refusal
+    /// leaves the transaction usable.
+    fn event(&mut self, event: crate::audit::AuditEvent) -> TxReply {
+        if self.outer.is_some() {
+            return unavailable("a hook cannot write an event of the audit log: use db.audit.event or the handle of a transaction");
+        }
+        match self.w.batch.add_event(self.w.schema, event) {
+            Ok(()) => TxReply::Done,
+            Err(error) => TxReply::Failed(DbError::from(&error)),
         }
     }
 
@@ -631,12 +646,9 @@ pub(crate) fn serve_transaction(
             // A transaction stores its callback's result, and no creates: its result is not an answer of creates.
             let stored = crate::database::StoredAnswer { answer: result.as_deref(), created: None };
             let actor = crate::audit::AuditActor::of(origin);
-            let audit = tools.audit(schema, &actor);
-            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit) {
-                Ok(seq) => {
-                    tools.wake_jobs(batch.jobs_added);
-                    Ended::Committed { seq, reply }
-                }
+            let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added).with_events(&batch.events);
+            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit, origin, authority) {
+                Ok(seq) => Ended::Committed { seq, reply },
                 Err(error) => {
                     // `finish_batch` dropped the transaction, which rolled it back.
                     let _ = ended.set(error.code());

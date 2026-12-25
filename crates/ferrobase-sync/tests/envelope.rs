@@ -110,7 +110,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
         resumed: true,
         time: 1_765_065_600_000,
         user: ReadyUser { id: UserId::from("01JEXAMPLE0000000000000001"), role: "member".into() },
-        auth: ReadyAuth { kind: "user", mfa: false, scopes: None },
+        auth: ReadyAuth { kind: "user", mfa: false, scopes: None, package: None, reason: None },
         limits: WireLimits {
             max_frame_bytes: 1_048_576,
             max_limit: 1000,
@@ -130,7 +130,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
     };
     assert_eq!(
         serde_json::to_string(&ready).unwrap(),
-        r#"{"t":"ready","protocol":8,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null},"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000,"callLimitMs":10000,"maxCallsInFlight":16,"maxChannels":64,"maxChannelBytes":16384}}"#
+        r#"{"t":"ready","protocol":8,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null,"package":null,"reason":null},"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000,"callLimitMs":10000,"maxCallsInFlight":16,"maxChannels":64,"maxChannelBytes":16384}}"#
     );
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
@@ -201,14 +201,14 @@ async fn protocol_8_gets_ready_with_every_field() {
             "maxFrameBytes": 1_048_576, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 604_800, "ratePerSecond": 50, "rateBurst": 200,
             "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000,
-            "callLimitMs": 10_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
+            "callLimitMs": 30_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
         }),
     );
     let mut keys: Vec<&str> = ready.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["auth", "limits", "protocol", "resumed", "schemaVersion", "seq", "session", "t", "time", "user"]);
     assert_eq!(ready["user"], json!({"id": test_id("alice"), "role": "member"}));
-    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}));
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}));
 }
 
 #[tokio::test]
@@ -445,7 +445,8 @@ async fn ready_limits_have_the_call_keys() {
     let server = serve().await;
     let ready = ready_of(&server, json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": token("alice")})).await;
     assert_eq!(ready["t"], "ready", "{ready}");
-    assert_eq!(ready["limits"]["callLimitMs"], 10_000, "{ready}");
+    // The wall backstop of the call limit: three times the CPU limit of 10 s (ruling 16 of g88).
+    assert_eq!(ready["limits"]["callLimitMs"], 30_000, "{ready}");
     assert_eq!(ready["limits"]["maxCallsInFlight"], 16, "{ready}");
 }
 

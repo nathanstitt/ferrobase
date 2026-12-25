@@ -152,23 +152,26 @@ pub const CLOSE_TRY_AGAIN: u16 = 1013;
 pub const CLOSE_IDLE: u16 = 4000;
 
 /// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
-pub const SESSION_TAG: &[u8] = b"ferrobase-session-2";
+pub const SESSION_TAG: &[u8] = b"ferrobase-session-3";
 
 /// The session fingerprint of `ready`: the first 16 bytes, as 32 lower-case hex characters, of SHA-256 over
-/// the bytes of `"ferrobase-session-2"`, the database id (8 bytes, big endian), then the schema version, the
-/// user id, the user's role, the kind of the session (`user`, `api_token` or `impersonation`) and its MFA state (`1`
-/// or `0`), each as its length in bytes (8 bytes, big endian) and then its UTF-8 bytes (1c spec section 9.2). The
-/// lengths keep the fields apart: no split of the same bytes between two fields gives the same input.
+/// the bytes of `"ferrobase-session-3"`, the database id (8 bytes, big endian), then the schema version, the
+/// user id, the user's role, the kind of the session (`user`, `api_token`, `impersonation` or `package`), its MFA
+/// state (`1` or `0`), and the package and the reason of the session values (empty text for none), each as its length
+/// in bytes (8 bytes, big endian) and then its UTF-8 bytes (1c spec section 9.2). The lengths keep the fields apart:
+/// no split of the same bytes between two fields gives the same input.
 ///
-/// Two connections get the same fingerprint when the database, the schema version, the user id, the role, the kind
-/// and the MFA state are the same. It is a hash: it holds no input in clear.
+/// Two connections get the same fingerprint when the database, the schema version, the user id, the role, the kind,
+/// the MFA state, the package and the reason are the same. It is a hash: it holds no input in clear.
 #[must_use]
 pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User, kind: SessionKind, mfa: bool) -> String {
     let mut hash = Sha256::new();
     hash.update(SESSION_TAG);
     hash.update(database_id.to_be_bytes());
     let mfa = if mfa { "1" } else { "0" };
-    for field in [schema_version, user.id.as_str(), user.role.as_str(), kind.as_str(), mfa] {
+    let package = user.session.package.as_deref().unwrap_or_default();
+    let reason = user.session.reason.as_deref().unwrap_or_default();
+    for field in [schema_version, user.id.as_str(), user.role.as_str(), kind.as_str(), mfa, package, reason] {
         // A usize fits in a u64 on every target that Rust supports.
         hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
         hash.update(field.as_bytes());
@@ -2042,10 +2045,12 @@ type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i
 /// The session values of the rules come from the kind and the MFA state of the identity (1c spec section 22a), whatever
 /// the authenticator put in `user.session`: the rules, `ready.auth` and the fingerprint read one source. So `mfa` is
 /// false for an impersonation session also when its row says that a second factor was proved (the ruling after Task
-/// 30).
+/// 30). The package and the reason of a package session come from `user.session`: the kind alone does not hold them,
+/// and `session_user` drops them for any other kind.
 fn identity_parts(identity: Identity) -> IdentityParts {
     let Identity { user, kind, mfa, scopes, binding, expires_at, mark } = identity;
-    let user = crate::auth::session_user(user.id, user.role, kind, mfa);
+    let User { id, role, session } = user;
+    let user = crate::auth::session_user(id, role, kind, mfa, session.package, session.reason);
     let mfa = user.session.mfa;
     (user, kind, mfa, scopes, binding, expires_at, mark)
 }
@@ -2704,7 +2709,7 @@ impl Connection {
                 Some(HelloProtocol::Version(_)) | None => {}
             }
         }
-        let message = match serde_json::from_str::<ClientMessage>(text) {
+        let message = match ferrobase_json::from_str::<ClientMessage>(text) {
             Ok(message) => message,
             Err(parse_error) => {
                 // The position only: the error text can quote the frame, which may hold user data.
@@ -3533,7 +3538,13 @@ impl Connection {
         let resumed = resume.as_deref() == Some(session.as_str());
         tracing::debug!(seq, resumed, kind = kind.as_str(), mfa, "ready");
         let ready_user = ReadyUser { id: user.id.clone(), role: user.role.clone() };
-        let auth = ReadyAuth { kind: kind.as_str(), mfa, scopes: scopes.map(Scopes::names) };
+        let auth = ReadyAuth {
+            kind: kind.as_str(),
+            mfa,
+            scopes: scopes.map(Scopes::names),
+            package: user.session.package.clone(),
+            reason: user.session.reason.clone(),
+        };
         self.session = Some(Session {
             user,
             kind,
@@ -3700,11 +3711,13 @@ impl Connection {
     }
 
     /// The `token` frame (1c spec section 9.2): a new access token of the connection's session from the
-    /// authenticator. It does not rotate a refresh token. A connection of an API token or of an impersonation session
-    /// gets `not_allowed`, and stays open. An ended session is `session_ended` and closes with 4003.
+    /// authenticator. It does not rotate a refresh token. A connection of a `user` or a `package` session renews this way
+    /// (a package session: ruling R2 of the package-sessions design). A connection of an API token or of an
+    /// impersonation session gets `not_allowed`, and stays open. An ended session is `session_ended` and closes with
+    /// 4003.
     async fn token(&mut self, id: String) -> Vec<ServerMessage> {
         let binding = match self.session.as_ref().map(|session| (session.kind, &session.binding)) {
-            Some((SessionKind::User, binding @ Binding::Session(_))) => binding.clone(),
+            Some((SessionKind::User | SessionKind::Package, binding @ Binding::Session(_))) => binding.clone(),
             _ => {
                 let message = "this connection cannot get a new access token: only a signed-in session can";
                 tracing::debug!(code = "not_allowed", "refused");
@@ -4346,7 +4359,7 @@ impl Connection {
     /// (it is never refused, and the client counts the socket dead without an answer); every other frame
     /// waits in `queued_frames`, in order.
     fn on_busy_text(&mut self, text: &str) -> Vec<ServerMessage> {
-        if self.session.is_some() && matches!(serde_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
+        if self.session.is_some() && matches!(ferrobase_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
             return vec![ServerMessage::Pong];
         }
         self.queued_frames.push_back(QueuedFrame::Text(text.to_string()));

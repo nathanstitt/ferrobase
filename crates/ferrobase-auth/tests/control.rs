@@ -633,6 +633,26 @@ async fn control_user_create_invite() {
     }
 }
 
+/// A line whose `args` hold the `RawValue` token object gets the error answer `invalid_request` and makes no user: the
+/// read must not put the JSON of its string in its place. A key that only looks like the token gets past the read of
+/// the line, and the check of the arguments of `user.create` refuses it.
+#[tokio::test]
+async fn control_args_with_the_raw_value_token_key_get_the_error_answer() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let before = snapshot(&auth);
+    let line = |key: &str| {
+        let args = format!(r#"{{"email":"t@example.test","role":"member","password":"a long password 1","name":{{"{key}":"\"Ann\""}}}}"#);
+        format!("{{\"v\":1,\"op\":\"user.create\",\"args\":{args}}}\n").into_bytes()
+    };
+    let answer = auth.control_bytes(&line("$serde_json::private::RawValue")).await;
+    assert_eq!(error_code(&answer), "invalid_request", "the token key: {answer}");
+    assert_eq!(snapshot(&auth), before, "the token key: no row changes");
+    let answer = auth.control_bytes(&line("$serde_json::private::RawValue ")).await;
+    assert_eq!(error_code(&answer), "invalid_request", "a similar key: {answer}");
+    let message = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.starts_with("the arguments of user.create"), "a similar key passes the read of the line: {answer}");
+}
+
 /// `user.password_reset_link` with the user `user`.
 fn reset_link_request(user: &str) -> Value {
     json!({"v": 1, "op": "user.password_reset_link", "args": {"user": user}})
@@ -701,7 +721,7 @@ async fn control_password_reset_link_refuses_an_invited_user() {
 }
 
 /// Plan Task 11: `OPS` is the list of this task (and `user.password_reset_link` of plan 9-2 ruling 30, and the
-/// `api_token` ops of the remote CLI spec), compared as
+/// `api_token` ops of the remote CLI spec, and `user.set_demo` of the package-sessions plan), compared as
 /// sets, and each name gets an answer that is not `unknown_op`.
 #[tokio::test]
 async fn control_ops_list() {
@@ -711,6 +731,7 @@ async fn control_ops_list() {
         "user.set_password",
         "user.set_role",
         "user.set_superuser",
+        "user.set_demo",
         "user.disable",
         "user.enable",
         "user.delete",

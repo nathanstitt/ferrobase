@@ -17,7 +17,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Stdio},
 };
 
-use common::{ferrobase, wait_guarded};
+use common::{control_post, ferrobase, wait_guarded};
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
@@ -41,6 +41,8 @@ struct TestServer {
     /// Kept open: a dropped reader closes the pipe, and a later write of the server to stdout fails (`EPIPE`).
     _stdout: BufReader<ChildStdout>,
     url: String,
+    /// The ready line: its control token goes with each request to a control route.
+    ready: Value,
     data: PathBuf,
 }
 
@@ -65,11 +67,12 @@ impl TestServer {
             .map(|entry| entry.unwrap().path())
             .find(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("ferrobase-test-server-")))
             .expect("the data directory");
-        TestServer { child, stdin, _stdout: stdout, url, data }
+        TestServer { child, stdin, _stdout: stdout, url, ready, data }
     }
 
+    /// A `POST` of the control route `path` (with the control token) and its JSON answer.
     fn post(&self, path: &str, body: &Value) -> Value {
-        let answer = ureq::post(&format!("{}{path}", self.url)).set("Content-Type", "application/json").send_string(&body.to_string());
+        let answer = control_post(&self.url, &self.ready, path).send_string(&body.to_string());
         serde_json::from_str(&answer.unwrap_or_else(|error| panic!("{path}: {error}")).into_string().unwrap()).unwrap()
     }
 
@@ -82,7 +85,8 @@ impl TestServer {
     /// The rows that the hooks kept, after each `after` hook of the writes so far ended: the KV key of each (one for
     /// each run) and its `[op, record, user, authority, origin]`.
     fn seen(&self) -> BTreeMap<String, String> {
-        assert_eq!(self.post("/_test/settled", &json!({})), json!({}));
+        // No `after` run failed (g88: the answer counts the failed runs and attempts).
+        assert_eq!(self.post("/_test/settled", &json!({})), json!({"afterFailed": 0, "afterAttemptsFailed": 0}));
         let text = ureq::get(&format!("{}/api/watch/seen", self.url)).call().unwrap().into_string().unwrap();
         let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
         let kept = |row: &Value| json!([row["op"], row["record"], row["user"], row["authority"], row["origin"]]).to_string();
@@ -166,8 +170,10 @@ fn an_after_hook_of_an_admin_route_write_gets_the_signed_in_user() {
     // Each run of a hook is one row: a sorted list, so a run that came twice shows.
     let mut added: Vec<String> = server.seen().into_iter().filter(|(key, _)| !before.contains_key(key)).map(|(_, row)| row).collect();
     added.sort();
-    let by_owner = json!({"id": owner, "role": "owner", "session": {"kind": "user", "mfa": false}});
-    let by_root = json!({"id": root, "role": "admin", "session": {"kind": "api_token", "mfa": false}});
+    // A session that no package started has the package and the reason null.
+    let session = |kind: &str| json!({"kind": kind, "mfa": false, "package": null, "reason": null});
+    let by_owner = json!({"id": owner, "role": "owner", "session": session("user")});
+    let by_root = json!({"id": root, "role": "admin", "session": session("api_token")});
     let mut want = vec![
         row("create", &m5, &by_owner),
         row("update", &m1, &by_owner),

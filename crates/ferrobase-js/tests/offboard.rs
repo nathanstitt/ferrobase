@@ -9,6 +9,7 @@
 use crate::data_support;
 use crate::support;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -230,7 +231,6 @@ fn server() -> Server {
         durability: Durability::Off,
         hook_timer: timer.clone(),
         hook_limits,
-        on_commit: Box::new(pool.after_listener()),
         packages: Some(Arc::new(access(&["alpha", "beta"]))),
         ..Options::default()
     };
@@ -422,7 +422,7 @@ fn the_context_has_user_to_actor_and_db() {
         json!({
             "user": want_user,
             "to": { "id": test_id("heir"), "name": "Hal", "role": "admin" },
-            "actor": { "id": test_id("other"), "role": "admin", "session": { "kind": "user", "mfa": false } },
+            "actor": { "id": test_id("other"), "role": "admin", "session": { "kind": "user", "mfa": false, "package": null, "reason": null } },
             "options": { "case": "shape", "k": [1] },
             "dryRun": false,
             "self": false,
@@ -514,7 +514,7 @@ fn the_hook_writes_commit_with_the_delete() {
     let report = server.delete(Delete { to: Some(heir()), ..Delete::keep(json!({ "case": "commit" })) }).unwrap();
     assert_eq!((server.log("alpha"), server.log("beta")), (vec!["alpha".to_string()], vec!["beta".to_string()]));
     assert_eq!(server.note_owner(), "heir");
-    assert_eq!(report.reassigned, [("alpha/notes.owner".to_string(), 1)].into());
+    assert_eq!(report.reassigned, BTreeMap::from([("alpha/notes.owner".to_string(), 1)]));
     let written = |count| Some([("written".to_string(), count)].into());
     assert_eq!((report.packages.get(&name("alpha")).cloned(), report.packages.get(&name("beta")).cloned()), (written(1), written(1)));
 
@@ -582,7 +582,7 @@ fn counts_reach_the_answer() {
 fn dry_run_is_visible_and_rolls_back() {
     let server = server();
     let report = server.delete(Delete { to: Some(heir()), dry_run: true, ..Delete::keep(json!({ "case": "commit" })) }).unwrap();
-    assert_eq!(report.reassigned, [("alpha/notes.owner".to_string(), 1)].into());
+    assert_eq!(report.reassigned, BTreeMap::from([("alpha/notes.owner".to_string(), 1)]));
     assert_eq!(report.packages.len(), 2, "{:?}", report.packages);
     server.unchanged();
     let server = self::server();

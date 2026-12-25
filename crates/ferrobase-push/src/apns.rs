@@ -308,7 +308,7 @@ fn classify(reply: &Reply) -> Delivery {
 
 /// The reason of `{"reason": "<text>"}`, read only to compare it with the fixed words.
 fn reason_of(body: &[u8]) -> Reason {
-    let value: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+    let value: serde_json::Value = ferrobase_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     match value.get("reason").and_then(serde_json::Value::as_str) {
         Some("BadDeviceToken") => Reason::BadDeviceToken,
         Some("ExpiredProviderToken") => Reason::ExpiredProviderToken,

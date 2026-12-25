@@ -253,7 +253,7 @@ impl Manifest {
         if bytes.len() > MANIFEST_MAX_BYTES {
             return Err(BackupError::BadManifest);
         }
-        let wire: Wire = serde_json::from_slice(bytes).map_err(|_| BackupError::BadManifest)?;
+        let wire: Wire = ferrobase_json::from_slice(bytes).map_err(|_| BackupError::BadManifest)?;
         let checked = Manifest::check(wire);
         checked.ok_or(BackupError::BadManifest)
     }

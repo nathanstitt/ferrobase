@@ -13,7 +13,7 @@ use ferrobase_packages::rust::{ListenerTls, compile_rust};
 use ferrobase_packages::rust_package::{PackageContext, PackageError, RustPackage, RustPackages};
 use ferrobase_pkg_mailproto::model::{Direction, MemberRole, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::registries::{check_before_send_result, check_delivered_result, check_extract_result, check_filter_result};
-use ferrobase_pkg_mailproto::settings::{DnsblAction, MtaStsMode, Outbound, RelaySecurity};
+use ferrobase_pkg_mailproto::settings::{DnsblAction, MAX_DNSBL_ZONES, MtaStsMode, Outbound, RelaySecurity};
 use ferrobase_pkg_mailproto::{DECL, Mail, MailSettings, SettingError};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -24,6 +24,8 @@ const SPEC_KEYS: &[&str] = &[
     "outbound",
     "inbound",
     "maxMessageBytes",
+    "spoolBudget",
+    "spoolFreeMargin",
     "maxRecipients",
     "maxReceivedHeaders",
     "maxIndexedParts",
@@ -97,6 +99,8 @@ const SPEC_TYPES: &[(&str, ConfigType, Option<&str>)] = &[
     ("outbound", S, None),
     ("inbound", S, Some("\"smtp\"")),
     ("maxMessageBytes", I, Some("26214400")),
+    ("spoolBudget", I, Some("419430400")),
+    ("spoolFreeMargin", I, Some("1073741824")),
     ("maxRecipients", I, Some("100")),
     ("maxReceivedHeaders", I, Some("100")),
     ("maxIndexedParts", I, Some("256")),
@@ -274,6 +278,11 @@ fn the_decl_compiles() {
     for registry in DECL.registries {
         assert!(text.contains(&format!("'{}':", registry.name)), "the text names {}", registry.name);
     }
+    // M3 of the final review: the text names each fixed reserved reason code of the steps of the chain.
+    for code in ["virus", "header_too_large", "dmarc_reject", "dmarc_quarantine", "dmarc_temperror"] {
+        assert!(ferrobase_pkg_mailproto::filters::is_reserved_reason(code), "{code} is reserved");
+        assert!(text.contains(&format!("`{code}`")), "the types text names the reserved code {code}");
+    }
 }
 
 /// D2: with only the two required keys, each value is the default of spec 27.
@@ -283,6 +292,8 @@ fn defaults_are_the_spec_values() {
     assert_eq!(got.hostname, "mx.example.test");
     assert_eq!(got.outbound, Outbound::Direct);
     assert_eq!(got.max_message_bytes, 26_214_400);
+    assert_eq!(got.spool_budget, 16 * 26_214_400, "16 messages of the limit");
+    assert_eq!(got.spool_free_margin, 1 << 30, "1 GiB");
     assert_eq!(got.max_recipients, 100);
     assert_eq!(got.plus_separator, "+");
     assert_eq!(got.thread_subject_days, 60);
@@ -349,6 +360,14 @@ fn bad_values_name_the_key() {
     let error = MailSettings::from_map(&map_with(&[("relay.host", json!("smtp.example.test")), ("relay.security", json!("none"))]))
         .expect_err("none with a public host");
     assert_eq!(error.key, "relay.security", "{error}");
+    // A spool budget below the message limit would refuse each message of the limit for ever (A-I1 of the final review).
+    let error = MailSettings::from_map(&map_with(&[("maxMessageBytes", json!(100)), ("spoolBudget", json!(99))]))
+        .expect_err("a budget below the limit");
+    assert_eq!(error, SettingError { key: "spoolBudget".to_string(), why: "is less than maxMessageBytes".to_string() });
+    let got =
+        MailSettings::from_map(&map_with(&[("maxMessageBytes", json!(100)), ("spoolBudget", json!(100)), ("spoolFreeMargin", json!(0))]))
+            .expect("twin: a budget of the limit");
+    assert_eq!((got.spool_budget, got.spool_free_margin), (100, 0));
     for loopback in ["127.0.0.1", "localhost", "::1"] {
         let got = MailSettings::from_map(&map_with(&[("relay.host", json!(loopback)), ("relay.security", json!("none"))]))
             .unwrap_or_else(|error| panic!("{loopback}: {error}"));
@@ -386,15 +405,44 @@ fn bad_values_name_the_key() {
     assert_eq!(got.dns_servers, Some(vec!["192.0.2.53".to_string(), "[2001:db8::1]:53".to_string()]));
 }
 
+/// D3b (Task 5 review, folded into Task 6): `dnsbl.zones` has at most `MAX_DNSBL_ZONES` zones: 17 zones are refused, 16
+/// pass.
+#[test]
+fn dnsbl_zones_have_a_limit() {
+    let zones = |count: usize| (0..count).map(|n| format!("z{n}.test")).collect::<Vec<_>>().join(",");
+    assert_eq!(MAX_DNSBL_ZONES, 16);
+    let error = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!(zones(17)))])).expect_err("17 zones");
+    assert_eq!(error, SettingError { key: "dnsbl.zones".to_string(), why: "has more than 16 zones".to_string() });
+    let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!(zones(16)))])).expect("twin: 16 zones");
+    assert_eq!(got.dnsbl_zones.len(), 16);
+}
+
+/// D3c (Task 5 review, folded into Task 6): a repeated zone of `dnsbl.zones` is removed (case does not count; the first
+/// form stays), so it is looked up once. The limit counts the zones after the removal: 16 zones and two repeats pass,
+/// and the list is the 16 zones in their order. A trailing dot is refused (the rule of `dns_name`), so it cannot make a
+/// repeat.
+#[test]
+fn repeated_dnsbl_zones_are_removed() {
+    let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!("a.test, b.test, A.test, a.test"))])).expect("parses");
+    assert_eq!(got.dnsbl_zones, ["a.test", "b.test"]);
+    assert!(MailSettings::from_map(&map_with(&[("dnsbl.zones", json!("a.test, a.test."))])).is_err(), "a trailing dot");
+    let mut zones: Vec<String> = (0..16).map(|n| format!("z{n}.test")).collect();
+    zones.push("Z0.test".to_string());
+    zones.push("z15.TEST".to_string());
+    let got = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!(zones.join(",")))])).expect("16 zones and two repeats");
+    let want: Vec<String> = (0..16).map(|n| format!("z{n}.test")).collect();
+    assert_eq!(got.dnsbl_zones, want);
+}
+
 /// R1: the result checks of the four registries (spec 23). Each refused shape has a twin that passes.
 #[test]
 fn registry_results_have_the_spec_shapes() {
     for good in [
         json!(null),
         json!({}),
-        json!({ "verdict": "junk", "score": 3.5, "reason": "my_rule_1", "smtpCode": "5.7.1" }),
-        // Spec 23.1: "at most 64 characters", so an empty reason passes, and the verdict stays.
-        json!({ "verdict": "reject", "reason": "" }),
+        json!({ "verdict": "reject", "score": 3.5, "reason": "my_rule_1", "smtpCode": "5.7.1" }),
+        json!({ "verdict": "tempfail", "smtpCode": "4.7.1" }),
+        json!({ "verdict": "junk", "score": 3.5, "reason": "my_rule_1" }),
         json!({ "reason": "a".repeat(64) }),
     ] {
         assert!(check_filter_result(&good).is_ok(), "{good}");
@@ -403,7 +451,14 @@ fn registry_results_have_the_spec_shapes() {
         (json!({ "verdict": "virus" }), "$.verdict"),
         (json!({ "reason": "Has Space" }), "$.reason"),
         (json!({ "reason": "a".repeat(65) }), "$.reason"),
+        // Plan mail-3, ruling 21: a reason has 1 to 64 characters, and a step's code is not a filter's reason (M-2).
+        (json!({ "verdict": "reject", "reason": "" }), "$.reason"),
+        (json!({ "reason": "rspamd_reject" }), "$.reason"),
         (json!({ "smtpCode": "2.0.0" }), "$.smtpCode"),
+        // Ruling 21: an `smtpCode` needs the verdict `reject` (class 5) or `tempfail` (class 4).
+        (json!({ "verdict": "junk", "smtpCode": "5.7.1" }), "$.smtpCode"),
+        (json!({ "verdict": "reject", "smtpCode": "4.7.1" }), "$.smtpCode"),
+        (json!({ "smtpCode": "5.7.1" }), "$.smtpCode"),
         (json!({ "score": "1" }), "$.score"),
         (json!({ "other": 1 }), "$.other"),
         (json!("accept"), "$"),

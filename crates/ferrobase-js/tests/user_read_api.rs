@@ -173,7 +173,8 @@ impl Drop for Server {
 }
 
 fn bundle(code: &str) -> Bundle {
-    let mut bundle = Bundle::single(package("books"), format!("{PRELUDE}{code}"), None, "engine-test");
+    // After the fingerprint step of the server build (ruling B of g88): a `hooks.after` call needs its hash.
+    let mut bundle = support::single(package("books"), format!("{PRELUDE}{code}"), None, "engine-test");
     bundle.access = PackageAccess::new([(package("books"), Peers::default()), (package("crm"), Peers::default())].into());
     bundle
 }
@@ -200,13 +201,7 @@ fn server_of(bundle: Bundle, settings: PoolSettings, timer: Arc<dyn HookTimer>, 
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer,
-        hook_limits: limits,
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer, hook_limits: limits, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     let rows = rows();
@@ -245,8 +240,14 @@ impl Server {
             client: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
-        let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         let pool = self.pool.clone();
         let answer = self.runtime.block_on(async move {
             match tokio::time::timeout(HANG_GUARD, pool.route(request, limits)).await {
@@ -500,8 +501,11 @@ jobs.define('add', async ({ payload }) => {
 jobs.define('totals', async () => (await db.find('books/accounts', {})).filter((row) => row.company === 'after').map((row) => row.code).sort())",
     );
     assert_eq!(server.ran("add"), json!("added"));
-    let pool = server.pool.clone();
-    server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.settled()).await.expect("the after runs end") });
+    // The after runner of the commits of the job (ruling 8 of g88) runs their rows until none runs or is due.
+    server.runtime.block_on(async {
+        let after = support::after_runner(&server.pool, &server.db);
+        support::settle(&after).await;
+    });
     let mut want = vec![format!("{}:22", test_id("alice")), format!("{}:7", test_id("bob"))];
     want.sort();
     assert_eq!(server.ran("totals"), json!(want));

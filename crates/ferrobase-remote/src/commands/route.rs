@@ -121,7 +121,7 @@ fn document(answer: &RawAnswer, path: Option<String>) -> Map<String, Value> {
     }
     let bytes = answer.body.as_deref().unwrap_or_default();
     let json = content_type.as_deref().is_some_and(is_json_type);
-    match (json.then(|| serde_json::from_slice::<Value>(bytes).ok()).flatten(), std::str::from_utf8(bytes)) {
+    match (json.then(|| ferrobase_json::from_slice::<Value>(bytes).ok()).flatten(), std::str::from_utf8(bytes)) {
         (Some(value), _) => doc.insert("body".to_owned(), value),
         (None, Ok(text)) => doc.insert("body".to_owned(), Value::String(text.to_owned())),
         (None, Err(_)) => doc.insert("bodyBase64".to_owned(), Value::String(data_encoding::BASE64.encode(bytes))),

@@ -39,7 +39,7 @@ pub(crate) struct OperatorCaller {
 /// - the refusal of `admit_request` or of the bearer, or `429 rate_limited`;
 /// - `404 not_found` or `405` for an unknown path or method;
 /// - `403 insufficient_scope` for a token with no `admin`, or with no `read` on a route that gives data;
-/// - `403 not_allowed` for an impersonation session;
+/// - `403 not_allowed` for an impersonation session or a package session;
 /// - `401 invalid_token` or `session_ended` for an ended credential;
 /// - `403 forbidden` for a token of a user who is not a superuser now, or for a caller that lacks the group need;
 /// - `503 server_busy` with no auth service.
@@ -93,7 +93,7 @@ pub(super) async fn again(
 }
 
 /// The checks of ruling 3 after the limit of the credential. These are the scopes of a token and the refusal of an
-/// impersonation session. Then come the actor and the group need.
+/// impersonation session or a package session. Then come the actor and the group need.
 async fn authorized(
     service: &OperatorService,
     need: Need,
@@ -111,8 +111,8 @@ async fn authorized(
             return Err(Box::new(refuse(403, "insufficient_scope", "the token has no scope read")));
         }
     }
-    if identity.kind == SessionKind::Impersonation {
-        return Err(Box::new(refuse(403, "not_allowed", "an impersonation session cannot call an operator route")));
+    if matches!(identity.kind, SessionKind::Impersonation | SessionKind::Package) {
+        return Err(Box::new(refuse(403, "not_allowed", "an impersonation or package session cannot call an operator route")));
     }
     let Some(auth) = service.auth() else { return Err(Box::new(busy())) };
     let caller = caller_of_identity(identity);

@@ -29,12 +29,16 @@ mod timer;
 #[path = "support/two_valued.rs"]
 mod two_valued;
 
+mod after_rows;
 mod aggregate;
 mod aggregate_differential;
 mod audit;
 mod audit_drop;
+mod audit_event;
 mod audit_guard;
+mod audit_log;
 mod audit_read;
+mod audit_redact;
 mod audit_registration;
 mod audit_uninstall;
 mod auth_scope;

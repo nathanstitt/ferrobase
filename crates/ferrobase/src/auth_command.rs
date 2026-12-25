@@ -141,6 +141,22 @@ pub enum AuthCommand {
         #[arg(long)]
         off: bool,
     },
+    /// Set or clear the demo marker of a user: the one package whose route can start a session of the user with no proof.
+    #[command(group(ArgGroup::new("marker").required(true).args(["package", "clear"])))]
+    SetDemo {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// The package name.
+        #[arg(long)]
+        package: Option<String>,
+        /// Clear the marker.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Disable a user: each session ends.
     Disable {
         /// The data directory and the output.
@@ -465,6 +481,7 @@ impl AuthCommand {
             | AuthCommand::SetPassword { common, .. }
             | AuthCommand::SetRole { common, .. }
             | AuthCommand::SetSuperuser { common, .. }
+            | AuthCommand::SetDemo { common, .. }
             | AuthCommand::Disable { common, .. }
             | AuthCommand::Enable { common, .. }
             | AuthCommand::DeleteUser { common, .. }
@@ -587,6 +604,8 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         }
         AuthCommand::SetRole { user, role, .. } => Ok(("user.set_role".into(), json!({"user": user, "role": role}))),
         AuthCommand::SetSuperuser { user, on, .. } => Ok(("user.set_superuser".into(), json!({"user": user, "on": on}))),
+        // `--clear` sends no package: the op clears the marker. Clap takes exactly one of the two flags.
+        AuthCommand::SetDemo { user, package, .. } => Ok(("user.set_demo".into(), json!({"user": user, "package": package}))),
         AuthCommand::Disable { user, .. } => user_op("user.disable", user),
         AuthCommand::Enable { user, .. } => user_op("user.enable", user),
         AuthCommand::DeleteUser { user, transfer_to, options, dry_run, .. } => {
@@ -596,7 +615,7 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
             }
             if let Some(options) = options {
                 // The op checks that it is an object and its size.
-                args["options"] = serde_json::from_str(options).context("--options must be JSON")?;
+                args["options"] = ferrobase_json::from_str(options).context("--options must be JSON")?;
             }
             if *dry_run {
                 args["dry_run"] = Value::Bool(true);
@@ -638,7 +657,7 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         }
         AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
         AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
-            let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
+            let value = ferrobase_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
             Ok(("settings.set".into(), json!({"key": key, "value": value})))
         }
         AuthCommand::Events { user, event, since, limit, .. } => {
@@ -1109,6 +1128,8 @@ fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Re
         repeat_keys: crate::npm_settings::repeat_keys_of(&inputs.secret_keys),
         env,
         package_wrapped: wrapped,
+        // The direct path serves no request: its throttle counts as a server's does.
+        throttles: ferrobase_auth::throttle::Throttles::Counted,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
@@ -1145,7 +1166,7 @@ async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobas
     if not_checked {
         eprintln!("{}", crate::seat_code::NOT_CHECKED);
     }
-    let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
+    let request: ControlRequest = ferrobase_json::from_value(line.clone()).context("the request")?;
     let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
     // The changes of this command are handled before the database closes; a row that is still left goes at the next
     // start.

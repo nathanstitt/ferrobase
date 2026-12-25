@@ -39,6 +39,8 @@ oxc_resolver.workspace = true
 # `semantic`: the scope analysis of the importer search of dev mode (`dev/exports.rs`).
 oxc = { workspace = true, features = ["ast_visit", "semantic"] }
 serde_json.workspace = true
+# The one JSON parse boundary: the JSON files of an app and of its packages parse through it.
+ferrobase-json = { path = "../ferrobase-json" }
 # The comments and trailing commas of a tsconfig, for its `extends` chain (`schema_bundle::read_files`). The version
 # of `oxc_resolver`'s, which reads the same files.
 json-strip-comments = "=3.1.3"

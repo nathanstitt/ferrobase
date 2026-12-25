@@ -274,7 +274,7 @@ impl Drop for RunGuard<'_> {
 fn failure_code(last: Option<&str>, killed: bool) -> String {
     let code = last
         .filter(|_| !killed)
-        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .and_then(|line| ferrobase_json::from_str::<serde_json::Value>(line).ok())
         .and_then(|value| {
             let named = ["/error/code", "/code", "/failures/0/code"]
                 .into_iter()

@@ -169,7 +169,7 @@ pub const MAX_REASON_CHARS: usize = 64;
 /// # Errors
 /// `Reasons` for more than [`MAX_REASONS`] codes, and for a code that is not 1 to [`MAX_REASON_CHARS`] characters of
 /// `[a-z0-9_]`.
-fn reasons_text(reasons: &[String]) -> Result<String, StoreError> {
+pub fn reasons_text(reasons: &[String]) -> Result<String, StoreError> {
     let good = |code: &String| {
         (1..=MAX_REASON_CHARS).contains(&code.len())
             && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
@@ -491,6 +491,75 @@ fn write_once(data: &PackageData, ops: Vec<DataOp>, extra: &[PrivateWrite]) -> T
     }
 }
 
+/// The duplicate check of a copy.
+#[derive(Debug, Clone, Copy)]
+enum Dedupe<'a> {
+    /// [`duplicate_of`]: the same `message_id` and the same blob hash (a retry of the same bytes).
+    Blob,
+    /// [`signed_duplicate_of`]: the dedupe of the inbound path (R-MAIL-2).
+    Signed(Signed<'a>),
+}
+
+/// The signature of an inbound message for the dedupe of the inbound path (Task 11 carry 2, R-MAIL-2).
+#[derive(Debug, Clone, Copy)]
+pub struct Signed<'a> {
+    /// The signature key ([`crate::auth_results::AuthResults::check_signed`]): the `b=` (base64) of the verified DKIM
+    /// signature aligned with the From domain, then `:`, then the SHA-256 (lower-case hex) of the header block. `None`
+    /// when the message has none, and then no copy is a duplicate.
+    pub dkim_b: Option<&'a str>,
+    /// The oldest `received_at` of a row that counts, in milliseconds (7 days before the receipt).
+    pub since_ms: i64,
+}
+
+/// The dedupe of the inbound path (R-MAIL-2): an inbound row of the mailbox, received at `signed.since_ms` or later,
+/// with the same `message_id` and the same `dkim_b`. A message with no `Message-ID` or no signature key has none.
+fn signed_duplicate_of(
+    data: &PackageData,
+    mailbox: &str,
+    message_id: Option<&str>,
+    signed: Signed<'_>,
+) -> Result<Option<String>, DataError> {
+    let (Some(message_id), Some(dkim_b)) = (message_id, signed.dkim_b) else { return Ok(None) };
+    let filter = Expr::And(vec![
+        eq("mailbox", mailbox),
+        eq("message_id", message_id),
+        eq("direction", Direction::In.as_str()),
+        eq("dkim_b", dkim_b),
+        at_least("received_at", signed.since_ms),
+    ]);
+    let found = data.find(MESSAGES, Some(&filter), &newest_first("received_at"), Some(1))?;
+    Ok(found.first().and_then(|row| text(row, "id")).map(str::to_string))
+}
+
+/// Blocking. The duplicate of each mailbox of `mailboxes` (the dedupe of the inbound path, `signed_duplicate_of`),
+/// when each mailbox has one; `None` when a mailbox has none. The inbound path reads it before it stores the blob, so a
+/// retry whose copies are all duplicates writes no blob (M1 of the final review). [`store_copies`] reads the dedupe
+/// again in its transaction, so a copy stored between the two reads is still found.
+///
+/// # Errors
+/// The read errors of `data`.
+pub fn all_duplicates(
+    data: &PackageData,
+    mailboxes: &[String],
+    message_id: Option<&str>,
+    signed: Signed<'_>,
+) -> Result<Option<Vec<(String, CopyOutcome)>>, DataError> {
+    let mut outcomes = Vec::with_capacity(mailboxes.len());
+    for mailbox in mailboxes {
+        let Some(message) = signed_duplicate_of(data, mailbox, message_id, signed)? else { return Ok(None) };
+        outcomes.push((mailbox.clone(), CopyOutcome::Duplicate { message }));
+    }
+    Ok(Some(outcomes))
+}
+
+/// What one copy of a try writes: nothing (a duplicate), or its ops.
+enum Planned {
+    /// A row exists: nothing is written.
+    Duplicate(String),
+    /// The ops of the copy, and its outcome after the commit.
+    Write(Vec<DataOp>, CopyOutcome),
+}
+
 /// One try of a copy: the reads, then the one write.
 fn try_copy(
     store: Store<'_>,
@@ -501,10 +570,30 @@ fn try_copy(
     (folders, draft): (&SpecialIds, bool),
     seam: Seam,
 ) -> Tried<CopyOutcome> {
+    match plan_copy(store, (blob, parsed), target, meta, (folders, draft), seam, Dedupe::Blob)? {
+        Planned::Duplicate(message) => Ok(Some(CopyOutcome::Duplicate { message })),
+        Planned::Write(ops, outcome) => Ok(write_once(store.data, ops, extra)?.map(|()| outcome)),
+    }
+}
+
+/// The reads of one copy and the ops of its write (see [`try_copy`]).
+fn plan_copy(
+    store: Store<'_>,
+    (blob, parsed): (&FileRecord, &ParsedMessage),
+    target: &CopyTarget,
+    meta: &CopyMeta,
+    (folders, draft): (&SpecialIds, bool),
+    seam: Seam,
+    dedupe: Dedupe<'_>,
+) -> Result<Planned, StoreError> {
     let mailbox = store.data.get(MAILBOXES, &target.mailbox)?.ok_or(DataError::NotFound)?;
-    let kind = same_kind(draft);
-    if let Some(message) = duplicate_of(store, (&target.mailbox, kind), parsed.message_id.as_deref(), blob)? {
-        return Ok(Some(CopyOutcome::Duplicate { message }));
+    let message_id = parsed.message_id.as_deref();
+    let duplicate = match dedupe {
+        Dedupe::Blob => duplicate_of(store, (&target.mailbox, same_kind(draft)), message_id, blob)?,
+        Dedupe::Signed(signed) => signed_duplicate_of(store.data, &target.mailbox, message_id, signed)?,
+    };
+    if let Some(message) = duplicate {
+        return Ok(Planned::Duplicate(message));
     }
     let size = size_of(blob);
     let used = int(&mailbox, "used_bytes").unwrap_or(0);
@@ -533,7 +622,11 @@ fn try_copy(
         Some((thread_id, thread.is_some()))
     };
     let thread = thread_id.as_ref().map(|(id, _)| id.as_str());
-    ops.push(DataOp::Insert { collection: MESSAGES.to_string(), row: message_row(blob, parsed, target, meta, thread)? });
+    let mut row = message_row(blob, parsed, target, meta, thread)?;
+    if let Dedupe::Signed(Signed { dkim_b: Some(dkim_b), .. }) = dedupe {
+        row.insert("dkim_b".to_string(), Value::Text(dkim_b.to_string()));
+    }
+    ops.push(DataOp::Insert { collection: MESSAGES.to_string(), row });
     let state = &target.state;
     let folder = special_id(folders, state.folder);
     let id = store.ids.new_id()?;
@@ -545,7 +638,73 @@ fn try_copy(
         ops.extend(thread_state_op(store.data, Some(store.ids), (thread, &target.mailbox), &summary)?);
     }
     let thread = thread_id.map(|(id, _)| id);
-    Ok(write_once(store.data, ops, extra)?.map(|()| CopyOutcome::Stored { message: meta.id.clone(), thread }))
+    Ok(Planned::Write(ops, CopyOutcome::Stored { message: meta.id.clone(), thread }))
+}
+
+/// One copy of [`store_copies`]: its blob (its own files row), its target, its fields and its private statements.
+#[derive(Debug, Clone)]
+pub struct CopyPlan<'a> {
+    /// The blob of the copy: the first copy has the record of the put, each other copy a `duplicate` of it.
+    pub blob: &'a FileRecord,
+    /// The mailbox, the address and the state row.
+    pub target: &'a CopyTarget,
+    /// The fields that do not come from the parse.
+    pub meta: &'a CopyMeta,
+    /// The private statements of the copy, run in the same transaction.
+    pub extra: Vec<PrivateWrite>,
+}
+
+/// Blocking. Stores each copy of one inbound message in ONE `PackageData::batch_also` (Task 11 carry 1): the ops and
+/// the private statements of every copy commit together or not at all, so a failed write leaves no copy, and a retry of
+/// the same bytes after a `451` stores each copy one time with no dedupe. The duplicate check of each copy is the dedupe
+/// of the inbound path (`signed`, R-MAIL-2), not the blob hash. The reads (the mailbox, the dedupe, the thread) are
+/// before the write; a `Stale` answer reads all of them again, at most [`MAX_RETRIES`] times. A copy that is a
+/// duplicate writes nothing; when each copy is a duplicate there is no write. The special folders of each mailbox are
+/// made first when they do not exist (each in its own write: a folder is the same on a retry). The outcomes are in the
+/// order of `plans`, by mailbox id.
+///
+/// `store.data` is a `system()` handle (see [`store_copy`]).
+///
+/// # Errors
+/// As [`store_copy`]; a failure of one copy fails all of them, and none is written.
+pub fn store_copies(
+    store: Store<'_>,
+    parsed: &ParsedMessage,
+    plans: &[CopyPlan<'_>],
+    signed: Signed<'_>,
+) -> Result<Vec<(String, CopyOutcome)>, StoreError> {
+    let mut checked = Vec::with_capacity(plans.len());
+    for plan in plans {
+        reasons_text(&plan.meta.reasons)?;
+        let draft = draft_of(plan.target, plan.meta)?;
+        checked.push((ensure_special(store.data, store.ids, &plan.target.mailbox)?, draft));
+    }
+    for _ in 0..=MAX_RETRIES {
+        let mut ops = Vec::new();
+        let mut extra = Vec::new();
+        let mut outcomes = Vec::with_capacity(plans.len());
+        for (plan, (folders, draft)) in plans.iter().zip(&checked) {
+            let blob_parsed = (plan.blob, parsed);
+            let outcome =
+                match plan_copy(store, blob_parsed, plan.target, plan.meta, (folders, *draft), Seam::default(), Dedupe::Signed(signed))? {
+                    Planned::Duplicate(message) => CopyOutcome::Duplicate { message },
+                    Planned::Write(copy_ops, outcome) => {
+                        ops.extend(copy_ops);
+                        extra.extend(plan.extra.iter().cloned());
+                        outcome
+                    }
+                };
+            outcomes.push((plan.target.mailbox.clone(), outcome));
+        }
+        if ops.is_empty() {
+            return Ok(outcomes);
+        }
+        if write_once(store.data, ops, &extra)?.is_some() {
+            return Ok(outcomes);
+        }
+    }
+    tracing::warn!(event = "mail_store_stale", "the copies of a delivery lost each retry to other writers of their mailboxes");
+    Err(StoreError::Data(DataError::Stale))
 }
 
 /// Blocking. Stores one copy of a message in one `batch_also` (ruling 39); the duplicate check (at most 64 candidates,

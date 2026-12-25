@@ -62,6 +62,15 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.lines().any(|line| line == "backup.keep = 7  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "files.store = \"local\"  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "mail.smtp.password: not set"), "{stdout}");
+    for line in [
+        "mail.maxRecipients = 50  # the default",
+        "mail.maxAttachments = 10  # the default",
+        "mail.maxAttachmentBytes = 10485760  # the default",
+        "mail.maxMessageBytes = 20971520  # the default",
+        "mail.packageSendsPerMinute = <derived: 30>  # the default",
+    ] {
+        assert!(stdout.lines().any(|shown| shown == line), "{line}: {stdout}");
+    }
     assert!(stdout.lines().any(|line| line == "log.sentry.dsn: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "log.sqliteLevel = \"info\"  # the default"), "{stdout}");
 }
@@ -402,4 +411,19 @@ fn x13_the_wall_limit_for_hooks_follows_the_transaction_limit_for_hooks() {
     assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 5000>  # the default"));
     config(&data, "[serverCode]\ntransactionHookLimitMs = 6000\n");
     assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 6000>  # the default"));
+}
+
+/// Ruling 16 of g88: `show` gives the wall backstop of the call limit that `serve` takes. With no value it is three
+/// times `serverCode.callLimitMs`, and it is marked derived. A given value wins.
+#[test]
+fn x13b_the_wall_limit_of_a_call_follows_the_call_limit() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = dir.path().join("data");
+    let key = "serverCode.callWallLimitMs";
+    std::fs::create_dir_all(&data).unwrap();
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 30000>  # the default"));
+    config(&data, "[serverCode]\ncallLimitMs = 4000\n");
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 12000>  # the default"));
+    let path = config(&data, "[serverCode]\ncallLimitMs = 4000\ncallWallLimitMs = 5000\n");
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = 5000  # {} (the configuration file)", path.display()));
 }

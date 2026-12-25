@@ -20,7 +20,7 @@ use crate::package_rpc::{CallerDb, RustCall};
 use crate::rust_package::{PackageError, PackageFuture};
 
 /// The handler of a function rule: it gets the call and decides. `Ok(true)` lets the user pass; `Ok(false)`, an `Err`, a
-/// panic and a run past the call limit refuse.
+/// panic and a run past the wall backstop of the call limit refuse.
 pub type RustRuleHandler = Arc<dyn Fn(RustRuleCall) -> PackageFuture<'static, Result<bool, PackageError>> + Send + Sync>;
 
 /// One channel of a Rust package (ruling 17). `name` is the short name; the full name is `<package>.<name>`.
@@ -67,7 +67,7 @@ pub enum RustChannelRule {
         /// could pass for any id).
         can: RowCan,
     },
-    /// Server code decides (ruling 19): the handler runs as a task under `serverCode.callLimitMs`, and its `true` holds for
+    /// Server code decides (ruling 19): the handler runs as a task under `serverCode.callWallLimitMs`, and its `true` holds for
     /// the life of the subscription. Use `spawn_blocking` for blocking work: the limit drops the future at an `.await`, and
     /// cannot stop a thread that never yields.
     Function(RustRuleHandler),

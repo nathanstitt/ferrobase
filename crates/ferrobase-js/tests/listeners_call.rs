@@ -188,12 +188,7 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -202,10 +197,8 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
     let runtime = tokio_runtime_with(&events);
     let switch = |user: User, scopes| Arc::new(Switch { user, scopes, gone: AtomicBool::new(false), fault: AtomicBool::new(false) });
     let alice = switch(self::user("alice"), None);
-    let acting = User {
-        session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false },
-        ..self::user("alice")
-    };
+    let acting =
+        User { session: ferrobase_data::SessionValues::of(ferrobase_data::SessionKindValue::Impersonation, false), ..self::user("alice") };
     let mark = CommitMark { session: "s1".into(), actor: test_id("root").into(), user: test_id("alice").into() };
     let known = BTreeMap::from([
         ("alice-token", (alice.clone(), None)),
@@ -873,6 +866,7 @@ listeners.define('notes.other', { port: 7001, onConnect: () => ({ state: 'other'
                 input: input.to_string(),
                 origin: Origin::new(String::new(), None),
                 limit: HOUR,
+                wall_limit: ferrobase_js::call_backstop(HOUR),
                 job: None,
                 route: None,
                 seq: None,

@@ -9,6 +9,11 @@
 //!   strict quota) in place of an inbound copy; another value of `direction` than `in` or `draft` is refused.
 //! - `GET /api/mailproto/_test/extracted/{count}`: waits until the extraction job wrote the text of at least `count`
 //!   messages; the answer is `{"done": <count>}`.
+//! - `GET /api/mailproto/_test/after-commit?done=<n>&batched=<n>&pushed=<n>` (mail-3, Task 13): waits until the
+//!   after-commit runner deleted at least `done` rows whose work ended and put at least `batched` push rows into the push
+//!   batch, and the drains made at least `pushed` push calls that the push service answered (a missing value is 0). The
+//!   answer is `{"done": <n>, "batched": <n>, "pushed": <n>}`, the counts at the end of the wait.
+//! - `POST /api/mailproto/_test/drain` (mail-3, Task 13): drains the push batch now; the answer is `{"sent": <n>}`.
 //!
 //! As the core routes below `/_test/`, these routes take no credential. Each answers only a loopback peer: a request
 //! from another peer, or with no peer address, gets the 404 of a path that does not exist, and the route does nothing.
@@ -39,6 +44,8 @@ pub(crate) fn routes() -> Router<Arc<MailInstance>> {
     Router::new()
         .route("/api/mailproto/_test/deliver/{user}", post(deliver_route))
         .route("/api/mailproto/_test/extracted/{count}", get(extracted_route))
+        .route("/api/mailproto/_test/after-commit", get(after_commit_route))
+        .route("/api/mailproto/_test/drain", post(drain_route))
 }
 
 /// True when the core gave the request a loopback peer.
@@ -158,6 +165,42 @@ async fn deliver(
         }
     }
     Ok(copies)
+}
+
+/// The counts that the query of `request` asks for: `done`, `batched` and `pushed` (0 when missing); `None` when a value
+/// is not a number.
+fn wanted_counts(request: &Request) -> Option<(u64, u64, u64)> {
+    let Ok(Query(query)) = Query::<HashMap<String, String>>::try_from_uri(request.uri()) else { return None };
+    let count = |name: &str| query.get(name).map_or(Some(0), |text| text.parse::<u64>().ok());
+    Some((count("done")?, count("batched")?, count("pushed")?))
+}
+
+/// `GET /api/mailproto/_test/after-commit` (see the module text).
+async fn after_commit_route(State(inst): State<Arc<MailInstance>>, request: Request) -> Response {
+    // The query is read after the peer check, so a peer that is not loopback never gets its refusal.
+    if !from_loopback(&request) {
+        return not_found();
+    }
+    let Some((done, batched, pushed)) = wanted_counts(&request) else { return error(StatusCode::BAD_REQUEST, "mail_bad_count") };
+    let mut counts = inst.after_commit.counts();
+    let mut calls = inst.push_batch.pushed();
+    // The senders are fields of the instance, which this request holds, so each wait ends only when the work runs.
+    let Ok(counts) = counts.wait_for(|counts| counts.done >= done && counts.batched >= batched).await.map(|counts| *counts) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "stopped");
+    };
+    let Ok(calls) = calls.wait_for(|calls| *calls >= pushed).await.map(|calls| *calls) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "stopped");
+    };
+    Json(json!({ "done": counts.done, "batched": counts.batched, "pushed": calls })).into_response()
+}
+
+/// `POST /api/mailproto/_test/drain` (see the module text).
+async fn drain_route(State(inst): State<Arc<MailInstance>>, request: Request) -> Response {
+    if !from_loopback(&request) {
+        return not_found();
+    }
+    let sent = inst.push_batch.drain(&inst).await;
+    Json(json!({ "sent": sent })).into_response()
 }
 
 /// `GET /api/mailproto/_test/extracted/{count}` (see the module text).

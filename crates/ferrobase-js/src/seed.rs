@@ -85,8 +85,10 @@ pub struct SeedUserArgs {
     pub username: Option<String>,
     /// True for a superuser.
     pub superuser: bool,
-    /// The password; zeroed at its drop.
-    pub password: Zeroizing<String>,
+    /// True for a demo user of the seed's package (the package-sessions design, R10): the user gets the demo marker.
+    pub demo: bool,
+    /// The password; zeroed at its drop. Only a demo user may have none.
+    pub password: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for SeedUserArgs {
@@ -99,6 +101,7 @@ impl std::fmt::Debug for SeedUserArgs {
             .field("name", &self.name)
             .field("username", &self.username)
             .field("superuser", &self.superuser)
+            .field("demo", &self.demo)
             .finish_non_exhaustive()
     }
 }
@@ -196,7 +199,7 @@ pub(crate) fn refused_in_a_seed(kind: SideKind) -> String {
 
 /// True for the kinds that a seed call refuses (ruling 10).
 pub(crate) fn is_refused_in_a_seed(kind: SideKind) -> bool {
-    matches!(kind, SideKind::Fetch | SideKind::Timer | SideKind::MailSend | SideKind::PushSend)
+    matches!(kind, SideKind::Fetch | SideKind::Timer | SideKind::MailSend | SideKind::MailLimits | SideKind::PushSend)
 }
 
 fn invalid(message: &str) -> String {
@@ -242,7 +245,7 @@ pub(crate) fn prepare(kind: SideKind, text: &str, context: &SideContext) -> Resu
     let Some(services) = seed.services.clone() else {
         return Err(unavailable_here("a seed needs the seed services of the binary".to_string()));
     };
-    let Some(Value::Object(mut json)) = serde_json::from_str::<Value>(text).ok() else {
+    let Some(Value::Object(mut json)) = ferrobase_json::from_str::<Value>(text).ok() else {
         return Err(invalid("a seed request is a JSON object"));
     };
     let (package, run) = (seed.package.clone(), seed.run.clone());
@@ -257,19 +260,22 @@ pub(crate) fn prepare(kind: SideKind, text: &str, context: &SideContext) -> Resu
 }
 
 /// `seed.users.create`: the fields `email`, `role`, `password` (texts of 1 to 320, 1 to 64 and 1 to 1024 bytes), `name`,
-/// `username` and `id` (optional texts) and `superuser` (an optional boolean); another field is `invalid_request`.
+/// `username` and `id` (optional texts), and `superuser` and `demo` (optional booleans); another field is
+/// `invalid_request`. With `demo: true` the password may be absent (the package-sessions design, controller ruling).
 fn create(json: &mut Map<String, Value>, services: Arc<dyn SeedServices>, package: PackageName, run: SeedRunInfo) -> Result<Work, String> {
-    only_fields(json, &["email", "role", "password", "name", "username", "id", "superuser"])?;
-    let superuser = match json.get("superuser") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(_) => return Err(invalid("superuser is true or false")),
+    only_fields(json, &["email", "role", "password", "name", "username", "id", "superuser", "demo"])?;
+    let flag = |key: &str| match json.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(invalid(&format!("{key} is true or false"))),
     };
+    let (superuser, demo) = (flag("superuser")?, flag("demo")?);
     // The password moves out of the parsed request into a `Zeroizing`, so the copy that this half keeps is zeroed at its
     // drop. The request text that the caller owns, and the JS string, still hold it until their own drops: they are not
     // logged (S4), and this code cannot zero them.
     let password = match json.remove("password") {
-        Some(Value::String(text)) if !text.is_empty() && text.len() <= 1024 => Zeroizing::new(text),
+        Some(Value::String(text)) if !text.is_empty() && text.len() <= 1024 => Some(Zeroizing::new(text)),
+        None | Some(Value::Null) if demo => None,
         _ => return Err(invalid("password is a text of 1 to 1024 bytes")),
     };
     let args = SeedUserArgs {
@@ -279,6 +285,7 @@ fn create(json: &mut Map<String, Value>, services: Arc<dyn SeedServices>, packag
         name: optional_text(json, "name", 1024)?,
         username: optional_text(json, "username", 1024)?,
         superuser,
+        demo,
         password,
     };
     Ok(Box::pin(async move {

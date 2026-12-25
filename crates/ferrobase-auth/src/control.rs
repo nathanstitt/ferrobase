@@ -320,6 +320,7 @@ pub const OPS: &[&str] = &[
     "user.set_password",
     "user.set_role",
     "user.set_superuser",
+    "user.set_demo",
     "user.disable",
     "user.enable",
     "user.delete",
@@ -427,7 +428,7 @@ fn invalid(message: impl Into<String>) -> AuthError {
 /// The arguments of an op as `T`; a missing field, a wrong type or an unknown field is `invalid_request`.
 fn args<T: serde::de::DeserializeOwned>(op: &str, args: Value) -> AuthResult<T> {
     let args = if args.is_null() { json!({}) } else { args };
-    serde_json::from_value(args).map_err(|error| {
+    ferrobase_json::from_value(args).map_err(|error| {
         // The text of serde names a field or a type, never a value.
         invalid(format!("the arguments of {op}: {}", error.to_string().split(" at line").next().unwrap_or_default()))
     })
@@ -487,6 +488,14 @@ struct PasswordArgs {
 struct RoleArgs {
     user: String,
     role: String,
+}
+
+/// The args of `user.set_demo`: `package` is the package name of the demo marker; `null` clears it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DemoArgs {
+    user: String,
+    package: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -620,6 +629,11 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
         "user.set_superuser" => {
             let SuperuserArgs { user, on } = args(&op, given)?;
             let view = auth.blocking(move |auth| ops::user_set_superuser(auth, &actor, &user, on)).await?;
+            Ok(json!({"user": view}))
+        }
+        "user.set_demo" => {
+            let DemoArgs { user, package } = args(&op, given)?;
+            let view = auth.blocking(move |auth| ops::user_set_demo(auth, &actor, &user, package.as_deref())).await?;
             Ok(json!({"user": view}))
         }
         "user.disable" | "user.enable" => {
@@ -1113,7 +1127,8 @@ async fn read_request(auth: &Auth, stream: &mut UnixStream) -> AuthResult<Contro
     if !value.is_object() {
         return Err(invalid("the request must be a JSON object"));
     }
-    serde_json::from_value(value).map_err(|_| invalid("the request has v (a number), op (a text) and args (an object), and no other field"))
+    ferrobase_json::from_value(value)
+        .map_err(|_| invalid("the request has v (a number), op (a text) and args (an object), and no other field"))
 }
 
 /// The bytes of one line, without its line feed: at most [`MAX_LINE`] bytes, and nothing after the line feed.
@@ -1279,7 +1294,7 @@ pub async fn call_as(stream: std::os::unix::net::UnixStream, request: &Value, ow
     stream.write_all(&line).await.map_err(|_| unreachable("closed before the request was sent"))?;
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).await.map_err(|_| unreachable("closed before the answer"))?;
-    serde_json::from_slice(&answer).map_err(|_| unreachable("gave no answer"))
+    ferrobase_json::from_slice(&answer).map_err(|_| unreachable("gave no answer"))
 }
 
 /// A gate inside [`dispatch`] for the tests of the bound of connections: each request waits at the gate until the test

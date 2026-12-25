@@ -158,6 +158,13 @@ pub struct AuthSettings {
     pub throttle_window_minutes: u32,
     /// `auth.throttle.mailsPerHour`.
     pub throttle_mails_per_hour: u32,
+    /// `auth.throttle.packageSessions`: class K by client address, in 15 minutes.
+    pub throttle_package_sessions: u32,
+    /// `auth.throttle.packageCodesPerEmail`: class K by normal-form email, in `auth.throttle.windowMinutes`.
+    pub throttle_package_codes_per_email: u32,
+    /// `auth.packageSessions.maxPerUser`: the most live package sessions of one user and one package (R21). A start
+    /// over it ends the oldest.
+    pub package_sessions_max_per_user: u32,
     /// `auth.resetMinutes`.
     pub reset_minutes: u32,
     /// `auth.verifyHours`.
@@ -252,7 +259,7 @@ fn is_role(name: &str) -> bool {
 }
 
 impl AuthSettings {
-    /// The 48 start-time keys: the 46 keys of spec 24.3 (the rows 1, 2, 4 to 45, 49 and 50, in row order), then the
+    /// The 51 start-time keys: the 49 keys of spec 24.3 (the rows 1, 2, 4 to 45, and 49 to 53, in row order), then the
     /// two keys of the operator functions (plan G16 PR 2), `operator.permissions` and `api.tokenStepUp`. The parse of
     /// `operator.permissions` reads `auth.roles`, so it comes after it.
     pub const KEYS: &'static [SettingKey] = &[
@@ -302,6 +309,9 @@ impl AuthSettings {
         key("http.csp", SettingKind::Csp, "{}"),
         key("auth.app.scheme", SettingKind::AppScheme, ""),
         key("auth.app.link", SettingKind::AppLink, ""),
+        int("auth.throttle.packageSessions", "30", 1, 100_000),
+        int("auth.throttle.packageCodesPerEmail", "5", 1, 1000),
+        int("auth.packageSessions.maxPerUser", "1000", 1, 100_000),
         key("operator.permissions", SettingKind::OperatorPermissions, "{}"),
         key("api.tokenStepUp", SettingKind::TokenStepUp, "required"),
     ];
@@ -485,6 +495,9 @@ impl AuthSettings {
             throttle_address_failures: int("auth.throttle.addressFailures"),
             throttle_window_minutes: int("auth.throttle.windowMinutes"),
             throttle_mails_per_hour: int("auth.throttle.mailsPerHour"),
+            throttle_package_sessions: int("auth.throttle.packageSessions"),
+            throttle_package_codes_per_email: int("auth.throttle.packageCodesPerEmail"),
+            package_sessions_max_per_user: int("auth.packageSessions.maxPerUser"),
             reset_minutes: int("auth.resetMinutes"),
             verify_hours: int("auth.verifyHours"),
             email_change_minutes: int("auth.emailChangeMinutes"),
@@ -924,7 +937,7 @@ fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<Strin
         Raw::Texts(texts) if texts.len() > 1 => return Err(problem(key, source, "takes one JSON string, not a list")),
         Raw::Texts(texts) => {
             let text = texts.first().map_or("{}", String::as_str);
-            serde_json::from_str::<Value>(text).map_err(|_| problem(key, source, "must be a JSON object"))?
+            ferrobase_json::from_str::<Value>(text).map_err(|_| problem(key, source, "must be a JSON object"))?
         }
         Raw::Json(value) => value.clone(),
     };
@@ -1040,13 +1053,22 @@ impl OrgSettings {
     ///
     /// `storage` on a database error, or a stored value that is not a bool.
     pub fn require_mfa(db: &ferrobase_data::Database) -> AuthResult<bool> {
-        let stored: Option<String> = db
-            .auth_read(|conn| {
-                use rusqlite::OptionalExtension as _;
-                conn.query_row("SELECT value FROM _settings WHERE key = 'requireMfa'", [], |r| r.get(0)).optional()
-            })
+        db.auth_read(|conn| Ok(Self::require_mfa_in(conn)))
+            .map_err(|error| AuthError::storage(format!("the org setting requireMfa cannot be read: {error}")))?
+    }
+
+    /// [`OrgSettings::require_mfa`], read on `conn` (a write transaction of the caller).
+    ///
+    /// # Errors
+    ///
+    /// As [`OrgSettings::require_mfa`].
+    pub(crate) fn require_mfa_in(conn: &rusqlite::Connection) -> AuthResult<bool> {
+        use rusqlite::OptionalExtension as _;
+        let stored: Option<String> = conn
+            .query_row("SELECT value FROM _settings WHERE key = 'requireMfa'", [], |r| r.get(0))
+            .optional()
             .map_err(|error| AuthError::storage(format!("the org setting requireMfa cannot be read: {error}")))?;
-        match stored.map(|text| serde_json::from_str::<Value>(&text)) {
+        match stored.map(|text| ferrobase_json::from_str::<Value>(&text)) {
             None => Ok(false),
             Some(Ok(Value::Bool(on))) => Ok(on),
             Some(_) => Err(AuthError::storage("the org setting requireMfa is not a bool")),

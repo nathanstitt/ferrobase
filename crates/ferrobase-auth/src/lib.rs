@@ -36,6 +36,7 @@ pub mod operator;
 pub mod operator_grants;
 pub mod ops;
 pub mod otp;
+pub mod package_sessions;
 pub mod password;
 pub mod push_devices;
 pub mod random;

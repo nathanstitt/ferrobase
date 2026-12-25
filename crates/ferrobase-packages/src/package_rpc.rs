@@ -1,8 +1,8 @@
 //! Functions of Rust packages that a client calls over the sync socket (plan 2d-1, Task 8; spec 2d section 8; rulings 10,
 //! 15, 16, 17). A Rust package gives its functions with [`crate::rust_package::RustPackage::functions`]; the binary keeps
 //! them in a table beside the table of the JS functions, and a `call` frame runs a function of either kind with the same
-//! rules: the scope of the function, the call limit, the recheck of the caller before each write, and the commit sequence
-//! of the call.
+//! rules: the scope of the function, the wall backstop of the call limit, the recheck of the caller before each write, and
+//! the commit sequence of the call.
 //!
 //! A write of a function goes through one of two doors. [`RustCall::db`] acts for the caller: the rules of the caller hold
 //! for each op, and a token that may not write has no write. [`RustCall::admin`] is the database of the package, with full
@@ -353,10 +353,13 @@ impl CallerDb {
         let collection = self.call.collection(collection)?;
         let filter = match filter {
             Value::Null => None,
-            other => Some(
-                condition_from_str(&other.to_string())
-                    .map_err(|_| RustRpcError::new("invalid_expression", "the filter is not a valid condition"))?,
-            ),
+            // A Rust package can build the filter from any data, not only from checked JSON: the check refuses a token
+            // key before the text is parsed again.
+            other => {
+                let invalid = || RustRpcError::new("invalid_expression", "the filter is not a valid condition");
+                ferrobase_json::check_value(&other).map_err(|_| invalid())?;
+                Some(condition_from_str(&other.to_string()).map_err(|_| invalid())?)
+            }
         };
         let (db, user) = (self.call.cx.db().clone(), self.call.identity.user.clone());
         let read = ferrobase_spawn::spawn_blocking(move || db.find_for_user(&user, &collection, filter.as_ref())).await;
@@ -442,8 +445,8 @@ impl AdminDb {
 /// The handler of a function: it gets the call and gives the value of the answer as JSON.
 pub type RustHandler = Arc<dyn Fn(RustCall) -> PackageFuture<'static, Result<Value, RustRpcError>> + Send + Sync>;
 
-/// One function of a Rust package (rulings 10, 15, 16). Use `spawn_blocking` for blocking work: the call limit drops the
-/// future at an `.await`, and cannot stop a thread that never yields.
+/// One function of a Rust package (rulings 10, 15, 16). Use `spawn_blocking` for blocking work: the wall backstop of the
+/// call limit drops the future at an `.await`, and cannot stop a thread that never yields.
 #[derive(Clone)]
 pub struct RustFunction {
     /// The short name: `^[a-z][a-zA-Z0-9]{0,63}$`; the full name is `<package>.<name>`.
@@ -486,7 +489,7 @@ impl RustFunction {
         Fut: Future<Output = Result<R, RustRpcError>> + Send + 'static,
     {
         let handler: RustHandler = Arc::new(move |call: RustCall| -> PackageFuture<'static, Result<Value, RustRpcError>> {
-            match serde_json::from_value::<A>(call.args().clone()) {
+            match ferrobase_json::from_value::<A>(call.args().clone()) {
                 // The service has refused such arguments already (`args_fit`).
                 Err(_) => Box::pin(async { Err(RustRpcError::new("server_error", "the arguments do not fit this function")) }),
                 Ok(args) => {
@@ -499,7 +502,7 @@ impl RustFunction {
                 }
             }
         });
-        let args_fit: Arc<dyn Fn(&Value) -> bool + Send + Sync> = Arc::new(|args| serde_json::from_value::<A>(args.clone()).is_ok());
+        let args_fit: Arc<dyn Fn(&Value) -> bool + Send + Sync> = Arc::new(|args| ferrobase_json::from_value::<A>(args.clone()).is_ok());
         RustFunction { name, scope, args_ts, result_ts, args_fit, handler }
     }
 }

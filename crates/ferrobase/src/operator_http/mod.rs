@@ -2,8 +2,8 @@
 //! app screen calls them as a signed-in user. A script calls them with an API token.
 //!
 //! First, each request runs the checks of `access::checked`. These are the throttle, the rule of plain HTTP, the
-//! bearer and the limit of the credential. Then the scopes of a token, the refusal of an impersonation session, the
-//! actor and the group need. Next come the body, the work on a blocking thread, and one log line. The server reads
+//! bearer and the limit of the credential. Then the scopes of a token, the refusal of an impersonation or package
+//! session, the actor and the group need. Next come the body, the work on a blocking thread, and one log line. The server reads
 //! no body byte before these checks pass. A change also runs `Auth::operator_step_up` after its group check.
 //!
 //! The run routes (`runs`) give the runs of long operator work: a long-poll on one run and a list. The [`RunBoard`]

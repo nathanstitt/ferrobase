@@ -108,9 +108,16 @@ const LATER_ROUTES: [(&str, &str, &str); 3] =
 const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
 
 /// The control ops that later specs add to the 22 of spec 26.2 (plan dav-1a, ruling 13; the remote CLI spec, the
-/// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1).
-const LATER_OPS: [&str; 6] =
-    ["app_password.list", "app_password.revoke", "api_token.create", "api_token.list", "api_token.revoke", "user.password_reset_link"];
+/// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1; the package-sessions plan, Task 5).
+const LATER_OPS: [&str; 7] = [
+    "app_password.list",
+    "app_password.revoke",
+    "api_token.create",
+    "api_token.list",
+    "api_token.revoke",
+    "user.password_reset_link",
+    "user.set_demo",
+];
 
 /// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 57 rows, R1 to R57: the method and the path of
 /// spec 12 for R1 to R53 and R57, and of [`LATER_ROUTES`] for R54 to R56.
@@ -246,6 +253,23 @@ const REVOCATION: &[(&str, &[(&str, &str)])] = &[
     ("API token revoked or expired", &[("api_tokens.rs", "api_token_revoke"), ("api_tokens.rs", "revoke_api_token_at_expiry")]),
     ("Signing key rotated", &[("secrets.rs", "rotate_key")]),
     ("`reset-secrets`", &[("rotate_master.rs", "reset_secrets_offline")]),
+    (
+        "A package is removed (section 22b)",
+        &[
+            ("package_sessions.rs", "a_start_needs_an_installed_package"),
+            ("package_sessions.rs", "the_installed_packages_end_the_sessions_of_the_others"),
+        ],
+    ),
+    ("The demo marker of a user is cleared or changed (section 22b)", &[("package_sessions.rs", "a_marker_clear_ends_demo_sessions")]),
+    ("A package start at the cap `auth.packageSessions.maxPerUser`", &[("package_sessions.rs", "the_cap_ends_the_oldest")]),
+    (
+        "A route that started a session fails, or its answer does not carry the session",
+        // The route calls are in the server crate: the auth crate has no JavaScript engine.
+        &[
+            ("../../ferrobase/tests/package_sessions.rs", "a_route_that_throws_after_start_ends_the_session"),
+            ("../../ferrobase/tests/package_sessions.rs", "a_start_that_finishes_after_the_answer_is_ended"),
+        ],
+    ),
 ];
 
 /// Spec 29a and plan Task 36 `revocation_table_is_covered`: each row of spec 29a has a row of `REVOCATION`, and each
@@ -651,6 +675,36 @@ async fn scripted_run() -> (TestAuth, Seen) {
     let impersonation = access(&started.json());
     seen.secret(&impersonation);
     assert_eq!(seen.post(&http.clone().with_bearer(&impersonation), "/api/auth/sign-out", json!({})).await.status, 204);
+
+    // A session from the route of a package (session.package_start), started by the test helper of the grant; its
+    // tokens are secrets. R4 ends it (sign_out).
+    let package_user = auth.make_user("member").await;
+    let package = auth.package_session(&package_user, "demo", "a visit", ferrobase_auth::package_sessions::Proof::Email).await;
+    let package = serde_json::to_value(&package).expect("the answer as JSON");
+    seen.session(&package);
+    assert_eq!(seen.post(&http.clone().with_bearer(&access(&package)), "/api/auth/sign-out", json!({})).await.status, 204);
+    // The demo marker of the package (user.demo_set, user.demo_cleared), set and cleared with the CLI op.
+    seen.control(&auth, "user.set_demo", json!({"user": package_user.id, "package": "demo"})).await;
+    seen.control(&auth, "user.set_demo", json!({"user": package_user.id, "package": null})).await;
+    // A user that the route of a package makes for a proved email (user.created).
+    let service = auth.auth().clone();
+    let ensured = ferrobase_spawn::spawn_blocking(move || {
+        let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+        let proof = Some(ferrobase_auth::package_sessions::ProvedEmail { package: &package, email: "made@example.test" });
+        let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+        service.package_ensure(ferrobase_auth::package_sessions::EnsureArgs {
+            package: &package,
+            proof,
+            email: "made@example.test",
+            role: "member",
+            name: None,
+            ip,
+            user_agent: "a browser",
+        })
+    })
+    .await
+    .expect("the call ends");
+    assert!(ensured.is_ok_and(|ensured| ensured.created), "a user made by a package");
 
     // A provider with a stored client secret (provider.changed), a link (identity.linked), its removal
     // (identity.unlinked), and the removal of the provider (provider.removed).

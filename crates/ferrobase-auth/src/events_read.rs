@@ -6,6 +6,9 @@
 //! (`operator.permissions`). Such a role reads the operator events of its groups, of each actor (owner answer S8). It
 //! sees only the keys of [`OPERATOR_EVENTS`] (plan G16 PR 2, ruling 13). Each term is in one static SQL statement with
 //! bound values. The projection of the detail is in Rust after the read.
+use std::sync::Arc;
+
+use ferrobase_data::{AuditReader, AuditReaderCheck};
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::{Map, Value};
 
@@ -61,6 +64,8 @@ pub const MANAGER_EVENTS: &[(&str, &[&str])] = &[
     ("impersonation.start", &["actor", "target"]),
     ("impersonation.stop", &["actor", "target", "reason"]),
     ("token.cli", &["session"]),
+    ("session.package_start", &["package", "reason", "proof"]),
+    ("user.created", &["package", "email"]),
 ];
 
 /// Who reads the auth event log, read again from the caller's session at the call. Outside this module only
@@ -316,6 +321,41 @@ fn json_list<'a>(items: impl Iterator<Item = &'a str>) -> AuthResult<String> {
 /// The users row of a reader of the server call: superuser, role, disabled, deleted.
 const READER_ROW: &str = "SELECT superuser, role, disabled, deleted FROM users WHERE id = ?1";
 
+/// The users row of the reader `user_id`, read on `conn`: superuser, role, disabled, deleted; `None` when no row has the id.
+fn reader_row(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::Result<Option<(bool, String, bool, bool)>> {
+    conn.query_row(READER_ROW, [user_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional()
+}
+
+/// The reader of the user `user_id` whose users row is `row` ([`reader_row`]): the rule of [`Auth::event_reader_of_user`].
+fn reader_of_row(settings: &AuthSettings, user_id: &str, row: Option<(bool, String, bool, bool)>) -> AuthResult<EventReader> {
+    let Some((superuser, role, disabled, deleted)) = row else { return Err(forbidden()) };
+    if disabled || deleted {
+        return Err(forbidden());
+    }
+    if superuser {
+        return Ok(EventReader::Superuser);
+    }
+    role_reader(settings, user_id, &role)
+}
+
+/// The check of the reader of a user of the record audit log (`Database::audit_log_as`), with the rule of
+/// [`Auth::event_reader_of_user`]: a superuser reads all ([`AuditReader::All`]), a manager reads the manager view
+/// ([`AuditReader::Managers`]), and each other user (also a role that only holds operator groups, and a disabled, a deleted
+/// and an unknown user) reads nothing. The data
+/// layer runs it in the read transaction of the page, so a change of the user counts at once. The auth service attaches
+/// it when it opens.
+#[must_use]
+pub fn audit_reader_check(settings: Arc<AuthSettings>) -> AuditReaderCheck {
+    Arc::new(move |conn, user_id| {
+        let row = reader_row(conn, user_id)?;
+        Ok(match reader_of_row(&settings, user_id, row) {
+            Ok(EventReader::Superuser) => Some(AuditReader::All),
+            Ok(EventReader::Manager(reader)) => reader.manager().then_some(AuditReader::Managers),
+            Err(_) => None,
+        })
+    })
+}
+
 impl Auth {
     /// The reader of the user `user_id`, read again from its users row in one read: the reader of the server call
     /// `ctx.auth.events`, whose caller has no session id for [`Auth::actor_of`]. The rule is the rule of
@@ -327,20 +367,8 @@ impl Auth {
     /// `forbidden`, `storage`.
     pub fn event_reader_of_user(&self, user_id: &str) -> AuthResult<EventReader> {
         let id = user_id.to_string();
-        let row: Option<(bool, String, bool, bool)> = self
-            .db
-            .auth_read(move |conn| {
-                conn.query_row(READER_ROW, [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional()
-            })
-            .map_err(storage)?;
-        let Some((superuser, role, disabled, deleted)) = row else { return Err(forbidden()) };
-        if disabled || deleted {
-            return Err(forbidden());
-        }
-        if superuser {
-            return Ok(EventReader::Superuser);
-        }
-        role_reader(&self.settings, user_id, &role)
+        let row = self.db.auth_read(move |conn| reader_row(conn, &id)).map_err(storage)?;
+        reader_of_row(&self.settings, user_id, row)
     }
 
     /// A page of the auth event log for `reader`, newest first by id: at most `query.limit` rows (1 to
@@ -395,7 +423,7 @@ impl Auth {
                         api_token: row.get(6)?,
                         ip: row.get(7)?,
                         user_agent: row.get(8)?,
-                        detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
+                        detail: ferrobase_json::from_str(&detail).unwrap_or(Value::Null),
                     };
                     Ok((event, row.get::<_, bool>(10)?))
                 };

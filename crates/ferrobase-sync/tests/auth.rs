@@ -3,11 +3,11 @@
 //! fingerprint, and the refusal of `userId` (plan Task 19). No test waits on time.
 use std::sync::Arc;
 
-use ferrobase_data::UserId;
+use ferrobase_data::{SessionKindValue, SessionValues, User, UserId};
 use ferrobase_sync::{
     auth::{AuthRefusal, CLOSE_SESSION_ENDED, SessionKind, Sockets},
     limits::{HubConfig, Limits},
-    test_support::{Client, TestAuthenticator, TestServer, start, start_with_config, test_id},
+    test_support::{Client, TestAuthenticator, TestServer, start, start_with_config, start_with_schema_version, test_id},
 };
 use serde_json::{Value, json};
 
@@ -56,18 +56,19 @@ async fn hello_with_token() {
     let alice = test_id("alice");
     let (_client, ready) = Client::connect_with_token(server.port, &TestAuthenticator::token(&alice)).await;
     assert_eq!(ready["user"], json!({"id": alice, "role": "member"}), "{ready}");
-    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
     let token = TestAuthenticator::token_with(&alice, SessionKind::Impersonation, true, "i1");
     let (_client, ready) = Client::connect_with_token(server.port, &token).await;
     // The token says that the session proved a second factor; `ready` shows what the rules see: false for
     // impersonation (spec 22a, the ruling after Task 30).
-    assert_eq!(ready["auth"], json!({"kind": "impersonation", "mfa": false, "scopes": null}), "{ready}");
+    let none = |kind: &str, mfa: bool, scopes: Value| json!({"kind": kind, "mfa": mfa, "scopes": scopes, "package": null, "reason": null});
+    assert_eq!(ready["auth"], none("impersonation", false, Value::Null), "{ready}");
     let token = TestAuthenticator::token_with(&alice, SessionKind::User, true, "u1");
     let (_client, ready) = Client::connect_with_token(server.port, &token).await;
-    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": true, "scopes": null}), "the positive control: {ready}");
+    assert_eq!(ready["auth"], none("user", true, Value::Null), "the positive control: {ready}");
     let token = TestAuthenticator::token_with(&alice, SessionKind::ApiToken, false, "a1");
     let (_client, ready) = Client::connect_with_token(server.port, &token).await;
-    assert_eq!(ready["auth"], json!({"kind": "api_token", "mfa": false, "scopes": ["read", "write"]}), "{ready}");
+    assert_eq!(ready["auth"], none("api_token", false, json!(["read", "write"])), "{ready}");
 }
 
 /// Spec 9.3: each refusal is an `error` with its code, then a close: `invalid_token` and `token_expired` 4002,
@@ -134,7 +135,7 @@ async fn hello_needs_token() {
     }
 }
 
-/// Spec 9.2: the fingerprint has the tag `ferrobase-session-2` and the kind and the MFA state after the role. A
+/// Spec 9.2: the fingerprint has the tag `ferrobase-session-3` and the kind and the MFA state after the role. A
 /// reconnect with another MFA state or another kind is not resumed; the same values are (the positive control).
 #[tokio::test]
 async fn fingerprint_has_kind_and_mfa() {
@@ -155,6 +156,68 @@ async fn fingerprint_has_kind_and_mfa() {
     assert_ne!(plain, ferrobase_sync::server::session_fingerprint(1, "v", &user, SessionKind::User, true));
     assert_ne!(plain, ferrobase_sync::server::session_fingerprint(1, "v", &user, SessionKind::ApiToken, false));
     assert_eq!(plain, ferrobase_sync::server::session_fingerprint(1, "v", &user, SessionKind::User, false));
+}
+
+/// The package-sessions plan, Task 1: the fingerprint holds the package and the reason of a package session, so two
+/// sessions that differ only in the reason (or the package) do not resume each other. The socket part: the hub keeps
+/// the package and the reason of the identity.
+#[tokio::test]
+async fn the_fingerprint_holds_package_and_reason() {
+    let alice = test_id("alice");
+    let of = |package: &str, reason: &str| User {
+        id: alice.clone().into(),
+        role: "member".into(),
+        session: SessionValues { kind: SessionKindValue::Package, mfa: false, package: Some(package.into()), reason: Some(reason.into()) },
+    };
+    let print = |user: &User| ferrobase_sync::server::session_fingerprint(1, "v", user, SessionKind::Package, false);
+    let base = print(&of("demo", "demo visit"));
+    assert_eq!(base, print(&of("demo", "demo visit")), "the positive control: the same values");
+    assert_ne!(base, print(&of("demo", "another visit")), "another reason");
+    assert_ne!(base, print(&of("other", "demo visit")), "another package");
+    let server = start_with_schema_version(SCHEMA, "v").await;
+    let first = TestAuthenticator::package_token(&alice, "demo", "demo visit", "p1");
+    let (_client, ready) = Client::connect_with_token(server.port, &first).await;
+    assert_eq!(ready["auth"]["kind"], "package", "{ready}");
+    let session = ready["session"].as_str().expect("session").to_string();
+    let database_id = server.database.database_id().expect("the id");
+    let wanted = ferrobase_sync::server::session_fingerprint(database_id, "v", &of("demo", "demo visit"), SessionKind::Package, false);
+    assert_eq!(session, wanted, "the hub keeps the package and the reason of the identity");
+    let resume = |token: String| {
+        let session = session.clone();
+        async move { Client::connect_with_token_resuming(server.port, &token, Some(&session)).await.1["resumed"].clone() }
+    };
+    assert_eq!(resume(TestAuthenticator::package_token(&alice, "demo", "demo visit", "p2")).await, true, "the same values");
+    assert_eq!(resume(TestAuthenticator::package_token(&alice, "demo", "another visit", "p3")).await, false, "another reason");
+}
+
+/// The package-sessions plan, Task 10 (ruling R4): `ready.auth` of a package session has the kind `package`, the
+/// package and the reason; of a user session, both are null (present, not absent).
+#[tokio::test]
+async fn ready_auth_has_package_and_reason() {
+    let server = serve().await;
+    let alice = test_id("alice");
+    let token = TestAuthenticator::package_token(&alice, "demo", "demo visit", "p1");
+    let (_client, ready) = Client::connect_with_token(server.port, &token).await;
+    assert_eq!(
+        ready["auth"],
+        json!({"kind": "package", "mfa": false, "scopes": null, "package": "demo", "reason": "demo visit"}),
+        "{ready}"
+    );
+    let (_client, ready) = Client::connect_with_token(server.port, &TestAuthenticator::token(&alice)).await;
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
+}
+
+/// The package-sessions plan, Task 1: `SessionKind::parse` knows the four kinds by their exact text, and no other text.
+#[test]
+fn session_kind_parse_is_closed() {
+    for kind in [SessionKind::User, SessionKind::ApiToken, SessionKind::Impersonation, SessionKind::Package] {
+        assert_eq!(SessionKind::parse(kind.as_str()), Some(kind), "{}", kind.as_str());
+    }
+    let names = ["user", "api_token", "impersonation", "package"].map(SessionKind::parse);
+    assert_eq!(names, [Some(SessionKind::User), Some(SessionKind::ApiToken), Some(SessionKind::Impersonation), Some(SessionKind::Package)]);
+    for text in ["server", "", "User", "package ", "bogus"] {
+        assert_eq!(SessionKind::parse(text), None, "{text:?}");
+    }
 }
 
 /// Spec 9.2: the `token` frame gets a new access token of the authenticator. On the connection of an API token and

@@ -6,6 +6,7 @@
 import { FerrobaseError } from '../protocol.ts'
 import type { RouteRequest, SessionView, UserView } from './http.ts'
 import type { AuthStore } from './state.ts'
+import { clockOffsetOf } from './token-claims.ts'
 
 /** The answer of R33. */
 export interface ImpersonationAnswer {
@@ -61,6 +62,8 @@ function answerOf(body: unknown): ImpersonationAnswer {
 
 export function impersonation(context: ImpersonationContext): Impersonation {
     let live: ImpersonationAnswer | null = null
+    // The server time minus the local time when the impersonation token came: `expiresAt` is on the server clock.
+    let liveOffset = 0
     const listeners = new Set<() => void>()
 
     // The listeners run in a later microtask: a connection that ends a close of its own (4003) is done with it first.
@@ -94,6 +97,7 @@ export function impersonation(context: ImpersonationContext): Impersonation {
                 throw new FerrobaseError('signed_out', 'A sign-out or another sign-in came while the impersonation started')
             }
             live = answer
+            liveOffset = clockOffsetOf(answer.accessToken, Date.now())
             context.store.update({ impersonating: answer.user })
             changed()
         },
@@ -106,7 +110,7 @@ export function impersonation(context: ImpersonationContext): Impersonation {
         },
         token() {
             if (live === null) return null
-            if (live.expiresAt <= Date.now()) {
+            if (live.expiresAt <= Date.now() + liveOffset) {
                 drop()
                 return null
             }

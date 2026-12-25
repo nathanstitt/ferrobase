@@ -161,7 +161,7 @@ async fn events(State(shard): State<Arc<Shard>>, headers: HeaderMap) -> Response
 
 /// The JSON body `body` as a `T`; `invalid_request` with `what` when it is not one.
 fn body_of<T: DeserializeOwned>(body: &[u8], what: &str) -> Result<T, ShardError> {
-    serde_json::from_slice(body).map_err(|error| ShardError::invalid_request(format!("the body is not {what}: {error}")))
+    ferrobase_json::from_slice(body).map_err(|error| ShardError::invalid_request(format!("the body is not {what}: {error}")))
 }
 
 /// `POST /shard/open`: the body is an [`OpenBody`]. The answer comes when the boot of the org ended. A client that goes

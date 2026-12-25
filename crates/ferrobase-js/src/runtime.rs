@@ -389,6 +389,17 @@ impl ReloadStarts {
 /// came through the shared natives of a global).
 pub(crate) type Sent = (u64, u64, String, Option<::bytes::Bytes>, Option<PackageName>);
 
+/// What `Control::queue_request` did with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    /// The request waits for the end of the turn.
+    Yes,
+    /// The call is over its memory limit: it ends `OutOfMemory`.
+    Over,
+    /// The request does not fit the free bytes of the call (whose limit it holds), which goes on.
+    NoRoom(usize),
+}
+
 /// The part of [`Control`] behind its lock.
 #[derive(Default)]
 struct ControlState {
@@ -563,19 +574,38 @@ impl Control {
         self.state().senders.get(&call).is_some_and(|sender| sender.send(event))
     }
 
+    /// The bytes that Rust may still hold for the call `call` (0 for a call over its limit), and its limit.
+    fn free_bytes(&self, call: u64) -> (usize, usize) {
+        let state = self.state();
+        let limit = state.answer_limits.get(&call).copied().unwrap_or(self.answer_limit);
+        if state.over.contains(&call) {
+            return (0, limit);
+        }
+        (limit.saturating_sub(state.queued.get(&call).copied().unwrap_or(0)), limit)
+    }
+
     /// Keeps a request of the turn that runs, for `take_outbox`. Its text and its buffer count against the memory limit
-    /// of its call until its answer (`answered`). False when the call is over the limit (now or before): they are
+    /// of its call until its answer (`answered`). `Over` when the call is over the limit (now or before): they are
     /// dropped, and the call ends `OutOfMemory` (the interrupt handler fires while its JS runs; else at the end of the
-    /// turn).
-    fn queue_request(&self, call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>, package: Option<PackageName>) -> bool {
+    /// turn). With `fit`, a request that does not fit the free bytes of the call is `NoRoom`: it is dropped, and the
+    /// call is not marked over (the native refuses it with an error that the JS can catch, ruling C16).
+    fn queue_request(&self, call: u64, request: u64, sent: (String, Option<::bytes::Bytes>, Option<PackageName>), fit: bool) -> Queued {
+        let (text, bytes, package) = sent;
         let held = text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len));
         let mut state = self.state();
+        if fit && !state.over.contains(&call) {
+            let limit = state.answer_limits.get(&call).copied().unwrap_or(self.answer_limit);
+            let queued = state.queued.get(&call).copied().unwrap_or(0);
+            if queued.saturating_add(held) > limit {
+                return Queued::NoRoom(limit);
+            }
+        }
         if !self.count_bytes(&mut state, call, held) {
-            return false;
+            return Queued::Over;
         }
         state.requests.insert((call, request), held);
         state.outbox.push((call, request, text, bytes, package));
-        true
+        Queued::Yes
     }
 
     /// The requests that the turn made, in order.
@@ -1315,9 +1345,16 @@ type Requests = BTreeMap<(u64, u64), Open>;
 /// What the native functions of `ferrobase:server` of one runtime share with the engine.
 ///
 /// The native closures of the runtime hold this state, and it holds JS values of the runtime: the resolve and reject
-/// functions of open requests and the entry function of the calls. These are a cycle that the GC of QuickJS cannot
+/// functions of open requests, the promise of each call, the entry function of the calls, the getters of `DataView`
+/// and the original `Object.getOwnPropertyDescriptor` (`descriptor`). These are a cycle that the GC of QuickJS cannot
 /// see. The engine removes each of them before the drop of the context (`clear_values`), so the drop of the runtime
 /// finds none.
+///
+/// This is the one owner of the JS values that Rust holds of a runtime across an end of a call or a drop: no other
+/// value of the engine (a call, an action of a turn, a local of a frame) holds one then. (A load keeps its module
+/// promises in its own frame, which returns before any drop.) So an end of a call at
+/// any point (a limit at the start of a turn, a cut, the memory limit) leaves no value outside this state, and the
+/// drop that follows finds none (G132).
 pub(crate) struct State {
     /// True while the entry module loads: only then does a registration count.
     pub(crate) open: Cell<bool>,
@@ -1344,10 +1381,15 @@ pub(crate) struct State {
     next_request: Cell<u64>,
     /// The open requests.
     requests: RefCell<Requests>,
+    /// The promise of the function of each call that started on this runtime, by call.
+    promises: RefCell<BTreeMap<u64, Persistent<Promise<'static>>>>,
     /// The entry function of the calls, which `ferrobase:server` gives at its load.
     entry: RefCell<Option<Persistent<Function<'static>>>>,
     /// The original getters of `DataView.prototype`, taken before any script ran (`set_natives`).
     views: RefCell<Option<crate::bytes::SavedGetters>>,
+    /// The original `Object.getOwnPropertyDescriptor`, taken before any script ran (`set_natives`): `bytes_of_parts`
+    /// reads each part through it, so no getter of the app runs.
+    descriptor: RefCell<Option<Persistent<Function<'static>>>>,
     /// The clock of the call whose JS runs now (`CallStart::clock`), for `native.nowMs()`.
     pub(crate) clock: RefCell<Option<Arc<dyn ferrobase_data::Clock>>>,
     /// The maker of the ids of `newId()`: they go up within the runtime.
@@ -1463,8 +1505,10 @@ impl State {
             call_package: RefCell::default(),
             next_request: Cell::new(0),
             requests: RefCell::default(),
+            promises: RefCell::default(),
             entry: RefCell::default(),
             views: RefCell::default(),
+            descriptor: RefCell::default(),
             clock: RefCell::default(),
             ids: RefCell::default(),
             keys: RefCell::default(),
@@ -1707,16 +1751,65 @@ impl State {
     /// the end of the turn, and only while its call lives: a request of a call that ended in the same turn (a promise
     /// that the call did not await) is never served (spec 7.3).
     fn request<'js>(&self, ctx: &Ctx<'js>, text: String, asker: Asker) -> rquickjs::Result<Promise<'js>> {
-        self.send_request(ctx, "request", text, None, (false, asker))
+        let kind = self.check_request("request", &text, &asker)?;
+        self.send_request(ctx, "request", (text, None, kind), (false, asker, false))
     }
 
     /// The native `requestBytes(text, view)`: as `request`, with the bytes of `view` (an `ArrayBuffer`, a typed array or
-    /// a `DataView`; `undefined` for none) attached. They are copied out of JS here, and count against the memory limit
-    /// of the call. The promise resolves with `[text, buffer]`: the buffer is an `ArrayBuffer`, or `null` when the
-    /// answer has no bytes.
+    /// a `DataView`; `undefined` for none) attached, or of each view of an array of views, in order, as one buffer
+    /// (`bytes_of_parts`, ruling C9). They are copied out of JS here, and count against the memory limit of the call.
+    /// The promise resolves with `[text, buffer]`: the buffer is an `ArrayBuffer`, or `null` when the answer has no
+    /// bytes.
     fn request_bytes<'js>(&self, ctx: &Ctx<'js>, text: String, view: Value<'js>, asker: Asker) -> rquickjs::Result<Promise<'js>> {
-        let bytes = self.bytes_of("requestBytes", ctx, &view)?.map(::bytes::Bytes::from);
-        self.send_request(ctx, "requestBytes", text, bytes, (true, asker))
+        let kind = self.check_request("requestBytes", &text, &asker)?;
+        let (bytes, fit) = match self.bytes_of_parts(ctx, text.len(), &view)? {
+            Parts::Copied(bytes) => (Some(::bytes::Bytes::from(bytes)), true),
+            Parts::TooLarge(limit) => return parts_too_large(ctx, kind, limit),
+            Parts::NotAList => (self.bytes_of("requestBytes", ctx, &view)?.map(::bytes::Bytes::from), false),
+        };
+        self.send_request(ctx, "requestBytes", (text, bytes, kind), (true, asker, fit))
+    }
+
+    /// The bytes of the views of `list`, in order, in one buffer, when `list` is a real `Array` (not a `Proxy`) of at
+    /// most `MAX_PARTS` views; `NotAList` for any other value. Each element is read as an own data property through the
+    /// original `Object.getOwnPropertyDescriptor` (`descriptor`), and each length from the engine (`js_bytes_len`), so
+    /// no code of the app runs: a hole, a getter and an element that is not a view are refused. The sum of the lengths
+    /// (with the text of `text_len` bytes) is checked against the free bytes of the call before any allocation
+    /// (`TooLarge`): views can share one `ArrayBuffer`, so their sum can be far past the JS heap. Then each part is copied
+    /// through `js_bytes_to_vec` and appended (Rust holds one part twice for a moment; no new `unsafe`).
+    fn bytes_of_parts<'js>(&self, ctx: &Ctx<'js>, text_len: usize, list: &Value<'js>) -> rquickjs::Result<Parts> {
+        if list.is_proxy() || !list.is_array() {
+            return Ok(Parts::NotAList);
+        }
+        let Some(array) = list.as_object().and_then(|object| object.clone().into_array()) else { return Ok(Parts::NotAList) };
+        let not_bytes = || native_error("requestBytes", "the buffer is not an ArrayBuffer, a typed array or a DataView, or it is detached");
+        let count = array.len();
+        if count > MAX_PARTS {
+            return Err(native_error("requestBytes", "a list of buffers has at most 64 parts"));
+        }
+        let views = self.views.borrow().as_ref().and_then(|saved| saved.restore(ctx)).ok_or_else(not_bytes)?;
+        let describe = self.descriptor.borrow().clone().and_then(|saved| saved.restore(ctx).ok()).ok_or_else(not_bytes)?;
+        let mut parts = Vec::with_capacity(count);
+        let mut sum = 0_usize;
+        for index in 0..count {
+            let part = own_data_element(&describe, &array, index)?;
+            let length = crate::bytes::js_bytes_len(&part, &views).ok_or_else(not_bytes)?;
+            sum = sum.checked_add(length).ok_or_else(not_bytes)?;
+            parts.push(part);
+        }
+        let call = self.call.get().ok_or_else(|| native_error("requestBytes", "no call runs"))?;
+        let (free, limit) = self.control.free_bytes(call);
+        if sum.saturating_add(text_len) > free {
+            return Ok(Parts::TooLarge(limit));
+        }
+        let mut bytes = Vec::with_capacity(sum);
+        for part in &parts {
+            bytes.extend_from_slice(&crate::js_bytes_to_vec(part, &views).ok_or_else(not_bytes)?);
+        }
+        if bytes.len() != sum {
+            return Err(not_bytes());
+        }
+        Ok(Parts::Copied(bytes))
     }
 
     /// A copy of the bytes of `view` (an `ArrayBuffer`, a typed array or a `DataView`); `None` for `undefined` or `null`.
@@ -1762,25 +1855,32 @@ impl State {
         Ok(pair)
     }
 
-    /// The body of `request` and `request_bytes`.
+    /// The checks of a request before any work: no primitive while the entry module loads, and no request of a primitive
+    /// of a package through the natives of a global. Gives the side kind of `text`.
+    fn check_request(&self, function: &'static str, text: &str, asker: &Asker) -> rquickjs::Result<Option<crate::side::SideKind>> {
+        if self.open.get() {
+            return Err(native_error(function, "a primitive does not work while the entry module loads"));
+        }
+        let kind = crate::side::side_kind(text);
+        // The shared natives serve the globals (`fetch`, the timers, the body streams, the answer of a route). A request of a
+        // primitive of a package (the database, `kv`, the tokens and codes, `jobs.enqueue`, `files`, `mail`, `push`) that
+        // comes through them has no package, so Rust refuses it (ruling 2 of plan 4a-2): a package asks through its own natives.
+        if *asker == Asker::Global && !kind.is_some_and(crate::side::SideKind::is_global) {
+            return Err(native_error(function, "glue: a request of a primitive of a package came through the natives of a global"));
+        }
+        Ok(kind)
+    }
+
+    /// The body of `request` and `request_bytes`, after `check_request` gave `kind`, the side kind of `text`. With `fit`
+    /// (a buffer of parts), a request that does not fit the free bytes of the call is refused (`parts_too_large`) and the
+    /// call goes on.
     fn send_request<'js>(
         &self,
         ctx: &Ctx<'js>,
         function: &'static str,
-        text: String,
-        bytes: Option<::bytes::Bytes>,
-        (pair, asker): (bool, Asker),
+        (text, bytes, kind): (String, Option<::bytes::Bytes>, Option<crate::side::SideKind>),
+        (pair, asker, fit): (bool, Asker, bool),
     ) -> rquickjs::Result<Promise<'js>> {
-        if self.open.get() {
-            return Err(native_error(function, "a primitive does not work while the entry module loads"));
-        }
-        let kind = crate::side::side_kind(&text);
-        // The shared natives serve the globals (`fetch`, the timers, the body streams, the answer of a route). A request of a
-        // primitive of a package (the database, `kv`, the tokens and codes, `jobs.enqueue`, `files`, `mail`, `push`) that
-        // comes through them has no package, so Rust refuses it (ruling 2 of plan 4a-2): a package asks through its own natives.
-        if asker == Asker::Global && !kind.is_some_and(crate::side::SideKind::is_global) {
-            return Err(native_error(function, "glue: a request of a primitive of a package came through the natives of a global"));
-        }
         let (call, request) = self.new_request(function)?;
         let package = asker.package();
         // A cancel of a read statement (`read.cancel`) is answered at once, as a `cancel` is: it is no work in flight.
@@ -1788,8 +1888,10 @@ impl State {
         let counted = kind.is_some_and(crate::side::SideKind::takes_permit);
         // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
         // the limit it is dropped here, and the call ends `OutOfMemory`.
-        if !self.control.queue_request(call, request, text, bytes, package) {
-            return Err(native_error(function, "the call is over its memory limit"));
+        match self.control.queue_request(call, request, (text, bytes, package), fit) {
+            Queued::Yes => {}
+            Queued::Over => return Err(native_error(function, "the call is over its memory limit")),
+            Queued::NoRoom(limit) => return parts_too_large(ctx, kind, limit),
         }
         let (promise, resolve, reject) = ctx.promise()?;
         let open = Open { resolve: Persistent::save(ctx, resolve), reject: Persistent::save(ctx, reject), pair, quiet };
@@ -1833,20 +1935,42 @@ impl State {
         drop(dropped);
     }
 
+    /// Keeps `promise`, the promise of the function of the call `call`.
+    pub(crate) fn set_promise(&self, call: u64, promise: Persistent<Promise<'static>>) {
+        let old = self.promises.borrow_mut().insert(call, promise);
+        drop(old);
+    }
+
+    /// The promise of the function of the call `call`, when its first turn started the function.
+    pub(crate) fn promise(&self, call: u64) -> Option<Persistent<Promise<'static>>> {
+        self.promises.borrow().get(&call).cloned()
+    }
+
+    /// Drops each JS value of the call `call`: its promise and its open requests. No JS that awaits them runs again.
+    pub(crate) fn drop_call(&self, call: u64) {
+        let promise = self.promises.borrow_mut().remove(&call);
+        drop(promise);
+        self.drop_requests(call);
+    }
+
     /// The entry function of the calls.
     pub(crate) fn entry(&self) -> Option<Persistent<Function<'static>>> {
         self.entry.borrow().clone()
     }
 
-    /// Drops each JS value that this state holds: the open requests and the entry function (the rule of the drop,
-    /// step 1).
+    /// Drops each JS value that this state holds: the open requests, the promises of the calls, the entry function, the
+    /// getters of `DataView` and the saved `Object.getOwnPropertyDescriptor` (the rule of the drop, step 1).
     pub(crate) fn clear_values(&self) {
         let requests = std::mem::take(&mut *self.requests.borrow_mut());
         drop(requests);
+        let promises = std::mem::take(&mut *self.promises.borrow_mut());
+        drop(promises);
         let entry = self.entry.borrow_mut().take();
         drop(entry);
         let views = self.views.borrow_mut().take();
         drop(views);
+        let descriptor = self.descriptor.borrow_mut().take();
+        drop(descriptor);
     }
 }
 
@@ -1887,6 +2011,58 @@ impl Asker {
     }
 }
 
+/// The most parts of one buffer of `requestBytes` (an array of views).
+const MAX_PARTS: usize = 64;
+
+/// The bytes of an array of views (`State::bytes_of_parts`).
+enum Parts {
+    /// The parts, copied in order into one buffer.
+    Copied(Vec<u8>),
+    /// The parts do not fit the free bytes of the call, whose limit this is: nothing was copied.
+    TooLarge(usize),
+    /// The value is not a real `Array`: it is read as one view.
+    NotAList,
+}
+
+/// The element `index` of the real `Array` `array`, read as an own data property through the original
+/// `Object.getOwnPropertyDescriptor` (`describe`): no getter and no trap of the app runs. A hole or a getter is refused.
+fn own_data_element<'js>(describe: &Function<'js>, array: &rquickjs::Array<'js>, index: usize) -> rquickjs::Result<Value<'js>> {
+    let refused = || native_error("requestBytes", "a list of buffers has a hole or a getter");
+    let key = u32::try_from(index).map_err(|_| refused())?;
+    let descriptor: Value<'js> = describe.call((array.clone(), key))?;
+    let Some(descriptor) = descriptor.into_object() else { return Err(refused()) };
+    // A data property has an own `value`; an accessor has `get` and `set` in its place.
+    let value: Value<'js> = describe.call((descriptor.clone(), "value"))?;
+    if value.is_undefined() {
+        return Err(refused());
+    }
+    descriptor.get("value")
+}
+
+/// The refusal of a request whose buffer of parts does not fit the free bytes of the call (its limit `limit`). For
+/// `mail.send` it is the answer of the catchable error `attachment_too_large` (ruling C16), so the call goes on and never
+/// ends `OutOfMemory`; for another request it is the error of the native.
+fn parts_too_large<'js>(ctx: &Ctx<'js>, kind: Option<crate::side::SideKind>, limit: usize) -> rquickjs::Result<Promise<'js>> {
+    if kind != Some(crate::side::SideKind::MailSend) {
+        return Err(native_error("requestBytes", "the parts of the buffer do not fit the memory of this call"));
+    }
+    let (promise, resolve, _reject) = ctx.promise()?;
+    let pair = rquickjs::Array::new(ctx.clone())?;
+    pair.prop(0, Property::from(crate::side::error_message("attachment_too_large", &too_large_message(limit))))?;
+    pair.prop(1, Property::from(Value::new_null(ctx.clone())))?;
+    resolve.call::<_, ()>((pair,))?;
+    Ok(promise)
+}
+
+/// The message of `attachment_too_large` for a call whose limit is `limit` bytes. The MiB are rounded up, so the text
+/// never names less memory than the call has.
+fn too_large_message(limit: usize) -> String {
+    format!(
+        "the attachments of mail.send do not fit the memory of this call ({} MiB); send less, or raise routeMemoryMb for a route or rpc function",
+        limit.div_ceil(1024 * 1024)
+    )
+}
+
 pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::Error {
     rquickjs::Error::new_from_js_message("ferrobase:server", function, message)
 }
@@ -1896,6 +2072,9 @@ pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::E
 pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &str) -> rquickjs::Result<()> {
     let natives = Object::new(ctx.clone())?;
     natives.set("buildJson", build_json)?;
+    // No script of the app ran in `ctx` yet: `Object.getOwnPropertyDescriptor` is the original one.
+    let describe: Function<'js> = ctx.globals().get::<_, Object>("Object")?.get("getOwnPropertyDescriptor")?;
+    state.descriptor.borrow_mut().get_or_insert_with(|| Persistent::save(ctx, describe));
     // The original getters of `DataView.prototype`, which `ferrobase:server` gives before any script of the app runs:
     // `js_bytes_to_vec` reads a `DataView` only through these. (No JS runs here: a cut in this load must not fail it.)
     let views = state.clone();
@@ -2217,5 +2396,19 @@ mod first_load_wait_tests {
         assert_eq!(first_load_wait_end(spawned, limit, Some(Some(late))), Some(late + THREAD_GRACE));
         assert_eq!(first_load_wait_end(spawned, limit, Some(None)), None);
         assert_eq!(first_load_wait_end(spawned, Duration::MAX, None), None);
+    }
+}
+
+#[cfg(test)]
+mod too_large_message_tests {
+    use super::too_large_message;
+
+    /// The MiB of the `attachment_too_large` message are rounded up: a limit one byte over 16 MiB is never "16 MiB".
+    #[test]
+    fn the_memory_of_the_message_is_rounded_up() {
+        let mib = 1024 * 1024;
+        assert!(too_large_message(16 * mib).contains("(16 MiB)"));
+        assert!(too_large_message(16 * mib + 1).contains("(17 MiB)"), "{}", too_large_message(16 * mib + 1));
+        assert!(too_large_message(1).contains("(1 MiB)"));
     }
 }

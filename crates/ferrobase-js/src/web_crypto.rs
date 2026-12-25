@@ -354,7 +354,7 @@ pub(crate) struct Request(Value);
 impl Request {
     /// Parses the JSON text of a request. The text is overwritten when `json` is dropped.
     pub(crate) fn parse(json: &zeroize::Zeroizing<String>) -> Result<Request, serde_json::Error> {
-        serde_json::from_str(json).map(Request)
+        ferrobase_json::from_str(json).map(Request)
     }
 }
 

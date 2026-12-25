@@ -64,6 +64,13 @@ pub const EVENTS: &[&str] = &[
     "operator.grant.created",
     "operator.grant.used",
     "operator.grant.revoked",
+    // A session from the route of a package (the package-sessions design).
+    "session.package_start",
+    // A user that `ctx.auth.users.ensure` of a package made (the package-sessions design, R12).
+    "user.created",
+    // The demo marker of a user (the package-sessions design, R10). Only a superuser reads them (D10).
+    "user.demo_set",
+    "user.demo_cleared",
 ];
 
 /// Where a request came from, as a row keeps it: the cut address (spec 4, D8) and the user agent (at most 256

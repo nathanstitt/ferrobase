@@ -1,5 +1,6 @@
 //! The native dev engine of the product (`DevNative`): its env files, its React Compiler cache, its bundle with the
 //! lowering step, its errors and its stub of React Native's HMR client (spec 8 of part 5e).
+use crate::flow_package::TYPED_INDEX;
 use crate::native_app;
 
 use std::collections::BTreeSet;
@@ -8,8 +9,8 @@ use std::sync::Arc;
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch};
 use ferrobase_build::{
-    BundleError, Bytecode, Cancel, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions,
-    NativeTask, Platform, build_native, head_line, stale_style_entries,
+    BundleError, Bytecode, Cancel, ClientPackage, CompileWatch, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions,
+    NativeDevOutput, NativeOptions, NativeTask, Platform, build_native, head_line, stale_style_entries,
 };
 use native_app::{App, fixture, options};
 use rquickjs::CatchResultExt;
@@ -184,6 +185,97 @@ async fn a_change_with_no_bundle_request_runs_no_lowering() {
         output(Platform::Ios, &dev.change(&[update(index)]).await);
     }
     assert_eq!(dev.lowerings(), 0);
+    dev.close().await.unwrap();
+}
+
+/// A package with Flow types and no `@flow` comment, with maps on (the mapped path of the transforms).
+#[tokio::test]
+async fn a_flow_package_without_a_flow_comment_loads_in_dev() {
+    let app = App::new();
+    app.write("node_modules/typed-dev/package.json", "{\"name\": \"typed-dev\", \"version\": \"1.0.0\", \"main\": \"index.js\"}");
+    app.write("node_modules/typed-dev/index.js", TYPED_INDEX);
+    app.write("node_modules/typed-dev/t.js", "export type T = string\n");
+    let index = app.read("app/index.tsx");
+    app.write(
+        "app/index.tsx",
+        format!(
+            "import {{ addCode, MARKER_TYPED }} from 'typed-dev'\n{index}\n(globalThis as Record<string, unknown>).typed = addCode(MARKER_TYPED, new Error())\n"
+        ),
+    );
+    let (dev, task) = DevNative::start(&app.root, NativeDevOptions { maps: true, ..options(Platform::Ios) }).await.unwrap();
+    assert!(task.build.is_ok(), "{:#?}", task.build.as_ref().err());
+    assert!(chunk(Platform::Ios, &task).contains("MARKER_TYPED"));
+    dev.close().await.unwrap();
+}
+
+/// A package script with a class field with no value loses it in dev with maps on (the mapped path of the
+/// transforms), as in the production build.
+#[tokio::test]
+async fn a_package_field_with_no_value_is_removed_in_dev_with_maps() {
+    let app = App::new();
+    app.write("node_modules/fields-dev/package.json", "{\"name\": \"fields-dev\", \"version\": \"1.0.0\", \"main\": \"index.js\"}");
+    app.write("node_modules/fields-dev/index.js", "export class A { childOnlyField; marker = 'MARKER_FIELDS'; }\n");
+    let index = app.read("app/index.tsx");
+    app.write(
+        "app/index.tsx",
+        format!("import {{ A }} from 'fields-dev'\n{index}\n(globalThis as Record<string, unknown>).fields = new A()\n"),
+    );
+    let (dev, task) = DevNative::start(&app.root, NativeDevOptions { maps: true, ..options(Platform::Ios) }).await.unwrap();
+    assert!(task.build.is_ok(), "{:#?}", task.build.as_ref().err());
+    let chunk = chunk(Platform::Ios, &task);
+    assert!(chunk.contains("MARKER_FIELDS"), "the package is not in the chunk");
+    assert!(!chunk.contains("childOnlyField"), "the field with no value is in the chunk");
+    dev.close().await.unwrap();
+}
+
+/// Package source installed in `node_modules` (a client package's companion, given through the watch) keeps its class
+/// field with no value in dev with maps on; a plain package loses its field.
+#[tokio::test]
+async fn a_companion_keeps_its_fields_in_dev_with_maps() {
+    let app = App::new();
+    app.write(
+        "node_modules/@acme/fields-client/package.json",
+        "{\"name\": \"@acme/fields-client\", \"version\": \"1.0.0\", \"main\": \"lib.js\"}",
+    );
+    app.write("node_modules/@acme/fields-client/lib.js", "export class P { pkgSourceField; marker = 'MARKER_PKG_SOURCE'; }\n");
+    app.write("node_modules/fields-plain/package.json", "{\"name\": \"fields-plain\", \"version\": \"1.0.0\", \"main\": \"index.js\"}");
+    app.write("node_modules/fields-plain/index.js", "export class Q { plainOnlyField; marker = 'MARKER_PLAIN'; }\n");
+    let index = app.read("app/index.tsx");
+    app.write(
+        "app/index.tsx",
+        format!(
+            "import {{ P }} from '@acme/fields-client'\nimport {{ Q }} from 'fields-plain'\n{index}\n(globalThis as Record<string, unknown>).fields = [new P(), new Q()]\n"
+        ),
+    );
+    let package = ClientPackage {
+        name: "fields".into(),
+        version: "1.0.0".into(),
+        dir: app.root.join("node_modules/@acme/fields-client").canonicalize().unwrap(),
+        companion: Some("@acme/fields-client".into()),
+        companion_missing: None,
+        routes: None,
+        public_routes: None,
+        nav: None,
+        settings: Vec::new(),
+        help: None,
+        native_modules: Vec::new(),
+        schema: None,
+        required_peers: Vec::new(),
+        optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
+        slot_types: std::collections::BTreeMap::new(),
+        slots: Vec::new(),
+        help_tokens: std::collections::BTreeMap::new(),
+        config_bools: Vec::new(),
+    };
+    let options =
+        NativeDevOptions { maps: true, watch: CompileWatch::default().with_client_packages(vec![package]), ..options(Platform::Ios) };
+    let (dev, task) = DevNative::start(&app.root, options).await.unwrap();
+    assert!(task.build.is_ok(), "{:#?}", task.build.as_ref().err());
+    let chunk = chunk(Platform::Ios, &task);
+    assert!(chunk.contains("MARKER_PKG_SOURCE") && chunk.contains("MARKER_PLAIN"), "the packages are not in the chunk");
+    assert!(chunk.contains("pkgSourceField"), "the field of package source was removed");
+    assert!(!chunk.contains("plainOnlyField"), "the field of the plain package is in the chunk");
     dev.close().await.unwrap();
 }
 

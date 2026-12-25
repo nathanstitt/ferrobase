@@ -3,6 +3,7 @@
 //! `oneshot`. The clock is a `TestClock`: no test waits on real time.
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. `HANG_GUARD` is a failure path only.
+use ferrobase_auth::package_sessions::Proof;
 use std::collections::BTreeSet;
 use std::task::Poll;
 use std::time::Duration;
@@ -231,6 +232,18 @@ async fn an_impersonation_session_is_not_allowed_on_each_route() {
     let root = scene.auth.make_superuser().await;
     let member = scene.auth.make_user("member").await;
     let signed = scene.auth.impersonation_session(&member, &root).await;
+    for (method, path) in ROUTES {
+        let answer = scene.send(method, path, Some(&signed.access_token), &[], Some(&json!({"group": "backups"}))).await;
+        assert_eq!(refusal(&answer), (403, "not_allowed"), "{method} {path}");
+    }
+}
+
+/// A package session proves only an email or a demo marker, so the groups of its role give it nothing here.
+#[tokio::test]
+async fn a_package_session_is_not_allowed_on_each_route() {
+    let scene = OperatorScene::start().await;
+    let member = scene.auth.make_user("member").await;
+    let signed = scene.auth.package_session(&member, "notes", "a test", Proof::Email).await;
     for (method, path) in ROUTES {
         let answer = scene.send(method, path, Some(&signed.access_token), &[], Some(&json!({"group": "backups"}))).await;
         assert_eq!(refusal(&answer), (403, "not_allowed"), "{method} {path}");

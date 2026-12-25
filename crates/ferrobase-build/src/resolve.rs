@@ -366,7 +366,7 @@ impl AliasEntries {
         let Some((lexical, package)) = alias_package(&self.app, target) else { return Ok(None) };
         // The guards of a read in a resolve hook (no link, no FIFO, a size cap), with the package as the only root.
         let Some(json) = read_package_json(&package.join("package.json"), std::slice::from_ref(&package))
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|text| ferrobase_json::from_str::<serde_json::Value>(&text).ok())
         else {
             return Ok(None);
         };
@@ -633,7 +633,7 @@ pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions
     }
     let manifest = base.join("package.json");
     if let Some(text) = read_package_json(&manifest, roots)
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Ok(value) = ferrobase_json::from_str::<serde_json::Value>(&text)
     {
         for field in &options.main_fields {
             if let Some(main) = value.get(field).and_then(serde_json::Value::as_str) {
@@ -660,7 +660,7 @@ pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions
 /// file (no link, no FIFO or device, which would block the thread), its canonical path is inside one of `roots`, and
 /// it has at most [`PACKAGE_JSON_CAP`] bytes (also when it grows after the check). `None` otherwise, or when it
 /// cannot be read as UTF-8.
-fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
+pub(crate) fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
     read_package_json_with(path, roots, |_| {})
 }
 

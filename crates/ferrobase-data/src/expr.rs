@@ -93,8 +93,12 @@ pub(crate) const USER_KEYS: [&str; 2] = ["id", "role"];
 pub enum SessionField {
     /// `{"_session": "mfa"}`: true when the session proved a second factor.
     Mfa,
-    /// `{"_session": "kind"}`: `user`, `api_token`, `impersonation` or `server`.
+    /// `{"_session": "kind"}`: `user`, `api_token`, `impersonation`, `package` or `server`.
     Kind,
+    /// `{"_session": "package"}`: the package that started a package session; null for another kind.
+    Package,
+    /// `{"_session": "reason"}`: the reason of a package session; null for another kind.
+    Reason,
 }
 
 impl SessionField {
@@ -104,6 +108,8 @@ impl SessionField {
         match self {
             SessionField::Mfa => "mfa",
             SessionField::Kind => "kind",
+            SessionField::Package => "package",
+            SessionField::Reason => "reason",
         }
     }
 
@@ -113,6 +119,8 @@ impl SessionField {
         match key {
             "mfa" => Some(SessionField::Mfa),
             "kind" => Some(SessionField::Kind),
+            "package" => Some(SessionField::Package),
+            "reason" => Some(SessionField::Reason),
             _ => None,
         }
     }
@@ -309,11 +317,15 @@ fn user_value(key: &str, user: &User) -> Option<Scalar> {
     }
 }
 
-/// The value of `{"_session": field}`: `mfa` is a bool, `kind` is a text. Neither is ever null.
+/// The value of `{"_session": field}`: `mfa` is a bool and `kind` a text, never null. `package` and `reason` are texts
+/// of a package session and null for another kind, so an `eq` on them never lets another kind pass.
 fn session_value(field: SessionField, user: &User) -> Scalar {
+    let text_or_null = |value: Option<&str>| value.map_or(Scalar::Null, |text| Scalar::Text(text.to_string()));
     match field {
         SessionField::Mfa => Scalar::Bool(user.session.mfa),
         SessionField::Kind => Scalar::Text(user.session.kind.as_str().to_string()),
+        SessionField::Package => text_or_null(user.session.package.as_deref()),
+        SessionField::Reason => text_or_null(user.session.reason.as_deref()),
     }
 }
 

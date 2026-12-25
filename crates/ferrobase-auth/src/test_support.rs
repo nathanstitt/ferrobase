@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     http::{HttpState, api_with},
-    mail::{CaptureMailer, Mail, MailError, Mailer},
+    mail::{CaptureMailer, DroppedMail, Mail, MailError, Mailer},
     names,
     secrets::{EnvValues, MasterKey},
     service::{Auth, AuthParts},
@@ -38,11 +38,12 @@ use crate::{
 type MailGate = (std::sync::mpsc::Sender<()>, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
 
 /// The mailer of a test server: the capture mailer, which refuses each mail while `failing` is true, and holds each
-/// mail while a test holds the mails.
+/// mail while a test holds the mails. It keeps each note of a mail that auth did not send.
 struct SwitchMailer {
     capture: Arc<CaptureMailer>,
     failing: Arc<AtomicBool>,
     gate: Arc<Mutex<Option<MailGate>>>,
+    dropped: Arc<Mutex<Vec<DroppedMail>>>,
 }
 
 impl Mailer for SwitchMailer {
@@ -56,6 +57,10 @@ impl Mailer for SwitchMailer {
             return Err(MailError("the test mailer refuses each mail".to_string()));
         }
         self.capture.send(mail)
+    }
+
+    fn dropped(&self, mail: DroppedMail) {
+        self.dropped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(mail);
     }
 }
 
@@ -103,6 +108,9 @@ impl Drop for HashHold {
 
 /// The public URL of a test server when the patch gives none.
 pub const TEST_PUBLIC_URL: &str = "https://app.example.test";
+
+/// The installed packages of a [`TestAuth`]: a start of another package is `not_found`.
+pub const TEST_SESSION_PACKAGES: [&str; 2] = ["demo", "other"];
 
 /// The start-time settings of a test server, as flags: (key, value), and the variables of its process environment.
 #[derive(Debug, Clone, Default)]
@@ -311,6 +319,7 @@ pub struct TestAuth {
     mailer: Arc<CaptureMailer>,
     mail_fails: Arc<AtomicBool>,
     mail_gate: Arc<Mutex<Option<MailGate>>>,
+    dropped_mails: Arc<Mutex<Vec<DroppedMail>>>,
     user_changes: Arc<Mutex<Vec<UserChange>>>,
     cell: Arc<UserChanges>,
     users_made: AtomicUsize,
@@ -553,6 +562,7 @@ impl TestAuth {
         let mailer = Arc::new(CaptureMailer::new(dir.path()).expect("the capture mailer"));
         let mail_fails = Arc::new(AtomicBool::new(false));
         let mail_gate: Arc<Mutex<Option<MailGate>>> = Arc::default();
+        let dropped_mails: Arc<Mutex<Vec<DroppedMail>>> = Arc::default();
         let templates = match ferrobase_mail::templates::Templates::load(patch.mail_dir.as_deref(), crate::mail::AUTH_TEMPLATES) {
             Ok(templates) => Arc::new(templates),
             Err(error) => {
@@ -567,7 +577,12 @@ impl TestAuth {
             master,
             timer,
             mailer: mailer_override.unwrap_or_else(|| {
-                Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() })
+                Arc::new(SwitchMailer {
+                    capture: mailer.clone(),
+                    failing: mail_fails.clone(),
+                    gate: mail_gate.clone(),
+                    dropped: dropped_mails.clone(),
+                })
             }),
             templates,
             sockets: hub.sockets(),
@@ -582,6 +597,7 @@ impl TestAuth {
             repeat_keys: patch.repeat_secret_keys.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
             env: EnvValues::new(patch.env.iter().cloned().collect(), Default::default()),
             package_wrapped: patch.package_wrapped.clone(),
+            throttles: crate::throttle::Throttles::Counted,
         });
         let auth = match opened {
             Ok(auth) => auth,
@@ -591,6 +607,10 @@ impl TestAuth {
             }
         };
         cell.attach(&auth).expect("the user changes reach the auth service");
+        // As the start of `serve` sets the packages of its app: the packages of the tests are installed. At a restart the
+        // sweep ends each live package session of another package, as the start of `serve` does.
+        let packages = TEST_SESSION_PACKAGES.iter().map(ToString::to_string).collect();
+        auth.set_installed_packages(&packages).expect("the packages of package sessions");
         // No package step: a user delete runs the core reassign only (plan offboard, F7). A test sets its own source.
         auth.set_offboard(Arc::new(NoOffboardSteps));
         // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
@@ -639,6 +659,7 @@ impl TestAuth {
             mailer,
             mail_fails,
             mail_gate,
+            dropped_mails,
             user_changes,
             cell,
             users_made: AtomicUsize::new(0),
@@ -914,6 +935,58 @@ impl TestAuth {
         Signed { access_token, refresh_token: String::new(), session, body: Value::Null }
     }
 
+    /// A package session of `user` for `package` with `reason` and `proof` (the package-sessions design), started
+    /// through the grant `PackageStart` with no other check: no installed package, no role bound and no proof slot.
+    /// The request is a native app on 127.0.0.1 with no user agent.
+    ///
+    /// # Panics
+    ///
+    /// When the session does not start.
+    pub async fn package_session(
+        &self,
+        user: &TestUser,
+        package: &str,
+        reason: &str,
+        proof: crate::package_sessions::Proof,
+    ) -> crate::service::SessionAnswer {
+        let auth = self.auth.clone();
+        let (user, package, reason) = (ferrobase_data::UserId::from(user.id.clone()), package.to_string(), reason.to_string());
+        ferrobase_spawn::spawn_blocking(move || {
+            let request = crate::service::Request { ip: std::net::IpAddr::from([127, 0, 0, 1]), user_agent: "", browser: false };
+            let new = crate::sessions::NewSession {
+                user: &user,
+                kind: ferrobase_sync::auth::SessionKind::Package,
+                method: proof.as_str(),
+                mfa: false,
+                request: &request,
+                actor: None,
+                package: Some(crate::sessions::PackageStart { package: &package, reason: &reason, ttl_ms: None }),
+            };
+            auth.start_session(crate::sessions::Grant::PackageStart(proof), new)
+        })
+        .await
+        .expect("the start ends")
+        .unwrap_or_else(|error| panic!("the package session: {error:?}"))
+    }
+
+    /// The patch of R43 (`patch`, its JSON body) of the user `id` by `actor`, with no HTTP: how many sessions it ended.
+    ///
+    /// # Errors
+    ///
+    /// As R43.
+    ///
+    /// # Panics
+    ///
+    /// When `patch` is not a body of R43.
+    pub async fn patch_user(&self, actor: &crate::service::Actor, id: &str, patch: &Value) -> crate::AuthResult<usize> {
+        let patch: crate::ops::UserPatch = serde_json::from_value(patch.clone()).expect("a body of R43");
+        let (auth, actor, id) = (self.auth.clone(), actor.clone(), id.to_string());
+        ferrobase_spawn::spawn_blocking(move || auth.update_user(&actor, None, &id, &patch, &crate::events::Source::default()))
+            .await
+            .expect("the patch ends")
+            .map(|(_, ended)| ended)
+    }
+
     /// The stored password text of `user`, if any.
     ///
     /// # Panics
@@ -959,6 +1032,12 @@ impl TestAuth {
     #[must_use]
     pub fn database(&self) -> &Arc<Database> {
         &self.database
+    }
+
+    /// Each note of a mail that auth did not send ([`Mailer::dropped`]), in order; none with a mailer of the test's own.
+    #[must_use]
+    pub fn dropped_mails(&self) -> Vec<DroppedMail> {
+        self.dropped_mails.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// A complete TOTP enrolment of `user` with a new secret, sealed on the writer with the current master key (plan
@@ -1171,14 +1250,20 @@ fn open_database_with(
     let app = Schema::from_compiled(&package, app_schema).expect("the app schema");
     schema.merge(app).expect("the schemas merge");
     let audit = patch.audit.iter().map(|(collection, fields)| {
-        let entry = ferrobase_data::AuditEntry { fields: fields.clone(), parent: None };
+        let entry = ferrobase_data::AuditEntry {
+            fields: fields.clone(),
+            redact: Vec::new(),
+            parent: None,
+            readers: ferrobase_data::AuditReaders::Rule,
+        };
         (CollectionName::parse(collection).expect("an audit collection address"), entry)
     });
     let mut audit = ferrobase_data::AuditSet::new(audit);
     for registration in &patch.audit_registrations {
         audit.add(&schema, registration, false).unwrap_or_else(|error| panic!("the audit registration of the patch: {}", error.reason));
     }
-    schema.set_audit(audit);
+    // As the loader of the app: the roles that `is_manager` accepts.
+    schema.set_audit(audit.with_managers(crate::manage::manager_roles(&patch.settings())));
     schema.validate().expect("a valid core schema");
     let (forward, on_commit) = match server {
         Some((forward, on_commit)) => (Some(forward), on_commit),

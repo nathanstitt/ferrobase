@@ -115,7 +115,7 @@ fn package_commit(source: &CommitSource) -> Option<String> {
         CommitSource::Repository(dir) => git_head(dir),
         CommitSource::PackageJson(dir) => {
             let text = git::read_capped(&dir.join("package.json"), crate::resolve::PACKAGE_JSON_CAP)?;
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let value: serde_json::Value = ferrobase_json::from_str(&text).ok()?;
             value.get("gitHead")?.as_str().filter(|text| is_commit_hex(text)).map(str::to_string)
         }
         CommitSource::None => None,

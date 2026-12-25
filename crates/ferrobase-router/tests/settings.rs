@@ -425,3 +425,27 @@ fn the_root_has_its_modes_and_owner() {
     // A helper entry of another owner than root is refused.
     assert!(matches!(Root::check_as(&root, PrivMode::Helper, Uids { root: me + 1, router: me }), Err(RootError::Owner { .. })));
 }
+
+/// A root below a symbolic link (`/tmp` of macOS is a link to `/private/tmp`) is refused at the start, with an error
+/// that names the link: the store opens with no follow of a link, and gives only `CANTOPEN` for it. The twin: the
+/// same root by its path with no link passes.
+#[test]
+fn a_root_below_a_symbolic_link_is_refused_with_the_name_of_the_link() {
+    // A plain directory, not a second temporary directory: the root must stay below `MAX_ROOT` bytes on macOS too.
+    let parent = private_dir();
+    let real = parent.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = real.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(root.join("router.toml"), MINIMAL).unwrap();
+    std::fs::set_permissions(root.join("router.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = parent.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let error = Root::check(&link.join("root"), PrivMode::Direct).expect_err("a root below a link").to_string();
+    assert!(error.contains(&format!("the symbolic link {}", link.display())), "{error}");
+    assert!(error.contains("refuses a symbolic link"), "{error}");
+    let checked = Root::check(&root, PrivMode::Direct);
+    assert!(checked.is_ok(), "the twin: the path with no link: {checked:?}");
+}

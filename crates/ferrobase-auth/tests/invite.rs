@@ -4,10 +4,10 @@
 use std::time::Duration;
 
 use ferrobase_auth::{
-    mail::{Mail, MailKind},
+    mail::{DropReason, DroppedMail, Mail, MailKind},
     test_support::{Reply, SettingsPatch, TestAuth, TestUser},
 };
-use ferrobase_data::{Clock as _, test_id};
+use ferrobase_data::{Clock as _, WriteError, test_id};
 use serde_json::{Value, json};
 
 fn tinycld() -> SettingsPatch {
@@ -210,6 +210,35 @@ async fn invite_one_live_token() {
     assert_eq!(accept(&auth, &second).await.status, 200);
     let active = again(&auth, &token, &id, &json!({})).await;
     assert_eq!((active.status, code(&active).as_str()), (409, "conflict"), "{active:?}");
+}
+
+/// Plan test-e2e, Task 5c (fix round 2, item 1): R41 with `sendMail` and no `sendTo` for a user with no address sends
+/// no mail and gives a note with no target and the reason `unknown_target`. The controls: with `sendTo` the mail goes,
+/// and with no `sendMail` there is no note.
+#[tokio::test]
+async fn invite_again_for_a_user_with_no_address_notes_a_dropped_mail() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    invited(&auth, &token, "noaddress", "member").await;
+    let id = test_id("noaddress");
+    let user = id.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET email = NULL WHERE id = ?1", [&user])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the address is gone");
+    let reply = again(&auth, &token, &id, &json!({"sendMail": true, "sendTo": "other@example.test"})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let mails = auth.mails().await;
+    assert!(mails.iter().any(|mail| mail.to == "other@example.test" && mail.kind == MailKind::Invite), "the control: {mails:?}");
+    assert_eq!(again(&auth, &token, &id, &json!({})).await.status, 200);
+    auth.mails().await;
+    assert_eq!(auth.dropped_mails(), Vec::new(), "the controls: no note");
+    let reply = again(&auth, &token, &id, &json!({"sendMail": true})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    auth.mails().await;
+    assert_eq!(auth.dropped_mails(), vec![DroppedMail { to: None, kind: MailKind::Invite, reason: DropReason::UnknownTarget }]);
 }
 
 /// Spec 14.2 class M for R40 and R41: each request counts by the target address (3 in an hour) and by the client

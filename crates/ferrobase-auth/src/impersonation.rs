@@ -91,6 +91,7 @@ impl Auth {
             mfa: false,
             request,
             actor: Some(&actor),
+            package: None,
         };
         let prepared = self.prepare_session(Grant::Impersonation, new)?;
         let auth = self.arc()?;

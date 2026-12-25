@@ -20,7 +20,10 @@ use oxc::{
     allocator::Allocator,
     ast::{
         AstKind,
-        ast::{Expression, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, JSXMemberExpressionObject, ModuleDeclaration},
+        ast::{
+            ExportFromDeclaration, Expression, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, JSXMemberExpressionObject,
+            ModuleDeclaration,
+        },
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -65,6 +68,10 @@ pub(crate) trait OptionalJudge {
     /// Whether `npm` names a package of the map: an installed package, a `peerSources` entry or an entry of the shell's
     /// `optionalPackages`.
     fn names_package(&self, npm: &str) -> bool;
+    /// Whether the import `specifier` names client code that this build refuses (plan wrong-side-imports, ruling 8): a
+    /// fixed client module, or a relative path into a client-only folder. A type-only import or re-export of it is
+    /// blanked, as no import.
+    fn is_client_code(&self, specifier: &str) -> bool;
 }
 
 /// The step on the module text `code` (`label` in an error), read with `source_type`: the syntax that the build's
@@ -106,8 +113,15 @@ pub(crate) fn rewrite(
                 let form = if export.exported.is_some() { "export * as" } else { "export *" };
                 step.no_form(export.source.value.as_str(), export.source.span, form)?;
             }
-            ModuleDeclaration::ExportFromDeclaration(export) if !export.export_kind.is_type() => {
-                step.no_form(export.source.value.as_str(), export.source.span, "export { … } from")?;
+            ModuleDeclaration::ExportFromDeclaration(export) => {
+                let specifier = export.source.value.as_str();
+                // Ruling 8: the step does not rely on the TypeScript step to remove a re-export whose names are all
+                // `type` (that step keeps `import { type X } from 's'` as `import 's'`).
+                if is_type_only_export(export) && specifier.is_some_and(|specifier| step.judge.is_client_code(specifier)) {
+                    edits.push(step.blank(export.span, ""));
+                } else if !export.export_kind.is_type() {
+                    step.no_form(specifier, export.source.span, "export { … } from")?;
+                }
             }
             _ => {}
         }
@@ -197,7 +211,7 @@ impl Step<'_> {
         let Some(specifier) = import.source.value.as_str() else { return Ok(()) };
         let bare = specifier.strip_suffix(QUERY).unwrap_or(specifier);
         if is_type_only(import) {
-            if crate::sources::package_name(bare).is_some_and(|npm| self.judge.names_package(npm)) {
+            if crate::sources::package_name(bare).is_some_and(|npm| self.judge.names_package(npm)) || self.judge.is_client_code(specifier) {
                 edits.push(self.blank(import.span, ""));
             }
             return Ok(());
@@ -316,8 +330,14 @@ impl Step<'_> {
     }
 }
 
+/// Whether the re-export gives types only: `export type { … } from`, or named re-exports that are all `type`.
+pub(crate) fn is_type_only_export(export: &ExportFromDeclaration<'_>) -> bool {
+    export.export_kind.is_type()
+        || (!export.specifiers.is_empty() && export.specifiers.iter().all(|specifier| specifier.export_kind.is_type()))
+}
+
 /// Whether the import declaration gives types only: `import type …`, or named imports that are all `type`.
-fn is_type_only(import: &ImportDeclaration<'_>) -> bool {
+pub(crate) fn is_type_only(import: &ImportDeclaration<'_>) -> bool {
     if import.import_kind.is_type() {
         return true;
     }
@@ -452,6 +472,10 @@ mod tests {
         fn names_package(&self, npm: &str) -> bool {
             npm == "@t/cal"
         }
+
+        fn is_client_code(&self, specifier: &str) -> bool {
+            specifier == "client-mod"
+        }
     }
 
     const INSTALLED: Judge = Judge { installed: true };
@@ -499,6 +523,28 @@ mod tests {
         for import in ["import { type X, y } from '@t/cal/api'", "import type { X } from 'left-pad'"] {
             let code = format!("{import}\nexport const after: X = 1\n");
             assert_eq!(rewrite(ID, LABEL, &code, &ABSENT).unwrap(), None, "{import}");
+        }
+    }
+
+    /// Plan wrong-side-imports, ruling 8: each type-only form of client code is blanked, with its lines; a value form
+    /// stays for the resolve step to refuse.
+    #[test]
+    fn a_type_only_form_of_client_code_is_blanked() {
+        for form in [
+            "import type { X } from 'client-mod'",
+            "import { type X } from 'client-mod'",
+            "export type { X } from 'client-mod'",
+            "export { type X,\n    type Y } from 'client-mod'",
+        ] {
+            let code = format!("const before = 1\n{form}\nexport const after = before\n");
+            let rewritten = rewrite(ID, LABEL, &code, &ABSENT).unwrap();
+            let text = rewritten.map_or_default(|rewritten| rewritten.code);
+            assert!(!text.contains("client-mod"), "{form}: {text:?}");
+            assert_eq!(lines(&text), lines(&code), "{form}");
+        }
+        for form in ["import { X } from 'client-mod'", "export { X } from 'client-mod'", "export { type X, y } from 'client-mod'"] {
+            let code = format!("{form}\nexport const after = 1\n");
+            assert_eq!(rewrite(ID, LABEL, &code, &ABSENT).unwrap(), None, "{form}");
         }
     }
 

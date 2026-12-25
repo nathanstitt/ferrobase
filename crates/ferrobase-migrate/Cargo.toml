@@ -10,6 +10,8 @@ autotests = false
 ferrobase-data = { path = "../ferrobase-data" }
 rusqlite.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: a json value of a generated row parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

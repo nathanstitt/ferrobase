@@ -271,7 +271,7 @@ fn listed_dependencies(app: &Path) -> Result<BTreeSet<String>, BuildError> {
     let file = Path::new("package.json");
     let text = std::fs::read_to_string(app.join(file)).map_err(io("read", file))?;
     let package: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
+        ferrobase_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
     let names = ["dependencies", "peerDependencies", "devDependencies"]
         .into_iter()
         .filter_map(|field| package.get(field).and_then(serde_json::Value::as_object))
@@ -562,7 +562,7 @@ impl ClientOwners {
     /// The label of the client file `id` in an error of the `?optional` step, when the step is for it: a script of the
     /// app or of a package (no npm file, no virtual module) whose text `code` may need the step.
     fn optional_label(&self, id: &str, code: &str) -> Option<String> {
-        if id.starts_with('\0') || !self.is_client_code(id) || !self.imports.wants_optional_step(code) {
+        if id.starts_with('\0') || !self.is_client_code(id) || !self.imports.wants_optional_step(code, Side::Client) {
             return None;
         }
         let canonical = Path::new(crate::web::split_query(id).0).canonicalize().ok()?;
@@ -618,6 +618,11 @@ impl<W: Fn(&mut dyn FnMut(&ClientOwners))> OptionalJudge for LentOwners<'_, W> {
         let mut answer = false;
         (self.with)(&mut |owners| answer = owners.imports.names_package(npm));
         answer
+    }
+
+    /// A client build may import client code.
+    fn is_client_code(&self, _specifier: &str) -> bool {
+        false
     }
 }
 

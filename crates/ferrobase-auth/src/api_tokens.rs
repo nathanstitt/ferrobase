@@ -470,7 +470,7 @@ impl Auth {
             self.note_token_use(id, now);
         }
         let identity = Identity {
-            user: session_user(UserId::from(user), role, SessionKind::ApiToken, false),
+            user: session_user(UserId::from(user), role, SessionKind::ApiToken, false, None, None),
             kind: SessionKind::ApiToken,
             mfa: false,
             scopes: Some(scopes_of(&scopes)),

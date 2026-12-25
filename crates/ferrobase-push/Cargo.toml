@@ -23,6 +23,8 @@ test-support = [
 [dependencies]
 ferrobase-data = { path = "../ferrobase-data" }
 serde_json.workspace = true
+# The one JSON parse boundary: the answers of APNs and FCM and the service account file parse through it.
+ferrobase-json = { path = "../ferrobase-json" }
 thiserror.workspace = true
 tokio.workspace = true
 ferrobase-spawn = { path = "../ferrobase-spawn" }

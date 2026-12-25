@@ -129,7 +129,7 @@ fn not_allowed(message: &'static str) -> AuthError {
 const CREATE_REFUSED: &str = "only a signed-in session of the user makes a step-up grant";
 
 /// The refusal of a list or a revoke by an impersonation session.
-const IMPERSONATION_REFUSED: &str = "an impersonation session cannot read or revoke step-up grants";
+const LIMITED_REFUSED: &str = "an impersonation or package session cannot read or revoke step-up grants";
 
 /// The refusal of a revoke whose actor is not the user of the caller.
 const OTHER_ACTOR_REFUSED: &str = "the actor is not the user of the caller";
@@ -194,7 +194,7 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// - `not_allowed`: an API token, an impersonation session, or an actor of another user.
+    /// - `not_allowed`: an API token, an impersonation or package session, or an actor of another user.
     /// - `invalid_request`: an unknown group, a wrong function name, or minutes out of range.
     /// - `reauth_required`, `session_ended`.
     /// - `forbidden`: the user does not hold the group. This writes a bounded event.
@@ -322,10 +322,10 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `not_allowed` (an impersonation session), `storage`.
+    /// `not_allowed` (an impersonation or package session), `storage`.
     pub fn operator_grants(&self, caller: &Caller) -> AuthResult<Vec<GrantView>> {
-        if caller.kind == SessionKind::Impersonation {
-            return Err(not_allowed(IMPERSONATION_REFUSED));
+        if matches!(caller.kind, SessionKind::Impersonation | SessionKind::Package) {
+            return Err(not_allowed(LIMITED_REFUSED));
         }
         let (user, now) = (caller.user.to_string(), self.timer.now_ms());
         self.db
@@ -356,10 +356,10 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `not_allowed` (an impersonation session, an actor of another user), `storage`.
+    /// `not_allowed` (an impersonation or package session, an actor of another user), `storage`.
     pub fn operator_grant_revoke(&self, caller: &Caller, actor: &Actor, id: &str, source: &Source) -> AuthResult<bool> {
-        if caller.kind == SessionKind::Impersonation {
-            return Err(not_allowed(IMPERSONATION_REFUSED));
+        if matches!(caller.kind, SessionKind::Impersonation | SessionKind::Package) {
+            return Err(not_allowed(LIMITED_REFUSED));
         }
         if !actor_is_caller(actor, caller) {
             return Err(not_allowed(OTHER_ACTOR_REFUSED));
@@ -502,7 +502,7 @@ impl OperatorRefusal {
 }
 
 /// The refusal of the step-up check for an impersonation session.
-const IMPERSONATION_STEP_UP: &str = "an impersonation session cannot make an operator change";
+const LIMITED_STEP_UP: &str = "an impersonation or package session cannot make an operator change";
 
 /// Why the checks of a grant refused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,7 +649,7 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// - `not_allowed`: an impersonation session, or an actor of another user.
+    /// - `not_allowed`: an impersonation or package session, or an actor of another user.
     /// - `reauth_required`: no fresh session proof (no reason), or a grant that does not pass (with a reason).
     /// - `insufficient_scope`: an API token with no scope `admin`.
     /// - `forbidden`: the user of the token or of the grant is not a superuser now.
@@ -663,7 +663,7 @@ impl Auth {
         source: &Source,
     ) -> Result<StepUpProof, OperatorRefusal> {
         match caller.kind {
-            SessionKind::Impersonation => return Err(OperatorRefusal::plain(not_allowed(IMPERSONATION_STEP_UP))),
+            SessionKind::Impersonation | SessionKind::Package => return Err(OperatorRefusal::plain(not_allowed(LIMITED_STEP_UP))),
             _ if !actor_is_caller(actor, caller) => return Err(OperatorRefusal::plain(not_allowed(OTHER_ACTOR_REFUSED))),
             SessionKind::User => {
                 self.require_step_up(caller).map_err(OperatorRefusal::plain)?;
@@ -761,11 +761,11 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `not_allowed` (an impersonation session), `reauth_required` with a reason, `forbidden` (the user is not a
+    /// `not_allowed` (an impersonation or package session), `reauth_required` with a reason, `forbidden` (the user is not a
     /// superuser now), `storage`.
     pub fn operator_grant_scope(&self, caller: &Caller, grant: &str) -> Result<GrantView, OperatorRefusal> {
-        if caller.kind == SessionKind::Impersonation {
-            return Err(OperatorRefusal::plain(not_allowed(IMPERSONATION_STEP_UP)));
+        if matches!(caller.kind, SessionKind::Impersonation | SessionKind::Package) {
+            return Err(OperatorRefusal::plain(not_allowed(LIMITED_STEP_UP)));
         }
         let Some((id, _)) = api_tokens::parse(GRANT_PREFIX, grant) else { return Err(OperatorRefusal::reauth(GrantReason::Unknown)) };
         let (id, hash, user, now) = (id.to_string(), random::sha256(grant), caller.user.to_string(), self.timer.now_ms());

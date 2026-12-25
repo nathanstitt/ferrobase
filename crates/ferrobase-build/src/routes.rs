@@ -813,9 +813,20 @@ pub fn package_mounts(app: &Path) -> Result<PackageMounts, BuildError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PackageMounts::default()),
         Err(error) => return Err(io("read", "package.json")(error)),
     };
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
+    let json: serde_json::Value =
+        ferrobase_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
+    package_mounts_of(&json)
+}
+
+/// Checks `ferrobase.packageRoutes` of the parsed `package.json` of the app `json`, as [`package_mounts`] does: for a
+/// caller that has read the file already, so that one load reads it once.
+///
+/// # Errors
+///
+/// [`BuildError::AppPackageRoutes`].
+pub fn package_mounts_of(json: &serde_json::Value) -> Result<PackageMounts, BuildError> {
     // A `ferrobase` that is not an object names no mount here; the other readers of the app's options refuse it.
-    let Ok(Some(value)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::PackageRoutes) else {
+    let Ok(Some(value)) = ferrobase_config::app_key(json, ferrobase_config::AppKey::PackageRoutes) else {
         return Ok(PackageMounts::default());
     };
     if value.is_null() {

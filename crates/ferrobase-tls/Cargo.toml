@@ -42,6 +42,8 @@ bytes.workspace = true
 zeroize.workspace = true
 rcgen.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: the stored ACME account parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 p256 = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

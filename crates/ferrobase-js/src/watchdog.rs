@@ -6,29 +6,20 @@
 //! The watchdog runs on its own thread, with a small tokio runtime. It waits on the earliest "end plus grace" of the
 //! turns that run and on the `Notify` that each thread wakes at the start of a turn: an event with a limit, not a poll.
 //! It reads the time from the pool's `HookTimer`.
-//!
-//! The same runtime runs the dispatcher of the `after` runs and the runs themselves (`after.rs`): each run is a task,
-//! so no OS thread waits for a run.
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use crate::pool::Shared;
-use crate::{RuntimeThread, THREAD_GRACE, after, shared};
+use crate::{RuntimeThread, THREAD_GRACE, shared};
 
-/// Starts the watchdog of the pool `shared` and the dispatcher of its `after` runs. Both end after the drop of the
-/// pool; the drop of the runtime then drops each run that still runs.
+/// Starts the watchdog of the pool `shared`. It ends after the drop of the pool.
 pub(crate) fn spawn(shared: &Arc<Shared>) -> std::io::Result<()> {
     let shared = shared.clone();
     ferrobase_log::thread("ferrobase-js-watchdog").spawn(move || {
         let _dispatch = tracing::dispatcher::set_default(&shared.dispatch);
         match tokio::runtime::Builder::new_current_thread().enable_time().build() {
-            Ok(runtime) => runtime.block_on(async {
-                tokio::select! {
-                    () = watch(&shared) => {}
-                    () = after::dispatch(shared.clone()) => {}
-                }
-            }),
+            Ok(runtime) => runtime.block_on(watch(&shared)),
             Err(error) => tracing::error!("the watchdog of the pool did not start: {error}"),
         }
     })?;

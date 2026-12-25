@@ -25,6 +25,8 @@ thiserror.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: the manifest of a backup parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 tokio.workspace = true
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 tracing.workspace = true

@@ -252,10 +252,6 @@ impl HookSession for Lease {
         let cpu = used.unwrap_or_else(|| self.shared.timer.now().saturating_duration_since(timer_started));
         HookOutcome { reply, cpu }
     }
-
-    fn generation(&self) -> Option<u64> {
-        Some(self.generation.number)
-    }
 }
 
 impl Lease {
@@ -364,11 +360,8 @@ impl Lease {
     ) -> Drove {
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         let now = if held { self.shared.timer.now() } else { Instant::now() };
-        if cpu.is_some_and(|cpu| cpu.is_zero()) {
-            return Drove::refused(HookError::Timeout(TimeoutKind::Cpu), None);
-        }
-        if now >= deadline {
-            return Drove::refused(HookError::Timeout(TimeoutKind::Wall), None);
+        if let Some(kind) = past_at_start(cpu, deadline, now) {
+            return Drove::refused(HookError::Timeout(kind), None);
         }
         // The package of the call is the package of the registration of its target (ruling 5 of plan 4a-2): a request of a
         // global (the shared natives) has no package of its own, and is served for this one.
@@ -456,6 +449,15 @@ impl Drove {
     fn refused(error: HookError, outcome: Option<Outcome>) -> Drove {
         Drove { ended: Err(error), outcome, used: None }
     }
+}
+
+/// The end of a call that is past at its start, at `now`: a past wall end `deadline`, else a zero CPU budget `cpu`. A
+/// call past the two ends names the wall end, as at a turn edge (`engine::past_end`), so the two places give one reason.
+fn past_at_start(cpu: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutKind> {
+    if now >= deadline {
+        return Some(TimeoutKind::Wall);
+    }
+    cpu.is_some_and(|cpu| cpu.is_zero()).then_some(TimeoutKind::Cpu)
 }
 
 impl Lease {
@@ -603,7 +605,7 @@ fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
         return Ok(HookReply::Done);
     }
     let bad = || HookError::Failed("an offboard hook returns nothing or a flat object of whole counts of 0 or more".to_string());
-    let fields: Map<String, Value> = serde_json::from_str(result).map_err(|_| bad())?;
+    let fields: Map<String, Value> = ferrobase_json::from_str(result).map_err(|_| bad())?;
     let counts = fields.into_iter().map(|(key, value)| value.as_u64().map(|count| (key, count)).ok_or_else(bad));
     Ok(HookReply::Counts(counts.collect::<Result<_, _>>()?))
 }
@@ -612,17 +614,19 @@ fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
 /// it against its field.
 fn parse_row(text: &str) -> Result<Row, String> {
     let fields: Map<String, Value> =
-        serde_json::from_str(text).map_err(|error| format!("the record of the hook is not a JSON object: {error}"))?;
+        ferrobase_json::from_str(text).map_err(|error| format!("the record of the hook is not a JSON object: {error}"))?;
     Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
 }
 
-/// A user as server code sees it (`ctx.user`): the id, the role, and the session values that a rule reads
-/// (`session.kind`, `session.mfa`; 1c spec section 22a). Never a credential, a token or a secret of the session.
+/// A user as server code sees it (`ctx.user`): the id, the role, and the session values (`session.kind`,
+/// `session.mfa`; 1c spec section 22a), with the package and the reason of a session of kind `package` (null for each
+/// other kind; the package-sessions design, R4). Never a credential, a token or a secret of the session.
 pub(crate) fn user_value(user: &User) -> Value {
+    let session = &user.session;
     json!({
         "id": user.id.as_str(),
         "role": user.role,
-        "session": { "kind": user.session.kind.as_str(), "mfa": user.session.mfa },
+        "session": { "kind": session.kind.as_str(), "mfa": session.mfa, "package": session.package, "reason": session.reason },
     })
 }
 
@@ -750,4 +754,45 @@ fn seat_user(user: &SeatUser) -> Value {
         "username": user.username,
         "name": user.name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use ferrobase_data::TimeoutKind;
+
+    use super::past_at_start;
+    use crate::call::TimeoutOf;
+    use crate::engine::past_end;
+
+    /// The reason of an end at the start of a call on a write runtime is the reason at a turn edge (`past_end`): a call
+    /// past its CPU budget and its wall end names the wall end (the call limit), a call past one end names that end.
+    /// Mutation: the CPU check first → a call past both ends names the CPU limit at its start and the call limit at a
+    /// turn edge.
+    #[test]
+    fn a_call_past_both_ends_at_its_start_names_the_wall_end_as_at_a_turn_edge() {
+        let now = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let later = now + hour;
+        let wall_of = |of: Option<TimeoutOf>| {
+            of.map(|of| match of {
+                TimeoutOf::Call => TimeoutKind::Wall,
+                TimeoutOf::Cpu => TimeoutKind::Cpu,
+                other => panic!("no end at a turn edge is {other:?}"),
+            })
+        };
+        let cases = [
+            (Some(Duration::ZERO), now, Some(TimeoutKind::Wall)),
+            (Some(Duration::ZERO), later, Some(TimeoutKind::Cpu)),
+            (Some(hour), now, Some(TimeoutKind::Wall)),
+            (None, now, Some(TimeoutKind::Wall)),
+            (Some(hour), later, None),
+            (None, later, None),
+        ];
+        for (cpu, deadline, want) in cases {
+            assert_eq!(past_at_start(cpu, deadline, now), want, "{cpu:?} {deadline:?}");
+            assert_eq!(wall_of(past_end(cpu, deadline, now)), want, "the turn edge: {cpu:?} {deadline:?}");
+        }
+    }
 }

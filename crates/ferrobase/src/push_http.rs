@@ -86,7 +86,8 @@ struct Admitted {
 
 /// The checks of each route, in the order of the module comment. `needed` is the scopes that an API token needs (fix H
 /// ruling R6): register answers the stored row (`read` and `write`), list answers rows (`read`), remove answers no data
-/// (`write`). A route whose need has `write` changes devices, so an impersonation session cannot call it.
+/// (`write`). A route whose need has `write` changes devices, so an impersonation session cannot call it. A package
+/// session can call no route of this router.
 async fn admit(
     routes: &PushRoutes,
     parts: &axum::http::request::Parts,
@@ -106,6 +107,12 @@ async fn admit(
     // The phone of the actor of an impersonation session must never take the pushes of the target (ruling 6).
     if needed.writes() && identity.mark.is_some() {
         return Err(Box::new(refuse(403, "not_allowed", "an impersonation session cannot change push devices")));
+    }
+    // A demo user of a package is shared by its visitors: a device of one visitor would take the pushes of each other
+    // visitor, and a list would show their devices. So each device route refuses a package session, reads included
+    // (the package-sessions rulings of 2026-12-23).
+    if identity.user.session.kind == ferrobase_data::SessionKindValue::Package {
+        return Err(Box::new(refuse(403, "not_allowed", "a package session cannot use push devices")));
     }
     let Some(auth) = (routes.auth)() else { return Err(Box::new(busy())) };
     Ok(Admitted { identity, auth })
@@ -174,7 +181,7 @@ async fn register_answer(routes: &PushRoutes, parts: &axum::http::request::Parts
         Some(Err(_)) => return closing(refuse(400, "invalid_request", "the request body is too large or cannot be read")),
         Some(Ok(bytes)) => bytes,
     };
-    let Ok(device) = serde_json::from_slice::<NewPushDevice>(&bytes) else {
+    let Ok(device) = ferrobase_json::from_slice::<NewPushDevice>(&bytes) else {
         return refuse(400, "invalid_request", "the body must be {platform, token, bundle, environment}");
     };
     let Admitted { identity, auth } = admitted;

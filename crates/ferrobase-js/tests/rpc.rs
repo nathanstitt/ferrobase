@@ -26,7 +26,8 @@ const SCHEMA: &str = r#"{
         "notes": {
             "fields": {
                 "title": { "type": "text", "required": false },
-                "owner": { "type": "text", "required": true }
+                "owner": { "type": "text", "required": true },
+                "data": { "type": "json", "required": false }
             },
             "indexes": [],
             "rules": {
@@ -70,7 +71,12 @@ fn alice() -> RouteIdentity {
 }
 
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 fn settings() -> PoolSettings {
@@ -81,6 +87,7 @@ struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<ferrobase_js::Jobs>,
     runtime: tokio::runtime::Runtime,
     events: support::Events,
 }
@@ -102,12 +109,7 @@ fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -115,7 +117,11 @@ fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     pool.attach(db.clone());
     pool.attach_token_key(Arc::new(FixedKey));
     let runtime = tokio_runtime_with(&events);
-    Server { _dir: dir, db, pool, runtime, events }
+    let after = {
+        let _in = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Server { _dir: dir, db, pool, after, runtime, events }
 }
 
 /// The keys of `codes` and `tokens`: a keyed hash with fixed keys.
@@ -268,16 +274,23 @@ fn a_function_has_the_route_memory_of_its_package() {
     assert_eq!(normal.ok("notes.memory", Json::Null).value, json!(support::CALL_MEMORY), "a function of a package with no routeMemoryMb");
 }
 
-/// P2: the context has the caller, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.
+/// P2: the context has the caller, its session, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.
 #[test]
 fn ctx_has_the_route_fields_and_the_call_id() {
     let server = server(
-        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, keys: Object.keys(ctx).sort(), args }))",
+        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, session: ctx.session, keys: Object.keys(ctx).sort(), args }))",
     );
     let answer = server.ok("notes.ctx", json!({ "a": [1, 2] }));
     assert_eq!(
         answer.value,
-        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "auth", "call", "client", "db", "limit", "user"], "args": { "a": [1, 2] } })
+        json!({
+            "id": alice_id(),
+            "role": "member",
+            "call": "call-1",
+            "session": { "kind": "user", "package": null, "reason": null },
+            "keys": ["admin", "auth", "call", "client", "db", "limit", "session", "user"],
+            "args": { "a": [1, 2] },
+        })
     );
     assert_eq!(answer.seq, None);
 }
@@ -494,7 +507,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
-    let bundle = Bundle::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
+    let bundle = support::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
     RuntimeThread::start(&bundle, &untimed()).unwrap_or_else(|error| panic!("the load failed: {error}"))
 }
 
@@ -990,12 +1003,7 @@ rpc.define('notes.userTx', async (args, ctx) =>
 impl Server {
     /// The titles of the rows of `notes/vault` after the `after` runs settled.
     fn vault_titles(&self) -> std::collections::BTreeSet<String> {
-        let pool = self.pool.clone();
-        self.runtime.block_on(async move {
-            if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
-                panic!("the after runs did not settle in {HANG_GUARD:?}");
-            }
-        });
+        self.runtime.block_on(support::settle(&self.after));
         let rows = self.db.find_records(&Authority::Full, &collection("notes/vault"), None, &[], None).unwrap();
         rows.into_iter()
             .map(|row| match row.get("title") {
@@ -1029,4 +1037,71 @@ fn the_hooks_of_an_rpc_write_see_the_caller_and_the_authority_of_the_write() {
         .collect();
         assert_eq!(server.vault_titles(), vault, "{name}");
     }
+}
+
+/// The functions of the token tests: each builds an object in JS whose key is `key`, with the JSON text of `{"a":1}` as
+/// its value. `notes.tokenRow` writes it in the json field `data` and gives the code and the message of a refusal;
+/// `notes.tokenResult` gives it as the result.
+const TOKENS: &str = "
+rpc.define('notes.tokenRow', async ({ key, title }, ctx) => {
+    try {
+        await ctx.db.create('notes/notes', { owner: ctx.user.id, title, data: { [key]: '{\"a\":1}' } })
+        return 'stored'
+    } catch (error) {
+        return { code: error.code, message: error.message }
+    }
+})
+rpc.define('notes.tokenResult', ({ key }) => ({ [key]: '{\"a\":1}' }))
+";
+
+impl Server {
+    /// The stored text of the json field `data` of each row of the title `title`.
+    fn data_of(&self, title: &str) -> Vec<Option<String>> {
+        let title = title.to_string();
+        self.db
+            .read_for_tests(move |conn| {
+                let mut statement = conn.prepare("SELECT data FROM \"notes_notes\" WHERE title = ?1")?;
+                statement.query_map([title], |row| row.get(0))?.collect::<Result<Vec<Option<String>>, _>>()
+            })
+            .unwrap()
+    }
+}
+
+/// A row whose json field holds the serde_json `RawValue` token object, built in JS, is refused as each db request that
+/// is not a JSON object is (`server_error`, a defect of the request), and no row is stored: the parse of the request must
+/// not put the JSON of the string in its place. A key that only looks like the token is stored as it is.
+#[test]
+fn a_db_request_with_the_raw_value_token_key_is_refused() {
+    let server = server(TOKENS);
+    let refused = server.ok("notes.tokenRow", json!({ "key": "$serde_json::private::RawValue", "title": "token" })).value;
+    assert_eq!(refused["code"], "server_error", "the token key: {refused}");
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(message.contains("the request is not a JSON object"), "{message}");
+    assert!(message.contains("the JSON has a key that is reserved"), "{message}");
+    assert!(server.data_of("token").is_empty(), "the token key stored no row");
+
+    let similar = server.ok("notes.tokenRow", json!({ "key": "$serde_json::private::RawValue ", "title": "similar" })).value;
+    assert_eq!(similar, json!("stored"));
+    let stored = server.data_of("similar");
+    let values: Vec<Json> = stored.iter().flatten().map(|text| serde_json::from_str(text).unwrap()).collect();
+    assert_eq!(values, vec![json!({ "$serde_json::private::RawValue ": "{\"a\":1}" })], "a similar key is stored as it is");
+}
+
+/// An rpc result that holds the `RawValue` token object reaches the caller as the failure of a result that cannot be
+/// read (`server_error` with the fixed message, a `rpc_failed` line), never as the JSON of its string. A key that only
+/// looks like the token is the result as it is.
+#[test]
+fn an_rpc_result_with_the_raw_value_token_key_is_a_failure() {
+    let server = server(TOKENS);
+    let result = server.call("notes.tokenResult", json!({ "key": "$serde_json::private::RawValue" }), alice());
+    assert!(result.is_err(), "the token key must fail; it gave {result:?}");
+    let (code, reason, field, message) = thrown(&result.unwrap_err());
+    assert_eq!(code.as_deref(), Some("server_error"));
+    assert_eq!((reason, field), (None, None));
+    assert_eq!(message, "the server could not answer this request");
+    let failed = server.events.named("rpc_failed");
+    assert!(failed.iter().any(|event| event.message.contains("the result of a function is not JSON")), "{:?}", server.events.all());
+
+    let similar = server.ok("notes.tokenResult", json!({ "key": "$serde_json::private::RawValue " })).value;
+    assert_eq!(similar, json!({ "$serde_json::private::RawValue ": "{\"a\":1}" }));
 }

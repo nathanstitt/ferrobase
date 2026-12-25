@@ -2,8 +2,8 @@
 //! `operator`, `api`),
 //! the settings of the packages (`pkg`), the packages that come from a source (`packages`), the build's options
 //! (`reactCompiler`, `nativeAppName`, `nativeFiles`), the bundle id of `dev` on iOS (`iosBundleId`), the packages
-//! that the shell imports with `?optional` (`optionalPackages`) and the shell route directories where the routes of
-//! the packages mount (`packageRoutes`). Each reader
+//! that the shell imports with `?optional` (`optionalPackages`), the shell route directories where the routes of
+//! the packages mount (`packageRoutes`) and the client-only folders of the app (`clientOnly`). Each reader
 //! names a variant, so a reader cannot read a key that the list does not have, and the start refuses each other key.
 //! A new key is a new variant.
 
@@ -39,6 +39,8 @@ pub enum AppKey {
     Operator,
     /// `api`: the settings of the API (`api.tokenStepUp`).
     Api,
+    /// `clientOnly`: the folders of the app, relative to it, whose files server code may not import.
+    ClientOnly,
 }
 
 /// `"ferrobase"` in `package.json` is not an object.
@@ -47,7 +49,7 @@ pub struct NotAnObject;
 
 impl AppKey {
     /// Each key, in the order of the docs.
-    pub const ALL: [AppKey; 13] = [
+    pub const ALL: [AppKey; 14] = [
         AppKey::Auth,
         AppKey::Http,
         AppKey::Seed,
@@ -61,6 +63,7 @@ impl AppKey {
         AppKey::PackageRoutes,
         AppKey::Operator,
         AppKey::Api,
+        AppKey::ClientOnly,
     ];
 
     /// The name of the key in `package.json`.
@@ -80,6 +83,7 @@ impl AppKey {
             AppKey::PackageRoutes => "packageRoutes",
             AppKey::Operator => "operator",
             AppKey::Api => "api",
+            AppKey::ClientOnly => "clientOnly",
         }
     }
 
@@ -175,6 +179,7 @@ mod tests {
             "packageRoutes",
             "operator",
             "api",
+            "clientOnly",
         ]
         .into();
         assert_eq!(names, expected);
