@@ -256,14 +256,14 @@ async fn the_answer_lists_each_device_with_its_result() {
     let gone = register(&rig.auth, &a, "android", "tok-a-android");
     let failed = register(&rig.auth, &a, "ios", &hex(2));
     rig.fcm.answer("tok-a-android", FcmAnswer::Error { status: 404, error_code: Some("UNREGISTERED") });
-    rig.apns.answer(&hex(2), ApnsAnswer::Status { status: 400, reason: "TopicDisallowed" });
+    rig.apns.answer(&hex(2), ApnsAnswer::Status { status: 500, reason: "InternalServerError" });
 
     let answer = guarded("the send", rig.service.send(request(users(&[&a])))).await.expect("an answer");
     assert_eq!((answer.sent, answer.failed, answer.disabled), (1, 1, 1));
     let mut expected = vec![
         entry(&sent, &a, "ios", PushResult::Sent, None, false),
         entry(&gone, &a, "android", PushResult::Gone, Some("unregistered"), true),
-        entry(&failed, &a, "ios", PushResult::Failed, Some("rejected"), false),
+        entry(&failed, &a, "ios", PushResult::Failed, Some("unavailable"), false),
     ];
     expected.sort_by(|left, right| left.id.cmp(&right.id));
     assert_eq!(answer.devices, expected);
