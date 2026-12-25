@@ -700,8 +700,16 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
                 Some(_) => return Err(invalid(&name, "a key is text")),
             };
             let delay_ms = message.get("delay").and_then(Value::as_i64).ok_or_else(|| invalid(&name, "a delay is a whole number"))?;
+            // With no `package`, the job is one of the package of the call.
+            let target = match message.get("package") {
+                None | Some(Value::Null) => package.clone(),
+                Some(Value::String(target)) => {
+                    PackageName::parse(target).map_err(|cause| invalid(&name, &format!("the package is not a name: {cause}")))?
+                }
+                Some(_) => return Err(invalid(&name, "a package is text")),
+            };
             Request::Data(TxRequest::Enqueue(NewJob {
-                package: package.as_str().to_string(),
+                package: target.as_str().to_string(),
                 name: text_of(&message, "job", &name)?.to_string(),
                 payload: text_of(&message, "payload", &name)?.to_string(),
                 key,
@@ -1578,6 +1586,13 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         }
         request => request,
     };
+    let mut cross = None;
+    if let Request::Data(TxRequest::Enqueue(job)) = &request {
+        if let Err(refusal) = check_enqueue(&outside.registrations, job) {
+            return Answer::Reply(TxReply::Failed(refusal));
+        }
+        cross = CrossEnqueue::of(&outside.package, job);
+    }
     // The writes of a job run that take a key (plan 2, Task 2B): a record write and an event outside a transaction, and
     // the begin of a transaction. Each takes its order number when its request comes, also when the writer never runs it.
     let keyed = in_transaction.is_none()
@@ -1635,7 +1650,47 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         }
         (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated, actor.as_ref()).await,
     };
+    if let Some(cross) = cross {
+        cross.log(&outside.package, &reply, &outside.origin.request_id);
+    }
     Answer::Reply(reply)
+}
+
+/// Refuses an enqueue of a job that its package does not define in this generation: a package that is not installed or has
+/// no server code defines none. The JS half knows only the jobs of the package of the call, and a request can skip it.
+pub(crate) fn check_enqueue(registrations: &crate::Registrations, job: &NewJob) -> Result<(), DbError> {
+    let defined = PackageName::parse(&job.package).is_ok_and(|package| registrations.job_of(&package, &job.name).is_some());
+    if defined {
+        return Ok(());
+    }
+    Err(error("unknown_job", format!("jobs.enqueue: the package {} defines no job named {}", job.package, job.name)))
+}
+
+/// An enqueue for another package than the one of the call, which the log names: that package runs the job with its own
+/// grants.
+pub(crate) struct CrossEnqueue {
+    target: String,
+    job: String,
+}
+
+impl CrossEnqueue {
+    pub(crate) fn of(caller: &PackageName, job: &NewJob) -> Option<CrossEnqueue> {
+        (job.package != caller.as_str()).then(|| CrossEnqueue { target: job.package.clone(), job: job.name.clone() })
+    }
+
+    /// Writes the line when `reply` has the id of the job. In a transaction the job exists only when it commits.
+    pub(crate) fn log(&self, caller: &PackageName, reply: &TxReply, request_id: &str) {
+        if let TxReply::Enqueued(job_id) = reply {
+            tracing::info!(
+                package = caller.as_str(),
+                target = %self.target,
+                job = %self.job,
+                job_id = %job_id,
+                request_id,
+                "job_enqueued_cross: a package enqueued a job of another package"
+            );
+        }
+    }
 }
 
 /// `db.auditLog(query)` outside a transaction, on a reader: full authority reads each row (`AuditReader::All`); a user
@@ -1984,27 +2039,19 @@ async fn outside_request(
         TxRequest::Enqueue(job) => {
             // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
             // that ended before the writer reached it is not stored.
-            // The JS half checks the pair (package, job) too; this check holds when a request skips it.
-            if outside.registrations.job_of(&outside.package, &job.name).is_none() {
-                Err(error(
-                    "unknown_job",
-                    format!("jobs.enqueue: the package {} defines no job named {}", outside.package.as_str(), job.name),
-                ))
-            } else {
-                let origin = outside.origin.clone();
-                let claim = AbandonOnDrop(outside.claim.clone());
-                let held = claim.0.clone();
+            let origin = outside.origin.clone();
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            #[cfg(feature = "test-support")]
+            let pool = outside.pool.clone();
+            let enqueued = blocking(move || {
                 #[cfg(feature = "test-support")]
-                let pool = outside.pool.clone();
-                let enqueued = blocking(move || {
-                    #[cfg(feature = "test-support")]
-                    pool.note_for_tests("outside:enqueue");
-                    database.enqueue_job(&origin, job, Some(held)).map(TxReply::Enqueued)
-                })
-                .await;
-                drop(claim);
-                enqueued
-            }
+                pool.note_for_tests("outside:enqueue");
+                database.enqueue_job(&origin, job, Some(held)).map(TxReply::Enqueued)
+            })
+            .await;
+            drop(claim);
+            enqueued
         }
         TxRequest::Kv(op) => {
             // A read is on a reader connection; a write is its own small write transaction, with the claim of the request,

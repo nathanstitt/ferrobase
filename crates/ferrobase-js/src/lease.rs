@@ -30,9 +30,7 @@ use ferrobase_data::{
 use serde_json::{Map, Value, json};
 
 use crate::pool::{Generation, Shared};
-#[cfg(not(feature = "test-support"))]
-use crate::primitives::error_text;
-use crate::primitives::{CallScope, hook_request, is_primitive, reply_text, secret_in_lease};
+use crate::primitives::{CallScope, CrossEnqueue, check_enqueue, error_text, hook_request, is_primitive, reply_text, secret_in_lease};
 use crate::queue::Kind;
 use crate::side::{refused_in_hook, side_kind};
 use crate::trace::{Outcome, record_end};
@@ -98,7 +96,7 @@ impl Lease {
 
     /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text. What the request may do
     /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6).
-    fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope, package: &PackageName) -> String {
+    fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope, (package, request_id): (&PackageName, &str)) -> String {
         // A hook holds a write runtime: no side request (fetch, a timer, a body stream) works in it.
         if side_kind(text).is_some() {
             return refused_in_hook();
@@ -134,8 +132,21 @@ impl Lease {
                 reason: None,
             }))
         };
+        let mut cross = None;
+        if let Ok(TxRequest::Enqueue(job)) = &request {
+            if let Err(refusal) = check_enqueue(&self.generation.registrations, job) {
+                return error_text(&refusal);
+            }
+            cross = CrossEnqueue::of(package, job);
+        }
         match request {
-            Ok(request) => reply_text(&tx.serve(request, self)),
+            Ok(request) => {
+                let reply = tx.serve(request, self);
+                if let Some(cross) = cross {
+                    cross.log(package, &reply, request_id);
+                }
+                reply_text(&reply)
+            }
             Err(answer) => answer,
         }
     }
@@ -149,12 +160,12 @@ impl Lease {
         text: &str,
         tx: &mut dyn TxServer,
         scope: &CallScope,
-        package: &PackageName,
+        of: (&PackageName, &str),
     ) -> (String, Duration, Duration) {
         let timer = self.shared.timer.clone();
         let (wall, cpu) = (timer.now(), timer.thread_cpu());
         self.charges.push(Duration::ZERO);
-        let reply = self.serve(text, tx, scope, package);
+        let reply = self.serve(text, tx, scope, of);
         let nested = self.charges.pop().unwrap_or_default();
         let total = cpu
             .and_then(|start| timer.thread_cpu().map(|end| end.saturating_sub(start)))
@@ -179,7 +190,7 @@ impl Lease {
         events: &std::sync::mpsc::Receiver<CallEvent>,
         tx: &mut dyn TxServer,
         deadline: Instant,
-        (scope, call_package): (&CallScope, &PackageName),
+        (scope, call_package, request_id): (&CallScope, &PackageName, &str),
     ) -> Waited {
         // With a held timer (`HookTimer::held`, tests only) the deadline is on the timer's clock: the engine ends the call
         // there, and the wait ends on the real clock only at the hang guard of the tests, a failure path.
@@ -204,7 +215,8 @@ impl Lease {
                     // no more of its requests is served.
                 }
                 Ok(CallEvent::Request { request, text, package, .. }) => {
-                    let (reply, charge, nested) = self.serve_charged(&text, tx, scope, package.as_ref().unwrap_or(call_package));
+                    let of = (package.as_ref().unwrap_or(call_package), request_id);
+                    let (reply, charge, nested) = self.serve_charged(&text, tx, scope, of);
                     sent = sent.saturating_add(charge).saturating_add(nested);
                     // A thread that ended disconnects the events too: the next wait sees it.
                     let _ = self.on_thread(|thread| thread.answer_with_charge(id, request, reply, charge));
@@ -378,6 +390,7 @@ impl Lease {
         let call_deadline = if held { deadline } else { self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()) };
         let id = self.shared.call_id();
         let (sender, events) = std::sync::mpsc::channel();
+        let request_id = origin.request_id.clone();
         let start = CallStart {
             id,
             parent: self.active.last().copied(),
@@ -404,7 +417,8 @@ impl Lease {
         // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
         // waiting in the engine with its runtime: the engine reads no deadline of a call that waits. So an unwind
         // cuts the call, and the lease forgets it, before the panic goes on.
-        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, (scope, &package))));
+        let waited =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, (scope, &package, &request_id))));
         self.active.pop();
         let waited = match waited {
             Ok(waited) => waited,

@@ -877,15 +877,20 @@ function utf8Over(text, limit) {
 }
 
 /**
- * `jobs.enqueue(name, payload, { delay, key })`: the id of the job (or of the waiting job with the same name and key).
- * The checks come in this order: the name (a string, else `TypeError`; a defined job, else `unknown_job`), the delay (a
- * finite number of milliseconds from 0 to 30 days, else `TypeError`), the key (a text of 1 to 255 bytes, else
- * `TypeError`), the payload (JSON, else `invalid_row`). In a transaction (a hook, `db.transaction`) the job is part of
- * it; else it is its own small write.
+ * `jobs.enqueue(name, payload, { delay, key, package })`: the id of the job (or of the waiting job with the same
+ * package, name and key). The checks come in this order: the name (a string, else `TypeError`), the package (a string,
+ * else `TypeError`), with no package a defined job (else `unknown_job`), the delay (a finite number of milliseconds from
+ * 0 to 30 days, else `TypeError`), the key (a text of 1 to 255 bytes, else `TypeError`), the payload (JSON, else
+ * `invalid_row`). Only Rust knows the jobs of the other packages, so it checks the job of a `package`. In a transaction
+ * (a hook, `db.transaction`) the job is part of it; else it is its own small write.
  */
 async function enqueue(P, name, payload, options) {
     if (typeof name !== 'string') throw typeError('jobs.enqueue', 'the name must be a string')
-    if (MapGet(P.jobNames, name) !== true) throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    const target = options?.package ?? null
+    if (target !== null && typeof target !== 'string') throw typeError('jobs.enqueue', 'the package must be a string')
+    if (target === null && MapGet(P.jobNames, name) !== true) {
+        throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    }
     if (options !== undefined && (options === null || typeof options !== 'object')) {
         throw typeError('jobs.enqueue', 'the options must be an object')
     }
@@ -913,6 +918,7 @@ async function enqueue(P, name, payload, options) {
         payload: json,
         key,
         delay: delay - (delay % 1),
+        package: target,
     }
     return (await askIn(P, message)).enqueued
 }

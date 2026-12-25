@@ -754,7 +754,20 @@ declare module 'ferrobase:server' {
     /** Jobs: `define` works only while the entry module loads; `enqueue` returns the id of the job. */
     export const jobs: {
         define<P = unknown>(name: string, run: Run<JobContext<P>>, options?: { readonly attempts?: number }): void
-        enqueue(name: string, payload: unknown, options?: { readonly delay?: number; readonly key?: string }): Promise<string>
+        enqueue(
+            name: string,
+            payload: unknown,
+            options?: {
+                readonly delay?: number
+                readonly key?: string
+                /**
+                 * `package` enqueues a job of another installed package. The job runs as a job of that package: its code,
+                 * its grants and its attempts. No declaration is needed. An unknown package or job gives `unknown_job`.
+                 * The server logs `job_enqueued_cross`.
+                 */
+                readonly package?: string
+            }
+        ): Promise<string>
     }
 
     /**
