@@ -6,12 +6,12 @@
 use crate::data_support;
 use crate::support;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, HookLimits, HookTimer, Op, Options, Origin, PackageName, Row, RowId, Schema,
-    ServerCode, SystemTimer, User, Value, WriteError, Written, test_id,
+    Authority, CollectionName, Database, Durability, HookCall, HookDeadline, HookLimits, HookOutcome, HookSession, HookTable, HookTimer,
+    Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, SystemTimer, TxServer, User, Value, WriteError, Written, test_id,
 };
 use ferrobase_js::{Pool, PoolSettings};
 use support::{CALL_MEMORY, HANG_GUARD, alice, bundle};
@@ -382,6 +382,73 @@ fn a_before_hook_passes_a_rename_and_a_create_of_9000_small_actions_at_20_ms() {
     server.db.with_writer(move |conn| conn.execute("UPDATE notes_notes SET actions = ?1 WHERE id = ?2", [seeded, id])).unwrap().unwrap();
     server.rename("n2", "renamed").unwrap();
     assert_eq!(action_count(&server, "n2"), 9000);
+}
+
+/// A session that adds up the CPU time of its hook calls.
+struct Counted {
+    session: Box<dyn HookSession>,
+    cpu: Arc<Mutex<Duration>>,
+}
+
+impl HookSession for Counted {
+    fn table(&self) -> &HookTable {
+        self.session.table()
+    }
+
+    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome {
+        let outcome = self.session.call(call, tx, deadline);
+        *self.cpu.lock().unwrap() += outcome.cpu;
+        outcome
+    }
+
+    fn generation(&self) -> Option<u64> {
+        self.session.generation()
+    }
+}
+
+/// The peak resident size of the process (`VmHWM`), where the system gives it (Linux).
+fn peak_resident() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find(|line| line.starts_with("VmHWM:")).map_or_else(String::new, str::to_string)
+}
+
+/// Measures only, with no time bar (ruling R38): the CPU time of an empty `before` hook, the wall time of an empty
+/// `after` hook and the peak resident size, for a save of a record with a 128 KiB definition of 16,000 small parts. Run
+/// it alone with `--nocapture` for the numbers.
+#[tokio::test]
+async fn a_save_of_16000_small_parts_with_empty_hooks_is_measured() {
+    const SAVES: u32 = 5;
+    let server = server(
+        "hooks.before('notes/notes', 'create', () => {})
+hooks.after('notes/notes', 'create', () => {})
+",
+        HookLimits { record: Duration::from_secs(4), ..HookLimits::default() },
+    );
+    let parts = format!("[{}]", vec![r#"{"a":1}"#; 16_000].join(","));
+    let cpu = Arc::new(Mutex::new(Duration::ZERO));
+    let mut after = Duration::ZERO;
+    let start = peak_resident();
+    for save in 0..SAVES {
+        let row: Row = [
+            ("id".to_string(), text(&test_id(&format!("n{save}")))),
+            ("title".to_string(), Value::Null),
+            ("data".to_string(), json(&parts)),
+            ("actions".to_string(), Value::Null),
+            ("count".to_string(), Value::Null),
+        ]
+        .into();
+        let ops = vec![Op::Insert { collection: notes(), row }];
+        let session = server.pool.session(&ops).unwrap().expect("a session for the before hook");
+        let session: Box<dyn HookSession> = Box::new(Counted { session, cpu: cpu.clone() });
+        let origin = Origin::client("hook-json-text-test".to_string(), alice());
+        server.db.write_keyed_with(&Authority::User(alice()), origin, None, ops, Some(session)).unwrap();
+        let written = Instant::now();
+        tokio::time::timeout(HANG_GUARD, server.pool.settled()).await.expect("the after runs settle in HANG_GUARD");
+        after += written.elapsed();
+    }
+    let before = *cpu.lock().unwrap() / SAVES;
+    eprintln!("16000 parts: before hook CPU {before:?}, after run wall {:?}, {start} -> {}", after / SAVES, peak_resident());
+    assert_eq!(server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len(), SAVES as usize);
 }
 
 #[test]
