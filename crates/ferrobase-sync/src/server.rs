@@ -87,7 +87,7 @@ use crate::{
     expand::{changed_links, expanded, split},
     keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, check_lists, field_name_ok, parse_values},
     limits::{AllowedOrigin, HubConfig, Limits, MAX_CHANNEL_KEY_BYTES, TokenBucket},
-    matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
+    matching::{change_id, changed_ids, diff, event_for, event_with, expire_derived, fingerprint, id_of},
     protocol::{
         ClientMessage, ClientPlatform, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION,
         PROTOCOL_VERSION, ReadyAuth, ReadyUser, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol,
@@ -1402,6 +1402,12 @@ impl Hub {
         assert!(self.database.set(database.clone()).is_ok(), "a hub takes one database");
         self.rooms.attach_database(database);
         self.set_generation(schema_version, String::new());
+    }
+
+    /// Runs the start-up text pass (ruling 63): each document whose derived text is behind its appends is written. The
+    /// pass writes rows, so call it after `attach`, and after the server code of the database can run those writes.
+    pub fn write_stale_texts(&self) {
+        self.rooms.write_stale_texts();
     }
 
     /// The schema version that `ready` reports now, or `None` before `attach`.
@@ -4881,6 +4887,7 @@ impl Connection {
                     }
                     let Tracking::Queried { sent, held } = &mut subscription.tracking else { continue };
                     if let Some(requery) = requery {
+                        expire_derived(definition, &subscription.collection, commit, sent);
                         let query = Query {
                             database: &database,
                             user,

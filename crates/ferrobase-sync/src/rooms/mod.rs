@@ -24,7 +24,10 @@ mod writer;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak, atomic::AtomicU64},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -244,6 +247,8 @@ pub struct Rooms {
     text_timers: Mutex<text::TextTimers>,
     /// The documents whose text the writer writes (spec 17).
     texts: Mutex<Vec<DocumentId>>,
+    /// Set by `write_stale_texts`; the writer takes it and queues the documents with an old text.
+    stale_texts: AtomicBool,
     /// Wakes the writer.
     wake: Arc<Notify>,
     /// Set once the writer task and the recheck task run.
@@ -305,6 +310,7 @@ impl Rooms {
             parks: Mutex::new(Vec::new()),
             text_timers: Mutex::default(),
             texts: Mutex::new(Vec::new()),
+            stale_texts: AtomicBool::new(false),
             wake: Arc::new(Notify::new()),
             writer: OnceLock::new(),
             rechecks: Mutex::new(std::collections::VecDeque::new()),
@@ -326,14 +332,28 @@ impl Rooms {
 
     /// The database of the rooms; set once, by `Hub::attach`.
     pub(crate) fn attach_database(&self, database: Arc<Database>) {
-        let texts = !text::text_fields(&database.schema()).is_empty();
         // The hub takes one database and asserts it; a second call cannot come.
         let _ = self.database.set(database);
-        // Ruling 63: the writer starts with the server when a document can hold an old text. With no runtime here, it
-        // starts at the first open, and reads the old texts then.
-        if texts && tokio::runtime::Handle::try_current().is_ok() {
+    }
+
+    /// Asks the writer for the start-up text pass (ruling 63). Only this call makes the pass run: the writer can run
+    /// before it, for a store notice.
+    pub(crate) fn write_stale_texts(&self) {
+        // With no derived text in the schema, the pass has nothing to read, and the writer waits for its first use.
+        if self.database().is_ok_and(|database| text::text_fields(&database.schema()).is_empty()) {
+            return;
+        }
+        self.stale_texts.store(true, Ordering::Release);
+        // With no runtime here, the writer starts at the first open and runs the pass then.
+        if tokio::runtime::Handle::try_current().is_ok() {
             self.start_writer();
         }
+        self.wake.notify_one();
+    }
+
+    /// True once after each `write_stale_texts`.
+    pub(crate) fn take_stale_texts_wanted(&self) -> bool {
+        self.stale_texts.swap(false, Ordering::AcqRel)
     }
 
     /// The clock of the park time, of the batch windows and of the transfer times; set by `Hub::attach_clock`.

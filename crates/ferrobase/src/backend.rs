@@ -1029,6 +1029,8 @@ pub(crate) fn finish_backend(
         // The seat check of a write with no session of its own (an auth path, a seed): this pool, held weakly. `serve`
         // replaces it with its live code.
         crate::seat_code::attach_pool(&database, &pool);
+        // The start-up text pass writes rows, so it comes after `pool.attach`, the audit entries and the seat check.
+        hub.write_stale_texts();
         // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
         let credentials = AuthCredentials::new(PASSWORD_KEY);
         let hello = auth.settings.public_url.host_str().unwrap_or("localhost");

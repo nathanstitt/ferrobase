@@ -321,6 +321,27 @@ async fn a_start_of_the_server_writes_a_stale_text() {
     assert_eq!((body_text(&server, "d1"), text_seq(&server, "d1")), (text("quokka"), 1));
 }
 
+/// The start-up pass runs at `Hub::write_stale_texts` and not at the attach: the backend calls it after its pool has the
+/// database. The appends to `d2` go through the writer of the second hub, so a pass that was due has run when they end.
+#[tokio::test]
+async fn the_start_up_pass_waits_for_its_call() {
+    let (server, _clock) = serve(YjsLimits::default()).await;
+    insert(&server, "d2");
+    // The pass of the first hub ends before `d1` has an old text.
+    settle(&server).await;
+    append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    let second = server.serve_again(ferrobase_sync::test_support::TEST_SCHEMA_VERSION).await;
+    for client in [92, 93] {
+        append(&second, "d2", text_update(client, "t", "probe")).await;
+    }
+    assert_eq!((body_text(&server, "d1"), text_seq(&server, "d1")), (None, 0));
+    second.hub.write_stale_texts();
+    for client in [94, 95] {
+        append(&second, "d2", text_update(client, "t", "probe")).await;
+    }
+    assert_eq!((body_text(&server, "d1"), text_seq(&server, "d1")), (text("quokka"), 1));
+}
+
 /// Writes the pass of `d1` after a busy answer: a new timer runs, and it writes.
 async fn written_after_a_retry(server: &TestServer, clock: &TestClock) {
     passes(server, 1).await;

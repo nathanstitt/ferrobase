@@ -777,6 +777,11 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("yjs::store::Database::yjs_mark_notified", Bound::Unruled("writes the notify mark of `_yjs_documents` only: no row of a collection")),
     ("yjs::store::Database::yjs_mark_text", Bound::Unruled("writes the text mark of `_yjs_documents` only: no row of a collection")),
     ("yjs::store::Database::yjs_pending_triggers", Bound::Unruled("reads `_yjs_documents` only: the marks of the after-append trigger")),
+    ("yjs::store::Database::yjs_text_state", Bound::Unruled("reads one `_yjs_documents` row only, for the text write of the server")),
+    (
+        "yjs::store::Database::yjs_stale_texts",
+        Bound::Unruled("reads document ids of `_yjs_documents` only, for the start-up text pass of the server: no row of a collection"),
+    ),
     ("yjs::store::Database::mark_yjs_append_fault", Bound::NoRows),
     (
         "yjs::make_documents",

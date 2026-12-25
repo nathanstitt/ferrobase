@@ -852,8 +852,11 @@ async fn a_role_change_during_a_chunked_reply_comes_after_the_last_chunk() {
     pad.mark(&server).await;
     assert!(before_mark(&mut bob).await.is_empty(), "the role waits for the end of the reply");
     rest_of_reply(&mut bob, &document, reply).await;
+    // The pad's update can pass the last `chunk_ack` on its way: the probe proves that the server has handled it.
+    let mut frames = settle(&mut bob, &document).await;
     pad.mark(&server).await;
-    assert_role(&before_mark(&mut bob).await, &document, false);
+    frames.extend(before_mark(&mut bob).await);
+    assert_role(&frames, &document, false);
 }
 
 /// I2: an update that the room sent before a `close` of the client, and that the connection reads after it, is dropped.

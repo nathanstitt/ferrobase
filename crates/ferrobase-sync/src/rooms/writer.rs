@@ -154,9 +154,6 @@ impl Drop for WriterEnd {
 /// The writer task: a round at each wake, until the rooms go.
 pub(crate) async fn run(rooms: Weak<Rooms>, wake: Arc<Notify>) {
     let _end = WriterEnd(rooms.clone());
-    if let Some(held) = rooms.upgrade() {
-        held.queue_stale_texts().await;
-    }
     loop {
         let Some(held) = rooms.upgrade() else { return };
         // The round takes the rooms and gives them back at its end: the wait below holds them only weakly.
@@ -171,6 +168,10 @@ impl Rooms {
     /// One round of the writer: the store notices first, then the park checkpoints, then one append call. False when
     /// there was nothing to do.
     async fn writer_round(self: Arc<Self>) -> bool {
+        // The documents that it queues are in the `texts` of this round.
+        if self.take_stale_texts_wanted() {
+            self.queue_stale_texts().await;
+        }
         let notices = self.take_notices();
         let parks = self.take_parks();
         let texts = self.take_texts();

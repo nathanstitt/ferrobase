@@ -1827,6 +1827,7 @@ async fn start_with_options(
     hub.attach(database.clone(), schema_version.to_string());
     // The hub's channels read the clock of the writer: a `TestClock` drives the `at` of `chmsg` and the publish buckets.
     hub.attach_clock(clock.clone());
+    hub.write_stale_texts();
     let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
     let reopen = Some(Reopen { parts: parts.to_vec(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
@@ -1894,6 +1895,7 @@ impl TestServer {
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
         }
+        hub.write_stale_texts();
         // The same authenticator, so that the refusals and ends that the test set stay; it reads the new database.
         self.authenticator.set_database(&database);
         hub.attach_authenticator(self.authenticator.clone(), Arc::new(crate::time::SystemTimer));
@@ -1996,6 +1998,7 @@ impl TestServer {
         hub.attach(database.clone(), schema_version.to_string());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
+        hub.write_stale_texts();
         reopen.code = Some(pool.clone());
         let authenticator = authenticate(&hub, &database);
         let (port, serve, current) = listen(&hub).await;
@@ -2030,6 +2033,7 @@ impl TestServer {
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
         }
+        hub.write_stale_texts();
         let authenticator = authenticate(&hub, &database);
         let (port, serve, current) = listen(&hub).await;
         TestServer { port, hub, database, authenticator, serve, current, reopen: Some(reopen), _dir: dir }

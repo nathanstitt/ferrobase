@@ -158,6 +158,24 @@ pub fn changed_ids(commit: &Commit, collection: &CollectionName) -> Vec<RowId> {
     commit.changes.iter().filter(|change| &change.collection == collection).map(change_id).collect()
 }
 
+/// Changes the held fingerprint of each row of `collection` (with the address `name`) whose `derived` field `commit`
+/// changed, so that the next `diff` that reads the row sends it as an `update`: with a field read rule the fingerprint
+/// has no `_version`, and no projected row holds a derived field (spec 17).
+pub(crate) fn expire_derived(collection: &Collection, name: &CollectionName, commit: &Commit, sent: &mut BTreeMap<RowId, u64>) {
+    let changed: BTreeSet<RowId> = commit
+        .changes
+        .iter()
+        .filter(|change| &change.collection == name)
+        .filter(|change| change.new.as_ref().is_some_and(|new| derived_changed(collection, change.old.row(), new)))
+        .map(change_id)
+        .collect();
+    for id in changed {
+        if let Some(print) = sent.get_mut(&id) {
+            *print = !*print;
+        }
+    }
+}
+
 /// The numbers of frames that one `diff` made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiffCounts {
