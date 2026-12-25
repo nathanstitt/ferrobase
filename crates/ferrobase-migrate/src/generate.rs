@@ -784,7 +784,7 @@ fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
         (FieldType::Int, Value::Int(int)) if (-MAX_INT..=MAX_INT).contains(int) => Ok(value.clone()),
         (FieldType::Date, Value::Int(ms)) if (-MAX_DATE..=MAX_DATE).contains(ms) => Ok(value.clone()),
         (FieldType::Real, Value::Int(int)) => int.to_string().parse::<f64>().map(Value::Real).map_err(|_| wrong()),
-        (FieldType::Json, _) => serde_json::from_str(&shown).map(Value::Json).map_err(|_| wrong()),
+        (FieldType::Json, _) => ferrobase_json::from_str(&shown).map(Value::Json).map_err(|_| wrong()),
         _ => Err(wrong()),
     }
 }

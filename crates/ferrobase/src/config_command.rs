@@ -196,7 +196,7 @@ async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow
     let operator = ferrobase_log::spawn_blocking(move || crate::operation::record::operator_rows_unchanged(&data)).await??;
     for row in operator.iter().filter(|row| !added.contains(&row.name)) {
         let manifest: ferrobase_packages::manifest::CompiledManifest =
-            anyhow::Context::with_context(serde_json::from_str(&row.manifest), || {
+            anyhow::Context::with_context(ferrobase_json::from_str(&row.manifest), || {
                 format!("the stored manifest of the package {} does not read", row.name)
             })?;
         let settings = manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
@@ -601,6 +601,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "routes.calls" => derived(json!(code.route_calls)),
         "routes.waitMs" => plain(millis(code.route_wait)),
         "routes.bodyLimitMb" => plain(json!(code.route_body_limit_mb)),
+        "writes.maxChangeBytes" => plain(json!(code.max_change_bytes)),
         "routes.streamLimitMb" => plain(json!(code.route_stream_limit_mb)),
         "routes.streamLimitMs" => plain(millis(code.route_stream_limit)),
         "fetch.allowCidr" => plain(json!(code.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>())),
@@ -631,6 +632,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         })),
         "mail.from" => plain(json!(mail.from)),
         "mail.replyTo" => plain(json!(mail.reply_to)),
+        "mail.maxRecipients" => plain(json!(mail.max_recipients)),
+        "mail.maxAttachments" => plain(json!(mail.max_attachments)),
+        "mail.maxAttachmentBytes" => plain(json!(mail.max_attachment_bytes)),
+        "mail.maxMessageBytes" => plain(json!(mail.max_message_bytes)),
         "mail.smtp.host" => plain(json!(mail.host)),
         "mail.smtp.port" => derived(json!(mail.port)),
         "mail.smtp.security" => plain(json!(match mail.security {
@@ -645,6 +650,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
         "mail.smtp.pool" => plain(json!(mail.pool)),
         "mail.sendsPerMinute" => plain(json!(mail.sends_per_minute)),
+        // Half of `mail.sendsPerMinute`, at least 1 (final fix M2).
+        "mail.packageSendsPerMinute" => derived(json!(mail.package_limit())),
         "push.transport" => plain(json!(match push.transport {
             PushTransport::Capture => "capture",
             PushTransport::Send => "send",

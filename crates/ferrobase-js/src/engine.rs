@@ -759,10 +759,10 @@ impl Unit {
 /// before the runtime. In both cases the count cannot tell a leftover value, so the engine itself must leave none.
 ///
 /// The invariant: the engine leaves no Rust-held JS value in a runtime at its drop. Each one is in the `State` of the
-/// runtime (the open requests, the promise of each call, the entry function, the getters of `DataView`), and step 1
-/// removes each of them; no frame of the engine holds one across an end of a call (`Action` and `Ran` hold none). A
-/// value that is left beside a pending or a failed job is not seen, and the drop aborts the process
-/// (`tests/engine_kept.rs` pins it with `__test.leak()`).
+/// runtime (the open requests, the promise of each call, the entry function, the getters of `DataView`, the saved
+/// `Object.getOwnPropertyDescriptor`), and step 1 removes each of them; no frame of the engine holds one across an end
+/// of a call (`Action` and `Ran` hold none). A value that is left beside a pending or a failed job is not seen, and the
+/// drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
     let Unit { runtime, context, state, ends: _, job_failed, memory: _, places } = unit;
     state.clear_values();

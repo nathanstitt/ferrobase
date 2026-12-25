@@ -19,7 +19,7 @@ use ferrobase::mail_service::{AuthCredentials, MailService};
 use ferrobase::mail_settings::{MailSettings, MailTransport};
 use ferrobase_auth::mail::{AUTH_TEMPLATES, Mail, MailKind, Mailer};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
-use ferrobase_mail::sink::{SinkOptions, SmtpSink};
+use ferrobase_mail::sink::{RcptRefusal, SinkOptions, SmtpSink};
 use ferrobase_mail::smtp::Security;
 use ferrobase_mail::templates::Templates;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -202,15 +202,7 @@ async fn a_refusal_is_one_warning_and_mail_failed() {
 
 /// A mail of auth to `to`, as `Auth` makes it.
 fn mail(to: &str) -> Mail {
-    Mail {
-        to: to.to_owned(),
-        kind: MailKind::PasswordChanged,
-        subject: "Hello".to_owned(),
-        text: "Hello".to_owned(),
-        html: None,
-        link: None,
-        reply_to: None,
-    }
+    Mail::auth(to.to_owned(), MailKind::PasswordChanged, "Hello".to_owned(), "Hello".to_owned(), None, None)
 }
 
 /// Sends `mail` through `mailer` on a thread of its own (as a worker of the mail queue does), and waits for the answer
@@ -260,18 +252,14 @@ async fn a_secret_change_reaches_the_next_send() {
 /// with `invalid_request` and adds no line.
 #[test]
 fn a_route_sends_a_mail() {
-    let app = example_copy();
-    let routes = "import { mail, routes } from 'ferrobase:server'\n\
+    let app = app_with_routes(
+        "import { mail, routes } from 'ferrobase:server'\n\
         routes.post('/mail/send', async () => Response.json({ sent: await mail.send({ to: 'ann@b.example', subject: 'Hi', text: 'Hello' }) }), { public: true })\n\
         routes.post('/mail/reset', async () => {\n\
             try { await mail.send({ to: 'ann@b.example', template: 'reset', data: { link: 'https://evil.example/x' } }); return Response.json({ sent: true }) }\n\
             catch (error) { return Response.json({ code: error.code }) }\n\
-        }, { public: true })\n";
-    std::fs::write(app.path().join("packages/notes/server/mail_route.ts"), routes).unwrap();
-    let index = app.path().join("packages/notes/server/index.ts");
-    let mut text = std::fs::read_to_string(&index).unwrap();
-    text.push_str("\nimport './mail_route'\n");
-    std::fs::write(index, text).unwrap();
+        }, { public: true })\n",
+    );
     let data = ferrobase_testlog::private_tempdir();
     let server = start_command(&mut serve_command(app.path(), data.path()));
 
@@ -280,11 +268,102 @@ fn a_route_sends_a_mail() {
     let capture = data.path().join("captured-mail.jsonl");
     assert_eq!(std::fs::read_to_string(&capture).unwrap(), "", "the refused mail left no line");
     let (status, body) = key_routes::call_json("POST", &format!("{}/api/notes/mail/send", server.url));
-    assert_eq!((status, &body), (200, &serde_json::json!({ "sent": { "transport": "capture", "code": null } })));
+    let sent = serde_json::json!({ "sent": { "transport": "capture", "code": null, "recipients": 1, "refused": [] } });
+    assert_eq!((status, &body), (200, &sent));
     let text = std::fs::read_to_string(&capture).unwrap();
     let lines: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(lines.len(), 1, "{text}");
     assert_eq!(lines[0]["kind"], "app");
     assert_eq!(lines[0]["to"], "ann@b.example");
     drop(server);
+}
+
+/// A copy of the example app whose package `notes` has the route file `routes` (imported from its server index).
+fn app_with_routes(routes: &str) -> tempfile::TempDir {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server/mail_route.ts"), routes).unwrap();
+    let index = app.path().join("packages/notes/server/index.ts");
+    let mut text = std::fs::read_to_string(&index).unwrap();
+    text.push_str("\nimport './mail_route'\n");
+    std::fs::write(index, text).unwrap();
+    app
+}
+
+/// `serve` of `app` on `data` with the SMTP transport to the plain sink on `port`, its stderr read on a thread.
+fn serve_over_smtp(app: &Path, data: &Path, port: u16) -> (Server, std::thread::JoinHandle<String>) {
+    let mut command = serve_command(app, data);
+    command
+        .env("FERROBASE_MAIL_TRANSPORT", "smtp")
+        .env("FERROBASE_MAIL_FROM", "Acme <noreply@a.example>")
+        .env("FERROBASE_MAIL_SMTP_HOST", "127.0.0.1")
+        .env("FERROBASE_MAIL_SMTP_PORT", port.to_string())
+        .env("FERROBASE_MAIL_SMTP_SECURITY", "none");
+    start_with_stderr(&mut command)
+}
+
+/// A POST to `url` on a blocking thread, so the runtime of the sink goes on.
+async fn post_json(url: String) -> (u16, serde_json::Value) {
+    guarded("the route", ferrobase_log::spawn_blocking(move || key_routes::call_json("POST", &url))).await.unwrap()
+}
+
+/// R8, C21, end to end: a route gets the refused addresses of a partial refusal, and `mail_refused` when every recipient
+/// is refused. The reply text of the server is in the log of `serve` with each address replaced, and never in an
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_gets_the_refused_addresses() {
+    let refusals = vec![
+        RcptRefusal { address: "r550@b.example".to_owned(), code: 550, text: "5.1.1 <r550@b.example> marker-reply-550".to_owned() },
+        RcptRefusal { address: "r450@b.example".to_owned(), code: 450, text: "4.2.0 r450@b.example: marker-reply-450".to_owned() },
+    ];
+    let sink = SmtpSink::start(SinkOptions { refuse_rcpt_to: refusals, ..SinkOptions::default() }).await.unwrap();
+    let app = app_with_routes(
+        "import { mail, routes } from 'ferrobase:server'\n\
+        routes.post('/mail/partial', async () => Response.json({ sent: await mail.send({ to: ['r550@b.example', 'ok@b.example'], cc: 'r450@b.example', subject: 'Hi', text: 'Hello' }) }), { public: true })\n\
+        routes.post('/mail/refused', async () => {\n\
+            try { await mail.send({ to: 'r550@b.example', subject: 'Hi', text: 'Hello' }); return Response.json({ sent: true }) }\n\
+            catch (error) { return Response.json({ code: error.code, message: error.message }) }\n\
+        }, { public: true })\n",
+    );
+    let data = ferrobase_testlog::private_tempdir();
+    let (server, stderr) = serve_over_smtp(app.path(), data.path(), sink.port());
+
+    let (status, body) = post_json(format!("{}/api/notes/mail/partial", server.url)).await;
+    let sent = serde_json::json!({ "sent": { "transport": "smtp", "code": 250, "recipients": 3, "refused": ["r550@b.example", "r450@b.example"] } });
+    assert_eq!((status, &body), (200, &sent));
+    assert!(!body.to_string().contains("marker-reply"), "{body}");
+    let (status, body) = post_json(format!("{}/api/notes/mail/refused", server.url)).await;
+    assert_eq!((status, &body["code"]), (200, &serde_json::json!("mail_refused")), "{body}");
+    assert!(!body.to_string().contains("marker-reply"), "{body}");
+
+    let log = stopped_stderr(server, stderr);
+    for wanted in ["marker-reply-550", "marker-reply-450", "<address>"] {
+        assert!(log.contains(wanted), "{wanted} is not in the log of serve: {log}");
+    }
+    for address in ["r550@b.example", "r450@b.example", "ok@b.example"] {
+        assert!(!log.contains(address), "{address} is in the log of serve: {log}");
+    }
+}
+
+/// R12, end to end: a route sees `mail_deferred` for a 451 to `MAIL` (the mail was certainly not sent) and `mail_failed`
+/// when the connection closes after the dot (the outcome is unknown).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_sees_mail_deferred_and_mail_failed() {
+    let routes = "import { mail, routes } from 'ferrobase:server'\n\
+        routes.post('/mail/code', async () => {\n\
+            try { await mail.send({ to: 'ann@b.example', subject: 'Hi', text: 'Hello' }); return Response.json({ code: null }) }\n\
+            catch (error) { return Response.json({ code: error.code }) }\n\
+        }, { public: true })\n";
+    let app = app_with_routes(routes);
+    let cases = [
+        (SinkOptions { refuse_mail: Some(451), ..SinkOptions::default() }, "mail_deferred"),
+        (SinkOptions { close_after_dot: true, ..SinkOptions::default() }, "mail_failed"),
+    ];
+    for (options, code) in cases {
+        let sink = SmtpSink::start(options).await.unwrap();
+        let data = ferrobase_testlog::private_tempdir();
+        let (server, stderr) = serve_over_smtp(app.path(), data.path(), sink.port());
+        let (status, body) = post_json(format!("{}/api/notes/mail/code", server.url)).await;
+        assert_eq!((status, &body), (200, &serde_json::json!({ "code": code })));
+        stopped_stderr(server, stderr);
+    }
 }

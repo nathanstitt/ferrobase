@@ -117,7 +117,7 @@ impl LinkCatalog {
     ///
     /// A text that says what is wrong, when the text is not a catalog.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let value: serde_json::Value = ferrobase_json::from_str(text).map_err(|error| error.to_string())?;
         let groups = value.get("groups").and_then(serde_json::Value::as_object).ok_or("it has no object `groups`")?;
         let mut keys: HashMap<String, Vec<String>> = HashMap::new();
         let mut names: HashMap<String, Vec<String>> = HashMap::new();
@@ -231,7 +231,7 @@ impl SdkManifest {
     ///
     /// A text that says what is wrong, when the text is not an SDK manifest.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let value: serde_json::Value = ferrobase_json::from_str(text).map_err(|error| error.to_string())?;
         let generation = value.get("generation").and_then(serde_json::Value::as_str).ok_or("it has no text `generation`")?;
         let frameworks = texts(Some(value.get("frameworks").ok_or("it has no list `frameworks`")?), "frameworks", "the manifest")?;
         Ok(SdkManifest { generation: generation.to_string(), frameworks: frameworks.into_iter().collect() })
@@ -336,7 +336,7 @@ impl LinkedSet {
         if value.as_str() == Some("all") {
             return Ok(LinkedSet::All);
         }
-        let set: IosLinkSet = serde_json::from_value(value.clone()).map_err(|error| BuildError::IosLinkSetInvalid {
+        let set: IosLinkSet = ferrobase_json::from_value(value.clone()).map_err(|error| BuildError::IosLinkSetInvalid {
             file: "the link-set record".into(),
             reason: format!("is not \"all\" or {{\"groups\": [...], \"frameworks\": [...]}}: {error}"),
         })?;
@@ -383,7 +383,7 @@ pub(crate) fn binary_link_set(app: &Path, catalog: &LinkCatalog) -> Result<IosLi
     }
     let invalid = |reason: String| BuildError::IosLinkSetInvalid { file: LINK_SET_FILE.into(), reason };
     let text = std::fs::read_to_string(&path).map_err(|error| invalid(format!("cannot be read: {error}")))?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| invalid(format!("is not valid JSON: {error}")))?;
+    let value: serde_json::Value = ferrobase_json::from_str(&text).map_err(|error| invalid(format!("is not valid JSON: {error}")))?;
     let form = "(`one prebuild --platform ios` writes {\"groups\": [...], \"frameworks\": [...]})";
     let groups = value.get("groups").ok_or_else(|| invalid(format!("has no list `groups` {form}")))?;
     let groups = texts(Some(groups), "groups", "the file").map_err(|reason| invalid(format!("{reason} {form}")))?;

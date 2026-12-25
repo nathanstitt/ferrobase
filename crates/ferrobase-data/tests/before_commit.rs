@@ -188,7 +188,11 @@ fn done() -> Script {
 fn sets_total(total: i64) -> Script {
     script(move |_, tx, session, _| {
         let reply = tx.serve(
-            TxRequest::Write { authority: Authority::Full, ops: vec![set("entries", "e1", &[("total", Value::Int(total))])] },
+            TxRequest::Write {
+                records: true,
+                authority: Authority::Full,
+                ops: vec![set("entries", "e1", &[("total", Value::Int(total))])],
+            },
             session,
         );
         assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
@@ -262,7 +266,7 @@ fn committed(reply: TxReply) -> u64 {
 }
 
 fn full_write(ops: Vec<Op>) -> TxRequest {
-    TxRequest::Write { authority: Authority::Full, ops }
+    TxRequest::Write { records: true, authority: Authority::Full, ops }
 }
 
 /// The events of the request `request_id` whose field `event` is `name`.
@@ -815,6 +819,7 @@ fn a_transaction_with_no_record_change_runs_no_before_commit_hook() {
         order: Vec::new(),
         limit: None,
         expand: None,
+        shape: ferrobase_data::ReadShape::default(),
     };
     assert!(matches!(tx.request(find), TxReply::Records(_)));
     assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), start.seq);
@@ -999,6 +1004,7 @@ fn a_storage_error_in_a_before_commit_hook_is_fatal() {
                 order: Vec::new(),
                 limit: None,
                 expand: None,
+                shape: ferrobase_data::ReadShape::default(),
             };
             let _ignored = tx.serve(find, session);
             Ok(HookReply::Done)

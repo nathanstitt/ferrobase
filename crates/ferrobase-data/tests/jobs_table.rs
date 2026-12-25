@@ -246,7 +246,8 @@ fn a_transaction_whose_hook_enqueues_wakes_the_job_runner_at_its_commit() {
     let (session, seen) = enqueue_on_create();
     let tx = crate::scripted::full_transaction(&fx.db, origin("tx"), session).unwrap();
     let row: Row = [("id".to_string(), Value::Text(test_id("n1"))), ("title".to_string(), Value::Text("t".into()))].into();
-    let written = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![Op::Insert { collection: notes(), row }] });
+    let written =
+        tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![Op::Insert { collection: notes(), row }], records: true });
     assert!(matches!(written, TxReply::Written(_)), "{written:?}");
     assert_eq!(seen.count(), 1);
     assert!(!wake.has_changed().unwrap(), "the write in the transaction woke the runner before its commit");

@@ -1,4 +1,5 @@
 //! The native bundle of the generated proof app, for iOS and Android, built in process.
+use crate::flow_package::TYPED_INDEX;
 use crate::generate_app;
 
 use std::path::{Path, PathBuf};
@@ -269,23 +270,73 @@ async fn native_bundle_is_the_same_twice_and_in_another_directory() {
     }
 }
 
+/// Metro's Babel strips Flow types from every file of `node_modules`, with or without a `@flow` comment, so the build
+/// does too. This reverses the 5b rule (docs/plans/2026-12-05-build-5b-native-bundles.md:40) that such a file fails
+/// with its name: real packages (`react-native-blob-util` 0.25.1) ship Flow with no comment and build with Metro.
 #[tokio::test]
-async fn flow_file_outside_react_native_without_flow_comment_fails_with_its_name() {
+async fn flow_file_outside_react_native_without_flow_comment_builds() {
     let (_work, app) = app();
     add_package(
         &app,
         "typed",
         &[
             ("package.json", "{\"name\": \"typed\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
-            ("index.js", "export const a: number = 1\n"),
+            ("index.js", TYPED_INDEX),
+            ("t.js", "export type T = string\n"),
         ],
     );
-    std::fs::write(app.join("app/typed.tsx"), "import { a } from 'typed'\n\nexport default function Typed() { return String(a) }\n")
+    std::fs::write(
+        app.join("app/typed.tsx"),
+        "import { addCode, MARKER_TYPED } from 'typed'\n\nexport default function Typed() { return String(addCode(MARKER_TYPED, new Error())) }\n",
+    )
+    .unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await;
+        let code = code.unwrap_or_else(|error| panic!("{platform}: {error:?}"));
+        assert!(code.contains("MARKER_TYPED"), "{platform}");
+        assert!(code.contains("function addCode(code, error)"), "{platform}");
+    }
+}
+
+/// A script of `node_modules` that is neither JavaScript nor Flow fails the build with its name.
+#[tokio::test]
+async fn a_broken_script_in_node_modules_still_fails_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "broken",
+        &[("package.json", "{\"name\": \"broken\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"), ("index.js", "export const a = ;\n")],
+    );
+    std::fs::write(app.join("app/broken.tsx"), "import { a } from 'broken'\n\nexport default function Broken() { return String(a) }\n")
         .unwrap();
     let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
     let text = error.to_string();
-    assert!(text.contains("node_modules/typed/index.js"), "{text}");
+    assert!(text.contains("node_modules/broken/index.js"), "{text}");
     assert_eq!(error.code(), "native_build_failed", "{error:?}");
+}
+
+/// Type arguments of a `new` in a Flow file with no `@flow` comment: Metro's Babel refuses the file, SWC's strip gives a
+/// call, so the build fails with the file's name.
+#[tokio::test]
+async fn a_flow_package_with_type_arguments_fails_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "typed-args",
+        &[
+            ("package.json", "{\"name\": \"typed-args\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export const n: number = 1\nexport const m = new Map<string, number>()\n"),
+        ],
+    );
+    std::fs::write(
+        app.join("app/typed.tsx"),
+        "import { n, m } from 'typed-args'\n\nexport default function Typed() { return String(n) + String(m) }\n",
+    )
+    .unwrap();
+    let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
+    let text = error.to_string();
+    assert_eq!(error.code(), "native_transform", "{error:?}");
+    assert!(text.contains("node_modules/typed-args/index.js"), "{text}");
 }
 
 #[tokio::test]
@@ -416,6 +467,33 @@ async fn a_package_worklet_on_a_gesture_chain_gets_the_pass() {
     let pan = code.find("MARKER_PAN").and_then(|at| code.get(at.saturating_sub(400)..(at + 400).min(code.len()))).unwrap_or("");
     assert_eq!(code.matches("__workletHash").count(), without.matches("__workletHash").count() + 1, "{pan}");
     assert_eq!(factories(&code, "gesturelib_indexJs"), ["gesturelib_indexJs1Factory"], "{pan}");
+}
+
+/// R7: a package file with Flow types, a worklet and no `@flow` comment gets the Flow strip, then the worklets pass.
+#[tokio::test]
+async fn a_flow_package_with_worklets_gets_the_strip_then_the_worklets_pass() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    add_package(
+        &app,
+        "flow-worklets",
+        &[
+            ("package.json", "{\"name\": \"flow-worklets\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export function pkgWorklet(x: number) {\n  'worklet';\n  return 'MARKER_PKG_WORKLET' + x;\n}\n"),
+        ],
+    );
+    let without = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    std::fs::write(
+        app.join("app/flowworklet.tsx"),
+        "import { pkgWorklet } from 'flow-worklets'\n\nexport default function FlowWorklet() { return String(pkgWorklet(1)) }\n",
+    )
+    .unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(code.contains("MARKER_PKG_WORKLET"), "the package is not in the bundle");
+    let near = code.find("MARKER_PKG_WORKLET").and_then(|at| code.get(at.saturating_sub(400)..(at + 400).min(code.len()))).unwrap_or("");
+    assert_eq!(code.matches("__workletHash").count(), without.matches("__workletHash").count() + 1, "{near}");
+    assert!(!code.contains("x: number"), "{near}");
 }
 
 /// A hoisted layout: `react-native-worklets` is in the `node_modules` of a directory above the app (a
@@ -746,6 +824,566 @@ async fn web_only_condition_is_not_used() {
     let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     assert!(code.contains("MARKER_COND_NATIVE"));
     assert!(!code.contains("MARKER_COND_WEB"));
+}
+
+/// `exports` that list `require` before `import`, with a `default`.
+const REQUIRE_FIRST: &str = r#"{".":{"require":"./req.cjs","import":"./imp.js","default":"./def.js"}}"#;
+/// `exports` that list `import` before `require`.
+const IMPORT_FIRST: &str = r#"{".":{"import":"./imp.js","require":"./req.cjs"}}"#;
+/// `exports` that list `react-native` before `require` and `import`.
+const RN_FIRST: &str = r#"{".":{"react-native":"./rn.js","require":"./req.cjs","import":"./imp.js"}}"#;
+
+/// The marker tag of the package `name`: upper case, with no `-`.
+fn tag(name: &str) -> String {
+    name.replace('-', "").to_uppercase()
+}
+
+/// A package `name` with `exports` whose files `imp.js`, `req.cjs`, `def.js` and `rn.js` each hold the marker
+/// `MARKER_<tag>_<IMP|REQ|DEF|RN>`.
+fn add_kind_package(app: &Path, name: &str, exports: &str) {
+    let tag = tag(name);
+    add_package(
+        app,
+        name,
+        &[
+            ("package.json", &format!("{{\"name\":\"{name}\",\"exports\":{exports}}}")),
+            ("imp.js", &format!("export const m = 'MARKER_{tag}_IMP'\n")),
+            ("req.cjs", &format!("exports.m = 'MARKER_{tag}_REQ'\n")),
+            ("def.js", &format!("export const m = 'MARKER_{tag}_DEF'\n")),
+            ("rn.js", &format!("export const m = 'MARKER_{tag}_RN'\n")),
+        ],
+    );
+}
+
+/// The markers of the package `name` that `code` holds, by file: of `IMP`, `REQ`, `DEF` and `RN`.
+fn kind_markers(code: &str, name: &str) -> Vec<&'static str> {
+    let tag = tag(name);
+    ["IMP", "REQ", "DEF", "RN"].into_iter().filter(|file| code.contains(&format!("MARKER_{tag}_{file}"))).collect()
+}
+
+/// As Metro on iOS and Android: an `import`, an `import()` and an `export … from` turn on `import` and not
+/// `require`; a `require()` (also in an ES module) turns on `require` and not `import`; `react-native` is on for
+/// both.
+#[tokio::test]
+async fn the_export_conditions_of_native_follow_the_kind_of_import() {
+    let (_work, app) = app();
+    let import =
+        |name: &str, component: &str| format!("import {{ m }} from '{name}'\nexport default function {component}() {{ return m }}\n");
+    let require =
+        |name: &str, component: &str| format!("const {{ m }} = require('{name}')\nexport default function {component}() {{ return m }}\n");
+    let cases: [(&str, &str, &str, String, &str); 8] = [
+        ("fx-k-imp", REQUIRE_FIRST, "app/kimp.tsx", import("fx-k-imp", "KImp"), "IMP"),
+        (
+            "fx-k-dyn",
+            REQUIRE_FIRST,
+            "app/kdyn.tsx",
+            "export default function KDyn() { void import('fx-k-dyn'); return null }\n".to_string(),
+            "IMP",
+        ),
+        (
+            "fx-k-exp",
+            REQUIRE_FIRST,
+            "app/kexp.tsx",
+            "import { m } from '../lib/kexp'\nexport default function KExp() { return m }\n".to_string(),
+            "IMP",
+        ),
+        ("fx-k-req", REQUIRE_FIRST, "app/kreq.tsx", require("fx-k-req", "KReq"), "REQ"),
+        ("fx-k-imp2", IMPORT_FIRST, "app/kimp2.tsx", import("fx-k-imp2", "KImp2"), "IMP"),
+        ("fx-k-req2", IMPORT_FIRST, "app/kreq2.tsx", require("fx-k-req2", "KReq2"), "REQ"),
+        ("fx-k-rn-imp", RN_FIRST, "app/krnimp.tsx", import("fx-k-rn-imp", "KRnImp"), "RN"),
+        ("fx-k-rn-req", RN_FIRST, "app/krnreq.tsx", require("fx-k-rn-req", "KRnReq"), "RN"),
+    ];
+    std::fs::create_dir_all(app.join("lib")).unwrap();
+    std::fs::write(app.join("lib/kexp.ts"), "export * from 'fx-k-exp'\n").unwrap();
+    for (name, exports, file, text, _) in &cases {
+        add_kind_package(&app, name, exports);
+        std::fs::write(app.join(file), text).unwrap();
+    }
+    let mut failing = Vec::new();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap_or_else(|e| panic!("{platform:?}: {e}"));
+        for (name, _, _, _, want) in &cases {
+            let found = kind_markers(&code, name);
+            if found != [*want] {
+                failing.push((platform, *name, found));
+            }
+        }
+    }
+    assert!(failing.is_empty(), "(platform, package, markers found) that are not the wanted one: {failing:?}");
+}
+
+/// An `import` of a package whose `exports` match only `require` falls back to the main fields, as Metro, with the
+/// warning `exports_fallback`; a `require()` of it takes the `exports` file with no warning. With no main field and
+/// no `index` the fallback fails too, and the import stops the build.
+#[tokio::test]
+async fn an_import_of_a_require_only_export_falls_back_on_native() {
+    let (_work, app) = app();
+    let exports = r#"{".":{"require":"./req.cjs"}}"#;
+    add_kind_package(&app, "fx-k-cjs", exports);
+    add_package(
+        &app,
+        "fx-k-cjs",
+        &[
+            ("package.json", &format!("{{\"name\":\"fx-k-cjs\",\"main\":\"./main.cjs\",\"exports\":{exports}}}")),
+            ("main.cjs", "exports.m = 'MARKER_FXKCJS_MAIN'\n"),
+        ],
+    );
+    std::fs::write(app.join("app/kcjs.tsx"), "import { m } from 'fx-k-cjs'\nexport default function KCjs() { return m }\n").unwrap();
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXKCJS_MAIN") && !code.contains("MARKER_FXKCJS_REQ"), "the bundle has not the main field's file");
+    let wrong = fallback_warning_mismatches(&fallback_warnings(&output), &[("app/kcjs.tsx", "fx-k-cjs", "fx-k-cjs")], &app);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    std::fs::write(app.join("app/kcjs.tsx"), "const { m } = require('fx-k-cjs')\nexport default function KCjs() { return m }\n").unwrap();
+    let twin = out.path().join("twin");
+    let output = build_native(&app, &twin, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the twin must build: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(twin.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXKCJS_REQ") && !code.contains("MARKER_FXKCJS_MAIN"));
+    assert!(fallback_warnings(&output).is_empty(), "{:#?}", output.warnings);
+
+    add_kind_package(&app, "fx-k-cjs0", exports);
+    std::fs::write(app.join("app/kcjs.tsx"), "import { m } from 'fx-k-cjs0'\nexport default function KCjs() { return m }\n").unwrap();
+    let Err(error) = bundle(&app, &options(Platform::Ios)).await else { panic!("the import with no file to fall back to built") };
+    let diagnostics = error.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "unresolved_import" && d.file.as_deref() == Some("app/kcjs.tsx") && d.message.contains("fx-k-cjs0")),
+        "{diagnostics:?}"
+    );
+}
+
+/// `one` 2.24.0 imports `nanoid/non-secure` (nanoid 3.3.20, whose `exports` list `require` before `import`). Its
+/// `import` file is an ES module; its `require` file, `non-secure/index.cjs`, is CommonJS and sits in a
+/// `__commonJSMin(` wrapper of the bundle. This app is the one of `native_hermes::the_order_change_keeps_the_bundle_id`
+/// (the same `Spec` and the same `example/node_modules`), so this file of nanoid is the input that changes
+/// `fixture-native-bundle-ids.txt` with NB-1. The native bundle has no `//#region` lines, so the test finds, for each
+/// copy of nanoid's alphabet, the nearest module wrapper before it, which must be nanoid's own ES wrapper.
+#[tokio::test]
+async fn the_generated_app_takes_the_import_file_of_nanoid() {
+    const ALPHABET: &str = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
+    let (_work, app) = app();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    let copies: Vec<usize> = code.match_indices(ALPHABET).map(|(at, _)| at).collect();
+    assert!(!copies.is_empty(), "the bundle has no copy of nanoid");
+    // Each copy's nearest wrapper must be nanoid's own (`init_non_secure` or `require_non_secure`) and an ES one.
+    let wrong: Vec<String> = copies
+        .iter()
+        .filter_map(|&at| {
+            let before = &code[..at];
+            let common = before.rfind("__commonJSMin(");
+            let esm = before.rfind("__esmMin(");
+            let Some(wrapper) = common.max(esm) else { return Some("a copy with no module wrapper before it".to_string()) };
+            let line_start = before[..wrapper].rfind('\n').map_or(0, |n| n + 1);
+            let is_common_js = common == Some(wrapper);
+            let name = if is_common_js { "__commonJSMin(" } else { "__esmMin(" };
+            let line = &code[line_start..wrapper + name.len()];
+            (is_common_js || !line.contains("non_secure")).then(|| line.to_string())
+        })
+        .collect();
+    assert!(wrong.is_empty(), "copies of nanoid in a CommonJS wrapper or in a wrapper of another module: {wrong:?}");
+    assert!(!code.contains("require_non_secure"), "the bundle has the CommonJS wrapper of nanoid/non-secure");
+}
+
+/// A test package of plan nb-nb5 (the shape of the unit test of `native::exports_fallback`): `fields` in its
+/// `package.json`, and the files `main.js`, `rn.js`, `exp.js`, `extra.js`, `extra.native.js` and `private/x.js`, each
+/// of which exports `m` = `MARKER_<tag>_<MAIN|RN|EXP|EXTRA|EXTRA_NATIVE|PRIVATE>` (`<tag>`: the name upper-cased with no `-`).
+fn fallback_package(app: &Path, name: &str, fields: &str) {
+    let tag = name.to_uppercase().replace('-', "");
+    let json = format!("{{\"name\": \"{name}\", {fields}}}");
+    let texts: Vec<(&str, String)> = [
+        ("main.js", "MAIN"),
+        ("rn.js", "RN"),
+        ("exp.js", "EXP"),
+        ("extra.js", "EXTRA"),
+        ("extra.native.js", "EXTRA_NATIVE"),
+        ("private/x.js", "PRIVATE"),
+    ]
+    .into_iter()
+    .map(|(file, suffix)| (file, format!("export const m = 'MARKER_{tag}_{suffix}'\n")))
+    .collect();
+    let mut files = vec![("package.json", json.as_str())];
+    files.extend(texts.iter().map(|(file, text)| (*file, text.as_str())));
+    add_package(app, name, &files);
+}
+
+/// The route `app/<name>.tsx`, which imports `m` from `specifier` and returns it.
+fn import_route(app: &Path, name: &str, specifier: &str) {
+    std::fs::write(
+        app.join(format!("app/{name}.tsx")),
+        format!("import {{ m }} from '{specifier}'\n\nexport default function Fb() {{ return m }}\n"),
+    )
+    .unwrap();
+}
+
+/// The `exports_fallback` warnings of a build: `(file, message)`.
+fn fallback_warnings(output: &ferrobase_build::NativeOutput) -> Vec<(Option<String>, String)> {
+    output.warnings.iter().filter(|w| w.code == "exports_fallback").map(|w| (w.file.clone(), w.message.clone())).collect()
+}
+
+/// What is wrong with `warnings` against `wanted` (`(file, package, specifier)` each): each wanted warning is there
+/// exactly once (its file, and a message that names the package and the specifier), there is no other, and no
+/// message has `root`.
+fn fallback_warning_mismatches(warnings: &[(Option<String>, String)], wanted: &[(&str, &str, &str)], root: &Path) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (file, package, specifier) in wanted {
+        let count = warnings
+            .iter()
+            .filter(|(at, message)| {
+                at.as_deref() == Some(*file) && message.contains(&format!("`{package}`")) && message.contains(&format!("`{specifier}`"))
+            })
+            .count();
+        if count != 1 {
+            wrong.push(format!("{count} warnings for {file} {specifier}"));
+        }
+    }
+    if warnings.len() != wanted.len() {
+        wrong.push(format!("{} warnings, wanted {}: {warnings:#?}", warnings.len(), wanted.len()));
+    }
+    let root = root.display().to_string();
+    wrong.extend(
+        warnings.iter().filter(|(_, message)| message.contains(&root)).map(|(_, message)| format!("a path of the machine: {message}")),
+    );
+    wrong
+}
+
+/// Plan nb-nb5 (R2-R5): as Metro, a bare import whose package's `exports` give no file resolves with no `exports` and
+/// gives one `exports_fallback` warning: no matching condition (`react-native` first of the main fields), a subpath
+/// that is not listed (with the native extensions), a `null` target, a missing target file, a `require()` of an
+/// `import`-only package, and a `require()` in a `try` of a library (which Rolldown would leave out with no word). A
+/// subpath with a `package.json` of its own (R5b) is read with no `exports` by Metro: the same file, and no warning.
+#[tokio::test]
+async fn an_exports_miss_falls_back_to_the_main_fields_on_native() {
+    let (_work, app) = app();
+    fallback_package(
+        &app,
+        "fx-fb-root",
+        "\"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}",
+    );
+    fallback_package(&app, "fx-fb-sub", "\"main\": \"./main.js\", \"exports\": {\".\": \"./exp.js\"}");
+    fallback_package(&app, "fx-fb-null", "\"main\": \"./main.js\", \"exports\": {\".\": \"./exp.js\", \"./private/*\": null}");
+    fallback_package(&app, "fx-fb-gone", "\"main\": \"./main.js\", \"exports\": {\".\": \"./gone.js\"}");
+    fallback_package(&app, "fx-fb-gone2", "\"main\": \"./main.js\", \"exports\": {\".\": \"./gone.js\"}");
+    fallback_package(&app, "fx-fb-nested", "\"main\": \"./main.js\", \"exports\": {\".\": \"./exp.js\"}");
+    add_package(
+        &app,
+        "fx-fb-nested",
+        &[("sub/package.json", "{\"react-native\": \"rn.js\"}"), ("sub/rn.js", "export const m = 'MARKER_FXFBNESTED_SUB_RN'\n")],
+    );
+    add_package(
+        &app,
+        "fx-fb-req",
+        &[
+            ("package.json", "{\"name\": \"fx-fb-req\", \"main\": \"./main.cjs\", \"exports\": {\".\": {\"import\": \"./exp.js\"}}}"),
+            ("main.cjs", "exports.m = 'MARKER_FXFBREQ_MAIN'\n"),
+            ("exp.js", "export const m = 'MARKER_FXFBREQ_EXP'\n"),
+        ],
+    );
+    add_package(
+        &app,
+        "fx-fb-lib",
+        &[
+            ("package.json", "{\"name\": \"fx-fb-lib\", \"main\": \"./index.js\"}"),
+            ("index.js", "let x; try { x = require('fx-fb-gone2') } catch { x = null }\nmodule.exports = x\n"),
+        ],
+    );
+    import_route(&app, "fbroot", "fx-fb-root");
+    import_route(&app, "fbsub", "fx-fb-sub/extra");
+    import_route(&app, "fbnull", "fx-fb-null/private/x");
+    import_route(&app, "fbgone", "fx-fb-gone");
+    import_route(&app, "fbnested", "fx-fb-nested/sub");
+    std::fs::write(app.join("app/fbreq.tsx"), "const { m } = require('fx-fb-req')\n\nexport default function Fb() { return m }\n").unwrap();
+    std::fs::write(app.join("app/fbtry.tsx"), "import x from 'fx-fb-lib'\n\nexport default function Fb() { return String(x) }\n").unwrap();
+    let wanted = [
+        ("app/fbroot.tsx", "fx-fb-root", "fx-fb-root"),
+        ("app/fbsub.tsx", "fx-fb-sub", "fx-fb-sub/extra"),
+        ("app/fbnull.tsx", "fx-fb-null", "fx-fb-null/private/x"),
+        ("app/fbgone.tsx", "fx-fb-gone", "fx-fb-gone"),
+        ("app/fbreq.tsx", "fx-fb-req", "fx-fb-req"),
+        ("node_modules/fx-fb-lib/index.js", "fx-fb-gone2", "fx-fb-gone2"),
+    ];
+    let markers = [
+        "MARKER_FXFBROOT_RN",
+        "MARKER_FXFBSUB_EXTRA_NATIVE",
+        "MARKER_FXFBNULL_PRIVATE",
+        "MARKER_FXFBGONE_MAIN",
+        "MARKER_FXFBREQ_MAIN",
+        "MARKER_FXFBGONE2_MAIN",
+        "MARKER_FXFBNESTED_SUB_RN",
+    ];
+    let mut failures = Vec::new();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let out = ferrobase_testlog::private_tempdir();
+        let dir = out.path().join("native");
+        let output = match build_native(&app, &dir, &options(platform)).await {
+            Ok(output) => output,
+            Err(error) => {
+                failures.push(format!("{name}: the build failed: {:#?}", error.diagnostics()));
+                continue;
+            }
+        };
+        let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+        failures.extend(markers.iter().filter(|marker| !code.contains(**marker)).map(|marker| format!("{name}: no {marker}")));
+        failures.extend(
+            ["MARKER_FXFBROOT_EXP", "MARKER_FXFBSUB_EXP", "MARKER_FXFBNULL_EXP", "MARKER_FXFBREQ_EXP", "MARKER_FXFBNESTED_EXP"]
+                .iter()
+                .filter(|marker| code.contains(**marker))
+                .map(|marker| format!("{name}: {marker}")),
+        );
+        let warnings = fallback_warnings(&output);
+        failures.extend(fallback_warning_mismatches(&warnings, &wanted, &app).into_iter().map(|wrong| format!("{name}: {wrong}")));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Plan nb-nb5: a library's own import of a package whose `exports` miss falls back too (Rolldown would stop the build
+/// with a resolve error), with the warning on the library's file.
+#[tokio::test]
+async fn a_library_import_of_an_exports_miss_falls_back_on_native() {
+    let (_work, app) = app();
+    fallback_package(
+        &app,
+        "fx-fb-root3",
+        "\"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}",
+    );
+    add_package(
+        &app,
+        "fx-fb-lib2",
+        &[("package.json", "{\"name\": \"fx-fb-lib2\", \"main\": \"./index.js\"}"), ("index.js", "export { m } from 'fx-fb-root3'\n")],
+    );
+    import_route(&app, "fblib", "fx-fb-lib2");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXFBROOT3_RN") && !code.contains("MARKER_FXFBROOT3_EXP"), "the bundle has not the main field's file");
+    let wrong = fallback_warning_mismatches(
+        &fallback_warnings(&output),
+        &[("node_modules/fx-fb-lib2/index.js", "fx-fb-root3", "fx-fb-root3")],
+        &app,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Plan nb-nb5, m1 reversal: a library's nested copy of a package has a missing `exports` target for a subpath and no
+/// file for it, so Metro goes on to the app's copy and resolves it with its `exports` (metro-resolver
+/// src/resolve.js:245-279, 404-407). Metro warned for the nested copy, so the import gets one `exports_fallback`
+/// warning, with no path of the machine.
+#[tokio::test]
+async fn a_farther_copy_resolves_with_its_exports_and_warns_on_native() {
+    let (_work, app) = app();
+    fallback_package(&app, "fx-fb-shadow2", "\"main\": \"./main.js\", \"exports\": {\"./extra\": \"./exp.js\"}");
+    add_package(
+        &app,
+        "fx-fb-lib5",
+        &[
+            ("package.json", "{\"name\": \"fx-fb-lib5\", \"main\": \"./index.js\"}"),
+            ("index.js", "export { m } from 'fx-fb-shadow2/extra'\n"),
+            ("node_modules/fx-fb-shadow2/package.json", "{\"name\": \"fx-fb-shadow2\", \"exports\": {\"./extra\": \"./gone.js\"}}"),
+        ],
+    );
+    import_route(&app, "fblib5", "fx-fb-lib5");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    let plain = ["MARKER_FXFBSHADOW2_EXTRA", "MARKER_FXFBSHADOW2_EXTRA_NATIVE"];
+    assert!(
+        code.contains("MARKER_FXFBSHADOW2_EXP") && plain.iter().all(|marker| !code.contains(marker)),
+        "the bundle has not the exports file"
+    );
+    let wrong = fallback_warning_mismatches(
+        &fallback_warnings(&output),
+        &[("node_modules/fx-fb-lib5/index.js", "fx-fb-shadow2", "fx-fb-shadow2/extra")],
+        &app,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Plan nb-nb5, review m1: the warning of a file of a farther copy is judged on the first copy, where Metro warns.
+/// `fx-fb-shadow3`: the first copy's closest `package.json` for `d/x` is `d/package.json` with no `exports`, so Metro
+/// reads no `exports` there and gives no warning, then the app's copy resolves `./d/x` by its `exports` (probe c11).
+/// `fx-fb-shadow4`: the first copy does not list `./d/x` and Metro warns; the app's copy has `d/package.json` and
+/// resolves `d/x.js` with no `exports` and no second warning.
+#[tokio::test]
+async fn a_farther_copy_file_is_warned_as_the_first_copy_on_native() {
+    let (_work, app) = app();
+    fallback_package(&app, "fx-fb-shadow3", "\"main\": \"./main.js\", \"exports\": {\"./d/x\": \"./exp.js\"}");
+    fallback_package(&app, "fx-fb-shadow4", "\"main\": \"./main.js\", \"exports\": {\".\": \"./exp.js\"}");
+    add_package(&app, "fx-fb-shadow4", &[("d/package.json", "{}"), ("d/x.js", "export const m = 'MARKER_FXFBSHADOW4_DX'\n")]);
+    add_package(
+        &app,
+        "fx-fb-lib6",
+        &[
+            ("package.json", "{\"name\": \"fx-fb-lib6\", \"main\": \"./index.js\"}"),
+            (
+                "index.js",
+                "import { m as a } from 'fx-fb-shadow3/d/x'\nimport { m as b } from 'fx-fb-shadow4/d/x'\nexport const m = a + b\n",
+            ),
+            ("node_modules/fx-fb-shadow3/package.json", "{\"name\": \"fx-fb-shadow3\", \"exports\": {\".\": \"./exp.js\"}}"),
+            ("node_modules/fx-fb-shadow3/d/package.json", "{}"),
+            ("node_modules/fx-fb-shadow4/package.json", "{\"name\": \"fx-fb-shadow4\", \"exports\": {\".\": \"./exp.js\"}}"),
+        ],
+    );
+    import_route(&app, "fblib6", "fx-fb-lib6");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(
+        code.contains("MARKER_FXFBSHADOW3_EXP") && code.contains("MARKER_FXFBSHADOW4_DX"),
+        "the bundle has not the farther copies' files"
+    );
+    let wrong = fallback_warning_mismatches(
+        &fallback_warnings(&output),
+        &[("node_modules/fx-fb-lib6/index.js", "fx-fb-shadow4", "fx-fb-shadow4/d/x")],
+        &app,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Plan nb-nb5, a guard: a package whose `exports` match is no fallback case.
+#[tokio::test]
+async fn an_exports_hit_does_not_fall_back() {
+    let (_work, app) = app();
+    fallback_package(&app, "fx-fb-hit", "\"main\": \"./main.js\", \"exports\": {\".\": {\"react-native\": \"./exp.js\"}}");
+    import_route(&app, "fbhit", "fx-fb-hit");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXFBHIT_EXP") && !code.contains("MARKER_FXFBHIT_MAIN"));
+    assert!(fallback_warnings(&output).is_empty(), "{:#?}", output.warnings);
+}
+
+/// Plan nb-nb5, a guard: no fallback where Metro has none, and none that fails: a package that is not there, a
+/// subpath of a package with no `exports`, and a package whose `exports` miss and that has no main field and no
+/// `index`. Each stays `unresolved_import` on the route, with no path of the machine.
+#[tokio::test]
+async fn no_fallback_where_metro_has_none() {
+    let mut failures = Vec::new();
+    for (specifier, package) in [("fx-fb-absent", None), ("fx-fb-plain/nothing", Some("fx-fb-plain")), ("fx-fb-bad", Some("fx-fb-bad"))] {
+        let (_work, app) = app();
+        match package {
+            Some("fx-fb-plain") => fallback_package(&app, "fx-fb-plain", "\"main\": \"./main.js\""),
+            Some(name) => add_package(
+                &app,
+                name,
+                &[
+                    ("package.json", "{\"name\": \"fx-fb-bad\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}}"),
+                    ("exp.js", "export const m = 'MARKER_FXFBBAD_EXP'\n"),
+                ],
+            ),
+            None => {}
+        }
+        import_route(&app, "fbnone", specifier);
+        let out = ferrobase_testlog::private_tempdir();
+        let errors = match build_native(&app, &out.path().join("native"), &options(Platform::Ios)).await {
+            Ok(_) => {
+                failures.push(format!("{specifier}: the build passed"));
+                continue;
+            }
+            Err(error) => error.diagnostics(),
+        };
+        let root = app.display().to_string();
+        let found = errors.iter().any(|d| {
+            d.code == "unresolved_import"
+                && d.file.as_deref() == Some("app/fbnone.tsx")
+                && d.message.contains(specifier)
+                && !d.message.contains(&root)
+        });
+        if !found {
+            failures.push(format!("{specifier}: {errors:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Plan nb-nb5 (Review Focus 3): a fallback file meets the read rule as any file. The package is a link to a directory
+/// out of the app, and its main field names a hidden file with no extension, which no import may load: the fallback
+/// is refused with `file_refused`, as a plain import of the same file (the twin, a package with no `exports`).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_exports_fallback_to_a_refused_file_is_refused() {
+    let mut failures = Vec::new();
+    for exports in [true, false] {
+        let (_work, app) = app();
+        let outside = ferrobase_testlog::private_tempdir();
+        let package = outside.path().join("fx-fb-srv");
+        std::fs::create_dir_all(&package).unwrap();
+        let fields = if exports { ", \"exports\": {\".\": {\"node\": \"./exp.js\"}}" } else { "" };
+        std::fs::write(package.join("package.json"), format!("{{\"name\": \"fx-fb-srv\", \"main\": \"./.secret\"{fields}}}")).unwrap();
+        std::fs::write(package.join(".secret"), "export const m = 'MARKER_FXFBSRV_SECRET'\n").unwrap();
+        std::fs::write(package.join("exp.js"), "export const m = 'MARKER_FXFBSRV_EXP'\n").unwrap();
+        std::os::unix::fs::symlink(&package, app.join("node_modules/fx-fb-srv")).unwrap();
+        import_route(&app, "fbsrv", "fx-fb-srv");
+        let out = ferrobase_testlog::private_tempdir();
+        let errors = match build_native(&app, &out.path().join("native"), &options(Platform::Ios)).await {
+            Ok(_) => {
+                failures.push(format!("exports {exports}: the build passed"));
+                continue;
+            }
+            Err(error) => error.diagnostics(),
+        };
+        let paths = [app.display().to_string(), outside.path().display().to_string()];
+        let first = errors.first();
+        if !first.is_some_and(|d| d.code == "file_refused" && paths.iter().all(|path| !d.message.contains(path))) {
+            failures.push(format!("exports {exports}: {errors:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Plan nb-nb5 (R5, disclosure): the warning of a library that lives outside the app (a link out of the app, as a
+/// workspace whose `node_modules` is above the app has it) names its file with no path of the machine.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fallback_warning_of_a_library_outside_the_app_has_no_path_of_the_machine() {
+    let (_work, app) = app();
+    fallback_package(
+        &app,
+        "fx-fb-root4",
+        "\"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}",
+    );
+    let outside = ferrobase_testlog::private_tempdir();
+    let outside_root = outside.path().canonicalize().unwrap();
+    let lib = outside_root.join("fx-fb-lib3");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("package.json"), "{\"name\": \"fx-fb-lib3\", \"main\": \"./index.js\"}").unwrap();
+    std::fs::write(lib.join("index.js"), "export { m } from 'fx-fb-root4'\n").unwrap();
+    std::os::unix::fs::symlink(&lib, app.join("node_modules/fx-fb-lib3")).unwrap();
+    import_route(&app, "fblib3", "fx-fb-lib3");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXFBROOT4_RN"), "the bundle has not the main field's file");
+    let warnings = fallback_warnings(&output);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    let paths = [app.display().to_string(), outside_root.display().to_string(), outside.path().display().to_string()];
+    for (file, message) in &warnings {
+        let file = file.as_deref().unwrap_or_default();
+        let has_path = paths.iter().any(|path| file.contains(path.as_str()) || message.contains(path.as_str()));
+        assert!(!has_path && !Path::new(file).is_absolute() && file.ends_with("fx-fb-lib3/index.js"), "{file}: {message}");
+    }
 }
 
 /// The example's offline queue is on SQLite on native (`sqliteQueue(open)` of `@ferrobase/client/sqlite-queue` on

@@ -84,6 +84,7 @@ impl Pool {
             job: None,
             // No caller (a page document has no session), and the view `admin` with full authority; no body, no head.
             route: Some(Arc::new(RouteChannels::for_listener(None))),
+            // No seq: a call with no signed-in caller never names its commits (owner ruling Q1 of Task 5).
             seq: None,
             listener: None,
         };
@@ -206,7 +207,7 @@ pub fn frame_answer(json: &str) -> Result<FrameAncestors, String> {
     if json.len() > MAX_FRAME_ANSWER_BYTES {
         return Err(format!("the answer has more than {MAX_FRAME_ANSWER_BYTES} bytes"));
     }
-    let value = serde_json::from_str::<serde_json::Value>(json).map_err(|_| "the answer is not JSON".to_string())?;
+    let value = ferrobase_json::from_str::<serde_json::Value>(json).map_err(|_| "the answer is not JSON".to_string())?;
     let entries = match value {
         serde_json::Value::String(text) if text == "any" => return Ok(FrameAncestors::Any),
         serde_json::Value::String(text) if text == "none" => return Ok(FrameAncestors::None),

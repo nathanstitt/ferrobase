@@ -75,7 +75,7 @@ pub(crate) fn check_version(app: &Path, name: &str, supported: &str) -> Result<P
     let dir = app.join("node_modules").join(name);
     let manifest = dir.join("package.json");
     let text = std::fs::read_to_string(&manifest).map_err(|_| BuildError::PackageMissing { package: name.to_string() })?;
-    let installed = serde_json::from_str::<serde_json::Value>(&text)
+    let installed = ferrobase_json::from_str::<serde_json::Value>(&text)
         .ok()
         .and_then(|json| json.get("version").and_then(serde_json::Value::as_str).map(String::from))
         .unwrap_or_default();

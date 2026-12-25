@@ -318,7 +318,9 @@ async fn part_answer(inst: &Arc<MailInstance>, headers: &HeaderMap, id: &str, pa
         return *answer;
     }
     let parts: Vec<PartEntry> = match row.get("parts") {
-        Some(ferrobase_data::Value::Json(parts)) => serde_json::from_value(parts.clone()).unwrap_or_default(),
+        Some(ferrobase_data::Value::Json(parts)) => ferrobase_json::from_value(parts.clone()).unwrap_or_default(),
+        // A row read from the database holds the stored text.
+        Some(ferrobase_data::Value::StoredJson(parts)) => ferrobase_json::from_str(parts.text()).unwrap_or_default(),
         _ => Vec::new(),
     };
     let Some(part) = parts.into_iter().find(|part| part.id == part_id) else {

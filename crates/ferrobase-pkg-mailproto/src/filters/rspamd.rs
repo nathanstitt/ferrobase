@@ -186,7 +186,7 @@ fn header(text: &str) -> Result<HeaderValue, &'static str> {
 
 /// The answer of the JSON body `body`.
 fn parse_answer(body: &[u8]) -> Result<RspamdAnswer, &'static str> {
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| "json")?;
+    let value: serde_json::Value = ferrobase_json::from_slice(body).map_err(|_| "json")?;
     let score = value.get("score").and_then(serde_json::Value::as_f64).filter(|score| score.is_finite()).ok_or("json")?;
     let action = value.get("action").and_then(serde_json::Value::as_str).and_then(RspamdAction::parse).ok_or("action")?;
     Ok(RspamdAnswer { action, score })

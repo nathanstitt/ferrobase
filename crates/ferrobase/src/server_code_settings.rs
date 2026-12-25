@@ -145,6 +145,8 @@ pub struct ServerCodeSettings {
     pub fetch_connections: usize,
     /// The limits of the JS listeners (`listeners.*`, plan 3c-2): the pool takes `calls` and `wait`.
     pub listeners: crate::listener_settings::ListenerSettings,
+    /// `--writes-max-change-bytes`: the most change bytes of one transaction (`Options::max_change_bytes`), 256 MiB.
+    pub max_change_bytes: u64,
 }
 
 impl Default for ServerCodeSettings {
@@ -167,6 +169,9 @@ const ROUTE_FLAGS: [(&str, &str); 8] = [
     ("fetch.connections", "--fetch-connections"),
 ];
 
+/// The smallest value of `writes.maxChangeBytes`: 1 MiB. A smaller cap refuses ordinary writes of the server itself.
+const MIN_CHANGE_BYTES: u64 = 1024 * 1024;
+
 /// The key of a server code setting that is not repeated: a deployment value, so a flag, the env or the file. A key of
 /// the org.
 const fn code_key(key: &'static str) -> KeySpec {
@@ -185,8 +190,8 @@ fn whole_places(thread: usize, call: usize) -> usize {
 
 impl ServerCodeSettings {
     /// The 30 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
-    /// (`routes.*`, `fetch.*`, named in `ROUTE_FLAGS`), each a deployment value. The five sizes of the pool and the
-    /// largest memory of a call are keys of the shard.
+    /// (`routes.*`, `fetch.*`, named in `ROUTE_FLAGS`) and `writes.maxChangeBytes`, each a deployment value. The five
+    /// sizes of the pool and the largest memory of a call are keys of the shard.
     pub const KEYS: &'static [KeySpec] = &[
         size_key("serverCode.writeRuntimes"),
         size_key("serverCode.sharedThreads"),
@@ -229,15 +234,20 @@ impl ServerCodeSettings {
         KeySpec { key: "fetch.allowCidr", place: Place::Deployment, repeat: true, level: Level::Shard },
         code_key("fetch.calls"),
         code_key("fetch.connections"),
+        code_key("writes.maxChangeBytes"),
     ];
 
     /// The flag of each key, by key: for `serverCode.*` the kebab-case of the last part (`serverCode.jobRetryBaseMs` is
-    /// `--job-retry-base-ms`), for the others the line of `ROUTE_FLAGS`.
+    /// `--job-retry-base-ms`), `--writes-max-change-bytes` for `writes.maxChangeBytes`, for the others the line of
+    /// `ROUTE_FLAGS`.
     #[must_use]
     pub fn flag_names() -> BTreeMap<String, String> {
         Self::KEYS
             .iter()
             .filter_map(|spec| {
+                if spec.key == "writes.maxChangeBytes" {
+                    return Some((spec.key.to_string(), "--writes-max-change-bytes".to_string()));
+                }
                 let Some(name) = spec.key.strip_prefix("serverCode.") else {
                     let (_, flag) = ROUTE_FLAGS.iter().find(|(key, _)| *key == spec.key)?;
                     return Some((spec.key.to_string(), (*flag).to_string()));
@@ -493,6 +503,10 @@ pub struct ServerCodeFlags {
     /// The flags of routes and of `fetch`, which `dev` and `test-server` have too.
     #[command(flatten)]
     pub routes: RouteFlags,
+    /// The most bytes of the old and new values of the rows that one transaction changes (default 268435456; at least
+    /// 1048576). A larger transaction is rolled back with `write_too_large`.
+    #[arg(long, value_name = "BYTES", value_parser = millis())]
+    pub writes_max_change_bytes: Option<u64>,
 }
 
 /// The flags of routes and of `fetch` (plan 3b, ruling 33). A flag that a command line does not give is `None` (the
@@ -753,6 +767,7 @@ impl ServerCodeFlags {
             1,
             u64::from(u32::MAX)
         );
+        fill!(this, layers, registry, filled, writes_max_change_bytes, "writes.maxChangeBytes", "--writes-max-change-bytes", 1, size);
         this.routes.fill_from(layers, registry, &mut filled)?;
         Ok(filled)
     }
@@ -791,6 +806,7 @@ impl ServerCodeFlags {
             (self.job_retry_base_ms.is_some(), "serverCode.jobRetryBaseMs"),
             (self.job_retry_max_ms.is_some(), "serverCode.jobRetryMaxMs"),
             (self.failed_job_retention_days.is_some(), "serverCode.failedJobRetentionDays"),
+            (self.writes_max_change_bytes.is_some(), "writes.maxChangeBytes"),
         ];
         let given = given.into_iter().chain(self.routes.given_keys());
         given.filter_map(|(is_given, key)| is_given.then_some(key)).collect()
@@ -931,6 +947,13 @@ impl ServerCodeFlags {
                 settings.write_runtimes
             );
         }
+        if settings.max_change_bytes < MIN_CHANGE_BYTES {
+            bail!(
+                "{} ({}) is below the smallest value of writes.maxChangeBytes, {MIN_CHANGE_BYTES}",
+                filled.named("--writes-max-change-bytes"),
+                settings.max_change_bytes
+            );
+        }
         Ok(settings)
     }
 
@@ -1000,6 +1023,7 @@ impl ServerCodeFlags {
             fetch_connections: routes.fetch_connections.unwrap_or(256),
             // `serve` resolves them from the layers after these settings (`ListenerSettings::resolve`).
             listeners: crate::listener_settings::ListenerSettings::default(),
+            max_change_bytes: self.writes_max_change_bytes.unwrap_or(ferrobase_data::DEFAULT_MAX_CHANGE_BYTES),
         }
     }
 }

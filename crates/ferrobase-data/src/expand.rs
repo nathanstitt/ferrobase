@@ -28,13 +28,15 @@ pub const MAX_BACK_RELATION_ROWS: usize = 1_000;
 pub const MAX_EXPAND_PATH_BYTES: usize = 256;
 
 /// The most bytes of the rows of one `expanded` (spec section 10.4): the rows of every node, each counted
-/// as its JSON and a comma, while they are read; the root rows do not count. A node that would pass it is
-/// left out, with every node under it. The answer is built in memory and sent as one frame, so this
+/// as its JSON and a comma, while they are read; the root rows do not count. In a subscription, a node that
+/// would pass it is left out, with every node under it; in a find of server code it is the error
+/// `QueryError::ExpandTooLarge`. The answer is built in memory and sent as one frame, so this
 /// bounds the memory of one `expanded`.
 pub const MAX_EXPANDED_BYTES: usize = 16 * 1_048_576;
 
-/// The bounds of one expansion (spec section 10.4). A node above `node_rows` rows, or a node that would make
-/// the rows of all nodes pass `bytes`, is left out with every node under it; it is never an error.
+/// The bounds of one expansion (spec section 10.4). In a subscription, a node above `node_rows` rows, or a node that
+/// would make the rows of all nodes pass `bytes`, is left out with every node under it; it is never an error there. A
+/// find of server code gives `QueryError::ExpandTooLarge` for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpandLimits {
     /// The most children of one parent in a back node; a parent with more is capped.

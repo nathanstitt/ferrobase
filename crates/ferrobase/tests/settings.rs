@@ -20,8 +20,8 @@ use serde_json::json;
 const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
-/// `fetch` (ruling 33 of plan 3b).
-const FLAGS: [&str; 38] = [
+/// `fetch` (ruling 33 of plan 3b), then the flag of the writes.
+const FLAGS: [&str; 39] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -60,6 +60,7 @@ const FLAGS: [&str; 38] = [
     "--fetch-allow-cidr",
     "--fetch-calls",
     "--fetch-connections",
+    "--writes-max-change-bytes",
 ];
 
 /// A command line of the flags of server code alone.
@@ -134,7 +135,9 @@ fn the_defaults_are_those_of_the_spec() {
         fetch_calls,
         fetch_connections,
         listeners,
+        max_change_bytes,
     } = settings.clone();
+    assert_eq!(max_change_bytes, 256 * 1024 * 1024);
     assert_eq!(listeners, ferrobase::listener_settings::ListenerSettings::default());
     assert_eq!(settings.pool().listener_calls, (shared_threads * 128 / 4).max(1), "a quarter of the places");
     assert_eq!(got_write_runtimes, write_runtimes);
@@ -562,6 +565,7 @@ fn each_flag_sets_its_field() {
         "10.0.0.0/8",
         "59",
         "63",
+        "2097153",
     ];
     let args: Vec<&str> = FLAGS.iter().zip(values).flat_map(|(flag, value)| [*flag, value]).collect();
     let settings = settings_of(&args);
@@ -609,6 +613,7 @@ fn each_flag_sets_its_field() {
         fetch_connections: 63,
         // The flags of server code do not set the limits of the listeners (`ListenerSettings::resolve` reads them).
         listeners: ferrobase::listener_settings::ListenerSettings::default(),
+        max_change_bytes: 2_097_153,
     };
     assert_eq!(settings, expected);
     // Each value differs from its default.
@@ -645,6 +650,7 @@ fn each_flag_sets_its_field() {
         "--failed-job",
         "--route",
         "--fetch",
+        "--writes",
     ];
     let printed: Vec<&str> = text
         .lines()

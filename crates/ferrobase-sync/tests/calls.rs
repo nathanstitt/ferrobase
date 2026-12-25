@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ferrobase_data::UserId;
 use ferrobase_sync::{
     auth::{CLOSE_SESSION_ENDED, SessionKind, Sockets},
-    calls::{CallAnswer, FunctionScope},
+    calls::{CallAnswer, CallFuture, CallRequest, Calls, FunctionScope},
     protocol::ErrorBody,
     test_support::{Client, FakeCalls, HANG_GUARD, TestAuthenticator, TestServer, start_with_calls, test_id},
 };
@@ -402,6 +402,37 @@ async fn next_kinds(client: &mut Client, count: usize) -> Vec<(String, Option<u6
 
 fn kind(name: &str, seq: u64) -> (String, Option<u64>) {
     (name.to_string(), Some(seq))
+}
+
+/// A function whose future records the commit of its field and then panics.
+struct PanicsAfterCommit(u64);
+
+impl Calls for PanicsAfterCommit {
+    fn function(&self, _name: &str) -> Option<FunctionScope> {
+        Some(FunctionScope::Write)
+    }
+
+    fn call(&self, request: CallRequest) -> CallFuture {
+        let seq = self.0;
+        Box::pin(async move {
+            request.commits.record(seq);
+            std::panic::resume_unwind(Box::new("a call that panics"))
+        })
+    }
+}
+
+/// A call whose future panicked after a commit answers `server_error` with the `seq` of that commit.
+#[tokio::test]
+async fn a_panicked_call_keeps_the_seq_of_its_commit() {
+    // The server writes first, so that the function has a committed `seq` to record.
+    let server = serve(&FakeCalls::new()).await;
+    let committed = server.write_full(insert_note(ONE_NOTE)).unwrap();
+    server.hub.attach_calls(Arc::new(PanicsAfterCommit(committed)));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1", "notes.add")).await;
+    let answer = client.next().await;
+    assert_eq!(refusal(&answer, "c1"), "server_error", "{answer}");
+    assert_eq!(answer["error"]["seq"].as_u64(), Some(committed), "{answer}");
 }
 
 /// H1: the commit frame of the write of a call goes before the answer of the call, which names the same `seq`.

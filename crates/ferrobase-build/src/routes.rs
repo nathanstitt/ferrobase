@@ -813,7 +813,8 @@ pub fn package_mounts(app: &Path) -> Result<PackageMounts, BuildError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PackageMounts::default()),
         Err(error) => return Err(io("read", "package.json")(error)),
     };
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
+    let json: serde_json::Value =
+        ferrobase_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
     package_mounts_of(&json)
 }
 

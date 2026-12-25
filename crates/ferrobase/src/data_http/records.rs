@@ -60,7 +60,7 @@ pub fn collection_of(body: &Bytes) -> Option<CollectionName> {
     struct Named {
         collection: String,
     }
-    serde_json::from_slice::<Named>(body).ok().and_then(|named| address_name(&named.collection))
+    ferrobase_json::from_slice::<Named>(body).ok().and_then(|named| address_name(&named.collection))
 }
 
 /// The collection of `address` for the log line, when [`CollectionName::parse`] accepts it; `None` else.
@@ -87,13 +87,13 @@ fn filter(value: Option<&Json>) -> Result<Option<ferrobase_data::Expr>, ApiError
 /// `invalid_expression`, `invalid_order` (also for a limit out of 1..1000), `invalid_cursor`, and the errors of the read.
 pub fn query(database: &Database, user: &User, bytes: &Bytes) -> Read {
     let body: QueryBody =
-        serde_json::from_slice(bytes).map_err(|error| ApiError::invalid_request(&format!("the query is not of the form: {error}")))?;
+        ferrobase_json::from_slice(bytes).map_err(|error| ApiError::invalid_request(&format!("the query is not of the form: {error}")))?;
     let name = collection(&body.collection)?;
     let filter = filter(body.filter.as_ref())?;
     // A page needs an order: with none, the rows come in the order of their ids (the server adds `id` last in any case).
     let order: Vec<OrderTerm> = match &body.order_by {
         None => vec![OrderTerm { field: "id".to_owned(), direction: Direction::Asc, nulls: Nulls::First }],
-        Some(value) => serde_json::from_value(value.clone())
+        Some(value) => ferrobase_json::from_value(value.clone())
             .map_err(|error| ApiError::new(400, "invalid_order", &format!("orderBy is not a list of order terms: {error}")))?,
     };
     let limit = match body.limit {
@@ -101,7 +101,7 @@ pub fn query(database: &Database, user: &User, bytes: &Bytes) -> Read {
         Some(limit) => usize::try_from(limit).unwrap_or(MAX_LIMIT + 1),
     };
     // The hash reads the request as plain JSON: the body is of the form, so this parse does not fail.
-    let whole: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+    let whole: Value = ferrobase_json::from_slice(bytes).unwrap_or(Value::Null);
     let part = |key: &str| whole.get(key).cloned().unwrap_or(Value::Null);
     let hash = cursor::query_hash(&body.collection, &part("where"), &part("orderBy"));
     let after = body.cursor.as_deref().map(|text| cursor::decode(text, hash)).transpose()?;
@@ -128,7 +128,7 @@ fn after_of(row: &Row, order: &[OrderTerm]) -> PageAfter {
     let scalar = |field: &str| {
         row.get(field)
             .and_then(|value| serde_json::to_value(value).ok())
-            .and_then(|value| serde_json::from_value(value).ok())
+            .and_then(|value| ferrobase_json::from_value(value).ok())
             .unwrap_or(Scalar::Null)
     };
     let id = match scalar("id") {
@@ -172,8 +172,8 @@ pub fn get(database: &Database, user: &User, address: &str, id: &str) -> Read {
 /// `invalid_request` for a body of another form, `unknown_collection`, `invalid_expression`, and the errors of the
 /// aggregate (such as `invalid_aggregate` and `too_many_groups`).
 pub fn aggregate(database: &Database, user: &User, body: &Bytes) -> Read {
-    let body: AggregateBody =
-        serde_json::from_slice(body).map_err(|error| ApiError::invalid_request(&format!("the aggregate is not of the form: {error}")))?;
+    let body: AggregateBody = ferrobase_json::from_slice(body)
+        .map_err(|error| ApiError::invalid_request(&format!("the aggregate is not of the form: {error}")))?;
     let name = collection(&body.collection)?;
     let filter = filter(body.filter.as_ref())?;
     let query = AggregateQuery { group_by: body.group_by.unwrap_or_default(), measures: body.measures };
@@ -195,5 +195,30 @@ mod tests {
         assert_eq!(named.as_deref(), Some("rmt/boards"));
         assert_eq!(address_name("users").map(|name| name.to_string()).as_deref(), Some("users"));
         assert_eq!(address_name("a b/c"), None);
+    }
+
+    /// The code of the answer of `records/query` with `body`, on a database of no collections.
+    fn query_code(body: &str) -> Option<String> {
+        let dir = ferrobase_testlog::private_tempdir();
+        let schema = ferrobase_data::Schema::from_compiled(
+            &ferrobase_data::PackageName::parse("demo").unwrap(),
+            r#"{"formatVersion":6,"collections":{}}"#,
+        )
+        .unwrap();
+        let database = Database::open(dir.path(), schema, ferrobase_data::Options::default()).unwrap();
+        let kind = ferrobase_sync::auth::SessionKind::ApiToken;
+        let user = ferrobase_sync::auth::session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
+        query(&database, &user, &Bytes::from(body.to_owned())).err().map(|error| error.code)
+    }
+
+    /// An `orderBy` that is the `RawValue` token object is `400 invalid_request` from the parse of the body: the parse
+    /// must not put the JSON of its string in its place. A key that only looks like the token passes the parse, and the
+    /// order check refuses an object.
+    #[test]
+    fn a_query_order_with_the_raw_value_token_key_is_invalid_request() {
+        let token = r#"{"collection":"users","orderBy":{"$serde_json::private::RawValue":"{\"a\":1}"}}"#;
+        assert_eq!(query_code(token).as_deref(), Some("invalid_request"), "the token key");
+        let similar = r#"{"collection":"users","orderBy":{"$serde_json::private::RawValue ":"{\"a\":1}"}}"#;
+        assert_eq!(query_code(similar).as_deref(), Some("invalid_order"), "a key that only looks like the token");
     }
 }

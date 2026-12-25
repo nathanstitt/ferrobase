@@ -1,5 +1,18 @@
 //! How a row value reads from JSON.
-use ferrobase_data::{Expr, Row, Value};
+use ferrobase_data::{Authority, CollectionName, Database, Expr, Op, Options, PackageName, Row, RowId, Schema, Value, WriteError, test_id};
+
+use crate::support;
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "notes": {
+            "fields": { "title": { "type": "text", "required": false }, "data": { "type": "json", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
 
 #[test]
 fn a_row_reads_from_json_with_exact_integers_and_real_fractions() {
@@ -21,6 +34,29 @@ fn an_array_or_an_object_reads_as_a_json_value_and_the_write_path_checks_it() {
     let row: Row = serde_json::from_str(r#"{"a":[1,{"b":null}],"c":{"d":"x"}}"#).unwrap();
     assert_eq!(row["a"], Value::Json(serde_json::json!([1, {"b": null}])));
     assert_eq!(row["c"], Value::Json(serde_json::json!({"d": "x"})));
+}
+
+/// The write path reads the stored row before an update: a stored json text with a token key of serde_json, which only
+/// raw SQL can have written, is a `storage` error.
+#[test]
+fn an_update_of_a_row_whose_stored_json_has_a_token_key_is_a_storage_error() {
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = Database::open(&dir.path().join("data"), schema.clone(), Options::default()).unwrap();
+    let ddl = support::ddl(&schema);
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let notes = CollectionName::parse("demo/notes").unwrap();
+    for (name, marker) in [("n1", "$serde_json::private::Number"), ("n2", "$serde_json::private::RawValue")] {
+        let id = test_id(name);
+        let row: Row = [("id".to_string(), Value::Text(id.clone()))].into();
+        db.write_as(&Authority::Full, vec![Op::Insert { collection: notes.clone(), row }]).unwrap();
+        let (data, row_id) = (format!(r#"{{"{marker}":"1"}}"#), id.clone());
+        db.with_writer(move |conn| conn.execute("UPDATE demo_notes SET data = ?1 WHERE id = ?2", [data, row_id])).unwrap().unwrap();
+        let set: Row = [("title".to_string(), Value::Text("b".to_string()))].into();
+        let update = Op::Update { collection: notes.clone(), id: RowId::from(id.as_str()), set };
+        let result = db.write_as(&Authority::Full, vec![update]);
+        assert!(matches!(&result, Err(WriteError::Storage(_))), "{marker}: {result:?}");
+    }
 }
 
 #[test]

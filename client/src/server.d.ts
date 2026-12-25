@@ -57,7 +57,10 @@ declare module 'ferrobase:server' {
      * The record of a collection, as the database returns it: `id`, each field, and the read-only `_version`. A record of
      * `db.find` with `expand` also has `expand`: the related records that the reader may see, by the last segment of each
      * path. A forward relation gives the record (the key is missing when the link is null or its target is hidden); a back
-     * relation (`comments_via_note`) gives a list. A related record has its own `expand` for the paths below it.
+     * relation (`comments_via_note`) gives the list of all readable children, empty for none. For a user's read, a path to
+     * a collection whose read rule has `exists` gives no key. A related record has its own `expand` for the paths below
+     * it. A key is never missing because the related rows were too large or too many: the find throws `result_too_large`,
+     * or `too_many_rows` for more than 1,000 readable children of one record.
      */
     export type Rec<A extends Address> = InferRow<Handle<A>> & { readonly _version: number; readonly expand?: Record<string, unknown> }
 
@@ -151,18 +154,78 @@ declare module 'ferrobase:server' {
             | { readonly delete: A; readonly id: string }
     }[Address]
 
+    /** A name of a `fields` list: `id`, `_version` or a field of the collection. `id` and `_version` are always returned. */
+    type ReadField<A extends Address> = (keyof InferRow<Handle<A>> & string) | '_version'
+    /** A record of a read with `fields`: `id`, `_version` and the named fields. */
+    export type Picked<A extends Address, F extends string> = Pick<InferRow<Handle<A>>, Extract<F | 'id', keyof InferRow<Handle<A>>>> & {
+        readonly _version: number
+        readonly expand?: Record<string, unknown>
+    }
+    /**
+     * A record of a read whose list is an array of names, not a tuple: the list can hold only some of the names of its
+     * type, so each named field is optional. `id` and `_version` are always there.
+     */
+    type LoosePicked<A extends Address, F extends string> = Pick<InferRow<Handle<A>>, Extract<'id', keyof InferRow<Handle<A>>>> &
+        Partial<Pick<InferRow<Handle<A>>, Extract<F, keyof InferRow<Handle<A>>>>> & {
+            readonly _version: number
+            readonly expand?: Record<string, unknown>
+        }
+    /** An expand path: the full related records, or `{ path, fields }` for only those fields of the related records. */
+    export type ExpandPath = string | { readonly path: string; readonly fields: readonly string[] }
+    type FindQuery<A extends Address> = {
+        readonly where?: Where<A>
+        readonly orderBy?: OrderBy<A>
+        readonly limit?: number
+    } & (
+        | {
+              /**
+               * 1 to 16 relation paths, as a subscription's `expand`, such as `author` or `comments_via_note.author`. An
+               * item is a path (the full related records) or `{ path, fields }` (only those fields of the related records).
+               */
+              readonly expand?: readonly ExpandPath[]
+              readonly maxBytes?: undefined
+          }
+        | {
+              readonly expand?: undefined
+              /**
+               * The most stored bytes of the rows, an integer from 1 to 2^53 - 1 and at most the memory limit of the
+               * call (above it: `invalid_request`). Each row counts the stored bytes of the columns that the read
+               * selects (the listed `fields`, `id`, `_version`, and the columns of a field read rule): a text or a blob
+               * its byte length, a number 8, null 0. The read measures a row before it copies it. When the next row
+               * does not fit, the read throws `result_too_large` and gives no rows. With no `maxBytes`, the bound is a
+               * quarter of the memory limit of the call (a JS string can take 2 bytes for each UTF-8 byte of a text),
+               * and the message gives it as `the default read bound N (call memory / 4)`.
+               * Not with `expand` (at run time a `TypeError`): a find with `expand` bounds its root rows and its related
+               * rows at an eighth of the call memory each, and throws `result_too_large` above either.
+               */
+              readonly maxBytes?: number
+          }
+    )
+
+    // One signature, not two overloads: a wrong `where` keeps its own error (TS2322), not "No overload matches this call".
+    type FieldList<A extends Address> = readonly ReadField<A>[] | undefined
+    /** The record of a read: `Rec<A>` with no `fields`; with a tuple `Picked<A, ...>`; with an array `LoosePicked<A, ...>`. */
+    type ReadRecord<A extends Address, F> = F extends readonly string[]
+        ? number extends F['length']
+            ? LoosePicked<A, F[number]>
+            : Picked<A, F[number]>
+        : Rec<A>
+
     export interface ReadDb {
-        get<A extends Address>(collection: A, id: string): Promise<Rec<A> | null>
-        find<A extends Address>(
+        /**
+         * With `fields`, the record has only `id`, `_version` and the named fields. A record whose stored bytes are above
+         * a quarter of the memory limit of the call throws `result_too_large`.
+         */
+        get<A extends Address, const F extends FieldList<NoInfer<A>> = undefined>(
             collection: A,
-            query?: {
-                readonly where?: Where<NoInfer<A>>
-                readonly orderBy?: OrderBy<NoInfer<A>>
-                readonly limit?: number
-                /** 1 to 16 relation paths, as a subscription's `expand`, such as `author` or `comments_via_note.author`. */
-                readonly expand?: readonly string[]
-            }
-        ): Promise<Rec<A>[]>
+            id: string,
+            options?: { readonly fields?: F }
+        ): Promise<ReadRecord<A, F> | null>
+        /** With `fields`, each record has only `id`, `_version` and the named fields. */
+        find<A extends Address, const F extends FieldList<NoInfer<A>> = undefined>(
+            collection: A,
+            query?: FindQuery<NoInfer<A>> & { readonly fields?: F }
+        ): Promise<ReadRecord<A, F>[]>
     }
     /** The function of a measure of `db.aggregate`. */
     export type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max'
@@ -181,7 +244,7 @@ declare module 'ferrobase:server' {
         /**
          * The groups of the rows that the reader may see (the same groups as an `agg` frame of the same user), in key order.
          * A text group field (text, enum, relation) groups by bytes: "Foo" and "foo" are two groups.
-         * With no `groupBy`, one group with `group: []`. 0 to 2 group fields and 1 to 8 measures; no field with a field read rule.
+         * With no `groupBy`, one group with `group: []`. 0 to 2 group fields and 1 to 8 measures; no field with a field read rule, except for server code with full authority (`db`, `tx`, `ctx.admin.db`, the `ctx.db` of a hook).
          */
         aggregate<A extends Address>(
             collection: A,
@@ -197,9 +260,32 @@ declare module 'ferrobase:server' {
     export interface WriteOptions {
         readonly key?: string
     }
+    /**
+     * The options of `create` and `update`. With `record: false` the write reads and gives no record (the promise
+     * resolves to `undefined`), so a write beside a large row does not hold that row in the call. This `record` is a
+     * flag; the `record` of a create op of `batch` is the row. `delete` and `batch` give no record and refuse it, and
+     * an unknown key is a `TypeError`.
+     *
+     * Outside a transaction, a write whose record does not fit in the memory of the call is still committed: it throws
+     * a [`FerrobaseError`] `written_not_sent` whose `seq` is the sequence of the commit. Read the row again, or write
+     * with `record: false`. A job run again gets the same error. Inside a transaction or a hook, running out of memory
+     * ends the call and the transaction rolls back.
+     */
+    export interface CreateOptions extends WriteOptions {
+        readonly record?: boolean
+    }
+    /** The options of `update`: as [`CreateOptions`]. */
+    export interface UpdateOptions extends WriteOptions {
+        readonly record?: boolean
+    }
     export interface UserDb extends ReadDb, AggregateDb {
-        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions): Promise<Rec<A>>
-        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions): Promise<Rec<A>>
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options: WriteOptions & { readonly record: false }): Promise<void>
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions & { readonly record?: true }): Promise<Rec<A>>
+        // A `record` known only at run time: the record or `undefined`.
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: CreateOptions): Promise<Rec<A> | undefined>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options: WriteOptions & { readonly record: false }): Promise<void>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions & { readonly record?: true }): Promise<Rec<A>>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: UpdateOptions): Promise<Rec<A> | undefined>
         delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
         batch(operations: readonly BatchOperation[], options?: WriteOptions): Promise<void>
     }
@@ -483,7 +569,8 @@ declare module 'ferrobase:server' {
     /**
      * A `before` hook of a `create`: it changes `record` in place. `authority` is that of the op: a write of the hook's
      * own `db` is `full`, and its hooks keep the caller as `user`. `origin` is that of the write of the op: the hooks of a
-     * write of the hook's own `db` see `hook`.
+     * write of the hook's own `db` see `hook`. A `json` field of each hook row is parsed at its first read, and one
+     * that no hook changes keeps its stored text (README "The rows of a hook").
      */
     export interface BeforeCreateContext<A extends Address> {
         readonly record: Rec<A>
@@ -1311,13 +1398,121 @@ declare module 'ferrobase:server' {
         delete(id: string): Promise<true>
     }
 
+    /**
+     * An address of `mail.send`: a bare address (`ann@example.test`), or an address with a display name. An address is
+     * ASCII. A name is 1 to 128 bytes of UTF-8 with no `"`, `<`, `>`, line break or hidden character, and no space at its
+     * start, at its end or next to a space; a non-ASCII name, or a name that holds `=?`, is sent as an encoded word. A
+     * hidden character is a control or format character (Unicode Cf), U+2028, U+2029, U+034F, U+115F, U+1160, U+2800,
+     * U+3164, a variation selector or a tag character.
+     */
+    export type MailAddress = string | { readonly address: string; readonly name?: string }
+
+    /**
+     * An attachment of `mail.send`. `name` is the filename: 1 to 255 bytes with no `"`, `<`, `>`, `/`, `\`, line break or
+     * hidden character, and no space at its start, at its end or next to a space; a filename that holds `=?` is sent in
+     * the RFC 2231 form. `type` is a content type `token/token` of at most 127 bytes, with no parameters. `bytes` is the
+     * content: the server reads only the bytes of the view, and the JS makes no copy of them.
+     */
+    export interface MailAttachment {
+        readonly name: string
+        readonly type: string
+        readonly bytes: Uint8Array | ArrayBufferView | ArrayBuffer
+    }
+
+    /**
+     * The value of the header `Auto-Submitted` (RFC 3834). `auto-generated` is the default. Use `no` only for a mail that a
+     * person writes and sends through server code (a message of a user to another user).
+     */
+    export type MailAutoSubmitted = 'auto-generated' | 'auto-replied' | 'auto-forwarded' | 'no'
+
+    /**
+     * One header of the app. `name` is `X-` and then letters, digits or `-`, at most 64 bytes; it is not `X-Ferrobase-…`
+     * and not a header that the server writes. `value` is 1 to 256 bytes of UTF-8 with no line break or hidden character;
+     * a non-ASCII value, or a value that holds `=?`, is sent as encoded words.
+     */
+    export interface MailHeader {
+        readonly name: string
+        readonly value: string
+    }
+
+    /** The limits of `mail.send` on this server: the keys `mail.*` of the same names. */
+    export interface MailLimits {
+        /** The most recipients (`to`, `cc` and `bcc`) of one mail. */
+        readonly maxRecipients: number
+        /** The most attachments of one mail. */
+        readonly maxAttachments: number
+        /** The most bytes of all attachments of one mail, before encoding. */
+        readonly maxAttachmentBytes: number
+        /** The most bytes of one encoded mail. */
+        readonly maxMessageBytes: number
+        /** The most `mail.send` calls of the server in one minute. */
+        readonly sendsPerMinute: number
+        /** The most `mail.send` calls of one package in one minute (the resolved `mail.packageSendsPerMinute`). */
+        readonly packageSendsPerMinute: number
+    }
+
+    /**
+     * The options of `mail.send`. The content is either `template` with an optional `data`, or `subject` and `text` with an
+     * optional `html`.
+     */
+    export interface MailSendOptions {
+        /** One address or a list of them: at least one. */
+        readonly to: MailAddress | readonly MailAddress[]
+        readonly cc?: MailAddress | readonly MailAddress[]
+        /** Only in the envelope of the mail: no header names a bcc address. */
+        readonly bcc?: MailAddress | readonly MailAddress[]
+        /** The `Reply-To` of this mail, in place of `mail.replyTo`. */
+        readonly replyTo?: MailAddress
+        /** The name of the sender, in place of the name of `mail.from`. The address of `mail.from` does not change. */
+        readonly fromName?: string
+        /** One line of at most 512 bytes. */
+        readonly subject?: string
+        /** At most 1 MiB. */
+        readonly text?: string
+        /** At most 1 MiB. */
+        readonly html?: string
+        /** The name of a template of the app in `mail/`, `[a-z][a-z0-9_-]{0,63}`; never a template of auth. */
+        readonly template?: string
+        /** The values of the template: a plain object of at most 64 KiB of JSON. */
+        readonly data?: Record<string, unknown>
+        /** At most `mail.maxAttachments` attachments of at most `mail.maxAttachmentBytes` bytes in all. */
+        readonly attachments?: readonly MailAttachment[]
+        /** The value of `Auto-Submitted`; `auto-generated` when absent. */
+        readonly autoSubmitted?: MailAutoSubmitted
+        /** One header of the app. */
+        readonly header?: MailHeader
+    }
+
     /** The answer of `mail.send`. */
     export interface MailSent {
         /** `smtp` when the server sends mail through an SMTP server, `capture` when it writes the mail to a file. */
         readonly transport: 'smtp' | 'capture'
         /** The SMTP code of the answer of the server, or null when the transport has none. */
         readonly code: number | null
+        /** The number of recipients of the mail: `to`, `cc` and `bcc`. */
+        readonly recipients: number
+        /**
+         * The addresses that the SMTP server refused while it took the mail for the others, in the order of the request
+         * (`to`, then `cc`, then `bcc`). Empty when it refused none, and always empty for `capture`. Each of them got no
+         * mail. A 4xx refusal is temporary: send to that address again later. A 5xx refusal is permanent: a new send to
+         * that address fails again.
+         */
+        readonly refused: readonly string[]
     }
+
+    /** The code of a `FerrobaseError` of `mail.send`. See `mail.send` for when each comes. */
+    export type MailErrorCode =
+        | 'invalid_request'
+        | 'invalid_email'
+        | 'not_found'
+        | 'rate_limited'
+        | 'too_many_recipients'
+        | 'attachment_too_large'
+        | 'limit_exceeded'
+        | 'mail_refused'
+        | 'mail_deferred'
+        | 'mail_failed'
+        | 'unavailable_here'
 
     /**
      * Mail of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard, a `before` or
@@ -1325,22 +1520,34 @@ declare module 'ferrobase:server' {
      */
     export const mail: {
         /**
-         * Sends one mail to one address (`to`), from `mail.from` of the server; call it again for each address. The content is
-         * either `template` (the name of a template of the app in `mail/`, `[a-z][a-z0-9_-]{0,63}`) with `data` (a plain object
-         * of at most 64 KiB of JSON), or `subject` (one line, at most 512 bytes) and `text` (at most 1 MiB) with an optional
-         * `html` (at most 1 MiB). `replyTo` is one address. A value that the checks refuse is `invalid_request` (a wrong type is
-         * a `TypeError`); an unknown template is `not_found`; over `mail.sendsPerMinute` is `rate_limited`; a refusal of the
-         * SMTP server (5xx) is `mail_refused`; each other failure (4xx, network, TLS, time, credentials) is `mail_failed`.
+         * Sends one mail from `mail.from` of the server to the recipients of `to`, `cc` and `bcc`. Each mail has the header
+         * `X-Ferrobase-Origin: package/<name>` (the package of the caller) and `Auto-Submitted`. One call counts one mail in
+         * `mail.sendsPerMinute` and one in `mail.packageSendsPerMinute` of its package (by default half of
+         * `mail.sendsPerMinute`, at least 1), all or none, whatever its number of recipients. When the mails in flight fill
+         * the memory budget of the server ((`mail.smtp.pool` + 1) × `mail.maxMessageBytes`), a call waits. A wrong type is a `TypeError` with no code. The codes
+         * (`MailErrorCode`):
+         * - `invalid_request`: a value that the checks refuse: an unknown option, an empty `to` list, one address two times in `to`,
+         *   `cc` and `bcc` (case is ignored), a bad name, filename, type, subject or header, a text that is too large.
+         * - `invalid_email`: an address of `to`, `cc`, `bcc` or `replyTo` that is not one bare address.
+         * - `not_found`: no template of that name.
+         * - `rate_limited`: over `mail.sendsPerMinute` or `mail.packageSendsPerMinute`; the message names the key.
+         * - `too_many_recipients`: more recipients than `mail.maxRecipients` (or 500).
+         * - `attachment_too_large`: more attachment bytes than `mail.maxAttachmentBytes` (or 25 MiB), or attachments that do
+         *   not fit the memory of the call (raise `routeMemoryMb` of a route or rpc function).
+         * - `limit_exceeded`: more attachments than `mail.maxAttachments` (or 50), a mail over `mail.maxMessageBytes`, or too
+         *   many mails and fetches of the call in flight.
+         * - `mail_refused`: the SMTP server refused the mail: a 5xx reply to MAIL, to DATA or to the end of the data, or
+         *   each recipient refused with at least one 5xx. Do not try again.
+         * - `mail_deferred`: the mail certainly did not go: a fault before or during the connect, TLS or AUTH (also a 5xx
+         *   reply there and a refused password), a 4xx reply to MAIL, to DATA or to the end of the data, or each recipient refused with a
+         *   4xx. A retry is safe.
+         * - `mail_failed`: the outcome is unknown: the connection closed, failed or timed out after the whole mail was sent.
+         *   A retry can send the mail two times.
+         * - `unavailable_here`: not allowed in this place, or no mail service.
          */
-        send(options: {
-            readonly to: string
-            readonly replyTo?: string
-            readonly subject?: string
-            readonly text?: string
-            readonly html?: string
-            readonly template?: string
-            readonly data?: Record<string, unknown>
-        }): Promise<MailSent>
+        send(options: MailSendOptions): Promise<MailSent>
+        /** The limits of `mail.send` on this server. It throws `unavailable_here` where `mail.send` throws it. */
+        limits(): Promise<MailLimits>
     }
 
     /** The options of `push.send`: the devices (exactly one of `users` and `devices`) and the message. */
@@ -1559,6 +1766,18 @@ declare module 'ferrobase:server' {
         removeSelf(options?: { readonly options?: Readonly<Record<string, unknown>>; readonly dryRun?: boolean }): Promise<DeleteAnswer>
     }
 
+    /**
+     * The error of a primitive. `seq` is only on `written_not_sent`: the sequence of the commit of a write whose record
+     * was not sent to the call.
+     */
+    export interface FerrobaseError extends Error {
+        readonly name: 'FerrobaseError'
+        readonly code: string
+        readonly field?: string
+        readonly reason?: string
+        readonly seq?: number
+    }
+
     /** The error that rejects a write: `throw reject('last_owner', 'A project needs one owner', { field: 'role' })`. */
     export function reject(code: string, message: string, options?: { readonly field?: string }): Error & {
         readonly code: 'rejected'
@@ -1583,6 +1802,14 @@ declare module 'ferrobase:server' {
      * then the ids are random (spec section 11.4).
      */
     export function newId(): string
+
+    /**
+     * The size in bytes (UTF-8) of the JSON of `record[field]`, for a row that a hook got or any other object. A `json`
+     * field of a hook row that no code read or set is measured by its stored text, with no parse; each other value by
+     * `JSON.stringify`. A field that the record does not have is 0. Throws a `TypeError` for a `record` that is not an
+     * object or a `field` that is not a string.
+     */
+    export function jsonBytes(record: object, field: string): number
 
     /**
      * The identity of the build that holds this code: the same values as `build` of `ferrobase:packages` (README "What

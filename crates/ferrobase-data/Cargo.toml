@@ -18,6 +18,8 @@ thiserror.workspace = true
 serde.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: each JSON text that is not a stored value of a row parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 sha2.workspace = true
 # 8 random bytes for the database id (version of Cargo.lock).
 getrandom = { version = "=0.3.4", features = ["std"] }
@@ -61,10 +63,18 @@ percent-encoding.workspace = true
 # `trace`: a capture that records the spans that it closes (fix I), and of the log events of the writer thread
 # (`tests/dry_run.rs`, test D4).
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The counting global allocator of `tests/reassign_memory.rs` (bar B2 of G118). The workspace forbids unsafe code, and an
+# allocator needs it; the crate keeps it there.
+peak_alloc = "=0.3.0"
 
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# Its own binary: it holds a global allocator, which must not count the other tests.
+[[test]]
+name = "reassign_memory"
+path = "tests/reassign_memory.rs"
 
 [lints]
 workspace = true

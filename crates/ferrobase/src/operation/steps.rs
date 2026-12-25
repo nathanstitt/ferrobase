@@ -262,7 +262,7 @@ fn local_source(dir: &Path) -> String {
 
 /// The directory that the stored row of an operator package names, or `None` for another source.
 fn stored_dir(row: &PackageRow) -> Option<PathBuf> {
-    let source: Value = serde_json::from_str(&row.source).ok()?;
+    let source: Value = ferrobase_json::from_str(&row.source).ok()?;
     source.get("local").and_then(Value::as_str).map(PathBuf::from)
 }
 
@@ -406,7 +406,7 @@ async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[Package
 pub(crate) fn installed_of(rows: &[PackageRow]) -> Result<Vec<Installed>, OpRefused> {
     rows.iter()
         .map(|row| {
-            let manifest: CompiledManifest = serde_json::from_str(&row.manifest).map_err(|error| {
+            let manifest: CompiledManifest = ferrobase_json::from_str(&row.manifest).map_err(|error| {
                 OpRefused::new("plan_internal_error", format!("the stored manifest of {} does not read: {error}", row.name))
             })?;
             let name = PackageName::parse(&row.name).map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?;
@@ -427,7 +427,7 @@ fn stem(name: &str) -> String {
 fn stored_collections(row: &PackageRow, package: &PackageName) -> Result<(Vec<CollectionName>, FileFields), OpRefused> {
     let Some(json) = &row.schema else { return Ok((Vec::new(), Vec::new())) };
     let internal = |text: String| OpRefused::new("plan_internal_error", text);
-    let manifest: CompiledManifest = serde_json::from_str(&row.manifest)
+    let manifest: CompiledManifest = ferrobase_json::from_str(&row.manifest)
         .map_err(|error| internal(format!("the stored manifest of {} does not read: {error}", row.name)))?;
     let parse = |name: &str| PackageName::parse(name).map_err(|error| internal(error.to_string()));
     let peers = Peers {
@@ -1235,7 +1235,7 @@ pub(crate) fn end_of_hold(data: &Path, id: &str, result: Result<(), ferrobase_da
         }
         Err(ferrobase_data::OperationError::Work(text)) => {
             step_line(id, "migrate", "failed");
-            let error = serde_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
+            let error = ferrobase_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
             (OpState::Failed, Some(error))
         }
         Err(ferrobase_data::OperationError::Writer(error)) => {

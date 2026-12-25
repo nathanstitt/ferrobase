@@ -83,6 +83,7 @@ hooks.beforeSeat(async (ctx) => {
             tokens: () => tokens.sign({ purpose: 'login', subject: 's', ttl: 60000 }),
             fetch: () => fetch('https://example.test/'),
             mail: () => mail.send({ to: ['a@example.test'], subject: 's', text: 't' }),
+            mailLimits: () => mail.limits(),
             push: () => push.send({ users: [ctx.user.id], title: 't' }),
             timer: () => new Promise((resolve) => setTimeout(resolve, 1)),
         }
@@ -360,8 +361,7 @@ fn a_seat_rule_has_no_db_no_kv_no_jobs_and_no_network() {
     let mut row = user("p1", "member");
     row.insert("name".to_string(), text("pure"));
     let codes = refused_json(server.db.write_as(&Authority::Full, vec![insert(row)]));
-    let unavailable =
-        "ctxGet ctxUpdate dbGet dbFind dbCreate dbAs dbTransaction dbSql kvSet kvGet enqueue secrets tokens fetch mail push timer";
+    let unavailable = "ctxGet ctxUpdate dbGet dbFind dbCreate dbAs dbTransaction dbSql kvSet kvGet enqueue secrets tokens fetch mail mailLimits push timer";
     let mut expected: serde_json::Map<String, Json> =
         unavailable.split(' ').map(|key| (key.to_string(), json!("unavailable_here"))).collect();
     expected.insert("config".to_string(), json!(2));
@@ -522,7 +522,7 @@ fn a_session_with_no_runtime_keeps_the_seat_rules_and_fails_closed() {
     let tx = server.db.transaction_for(origin, ferrobase_data::HookAuthority::Full, session).unwrap();
     let set: Row = [("role".to_string(), text("member"))].into_iter().collect();
     let grant = Op::Update { collection: users(), id: ferrobase_data::RowId::from(test_id("g1")), set };
-    match tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![grant] }) {
+    match tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![grant] }) {
         TxReply::Failed(error) => assert_eq!(error.code, "seat_check_failed", "{error:?}"),
         other => panic!("the seat grant was not refused: {other:?}"),
     }

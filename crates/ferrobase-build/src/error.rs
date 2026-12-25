@@ -889,7 +889,7 @@ pub enum BuildError {
     /// worklets transform of a module, or the lowering of block scoping in the final chunk.
     #[error("{file}: the native step {step} failed: {reason}")]
     NativeTransform {
-        /// The step: `codegen`, `flow-strip`, `worklets` or `block-scoping`.
+        /// The step: `codegen`, `flow-strip`, `class-fields`, `worklets` or `block-scoping`.
         step: &'static str,
         /// The file as the app shows it (relative to the app, or from its `node_modules` part), or
         /// `bundle.js` for the final chunk.

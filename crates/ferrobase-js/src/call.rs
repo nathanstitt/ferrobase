@@ -280,7 +280,7 @@ pub enum CallEnd {
     Done {
         /// The JSON text of the result.
         result: String,
-        /// The JSON text of the record after a create or update `before` hook.
+        /// After a create or update `before` hook, the JSON text of what it changed in the record: `{ set, removed }`.
         record: Option<String>,
     },
     /// A thrown value. `code`, `reason` and `field` are those of a `FerrobaseError`.

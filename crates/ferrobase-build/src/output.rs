@@ -860,11 +860,11 @@ fn known_manifest(dir: &Path) -> Option<BuildManifest> {
     if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let value: serde_json::Value = ferrobase_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
     if value.get("formatVersion") != Some(&serde_json::json!(FORMAT_VERSION)) {
         return None;
     }
-    serde_json::from_value(value).ok()
+    ferrobase_json::from_value(value).ok()
 }
 
 /// The kind of output directory that a build replaces: each kind has its own manifest, and a build of
@@ -902,7 +902,7 @@ impl OutputKind {
         if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
             return None;
         }
-        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        let value: serde_json::Value = ferrobase_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
         value.get("buildId")?.as_str()?;
         let found = value.get("formatVersion")?.as_u64()?;
         (1..u64::from(self.format_version())).contains(&found).then_some(found)
@@ -1289,13 +1289,13 @@ impl ManifestReader<'_> {
         }
         let text = std::fs::read_to_string(&manifest_path).map_err(read)?;
         no_duplicate_keys(&text).map_err(|e| invalid(e.to_string()))?;
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+        let value: serde_json::Value = ferrobase_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
         match value.get("formatVersion") {
             Some(found) if *found == serde_json::json!(version) => {}
             Some(found) => return Err(ManifestError::UnsupportedVersion { manifest: name, found: found.to_string(), supported: version }),
             None => return Err(invalid("missing field `formatVersion`".into())),
         }
-        serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
+        ferrobase_json::from_value(value).map_err(|e| invalid(e.to_string()))
     }
 
     /// Checks the list of files: clean paths, no two that differ only by letter case ([`fold_case`]), hashes of 64
