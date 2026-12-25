@@ -19,8 +19,8 @@ use crate::{
     capture::has_net_change,
     database::{
         Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing,
-        aggregate_on, apply, begin_batch, check_answer_size, finish_batch, log_slow, run_before_commit, store_keyed_refusal,
-        store_unchanged, stored_key, stored_transaction_on, transaction_gone, write_storage,
+        aggregate_on, apply, begin_batch, check_answer_size, check_batch_max_bytes, finish_batch, log_slow, run_before_commit,
+        store_keyed_refusal, store_unchanged, stored_key, stored_transaction_on, transaction_gone, write_storage,
     },
     job_tx::{self, JobTx},
     names::{CollectionName, PackageName, RowId},
@@ -265,7 +265,9 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         }
         let place = Place { origin: &self.origin, outer: self.outer, chain: &self.chain, guards_in_tx: true, records: wanted };
         let mut records = Vec::new();
-        let mut failure = None;
+        // All the ops are checked before the first guard or hook; a refused write applies none and the caller can go on.
+        let mut failure = check_batch_max_bytes(self.w.schema, &ops).err();
+        let ops = if failure.is_none() { ops } else { Vec::new() };
         for op in ops {
             // One request cannot hold the writer past its end: the end is checked before each op, also for an op
             // with no hook.

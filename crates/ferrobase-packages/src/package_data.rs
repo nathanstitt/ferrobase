@@ -737,7 +737,11 @@ impl PackageData {
             let stored = self.database().stored_rows(user, &op_ids(&ops)).map_err(query_error)?;
             let old: Vec<Option<Row>> =
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &origin, &ops, &old).map_err(write_error)?;
+            // A value above its `maxBytes` is refused here, before a guard gets a copy of it.
+            self.database()
+                .check_max_bytes(&ops)
+                .and_then(|()| code.guard(held.as_mut(), user, &origin, &ops, &old))
+                .map_err(write_error)?;
         }
         Ok(Ready { ops, expect, session, decided, origin })
     }

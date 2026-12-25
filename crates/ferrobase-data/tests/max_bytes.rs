@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Options, PackageName, Row,
-    Schema, User, Value, WriteError, test_id,
+    Authority, CollectionName, Database, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Options, Origin,
+    PackageName, Row, Schema, TxReply, TxRequest, User, Value, WriteError, test_id,
 };
 use serde_json::json;
 
@@ -213,4 +213,41 @@ fn an_update_that_does_not_write_the_field_is_not_checked_against_it() {
     // A write of the field is checked, also with the stored value.
     let (result, calls) = write_with_hooks(&db, update("n1", "data", data), |_| {});
     assert_eq!((refusal(result), calls), (too_long("data", DATA_MAX + 1, "JSON text", DATA_MAX), 0));
+}
+
+/// A good op, then an op above the limit.
+fn good_then_long() -> Vec<Op> {
+    vec![insert("n1", "data", Value::Null), insert("n2", "data", string_of(DATA_MAX + 1))]
+}
+
+#[test]
+fn a_server_batch_is_checked_whole_before_its_first_hook() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_limited(dir.path());
+    let (session, seen) = hooks(|_| {});
+    let result = db.write_keyed_with(&Authority::Full, Origin::new(String::new(), None), None, good_then_long(), Some(session)).map(|_| ());
+    assert_eq!((refusal(result), seen.count()), (too_long("data", DATA_MAX + 1, "JSON text", DATA_MAX), 0));
+    assert_eq!(stored(&db, "n1"), None);
+}
+
+#[test]
+fn a_write_of_a_transaction_is_checked_whole_before_its_first_hook() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_limited(dir.path());
+    let (session, seen) = hooks(|_| {});
+    let tx = crate::scripted::full_transaction(&db, Origin::new("max-bytes-tx".into(), None), session).unwrap();
+    let write = |ops| tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops });
+
+    let reply = write(good_then_long());
+    let TxReply::Failed(error) = reply else { panic!("not refused: {reply:?}") };
+    assert_eq!((error.code, error.field.as_deref(), seen.count()), ("invalid_row", Some("data"), 0), "{}", error.message);
+
+    // The refusal is a decision about the ops: the transaction goes on.
+    let reply = write(vec![insert("n3", "data", Value::Null)]);
+    assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+    let reply = tx.request(TxRequest::Commit { key: None });
+    assert!(matches!(reply, TxReply::Committed(_)), "{reply:?}");
+    assert_eq!(seen.count(), 1);
+    assert_eq!(stored(&db, "n1"), None);
+    assert!(stored(&db, "n3").is_some());
 }

@@ -1867,6 +1867,22 @@ fn check_max_bytes(name: &CollectionName, spec: &Collection, sent: &Row) -> Resu
     Ok(())
 }
 
+/// [`check_max_bytes`] for all the ops of a write, so that a write that one op refuses runs no guard and no hook of
+/// another op. An unknown collection passes: `apply` refuses it.
+pub(crate) fn check_batch_max_bytes(schema: &Schema, ops: &[Op]) -> Result<(), WriteError> {
+    for op in ops {
+        let (collection, sent) = match op {
+            Op::Insert { collection, row } => (collection, row),
+            Op::Update { collection, set, .. } => (collection, set),
+            Op::Delete { .. } => continue,
+        };
+        if let Some(spec) = schema.collections.get(collection) {
+            check_max_bytes(collection, spec, sent)?;
+        }
+    }
+    Ok(())
+}
+
 /// The bytes that SQLite's record of a row needs beside the fields: `_version`, `_seq` and the sizes of the record.
 const ROW_OVERHEAD_BYTES: usize = 128;
 
@@ -2710,7 +2726,8 @@ fn changed_id(collection: CollectionName) -> WriteError {
 
 /// Applies one op of the batch, for `authority`. The rule steps are the three `authorize_*` functions
 /// (`crate::authority`); the validation steps run for each authority. A sent value above the `maxBytes` of its field is
-/// refused first, before a guard or a `before` hook gets the op. With a session, the guards (only with
+/// refused first, before a guard or a `before` hook gets the op; the callers check all the ops of a write the same way
+/// before the first one (`check_batch_max_bytes`). With a session, the guards (only with
 /// `place.guards_in_tx` and a user) run before the rules, and the `before` hooks run after the rules and the first
 /// type check, before the second `normalize`; for a delete, after the rule and
 /// before the statement. The values that a hook gives back pass the type check, the id check and the relation
@@ -3453,7 +3470,9 @@ fn write_batch(
     let mut records: Vec<(CollectionName, Row)> = Vec::new();
     // The (collection, id) of each record that a create op made, for `_writes.created` of a job key.
     let mut created: Vec<(String, String)> = Vec::new();
-    let mut failure = None;
+    // The whole batch is checked before its first guard or hook; a refused batch applies no op.
+    let mut failure = check_batch_max_bytes(schema, &ops).err();
+    let ops = if failure.is_none() { ops } else { Vec::new() };
     for (index, op) in ops.into_iter().enumerate() {
         let current: Option<&mut dyn HookSession> = match session.as_mut() {
             Some(session) => Some(&mut **session),
@@ -10763,25 +10782,14 @@ impl Database {
         self.served.snapshot().0
     }
 
-    /// Refuses a value of `ops` above the `maxBytes` of its field, as the write does. A caller that runs the guards of
-    /// a client batch before the write calls it first, so that no guard gets a copy of such a value.
+    /// Refuses a value of `ops` above the `maxBytes` of its field, as the write does: all the ops are checked. A
+    /// caller that runs guards before the write calls it first, so that no guard gets a copy of such a value.
     ///
     /// # Errors
     ///
     /// `invalid_row` with the field. An unknown collection passes: the write refuses it.
     pub fn check_max_bytes(&self, ops: &[Op]) -> Result<(), WriteError> {
-        let schema = self.schema();
-        for op in ops {
-            let (collection, sent) = match op {
-                Op::Insert { collection, row } => (collection, row),
-                Op::Update { collection, set, .. } => (collection, set),
-                Op::Delete { .. } => continue,
-            };
-            if let Some(spec) = schema.collections.get(collection) {
-                check_max_bytes(collection, spec, sent)?;
-            }
-        }
-        Ok(())
+        check_batch_max_bytes(&self.schema(), ops)
     }
 
     /// The record layer of the packages now (`Options::packages`, or the access of the last operation).
