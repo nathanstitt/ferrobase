@@ -18,9 +18,9 @@ use std::{
 };
 
 use ferrobase_data::{
-    AggregateFn, AggregateQuery, Authority, CheckOperation, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError,
-    HookKind, HookLimits, HookReply, HookSession, HookTable, Measure, Op, Operation, Options, Origin, PackageName, RequestFault, Row,
-    Schema, TxHandle, TxReply, TxRequest, TxServer, User, Value, WriteError, test_id,
+    AggregateFn, AggregateQuery, AuditEvent, Authority, CheckOperation, CollectionName, Commit, Database, DbError, HookCall, HookDeadline,
+    HookError, HookKind, HookLimits, HookReply, HookSession, HookTable, KvOp, Measure, NewJob, Op, OpKind, Operation, Options, Origin,
+    PackageName, RequestFault, Row, Schema, TxHandle, TxReply, TxRequest, TxServer, User, Value, WriteError, test_id,
 };
 use scripted::{Script, Scripted, keeps, never_ends, record_of, spends};
 use timer::TestTimer;
@@ -549,6 +549,72 @@ fn a_read_past_the_end_of_db_transaction_does_not_run() {
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
     assert_closed_by_its_end("past-end-read");
+}
+
+fn kv_get() -> KvOp {
+    KvOp::Get { package: "demo".into(), key: "k".into() }
+}
+
+fn kv_set() -> KvOp {
+    KvOp::Set { package: "demo".into(), key: "k".into(), value: "1".into(), ttl_ms: None, if_absent: false }
+}
+
+/// The message of `request` when it comes after the end of `db.transaction`.
+fn late_message(request_id: &str, request: TxRequest) -> String {
+    let (fx, timer) = open_timed(long_limits());
+    let tx = begin(&fx, request_id);
+    timer.advance(Duration::from_secs(3601));
+    let late = failed(tx.request(request));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    late.message
+}
+
+#[test]
+fn a_kv_get_past_the_end_of_db_transaction_is_the_timeout_of_a_read() {
+    assert_eq!(late_message("late-kv-get", TxRequest::Kv(kv_get())), "the server could not do this read in time");
+}
+
+#[test]
+fn a_kv_set_past_the_end_of_db_transaction_is_the_timeout_of_a_write() {
+    assert_eq!(late_message("late-kv-set", TxRequest::Kv(kv_set())), "the server could not do this write in time");
+}
+
+#[test]
+fn each_request_of_a_transaction_is_a_read_or_a_write() {
+    let package = PackageName::parse("demo").unwrap();
+    let id = || ferrobase_data::RowId::from(test_id("a"));
+    let sum = AggregateQuery {
+        group_by: Vec::new(),
+        measures: vec![Measure { function: AggregateFn::Sum, field: Some("count".into()), name: "total".into() }],
+    };
+    let job = NewJob { package: "demo".into(), name: "send".into(), payload: "{}".into(), key: None, delay_ms: 0 };
+    let event = AuditEvent::new(&package, "note.read", None, None, serde_json::json!({})).unwrap();
+    let table = [
+        (TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: id() }, OpKind::Read),
+        (all_notes(), OpKind::Read),
+        (TxRequest::Aggregate { authority: Authority::Full, collection: name("notes"), filter: None, query: sum }, OpKind::Read),
+        (
+            TxRequest::Check { user: bob(), operation: CheckOperation::Create, collection: name("notes"), record: row(&[]), set: None },
+            OpKind::Read,
+        ),
+        (TxRequest::SeedOwned { package: package.clone(), env: "dev".into(), collection: name("notes"), id: id() }, OpKind::Read),
+        (TxRequest::Kv(kv_get()), OpKind::Read),
+        (TxRequest::Kv(KvOp::List { package: "demo".into(), prefix: String::new(), after: None, limit: 1 }), OpKind::Read),
+        (TxRequest::Kv(kv_set()), OpKind::Write),
+        (TxRequest::Kv(KvOp::Delete { package: "demo".into(), key: "k".into() }), OpKind::Write),
+        (TxRequest::Kv(KvOp::Limit { package: "demo".into(), key: "k".into(), max: 1, window_ms: 1, cost: 1 }), OpKind::Write),
+        (full_write(Vec::new()), OpKind::Write),
+        (TxRequest::Sql { text: "SELECT 1".into(), params: Vec::new(), scope: None }, OpKind::Write),
+        (TxRequest::Enqueue(job), OpKind::Write),
+        (TxRequest::SeedMark { package: package.clone(), env: "dev".into(), collection: name("notes"), id: id(), run: 1 }, OpKind::Write),
+        (TxRequest::BuildDone { package, build_id: "b1".into() }, OpKind::Write),
+        (TxRequest::AuditEvent(event), OpKind::Write),
+        (TxRequest::Commit { key: None }, OpKind::Write),
+        (TxRequest::Rollback, OpKind::Write),
+    ];
+    for (request, kind) in table {
+        assert_eq!(request.op_kind(), kind, "{request:?}");
+    }
 }
 
 /// A read of a hook is part of a write: past the end, its timeout says `write`, as the write does.

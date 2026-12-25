@@ -678,6 +678,7 @@ impl TxRequest {
             | TxRequest::Aggregate { .. }
             | TxRequest::Check { .. }
             | TxRequest::SeedOwned { .. } => OpKind::Read,
+            TxRequest::Kv(op) if !op.writes() => OpKind::Read,
             TxRequest::Write { .. }
             | TxRequest::Sql { .. }
             | TxRequest::Enqueue(_)
