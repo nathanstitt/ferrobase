@@ -17,6 +17,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::{
+    binaries::{Binaries, BinaryHash},
     build_key::{BUILD_OUT, BuildKey, BuildName, FIRST_DELETE_NUMBER, MAX_SEAL_ENTRIES, MAX_SEAL_MB, SealedBuild, is_build_id},
     cgroup::CgroupRoot,
     child::{self, ChildCmd, RunEvent, Sig, StartFault, Started},
@@ -63,6 +64,14 @@ pub(crate) struct Engine {
     pub events: broadcast::Sender<RunEvent>,
     table: Arc<Mutex<Table>>,
     exited: Arc<Notify>,
+    /// The checks of the binaries of `bin/` (plan 9-3, ruling 29), with the table of the files that passed.
+    binaries: Arc<Binaries>,
+    /// The spawns of a binary of `bin/` one at a time: the descriptor that the child inherits is open only during one
+    /// spawn, so no other child of this engine gets it.
+    exec_lock: Arc<Mutex<()>>,
+    /// The owner that a binary of `bin/` must have in place of the root uid of `ids` (a test seam of the owner check).
+    #[cfg(feature = "test-support")]
+    binary_owner: Option<u32>,
     /// A fault for the start of each child (a test seam).
     #[cfg(feature = "test-support")]
     start_fault: Option<StartFault>,
@@ -108,6 +117,10 @@ impl Engine {
             events,
             table: Arc::new(Mutex::new(Table::default())),
             exited: Arc::new(Notify::new()),
+            binaries: Arc::new(Binaries::new()),
+            exec_lock: Arc::new(Mutex::new(())),
+            #[cfg(feature = "test-support")]
+            binary_owner: None,
             #[cfg(feature = "test-support")]
             start_fault: None,
             #[cfg(feature = "test-support")]
@@ -137,6 +150,31 @@ impl Engine {
         {
             None
         }
+    }
+
+    /// This engine with the owner `owner` that each binary of `bin/` must have in place of the root uid (a test seam of
+    /// the owner check: a test that is not root cannot make a file of another owner).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_binary_owner(mut self, owner: Option<u32>) -> Engine {
+        self.binary_owner = owner;
+        self
+    }
+
+    /// The owner of each binary of `bin/`: the root uid of the ids (root in `Helper` mode, the own uid in `Direct`
+    /// mode and in the helper of a test).
+    fn binary_owner(&self) -> u32 {
+        #[cfg(feature = "test-support")]
+        if let Some(owner) = self.binary_owner {
+            return owner;
+        }
+        self.ids.root_uid
+    }
+
+    /// The binaries of `bin/` that pass their checks, at most [`crate::binaries::MAX_BINARIES`] (ruling 32).
+    pub async fn list_binaries(&self) -> Result<Vec<BinaryHash>, PrivError> {
+        let (root, binaries, owner) = (Arc::clone(&self.root), Arc::clone(&self.binaries), self.binary_owner());
+        joined(ferrobase_spawn::spawn_blocking(move || binaries.list(&root, owner)).await)
     }
 
     /// This engine with a lower bound of the entries of a sealed tree (a test seam of the feature `test-support`).
@@ -210,6 +248,12 @@ impl Engine {
     /// slot, its cgroup with its limits, the start, and `cgroup.procs`. Gives its id and the started child.
     pub fn spawn(&self, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
         let spec = child_spec(form, &self.layout, &self.ids)?;
+        // Checklist 14: a binary of `bin/` passes its checks at this spawn, and the child starts from the file that
+        // passed.
+        let exec = match form.binary() {
+            Some(hash) => Some(self.binaries.check(&self.root, hash, self.binary_owner())?),
+            None => None,
+        };
         let slot = if self.ids.range.is_some() { form.slot() } else { None };
         let id = {
             let mut table = lock(&self.table);
@@ -251,7 +295,9 @@ impl Engine {
             _ => None,
         };
         // `start` releases the slot and the entry itself, on each path (fix round 2, N4).
-        let started = child::start(&spec, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), on_exit, on_free)?;
+        let program = exec.map_or(child::Program::Path, |file| child::Program::Verified { file, lock: Arc::clone(&self.exec_lock) });
+        let started =
+            child::start(&spec, program, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), (on_exit, on_free))?;
         if let Some(entry) = lock(&self.table).children.get_mut(&id) {
             entry.control = Some(started.control.clone());
         }

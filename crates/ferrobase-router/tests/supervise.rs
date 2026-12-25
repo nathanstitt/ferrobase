@@ -1040,6 +1040,7 @@ async fn u10_a_busy_slot_rests_and_the_start_takes_another() {
         memory_mb: 512,
         seconds: 60,
         limits: None,
+        binary: None,
     };
     let _held = world.privileged.spawn(build).await.unwrap();
     let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();

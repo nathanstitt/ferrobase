@@ -5,9 +5,13 @@
 //! The owner runs them on brokkr with these two commands:
 //!
 //! ```sh
-//! /Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-shards-9-2 -- env CARGO_BUILD_JOBS=16 sh -c 'cargo build -p ferrobase --features test-support && cargo test -p ferrobase-router --test integration --no-run 2>&1 | tee /dev/stderr | sed -n "s|.*Executable tests/main.rs (\(.*\))|\1|p" > target/router-root-tests.path'
-//! ssh -t nas@brokkr 'cd /srv/ferrobase/wt/ferrobase-shards-9-2 && sudo "$(cat target/router-root-tests.path)" --ignored root_uid::'
+//! /Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-shards-9-3 -- env CARGO_BUILD_JOBS=16 sh -c 'cargo build -p ferrobase --features test-support && cargo test -p ferrobase-router --test integration --no-run 2>&1 | tee /dev/stderr | sed -n "s|.*Executable tests/main.rs (\(.*\))|\1|p" > target/router-root-tests.path'
+//! ssh -t nas@brokkr 'cd /srv/ferrobase/wt/ferrobase-shards-9-3 && sudo "$(cat target/router-root-tests.path)" --ignored root_uid::'
 //! ```
+//!
+//! One test only (for example RU9 of plan 9-3): the same first command, then
+//! `ssh -t nas@brokkr 'cd /srv/ferrobase/wt/ferrobase-shards-9-3 && sudo "$(cat target/router-root-tests.path)" --ignored --exact root_uid::ru9_helper_refuses_a_bad_binary_as_root'`.
+//! RU9 puts its root below the exec-permitted directory of the shared copies, because its binaries of `bin/` run.
 //!
 //! A login as root runs them the same way, with no `sudo`: the tests need no `SUDO_*` variable, `HOME` or cwd (each
 //! child starts in `/`). The root of each test is below `/run` (short socket paths). The binaries are shared copies
@@ -30,6 +34,7 @@ use std::{
 
 use ferrobase_router::{
     admin::{self, ADMIN_SOCKET, Admin, NoAdminHooks},
+    binaries::BinaryHash,
     cgroup::Limits,
     child::RunEvent,
     forms::SpawnForm,
@@ -51,8 +56,9 @@ use tokio::{
 };
 
 use crate::{
-    common::{MINIMAL, fake_bin, ferrobase_bin, private_dir, private_dir_in, root_bins},
+    common::{MINIMAL, copy_bin, fake_bin, ferrobase_bin, private_dir, private_dir_in, root_bins},
     helper::{Conn, code},
+    rollout::{put_binary, staged},
     root_harness::{
         FAKE_SHARD_ENV, FAKE_SHARD_TEST, HarnessChild, LIFECYCLE_ENV, LIFECYCLE_TEST, PROXY_ENV, PROXY_READY, PROXY_TEST, SHARDS_ENV,
         SHARDS_TEST,
@@ -194,8 +200,14 @@ impl RootHelper {
     /// of root `bin/` of the test (mode 0755, for small files) and the directory of the shared copies (for a large
     /// binary: [`root_bins::shared_copy`]).
     async fn start_with(install: impl FnOnce(&Path, &Path) -> PathBuf) -> RootHelper {
+        RootHelper::start_in(Path::new("/run"), install).await
+    }
+
+    /// [`RootHelper::start_with`] with the root below `base` (RU9: `<root>/bin/` must permit exec, and `/run` is
+    /// `noexec` on brokkr).
+    async fn start_in(base: &Path, install: impl FnOnce(&Path, &Path) -> PathBuf) -> RootHelper {
         assert_eq!(nix::unistd::geteuid().as_raw(), 0, "the root tests run as root");
-        let parent = private_dir_in(Path::new("/run"));
+        let parent = private_dir_in(base);
         // The uids of the range and the router's uid go through this directory to the root.
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
         // The binaries are not below `/run`: it is `noexec` on many hosts (brokkr), and then each spawn fails.
@@ -319,6 +331,7 @@ impl RootHelper {
             set: BTreeMap::new(),
             sentry_dsn: None,
             limits: limits(),
+            binary: None,
         };
         let mut conn = self.router().await;
         let spawned = conn.ask(json!({"op": "spawn", "session": session, "form": form})).await;
@@ -912,6 +925,7 @@ async fn ru8_a_real_build_of_a_slot_uid_writes_only_its_tmp_dir_and_seals() {
         memory_mb: 2048,
         seconds: 600,
         limits: Some(Limits { memory_mb: 2048, pids: 1024, cpu: 200 }),
+        binary: None,
     };
     let mut conn = world.router().await;
     let spawned = conn.ask(json!({"op": "spawn", "session": session, "form": form})).await;
@@ -938,4 +952,86 @@ async fn ru8_a_real_build_of_a_slot_uid_writes_only_its_tmp_dir_and_seals() {
     let meta = std::fs::metadata(&dir).unwrap();
     assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o7777), (0, 0, 0o555), "the sealed build is of root, read-only");
     assert!(dir.join("build.json").is_file(), "build.json is at the top of builds/<key>/");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The binaries of `bin/` as root (plan 9-3, Task 10: RU9).
+
+/// A spawn of the shard form of the slot 3 with the binary `hash` on a new connection: the lines of the child, or the
+/// code of the refusal.
+async fn ru9_spawn(world: &mut RootHelper, session: u64, hash: &BinaryHash) -> Result<Vec<String>, String> {
+    let form = SpawnForm::Shard {
+        name: SHARD.into(),
+        generation: GENERATION,
+        slot: Some(3),
+        set: BTreeMap::new(),
+        sentry_dsn: None,
+        limits: limits(),
+        binary: Some(hash.clone()),
+    };
+    let mut conn = world.router().await;
+    let spawned = conn.ask(json!({"op": "spawn", "session": session, "form": form})).await;
+    if spawned["answer"] == "error" {
+        return Err(code(&spawned).to_string());
+    }
+    assert_eq!(spawned["answer"], "spawned", "{spawned}");
+    let (frames, exited) = conn.until_exit().await;
+    assert_eq!(exited["code"], 0, "{exited}");
+    Ok(frames.iter().filter_map(|frame| frame["text"].as_str().map(str::to_string)).collect())
+}
+
+/// RU9 (checklist 14, Review Focus 5; the twin: U1 of `tests/rollout.rs`): as root, the helper makes `bin/` of root
+/// with the mode 0755, and starts a binary of it only when the file is a regular file of root with no group or other
+/// write bit, one link, no link and a name that is its hash. A binary of the router's uid, the mode 0775, a second link,
+/// a link, a wrong name and new bytes after the first hash are each `bad_path` and start nothing. The good binary runs
+/// with the uid of its slot.
+#[tokio::test]
+#[ignore = "needs root: see the header of tests/root_uid.rs"]
+async fn ru9_helper_refuses_a_bad_binary_as_root() {
+    let base = bin_base();
+    let mut world = RootHelper::start_in(&base, |_, shared| root_bins::shared_copy(&ferrobase_bin(), shared, "ferrobase")).await;
+    let bin = world.root.join("bin");
+    let meta = std::fs::symlink_metadata(&bin).unwrap();
+    assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o7777), (0, 0, 0o755), "the helper makes bin/ of root with 0755");
+    let stage = world.bin_parent.path().join("stage");
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+    world.router_dir(&format!("shards/{SHARD}/home"));
+    world.router_dir(&format!("shards/{SHARD}/tmp"));
+    world.router_dir(&format!("run/{SHARD}/{GENERATION}"));
+    let (mut control, session) = world.session().await;
+    for target in [GiveTarget::ShardDirs(SHARD.into()), GiveTarget::RunDir(SHARD.into(), GENERATION)] {
+        let given = control.ask(json!({"op": "give", "target": target, "to": Owner::Slot(3)})).await;
+        assert_eq!(given["answer"], "given", "{given}");
+    }
+    let slot_uid = (RANGE_UID + 3).to_string();
+
+    let good = put_binary(&bin, &stage, "id -u", "755");
+    assert_eq!(ru9_spawn(&mut world, session, &good).await, Ok(vec![slot_uid.clone()]), "the good binary runs with the slot uid");
+
+    let of_router = put_binary(&bin, &stage, "echo of-router; id -u", "755");
+    chown(&bin.join(of_router.file_name()), ROUTER_UID, ROUTER_GID);
+    assert_eq!(ru9_spawn(&mut world, session, &of_router).await, Err("bad_path".to_string()), "a binary of the router's uid");
+    chown(&bin.join(of_router.file_name()), 0, 0);
+    assert_eq!(ru9_spawn(&mut world, session, &of_router).await, Ok(vec!["of-router".to_string(), slot_uid.clone()]), "the twin: of root");
+
+    let loose = put_binary(&bin, &stage, "echo loose", "775");
+    assert_eq!(ru9_spawn(&mut world, session, &loose).await, Err("bad_path".to_string()), "the mode 0775");
+
+    let linked = put_binary(&bin, &stage, "echo linked", "755");
+    std::fs::hard_link(bin.join(linked.file_name()), stage.join("second")).unwrap();
+    assert_eq!(ru9_spawn(&mut world, session, &linked).await, Err("bad_path".to_string()), "two links");
+
+    let (target, via_link) = staged(&stage, "echo via-link");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&target, bin.join(via_link.file_name())).unwrap();
+    assert_eq!(ru9_spawn(&mut world, session, &via_link).await, Err("bad_path".to_string()), "a link");
+
+    let wrong = BinaryHash::parse(&"ab".repeat(32)).unwrap();
+    copy_bin(&target, &bin.join(wrong.file_name()), "755");
+    assert_eq!(ru9_spawn(&mut world, session, &wrong).await, Err("bad_path".to_string()), "a name that is not the hash");
+
+    let (other, _) = staged(&stage, "id -g");
+    copy_bin(&other, &bin.join(good.file_name()), "755");
+    assert_eq!(ru9_spawn(&mut world, session, &good).await, Err("bad_path".to_string()), "new bytes after the first hash");
 }

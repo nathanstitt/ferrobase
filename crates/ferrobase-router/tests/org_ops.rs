@@ -1470,6 +1470,7 @@ async fn g8_the_router_and_the_helper_refuse_a_spec_inside_the_root() {
         files_gone: false,
         env: std::collections::BTreeMap::new(),
         limits: None,
+        binary: None,
     };
     world.requests();
     let spawned = world.privileged.spawn(form(inside.to_str().unwrap())).await;

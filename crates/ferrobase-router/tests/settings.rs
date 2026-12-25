@@ -288,8 +288,9 @@ fn the_root_has_its_modes_and_owner() {
     let me = own_uid();
     let direct = Uids { root: 0, router: me };
 
-    // `Direct` mode: the check makes each missing directory of ruling 3, 0700 of the router's uid; files are 0600.
-    let expected_dirs = ["", "control", "control/orgs", "control/deploy", "control/spool", "orgs", "builds", "run", "shards"];
+    // `Direct` mode: the check makes each missing directory of ruling 3 (and `bin/` of 9-3 ruling 29), 0700 of the
+    // router's uid; files are 0600.
+    let expected_dirs = ["", "control", "control/orgs", "control/deploy", "control/spool", "orgs", "builds", "run", "shards", "bin"];
     let expected_files = ["router.toml", "operator.env"];
     let paths: BTreeSet<&str> = layout(PrivMode::Direct).iter().map(|entry| entry.path).collect();
     assert_eq!(paths, expected_dirs.iter().chain(&expected_files).copied().collect());
@@ -394,6 +395,7 @@ fn the_root_has_its_modes_and_owner() {
         ("", Holder::Root, 0o711, false),
         ("helper", Holder::Root, 0o711, false),
         ("builds", Holder::Root, 0o711, false),
+        ("bin", Holder::Root, 0o755, false),
         ("control", Holder::Router, 0o700, false),
         ("control/orgs", Holder::Router, 0o700, true),
         ("control/deploy", Holder::Router, 0o700, true),
@@ -414,7 +416,9 @@ fn the_root_has_its_modes_and_owner() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711)).unwrap();
     assert!(matches!(Root::check_as(&root, PrivMode::Helper, as_helper), Err(RootError::Missing(path)) if path == root.join("helper")));
     assert!(!root.join("helper").exists());
-    for (dir, mode) in [("helper", 0o711), ("builds", 0o711), ("control", 0o700), ("orgs", 0o711), ("run", 0o711), ("shards", 0o711)] {
+    for (dir, mode) in
+        [("helper", 0o711), ("builds", 0o711), ("bin", 0o755), ("control", 0o700), ("orgs", 0o711), ("run", 0o711), ("shards", 0o711)]
+    {
         std::fs::create_dir(root.join(dir)).unwrap();
         std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(mode)).unwrap();
     }

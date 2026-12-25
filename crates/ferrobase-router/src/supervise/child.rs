@@ -207,6 +207,7 @@ async fn give_and_spawn(inner: &Inner, name: &str, generation: u64, slot: Option
         set: shard_set(inner, cap),
         sentry_dsn: inner.sentry_dsn.clone(),
         limits: inner.limits,
+        binary: None,
     };
     #[cfg(feature = "test-support")]
     inner.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(form.clone());

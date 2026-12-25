@@ -669,6 +669,7 @@ impl Builds {
             memory_mb: builds.memory_mb,
             seconds: builds.seconds,
             limits,
+            binary: None,
         };
         self.run_form(&row.slug, form).await
     }

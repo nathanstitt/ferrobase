@@ -535,6 +535,7 @@ async fn package(inner: Arc<OpsInner>, org: OrgRow, op: PackageOp) -> Result<Val
         files_gone: op.files_gone,
         env,
         limits: None,
+        binary: None,
     };
     // The router's own check of the form, with the limits that the run gives it (G8); the helper checks it again.
     let mut probe = form.clone();

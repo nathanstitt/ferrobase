@@ -19,6 +19,7 @@ mod org_events;
 mod org_files;
 mod org_ops;
 mod outside_core;
+mod rollout;
 mod root_harness;
 mod root_uid;
 mod settings;

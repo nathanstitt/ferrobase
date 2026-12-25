@@ -458,6 +458,27 @@ impl Drop for Unreaped {
     }
 }
 
+/// What a child starts: the path of its spec, or a binary of `bin/` that passed its checks (plan 9-3, ruling 29).
+pub(crate) enum Program {
+    /// The program of the spec (`--ferrobase-bin`), by its path.
+    Path,
+    /// The open file of a binary of `bin/` that passed its checks ([`crate::binaries::Binaries::check`]). The child
+    /// starts from that open file (`/proc/self/fd/<n>`), so no name is looked up between the check and the `exec`.
+    Verified {
+        /// The open file (close-on-exec).
+        file: std::os::fd::OwnedFd,
+        /// The lock of the spawns of the engine: the copy of the descriptor that the child inherits is open only while
+        /// the lock is held.
+        lock: Arc<std::sync::Mutex<()>>,
+    },
+}
+
+/// The path of the open file `fd` for an `exec`: a link of the kernel to the open file, not a name in a directory.
+fn fd_path(fd: &std::os::fd::OwnedFd) -> std::path::PathBuf {
+    let raw = std::os::fd::AsRawFd::as_raw_fd(fd);
+    if cfg!(target_os = "linux") { format!("/proc/self/fd/{raw}").into() } else { format!("/dev/fd/{raw}").into() }
+}
+
 /// Starts the child of `spec`, in `cgroup` when given (the pid goes to `cgroup.procs` before this returns). `on_free`
 /// releases its slot and `on_exit` removes its table entry: this function calls each of them once on each path, also
 /// when it gives an error, and never before the end of what the child left (fix round 2, N4). `fault` is a test seam.
@@ -467,14 +488,38 @@ impl Drop for Unreaped {
 /// `io` when the start or the write of `cgroup.procs` fails.
 pub(crate) fn start(
     spec: &ChildSpec,
+    program: Program,
     cgroup: Option<Cgroup>,
     timer: Arc<dyn Timer>,
     events: broadcast::Sender<RunEvent>,
     fault: Option<StartFault>,
-    on_exit: impl FnOnce() + Send + 'static,
-    on_free: impl FnOnce() + Send + 'static,
+    (on_exit, on_free): (impl FnOnce() + Send + 'static, impl FnOnce() + Send + 'static),
 ) -> Result<Started, PrivError> {
-    let mut command = tokio::process::Command::new(&spec.program);
+    // A binary of `bin/` starts from its open file. A copy of the descriptor with no close-on-exec is the one that the
+    // child gets (a script needs it after the `exec`, as its interpreter opens the path); it is open only while the
+    // lock of the spawns is held, so no other child of this engine inherits it.
+    let (mut command, inherited, spawns) = match &program {
+        Program::Path => (tokio::process::Command::new(&spec.program), None, None),
+        Program::Verified { file, lock } => {
+            let spawns = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let inherited = match nix::unistd::dup(file) {
+                Ok(inherited) => inherited,
+                Err(errno) => {
+                    let error = std::io::Error::from(errno);
+                    tracing::warn!(error = %error, "the descriptor of a binary cannot be copied for its child");
+                    if let Some(cgroup) = cgroup {
+                        cgroup.remove();
+                    }
+                    on_free();
+                    on_exit();
+                    return Err(PrivError::io("copy the descriptor of a binary", &error));
+                }
+            };
+            let mut command = tokio::process::Command::new(fd_path(&inherited));
+            command.arg0(&spec.program);
+            (command, Some(inherited), Some(spawns))
+        }
+    };
     command
         .args(&spec.args)
         .env_clear()
@@ -490,7 +535,12 @@ pub(crate) fn start(
         // group (ruling 26).
         command.uid(uid).gid(gid);
     }
-    let mut child = match command.spawn() {
+    let spawned = command.spawn();
+    // The child has its copy of the descriptor now (or no child started): this process closes its own.
+    drop(inherited);
+    drop(spawns);
+    drop(program);
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             // No process started: nothing to end.

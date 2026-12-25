@@ -45,7 +45,7 @@ use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, real_shard, u
 // The harness.
 
 /// A shard name of the tests.
-const SHARD: &str = "shard-0123456789ab-1";
+pub(crate) const SHARD: &str = "shard-0123456789ab-1";
 
 /// A build id of the tests.
 const BUILD_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -56,9 +56,9 @@ fn own_ids() -> (u32, u32) {
 }
 
 /// A helper of a test in this process.
-struct Running {
+pub(crate) struct Running {
     _parent: tempfile::TempDir,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     bin: PathBuf,
     clock: TestClock,
     events: broadcast::Receiver<RunEvent>,
@@ -75,7 +75,7 @@ impl Drop for Running {
 impl Running {
     /// Starts a helper whose `ferrobase` is the script `body` (or the real binary for `None`), with the changes `with`
     /// to its config, and waits until it serves.
-    async fn start(body: Option<&str>, with: impl FnOnce(HelperConfig, &Path) -> HelperConfig) -> Running {
+    pub(crate) async fn start(body: Option<&str>, with: impl FnOnce(HelperConfig, &Path) -> HelperConfig) -> Running {
         let parent = private_dir();
         Running::start_in(parent, body, with).await
     }
@@ -112,7 +112,7 @@ impl Running {
     }
 
     /// A control connection with a live session, and the session id.
-    async fn session(&self) -> (Conn, u64) {
+    pub(crate) async fn session(&self) -> (Conn, u64) {
         let mut conn = self.connect().await;
         let answer = conn.ask(json!({"op": "hello"})).await;
         assert_eq!(answer["answer"], "hello", "{answer}");
@@ -151,14 +151,14 @@ impl Running {
     }
 
     /// Makes `shards/<name>/{home,tmp}` of the test.
-    fn shard_dirs(&self, name: &str) {
+    pub(crate) fn shard_dirs(&self, name: &str) {
         for dir in ["home", "tmp"] {
             std::fs::create_dir_all(self.root.join("shards").join(name).join(dir)).unwrap();
         }
     }
 
     /// Spawns `form` on a new connection: the connection and the answer.
-    async fn spawn(&self, session: u64, form: &SpawnForm) -> (Conn, Value) {
+    pub(crate) async fn spawn(&self, session: u64, form: &SpawnForm) -> (Conn, Value) {
         let mut conn = self.connect().await;
         let answer = conn.ask(json!({"op": "spawn", "session": session, "form": form})).await;
         (conn, answer)
@@ -252,6 +252,7 @@ fn build_form(slug: &str, slot: Option<u32>) -> SpawnForm {
         memory_mb: 512,
         seconds: 60,
         limits: None,
+        binary: None,
     }
 }
 
@@ -270,12 +271,13 @@ fn package_form(slug: &str, slot: Option<u32>) -> SpawnForm {
         files_gone: false,
         env: BTreeMap::new(),
         limits: None,
+        binary: None,
     }
 }
 
 /// A shard form of `name` for the slot `slot`.
-fn shard_form(name: &str, slot: Option<u32>) -> SpawnForm {
-    SpawnForm::Shard { name: name.into(), generation: 7, slot, set: BTreeMap::new(), sentry_dsn: None, limits: None }
+pub(crate) fn shard_form(name: &str, slot: Option<u32>) -> SpawnForm {
+    SpawnForm::Shard { name: name.into(), generation: 7, slot, set: BTreeMap::new(), sentry_dsn: None, limits: None, binary: None }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -481,6 +483,7 @@ fn h5_the_shard_form() {
         set: set.clone(),
         sentry_dsn: Some(Hidden("https://key@sentry.example/1".into())),
         limits: None,
+        binary: None,
     };
     let spec = child_spec(&form, &layout(false), &ids).unwrap();
     let run = format!("/srv/root/run/{SHARD}/7");
@@ -535,7 +538,15 @@ fn h5_the_shard_form() {
     for (key, value) in [("files.maxUploadMb", "5"), ("auth.jwtSecret", "x"), ("shard.maxOrgs", "5\n"), ("shard.maxOrgs", "5\0")] {
         let mut bad_set = set.clone();
         bad_set.insert(key.into(), value.into());
-        let bad = SpawnForm::Shard { name: SHARD.into(), generation: 7, slot: Some(3), set: bad_set, sentry_dsn: None, limits: None };
+        let bad = SpawnForm::Shard {
+            name: SHARD.into(),
+            generation: 7,
+            slot: Some(3),
+            set: bad_set,
+            sentry_dsn: None,
+            limits: None,
+            binary: None,
+        };
         assert_eq!(refusal(&bad, &layout(false), &ids), Code::BadName, "{key}={value:?}");
     }
     let bad_dsn = SpawnForm::Shard {
@@ -545,6 +556,7 @@ fn h5_the_shard_form() {
         set: BTreeMap::new(),
         sentry_dsn: Some(Hidden("http://x".into())),
         limits: None,
+        binary: None,
     };
     assert_eq!(refusal(&bad_dsn, &layout(false), &ids), Code::BadName);
     assert_eq!(refusal(&shard_form("shard-x-1", Some(3)), &layout(false), &ids), Code::BadName);
@@ -592,6 +604,7 @@ fn h5_the_build_form() {
         memory_mb: 900,
         seconds: 600,
         limits,
+        binary: None,
     };
     let spec = child_spec(&form, &layout(true), &ids).unwrap();
     assert_eq!(
@@ -668,6 +681,7 @@ fn h5_the_package_form() {
         files_gone: false,
         env: env.clone(),
         limits: Limits::of_builds(&builds),
+        binary: None,
     };
     let spec = child_spec(&form, &layout(true), &ids).unwrap();
     assert_eq!(
@@ -713,6 +727,7 @@ fn h5_the_package_form() {
         files_gone: false,
         env: BTreeMap::new(),
         limits: None,
+        binary: None,
     };
     assert_eq!(
         args_of(&child_spec(&grant, &layout(false), &ids).unwrap()),
@@ -1497,6 +1512,7 @@ async fn h13_the_log_holds_no_value() {
         set: BTreeMap::new(),
         sentry_dsn: Some(Hidden("https://marker-dsn-13@sentry.example/1".into())),
         limits: None,
+        binary: None,
     };
     let (mut conn, answer) = running.spawn(session, &shard).await;
     assert_eq!(answer["answer"], "spawned", "{answer}");

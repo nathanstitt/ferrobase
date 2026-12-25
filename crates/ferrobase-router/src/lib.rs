@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod backups;
+pub mod binaries;
 pub mod build_key;
 pub mod builds;
 pub mod cgroup;

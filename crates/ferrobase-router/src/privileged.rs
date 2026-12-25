@@ -19,6 +19,7 @@ use tokio::{
 };
 
 use crate::{
+    binaries::BinaryHash,
     build_key::{BuildName, SealedBuild},
     cgroup::CgroupRoot,
     child::{ChildExit, Sig},
@@ -342,6 +343,22 @@ impl Privileged {
         }
     }
 
+    /// The binaries of `bin/` that pass their checks (plan 9-3, ruling 32): at most 64. The helper reads `bin/` as
+    /// root; `Direct` mode reads it with the same checks, with the router's uid as the owner.
+    ///
+    /// # Errors
+    ///
+    /// A [`PrivError`].
+    pub async fn list_binaries(&self) -> Result<Vec<BinaryHash>, PrivError> {
+        match self {
+            Privileged::Direct(direct) => direct.engine.list_binaries().await,
+            Privileged::Helper(client) => match client.request(Request::ListBinaries {}).await? {
+                Answer::Binaries { names } => Ok(names),
+                other => Err(unexpected(&other)),
+            },
+        }
+    }
+
     /// The reap of leftover shards (rulings 19 and 46) and, in `Direct` mode, of leftover jobs (R-9-2): `Direct` runs it;
     /// `Helper` gives the `reaped` pids of the last `Hello` (the helper ran it before that answer, and it ends its jobs
     /// itself when the router dies, ruling 40). The start runs it before the resume, so before any restore.
@@ -470,6 +487,14 @@ impl Direct {
     #[must_use]
     pub fn with_read_stats(self, stats: Arc<crate::fsat::ReadStats>) -> Direct {
         Direct { engine: self.engine.with_read_stats(Some(stats)) }
+    }
+
+    /// This `Direct` mode with the owner `owner` that each binary of `bin/` must have in place of the router's uid (a
+    /// test seam of the owner check of plan 9-3, ruling 29).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_binary_owner(self, owner: u32) -> Direct {
+        Direct { engine: self.engine.with_binary_owner(Some(owner)) }
     }
 
     /// The events of the children, for a test of the order of the steps.

@@ -97,6 +97,7 @@ type Seams = (
     Option<tokio::sync::watch::Receiver<bool>>,
     Option<GiveFault>,
     Option<Arc<crate::fsat::ReadStats>>,
+    Option<u32>,
 );
 
 /// The fault of one give that a test arms at any time (a test seam of K7 and G11): the next `Give` of the target to
@@ -152,7 +153,7 @@ impl HelperConfig {
             own: None,
             events: broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
-            seams: (None, None, None, None, None, None, None),
+            seams: (None, None, None, None, None, None, None, None),
         }
     }
 
@@ -172,7 +173,21 @@ impl HelperConfig {
             ferrobase_bin: ferrobase_bin.to_path_buf(),
             cgroup_root: None,
         };
-        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None, None, None, None) }
+        HelperConfig {
+            flags,
+            own: Some((uid, gid)),
+            events: broadcast::channel(256).0,
+            seams: (None, None, None, None, None, None, None, None),
+        }
+    }
+
+    /// This config with the owner `owner` that each binary of `bin/` must have in place of the test's uid (a test seam
+    /// of the owner check of plan 9-3, ruling 29: a test that is not root cannot make a file of another owner).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_binary_owner(mut self, owner: u32) -> HelperConfig {
+        self.seams.7 = Some(owner);
+        self
     }
 
     /// This config with the counts of the directory reads of the helper in `stats`, which the test owns (a test seam of
@@ -476,7 +491,7 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
     let layout = Layout { root: flags.root.clone(), ferrobase_bin: flags.ferrobase_bin.clone(), has_cgroup: cgroup.is_some() };
     let engine = Engine::new(flags.root.clone(), root, ids, layout, cgroup, timer, events);
     #[cfg(feature = "test-support")]
-    let engine = engine.with_start_fault(seams.0).with_seal_gate(seams.1).with_read_stats(seams.6);
+    let engine = engine.with_start_fault(seams.0).with_seal_gate(seams.1).with_read_stats(seams.6).with_binary_owner(seams.7);
     let reaped = engine.reap().await;
     let helper = Arc::new(Helper {
         engine,
@@ -511,9 +526,11 @@ fn prepare_root(root: &Path, ids: &UidMap) -> Result<OwnedFd, HelperError> {
     }
     fsat::chmod_fd(&root_fd, 0o711).map_err(made("<root>"))?;
     let root_gid = ids.effective((ids.root_uid, 0)).1;
-    let dirs: [(&str, (u32, u32), u32); 6] = [
+    let dirs: [(&str, (u32, u32), u32); 7] = [
         ("helper", (ids.root_uid, root_gid), 0o711),
         ("builds", (ids.root_uid, root_gid), 0o711),
+        // Plan 9-3, ruling 29: the binaries of a rollout, which only root adds.
+        ("bin", (ids.root_uid, root_gid), 0o755),
         ("control", (ids.router_uid, ids.router_gid), 0o700),
         ("orgs", (ids.router_uid, ids.router_gid), 0o711),
         ("run", (ids.router_uid, ids.router_gid), 0o711),
@@ -809,6 +826,7 @@ async fn serve_request(helper: &Helper, session: u64, request: Request) -> (Stri
         ),
         Request::DeleteBuild { name } => (name.dir_name(), helper.engine.delete_build(name).await.map(|()| Answer::Done {})),
         Request::ListBuilds {} => (String::new(), helper.engine.list_builds().await.map(|names| Answer::Builds { names })),
+        Request::ListBinaries {} => (String::new(), helper.engine.list_binaries().await.map(|names| Answer::Binaries { names })),
         Request::Hello {} => (String::new(), Err(PrivError::Code(Code::Busy))),
         Request::Spawn { .. } => (String::new(), Err(PrivError::Code(Code::Refused))),
     }
