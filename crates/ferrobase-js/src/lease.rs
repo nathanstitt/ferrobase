@@ -618,7 +618,7 @@ fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
         return Ok(HookReply::Done);
     }
     let bad = || HookError::Failed("an offboard hook returns nothing or a flat object of whole counts of 0 or more".to_string());
-    let fields: Map<String, Value> = serde_json::from_str(result).map_err(|_| bad())?;
+    let fields: Map<String, Value> = ferrobase_json::from_str(result).map_err(|_| bad())?;
     let counts = fields.into_iter().map(|(key, value)| value.as_u64().map(|count| (key, count)).ok_or_else(bad));
     Ok(HookReply::Counts(counts.collect::<Result<_, _>>()?))
 }
@@ -635,7 +635,7 @@ struct Patch {
 /// that the hook set is read as `Value::from_json` reads it; the write path then checks it against its field. A field
 /// that the hook did not set stays as it was, so a stored json value stays its text.
 fn patched_row(given: &Row, patch: &str) -> Option<Row> {
-    let Patch { set, removed } = serde_json::from_str(patch).ok()?;
+    let Patch { set, removed } = ferrobase_json::from_str(patch).ok()?;
     let mut row = given.clone();
     for name in &removed {
         row.remove(name);

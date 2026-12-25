@@ -18,6 +18,8 @@ thiserror.workspace = true
 serde.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: each JSON text that is not a stored value of a row parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 sha2.workspace = true
 # 8 random bytes for the database id (version of Cargo.lock).
 getrandom = { version = "=0.3.4", features = ["std"] }

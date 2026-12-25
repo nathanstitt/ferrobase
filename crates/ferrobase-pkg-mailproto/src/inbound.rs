@@ -92,11 +92,11 @@ impl StoredCopy {
         let Some((row, mailbox, users)) = read.map_err(StoreError::Data)? else { return Ok(None) };
         let json = |name: &str| match row.get(name) {
             Some(ferrobase_data::Value::Json(value)) => Some(value.clone()),
-            Some(ferrobase_data::Value::Text(value)) => serde_json::from_str(value).ok(),
+            Some(ferrobase_data::Value::Text(value)) => ferrobase_json::from_str(value).ok(),
             _ => None,
         };
-        let parts: Vec<PartEntry> = json("parts").and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
-        let auth = json("auth").and_then(|value| serde_json::from_value::<AuthResults>(value).ok()).map(Arc::new);
+        let parts: Vec<PartEntry> = json("parts").and_then(|value| ferrobase_json::from_value(value).ok()).unwrap_or_default();
+        let auth = json("auth").and_then(|value| ferrobase_json::from_value::<AuthResults>(value).ok()).map(Arc::new);
         let calendar = match parts.iter().find(|part| part.part_type == "text/calendar") {
             Some(part) => calendar_of(inst, &files, &row, part).await?,
             None => None,

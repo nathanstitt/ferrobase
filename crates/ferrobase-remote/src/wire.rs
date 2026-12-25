@@ -142,6 +142,6 @@ pub struct TokenInfo {
 ///
 /// `invalid_answer` (exit 1) when `body` is not of the form. The message never holds the body: it can hold a secret.
 pub fn parse<T: serde::de::DeserializeOwned>(body: Value, what: &str) -> Result<T, RemoteError> {
-    serde_json::from_value(body)
+    ferrobase_json::from_value(body)
         .map_err(|_| RemoteError::new("invalid_answer", format!("the answer of {what} is not of the expected form"), Exit::Failure))
 }

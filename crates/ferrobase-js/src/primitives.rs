@@ -467,7 +467,7 @@ fn aggregate_of(message: &Map<String, Value>, name: &str) -> Result<AggregateQue
     };
     let measures = match message.get("measures") {
         None | Some(Value::Null) => Vec::new(),
-        Some(value) => serde_json::from_value::<Vec<Measure>>(value.clone()).map_err(|cause| refusal(format!("measures: {cause}")))?,
+        Some(value) => ferrobase_json::from_value::<Vec<Measure>>(value.clone()).map_err(|cause| refusal(format!("measures: {cause}")))?,
     };
     Ok(AggregateQuery { group_by, measures })
 }
@@ -596,7 +596,7 @@ fn read_kind_of(message: &Map<String, Value>, name: &str) -> Result<ReadKind, Db
 /// Parses one request of the package `package`, which can address what `access` says.
 fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Arc<PackageAccess>) -> Result<Parsed, DbError> {
     let mut message: Map<String, Value> =
-        serde_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
+        ferrobase_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
     let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
     let view = match message.get("view").and_then(Value::as_str) {
         Some("global") => View::Global,
@@ -736,7 +736,7 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
         // again (`serve_publish`).
         "publish" => Request::Publish {
             channel: text_of(&message, "channel", &name)?.to_string(),
-            data: serde_json::from_str(text_of(&message, "data", &name)?)
+            data: ferrobase_json::from_str(text_of(&message, "data", &name)?)
                 .map_err(|cause| invalid(&name, &format!("the data is not JSON: {cause}")))?,
         },
         // `db.auditLog(query)`: on the global `db` (and `db.as(user)`), `ctx.db` of a route and `ctx.admin.db`; never on a
@@ -1522,29 +1522,28 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
         },
         Err(refusal) => reply_text(&TxReply::Failed(refusal)),
     };
-    if diverged() { diverged_text(text) } else { text }
+    if diverged() { with_diverged(text) } else { text }
 }
 
-/// `text`, an answer of a diverged job run that is not a write reply, with `"diverged":true`. It keeps the default
-/// form: only a write reply is read by `parseWritten` and measured by the guard, so only it is ASCII (ruling R44).
-/// A text that is not a JSON object fails closed: an answer with no `diverged` would keep the ids of the run fixed.
-fn diverged_text(text: String) -> String {
-    let marked = serde_json::from_str::<Map<String, Value>>(&text).and_then(|mut answer| {
-        answer.insert("diverged".to_string(), Value::Bool(true));
-        serde_json::to_string(&answer)
-    });
-    marked.unwrap_or_else(|cause| {
-        let mut answer = error_value(&error("server_error", format!("the answer cannot be sent to server code: {cause}")));
-        answer["diverged"] = Value::Bool(true);
-        answer.to_string()
-    })
+/// The answer `text` of a run that diverged and that is not a write reply, with `diverged: true`. It keeps the default
+/// form: only a write reply is read by `parseWritten` and measured by the guard, so only it is ASCII (ruling R44 of
+/// g118). An answer that ferrobase_json refuses (a stored row with a token key of serde_json), or that is not a JSON
+/// object, fails closed as `server_error` and keeps the flag: without it, the JS half would give the rest of the run the
+/// ids of the first run.
+fn with_diverged(text: String) -> String {
+    let mut answer = match ferrobase_json::from_str::<Map<String, Value>>(&text) {
+        Ok(answer) => answer,
+        Err(cause) => error_map(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))),
+    };
+    answer.insert("diverged".to_string(), Value::Bool(true));
+    Value::Object(answer).to_string()
 }
 
 /// The answer to the request `{"op":"test.memory"}` of the tests (feature `test-support`): the memory limit of the
 /// call, `{"memoryBytes": n}`. `None` for each other request.
 #[cfg(feature = "test-support")]
 fn test_memory(outside: &Outside, request: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(request).ok()?;
+    let value: Value = ferrobase_json::from_str(request).ok()?;
     (value.get("op")?.as_str()? == "test.memory").then(|| json!({ "memoryBytes": outside.memory_bytes }).to_string())
 }
 
@@ -2412,7 +2411,12 @@ pub(crate) fn error_text(refusal: &DbError) -> String {
 }
 
 fn error_value(refusal: &DbError) -> Value {
-    json!({ "error": { "code": refusal.code, "message": refusal.message, "field": refusal.field, "reason": refusal.reason } })
+    Value::Object(error_map(refusal))
+}
+
+fn error_map(refusal: &DbError) -> Map<String, Value> {
+    let error = json!({ "code": refusal.code, "message": refusal.message, "field": refusal.field, "reason": refusal.reason });
+    Map::from_iter([("error".to_string(), error)])
 }
 
 /// The attached database of `pool`, or the refusal of a call of a pool with none.
@@ -2457,11 +2461,11 @@ mod tests {
     /// `diverged`. A text that is not a JSON object fails closed: an error answer that still says `diverged`.
     #[test]
     fn a_diverged_answer_keeps_its_form_and_fails_closed() {
-        let marked = diverged_text(r#"{"records":[{"title":"é"}]}"#.to_string());
+        let marked = with_diverged(r#"{"records":[{"title":"é"}]}"#.to_string());
         assert!(marked.contains('é'), "{marked}");
         let parsed: Value = serde_json::from_str(&marked).unwrap();
         assert_eq!(parsed, json!({ "records": [{ "title": "é" }], "diverged": true }));
-        let failed: Value = serde_json::from_str(&diverged_text("not json".to_string())).unwrap();
+        let failed: Value = serde_json::from_str(&with_diverged("not json".to_string())).unwrap();
         assert_eq!((&failed["error"]["code"], &failed["diverged"]), (&json!("server_error"), &json!(true)));
     }
 
@@ -2536,6 +2540,21 @@ mod tests {
                 Ok(TxRequest::Write { records: parsed, .. }) => assert_eq!(parsed, records),
                 other => panic!("a write with records {records} must parse: {other:?}"),
             }
+        }
+    }
+
+    /// R44 of g118: the answer of a run that diverged keeps `diverged: true`. An answer whose text the guard refuses (a
+    /// stored row with a token key of serde_json) fails closed as `server_error`, with the flag; the twin keeps its fields.
+    #[test]
+    fn a_diverged_answer_keeps_its_flag() {
+        let plain = serde_json::from_str::<Value>(&with_diverged(json!({ "record": { "a": 1 } }).to_string())).unwrap();
+        assert_eq!(plain, json!({ "record": { "a": 1 }, "diverged": true }));
+        for marker in ["$serde_json::private::RawValue", "$serde_json::private::Number"] {
+            let stored = json!({ "record": { "data": { marker: "{\"a\": 1}" } } }).to_string();
+            let answer = serde_json::from_str::<Value>(&with_diverged(stored)).unwrap();
+            assert_eq!(answer["diverged"], true, "{marker}: {answer}");
+            assert_eq!(answer["error"]["code"], "server_error", "{marker}: {answer}");
+            assert!(answer.get("record").is_none(), "{marker}: {answer}");
         }
     }
 }

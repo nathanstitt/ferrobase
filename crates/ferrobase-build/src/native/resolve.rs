@@ -29,8 +29,7 @@ pub(crate) fn extensions(platform: Platform) -> Vec<String> {
 /// an `import`, an `export … from`, an `import()` or a hot accept, or `require` for a `require()`
 /// (`rolldown_resolver` 1.3.2 `resolver_config.rs:27-48`), so this list has only `react-native`.
 ///
-/// Unlike Metro, a package whose `exports` match none of these conditions is an error of the build, not a fall
-/// back to the main fields.
+/// As Metro, a bare import whose `exports` give no file resolves without `exports` (`native::exports_fallback`).
 pub(crate) const CONDITIONS: &[&str] = &["react-native"];
 
 /// Metro's main fields on native: `@react-native/metro-config` 0.88.1 (`dist/index.js:47`) and

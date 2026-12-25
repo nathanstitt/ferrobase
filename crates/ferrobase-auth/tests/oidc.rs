@@ -121,6 +121,23 @@ fn oidc_id_token_checks() {
     }
 }
 
+/// A signed ID token whose claims hold a token key of serde_json is `Malformed`: serde_json with `raw_value` on reads
+/// the key `$serde_json::private::RawValue` as its marker and parses its text again as the claims.
+#[test]
+fn an_id_token_with_a_serde_json_token_key_is_malformed() {
+    let key = TestKey::new("k1");
+    let keys: JwkSet = TestKey::set(&[&key]);
+    let eddsa = vec!["EdDSA".to_string()];
+    let expected = Expected { issuer: ISSUER, client_id: CLIENT, nonce: NONCE, now: NOW_MS, algs: &eddsa };
+    for marker in ["$serde_json::private::RawValue", "$serde_json::private::Number"] {
+        let inner = json!({ marker: claims().to_string() });
+        assert_eq!(verify(&key.sign(&inner), &keys, &expected), Err(IdTokenFault::Malformed), "{marker} as the claims");
+        let mut nested = claims();
+        nested["extra"] = json!({ marker: "{\"a\": 1}" });
+        assert_eq!(verify(&key.sign(&nested), &keys, &expected), Err(IdTokenFault::Malformed), "{marker} in a claim");
+    }
+}
+
 /// A clock and the client of `provider` with it.
 fn client_of(provider: &TestProvider) -> (TestClock, ProviderHttp) {
     let clock = TestClock::at(NOW_MS);

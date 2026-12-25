@@ -139,7 +139,7 @@ impl AfterRun {
     /// The text of the first fault: a payload that is not a JSON object, a name, a package, an authority, a source, a
     /// user, a chain or a hook reference that the runner does not know.
     pub(crate) fn of_row(job: &ClaimedJob) -> Result<AfterRun, String> {
-        let payload: Value = serde_json::from_str(&job.payload).map_err(|error| format!("the stored payload is not JSON: {error}"))?;
+        let payload: Value = ferrobase_json::from_str(&job.payload).map_err(|error| format!("the stored payload is not JSON: {error}"))?;
         let Value::Object(mut payload) = payload else { return Err("the stored payload is not a JSON object".to_string()) };
         let (collection, operation, ordinal) = name_parts(&job.name)?;
         let package = PackageName::parse(&job.package).map_err(|_| "the package of the row is not a package name".to_string())?;

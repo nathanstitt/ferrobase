@@ -143,7 +143,7 @@ impl Packument {
     /// `npm_metadata` (not JSON, no `name`, a name that is not `expected`, a field of a wrong type); `npm_too_large`
     /// for more than 10 000 versions.
     pub fn parse(bytes: &[u8], expected: &NpmName) -> Result<Packument, NpmError> {
-        let root: Value = serde_json::from_slice(bytes)
+        let root: Value = ferrobase_json::from_slice(bytes)
             .map_err(|error| metadata(expected, format!("the packument is not JSON ({})", clip(&error.to_string()))))?;
         let root = root.as_object().ok_or_else(|| metadata(expected, "the packument is not an object"))?;
         let name = root.get("name").and_then(Value::as_str).ok_or_else(|| metadata(expected, "the packument has no name"))?;

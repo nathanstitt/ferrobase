@@ -615,7 +615,7 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
             }
             if let Some(options) = options {
                 // The op checks that it is an object and its size.
-                args["options"] = serde_json::from_str(options).context("--options must be JSON")?;
+                args["options"] = ferrobase_json::from_str(options).context("--options must be JSON")?;
             }
             if *dry_run {
                 args["dry_run"] = Value::Bool(true);
@@ -657,7 +657,7 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         }
         AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
         AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
-            let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
+            let value = ferrobase_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
             Ok(("settings.set".into(), json!({"key": key, "value": value})))
         }
         AuthCommand::Events { user, event, since, limit, .. } => {
@@ -1166,7 +1166,7 @@ async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobas
     if not_checked {
         eprintln!("{}", crate::seat_code::NOT_CHECKED);
     }
-    let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
+    let request: ControlRequest = ferrobase_json::from_value(line.clone()).context("the request")?;
     let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
     // The changes of this command are handled before the database closes; a row that is still left goes at the next
     // start.

@@ -112,7 +112,7 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 
 /// The row `key` of `value`; the error is the message of a bad request.
 fn row(value: &Value, key: &str) -> Result<Row, String> {
-    serde_json::from_value(value[key].clone()).map_err(|error| format!("{key} is not a row: {error}"))
+    ferrobase_json::from_value(value[key].clone()).map_err(|error| format!("{key} is not a row: {error}"))
 }
 
 /// The op of a write body: `{"type": "insert", "collection", "row"}`, `{"type": "update", "collection", "id", "set"}` or

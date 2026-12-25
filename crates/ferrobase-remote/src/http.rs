@@ -687,7 +687,7 @@ fn too_large(status: u16, headers: &HeaderMap, request_id: Option<String>) -> Re
 fn json_of(raw: RawAnswer) -> Result<Answer, RemoteError> {
     let RawAnswer { status, headers, request_id, body } = raw;
     let bytes = body.unwrap_or_default();
-    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { serde_json::from_slice::<Value>(&bytes) };
+    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { ferrobase_json::from_slice::<Value>(&bytes) };
     match parsed {
         Ok(body) => Ok(Answer { status, headers, request_id, body }),
         Err(_) => {
@@ -714,7 +714,7 @@ fn finish(status: u16, headers: HeaderMap, request_id: Option<String>, body: Opt
         return Ok(RawAnswer { status, headers, request_id, body });
     }
     let bytes = body.unwrap_or_default();
-    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    let body = ferrobase_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     let mut error = RemoteError::from_answer(status, &body, request_id);
     // A route's error answer can name its commit in the header only (owner decision D13).
     if error.seq.is_none() {

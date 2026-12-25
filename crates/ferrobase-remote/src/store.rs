@@ -288,7 +288,7 @@ impl CredentialStore for FileStore {
             return Ok(None);
         };
         // The parse error is not shown: its text can quote the bytes of the file.
-        let stored: StoredFile = serde_json::from_slice(&bytes)
+        let stored: StoredFile = ferrobase_json::from_slice(&bytes)
             .map_err(|_| store_error(format!("{} is not a credential file of the client", path.display())))?;
         let credential = Credential(Zeroizing::new(stored.token));
         if stored.origin != origin {
