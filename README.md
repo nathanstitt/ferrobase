@@ -4777,11 +4777,11 @@ export async function saveCover(id: string, png: Uint8Array): Promise<string> {
 - `files.get(id, { thumb: '<w>x<h>' })` answers the thumbnail (see "Thumbnails"). The sizes and the errors are those of the thumbnail route, with no access check: `not_found`, `thumb_unsupported`, `server_busy`, `read_only` and `server_error`. `file` then has the type `image/webp` and the size of the thumbnail. To send it from a route, return `body`:
 
   ```ts
-  import { db, files, routes } from 'ferrobase:server'
+  import { files, routes } from 'ferrobase:server'
 
   routes.get('/avatar', async (request, ctx) => {
-      // `db` reads with the rules of the caller: it gives no row that the caller may not read.
-      const profile = await db.get('notes/profiles', ctx.user.id)
+      // `ctx.db` reads with the rules of the caller: it gives no row that the caller may not read.
+      const profile = await ctx.db.get('notes/profiles', ctx.user.id)
       if (!profile?.avatar) return new Response(null, { status: 404 })
       const { file, body } = await files.get(profile.avatar, { thumb: '200x200' })
       return new Response(body, { headers: { 'Content-Type': file.type } })
