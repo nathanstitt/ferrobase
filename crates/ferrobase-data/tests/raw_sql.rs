@@ -1340,8 +1340,8 @@ fn a_raw_write_above_the_max_bytes_of_a_text_field_fails_and_keeps_the_value() {
     let note = auth_fixture::row(&[("id", text(&test_id("n1"))), ("title", text("t")), ("owner", text(&test_id("alice")))]);
     db.system_write(vec![auth_fixture::insert_user("alice", &[])], |_| Ok(())).unwrap();
     db.system_write(vec![Op::Insert { collection: auth_fixture::notes(), row: note }], |_| Ok(())).unwrap();
-    // Ten bytes; and six characters of two bytes each, which are twelve.
-    let (fits, too_long) = ("0123456789", ["0123456789x".to_string(), "é".repeat(6)]);
+    // Ten bytes; and six characters of two bytes each, and three of four bytes each, which are twelve.
+    let (fits, too_long) = ("0123456789", ["0123456789x".to_string(), "é".repeat(6), "😀".repeat(3)]);
 
     for (update, read) in [
         ("UPDATE demo_notes SET body = ?", "SELECT body AS v FROM demo_notes"),

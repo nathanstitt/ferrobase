@@ -27,7 +27,7 @@ use crate::{
 /// `{"_session": "mfa"}`, `{"_session": "kind"}`, `{"_session": "package"}` and `{"_session": "reason"}` of a rule (1c
 /// spec section 22a; the last two from the package-sessions plan). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
-/// `thumbs` (part 1e-2).
+/// `thumbs` (part 1e-2); a `text` field can also have `maxBytes`.
 pub const FORMAT_VERSION: u64 = 6;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
@@ -1177,6 +1177,15 @@ fn id_field() -> Field {
 
 /// The checks of one field that need no other collection.
 fn field_problem(field: &Field) -> Option<String> {
+    // The compiler makes neither case; a field that code builds fails closed here.
+    if let Some(max_bytes) = field.max_bytes {
+        if !matches!(field.field_type, FieldType::Text | FieldType::File(_)) {
+            return Some("\"maxBytes\" is only for a field of type text or file".into());
+        }
+        if max_bytes == 0 {
+            return Some(format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}"));
+        }
+    }
     if let FieldType::Enum(values) = &field.field_type {
         if values.is_empty() {
             return Some("an enum needs at least one value".into());
