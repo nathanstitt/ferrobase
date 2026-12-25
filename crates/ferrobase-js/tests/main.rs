@@ -20,6 +20,7 @@ mod hook_cpu;
 mod job_keys;
 mod jobs;
 mod js_bytes;
+mod kept_timeouts;
 mod kv;
 mod limits;
 mod listeners_call;
