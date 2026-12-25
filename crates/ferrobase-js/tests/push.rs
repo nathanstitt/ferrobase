@@ -174,9 +174,32 @@ async fn send_to_users() {
         badge: Some(2),
         sound: None,
         collapse_key: None,
+        tag: None,
         ttl_seconds: Some(60),
     };
     assert_eq!(recorded[0], expected);
+}
+
+/// G109: the tag reaches the service; a tag that is not a text, or is too long, is refused before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tag_reaches_the_service() {
+    let server = server(&format!(
+        r"
+        const attempt = async (options) => {{
+            try {{ await push.send({{ users: ['{U1}'], title: 'Hi', ...options }}); return 'sent' }} catch (error) {{ return `${{error.name}}:${{error.code}}` }}
+        }}
+        jobs.define('refused', async () => [
+            await attempt({{ tag: 5 }}),
+            await attempt({{ tag: 'x'.repeat(65) }}),
+        ])
+        jobs.define('tag', async () => [await attempt({{ tag: 'chat-1' }}), await attempt({{ tag: 'x'.repeat(64) }})])
+        "
+    ));
+    assert_eq!(server.json("refused", "{}").await, json!(vec!["FerrobaseError:invalid_request"; 2]));
+    assert!(server.push.recorded().is_empty(), "a refused send reached the service");
+    assert_eq!(server.json("tag", "{}").await, json!(["sent", "sent"]));
+    let tags: Vec<Option<String>> = server.push.recorded().into_iter().map(|request| request.tag).collect();
+    assert_eq!(tags, vec![Some("chat-1".to_string()), Some("x".repeat(64))]);
 }
 
 /// J2, the JS half and the checks of Rust that a JS call can reach.

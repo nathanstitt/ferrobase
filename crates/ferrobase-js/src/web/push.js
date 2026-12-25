@@ -1,12 +1,12 @@
 // `push` of server code (plan 1e-7, Task 9; ruling 14). This text is part of the module `ferrobase:server` (see `web.rs`).
 //
 // `push.send` is one side request `{ op: 'push.send', h, users, devices, title, body, data, badge, sound, collapseKey,
-// ttlSeconds }` that `sideRequest` builds: the object has no prototype and every field is a primitive (`users`, `devices`
+// tag, ttlSeconds }` that `sideRequest` builds: the object has no prototype and every field is a primitive (`users`, `devices`
 // and `data` are JSON text of a copy with no prototype), so that no `toJSON` of the app can rewrite it. Each option is an
 // own data property: a getter or an inherited value is never read. This half checks the types, the counts and the
 // one-of rule; Rust checks them again, on the bytes that arrived.
 
-const PUSH_OPTIONS = ['users', 'devices', 'title', 'body', 'data', 'badge', 'sound', 'collapseKey', 'ttlSeconds']
+const PUSH_OPTIONS = ['users', 'devices', 'title', 'body', 'data', 'badge', 'sound', 'collapseKey', 'tag', 'ttlSeconds']
 const MAX_PUSH_USERS = 100
 const MAX_PUSH_DEVICES = 500
 const MAX_PUSH_DATA_PAIRS = 64
@@ -113,6 +113,7 @@ function pushFields(options) {
         badge: pushCount(options, 'badge'),
         sound: pushText(options, 'sound'),
         collapseKey: pushText(options, 'collapseKey'),
+        tag: pushText(options, 'tag'),
         ttlSeconds: pushCount(options, 'ttlSeconds'),
     }
 }

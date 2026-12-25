@@ -59,6 +59,7 @@ fn request(target: AppPushTarget) -> AppPushRequest {
         badge: None,
         sound: None,
         collapse_key: None,
+        tag: None,
         ttl_seconds: None,
     }
 }

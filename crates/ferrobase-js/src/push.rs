@@ -28,6 +28,8 @@ const MAX_BODY_BYTES: usize = 2048;
 const MAX_SOUND_BYTES: usize = 64;
 /// The most bytes of a collapse key.
 const MAX_COLLAPSE_KEY_BYTES: usize = 64;
+/// The most bytes of a tag.
+const MAX_TAG_BYTES: usize = 64;
 /// The most pairs of `data`.
 const MAX_DATA_PAIRS: usize = 64;
 /// The most bytes of text (keys and values) of `data`.
@@ -63,6 +65,8 @@ pub struct AppPushRequest {
     pub sound: Option<String>,
     /// The key that makes a later message replace an earlier one.
     pub collapse_key: Option<String>,
+    /// The tag that makes a later shown notification replace an earlier one.
+    pub tag: Option<String>,
     /// The seconds that the service keeps the message for a device that is off.
     pub ttl_seconds: Option<u32>,
 }
@@ -210,6 +214,7 @@ fn read(text: &str) -> Result<AppPushRequest, String> {
         badge: count(&json, "badge")?,
         sound: optional_text(&json, "sound", MAX_SOUND_BYTES)?,
         collapse_key: optional_text(&json, "collapseKey", MAX_COLLAPSE_KEY_BYTES)?,
+        tag: optional_text(&json, "tag", MAX_TAG_BYTES)?,
         ttl_seconds: count(&json, "ttlSeconds")?,
     })
 }

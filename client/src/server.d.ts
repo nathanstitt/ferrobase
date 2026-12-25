@@ -1356,6 +1356,11 @@ declare module 'ferrobase:server' {
         /** The devices that the push service took the message for. */
         readonly sent: number
         /** The devices that failed. */
+        /**
+         * 1 to 64 bytes of printable ASCII: a later push with the same tag replaces the shown one (Android
+         * `notification.tag`, iOS `apns-collapse-id`). It needs a `title` or a `body`. With `collapseKey` also, iOS gets the tag.
+         */
+        tag?: string
         readonly failed: number
         /** The devices that the push service called invalid and that the call disabled. */
         readonly disabled: number

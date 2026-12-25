@@ -32,6 +32,9 @@ pub struct MessageParts {
     pub sound: Option<String>,
     /// The key that makes a newer message replace an older one.
     pub collapse_key: Option<String>,
+    /// The tag that makes a newer shown notification replace an older one (FCM `android.notification.tag`, APNs
+    /// `apns-collapse-id`).
+    pub tag: Option<String>,
     /// The time to live, in seconds.
     pub ttl_seconds: Option<u32>,
 }
@@ -45,6 +48,7 @@ impl fmt::Debug for MessageParts {
             .field("badge", &self.badge.is_some())
             .field("sound", &self.sound.is_some())
             .field("collapse_key", &self.collapse_key.is_some())
+            .field("tag", &self.tag.is_some())
             .field("ttl_seconds", &self.ttl_seconds.is_some())
             .finish()
     }
@@ -77,6 +81,12 @@ pub enum MessageError {
     /// The collapse key is refused.
     #[error("collapseKey is 1 to 64 bytes of printable ASCII")]
     CollapseKey,
+    /// The tag is refused.
+    #[error("tag is 1 to 64 bytes of printable ASCII")]
+    Tag,
+    /// A tag with no notification to replace: FCM would drop it with no error.
+    #[error("tag needs a title or a body")]
+    TagNeedsAlert,
     /// The time to live is refused.
     #[error("ttlSeconds is 0 to 2419200")]
     Ttl,
@@ -164,7 +174,8 @@ impl PushMessage {
             push_type: if background { "background" } else { "alert" },
             priority: if background { "5" } else { "10" },
             expiration,
-            collapse_id: self.parts.collapse_key.clone(),
+            // The tag wins: APNs replaces the shown notification by this header, which is what the tag asks for.
+            collapse_id: self.parts.tag.clone().or_else(|| self.parts.collapse_key.clone()),
         }
     }
 
@@ -211,6 +222,14 @@ fn check_fields(parts: &MessageParts) -> Result<(), MessageError> {
     }
     if parts.collapse_key.as_ref().is_some_and(|key| !collapse_key_is_allowed(key)) {
         return Err(MessageError::CollapseKey);
+    }
+    // The tag is a header value of APNs: the printable ASCII rule keeps a new line out of it.
+    if parts.tag.as_ref().is_some_and(|tag| !collapse_key_is_allowed(tag)) {
+        return Err(MessageError::Tag);
+    }
+    // FCM has an `android.notification` block only with a title or a body: with neither, it would drop the tag silently.
+    if parts.tag.is_some() && parts.title.is_none() && parts.body.is_none() {
+        return Err(MessageError::TagNeedsAlert);
     }
     if parts.ttl_seconds.is_some_and(|ttl| ttl > MAX_TTL_SECONDS) {
         return Err(MessageError::Ttl);
@@ -307,6 +326,9 @@ fn fcm_message(parts: &MessageParts, token: Option<&str>) -> serde_json::Value {
     }
     if let Some(badge) = parts.badge {
         shown.insert("notification_count".into(), badge.into());
+    }
+    if let Some(tag) = &parts.tag {
+        shown.insert("tag".into(), tag.clone().into());
     }
     if has_notification && !shown.is_empty() {
         android.insert("notification".into(), shown.into());

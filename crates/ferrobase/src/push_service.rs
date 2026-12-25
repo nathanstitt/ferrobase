@@ -134,10 +134,10 @@ impl PushService {
     /// # Errors
     /// The refusal that server code sees.
     pub async fn send(&self, request: AppPushRequest) -> Result<AppPushCounts, AppPushRefusal> {
-        let AppPushRequest { target, title, body, data, badge, sound, collapse_key, ttl_seconds } = request;
+        let AppPushRequest { target, title, body, data, badge, sound, collapse_key, tag, ttl_seconds } = request;
         // The checks of the message come first and run before any await: a refused message touches neither the rate
         // window, nor the database, nor the service.
-        let message = PushMessage::new(MessageParts { title, body, data, badge, sound, collapse_key, ttl_seconds })
+        let message = PushMessage::new(MessageParts { title, body, data, badge, sound, collapse_key, tag, ttl_seconds })
             .map_err(|error| refusal("invalid_request", error.to_string()))?;
         // Before the read of the devices: a registration after this time is newer than the rows that the send uses, and a
         // disable keeps it.
