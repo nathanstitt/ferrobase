@@ -759,3 +759,27 @@ async fn server_self_delete_needs_a_caller_with_a_fresh_proof() {
     let event = &deleted_events(&auth, &user.id)[0];
     assert_eq!((&event.detail["self"], &event.detail["via"]), (&json!(true), &json!("fbtest")), "{event:?}");
 }
+
+/// The purge of the seeds: a relation of `onDelete` restrict that holds the deleted user (its notes, kept by D1 Keep)
+/// makes the purge `user_referenced` (409) with the detail `{id}`, and the user stays deleted. The twin: after the notes
+/// go, the purge passes.
+#[tokio::test]
+async fn purge_of_a_user_that_a_restrict_relation_holds_is_user_referenced() {
+    let auth = TestAuth::start(settings()).await;
+    script(&auth, Outcome::Counts(OffboardCounts::new()));
+    let (_, leaver, _) = fixture(&auth).await;
+    let (service, id) = (auth.auth().clone(), leaver.id.clone());
+    ferrobase_spawn::spawn_blocking(move || ops::user_delete_to(&service, &CLI, &id, &DeleteRequest::default()))
+        .await
+        .expect("the delete ends")
+        .expect("the delete");
+    let error = ops::user_purge(auth.auth(), &leaver.id).expect_err("the notes hold the user");
+    assert_eq!((error.code, error.status), ("user_referenced", 409), "{error:?}");
+    assert!(error.message.contains("onDelete restrict") && !error.message.contains("sessions"), "{}", error.message);
+    assert_eq!(error.detail.as_deref(), Some(&json!({"id": leaver.id})));
+    assert!(is_deleted(&auth, &leaver.id), "the user stays deleted");
+    let notes =
+        ["note one", "note two"].map(|name| Op::Delete { collection: collection("notes"), id: ferrobase_data::test_id(name).into() });
+    auth.database().system_write(notes.to_vec(), |_| Ok(())).expect("the notes go");
+    assert_eq!(ops::user_purge(auth.auth(), &leaver.id).map_err(|error| error.code), Ok(()));
+}
