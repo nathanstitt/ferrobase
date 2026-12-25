@@ -558,9 +558,29 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part == 'build'
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
+            # On Linux the test binary runs under gdb: a crash by a signal (a bare SIGSEGV once on arm) prints the stack
+            # of each thread and fails the step, so one run gives the cause. Without a crash gdb exits with the exit code
+            # of the tests.
             - name: dev-build-numbers
               if: matrix.part == 'build'
-              run: cargo test --release -p ferrobase-build --test numbers -- --ignored --nocapture 'dev_numbers::'
+              run: |
+                  bin=$(cargo test --release -p ferrobase-build --test numbers --no-run --message-format=json \
+                      | jq -r 'select(.reason == "compiler-artifact" and .target.name == "numbers" and .executable != null) | .executable')
+                  cd crates/ferrobase-build
+                  if [ "$RUNNER_OS" != Linux ]; then
+                      exec "$bin" --ignored --nocapture 'dev_numbers::'
+                  fi
+                  command -v gdb || { sudo apt-get update -q && sudo apt-get install -y -q gdb; }
+                  cat > "$RUNNER_TEMP/crash.gdb" <<'EOF'
+                  handle SIGPIPE nostop noprint pass
+                  run
+                  if $_isvoid($_exitcode)
+                      thread apply all bt 60
+                      quit 1
+                  end
+                  quit $_exitcode
+                  EOF
+                  gdb -q -batch -x "$RUNNER_TEMP/crash.gdb" --args "$bin" --ignored --nocapture 'dev_numbers::'
             - name: dev-session-numbers
               if: matrix.part == 'session'
               run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture 'dev_numbers::'
