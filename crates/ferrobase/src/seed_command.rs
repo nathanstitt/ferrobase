@@ -55,6 +55,10 @@ pub struct SeedArgs {
     /// `--seed-limit-ms`; else the setting `seed.limitMs`, else 600,000 ms. (`Option`: with a default here, the flag would
     /// win over the setting.)
     pub limit: Option<Duration>,
+    /// `--test-held-limits` (feature `test-support`): the pool and the writer of the run get one frozen timer, as for
+    /// `serve --test-held-limits`, so that no limit of a hook or a call comes by real time.
+    #[cfg(feature = "test-support")]
+    pub held_limits: bool,
 }
 
 /// The environment, the call limit, the first time of the seed clock and the offset of the seed's local midnight of one
@@ -167,6 +171,8 @@ async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
         files: FileSettings::resolve(&layers, &registry)?,
         mail: MailSettings::resolve(&layers, &registry)?,
         push: PushSettings::resolve(&layers, &registry)?,
+        #[cfg(feature = "test-support")]
+        test: crate::TestSeams { held_limits: args.held_limits, ..crate::TestSeams::default() },
         ..Settings::default()
     };
     let rust = crate::rust_packages_of(&settings)?;
@@ -320,6 +326,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         files: settings.files.clone(),
         mail: settings.mail.clone(),
         push: settings.push.clone(),
+        timer: crate::hook_timer(&settings),
     }));
     let run = SeedRun {
         inputs: &inputs,

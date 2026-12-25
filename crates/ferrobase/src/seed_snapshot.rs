@@ -674,6 +674,7 @@ async fn make_snapshot(
         auth: auth.settings.clone(),
         env_values: auth.env().clone(),
         secret_keys: auth.secret_keys().to_vec(),
+        timer: crate::hook_timer(&defaults),
         files: defaults.files,
         mail: defaults.mail,
         push: defaults.push,

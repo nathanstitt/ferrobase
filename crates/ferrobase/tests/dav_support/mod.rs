@@ -229,6 +229,9 @@ impl DavApp {
             "--env",
             SEED_ENV,
             "--json",
+            // As the server of the harness (`serve_command`): no hook limit of the seed comes by the clock, so that a
+            // loaded machine does not fail the seed (g105 Task 9).
+            "--test-held-limits",
         ]);
         seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
         let output = exit_output(&mut seed);

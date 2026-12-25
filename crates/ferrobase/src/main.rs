@@ -2212,9 +2212,28 @@ async fn run(
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,
-        Command::Seed { data, app, env, production_seed, seed_limit_ms, json, .. } => {
+        Command::Seed {
+            data,
+            app,
+            env,
+            production_seed,
+            seed_limit_ms,
+            json,
+            #[cfg(feature = "test-support")]
+            test_held_limits,
+        } => {
             let limit = seed_limit_ms.map(std::time::Duration::from_millis);
-            ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs { data, app, env, production_seed, json, limit }).await
+            ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs {
+                data,
+                app,
+                env,
+                production_seed,
+                json,
+                limit,
+                #[cfg(feature = "test-support")]
+                held_limits: test_held_limits,
+            })
+            .await
         }
         Command::Push { command } => {
             let (data, json, command) = command.into_parts();

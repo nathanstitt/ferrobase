@@ -141,6 +141,9 @@ pub(crate) struct FreshRun<'a> {
     pub files: FileSettings,
     pub mail: MailSettings,
     pub push: PushSettings,
+    /// The timer of the limits of the run's pool and writer: the timer of the caller's settings (`crate::hook_timer`), so
+    /// that a test seam of the caller (`seed --test-held-limits`) reaches the fresh backend.
+    pub timer: Arc<dyn HookTimer>,
 }
 
 /// One run of the seeds.
@@ -194,7 +197,7 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
     let terms = Terms { env, start_ms, utc_offset_minutes, limit };
     match kind {
         RunKind::Fresh(fresh_run) => {
-            let FreshRun { dir, auth, env_values, secret_keys, files, mail, push } = *fresh_run;
+            let FreshRun { dir, auth, env_values, secret_keys, files, mail, push, timer } = *fresh_run;
             // A fresh run makes the database: a directory that has one already is a caller's mistake, and the seed clock
             // must not write into a live database.
             if dir.join("db").exists() {
@@ -202,7 +205,7 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
             }
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
             let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
-            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts }, terms).await
+            fresh(inputs, dir, &auth_inputs, FreshPool { settings, timer, counts: &counts }, terms).await
         }
         RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, terms).await,
     }
@@ -234,9 +237,10 @@ pub(crate) fn auth_inputs_of(dir: &Path, settings: AuthSettings, env: EnvValues,
     Ok(AuthInputs::new(dir, settings, env, secret_keys, master, wrapped, Arc::new(ferrobase_sync::time::SystemTimer)))
 }
 
-/// The settings of the backend of a fresh run, and the engine counts that its seed pool gets.
+/// The settings of the backend of a fresh run, the timer of its limits, and the engine counts that its seed pool gets.
 struct FreshPool<'a> {
     settings: Settings,
+    timer: Arc<dyn HookTimer>,
     counts: &'a Arc<ferrobase_js::EngineCounts>,
 }
 
@@ -247,12 +251,11 @@ async fn fresh(
     pool: FreshPool<'_>,
     terms: Terms,
 ) -> anyhow::Result<SeedReport> {
-    let FreshPool { settings, counts } = pool;
+    let FreshPool { settings, timer, counts } = pool;
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
-    let timer = crate::hook_timer(&settings);
     let base = seed_pool_settings(settings.server_code.pool(), source.clone(), true, limit);
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
@@ -1231,6 +1234,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
             auth: auth_settings,
             env_values,
             secret_keys,
+            timer: crate::hook_timer(&defaults),
             files: defaults.files,
             mail: defaults.mail,
             push: defaults.push,
