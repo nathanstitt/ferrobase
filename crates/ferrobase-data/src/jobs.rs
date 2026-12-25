@@ -13,9 +13,12 @@ use crate::session::{DbError, Origin};
 pub const MAX_JOB_PAYLOAD: usize = 256 * 1024;
 
 /// The table of spec 11.1, with the impersonation mark of the write that enqueued the job (`mark_session`,
-/// `mark_actor`, `mark_user`: all three or none; ruling 3 of the merge of 3a into 1c).
+/// `mark_actor`, `mark_user`: all three or none; ruling 3 of the merge of 3a into 1c). `kind` is `job` for a job and
+/// `after` for a run of an `after` hook (ruling 1 of g88): each insert names it, and each runner claims only its own kind.
+/// Only a job row has a key, so an after row never takes part in the dedupe of a job key.
 pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('job', 'after')),
     package TEXT NOT NULL,
     name TEXT NOT NULL,
     payload TEXT NOT NULL,
@@ -30,9 +33,10 @@ pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     mark_session TEXT,
     mark_actor TEXT,
     mark_user TEXT,
-    CHECK ((mark_session IS NULL) = (mark_actor IS NULL) AND (mark_actor IS NULL) = (mark_user IS NULL))
+    CHECK ((mark_session IS NULL) = (mark_actor IS NULL) AND (mark_actor IS NULL) = (mark_user IS NULL)),
+    CHECK (kind = 'job' OR key IS NULL)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (state, run_at);
+CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (kind, state, run_at);
 CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (package, name, key) WHERE key IS NOT NULL AND state = 'waiting';";
 
 /// A job to enqueue. `payload` is JSON text.
@@ -80,8 +84,8 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
     let mark = origin.mark.as_ref();
     let added = conn
         .execute(
-            "INSERT OR IGNORE INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at, \
-             mark_session, mark_actor, mark_user) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', 0, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
+            "INSERT OR IGNORE INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, \
+             updated_at, mark_session, mark_actor, mark_user) VALUES (?1, 'job', ?2, ?3, ?4, ?5, 'waiting', 0, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
             params![
                 id,
                 job.package,
@@ -102,7 +106,7 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
     }
     let waiting: Option<String> = conn
         .query_row(
-            "SELECT id FROM _jobs WHERE package = ?1 AND name = ?2 AND key = ?3 AND state = 'waiting'",
+            "SELECT id FROM _jobs WHERE kind = 'job' AND package = ?1 AND name = ?2 AND key = ?3 AND state = 'waiting'",
             params![job.package, job.name, job.key],
             |row| row.get(0),
         )
@@ -119,14 +123,87 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
     }
 }
 
+/// The row of one run of an `after` hook before its insert (ruling 1 of g88): the package of the hook, the reference
+/// text of the hook (`<collection>:<operation>:<ordinal>`), and the context of the run as JSON text. The context is not
+/// held to [`MAX_JOB_PAYLOAD`]: the row limits of its collection bound the record in it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AfterRow {
+    pub(crate) package: String,
+    pub(crate) name: String,
+    pub(crate) payload: String,
+}
+
+/// The insert of an `after` row, a constant: no key, `waiting`, no attempt, due at once.
+const INSERT_AFTER: &str = "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, \
+     updated_at, mark_session, mark_actor, mark_user) VALUES (?1, 'after', ?2, ?3, ?4, NULL, 'waiting', 0, ?5, ?6, ?5, ?5, ?7, ?8, ?9)";
+
+/// Inserts the `after` row `row` with the id `id` on `conn` (in the transaction of its commit), due at the commit time
+/// `now_ms`. `_jobs.origin` holds the request id of `origin`, and the mark columns hold its mark.
+///
+/// # Errors
+///
+/// `storage` for a failure of SQLite.
+pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow, origin: &Origin, now_ms: i64, id: &str) -> Result<(), DbError> {
+    let mark = origin.mark.as_ref();
+    conn.execute(
+        INSERT_AFTER,
+        params![
+            id,
+            row.package,
+            row.name,
+            row.payload,
+            now_ms,
+            origin.request_id,
+            mark.map(|mark| mark.session.as_str()),
+            mark.map(|mark| mark.actor.as_str()),
+            mark.map(|mark| mark.user.as_str()),
+        ],
+    )
+    .map_err(|error| storage(&error))?;
+    Ok(())
+}
+
 /// The most bytes of the stored error of a job: 8 KiB (spec 11.1).
 pub const MAX_JOB_ERROR: usize = 8 * 1024;
+
+/// The kind of a row of `_jobs` (ruling 1 of g88): a job, or a run of an `after` hook. Each runner claims, recovers and
+/// waits for only its own kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    /// A job of `jobs.enqueue` or of a cron schedule.
+    Job,
+    /// A run of an `after` hook that a commit queued.
+    After,
+}
+
+impl JobKind {
+    /// The text of the kind in the `kind` column.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobKind::Job => "job",
+            JobKind::After => "after",
+        }
+    }
+
+    /// The kind of the text `text`; `None` for an unknown text (fail closed).
+    #[must_use]
+    pub fn from_text(text: &str) -> Option<JobKind> {
+        match text {
+            "job" => Some(JobKind::Job),
+            "after" => Some(JobKind::After),
+            _ => None,
+        }
+    }
+}
 
 /// A job that the runner claimed: it is `running`, and `attempts` counts this run (1 for the first run).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimedJob {
     /// The id of the job.
     pub id: String,
+    /// The kind of the row: always the kind of the claim.
+    pub kind: JobKind,
     /// The package of the job.
     pub package: String,
     /// The name of the job.
@@ -140,6 +217,9 @@ pub struct ClaimedJob {
     /// The impersonation mark of the write that enqueued the job (`Origin::mark`): each write of its runs carries it.
     /// `None` for a job that no impersonation write enqueued.
     pub mark: Option<CommitMark>,
+    /// The time of the enqueue in ms (`_jobs.created_at`): for an `after` row, the time of its commit. The ids that an
+    /// `after` run makes take their time part from it (an `after` id is no ULID), so each attempt makes the same ids.
+    pub created_at_ms: i64,
 }
 
 /// How a run of a job ends (spec 11.4).
@@ -172,8 +252,8 @@ pub enum JobEnd {
 /// A command of the job runner on the writer (`WriterCommand::Jobs`).
 #[derive(Debug)]
 pub(crate) enum JobCommand {
-    /// The claim of the next due job.
-    Claim,
+    /// The claim of the next due row of the kind.
+    Claim(JobKind),
     /// The end of the run of the job `id`.
     End { id: String, end: JobEnd },
     /// The recovery after a stop: each `running` row, with true when its attempts are at its limit.
@@ -189,10 +269,28 @@ pub(crate) enum JobAnswer {
     Recovered(usize),
 }
 
-/// The claim of spec 11.3, a constant: the due waiting job with the lowest `run_at`, then id.
-const CLAIM: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
-     WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
-     RETURNING id, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user";
+/// The claim of spec 11.3 for the job runner, a constant: the due waiting job with the lowest `run_at`, then id.
+const CLAIM_JOB: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
+     WHERE id = (SELECT id FROM _jobs WHERE kind = 'job' AND state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
+     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at";
+
+/// The claim of the after runner, a constant: the due waiting `after` row with the lowest `run_at`, then id.
+const CLAIM_AFTER: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
+     WHERE id = (SELECT id FROM _jobs WHERE kind = 'after' AND state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
+     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at";
+
+/// The claim statement of the kind `kind`.
+fn claim_of(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Job => CLAIM_JOB,
+        JobKind::After => CLAIM_AFTER,
+    }
+}
+
+/// The error of a claimed row whose kind is not the kind of the claim (fail closed; the `WHERE` of the claim prevents it).
+fn other_kind(text: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, format!("a claim got a row of the kind {text:?}").into())
+}
 
 /// The mark of a claimed row: its three columns, all set or none (the table's `CHECK`).
 fn mark_of(session: Option<String>, actor: Option<String>, user: Option<String>) -> Option<CommitMark> {
@@ -213,17 +311,23 @@ const STOPPED: &str = "server_stopped: the server stopped during the attempt";
 pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> Result<JobAnswer, WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     let answer = match command {
-        JobCommand::Claim => {
+        JobCommand::Claim(kind) => {
             let claimed = tx
-                .query_row(CLAIM, [now_ms], |row| {
+                .query_row(claim_of(kind), [now_ms], |row| {
+                    let text: String = row.get(1)?;
+                    if JobKind::from_text(&text) != Some(kind) {
+                        return Err(other_kind(&text));
+                    }
                     Ok(ClaimedJob {
                         id: row.get(0)?,
-                        package: row.get(1)?,
-                        name: row.get(2)?,
-                        payload: row.get(3)?,
-                        attempts: row.get(4)?,
-                        origin: row.get(5)?,
-                        mark: mark_of(row.get(6)?, row.get(7)?, row.get(8)?),
+                        kind,
+                        package: row.get(2)?,
+                        name: row.get(3)?,
+                        payload: row.get(4)?,
+                        attempts: row.get(5)?,
+                        origin: row.get(6)?,
+                        mark: mark_of(row.get(7)?, row.get(8)?, row.get(9)?),
+                        created_at_ms: row.get(10)?,
                     })
                 })
                 .optional()
@@ -296,11 +400,13 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
 }
 
 /// The id of the waiting twin of the row `id`: a waiting job with the same package, name and key (spec 11.2 makes one
-/// while the row runs). The key means "at most one job waiting", so the row cannot wait again beside it.
+/// while the row runs). The key means "at most one job waiting", so the row cannot wait again beside it. A twin is
+/// always of the kind of the row.
 fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT twin.id FROM _jobs AS row JOIN _jobs AS twin \
-         ON twin.package = row.package AND twin.name = row.name AND twin.key = row.key AND twin.state = 'waiting' AND twin.id <> row.id \
+         ON twin.kind = row.kind AND twin.package = row.package AND twin.name = row.name AND twin.key = row.key \
+         AND twin.state = 'waiting' AND twin.id <> row.id \
          WHERE row.id = ?1 AND row.key IS NOT NULL",
         [id],
         |row| row.get(0),
@@ -330,9 +436,19 @@ fn log_replaced(conn: &Connection, id: &str, twin: &str) {
     );
 }
 
-/// The id, the package, the name and the attempts of each `running` row.
-pub(crate) fn running_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, String, u32)>> {
-    let mut statement = conn.prepare("SELECT id, package, name, attempts FROM _jobs WHERE state = 'running' ORDER BY id")?;
+/// The read of the `running` job rows, a constant.
+const RUNNING_JOBS: &str = "SELECT id, package, name, attempts FROM _jobs WHERE kind = 'job' AND state = 'running' ORDER BY id";
+
+/// The read of the `running` after rows, a constant.
+const RUNNING_AFTER: &str = "SELECT id, package, name, attempts FROM _jobs WHERE kind = 'after' AND state = 'running' ORDER BY id";
+
+/// The id, the package, the name and the attempts of each `running` row of the kind `kind`.
+pub(crate) fn running_rows(conn: &Connection, kind: JobKind) -> rusqlite::Result<Vec<(String, String, String, u32)>> {
+    let sql = match kind {
+        JobKind::Job => RUNNING_JOBS,
+        JobKind::After => RUNNING_AFTER,
+    };
+    let mut statement = conn.prepare(sql)?;
     statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
 }
 
@@ -343,9 +459,30 @@ pub(crate) fn failed_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, St
     statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
 }
 
-/// The `run_at` of the next waiting job.
-pub(crate) fn next_run_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
-    conn.query_row("SELECT min(run_at) FROM _jobs WHERE state = 'waiting'", [], |row| row.get(0))
+/// The read of the next due time of the waiting job rows, a constant.
+const NEXT_JOB: &str = "SELECT min(run_at) FROM _jobs WHERE kind = 'job' AND state = 'waiting'";
+
+/// The read of the next due time of the waiting after rows, a constant.
+const NEXT_AFTER: &str = "SELECT min(run_at) FROM _jobs WHERE kind = 'after' AND state = 'waiting'";
+
+/// The `run_at` of the next waiting row of the kind `kind`. A row of the other kind is not read, so that it never wakes
+/// this runner.
+pub(crate) fn next_run_at(conn: &Connection, kind: JobKind) -> rusqlite::Result<Option<i64>> {
+    let sql = match kind {
+        JobKind::Job => NEXT_JOB,
+        JobKind::After => NEXT_AFTER,
+    };
+    conn.query_row(sql, [], |row| row.get(0))
+}
+
+/// The count of the waiting after rows, with a bound: a constant, with the bound as a bound value.
+const WAITING_AFTER: &str = "SELECT count(*) FROM (SELECT 1 FROM _jobs WHERE kind = 'after' AND state = 'waiting' LIMIT ?1)";
+
+/// The count of the `waiting` after rows, at most `at_most`.
+pub(crate) fn waiting_after(conn: &Connection, at_most: usize) -> rusqlite::Result<usize> {
+    let bound = i64::try_from(at_most).unwrap_or(i64::MAX);
+    let count: i64 = conn.query_row(WAITING_AFTER, [bound], |row| row.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
 /// Deletes each `failed` or `replaced` row (a final state) whose last change is before `before_ms` (the trim; spec
@@ -391,6 +528,31 @@ pub(crate) fn new_job_id(now_ms: i64, seed: Option<&crate::seed::SeedSource>, fa
     crate::names::new_ulid(u64::try_from(now_ms).unwrap_or(0), random)
 }
 
+/// The id of the `after` row of the run `index` of the commit `seq` (ruling 9 of g88): `<seq as 16 lowercase hex
+/// digits>-<index as 8 lowercase hex digits>-<8 random lowercase hex digits>`. The ids sort by commit, then by the place
+/// of the run in its commit, so the first attempts start in commit order. A commit cannot have more than `u32::MAX`
+/// changes, so an index never wraps. The random part comes from the same source as [`new_job_id`]: a database with a
+/// seed takes it from the seed, so a seed run makes the same ids at each run.
+pub(crate) fn new_after_id(
+    seq: u64,
+    index: u32,
+    seed: Option<&crate::seed::SeedSource>,
+    fallback: &std::sync::atomic::AtomicU64,
+) -> String {
+    let mut random = [0_u8; 4];
+    match seed {
+        Some(seed) => seed.fill(crate::seed::WRITER_STREAM, &mut random),
+        None => {
+            if getrandom::fill(&mut random).is_err() {
+                // The last 4 bytes of the count: with the seq and the index, the id is unique in its database.
+                let [.., a, b, c, d] = fallback_random(fallback);
+                random = [a, b, c, d];
+            }
+        }
+    }
+    format!("{seq:016x}-{index:08x}-{:08x}", u32::from_be_bytes(random))
+}
+
 /// The random part of an id when the system gives no random bytes: the count of `fallback` in the last 8 bytes. With
 /// no random source the id is still unique in its database: the time and a count that the database owns.
 pub(crate) fn fallback_random(fallback: &std::sync::atomic::AtomicU64) -> [u8; 10] {
@@ -403,7 +565,42 @@ pub(crate) fn fallback_random(fallback: &std::sync::atomic::AtomicU64) -> [u8; 1
 mod tests {
     use std::sync::atomic::AtomicU64;
 
-    use super::fallback_random;
+    use super::{fallback_random, new_after_id};
+    use crate::seed::SeedSource;
+
+    /// The id of an after row: 16 hex digits of the seq, 8 of the index, 8 random, all lowercase.
+    #[test]
+    fn an_after_id_has_the_form_of_ruling_9() {
+        let id = new_after_id(0xAB, 0xC, None, &AtomicU64::new(1));
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.len(), 3, "{id}");
+        assert_eq!((parts[0], parts[1]), ("00000000000000ab", "0000000c"));
+        assert_eq!(parts[2].len(), 8);
+        assert!(parts[2].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{id}");
+    }
+
+    /// The ids sort by the seq of the commit, then by the index of the run in it, whatever the random part.
+    #[test]
+    fn after_ids_sort_by_seq_then_by_index() {
+        let fallback = AtomicU64::new(1);
+        let id = |seq, index| new_after_id(seq, index, None, &fallback);
+        for _ in 0..32 {
+            assert!(id(9, u32::MAX) < id(10, 0), "the id of a later seq does not sort later");
+            assert!(id(0xff, 0) < id(0x100, 0), "the seq is not padded to a fixed width");
+            assert!(id(10, 1) < id(10, 2), "the id of a higher index does not sort later");
+            assert!(id(10, 0xf) < id(10, 0x10), "the index is not padded to a fixed width");
+            assert!(id(10, 0xffff) < id(10, 0x1_0000), "an index above 16 bits does not sort later");
+        }
+    }
+
+    /// A database with a seed takes the random part from it: two sources of one env make the same ids.
+    #[test]
+    fn a_seed_makes_the_same_after_ids_at_each_run() {
+        let fallback = AtomicU64::new(1);
+        let (first, second) = (SeedSource::new(0, "dev"), SeedSource::new(0, "dev"));
+        let ids = |seed: &SeedSource| [new_after_id(1, 0, Some(seed), &fallback), new_after_id(1, 1, Some(seed), &fallback)];
+        assert_eq!(ids(&first), ids(&second));
+    }
 
     /// Two databases each count their own ids: the first id of each has the count 1.
     #[test]

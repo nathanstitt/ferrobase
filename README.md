@@ -687,7 +687,11 @@ In a file that React Compiler changed, the map gives each part of the code the p
 
 ### Reanimated worklets
 
-The web build (`build`, `serve` and `dev`) runs the Reanimated worklets transform of `build-native` (see "Build a native bundle"), with the same rule for the modules and the same version of `react-native-worklets`. One difference: the native build skips a Flow codegen spec, and the web build does not. On web, a worklet keeps its `__closure` (when the closure is not empty) and its `__workletHash`, but it has no `__initData` (the code text of the worklet): the web runtime does not read it. An app with no `react-native-worklets` gets no transform; a module of Reanimated or worklets in such an app stops the build with `web_transform`. Reanimated 3 does not use `react-native-worklets`. So the web build of an app on Reanimated 3 stops with `web_transform`, as `build-native` stops. Install `react-native-worklets` in such an app. The web build has no Flow strip: a file with Flow syntax that the transform takes stops the build with `web_transform`.
+The web build (`build`, `serve` and `dev`) runs the Reanimated worklets transform of `build-native` (see "Build a native bundle"), with the same rule for the modules and the same version of `react-native-worklets`. One difference: the native build skips a Flow codegen spec, and the web build does not. On web, a worklet keeps its `__closure` (when the closure is not empty) and its `__workletHash`, but it has no `__initData` (the code text of the worklet): the web runtime does not read it. An app with no `react-native-worklets` gets no transform; a module of Reanimated or worklets in such an app stops the build with `web_transform`. Reanimated 3 does not use `react-native-worklets`. So the web build of an app on Reanimated 3 stops with `web_transform`, as `build-native` stops. Install `react-native-worklets` in such an app. A Flow file (see "Flow types" below) gets the Flow strip first, then the worklets transform.
+
+### Flow types
+
+The web build removes Flow types as the native build does (see "Build a native bundle"), as Metro's Babel does on web too: from a `.js` or `.jsx` file with a `@flow` comment, and from a script of `node_modules` (`.js .jsx .mjs .cjs`) in which a Flow parse finds Flow types. One difference: the web build has no rule for the path of React Native's files. On web they come from `react-native-web`, which ships plain JavaScript, so they get the Flow parse as any other script of `node_modules`. React Compiler does not read a Flow file. Type arguments of a call (also an optional call, `a?.b<T>(x)`), a `new`, a tagged template or a JSX element, or type arguments before a line break (`x = a<T>` then a new line), in a file with Flow types and no `@flow` comment are the error `web_transform` with the file, the line and the column: Metro's Babel reads them as comparisons or refuses the file. A file of the app with Flow types needs a `@flow` comment. A class field with no value and no decorator in a script of `node_modules` is removed, also when the file has no Flow, as Metro's Babel does (see "Build a native bundle").
 
 ### React Compiler
 
@@ -859,8 +863,8 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
-| `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, worklets, the Hermes lowering of block scoping and async functions) cannot read a file. |
-| `web_transform` | `build`, `serve` and `dev` (web): an SWC step (the `'worklet'` directives before React Compiler, the worklets transform) cannot read a file, a module of Reanimated or worklets is in an app with no `react-native-worklets`, or the `package.json` of `react-native-worklets` is not JSON or has no `version`. The message names the file and the step. The web build has no Flow strip, so a file with Flow syntax that the worklets transform takes gives this error. |
+| `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, the class-field rule of `node_modules`, worklets, the Hermes lowering of block scoping and async functions) cannot read a file; type arguments of a call in a file of `node_modules` with Flow types and no `@flow` comment (step `flow-strip`). |
+| `web_transform` | `build`, `serve` and `dev` (web): an SWC step (the Flow strip, the class-field rule of `node_modules`, the `'worklet'` directives before React Compiler, the worklets transform) cannot read a file, a file of `node_modules` with Flow types and no `@flow` comment has type arguments of a call (step `flow-strip`), a module of Reanimated or worklets is in an app with no `react-native-worklets`, or the `package.json` of `react-native-worklets` is not JSON or has no `version`. The message names the file and the step. |
 | `stale_patch`, `patch_package` | `build-native`: one of One's dependency patches no longer applies to its package, or the version of that package cannot be read. |
 | `native_asset` | `build-native`: an asset that cannot be registered or written (an image whose size cannot be read, an import of one scale such as `logo@2x.png`, two Android resources with one name). |
 | `hermes` | `build-native`: the Hermes compiler did not start, failed, wrote no file, or wrote another bytecode version. |
@@ -872,7 +876,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `react_compiler_config` | `build` and `build-native`: the setting of React Compiler cannot be read. `package.json` is not valid JSON, its `ferrobase` is not an object, or `ferrobase.reactCompiler` is not `true` or `false`; or the `package.json` of the app's `react` has no `version`. |
 | `react_compiler_react_version` | `build` and `build-native`: React Compiler is on and the app's React cannot run its output. The React is older than 19, or it has no module `react/compiler-runtime` with the export `c` (an early prerelease of 19). A prerelease build `0.0.0-…` with that module is accepted. Use React 19, or set `"ferrobase": { "reactCompiler": false }` in `package.json`. |
 | `react_compiler_other_react` | `build` and `build-native`: React Compiler compiled a file of a package inside the app that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. A package outside the app (linked from another directory) and a client package (a directory of `packages/` or a companion) do not get this error: the build resolves their React imports from the app. |
-| `client_package_two_copies` | `build` and `build-native`: the build resolved two copies of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` or `@tanstack/react-db`. There are two causes. The build found two package roots (for example, an npm package holds its own copy): the error names the two copies by their paths relative to the app. Or the build found two or more files of one package entry (for example, a tsconfig alias to a file of the package, or a `require()` and an `import` of a dual package): the error names each file and its importers. Remove the second copy or the alias, or make the package a peer dependency. |
+| `client_package_two_copies` | `build` and `build-native`: the build resolved two copies of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` or `@tanstack/react-db`. There are two causes. The build found two package roots (for example, an npm package holds its own copy): the error names the two copies by their paths relative to the app. Or the build found two or more files of one package entry (for example, a tsconfig alias to a file of the package, or a `require()` and an `import` of a dual package): the error names each file and its importers. On the web and on native, a `require()` and an `import` of a dual package give two files for each order of its `import` and `require` keys. Remove the second copy or the alias, or make the package a peer dependency. |
 | `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
 | `package_not_a_peer` | A file of a package imports a package by its npm name, and that package is not a peer. Name it in `peerVersions`. See "Imports between packages". |
 | `package_import_optional` | A file imports an optional peer with no `?optional`. In the shell: a plain import of a package that `ferrobase.optionalPackages` names, also when it is installed. |
@@ -923,6 +927,7 @@ Warning codes:
 | `fast_refresh_unavailable` | `dev`: the app has no `react-refresh` package with its development build (`react-native` brings it), so each JavaScript change reloads the page. Each new dev engine gives it once (at start, in the log). |
 | `fast_refresh_two_copies` | `dev --native`: the bundle has two copies of `react-refresh` (the message names the files), so each JavaScript change reloads the app. A package that has its own `react-refresh` makes the second copy. Each new native dev engine gives it once (at start). |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
+| `exports_fallback` | `build-native` and native `dev`: a package's `exports` give no file for a bare import, so the build resolved it without `exports` (the main fields `react-native`, `browser`, `main`, or the file itself for a subpath), as Metro does. Fix the import or ask the package to export the path. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
 
@@ -957,7 +962,7 @@ pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any
 - **The pattern** is a page path in the grammar of `routes`, with literals and `:name` only. A `*name` is refused, so a sub-path never matches. A pattern whose first segment is `api`, `ws`, `ota`, `assets` or `_test` (any case) is refused. The pattern `/` is refused, because it is the app index. Two patterns of one shape, in one package or in two packages, refuse the load (`frame_conflict`).
 - **The match.** Only the app document of a page path asks the function: a path that is not a file of the build, that the request accepts as HTML (see above). An exact file, an asset, `/api` and `/ws` never ask it. A trailing `/` matches. A path with an encoded `/` (`/p/forms/a%2Fb`) is a 404, not a page. `HEAD` asks the function as `GET` does. A literal segment matches only its own bytes, as in the client router: `/p/%66orms/x` does not match `/p/forms/:token`, and keeps `'none'`. A `:name` matches its decoded value.
 - **One screen for each matched path.** The client router must show only the framable screen at each path that the pattern matches. Do not put other client screens of the same shape under the prefix of the pattern.
-- **The call** is `fn({ params, path }, ctx)`. `params` has the decoded value of each `:name`. `path` is the raw request path, with its percent forms and with no query. `ctx` is `{ params, admin: { db } }`, and the objects are frozen. The call has no user. `ctx.admin.db` has full authority, and the imported `db` throws `unavailable_here`. `kv` works, as in a route. The call takes a place of the routes. It waits at most 1 s for a place and runs at most 2 s (or the route limits, when they are shorter). At most 4 frame calls run at one time in one instance. A page load past this cap calls no function.
+- **The call** is `fn({ params, path }, ctx)`. `params` has the decoded value of each `:name`. `path` is the raw request path, with its percent forms and with no query. `ctx` is `{ params, admin: { db } }`, and the objects are frozen. The call has no user. `ctx.admin.db` has full authority, and the imported `db` throws `unavailable_here`. `kv` works, as in a route. The call takes a place of the routes. It waits at most 1 s for a place. It runs at most 2 s of CPU time, with a wall backstop of 6 s (or the route limits, when they are shorter). At most 4 frame calls run at one time in one instance. A page load past this cap calls no function.
 - **The answer** is `'any'` (each origin can frame the page: `frame-ancestors *`), `'none'`, or a list of at most 32 origins (`https://host[:port]` or `http://host[:port]`). The server writes each origin in lowercase, one time. An empty list is `'none'`. An `http` origin is accepted for local development; list `https` origins in production, because a network attacker can change a page of an `http` origin.
 - **The headers.** The server replaces only the `frame-ancestors` part of the policy. Each other byte of `Content-Security-Policy` stays the same. `X-Frame-Options` goes only when the answer lets an origin frame the page. With `'none'` it stays `DENY`.
 - **Fail closed.** A throw, a timeout, no place in time, a value of another shape, more than 32 origins, an answer of more than 16 KiB, one origin that is not valid, a page load past the cap of 4 calls, a refused class-R count and a request with no peer address each give `frame-ancestors 'none'` and `X-Frame-Options: DENY`. The page itself still loads. Each failure of the call logs one warn line `frame_ancestors_failed`.
@@ -1002,7 +1007,8 @@ cargo build --release -p ferrobase
 - `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
 - The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
 - An import of an asset gives an asset of the bundle. The accepted types are the asset types of the web build (`png jpg jpeg gif webp avif svg ico`, `woff woff2 ttf otf eot`, `mp4 webm mp3 wav ogg` and `pdf`) and `bmp`, as Metro accepts it. The bundle records the width and height of a PNG, JPEG, GIF, WebP or BMP image. An `svg` import is not supported on native: React Native needs the size of an image, and the build cannot read the size of an SVG file. Such an import is the error `native_asset`. iOS gets `assets/<path>` with the scales 1, 2 and 3. Android gets `drawable-<density>/` for a type that Android loads as a drawable, and `raw/` for another type. An asset that the build cannot read or write is the error `native_asset`.
-- The Flow strip follows the Flow strip of Metro's Babel. A class field with no value and no decorator (`state: State;` or `x;`) is removed. Thus the class does not define it as `undefined`, and React Native's `FlatList` and `SectionList` work. A `declare` class field is the error `native_transform`, with the file, the line and the column. Metro refuses such a field too.
+- The build removes Flow types from React Native's files (`react-native`, `@react-native/*`), from a `.js` or `.jsx` file with a `@flow` comment, and from a script of `node_modules` (`.js .jsx .mjs .cjs`) in which a Flow parse finds Flow types, as Metro's Babel does: its Flow strip needs no `@flow` comment. A file of `node_modules` is one whose path inside the app starts with `node_modules/`, so an app inside a folder named `node_modules` keeps the rule of the app for its own files. A script of `node_modules` with no Flow types keeps its bytes. Type arguments of a call (also an optional call, `a?.b<T>(x)`), a `new`, a tagged template or a JSX element, or type arguments before a line break (`x = a<T>` then a new line), in a file with Flow types and no `@flow` comment are the error `native_transform` (step `flow-strip`) with the file, the line and the column: Metro's Babel reads them as comparisons or refuses the file, so no output is right. With a `@flow` comment, Babel reads them as type arguments too: add one with `pnpm patch` to build such a package. A file of the app with Flow types needs a `@flow` comment. A Flow file with worklets gets the Flow strip, then the worklets transform.
+- The Flow strip follows the Flow strip of Metro's Babel. A class field with no value and no decorator (`state: State;` or `x;`) is removed. Thus the class does not define it as `undefined`, and React Native's `FlatList` and `SectionList` work. A `declare` class field is the error `native_transform`, with the file, the line and the column. Metro refuses such a field too. Metro's Babel also removes such a field from a file with no Flow. The build does the same in a script of `node_modules` (not in a `.ts` file, and not in the files of the app or of its packages, which keep the standard field: also the files of a client package's companion that is installed in `node_modules`). The other comments of the file stay, but a comment that is attached to a removed field is lost.
 - Hermes cannot compile an async generator. Thus the build lowers each async function and each async generator to generator code, as the React Native Babel preset of Metro does. The helpers of this code are in the bundle (in development, also in each patch that uses one), so the app does not need `@babel/runtime`. The build does not lower an async function for the web.
 - The Hermes compiler runs with `-w` and `-max-diagnostic-width=80`, as the Android build of React Native does. Thus a failed Hermes step shows its error, not many warnings. The flags do not change the bytecode.
 
@@ -1057,6 +1063,10 @@ Not read: a package's own `react-native.config.js` (it is JavaScript, and the bu
 ### Styles on native
 
 A bare import is looked up in the `node_modules` directories from the importing file up, and then in the app's own `node_modules`, as Metro's `nodeModulesPaths` of a workspace. The second place changes only an import that the first does not find: that of a package that the app links from a directory out of the app (pnpm's `link:`), for example `react-native` in `@ferrobase/client/updates`.
+
+The `exports` conditions of a native build are Metro's: `react-native`, `default`, and `import` for an `import`, an `export … from` or an `import()`, or `require` for a `require()`. There is no `ios` or `android` condition (as Expo). The web conditions are different: they have no `react-native`.
+
+When a package's `exports` give no file for a bare import, the build resolves the import without `exports` and gives the warning `exports_fallback`, as Metro does. The web build does not do this. The file must be in the copy of the package where the lookup stopped. When that copy gives no file, also without `exports`, the import fails if its target is a directory with a `package.json`. This is always true for the package root, for example `pkg`. In other cases, for example a missing file of `pkg/sub`, the build tries each farther copy on the lookup path in order, as Metro does: first with its `exports`, then without them. A farther copy that is a link to a directory outside `node_modules` (a pnpm `link:` package) is also tried. This also applies to the `uniwind` import that replaces a `react-native` import. The warning comes from the first copy, and from each farther copy whose `exports` give no file, as in Metro. When a copy has a `package.json` with no `exports` in a directory of the subpath (for example `sub/package.json` for `pkg/sub`), that copy gives no warning, because Metro gives none. Two known differences remain. First, the file: Metro resolves a farther copy's path from that nested `package.json`, but the build reads the root `exports` of the copy, so the file can differ. Second, the warning: a nested `package.json` that has `exports` gives no warning here, but Metro warns when those `exports` give no file.
 
 One absorbs `react-native-safe-area-context`: it has its own copy of the package. When the `dependencies` and the `devDependencies` of the app's `package.json` do not list `react-native-safe-area-context`, the build resolves an import of that name to One's copy, as One does. The native build uses `one/dist/esm/safe-area-context/index.native.js`, and the web build uses `one/dist/esm/safe-area-context/index.mjs`. This applies to every importer, but only to the exact name: an import of a subpath of the package is not changed. `peerDependencies` does not count. An app that lists the package keeps its own copy, and it must autolink the native code of that copy. When `one` does not resolve from the app, or One has no such copy, the build does not change the import.
 
@@ -2174,7 +2184,7 @@ There is no `--dry-run`: a re-run of an environment is the check, because it cha
 
 Exit 0: done. Exit 1: an error. Exit 2: a usage error. `--json` prints the report (`env`, `run`, `state`, `seeded`, `deleted`, `kept`, `released`, `jobsRun`) as one JSON document. For a run in place, `jobsRun` is 0: the jobs that the rows set off run as normal server work.
 
-`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
+`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. `server.mail()` gives the mails that the server captured, from the control route `/_test/mail` (see "Captured mail in tests" in "Email"). A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
 
 ### A demo that removes the rows of visitors
 
@@ -2370,11 +2380,11 @@ fn functions(&self) -> Vec<RustFunction> {
 - **The same rules as JS.** These rules are the same for the two kinds of package:
   - the name rules: `rpc_name_taken`, `rpc_name_package`, and a bad name that stops the start
   - the `read` scope rule
-  - `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms` and `--call-limit-ms`
+  - `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms` and `--call-wall-limit-ms` (a JS function also has the CPU limit `--call-limit-ms`)
   - the `seq` rule and the whitelist of error codes.
 
   A function of an inactive package is `unknown_function`.
-- **The call limit.** A Rust function runs as a tokio task under `--call-limit-ms`. At the limit the server drops the future at its next `.await`. The writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
+- **The call limit.** A Rust function runs as a tokio task. It has no CPU meter, so it runs under the wall backstop of the call limit, `--call-wall-limit-ms` (30 s by default), not under the CPU limit `--call-limit-ms`. At the limit the server drops the future at its next `.await`. The writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
 - **The types.** The TypeScript text is not checked against the Rust types: check both by hand. `ferrobase types` writes the functions of a required Rust peer into the `ferrobase-rpc.ts` of the packages that name it as a peer.
 
 **Channels.** A Rust package defines channels, as a JS package does with `channels.define` (see "Channels" in "Sync protocol"). The package returns them from `RustPackage::channels`. The default is no channel. A `RustChannel` has a short `name` (the full name is `<package>.<name>`), a `subscribe` rule, an optional `publish` rule (`None`: no client can publish), and optional `max_bytes` (1 to 65,536) and `publish_per_second` (1 to 50). `None` for a bound takes the setting.
@@ -2392,7 +2402,7 @@ fn channels(&self) -> Vec<RustChannel> {
 ```
 
 - **`RustChannelRule`** is `SignedIn`, `Row { collection, can }` (`RowCan::Read` or `RowCan::Update`) or `Function(handler)`. Each has the meaning and the checks of the JS rule. A row rule is checked again after commits, as in JS.
-- **A function rule** gets a `RustRuleCall`: `user()`, `key()`, `db()` (a `CallerDb` that acts for the user, as `RustCall::db()`) and `setting(key)`. It gets no `PackageContext` and no handle with full authority, as a JS rule has no `admin`. It runs as a tokio task under `--call-limit-ms`. `Ok(true)` passes. `Ok(false)`, an `Err`, a panic and a run past the limit refuse, with a log line. A rule whose `db()` check finds the user gone refuses. Do blocking work in `tokio::task::spawn_blocking`.
+- **A function rule** gets a `RustRuleCall`: `user()`, `key()`, `db()` (a `CallerDb` that acts for the user, as `RustCall::db()`) and `setting(key)`. It gets no `PackageContext` and no handle with full authority, as a JS rule has no `admin`. It runs as a tokio task under the wall backstop `--call-wall-limit-ms`, as a Rust function does. `Ok(true)` passes. `Ok(false)`, an `Err`, a panic and a run past the limit refuse, with a log line. A rule whose `db()` check finds the user gone refuses. Do blocking work in `tokio::task::spawn_blocking`.
 - **The start checks** are those of `channels.define`: `channel_name_taken`, `channel_name_package`, and `registration` for a bad name, a bad bound or a row collection that does not exist. A row collection of a package that is not a peer is `collection_not_a_peer`. A failed check stops the start of the package. A channel of an inactive package is `unknown_channel`.
 - **Publish.** `PackageContext::channels()` gives a `PackageChannels` handle (`None` when the binary gave no hub). `publish(channel, key, data)` takes the full name of a channel of the package and sends the message at once, with `from: null`. Its errors are those of `channels.publish` of JS: `unknown_channel`, `channel_name_package` (a channel of another package, whether it exists or not), `invalid_channel_key` and `message_too_large`. A Rust package has no transaction open across an `.await`, so it does not hold a message for a commit. To publish about a write, call `publish` after `PackageDb::write` returns: the write has committed then, and a subscriber gets the `commit` frame of the write before the message.
 
@@ -2728,7 +2738,7 @@ The specification has the full list (`docs/specs/2026-12-17-dav-package-design.m
 
 ## The mail protocols package (mailproto)
 
-The Rust package `mailproto` (crate `ferrobase-pkg-mailproto`, Cargo feature `pkg-mailproto`) is the mail store of an app: domains, mailboxes, members, addresses, messages and their state, with search. In this version it stores and serves mail that its own code delivers, and it keeps the members and addresses up to date. SMTP, submission, IMAP and outbound delivery come in later versions. Its listeners close each connection with `421` or `* BYE` "not yet served" until then. The design is in `docs/specs/2026-12-17-mail-package-design.md`.
+The Rust package `mailproto` (crate `ferrobase-pkg-mailproto`, Cargo feature `pkg-mailproto`) is the mail store of an app: domains, mailboxes, members, addresses, messages and their state, with search. In this version it receives mail for its domains on port 25 (see "Inbound mail on port 25" below), stores and serves the mail, and keeps the members and addresses up to date. Submission, IMAP and outbound delivery come in later versions. Until then the listeners `submission`, `submissions` and `imaps` close each connection with `421` or `* BYE` "not yet served". The design is in `docs/specs/2026-12-17-mail-package-design.md`.
 
 The name is `mailproto`, not `mail`, so that an app can have its own JS package `mail`. These names keep `mail`: the app-password scope `mail`, the core settings `mail.*` (see "Email"), the error and log codes `mail_*`.
 
@@ -2759,6 +2769,8 @@ A bad value stops the start of the package with `mail_setting_invalid` and the m
 | `outbound` | enum `direct`, `relay`, `postmark` | required | How mail leaves |
 | `inbound` | enum `smtp`, `webhook` | `smtp` | How mail comes in |
 | `maxMessageBytes` | int | `26214400` | The most bytes of one message |
+| `spoolBudget` | int | `419430400` | The most bytes of all SMTP spool files at one time (at least `maxMessageBytes`) |
+| `spoolFreeMargin` | int | `1073741824` | The free disk bytes of the files root below which DATA and BDAT get `452 4.3.1` |
 | `maxRecipients` | int | `100` | The most recipients of one SMTP transaction |
 | `maxReceivedHeaders` | int | `100` | The most `Received` headers (a loop check) |
 | `maxIndexedParts` | int | `256` | The most parts of one message in its part list |
@@ -2884,6 +2896,175 @@ The reconciler runs at start, each hour, after a change of domains, addresses or
 
 **Routing.** A recipient resolves by the exact address, then the address with no plus tag, then the catch-all `*` of the domain. `postmaster@` and `abuse@` with no row go to the personal mailbox of each manager. A group address goes to the personal mailbox of each member of the group.
 
+**Inbound mail on port 25.** The items below, from "Bind the listener" to "Push of new mail", tell how the package receives mail.
+
+**Bind the listener.** To receive mail, bind the listener `mailproto.smtp` and set the MX record of each domain to `hostname`:
+
+```toml
+[listeners]
+bind = ["mailproto.smtp"]
+```
+
+- The form `mailproto.smtp` binds each address of `tls.bind` on port 25, in the STARTTLS mode. This form needs TLS: with `tls.mode = "off"` the start fails with `listener_needs_tls`. See "Listeners" for the other forms.
+- Port 25 is below 1024. On Linux, a process that is not root needs `CAP_NET_BIND_SERVICE` (see "Ports below 1024").
+- An active package with no bind of `smtp` serves no port 25. An inactive package binds nothing: the start writes one `listener_not_bound` line.
+- `inbound = "webhook"` does not stop a bound `smtp`: the listener still serves.
+- The caps `listen.maxConnections` and `listen.maxPerAddress` apply to the listener. A connection over a cap closes with no byte.
+
+**The session.** `EHLO` lists `PIPELINING`, `SIZE <maxMessageBytes>`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, `CHUNKING` (BDAT) and, on a TLS bind, `STARTTLS`.
+
+- STARTTLS is offered, not required. A client that does not upgrade still delivers. The `Received` field of its message says `ESMTP`; after the upgrade it says `ESMTPS` and the TLS version (`TLSv1.3`).
+- After `HELO` (not `EHLO`), the session offers no extension. The `Received` field says `SMTP`. `BDAT` gets `503 5.5.1`, and a `MAIL` parameter (for example `SIZE`) gets `555 5.5.4`.
+- A bind in the `/plain` form offers no STARTTLS.
+- Port 25 has no `AUTH`: the reply is `502 5.5.1`.
+- A HELO or EHLO name is a domain name of 1 to 255 bytes (letters, digits, `-`, `.`) or an address literal. A name with `_` is refused with `501 5.5.4`.
+- A command line can have 4096 bytes with its CRLF. A longer line gets `500 5.5.2` and the connection closes.
+- The end of the data is CRLF-strict: only a line `.` CRLF after a CRLF ends it. `.` LF and LF `.` CRLF do not end it.
+- After `smtpIdle` with no command, the session sends `421 4.4.2` and closes.
+- At a stop, a session between commands gets `421 4.3.2`. A session in DATA completes its transaction first. The listeners stop before the tasks of the package, so a message in DATA completes while the after-commit work still runs. The grace is 5 s.
+- The grace of 5 s bounds the wait for a session in DATA. A delivery that is still running after it is cut. When the cut comes after the commit, the client gets no reply and sends the message again. A signed message is then a duplicate and is not stored again, but an unsigned message is stored two times.
+
+**The spool.** The session writes the data of a message to a spool file below the files root.
+
+- The bytes of all spool files at one time are at most `spoolBudget` (default 400 MiB, 16 messages of the default `maxMessageBytes`). A message that does not fit gets `452 4.3.1`, and the client sends it again later.
+- When the budget is used up, `DATA` and the first `BDAT` chunk of a message get `452 4.3.1` at once.
+- When the free space of the disk of the files root is below `spoolFreeMargin` (default 1 GiB), `DATA` and the first `BDAT` chunk get `452 4.3.1`. The margin keeps room for the database and its other writes.
+- The session removes each spool file at the end of its message, at a reset, at STARTTLS and at a close.
+
+**The replies.** Each reply of port 25 (spec 25.1):
+
+| Reply | When |
+|---|---|
+| `250 2.0.0 Ok <id>` | The message is stored, is a duplicate (see "Duplicates"), or a filter discarded it. `<id>` is the transaction id. The `Received` field and each log line of the transaction name it |
+| `421 4.3.2` | The package stops |
+| `421 4.4.2` | The idle limit |
+| `451 4.3.0` | A database or storage failure, or a failed lookup. Nothing is stored |
+| `451 4.7.1` | A filter `tempfail` |
+| `452 4.2.2` | A full mailbox at RCPT |
+| `452 4.5.3` | More than `maxRecipients` recipients |
+| `452 4.3.1` | The spool is full: `spoolBudget` is used up, or the free disk space is below `spoolFreeMargin` |
+| `500 5.5.2` | An unknown command, or a line that is too long |
+| `501 5.5.4` | A bad argument |
+| `502 5.5.1` | A command that port 25 does not serve (`AUTH`, `EXPN`) |
+| `503 5.5.1` | A bad command order, or `BDAT` after `HELO` |
+| `550 5.1.1` | An unknown recipient |
+| `550 5.7.1` | Relay access denied, a DNSBL listing, a DMARC reject, `From` fields of more than one domain, a filter `reject` |
+| `552 5.3.4` | Over `maxMessageBytes`, or a header section that is too large: over 256 KiB, or over 65,536 fields |
+| `554 5.4.6` | More than `maxReceivedHeaders` `Received` fields (a mail loop) |
+| `554 5.6.0` | An empty message |
+| `554 5.7.1` | A virus |
+| `555 5.5.4` | A MAIL or RCPT parameter that the server does not know or does not offer (RFC 5321 4.1.1.11), or any `MAIL` parameter after `HELO` |
+
+- Over `maxMessageBytes` in DATA, the session reads the rest of the data, drops it, and answers `552 5.3.4`.
+- A BDAT chunk that alone is over `maxMessageBytes` gets `552 5.3.4`, and the session closes. The session cannot skip the bytes of a chunk that it does not read.
+- A refused recipient does not stop the transaction: the message goes to the recipients that got `250`.
+
+**Recipients.** The checks at RCPT are, in this order: the recipient count; the DNSBL; the routing (see "Routing"); the quota of each target mailbox, with the `SIZE` of `MAIL` (0 with no `SIZE`). A group address is refused only when no member mailbox has room. At the end of the data, the package reads the room of each target mailbox again:
+
+- A mailbox at or above its quota is left out, with one `info` line `mail_copy_skipped_full`.
+- A mailbox below its quota takes the copy, also when the copy puts it above the quota (the grace of spec 10.7).
+- When no mailbox is left, the reply is the reply of the first recipient that was left out (for example `452 4.2.2`).
+
+**DNSBL.** Set the zones in `dnsbl.zones` (at most 16; a repeated zone counts one time). The list is empty by default: public resolvers are often refused by DNSBL operators, and some zones need an agreement (spec ruling 36). So a new server has no DNSBL until the operator sets one.
+
+- The lookups start at the first accepted `MAIL FROM` of a connection, all zones at once. The first RCPT reply waits for them, at most 10 s for all zones. The answer holds for the connection, also after STARTTLS.
+- An answer in `127.0.0.0/8` is "listed". An answer in `127.255.255.0/24` is a refused query (Spamhaus): it is "not listed", with at most one `warn` line `mail_dnsbl_refused` for each zone in 10 minutes. Each other answer, a failure and a time-out are "not listed" (one `debug` line `mail_dnsbl_failed`).
+- `dnsbl.action = reject` (the default) refuses each recipient with `550 5.7.1 Client address listed by <zone>`. `postmaster@`, `abuse@`, a sub-address of one, and the bare `<Postmaster>` still get the mail.
+- `dnsbl.action = score` adds `dnsbl.score` for each zone that lists the client, with the reason `dnsbl_<zone>`.
+
+**Auth results.** At the end of the data, the package checks SPF, DKIM, DMARC, ARC and iprev with `mail-auth`, through the DNS of the package (`dns.servers`). The results go into the `Authentication-Results` field of the trace block and into the `auth` field of the index row.
+
+- All checks of one message have one time limit of 30 s and at most 100 DNS lookups. A lookup after the limit fails, and that check gives `temperror`. The DMARC record of the `From` domain and its aligned SPF and DKIM lookups come first, so a slow lookup that the sender chooses cannot stop the DMARC action.
+- A failed lookup gives `temperror`, never `none`, `pass` or `fail`.
+- The PTR lookups of SPF (the `ptr` mechanism and the `%{p}` macro) have a budget of 5 s for each message. The budget also covers the A and AAAA lookups of the PTR names. After it, each PTR lookup is "no name", never `temperror`, and the other checks go on. A later term that is not PTR-based looks up the same name again, under the 30 s limit. So a slow PTR zone cannot stop the DMARC action of the `From` domain.
+- A message with no `From` field gives DMARC `permerror`.
+- The `From` domains are the domains of the parse of the package and of `mail-auth` together. A message whose two parsers see different `From` domains counts as `From` fields of more than one domain.
+- **Known limit:** the SPF void-lookup limit of RFC 7208 4.6.4 (more than 2 void lookups gives `permerror`, a SHOULD) is not applied. `mail-auth` 0.17.3 does not have it.
+- The ARC check looks up at most 10 key names. A valid chain that needs more gives ARC `permerror`, never `temperror`. Only the first 10 DKIM signatures of a message are checked; each later one is `neutral`.
+- A DMARC fail with `p=reject` gets `550 5.7.1 DMARC policy of <domain> rejects the message`; with `dmarcReject = junk`, or with `p=quarantine`, the message goes to `junk`. An ARC `pass` whose newest sealer is in `arcTrustedSealers` turns this action off.
+- A DMARC `temperror` with `p=reject` or `p=quarantine`, or with a policy that is not known (the `_dmarc` lookup failed), gets `451 4.7.1` on port 25 and goes to `junk` (reason `dmarc_temperror`) on the webhook path. A trusted ARC `pass` turns this action off. A `temperror` with `p=none` or no record has no action.
+- `From` fields of more than one domain always get `550 5.7.1 Multiple From domains`, with each policy.
+
+**The trace block.** The package puts these fields above the received bytes, in this order:
+
+```text
+Return-Path: <mail from>
+Received: from <helo> (<PTR name or "unknown"> [<ip>])
+	by <hostname> with <SMTP|ESMTP|ESMTPS> (<TLS version> <cipher>) id <transaction id>;
+	<date>
+Authentication-Results: <hostname>; <results>
+```
+
+- The TLS clause is only on a TLS session. Behind a front that ended the TLS, it is `(TLS terminated in front)`.
+- There is no `for <recipient>` clause and no `Delivered-To`: one blob serves each recipient of a transaction. The address of each copy is the index field `delivered_to`.
+- Before the store, the package removes each `Authentication-Results` field of the received bytes that has our `hostname` as its id. A sender cannot forge our results.
+
+**The filter chain.** The chain runs at the end of the data, after the auth checks. Its steps are, in this order:
+
+1. The built-in filter: the heuristics, the DNSBL score and the DMARC action.
+2. ClamAV, when `clamav.address` is set.
+3. rspamd, when `rspamd.url` is set.
+4. The registry `mailproto.filters` of the apps.
+
+The built-in heuristics and their scores:
+
+| Reason | Score | When |
+|---|---|---|
+| `no_date` | 1 | No `Date` field |
+| `no_message_id` | 1 | No `Message-ID` field |
+| `own_domain_dmarc_fail` | 5 | A `From` of one of our domains that fails DMARC |
+| `display_name_address` | 2 | The display name holds an address of another domain than the `From` address |
+| `executable_attachment` | 4 | An attachment name that ends in `.exe`, `.scr`, `.js`, `.vbs`, `.bat`, `.cmd`, `.com`, `.pif`, `.jar`, `.msi`, `.lnk` or `.iso` |
+| `many_recipients` | 2 | More than 50 addresses in `To` and `Cc` |
+| `ip_link_only` | 3 | The body text is only one `http(s)://` link to an IP address |
+
+- **Limits of the heuristics.** `ip_link_only` sees a dotted IPv4 address or an IPv6 literal only, not an address in integer or hex form. `executable_attachment` reads only the file name (`name` and `filename` of `Content-Type` and `Content-Disposition`), not the type or the bytes, and it does not open archives. "Our domains" are the exact domain names of `domains`: a subdomain does not count.
+- After the last step, a score above `rejectScore` (15) gives `reject`, and a score above `junkScore` (6) gives `junk`. The score never lowers the action of a step.
+- ClamAV: a virus gets `554 5.7.1 Virus found`, and no later step runs. A failure or a time-out (`clamav.timeout`) follows `clamav.onError` (default `tempfail`: `451 4.7.1`).
+- rspamd: its score replaces the score. `reject` gives `reject`, `soft reject` and `greylist` give `tempfail`, `add header` and `rewrite subject` give `junk`. Each action except `no action` adds the reason `rspamd_<action>`. A failure follows `rspamd.onError` (default `accept`).
+- A step failure with `accept` adds the reason `<step>_error`; with `tempfail` it adds `<step>_tempfail`.
+- A `discard` stores nothing and answers `250`, with one `info` line `mail_discarded`.
+
+**The registry `mailproto.filters`.** An app adds a filter with a function entry (5 s). The entries run in catalogue order.
+
+- The input is `MailprotoFilterInput` (see `mailproto-registries.d.ts`): `envelope` (`from`, `to`, `clientAddress`, `helo`, `tls`), `headers`, `auth`, `verdict`, `score`, `reasons`, `size`, `parts` (`type`, `name`, `size`) and `text` (the first 64 KiB of the body text).
+- `headers` is an object: each key is a field name in lower case, and each value is the list of the values of that name, in message order, unfolded. The fields go in until 64 KiB (names and values); the field that does not fit and each field after it are left out. The trace block is not in it.
+- `verdict` is the verdict before the thresholds `junkScore` and `rejectScore` apply: a high score alone still shows `accept`. `auth` is after the ARC override.
+- The result is `undefined`, or `{ verdict?, score?, reason?, smtpCode? }`. `verdict` is `accept`, `junk`, `reject`, `discard` or `tempfail`. `smtpCode` (for example `5.7.26`) goes only with `reject` (class 5) or `tempfail` (class 4), and it replaces the default `5.7.1` or `4.7.1` of the reply.
+- A filter never lowers an action or the score. A verdict sets the action only when it is stronger. `accept` cannot clear a `reject`, `junk`, `discard` or `tempfail`, and a virus stays a virus. A `score` applies only when it is higher.
+- `reason` is 1 to 64 characters of `[a-z0-9_]`. These codes are reserved for the steps of the chain, and the check refuses them: `virus`, `header_too_large`, `dmarc_quarantine`, `dmarc_reject`, the reasons of the built-in heuristics, and each code that starts with `clamav_`, `rspamd_`, `registry_` or `dnsbl_`.
+- An entry that throws, times out, has no place, or gives a result that the check refuses, follows `filterFailure` (`accept`: no change, reason `registry_error`; `tempfail`: `451 4.7.1`, reason `registry_tempfail`). The `error` line `mail_filter_failed` names the package and a fixed code only. It never holds the text of the throw.
+
+**Delivery.** The package stores one blob for each message (the trace block above the received bytes) and one copy for each target mailbox. All copies of one message are in one transaction. When a read or a write fails, no copy stays, and the answer is `451 4.3.0`. The retry of the sender then stores each copy one time. The blob of a failed try has no index row, and the files trim removes it.
+
+- A copy with the verdict `junk` goes to the `junk` folder, each other copy to the inbox. A `virus` copy goes to the inbox with its parts blocked.
+- `postmaster@` or `abuse@` with no row gets no copy when no manager has a personal mailbox at the end of the data. The package writes one `info` line `mail_copy_skipped_no_admin`. When no other copy is left, the reply is `550 5.1.1`.
+- **The quota race (accepted).** The room of each mailbox is read before the transaction, not in it. Deliveries that run at the same time can each see room. So a mailbox can go over its quota by at most 4 messages of port 25 (`MAX_PARALLEL_DATA`), plus the webhook calls in flight, each of up to `maxMessageBytes`.
+
+**Duplicates.** A copy is a duplicate (`250`, not stored) only when its mailbox has an inbound row of the last 7 days with the same `Message-ID` and the same signature key. The signature key comes from the first DKIM signature that passes, whose `d=` is the `From` domain or a subdomain of it, that has no `l=`, and whose `h=` covers `Message-ID` and `From`. The key is the base64 `b=` of that signature, then `:`, then the SHA-256 (hex) of the header block of the received bytes. A message with no such signature, or with no `Message-ID`, is always stored. A copy with an added field that the signature does not cover gets another key, so it is stored. Two copies of one signed message that arrive at the same time can both be stored: the check reads before the write, and a second stored copy is the safe failure. A retry whose copies are all duplicates stores no blob.
+
+**The webhook path.** The webhook inbound (`inbound = "webhook"`) comes in a later version; its route is not served now. It uses the same delivery. The provider accepted the message already, so a `reject` or a `tempfail` is stored as `junk`, and a header section over 256 KiB is stored as `junk` with the reason `header_too_large`. The size, empty and loop checks stay.
+
+**After the commit.** The work after the commit of a copy is durable. In the transaction of the copies, the package writes one row of the private table `_mailproto_after_commit` for each piece of work: one `delivered` row for each copy, and one `push` row for each user who gets a push. A task of the package runs the rows after the reply.
+
+- The work runs **at least once**. A crash after a call and before the delete of its row runs that call again at the next start. So a `mailproto.delivered` entry must accept a repeat of the same message.
+- A `Busy` or `Unavailable` answer, or no JS pool, keeps the row. It runs again after 1, 5, 15 and 30 minutes, then each hour. A row older than 24 h at a retry is deleted with one `warn` line `mail_after_commit_dropped`.
+- A failed call (a throw, an invalid answer) deletes the row with one `warn` line `mail_delivered_failed`. The line holds no text of the throw. The delivery stays.
+- A row whose message is gone is deleted with no call.
+
+**The registry `mailproto.delivered`.** An app learns of new mail with a function entry (5 s). The input is `{ message, mailbox, thread, users, verdict }`: the ids of the message, the mailbox and the thread, the member users of the mailbox (no guests), and the verdict. The input has no headers. The result is ignored.
+
+**Push of new mail.** Each member user of the mailbox whose `profiles.notify` is `all` gets new mail in a push batch. A `junk` copy gives no push. Each `notifyBatch` (default `2m`), the batch sends one push for each user (see "Push"):
+
+- An entry whose message is no longer in the inbox, is `seen`, or is gone, is dropped.
+- The drain reads the members of each mailbox again. An entry of a user who is no longer a member, is a guest or deleted now, or whose `profiles.notify` is no longer `all`, is dropped.
+- A stop ends a drain that runs. Its entries stay, and their rows go back into the batch at the next start.
+- One entry gives the title `New mail from <sender name, else address>` and the subject as the body. More entries give the title `<n> new messages` and no body.
+- The push has the collapse key `mail` and the data `{ mailbox, message }` of the newest entry.
+- At most 100 entries of a user keep the sender and the subject; more entries count only.
+- The batch is durable: at a start, the `push` rows go back into the batch. A crash between a push and the delete of its rows sends that push again.
+- A refused push gives one `warn` line `mail_push_failed`, and its rows are deleted.
+
 **The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one draft of the owner of `support`, shared by the members of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
 
 **Codes.**
@@ -2896,6 +3077,44 @@ The reconciler runs at start, each hour, after a change of domains, addresses or
 | `mailproto_not_served` | 404 | A top-level path of the package (`/.well-known/mta-sts.txt`, autoconfig, Autodiscover) that a later version serves |
 | `mail_shared_no_owner` | `warn` line | A shared mailbox with no owner, or with only guest owners |
 | `mail_extract_failed` | `debug` line | No text for one part |
+| `mail_listener_failed` | stops the start | The listener `smtp` cannot be served |
+| `mail_inbound_failed` | `warn` line | A read or a write of a delivery failed (`451 4.3.0`). It names a code and the transaction id |
+| `mail_filter_failed` | `error` line | A `mailproto.filters` entry or call failed. It names the package and a code, never the text of a throw |
+| `mail_delivered_failed` | `warn` line | A `mailproto.delivered` entry or call failed. Its row is deleted |
+| `mail_after_commit_dropped` | `warn` line | A row of after-commit work was older than 24 h at a retry |
+| `mail_push_failed` | `warn` line | The push service refused a push of new mail |
+| `mail_dnsbl_refused` | `warn` line | A DNSBL zone refused a query (at most one line for each zone in 10 minutes) |
+| `mail_dnsbl_failed` | `debug` line | A DNSBL lookup failed or timed out |
+| `mail_discarded` | `info` line | A filter discarded a message |
+| `mail_copy_skipped_full` | `info` line | A full mailbox was left out at the end of the data |
+| `mail_copy_skipped_no_admin` | `info` line | A role address had no manager with a personal mailbox at the end of the data |
+| `mail_virus_found` | `info` line | ClamAV found a virus. The line has no virus name |
+| `mail_after_commit_failed` | `warn` line | A row of after-commit work cannot read its message, or a push row was not parked |
+| `mail_hook_failed` | `warn` line | An after-commit hook failed, or its `wants` check panicked |
+| `mail_auth_failed` | `warn` line | The auth checks of a message did not run. It names the transaction id and a code |
+| `mail_dmarc_temperror` | `info` line | A DMARC `temperror` with a policy that applies, or with no known policy, gave `451 4.7.1` (or `junk` on the webhook path). It names the transaction id and the policy |
+| `mail_clamav_failed`, `mail_rspamd_failed` | `warn` line | A ClamAV scan or an rspamd check failed. It names a code and the transaction id |
+| `mail_store_stale`, `mail_delete_stale`, `mail_threads_stale`, `mail_extract_stale` | `warn` line | A write lost each retry to other writers |
+| `mail_smtp_spool_failed` | `warn` line | A write or a read of an SMTP spool file failed, or the free disk space cannot be read |
+| `mail_smtp_spool_full` | `debug` line | The data of a message did not fit in `spoolBudget` (`452 4.3.1`) |
+| `mail_smtp_data_refused`, `mail_smtp_rcpt_refused`, `mail_smtp_data_accepted` | `debug` line | A refused message (with the reply code), a refused recipient, an accepted message |
+| `mail_smtp_admins_failed`, `mail_smtp_quota_failed`, `mail_smtp_id_failed` | `warn` line | A read at RCPT, or the transaction id, failed (`451 4.3.0`) |
+| `mail_smtp_session`, `mail_smtp_session_end`, `mail_smtp_tls_failed`, `mail_smtp_starttls_idle`, `mail_smtp_write_idle` | `debug` line | A session started or ended, a STARTTLS handshake failed, or a write or STARTTLS took longer than the idle limit |
+| `mail_route_lookup_failed`, `mail_address_no_target`, `mail_member_role_unknown` | `warn` line | A read of the routing failed, an address has no mailbox and no group, or a member row has a role that is not known |
+| `mail_reconcile_failed`, `mail_reconcile_route_failed`, `mail_profile_failed`, `mail_specials_failed`, `mail_coverage_failed`, `mail_address_taken`, `mail_counters_failed`, `mail_email_name_invalid`, `mail_name_free_failed` | `warn` line | A step of the reconcile failed |
+| `mail_follow_failed`, `mail_follow_start_failed`, `mail_follow_step_failed`, `mail_follow_missing`, `mail_threads_failed` | `warn` line | A step of the follow of the data failed |
+| `mail_follow_lagged`, `mail_follow_resync` | `info` line | The follow fell behind and does a full pass, or starts again from the newest number |
+| `mail_pass_skipped` | `debug` line | A pass found no data handle |
+| `mail_extract_message_failed`, `mail_extract_scan_failed` | `warn` line | The text of a message, or the scan of the messages with no text, failed |
+| `mail_extract_registry_failed`, `mail_extract_no_queue`, `mail_extract_queue_full` | `debug` line | A `mailproto.extract` entry gave no text, or the extraction queue is taken or full (the start scan finds the message) |
+| `mail_delete_summary_failed` | `warn` line | The thread summary after a delete was not computed again |
+| `mail_html_cache_failed`, `mail_html_open_failed`, `mail_html_read_failed`, `mail_html_marker_left` | `warn` line | A step of the HTML view failed |
+| `mail_html_cache_stale` | `debug` line | The row changed; the next read makes the HTML cache |
+| `mail_message_read_failed`, `mail_raw_open_failed`, `mail_part_open_failed`, `mail_blob_read_failed` | `warn` line | A read of a message, its blob or a part failed |
+| `mail_push_skipped` | `debug` line | The context has no push service |
+| `mail_placeholder_closed`, `mail_router_no_instance` | `debug` line | A placeholder connection ended with an error, or the router made no instance |
+| `mail_state_mismatch` | `error` line | The start has another context than the router: it gets a new instance |
+| `mail_task_failed` | `warn` line | A task of the package ended with a panic |
 
 ## Packages: client code
 
@@ -4774,6 +4993,10 @@ Each key is a deployment value (see "Configuration"). A key has no flag.
 |---|---|---|---|
 | `mail.transport` | `capture` | `capture` or `smtp` | Where mail goes |
 | `mail.from` | none | `user@domain` or `Name <user@domain>` | The sender of each mail. Required for `smtp` |
+| `mail.maxAttachmentBytes` | 10 485 760 (10 MiB) | 0 to 26 214 400 (25 MiB) | The most bytes of all attachments of one `mail.send`, before encoding |
+| `mail.maxAttachments` | 10 | 0 to 50 | The most attachments of one `mail.send` |
+| `mail.maxMessageBytes` | 20 971 520 (20 MiB) | 1 048 576 to 36 700 160 (1 MiB to 35 MiB) | The most bytes of one encoded message of `mail.send` |
+| `mail.maxRecipients` | 50 | 1 to 500 | The most recipients (`to`, `cc` and `bcc`) of one `mail.send` |
 | `mail.replyTo` | none | one address | The `Reply-To` of each mail |
 | `mail.smtp.host` | none | a host name or an IP address | The SMTP server. Required for `smtp` |
 | `mail.smtp.port` | 465 for `tls`, else 587 | 1 to 65 535 | The port of the SMTP server |
@@ -4783,6 +5006,7 @@ Each key is a deployment value (see "Configuration"). A key has no flag.
 | `mail.smtp.timeoutSeconds` | 30 | 1 to 300 | The time limit of one send |
 | `mail.smtp.pool` | 2 | 1 to 64 | The most connections open at one time |
 | `mail.sendsPerMinute` | 60 | 1 to 10 000 | The most `mail.send` calls in one minute |
+| `mail.packageSendsPerMinute` | half of `mail.sendsPerMinute`, at least 1 (30) | 1 to 10 000 | The most `mail.send` calls of one package in one minute |
 
 An address is ASCII only. A host name with other letters must be written as punycode (`xn--…`). Auth uses the same rule: a sign-up, an invite, an email change or a created user with a non-ASCII local part (`josé@example.test`) or a label of more than 63 bytes is refused with `invalid_email`.
 
@@ -4821,7 +5045,7 @@ A new password has effect at the next send, with no restart. A user name with no
 
 **Connections.** The server holds no pool of idle connections. It opens one connection for each mail and closes it when the mail is sent. `mail.smtp.pool` is the most connections open at one time. Server code can use at most the larger of 1 and `pool - 1` of them, so with a `pool` of 2 or more one connection is always free for the mail of auth. The wait for a connection counts in `mail.smtp.timeoutSeconds`.
 
-**Failures.** The queue of auth mail does not retry a mail that fails: the user asks again. A send that times out can still be delivered late by the SMTP server; the server never retries it. The log line of a failed mail holds the kind, the SMTP code and the transport. It never holds an address, a subject, a text or a password.
+**Failures.** The queue of auth mail does not retry a mail that fails: the user asks again. A send that times out after the whole mail was sent can still be delivered late by the SMTP server; the server never retries it. The log line of a failed mail holds the kind, the SMTP code and the transport. No log line holds an address of the mail, a subject, a text or a password. One exception: the reply text of a refused recipient. The server replaces each word that holds `@` in that text with `<address>`, so a reply that names an address with no `@` keeps that text.
 
 ### Templates
 
@@ -4865,34 +5089,126 @@ The kinds are `reset`, `verify`, `email_change`, `email_change_notice`, `email_i
 
 ### Mail in server code
 
-The export `mail` of `ferrobase:server` sends one mail to one address, from `mail.from`. Call it again for each address.
+The export `mail` of `ferrobase:server` sends one mail from `mail.from` to the recipients of `to`, `cc` and `bcc`.
 
 ```ts
 import { mail } from 'ferrobase:server'
 
 export async function welcome(address: string, name: string): Promise<void> {
-    await mail.send({ to: address, template: 'welcome', data: { name } })
-    await mail.send({ to: address, subject: 'Hello', text: 'Plain text', html: '<p>Hello</p>', replyTo: 'support@example.test' })
+    await mail.send({ to: { address, name }, template: 'welcome', data: { name } })
+}
+
+export async function report(pdf: Uint8Array): Promise<readonly string[]> {
+    const sent = await mail.send({
+        to: ['ann@example.test', { address: 'bob@example.test', name: 'Bob Stone' }],
+        cc: 'team@example.test',
+        bcc: 'archive@example.test',
+        replyTo: { address: 'support@example.test', name: 'Support' },
+        fromName: 'Reports',
+        subject: 'The report of May',
+        text: 'The report is attached.',
+        html: '<p>The report is attached.</p>',
+        attachments: [{ name: 'may.pdf', type: 'application/pdf', bytes: pdf }],
+        header: { name: 'X-Report-Id', value: 'r-2026-05' },
+    })
+    return sent.refused
 }
 ```
 
-- `to` and `replyTo` are one bare address: no name and no list. The content is either `template` (a template of the app) with `data` (a plain object, at most 64 KiB of JSON), or `subject` and `text` with an optional `html`. Any other option (`cc`, `bcc`, `from`) is `invalid_request`: server code sets no other header.
-- The answer is `{ transport, code }`. `transport` is `smtp` or `capture`. `code` is the SMTP code of the answer, or null when the transport has none.
-- Server code cannot use the name of a template of auth: `template: 'reset'` is refused, so a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
-- A call throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`, because it waits on the network.
-- `mail.sendsPerMinute` limits the calls of the whole server in a fixed window of one minute. A call counts when it starts, also when it fails. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
+**Recipients.**
+
+- An address is a text (`ann@example.test`) or an object `{ address, name }`. `name` is optional.
+- `to`, `cc` and `bcc` each take one address or a list of addresses. `to` must have at least one address.
+- `replyTo` is one address. It replaces `mail.replyTo` for this mail.
+- The address of `mail.from` does not change. `fromName` replaces the name of `mail.from` for this mail.
+- An address is one bare address, in ASCII. A bad address in `to`, `cc`, `bcc` or `replyTo` is `invalid_email`.
+- A name (`name`, `fromName`) is 1 to 128 bytes of UTF-8. It has no `"`, `<`, `>`, line break or hidden character. It has no space at its start or at its end, and no two spaces next to each other (also other white space, such as U+00A0). A name with non-ASCII letters (`Zoë Müller`) is sent as an encoded word.
+- One address must not be two times in `to`, `cc` and `bcc`. The check ignores the case of letters (`Ann@Example.test` and `ann@example.test` are one address). A mail with an address two times is `invalid_request`.
+- A `bcc` address is only in the envelope of the mail. No header of the mail holds it, so the other recipients cannot see it.
+- The recipients of one mail (`to`, `cc` and `bcc` together) are at most `mail.maxRecipients` (default 50, at most 500). More recipients is `too_many_recipients`.
+
+**Content.** The content is one of two forms. The first form is `template` (a template of the app) with `data` (a plain object, at most 64 KiB of JSON). The second form is `subject` and `text`, with an optional `html`. The subject is one line of at most 512 bytes. A text or an HTML part is at most 1 MiB. An unknown option (`from`, `headers`) is `invalid_request`.
+
+**Wrong types.** A value of a wrong type is a `TypeError` with no code. Examples: no `to` option, and a value that is not a string where a string is necessary. An unknown or old key in an address, an attachment or a header object is also a `TypeError` (`email`, `filename`, `contentType`, `content`). An empty list `to: []` is not a type error: it is `invalid_request`.
+
+**Attachments.**
+
+- An attachment is `{ name, type, bytes }`. All three are required.
+- `name` is the filename: 1 to 255 bytes of UTF-8, with no `"`, `<`, `>`, `/`, `\`, line break or hidden character. The space rule of a name applies too.
+- `type` is a content type `token/token` (`application/pdf`) of at most 127 bytes, with no parameters.
+- `bytes` is a `Uint8Array`, another view (`DataView`, `Int16Array`, a `subarray`) or an `ArrayBuffer`. The server sends only the bytes of the view. A text is not accepted: encode it first (`new TextEncoder().encode(text)`).
+- One mail has at most `mail.maxAttachments` attachments (default 10, at most 50). More attachments is `limit_exceeded`.
+- The bytes of all attachments of one mail, before encoding, are at most `mail.maxAttachmentBytes` (default 10 MiB, at most 25 MiB). More bytes is `attachment_too_large`.
+- The encoded mail (headers, parts and attachments in base64) is at most `mail.maxMessageBytes` (default 20 MiB, at most 35 MiB). A larger mail is `limit_exceeded`. The default lets 10 MiB of attachments go with a text and an HTML part of 1 MiB each.
+- The mails in flight share a byte budget of (`mail.smtp.pool` + 1) × `mail.maxMessageBytes`, also for `capture`. Before the build, a send takes an estimate of the encoded size of its mail from the budget. It gives the bytes back when the send ends, also when it fails. When the budget is full, the send waits until a send in flight ends. Thus many large sends at one time wait. The budget bounds the encoded size of the mails in flight, not all of their memory: while the server builds a mail, it briefly holds about 3 times the bytes of its attachments (the bytes of the request, the copy of the builder and the encoded text).
+
+**The memory rule of attachments.** The attachments of one send must fit the memory of the call. The server copies the bytes once, out of the JS heap. That copy counts against the memory of the call (16 MiB, `--shared-call-memory-mb`) until the send ends. The JS makes no second copy.
+
+- 10 MiB of attachments fit a call of 16 MiB. Send them as views of bytes that you already have. Do not join them into one new buffer first: that needs the memory two times.
+- When the attachments do not fit the free memory of the call, the send is `attachment_too_large`, and the call goes on. The message names `routeMemoryMb`. A second large send in flight in the same call can get this code.
+- Jobs, `after` hooks and listeners always have the memory of a call (16 MiB by default). Only a route or an `rpc.define` function can have more: set `routeMemoryMb` in the manifest of the package (see "Packages"). For the 25 MiB ceiling of `mail.maxAttachmentBytes`, set `routeMemoryMb` to about 27 or more.
+- The server makes the base64 in Rust, out of the memory of the call.
+
+**Headers.**
+
+- Each mail of server code has the header `X-Ferrobase-Origin: package/<name>`. `<name>` is the package of the code that sends the mail. The app's own code is a package too. The server writes this header, and server code cannot change it.
+- Each mail of server code has the header `Auto-Submitted` (RFC 3834). The option `autoSubmitted` sets its value: `auto-generated` (the default), `auto-replied`, `auto-forwarded` or `no`. Use `no` only for a mail that a person writes and sends through server code, for example a message from one user to another user. Another value is `invalid_request`.
+- The option `header` adds one header of the app: `{ name, value }`. The name is `X-` and then letters, digits or `-`, at most 64 bytes. The name must not start with `X-Ferrobase-`. The name must not be a header that the server writes. These headers are `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `Reply-To`, `MIME-Version`, `Content-Type`, `Content-Transfer-Encoding`, `Content-Disposition` and `Auto-Submitted`. Case is ignored. The value is 1 to 256 bytes of UTF-8 with no line break or hidden character. A non-ASCII value is sent as encoded words. A bad name or value is `invalid_request`.
+- The mail of auth has none of these headers.
+- A line break or a hidden character in a text of a header is `invalid_request`. These texts are the subject, a name, a filename, a type and the header of the app. The message of an error names the field (`cc[2].name`, `header.value`), never the value.
+- A hidden character is a control character, a format character (the Unicode category Cf, for example U+00AD, U+200B and U+202E), U+2028, U+2029, U+034F, U+115F, U+1160, U+2800, U+3164, a variation selector (U+FE00 to U+FE0F and U+E0100 to U+E01EF) or a tag character (U+E0000 to U+E007F). These characters are not visible, or they change the order of the text.
+- A text of a header can hold `=?`, the start of an encoded word. The server then sends the whole text as an encoded word (a filename in the RFC 2231 form). Thus a mail client shows the text as the app wrote it, and does not decode it into other text.
+
+**The answer.** The answer is `{ transport, code, recipients, refused }`.
+
+- `transport` is `smtp` or `capture`.
+- `code` is the SMTP code of the answer, or null when the transport has none.
+- `recipients` is the number of recipients: `to`, `cc` and `bcc`.
+- `refused` is the list of the addresses that the SMTP server refused. The server took the mail for the other recipients. The list is in the order of the request: `to`, then `cc`, then `bcc`. It is empty when the server refused no address, and always empty for `capture`. An address in `refused` got no mail. A 4xx refusal is temporary, so you can send to that address again later. A 5xx refusal is permanent: a new send to that address fails again.
+- When the SMTP server refuses each recipient, no recipient gets the mail, and the call throws (`mail_refused` or `mail_deferred`, see the table).
+- The SMTP server sends a reply text for a refused address. That text is only in the log of the server. It is never in the answer or in an error. In the log, each control character of the reply is replaced by a space, each other hidden character is removed, and each word that holds `@`, `＠` (U+FF20) or `%40` is replaced by `<address>`.
+
+**`mail.limits()`** gives the limits of this server: `{ maxRecipients, maxAttachments, maxAttachmentBytes, maxMessageBytes, sendsPerMinute, packageSendsPerMinute }`. `packageSendsPerMinute` is the value that the server uses, also when it is the derived default. It throws `unavailable_here` in the places where `mail.send` throws it.
+
+**Other rules.**
+
+- Server code cannot use the name of a template of auth: `template: 'reset'` is refused. Thus a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
+- A call waits on the network. Thus it throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`.
+- `mail.sendsPerMinute` limits the mails of the whole server in a fixed window of one minute. Server code sends at most that number of mails a minute. One `mail.send` call counts one mail, whatever its number of recipients.
+- `mail.packageSendsPerMinute` limits the mails of one package in a fixed window of one minute. Each package has a window of its own. When no layer sets the key, its value is half of `mail.sendsPerMinute`, rounded down, and at least 1 (30 for the default of 60). Thus one package cannot use all the mail of the server. A call counts one mail in the window of its package and one mail in the total. When one of the two windows is full, the call is `rate_limited` and counts in neither window. The message names the key of the full window. The mail of `codes.issue({ proof: 'email' })` counts in the window of its package too. When a layer sets `mail.packageSendsPerMinute` to `mail.sendsPerMinute` or more, `serve` writes one warning at the start. The server counts the call after the checks of the options, of the number of recipients and of the attachments. A call that these checks refuse does not count. A call that fails later counts. Examples: `invalid_email` when the server parses an address, `not_found`, a mail larger than `mail.maxMessageBytes` and an SMTP failure. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
 
 | Code | When |
 |---|---|
-| `invalid_request` | A value that the checks refuse: an unknown option, a bad address, a subject with a line break, a text that is too large |
+| `invalid_request` | A value that the checks refuse: an unknown option, an empty list `to: []`, an address two times, a bad name, filename, type, subject or header, a text that is too large |
+| `invalid_email` | An address of `to`, `cc`, `bcc` or `replyTo` that is not one bare address |
 | `not_found` | No template of that name |
-| `rate_limited` | Over `mail.sendsPerMinute` |
-| `mail_refused` | The SMTP server refused the mail (a 5xx code). Do not try again |
-| `mail_failed` | Any other failure: a 4xx code, the network, TLS, time or credentials. It can work later |
-| `limit_exceeded` | The call has too many mails and fetches in flight |
-| `unavailable_here` | Not allowed in this place |
+| `rate_limited` | Over `mail.sendsPerMinute` or `mail.packageSendsPerMinute` |
+| `too_many_recipients` | More recipients than `mail.maxRecipients` (or 500) |
+| `attachment_too_large` | More attachment bytes than `mail.maxAttachmentBytes` (or 25 MiB), or attachments that do not fit the memory of the call |
+| `limit_exceeded` | More attachments than `mail.maxAttachments` (or 50), a mail larger than `mail.maxMessageBytes`, or too many mails and fetches of the call in flight |
+| `mail_refused` | The SMTP server refused the mail. It sent a 5xx reply to MAIL, to DATA or to the end of the data. Or it refused each recipient, with at least one 5xx. Do not try again |
+| `mail_deferred` | The mail was certainly not sent, so a retry is safe. One cause is a fault before or during the connect, TLS or AUTH, also a 5xx reply there. Another cause is a 4xx reply to MAIL, to DATA or to the end of the data. A third cause is a 4xx refusal of each recipient. A refused password is also `mail_deferred`: check `mail.smtp.username` and `mail.smtp.password` |
+| `mail_failed` | The outcome is unknown: the connection closed, failed or timed out after the whole mail was sent. The mail can be delivered, so a retry can send the mail two times |
+| `unavailable_here` | Not allowed in this place, or the server has no mail service |
 
-In a job, a call that throws is tried again by the job rules. A send that timed out may be delivered late, so a job that tries again can send the mail two times.
+In a job, a call that throws is tried again by the job rules. Only `mail_failed` can come after the SMTP server got the whole mail: the server may deliver that mail late. So a job that tries again after `mail_failed` can send the mail two times. A retry after `mail_deferred` is safe.
+
+**Captured mail in tests.** With `mail.transport` set to `capture`, each mail of server code is one line of `captured-mail.jsonl`. The line has the fields of auth mail. Its `to` is the first `to` address. The line also has these fields:
+
+- `recipients`: `to`, `cc` and `bcc`, each a list of `{ address, name }`. A `bcc` address is only in `recipients.bcc`.
+- `reply_to`, `reply_to_name` and `from_name`.
+- `headers`: `Auto-Submitted`, `X-Ferrobase-Origin` and the header of the app.
+- `attachments`: the `name`, `type`, `bytes` and lower-hex `sha256` of each attachment. The line never holds the content.
+
+The capture transport builds the mail and makes the same checks as SMTP, also `mail.maxMessageBytes`. A mail that these checks refuse is not captured.
+
+`ferrobase test-server` has the control route `POST /_test/mail`. It gives the last 1,000 captured mails, the oldest first, as `{ mails, dropped }`. Each mail has the fields of its line with camelCase names: `replyTo`, `replyToName`, `fromName`, `recipients`, `headers` and `attachments`. With `mail.transport` set to `smtp` the list is empty. In `@ferrobase/client/testing`, `server.mail({ to?, kind?, settle? })` gives the same list (see `client/README.md`). `serve` and `dev` do not have this route. A captured mail holds live links and tokens, so use the route only in tests.
+
+```ts
+const [last] = (await server.mail({ kind: 'app' })).slice(-1)
+expect(last?.recipients?.bcc).toEqual([{ address: 'archive@example.test' }])
+expect(last?.headers?.['X-Ferrobase-Origin']).toBe('package/notes')
+```
 
 ## Push
 
@@ -5593,7 +5909,7 @@ A client calls a server function with a `call` frame. A function is a `rpc.defin
 - **Calls at the same time.** The calls of one connection run at the same time. The answers come in the order in which the calls end, not in the order of the frames.
 - **At most once.** A call has no key and the server does not store it. A client that loses the socket before the answer does not know if the function ran (`unknown_outcome`), and does not send the call again. A function that must be safe to repeat takes its own key in `args` and checks it, for example with `kv`.
 - **The id.** The id of a `call` has its own space: it does not meet the ids of `sub`, `agg` and `write`. An id of a call that has no answer yet cannot be used again (`id_in_use`, in a `callResult`). A call before `hello` gets an `error` frame `not_ready`.
-- **The same limits as a route.** A call runs on a place of the shared threads, as a route does. It shares `routes.calls` (`--route-calls`), `routes.waitMs` (`--route-wait-ms`) and `serverCode.callLimitMs` (`--call-limit-ms`) with the routes. A call takes one token of the message bucket, as each JSON frame does. The answer, as a frame, must fit in 1 MiB.
+- **The same limits as a route.** A call runs on a place of the shared threads, as a route does. It shares `routes.calls` (`--route-calls`), `routes.waitMs` (`--route-wait-ms`) and the call limits `serverCode.callLimitMs` (`--call-limit-ms`, CPU time) and `serverCode.callWallLimitMs` (`--call-wall-limit-ms`, wall time) with the routes. `ready.limits.callLimitMs` gives the wall backstop, the longest time that a call can take, so the client waits that long for an answer. A call takes one token of the message bucket, as each JSON frame does. The answer, as a frame, must fit in 1 MiB.
 - **The caller is checked again.** Before each write, `begin` and commit of a call, the server reads the session row (or the API token row) of the connection again. It does not check the access token of the `hello` again: the socket lives as long as the session, and the access token can expire first. Raw SQL is checked as a write, also a `SELECT`. The issue and the use of a code (`codes.issue`, `codes.redeem`) are checked as writes too. An ended session, a revoked API token, or a disabled or deleted user gives `session_ended`, and the write does not occur. A fault of this check (not a refusal) gives `server_busy` for that write. The socket stays open.
 - **The close with 4003.** When a check finds the caller gone, the answer of the call is `session_ended`, and the server closes the socket with 4003 after the answer. This occurs also when the function catches the refusal and returns a value. The server closes the socket for the check, not for the code: a function that throws `session_ended` itself does not close the socket.
 - **Known limit: registry functions.** A registry function that a function calls is its own top call, as it is from a route. Its writes are not in the `seq` of the call, and the server does not check them again as the caller.
@@ -5902,7 +6218,7 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 
 - **The name** follows the rules of `rpc.define`: `<package>.<name>`, with the package of the module that calls `define` (`channel_name_package`), and a second `define` of a name is `channel_name_taken`.
 - **The options.** `subscribe` is required. `publish` is optional: with no `publish`, no client can publish. `maxBytes` (1 to 65,536; default `channels.maxMessageBytes`) bounds the JSON text of one message, from a client and from server code. `publishPerSecond` (1 to 50; default `channels.publishPerSecond`) bounds the client publishes of one subscription, with a burst of two times it. A bad value, a missing `subscribe`, a bad rule, an option key that is not one of these four, and a row rule of a collection that the package cannot address (also one that does not exist) are load errors with the code `registration`.
-- **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under `--call-limit-ms`, as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
+- **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under the call limits (`--call-limit-ms` of CPU time and `--call-wall-limit-ms` of wall time), as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
 - **`channels.publish`** returns when the message is in the queues of the connections. `from` is `null`. It throws `unknown_channel`, `channel_name_package` (a channel of another package), `invalid_channel_key` (a key that a `chsub` cannot have; a channel with a row rule needs a row id) and `message_too_large` (over the `maxBytes` of the channel). It works in an `after` hook, a job, a route, a function and a channel rule. At the load, in a guard, in a `before` or a `beforeCommit` hook, in a data step and in a seed it throws `unavailable_here`: a guard, a `before` or a `beforeCommit` hook and a data step run inside a write that can roll back.
 - **In a transaction.** Inside `db.transaction`, a publish waits for the commit and is dropped on a rollback. This holds only for a publish that the callback awaits: a publish that runs after the callback ended (a promise that the callback did not await) goes out at once. One transaction holds at most `channels.queueMessages` publishes (256 by default). One more throws `rate_limited`; the publishes that the transaction holds still go out at its commit.
 
@@ -5913,9 +6229,56 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 | `guard` | Before the transaction of a write, with the values that the client sent | Refuse the write with `reject`. It has no write access to the transaction |
 | `before` | In the transaction, for each record, before the write | Change the record, refuse the write, write other records |
 | `beforeCommit` | In the transaction, once for the changes of one collection, after the `before` hooks | Refuse the write, write other records |
-| `after` | After the commit, outside the transaction | Do slow work, write, enqueue jobs. Its errors go to the log only |
+| `after` | After the commit, outside the transaction, from a run that the commit stored | Do slow work, write, enqueue jobs. A run that fails runs again (see "`after` hooks are durable"). Its errors do not change the write |
 
 The order is fixed: the guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
+
+### `after` hooks are durable
+
+The commit of a write stores one run for each `after` hook of each changed record, in the same transaction. Thus a write that commits has its runs (except as below), and a write that rolls back has none. This is true for a client batch, a server `db.transaction` and a system write (for example a user that the auth service makes). In a transaction that has raw SQL, the record writes get their runs. The changes of a raw SQL statement do not start `after` runs. There are two more exceptions, and in each the commit stays. A commit at the hook depth limit stores no run (`after_hook_depth`). A change whose row cannot be read stores no run (`after_hook_skipped`).
+
+A run that throws or passes its limit runs again later. The delays are 10 s, 20 s, 40 s and so on (`--job-retry-base-ms`, up to `--job-retry-max-ms`). A run that a stop of the server cut runs again at the next start, with no delay. The cut attempt counts. A run has at most `--job-attempts` attempts. After the last attempt the run is `failed`. It stays in `_jobs` (kind `after`) for `--failed-job-retention-days`. No run is lost when many runs wait: `--after-hook-backlog` is a warning level only.
+
+**Make each `after` hook safe to run again.** A run happens at least one time, and it can happen more than one time. Its writes through `db` have write keys, so a write that committed is not done again. For an effect outside the database (a mail, a `fetch`), use `run.id` of the context as the key. `run` is `{ id, attempt }`. `id` is the same at each attempt, and `attempt` is 1 for the first attempt. The runs have no order: a retry can come after a run of a later commit. `record` is the row at the commit, and `user` is the user at the commit. When the hook needs the current row, read it with `db.get`. Before the hook acts for a user, read the user again.
+
+```ts
+import { hooks } from 'ferrobase:server'
+
+// `fetch` is a web global of server code.
+hooks.after('notes/notes', 'create', async ({ record, run, db }) => {
+    const note = await db.get('notes/notes', record.id)
+    if (note === null) return
+    await fetch('https://mail.example.com/send', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': run.id },
+        body: JSON.stringify({ subject: note.title }),
+    })
+})
+```
+
+**A run finds its hook by a fingerprint.** The build records a fingerprint of each function that a `hooks.after` call gets. For an inline function and a function of the module, the fingerprint is a hash of the path of the module (in its package) and the source text of the function. Thus a move or a rename of the file ends the waiting runs of its hooks as gone. For an import of the app or of a package, the fingerprint is a hash of the source text of the function that the import names. For an import of npm, it is a hash of the import source, the export name and the version of the npm package. A run finds its hook among the `after` hooks of the same package, collection and operation by that fingerprint. Thus a run of a hook finds that hook also when a new build changes the order of the hooks. After a new build, a waiting run of a hook whose code changed, or that was removed, does not run. It ends with the `warn` event `after_hook_gone`. An update of an npm package to a new version also ends the waiting runs of its hooks as gone. A waiting run runs with the values that the current build captures. Thus a handler reads what it needs from the record and the context, not from captured values.
+
+- An argument of `hooks.after` must be an inline function, a name of a function of the module, or an import. The import can be of the app, of a package (its bare entry or a subpath), or of npm. Else the build stops with `after_hook_function`, with the file, the line and the column.
+- Call `hooks.after(...)` on the `hooks` import of `ferrobase:server`. The build does not find a call of another form, for example `const { after } = hooks`. Such a call has no fingerprint, and the load stops with `after_hook_fingerprint`.
+- Register a given function once for each collection and operation. A loop that registers one arrow for several operations is fine. A second registration of the same function on the same collection and operation stops the load with `after_hook_duplicate`. The load finds a duplicate by its fingerprint. Thus two inline functions with the same source text in one module, on the same collection and operation, are also refused. The same text in two modules is not a duplicate, so each module can have its own wrapper `(ctx) => handler(ctx)`. One imported function that two modules register is a duplicate.
+
+A run runs on the current build: a commit made just before a new build runs the hook of the new build. A run has full authority and no caller, as a job. A failed `after` run fails a fresh seed run, as a failed job does.
+
+The events of the runs:
+
+| Event | Level | When |
+|---|---|---|
+| `after_hook_attempt_failed` | `warn` | A run failed, and it runs again later |
+| `after_hook_failed` | `error` | The last run failed. The run is `failed` |
+| `after_hook_gone` | `warn` | The build has no hook with the fingerprint of the run. The run ends and does not run |
+| `after_hook_recovered` | `info` | At the start: the runs that a stop cut wait again, or are `failed` at the attempts limit (also an `after_hook_failed` for each) |
+| `after_hook_backlog` | `warn` | More runs wait than `--after-hook-backlog`. At most one time in 60 s, with the count |
+| `after_hook_depth` | `error` | A commit at the hook depth limit (`--hook-depth`) stored no run. The commit stays |
+| `after_hook_skipped` | `error` | The row of a change cannot be read (it does not convert, or the schema does not know its collection). Its runs are not stored. The commit stays |
+| `after_hook_end_lost` | `error` | The writer did not store the end of a run (a storage error). The run stays `running` until the next start. That start runs it again, unless the run used its last attempt: then the recovery ends it `failed` (`after_hook_failed`), also when the hook succeeded and only its end was lost. The test counts of `settled()` count it as a failed run |
+| `after_hook_invalid` | `error` | The runner cannot read a stored run (an unknown kind, authority or source, or a payload that is not JSON). The run is `failed` at once |
+
+In the tests of an app, `server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it. It gives `{ afterFailed, afterAttemptsFailed }`: the runs that are `failed` and the failed attempts since the start of the test server or its last reset. If the writer cannot store the end of a run (a storage error), the run stays `running` until the next start, and `settled()` still resolves. Such a run counts in `afterFailed`, with the `error` event `after_hook_end_lost`. When the after runner has stopped, `/_test/settled` answers 503 (`server_stopping`). See "Tests" in `client/README.md`.
 
 ### The seat rule
 
@@ -5971,7 +6334,7 @@ hooks.offboard(async (ctx) => {
 
 ### Limits and their flags
 
-Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows) are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
+Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows), and `--call-wall-limit-ms`, are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`, `FERROBASE_SERVER_CODE_CALL_WALL_LIMIT_MS` for `--call-wall-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
 
 | Limit | Default | Flag |
 |---|---|---|
@@ -5981,7 +6344,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Memory of the runtime of one call on a shared thread | 16 MiB | `--shared-call-memory-mb` |
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
 | Most memory that a package can give a call of one of its routes or `rpc.define` functions (`routeMemoryMb` of its manifest). A package operation that asks for more is refused. At the start, a stored package that asks for more gets this value, and the log has an `error` line | 256 MiB, or the nearest value from `--shared-call-memory-mb` to the whole places of a thread (`floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). A given value must be in that range | `--call-memory-max-mb` |
-| JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
+| JS of one call with no `await`, on a shared thread: the CPU time of the turn. A turn also ends at a wall backstop of three times the limit, from the start of the turn | 1 s | `--shared-turn-limit-ms` |
 | Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
@@ -5991,19 +6354,20 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | CPU time of all hooks of one transaction, and of all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
 | Wall time of the outermost hook calls of one transaction, together, and of all guards of one batch: the backstop of the CPU limits, so that a hook that blocks or waits still ends | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
 | CPU time of the guards of one op | 100 ms | `--guard-limit-ms` |
-| An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
+| The CPU time of a route call (not a `stream` route), one run of an `after` hook, one run of a job, one call of a function (`rpc.define`) or one channel function rule. The time in which the call waits does not count | 10 s | `--call-limit-ms` |
+| Wall time of the same calls: the backstop of the call limit, so that a call that waits still ends. A Rust function and a Rust rule have no CPU meter: they end at this limit | Three times `--call-limit-ms` (30 s by default). A given value must not be below `--call-limit-ms` | `--call-wall-limit-ms` |
 | One `db.transaction`. The limit also stops a statement that runs | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
 | Longest hold of a read with SQL as a user (`db.read`, its `holdMs`): the time that it keeps its snapshot | 10 min | `--read-hold-max-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
 | Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |
 | Wait of a client write for a write runtime | 5 s | `--runtime-queue-wait-ms` |
-| `after` runs that wait | 10,000 | `--after-hook-backlog` |
+| `after` runs that wait, above which the log gets the `warn` event `after_hook_backlog` (at most one time in 60 s, with the count). It is a warning level only: no run is dropped | 10,000 | `--after-hook-backlog` |
 | Jobs at one time | 4 for each shared thread | `--job-concurrency` |
-| Runs of a job before it fails | 5 | `--job-attempts` |
-| Delay before the second run of a job | 10 s | `--job-retry-base-ms` |
-| Largest delay before a run of a job | 1 h | `--job-retry-max-ms` |
-| How long a failed job is kept | 7 days | `--failed-job-retention-days` |
+| Runs of a job, or of an `after` hook, before it fails | 5 | `--job-attempts` |
+| Delay before the second run of a job or of an `after` hook | 10 s | `--job-retry-base-ms` |
+| Largest delay before a run of a job or of an `after` hook | 1 h | `--job-retry-max-ms` |
+| How long a failed job or a failed `after` run is kept | 7 days | `--failed-job-retention-days` |
 | Route calls at one time | Half of the places of the shared threads. At most 1,000,000 | `--route-calls` |
 | Wait of a route call for a place | 5 s. At most 1 minute | `--route-wait-ms` |
 | Body of a route that is not a `stream` route | 1 MiB. At most 256 MiB | `--route-body-limit-mb` |
@@ -6013,11 +6377,15 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Fetches in flight for one call | 8. At most 1,000 | `--fetch-calls` |
 | Fetches in flight in the process (the idle connections of the pool are not counted) | 256. At most 100,000 | `--fetch-connections` |
 
-A call of a function (`rpc.define`, over the sync socket) takes a route place too: it counts in `--route-calls`, waits at most `--route-wait-ms` (then `server_busy`) and runs at most `--call-limit-ms` (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
+A call of a function (`rpc.define`, over the sync socket) takes a route place too. It counts in `--route-calls`, and it waits at most `--route-wait-ms` (then `server_busy`). It uses at most `--call-limit-ms` of CPU time and `--call-wall-limit-ms` of wall time (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
+
+**The call limits count CPU time.** These calls can use 10 s of CPU time (`--call-limit-ms`): a route call, an `after` run, a job run, a function call (`rpc.define`) and a channel function rule. The time in which the call waits (for the database, a `fetch`, a place on the CPU) does not count. Many calls take turns on one shared thread, and each call counts only the CPU time of its own turns. A call that runs again on a new thread, after its thread ended, gets a new CPU budget. The wall backstop counts from its first start, so it still bounds the call. A new attempt of an `after` run or of a job is a new call, with a new CPU budget and a new wall backstop. A call also ends at 30 s of wall time (`--call-wall-limit-ms`, by default three times the call limit). Thus a call that waits for ever still ends. The span of a call that passed a limit names the limit in its field `reason`. The reason is `cpu` for the CPU limit, `call` for the wall backstop and `turn` for the turn limit. A listener call and a registry call use their own limits in the same way. They count CPU time, with a wall backstop of three times the limit. A Rust function and a Rust rule have no CPU meter: they end at the wall backstop. The limit of JS with no `await` on a shared thread is `--shared-turn-limit-ms` (1 s). It counts the CPU time of the turn too, with a wall backstop of three times the limit. If the CPU clock of a thread cannot be read, the limit counts wall time. A `stream` route keeps its wall limit (`--route-stream-limit-ms`). A seed call keeps its own limit (`seed.limitMs`).
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
 When a hook passes its limit, the client write gets `hook_timeout`. The hook limits count CPU time: the CPU time of the runtime thread while the hook runs, and of the writer thread while it serves the database calls of the hook. The time in which a thread waits for the OS scheduler does not count, so the wait for the scheduler does not use the CPU limits of a fast hook. Under very high load, a hook can still pass the wall limit for hooks (5 s by default). The wall limit for hooks (`--hook-wall-limit-ms`) still ends a hook that blocks or waits. The `error` event names the limit in its field `limit` (`record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or `hook_wall`). Server code that catches the error of a database call in a hook gets the same name in `reason`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. A write runtime that is made again takes no write until its new load ends; the wait is in the queue, not in the hook limit. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
+
+Some ends of a call drop its runtime: a time limit, the memory limit, a cut, a call that cannot end, and a call that leaves work behind. A write runtime is then made again. A shared runtime is dropped. Before the drop, the engine drops each JS value that Rust holds of the runtime. When no job is pending and no job failed, the engine then reads the object count of the runtime. When the count is not 0, a JS value is still left, and a drop would stop the process. So the engine keeps the runtime aside and never drops it. The `error` event `runtime_kept` (with `kind` and `obj_count`) records this. Only a defect of the engine can keep a runtime. No client input and no server code can keep one. A hook timeout does not keep a runtime. This is true at each point of the hook: in JS, in a database call, in the copy of a large record, in a JSON conversion, or in a promise job. The bound `MAX_KEPT_RUNTIMES` (8) is the guard for a defect of the engine. Each kept runtime holds its memory for the life of the process, and the count does not go down. When a ninth runtime is kept, the engine writes the `error` event `kept_runtimes_full`. Then `serve` stops in order with exit code 1, and a supervisor can start it again. A shard has its own bound, `shard.maxKeptRuntimes` (see "Sizes of each org and the ceilings"). A `runtime_kept` event is a defect of Ferrobase: report it with the line of the event.
 
 The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended), `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams; or `files.put` finds no free upload slot), `too_large` (a body of `files.put` over `files.maxUploadMb`), `upload_cut` (a body of `files.put` that did not end) and `conflict` (`files.delete` of a file that a record holds). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
 
@@ -6045,6 +6413,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 - A job has a run at least one time for one enqueue. A failure, a stop of the server or the end of its thread can make it run again, so a job must be safe to run again. Each write of a run has a write key, so a run that starts again does not repeat a write that committed.
 - A run that fails goes back to waiting after 10 s, then 20 s, 40 s and so on, up to `--job-retry-max-ms`. After the last attempt the job is `failed`, with its error, and stays for `--failed-job-retention-days`.
 - A job has full authority and no caller. A job that acts for a user uses `db.as(user)`.
+- An `after` run is a row of `_jobs` too (kind `after`), with the same attempts, delays and retention (see "`after` hooks are durable"). The job runner and the after runner each run only the rows of their own kind.
 
 ### Registries
 
@@ -6130,7 +6499,7 @@ A frame reaches the function as a `Uint8Array`. A line longer than `maxLine`, or
 
 **The identity.** A connection has no user until `ctx.authenticate(token)` succeeds. Before that, `ctx.user` is `null` and `ctx.db` throws `unavailable_here`. `ctx.admin.db` has full authority, as in a route. `authenticate` takes an API token or an access token, as a route takes its bearer. A mail client signs in with an API token (an app password): an access token ends after 10 minutes, which is short for a long connection. A wrong token throws `invalid_token` and counts one failure in the throttle class T for the address of the peer. An address over the limit of class T gets no check of its token: the call throws `invalid_token`, and the refusal does not count again. The identity applies from the next call: in the call that authenticates, `ctx.user` and `ctx.db` do not change. Rust holds the identity, never the state. Before each call, and before each write, `begin` and commit of a call, Rust checks it again. An ended session, a disabled user, a revoked token or a role that changed drops the identity: the next call has `ctx.user` `null`, and a write of the call that is running fails with `session_ended`. An API token with only the scope `read` cannot write. A valid token with no `read` scope cannot sign in: `authenticate` throws `insufficient_scope`, the connection keeps the identity that it had, and the throttle counts no failure (the token is valid).
 
-**Output.** `ctx.write(data)` sends a text (UTF-8) or bytes to this connection only. It resolves when the server has the bytes in the output buffer of the connection (256 KiB). When the buffer or the total of `listeners.bufferMb` is full, `write` waits for the peer to read. A peer that reads nothing holds the call until the call limit, and then the connection closes. A write of more than 1 MiB at one time goes out in pieces. Await each `write`: a write that is not awaited when the call ends fails the call. The rest of the output after a call must go out in `listeners.frameMs`, or the connection is cut. In `db.transaction`, `write` and `authenticate` throw `unavailable_here`.
+**Output.** `ctx.write(data)` sends a text (UTF-8) or bytes to this connection only. It resolves when the server has the bytes in the output buffer of the connection (256 KiB). When the buffer or the total of `listeners.bufferMb` is full, `write` waits for the peer to read. A peer that reads nothing holds the call until the wall backstop of the call limit (three times `listeners.callLimitMs`), and then the connection closes. A write of more than 1 MiB at one time goes out in pieces. Await each `write`: a write that is not awaited when the call ends fails the call. The rest of the output after a call must go out in `listeners.frameMs`, or the connection is cut. In `db.transaction`, `write` and `authenticate` throw `unavailable_here`.
 
 **The binds.** A listener accepts nothing until the operator binds it with the key `listeners.bind` (flag `--listen`, which repeats; env `FERROBASE_LISTENERS_BIND`; the value forms are in "Rust packages", "Listeners"). For a JS listener only the form `<package>.<name>=<loopback address>:<port>/plain` exists, for example:
 
@@ -6151,22 +6520,22 @@ An other form is `listener_needs_tls`: a JS listener has no TLS until a later ve
 | `listeners.maxConnectionsPerAddress` | `--listeners-max-connections-per-address` | 32 | 10,000 | Open connections of one peer address on all JS listeners together |
 | `listeners.calls` | `--listeners-calls` | a quarter of the places | the places | Listener calls at one time |
 | `listeners.waitMs` | `--listeners-wait-ms` | 5,000 | 60,000 | Wait of a call for a place. 0 refuses at once when no place is free |
-| `listeners.callLimitMs` | `--listeners-call-limit-ms` | 10,000 | 600,000 | Time limit of one call. At least 1 |
+| `listeners.callLimitMs` | `--listeners-call-limit-ms` | 10,000 | 600,000 | CPU time limit of one call. A call also ends at a wall backstop of three times this limit. At least 1 |
 | `listeners.frameMs` | `--listeners-frame-ms` | 60,000 | 600,000 | Time from the first byte of a frame to its end, and time to send the rest of the output. At least 1 |
 | `listeners.bufferMb` | `--listeners-buffer-mb` | 256 | 65,536 | Bytes of frames and of output buffers that Rust holds for all connections |
 
 A connection over a cap, or over the budget of the class L of the throttle (600 connections in 5 minutes for one address), closes with no byte, before any call runs. Listener calls hold at most `listeners.calls` places. Route calls, registry calls and listener calls together hold at most half of the places, so `after` runs keep the other half. A call that waits more than `listeners.waitMs` for a place sends the close reply and closes, with the `warn` line `listener_busy`. When an app has a package with the `listen` grant, the default of `--shared-idle-runtimes` is 1, not 0: with no idle runtime, one frame costs about 5 ms on a shared thread (measured on macOS, Apple Silicon), and with one it costs under 0.1 ms. A value that you give wins. A grant change or a package operation that gives the `listen` grant takes this default at the next start of the pool.
 
-**A swap and a stop.** A connection runs on the code that was current when it opened. At a swap, a connection with no call running gets the close reply and closes at once. A connection with a call running closes when the call ends, at most `listeners.callLimitMs` later. A restart of `ferrobase dev` is a swap, and it waits at most 15 s for the calls that run. A listener that the new code does not define keeps its socket: each new connection on it closes with no byte, and the log gets one `warn` line `listener_not_defined`. A listener that the new code adds is not bound until a restart: one `warn` line `listener_not_bound` in `serve`. A swap is never refused because of listeners. At the stop of `serve`, each listener stops accepting, each connection gets the close reply, and the calls that run are cut after a short grace (5 s). The log gets one `info` line `listeners_stopped` with the count of closed connections.
+**A swap and a stop.** A connection runs on the code that was current when it opened. At a swap, a connection with no call running gets the close reply and closes at once. A connection with a call running closes when the call ends. In `serve`, that is at most the wall backstop later: three times `listeners.callLimitMs` (30 s by default), because a call that waits uses no CPU time. A restart of `ferrobase dev` is a swap. It waits for the calls that run for the smaller of `listeners.callLimitMs` and 15 s, and then it cuts them. A listener that the new code does not define keeps its socket: each new connection on it closes with no byte, and the log gets one `warn` line `listener_not_defined`. A listener that the new code adds is not bound until a restart: one `warn` line `listener_not_bound` in `serve`. A swap is never refused because of listeners. At the stop of `serve`, each listener stops accepting, each connection gets the close reply, and the calls that run are cut after a short grace (5 s). The log gets one `info` line `listeners_stopped` with the count of closed connections.
 
 **The log.** No line holds a frame byte, an output byte, the state or a token. The peer address is in `debug` lines only. `debug` lines give each open and each close, with the reason: `peer`, `close`, `idle`, `frame_slow`, `frame_too_large`, `cap`, `address_cap`, `throttle`, `swap`, `stop`, `call_failed`, `session_ended`, `busy` or `not_defined`. The `warn` lines are `listener_busy`, `listener_result_invalid`, `listener_not_defined` and `listener_not_bound`. An `error` of a call (a throw) goes to Sentry with the call site only, with no frame and no state. The message of a thrown error goes to the local log, so do not put frame text or a token in it. The span of a call is `ferrobase.listener`, with `listener`, `connection` and `call` (`connect` or `frame`).
 
 **Risks to know.**
 
 - A plain loopback listener behind a local TLS proxy sees each client as a loopback peer. The caps per address, the class L and the class T then count all clients as one address.
-- `listeners.bufferMb` is one total for frames and output of all connections. A few connections that read slowly can fill it, and then the frames of other connections wait. The call limit frees the total in 10 s at most, but under such a load each connection is slow.
+- `listeners.bufferMb` is one total for frames and output of all connections. A few connections that read slowly can fill it, and then the frames of other connections wait. A slow reader uses no CPU time, so the wall backstop of the call (three times `listeners.callLimitMs`, 30 s by default) frees the total. Under such a load each connection is slow.
 - An IPv6 address counts by its /64 in the caps and in the throttle. A provider that gives one /64 to many users makes them share the caps.
-- A slow reader holds a place of the listener class until the call limit (10 s by default). Many slow readers can take all the listener places, and then new calls get `listener_busy`.
+- A slow reader uses no CPU time. Thus it holds a place of the listener class until the wall backstop of the call: three times `listeners.callLimitMs`, 30 s by default. Many slow readers can take all the listener places, and then new calls get `listener_busy`.
 
 The spec is `docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, section 8, and section 18 for what the build changed.
 
@@ -6395,7 +6764,7 @@ Flags of `serve`:
 - `--wal-ceiling-mb <n>` (256 by default, at least 1): the ceiling of the WAL file of the database. When a long read keeps the WAL file growing above it, the server stops the reads that run, with `server_busy` (the client sends them again), and SQLite cuts the file back to the ceiling.
 
 - `--channels-max-subscriptions <n>`, `--channels-max-message-bytes <bytes>`, `--channels-publish-per-second <n>` and `--channels-queue-messages <n>`: the channel limits above. Each is also a deployment key (`channels.maxSubscriptions`, `channels.maxMessageBytes`, `channels.publishPerSecond`, `channels.queueMessages`) of the env, the flag or the file. The server tells the first two in `ready.limits.maxChannels` and `ready.limits.maxChannelBytes`. A channel can set its own `maxBytes` (up to 65,536) and `publishPerSecond` (up to 50).
-- `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the call limit in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limit of the routes: `--route-calls`, `--route-wait-ms` and `--call-limit-ms` (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes the call limit is `timeout`, with the `seq` of the writes that already committed.
+- `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the wall backstop of the call limit (`--call-wall-limit-ms`) in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limits of the routes: `--route-calls`, `--route-wait-ms`, `--call-limit-ms` (CPU time) and `--call-wall-limit-ms` (wall time) (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes a call limit is `timeout`, with the `seq` of the writes that already committed.
 - `--convert-workers <n>`, `--convert-wait-ms <ms>`, `--convert-memory-mb <mb>`, `--convert-cpu-ms <ms>`, `--convert-timeout-ms <ms>` and `--convert-background-workers <n>` (1 by default, 1 to 64): the convert limits above. Each is also the key `convert.<name>` of the configuration (a deployment value), and the flag wins.
 - `--convert-require-landlock <true|false>` (`convert.requireLandlock`, true by default): on Linux, refuse to convert on a kernel with no Landlock, the read limit of a worker. With false, a worker there runs with no read limit, and the server writes a WARN line. It has no effect on macOS (see "Convert").
 
@@ -6821,7 +7190,7 @@ The router writes the `set` of each org into `orgs/<slug>/runtime/set.json`. It 
 - the plan's `set`;
 - `http.publicUrl` = `<publicScheme>://<slug>.<baseDomain>[:<publicPort>]`;
 - `backup.s3.prefix` = `<plan prefix>/<org id>`, or `<org id>` when the plan has no prefix, when the plan's `set` or the env sources of the org set `backup.target` to `s3` or give a `backup.s3.*` key. `files.s3.prefix` has the same rule with `files.store` and the `files.s3.*` keys. Only these sources can hold the operator's S3 keys, so those keys never reach the objects of another org. An org with a local store gets no prefix, and its open logs no `files_s3_keys_unused` or `backup_s3_keys_unused`.
-- each process ceiling that is a key of the org (for example `sync.maxConnections`, `files.maxUploadMb`, `routes.calls`, `serverCode.jobConcurrency`, `serverCode.sharedIdleRuntimes`): the plan's value, else the default of the core. Thus a file of the org cannot raise it. The list is `CEILINGS` in `crates/ferrobase-router/src/org_files.rs`.
+- each process ceiling that is a key of the org (for example `sync.maxConnections`, `files.maxUploadMb`, `routes.calls`, `serverCode.jobConcurrency`, `serverCode.sharedIdleRuntimes`): the plan's value, else the default of the core. Thus a file of the org cannot raise it. The list is `CEILINGS` in `crates/ferrobase-router/src/org_files.rs`. Two ceilings are wall backstops: `serverCode.callWallLimitMs` and `serverCode.hookWallLimitMs`. When the plan does not give a backstop, the router calculates it from the plan's limit with the rule of the core. `serverCode.callWallLimitMs` is 3 × `serverCode.callLimitMs`. `serverCode.hookWallLimitMs` is `serverCode.transactionHookLimitMs`. Thus a plan that raises a limit does not get a backstop below that limit, which the core refuses.
 
 The `operator.env` of the org is the reset link line (see `[apps]`), then `<root>/operator.env`, then `control/orgs/<slug>.env` (it wins). Only `FERROBASE_*` lines are kept. At least one of the two sources must exist, and each must be a regular file of the router's uid with the mode 0600 or 0400. Else the org does not open. `FERROBASE_SECRET_KEY` is refused in both: each org makes its own `secret.key`. Both files are written through a temp file, an fsync and a rename. A shard never owns `control/`, so a shard cannot change its own env source.
 
@@ -7113,7 +7482,7 @@ A `call()` of the client rejects with a `FerrobaseError`. The code is one of the
 | `too_many_calls` | `callResult` | The connection already has `rpc.maxInFlight` calls with no answer |
 | `result_too_large` | `callResult`, with `seq` when a write stayed | The answer does not fit in one frame. The writes of the call stay committed |
 | `id_in_use` | `callResult` | A call with this id has no answer yet |
-| `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms`. The writes that committed stay |
+| `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms` (CPU time) or `--call-wall-limit-ms` (wall time). The writes that committed stay |
 | `server_busy` | `callResult` | No place in `--route-wait-ms`; or a fault of the check of the caller before a write |
 | `invalid_request` | `callResult` | The arguments do not fit the type of a Rust function. The handler did not run |
 | `session_ended` | `callResult` | The check before a write found the caller gone. The server closes the socket with 4003. A function that throws this code itself does not close the socket |

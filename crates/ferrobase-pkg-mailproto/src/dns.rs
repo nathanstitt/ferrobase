@@ -77,8 +77,9 @@ pub struct TlsaAnswer {
 
 /// The DNS lookups of the package. An `Ok` answer has 1 to [`MAX_RECORDS`] records; no record is [`DnsError::NoRecords`].
 ///
-/// A name is ASCII: an internationalized name is given in its punycode form (`xn--…`). A name that is not ASCII gives
-/// `Failed("bad_name")`.
+/// A name is ASCII: an internationalized name is given in its punycode form (`xn--…`). A name that is not ASCII, an
+/// empty name, a label of more than 63 octets and a name of more than 255 octets give `Failed("bad_name")` with no
+/// query ([`is_lookup_name`]).
 ///
 /// With DANE on, `Failed("dns_dnssec_bogus")` and `Failed("dns_nsec")` of a TLSA lookup are indeterminate: the delivery
 /// is deferred (RFC 7672, section 2.2). Only [`DnsError::NxDomain`] and [`DnsError::NoRecords`] mean "no DANE".
@@ -178,6 +179,12 @@ impl HickoryDns {
             Err(_) => Err(DnsError::Timeout),
         }
     }
+}
+
+/// True when a [`Dns`] lookup of `name` sends a query: false for each name that gives `Failed("bad_name")`.
+#[must_use]
+pub fn is_lookup_name(name: &str) -> bool {
+    absolute(name).is_ok()
 }
 
 /// The absolute name of a query: the search domains of the system configuration are never added.
@@ -343,6 +350,22 @@ mod tests {
         }
     }
 
+    /// The names that `HickoryDns` refuses with no query: an empty name, a name that is not ASCII, a label of 64
+    /// octets, and a name of more than 255 octets. The twins: a label of 63 octets, a name of 253 octets, and
+    /// underscore labels (`_dmarc`, `_domainkey`) are looked up.
+    #[test]
+    fn a_name_that_cannot_exist_is_not_looked_up() {
+        let label63 = "a".repeat(63);
+        let long = format!("{label63}.{label63}.{label63}.{}.test", "b".repeat(56));
+        assert_eq!(long.len(), 253);
+        for name in ["", "é.test", &format!("{}.test", "a".repeat(64)), &format!("c.{long}"), &format!("cc.{long}")] {
+            assert!(!is_lookup_name(name), "{name}");
+        }
+        for name in [&format!("{label63}.test"), long.as_str(), "_dmarc.a.test", "s1._domainkey.a.test."] {
+            assert!(is_lookup_name(name), "{name}");
+        }
+    }
+
     fn name(text: &str) -> Name {
         Name::from_ascii(text).expect("a name")
     }
@@ -388,13 +411,16 @@ pub use fake::FakeDns;
 
 #[cfg(feature = "test-support")]
 mod fake {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::{Mutex, PoisonError};
 
     use serde_json::Value;
+    use tokio::sync::watch;
 
-    use super::{Dns, DnsError, DnsFuture, MxRecord, TlsaAnswer, TlsaRecord, all_or_refused, answer_name, capped, normal_name};
+    use super::{
+        Dns, DnsError, DnsFuture, MxRecord, TlsaAnswer, TlsaRecord, all_or_refused, answer_name, capped, is_lookup_name, normal_name,
+    };
 
     /// One answer of the table.
     #[derive(Debug, Clone)]
@@ -413,11 +439,18 @@ mod fake {
     /// "aaaa": {…}, "txt": {"<name>": ["v=spf1 -all"]}, "ptr": {"192.0.2.1": ["mx.example.test"]}, "tlsa": {"<name>":
     /// {"secure": true, "records": [[3, 1, 1, "<hex>"]]}}, "fail": {"<name>": "timeout"}}`. Each key is optional. A name
     /// with no entry is `NxDomain`; a name of the table with no entry of the kind, and an empty list, are `NoRecords`. A
-    /// `fail` entry (`timeout`, `nxdomain`, `no_records` or `failed`) is the answer of each kind of the name.
+    /// `fail` entry is the answer of each kind of the name: `timeout`, `nxdomain`, `no_records`, `failed`
+    /// (`Failed("fake")`), `dnssec_bogus` (`Failed("dns_dnssec_bogus")`) or `nsec` (`Failed("dns_nsec")`).
+    ///
+    /// An A lookup of a name of [`FakeDns::hold_a`] waits until the test sends its answer.
     #[derive(Debug)]
     pub struct FakeDns {
         answers: BTreeMap<(&'static str, String), Answer>,
         fails: BTreeMap<String, DnsError>,
+        held: BTreeMap<String, watch::Receiver<Option<Vec<Ipv4Addr>>>>,
+        held_ptr: BTreeMap<IpAddr, watch::Receiver<Option<Vec<String>>>>,
+        /// [`FakeDns::hold_first_a`]: the names whose next A lookup does not end.
+        held_first: Mutex<BTreeSet<String>>,
         queries: Mutex<Vec<(String, String)>>,
     }
 
@@ -442,7 +475,8 @@ mod fake {
                     let key = match kind {
                         "ptr" => name.parse::<IpAddr>().map_err(|_| at("is not an IP address"))?.to_string(),
                         "fail" => {
-                            let error = fail_of(value).ok_or_else(|| at("is not timeout, nxdomain, no_records or failed"))?;
+                            let error =
+                                fail_of(value).ok_or_else(|| at("is not timeout, nxdomain, no_records, failed, dnssec_bogus or nsec"))?;
                             fails.insert(normal_name(name), error);
                             continue;
                         }
@@ -451,7 +485,36 @@ mod fake {
                     answers.insert((kind, key), answer_of(kind, value).map_err(at)?);
                 }
             }
-            Ok(FakeDns { answers, fails, queries: Mutex::new(Vec::new()) })
+            Ok(FakeDns {
+                answers,
+                fails,
+                held: BTreeMap::new(),
+                held_ptr: BTreeMap::new(),
+                held_first: Mutex::new(BTreeSet::new()),
+                queries: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// Holds the PTR lookup of `ip`, as [`FakeDns::hold_a`] holds an A lookup.
+        pub fn hold_ptr(&mut self, ip: IpAddr) -> watch::Sender<Option<Vec<String>>> {
+            let (answer, held) = watch::channel(None);
+            self.held_ptr.insert(ip, held);
+            answer
+        }
+
+        /// Holds the A lookup of `name`: the lookup waits until the test sends `Some(addresses)` on the returned sender.
+        /// A sender that the test keeps and never uses gives a lookup that never ends. A dropped sender with no answer
+        /// gives `Failed("fake")`; an empty list gives `NoRecords`.
+        pub fn hold_a(&mut self, name: &str) -> watch::Sender<Option<Vec<Ipv4Addr>>> {
+            let (answer, held) = watch::channel(None);
+            self.held.insert(normal_name(name), held);
+            answer
+        }
+
+        /// Holds only the first A lookup of `name`: it never ends. Each later A lookup of `name` gets the answer of the
+        /// table.
+        pub fn hold_first_a(&mut self, name: &str) {
+            self.held_first.lock().unwrap_or_else(PoisonError::into_inner).insert(normal_name(name));
         }
 
         /// Each query so far, in order: the kind (`mx`) and the name in the normal form (an IP address for `ptr`).
@@ -463,7 +526,9 @@ mod fake {
         /// The answer of `name` for `kind`, and the query in the list.
         fn answer(&self, kind: &'static str, name: String) -> Result<Answer, DnsError> {
             self.queries.lock().unwrap_or_else(PoisonError::into_inner).push((kind.to_string(), name.clone()));
-            if !name.is_ascii() {
+            // The refusal of `HickoryDns`: a name that is not ASCII, empty, with a label over 63 octets or over 255
+            // octets.
+            if kind != "ptr" && !is_lookup_name(&name) {
                 return Err(DnsError::Failed("bad_name".to_string()));
             }
             if let Some(error) = self.fails.get(&name) {
@@ -485,6 +550,10 @@ mod fake {
             "nxdomain" => Some(DnsError::NxDomain),
             "no_records" => Some(DnsError::NoRecords),
             "failed" => Some(DnsError::Failed("fake".to_string())),
+            // The two failures of a validating resolver (`outboundDane`, carry of mail-2): a bogus DNSSEC answer, and a
+            // proof of absence that does not validate.
+            "dnssec_bogus" => Some(DnsError::Failed("dns_dnssec_bogus".to_string())),
+            "nsec" => Some(DnsError::Failed("dns_nsec".to_string())),
             _ => None,
         }
     }
@@ -558,7 +627,22 @@ mod fake {
         }
 
         fn a(&self, name: &str) -> DnsFuture<'_, Vec<Ipv4Addr>> {
-            let answer = self.lookup("a", normal_name(name), |answer| if let Answer::A(found) = answer { Some(found) } else { None });
+            let name = normal_name(name);
+            if self.held_first.lock().unwrap_or_else(PoisonError::into_inner).remove(&name) {
+                self.queries.lock().unwrap_or_else(PoisonError::into_inner).push(("a".to_string(), name));
+                return Box::pin(std::future::pending());
+            }
+            if let Some(held) = self.held.get(&name) {
+                self.queries.lock().unwrap_or_else(PoisonError::into_inner).push(("a".to_string(), name));
+                let mut held = held.clone();
+                return Box::pin(async move {
+                    match held.wait_for(Option::is_some).await {
+                        Ok(answer) => capped(answer.clone().into_iter().flatten()),
+                        Err(_) => Err(DnsError::Failed("fake".to_string())),
+                    }
+                });
+            }
+            let answer = self.lookup("a", name, |answer| if let Answer::A(found) = answer { Some(found) } else { None });
             Box::pin(std::future::ready(answer))
         }
 
@@ -573,6 +657,16 @@ mod fake {
         }
 
         fn ptr(&self, ip: IpAddr) -> DnsFuture<'_, Vec<String>> {
+            if let Some(held) = self.held_ptr.get(&ip) {
+                self.queries.lock().unwrap_or_else(PoisonError::into_inner).push(("ptr".to_string(), ip.to_string()));
+                let mut held = held.clone();
+                return Box::pin(async move {
+                    match held.wait_for(Option::is_some).await {
+                        Ok(answer) => capped(answer.clone().into_iter().flatten()),
+                        Err(_) => Err(DnsError::Failed("fake".to_string())),
+                    }
+                });
+            }
             let answer = self.lookup("ptr", ip.to_string(), |answer| if let Answer::Ptr(found) = answer { Some(found) } else { None });
             Box::pin(std::future::ready(answer))
         }

@@ -660,7 +660,7 @@ pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions
 /// file (no link, no FIFO or device, which would block the thread), its canonical path is inside one of `roots`, and
 /// it has at most [`PACKAGE_JSON_CAP`] bytes (also when it grows after the check). `None` otherwise, or when it
 /// cannot be read as UTF-8.
-fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
+pub(crate) fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
     read_package_json_with(path, roots, |_| {})
 }
 

@@ -220,6 +220,16 @@ async fn issue_mails_the_code_and_answers_only_the_id() {
     assert_eq!((mails[0]["to"].as_str(), mails[0]["subject"].as_str()), (Some("ann@example.com"), Some("Your code")));
     assert_eq!(mails[0]["text"], format!("Code: {code}"));
     assert!(mails[0].get("html").is_none_or(Value::is_null), "a proof mail is plain text: {mails:?}");
+    // One recipient, the two headers of server code with the package of the code, and nothing else of server code.
+    let recipients = &mails[0]["recipients"];
+    assert_eq!(recipients["to"], json!([{ "address": "ann@example.com" }]), "{mails:?}");
+    for list in ["cc", "bcc"] {
+        assert!(recipients.get(list).is_none_or(|value| value.as_array().is_some_and(Vec::is_empty)), "{list}: {mails:?}");
+    }
+    assert_eq!(mails[0]["headers"], json!({ "Auto-Submitted": "auto-generated", "X-Ferrobase-Origin": "package/demo" }));
+    for absent in ["attachments", "from_name"] {
+        assert!(mails[0].get(absent).is_none(), "{absent}: {mails:?}");
+    }
     assert_eq!(code_rows(&scene), vec![("ann@example.com".to_string(), Some("email".to_string()))]);
 
     let id = issued["ok"]["id"].as_str().unwrap();
@@ -382,8 +392,12 @@ impl Scene {
             identity,
             client: None,
         };
-        let limits =
-            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = ferrobase_js::RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
     }
 }
@@ -456,8 +470,12 @@ impl Scene {
             identity,
             client: None,
         };
-        let limits =
-            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = ferrobase_js::RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
     }
 }
@@ -747,8 +765,12 @@ impl Scene {
             identity,
             client: None,
         };
-        let limits =
-            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = ferrobase_js::RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
     }
 }

@@ -71,7 +71,12 @@ fn alice() -> RouteIdentity {
 }
 
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 fn settings() -> PoolSettings {
@@ -82,6 +87,7 @@ struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<ferrobase_js::Jobs>,
     runtime: tokio::runtime::Runtime,
     events: support::Events,
 }
@@ -103,12 +109,7 @@ fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -116,7 +117,11 @@ fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     pool.attach(db.clone());
     pool.attach_token_key(Arc::new(FixedKey));
     let runtime = tokio_runtime_with(&events);
-    Server { _dir: dir, db, pool, runtime, events }
+    let after = {
+        let _in = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Server { _dir: dir, db, pool, after, runtime, events }
 }
 
 /// The keys of `codes` and `tokens`: a keyed hash with fixed keys.
@@ -502,7 +507,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
-    let bundle = Bundle::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
+    let bundle = support::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
     RuntimeThread::start(&bundle, &untimed()).unwrap_or_else(|error| panic!("the load failed: {error}"))
 }
 
@@ -998,12 +1003,7 @@ rpc.define('notes.userTx', async (args, ctx) =>
 impl Server {
     /// The titles of the rows of `notes/vault` after the `after` runs settled.
     fn vault_titles(&self) -> std::collections::BTreeSet<String> {
-        let pool = self.pool.clone();
-        self.runtime.block_on(async move {
-            if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
-                panic!("the after runs did not settle in {HANG_GUARD:?}");
-            }
-        });
+        self.runtime.block_on(support::settle(&self.after));
         let rows = self.db.find_records(&Authority::Full, &collection("notes/vault"), None, &[], None).unwrap();
         rows.into_iter()
             .map(|row| match row.get("title") {

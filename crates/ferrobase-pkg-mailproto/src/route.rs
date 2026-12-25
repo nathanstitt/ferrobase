@@ -50,6 +50,20 @@ pub enum RouteError {
 /// The local parts that resolve for each domain with no row (RFC 5321 section 4.5.1, RFC 2142).
 const ROLE_NAMES: [&str; 2] = ["postmaster", "abuse"];
 
+/// The role name of the lower-case local part `local`: the local part itself or the base of its sub-address (the part
+/// before the first `separator`), when that is `postmaster` or `abuse`.
+fn role_of(local: &str, separator: &str) -> Option<&'static str> {
+    let base = if separator.is_empty() { None } else { local.split_once(separator).map(|(base, _)| base) };
+    [Some(local), base].into_iter().flatten().find_map(|name| ROLE_NAMES.into_iter().find(|role| *role == name))
+}
+
+/// True when [`resolve`] reads `address` as a role address (`postmaster@`, `abuse@`, or a sub-address of one), in any
+/// case. The domain is not checked: [`resolve`] refuses a domain that is not ours.
+#[must_use]
+pub fn is_role_address(address: &str, settings: &MailSettings) -> bool {
+    normal_address(address).is_some_and(|normal| role_of(&normal.local, &settings.plus_separator).is_some())
+}
+
 /// The local part of the catch-all row.
 const CATCH_ALL: &str = "*";
 
@@ -145,7 +159,7 @@ pub fn resolve(data: &PackageData, settings: &MailSettings, address: &str) -> Re
     // RFC 5321 section 4.5.1: `postmaster@` reaches a person for each domain, also when a catch-all exists. Only the row of
     // the role name itself may take it, and the addresses rule lets only a manager write that name; a row that an owner
     // writes for a sub-address of it (`postmaster+x`) is never read.
-    if let Some(role) = [Some(local.as_str()), base].into_iter().flatten().find(|name| ROLE_NAMES.contains(name)) {
+    if let Some(role) = role_of(&local, separator) {
         return match address_row(data, role, domain_id)? {
             Some(row) => recipient_of(data, &row),
             None => Ok(Recipient::Admins),

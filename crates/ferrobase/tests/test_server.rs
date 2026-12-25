@@ -18,7 +18,7 @@ use std::{
 use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, seed::fixture_app, start_app_with, wait_guarded};
 use ferrobase::test_server::{
-    BrowserSession, CLAIM_LIFE_MS, CLAIM_PATH, CONTROL_HEADER, Control, ControlToken, NewUser, RESET_PATH, RecordRequest, Slot,
+    BrowserSession, CLAIM_LIFE_MS, CLAIM_PATH, CONTROL_HEADER, Control, ControlToken, NewUser, RESET_PATH, RecordRequest, Settled, Slot,
     UserRefusal, control_paths, control_router,
 };
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
@@ -401,9 +401,39 @@ fn settled_waits_for_the_after_hook_of_a_write() {
         }
         assert!(!settled.is_finished(), "settled answered while the hook waits at its gate");
         assert_eq!(server.post("/api/notes/open/w1")["opened"], true);
-        assert_eq!(settled.join().unwrap(), json!({}));
+        assert_eq!(settled.join().unwrap(), json!({"afterFailed": 0, "afterAttemptsFailed": 0}));
     });
     assert_eq!(server.get("/api/notes/mark/w1")["value"], "done", "the after hook ended before settled answered");
+}
+
+/// Ruling 18 of g88: `/_test/settled` answers the counts of the after runner. With two attempts, a hook that always
+/// throws has one failed attempt at the first answer (its row waits for a retry, which does not hold `settled`), and a
+/// failed run and two failed attempts after the clock moves past the retry. Mutation: the counts of the job runner →
+/// zeros.
+#[test]
+fn settled_counts_a_failed_after_run_and_its_failed_attempts() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let harness = harness();
+    let attempts = ("FERROBASE_SERVER_CODE_JOB_ATTEMPTS", "2");
+    let server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[NO_CALL_LIMIT, attempts]);
+    assert_eq!(server.post("/api/notes/write-failing/f1")["written"], true);
+    assert_eq!(server.control("/_test/settled", &json!({})), json!({"afterFailed": 0, "afterAttemptsFailed": 1}));
+    // Past the longest retry delay (`--job-retry-max-ms`, 1 h): the retry is due.
+    server.control("/_test/clock", &json!({"advanceMs": 3_600_000}));
+    assert_eq!(server.control("/_test/settled", &json!({})), json!({"afterFailed": 1, "afterAttemptsFailed": 2}));
+}
+
+/// Ruling 18 of g88, the twin: a server whose hooks all end well answers zeros. Mutation: the counts start at 1 → not
+/// zeros.
+#[test]
+fn settled_counts_are_zero_when_no_hook_failed() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let harness = harness();
+    let server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[NO_CALL_LIMIT]);
+    assert_eq!(server.post("/api/notes/open/z1")["opened"], true);
+    assert_eq!(server.post("/api/notes/write/z1")["written"], true);
+    assert_eq!(server.control("/_test/settled", &json!({})), json!({"afterFailed": 0, "afterAttemptsFailed": 0}));
+    assert_eq!(server.get("/api/notes/mark/z1")["value"], "done");
 }
 
 /// `test-server` reads a setting of server code from its environment, as `serve` does: the start event of the settings
@@ -422,6 +452,32 @@ fn test_server_reads_the_call_limit_of_its_environment() {
         let text = std::fs::read_to_string(&log).unwrap();
         let line = text.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {text}"));
         assert!(line.contains(&format!("call_limit_ms={expected}")), "{line}");
+    }
+}
+
+/// Ruling 16 of g88: `test-server` reads the wall backstop of the call limit from its environment and from its flag
+/// `--call-wall-limit-ms`, as `serve` does; with neither it is three times the call limit of the environment. The start
+/// event of the settings of server code has the value. Mutation: the env name is not read → 3702 in the first case.
+#[test]
+fn the_env_sets_the_wall_limit_of_test_server() {
+    /// The environment of a start: names and values.
+    type Env<'a> = &'a [(&'a str, &'a str)];
+    let harness = harness();
+    let call = ("FERROBASE_SERVER_CODE_CALL_LIMIT_MS", "1234");
+    let cases: [(Env, &[&str], &str); 3] = [
+        (&[("RUST_LOG", "info"), call, ("FERROBASE_SERVER_CODE_CALL_WALL_LIMIT_MS", "45678")], &[], "45678"),
+        (&[("RUST_LOG", "info"), call], &["--call-wall-limit-ms", "5678"], "5678"),
+        (&[("RUST_LOG", "info"), call], &[], "3702"),
+    ];
+    for (env, more, expected) in cases {
+        let tmp = ferrobase_testlog::private_tempdir();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), env, more, stderr);
+        server.end_stdin();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = text.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {text}"));
+        assert!(line.contains(&format!("call_wall_limit_ms={expected}")), "{line}");
     }
 }
 
@@ -624,6 +680,8 @@ fn test_server_takes_the_trusted_proxy_flag_as_the_key() {
 /// did not run.
 #[derive(Default)]
 struct Stub {
+    /// The after runner is gone, as at the stop of the server.
+    after_gone: bool,
     records: std::sync::atomic::AtomicUsize,
     /// Set when a wait of `mails_settled` ran to its end: from then on `mails` gives one mail, as a queue that drained.
     settled_mails: Arc<std::sync::atomic::AtomicBool>,
@@ -632,8 +690,9 @@ struct Stub {
 }
 
 impl Control for Stub {
-    fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async {})
+    fn settled(&self) -> Pin<Box<dyn Future<Output = Option<Settled>> + Send>> {
+        let gone = self.after_gone;
+        Box::pin(async move { (!gone).then_some(Settled { after_failed: 1, after_attempts_failed: 2 }) })
     }
 
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -810,6 +869,9 @@ async fn each_control_path_refuses_a_request_that_fails_a_guard_check() {
 
     let (_, text) = through(&control, "127.0.0.1:4000", "/_test/clock", "{\"advanceMs\":5}", &right).await;
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"now": 1_005}));
+    // The counts of `settled` are the names of ruling 18 of g88.
+    let (_, text) = through(&control, "127.0.0.1:4000", "/_test/settled", "{}", &right).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"afterFailed": 1, "afterAttemptsFailed": 2}));
     let (status, _) = through(&control, "127.0.0.1:4000", "/_test/clock", "{\"advanceMs\":-1}", &right).await;
     assert_eq!(status, 400, "a negative advance is refused");
     let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);
@@ -846,6 +908,17 @@ async fn a_control_body_with_a_token_key_is_refused() {
     assert_eq!(status, 422, "/_test/user: {text}");
     let (status, text) = through(&control, peer, "/_test/session", r#"{"email":"#, &right).await;
     assert_eq!(status, 400, "/_test/session: {text}");
+}
+
+/// Review minor 3 of Task 3: when the after runner is gone, `/_test/settled` answers an error, not counts of zero (which
+/// would say that no hook failed). Mutation: zero counts for a gone runner → status 200.
+#[tokio::test]
+async fn settled_answers_an_error_when_the_after_runner_is_gone() {
+    let token = ControlToken::generate().unwrap();
+    let control = control_router(Arc::new(Stub { after_gone: true, ..Stub::default() }), GUARD_PORT, token.clone());
+    let (status, text) = through(&control, "127.0.0.1:4000", "/_test/settled", "{}", &right_headers(token.text())).await;
+    assert_eq!(status, 503, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["code"], "server_stopping");
 }
 
 /// A claim code of `control`: `/_test/session` with `cookie` and `claim`, with the headers `right`.
@@ -1029,6 +1102,33 @@ fn a_signed_url_of_the_test_server_has_the_port_of_its_listener() {
     assert!(url.starts_with(&format!("{}/api/files/{id}?", server.url)), "{url} is not on {}", server.url);
     let response = ureq::get(url).call().unwrap();
     assert_eq!(response.into_string().unwrap(), "hello");
+}
+
+/// `/_test/mail` gives a mail of server code with the fields of its capture line, in camelCase: the bcc only under
+/// `recipients.bcc`, the headers (`Auto-Submitted`, the origin, the app header), the name of the From, and the SHA-256 of
+/// each attachment (never its content).
+#[test]
+fn the_mail_route_gives_the_captured_mails() {
+    use sha2::Digest as _;
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let sent = server.post("/api/notes/mail");
+    assert_eq!(sent["recipients"], 3, "{sent}");
+    let captured = server.control("/_test/mail", &json!({}));
+    let mails = captured["mails"].as_array().unwrap();
+    assert_eq!(mails.len(), 1, "{captured}");
+    let mail = &mails[0];
+    assert_eq!(mail["to"], "ann@example.test", "{mail}");
+    assert_eq!(mail["subject"], "Hello", "{mail}");
+    assert_eq!(mail["recipients"]["to"], json!([{"address": "ann@example.test", "name": "Ann"}]), "{mail}");
+    assert_eq!(mail["recipients"]["cc"], json!([{"address": "cat@example.test"}]), "{mail}");
+    assert_eq!(mail["recipients"]["bcc"], json!([{"address": "bob@example.test"}]), "{mail}");
+    let headers = json!({"Auto-Submitted": "auto-replied", "X-Ferrobase-Origin": "package/notes", "X-Harness-Loop": "h.example"});
+    assert_eq!(mail["headers"], headers, "{mail}");
+    assert_eq!(mail["fromName"], "Harness", "{mail}");
+    assert!(mail.get("from_name").is_none(), "{mail}");
+    let sha: String = sha2::Sha256::digest(b"hi").iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(mail["attachments"], json!([{"name": "a.txt", "type": "text/plain", "bytes": 2, "sha256": sha}]), "{mail}");
 }
 
 /// The web build of the seed fixture of Task 6 (`demo` and `extra`), made once for each test process, in a private

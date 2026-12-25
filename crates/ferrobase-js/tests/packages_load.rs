@@ -398,6 +398,7 @@ fn the_shared_natives_refuse_each_primitive_of_a_package() {
         r#"{"op":"files.delete","h":4,"id":"x"}"#,
         r#"{"op":"mail.send","h":5}"#,
         r#"{"op":"push.send","h":6}"#,
+        r#"{"op":"mail.limits","h":7}"#,
     ];
     let list = ops.iter().map(|op| format!("{op:?}")).collect::<Vec<_>>().join(", ");
     let body = format!(

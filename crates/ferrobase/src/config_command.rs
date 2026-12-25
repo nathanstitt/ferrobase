@@ -614,6 +614,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.hookWallLimitMs" => derived(millis(code.hook_wall_limit)),
         "serverCode.guardLimitMs" => plain(millis(code.guard_limit)),
         "serverCode.callLimitMs" => plain(millis(code.call_limit)),
+        // It follows `serverCode.callLimitMs` (ruling 16 of g88).
+        "serverCode.callWallLimitMs" => derived(millis(code.call_wall_limit)),
         "serverCode.transactionLimitMs" => plain(millis(code.transaction_limit)),
         "serverCode.migrationStepLimitMs" => plain(millis(code.migration_step_limit)),
         "serverCode.readHoldMaxMs" => plain(millis(code.read_hold_max)),
@@ -650,6 +652,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         })),
         "mail.from" => plain(json!(mail.from)),
         "mail.replyTo" => plain(json!(mail.reply_to)),
+        "mail.maxRecipients" => plain(json!(mail.max_recipients)),
+        "mail.maxAttachments" => plain(json!(mail.max_attachments)),
+        "mail.maxAttachmentBytes" => plain(json!(mail.max_attachment_bytes)),
+        "mail.maxMessageBytes" => plain(json!(mail.max_message_bytes)),
         "mail.smtp.host" => plain(json!(mail.host)),
         "mail.smtp.port" => derived(json!(mail.port)),
         "mail.smtp.security" => plain(json!(match mail.security {
@@ -664,6 +670,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
         "mail.smtp.pool" => plain(json!(mail.pool)),
         "mail.sendsPerMinute" => plain(json!(mail.sends_per_minute)),
+        // Half of `mail.sendsPerMinute`, at least 1 (final fix M2).
+        "mail.packageSendsPerMinute" => derived(json!(mail.package_limit())),
         "push.transport" => plain(json!(match push.transport {
             PushTransport::Capture => "capture",
             PushTransport::Send => "send",

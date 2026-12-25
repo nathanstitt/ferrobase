@@ -219,6 +219,42 @@ fn the_drop_of_a_thread_keeps_a_runtime_with_a_value_left() {
     assert_child(NAME, &["kept_runtimes before the drop 0", "kept_runtimes 1"]);
 }
 
+/// g14 Task 5 fix round: the rule of the drop removes each JS value that the state of a runtime holds, also the saved
+/// `Object.getOwnPropertyDescriptor` that `requestBytes` with an array of views reads each part through. A value that is
+/// left keeps the runtime at the drop of its thread (the twin above leaves one with `__test.leak()`).
+#[test]
+fn the_drop_of_a_thread_after_a_request_of_parts_keeps_no_runtime() {
+    const NAME: &str = "the_drop_of_a_thread_after_a_request_of_parts_keeps_no_runtime";
+    if in_child_of(KEPT_CASE, NAME) {
+        let body = code(
+            "jobs.define('parts', async () => {
+    const [text] = await __test.echoBytes([new Uint8Array([1, 2]), new DataView(new Uint8Array([3, 4]).buffer)])
+    return text
+})\n",
+        );
+        let timer = TestTimer::new();
+        let counts = EngineCounts::new();
+        let thread = start_counted(&body, RuntimeKind::Write, timer.clone(), counts.clone());
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        driver.started(1);
+        let (request, text) = driver.request(1);
+        if text.contains("\"op\":\"test.echo\"") {
+            println!("request of parts");
+        }
+        thread.answer_bytes(1, request, "{}".to_string(), None).unwrap();
+        if driver.ended(1) == done("\"{}\"") {
+            println!("parts done");
+        }
+        let ended = thread.ended_for_tests().unwrap();
+        drop(thread);
+        assert_eq!(ended.recv_timeout(HANG_GUARD), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        println!("kept_runtimes {}", counts.kept());
+        return;
+    }
+    assert_child(NAME, &["request of parts", "parts done", "kept_runtimes 0"]);
+}
+
 /// Task 12B fix round 1, finding 4: a call whose job threw leaves its runtime with an object count above 0 (`rquickjs`
 /// keeps the exception of the job, and the exception holds the context: facts J10). The engine drops that runtime with
 /// no read of the count, so it is not kept; else each such call would keep a runtime and the server would stop after

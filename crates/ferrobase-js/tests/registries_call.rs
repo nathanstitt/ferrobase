@@ -76,12 +76,7 @@ fn server_from(bundle: Bundle, settings: PoolSettings) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -501,6 +496,7 @@ fn a_registry_call_whose_target_is_not_a_function_entry_of_the_table_fails_close
                 input: json!({ "input": { "name": "x" }, "registry": "test.greeters", "entry": 0, "user": null }).to_string(),
                 origin,
                 limit: Duration::from_secs(3600),
+                wall_limit: ferrobase_js::call_backstop(Duration::from_secs(3600)),
                 job: None,
                 route: None,
                 seq: None,

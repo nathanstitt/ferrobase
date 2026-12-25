@@ -3,10 +3,10 @@
 # e2e-native/lib (`*-test.sh`, `*-test.py`), the `--self-test` of each tool of e2e-native/lib that has one, and
 # `shellcheck -x` of each shell file of e2e-native. A new test file runs here with no change to this script.
 #
-# The device runners run on macOS only (run.sh, run-dev.sh, trust-check.sh), so some tests need macOS. They run here
-# on macOS only:
+# The device runners run on macOS only (run.sh, run-dev.sh, trust-check.sh), so a test can need macOS. It runs here on
+# macOS only:
 #   lib/ios-network-config-test.sh  plutil
-#   lib/lock-test.sh, lib/wait-test.sh  lib/wait-pid.py and lib/stream-read.py wait on kqueue
+# Each other test runs on Linux too (a PR's CI is Linux only).
 # Not run here:
 #   lib/maestro-test.sh          sandbox-exec, and its last check runs the installed Maestro
 #   lib/ctrlc-test.py            a helper of lib/lock-test.sh, which runs it
@@ -37,7 +37,7 @@ for test in "$lib"/*-test.sh; do
     name=$(basename "$test")
     case "$name" in
         maestro-test.sh) continue ;;
-        ios-network-config-test.sh | lock-test.sh | wait-test.sh) [ "$(uname -s)" = Darwin ] || continue ;;
+        ios-network-config-test.sh) [ "$(uname -s)" = Darwin ] || continue ;;
     esac
     run "$name" "$test_bash" "$test"
 done

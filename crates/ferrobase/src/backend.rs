@@ -16,7 +16,7 @@ use ferrobase_auth::{
 };
 use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::files::{Files, FilesOp};
-use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, PackageRow, Schema, SystemTimer, WriterPanicked, grants::Grants};
+use ferrobase_data::{Database, Durability, HookTimer, Options, PackageRow, Schema, SystemTimer, WriterPanicked, grants::Grants};
 use ferrobase_js::channels::AppChannels;
 use ferrobase_js::{Bundle, Cron, Jobs, PackageConfig, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{MigrationFile, PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
@@ -37,7 +37,6 @@ use crate::{
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
-    live::CommitCell,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
     offboard::StartedPackages,
@@ -420,6 +419,9 @@ pub(crate) struct Backend {
     pub pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database stops.
     pub jobs: Arc<Jobs>,
+    /// The after runner (ruling 8 of g88): it runs the `after` rows that the commits store. Its drop stops it, before the
+    /// database stops; a run that the drop cuts runs again at the next start.
+    pub after: Arc<Jobs>,
     /// The scheduler of the cron: it enqueues jobs, so it stops before the job runner. `None` for the backend of a seed run:
     /// a cron fire is the time of the system, and a seed run has none.
     pub cron: Option<Arc<Cron>>,
@@ -462,8 +464,6 @@ pub(crate) struct Backend {
     /// The Rust packages that started, as [`Backend::rust_functions`]: the offboard source of the auth service of this
     /// backend reads this table, and the start of the Rust packages fills it.
     pub started_packages: StartedPackages,
-    /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
-    pub commit: Arc<CommitCell>,
     /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
     /// operation of `serve`, and each Rust package publishes through it.
     pub channels: Arc<HubChannels>,
@@ -531,6 +531,7 @@ impl Backend {
             push: self.push.clone(),
             convert: self.convert.clone(),
             jobs: self.jobs.clone(),
+            after: self.after.clone(),
             timer: self.pool.hook_timer(),
         }
     }
@@ -562,7 +563,7 @@ impl Backend {
     ) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
+        let Backend { hub, database, pool, jobs, after, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -607,9 +608,11 @@ impl Backend {
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
         hub.attach_calls(Arc::new(ferrobase_sync::calls::NoCalls));
         // The runner stops first, so that it claims no job; a run that it cuts stays `running`, and the next start
-        // recovers it (spec 11.5 of part 3). The scheduler stops before it: it only enqueues jobs.
+        // recovers it (spec 11.5 of part 3). The scheduler stops before it: it only enqueues jobs. The after runner stops
+        // with it, in the same way.
         drop(cron);
         drop(jobs);
+        drop(after);
         // `shutdown` waits for the writer thread and for each read that runs, and the drop of the pool joins its threads:
         // not on an async worker thread. At the limit the thread goes on, with no one to wait for it.
         let shutdown = ferrobase_log::spawn_blocking(move || {
@@ -781,9 +784,6 @@ pub(crate) struct OpenedBackend {
     /// True when `finish_backend` writes the mark `_meta('dev', 1)` after the migrations: a fresh seed run and each backend
     /// start of `dev` (ruling 17).
     pub(crate) dev_mark: bool,
-    /// The cell whose pool gets each commit (`on_commit`, ruling 16 of plan 4c): the pool of the open, until the swap of an
-    /// operation of `serve` replaces it.
-    pub(crate) commit: Arc<CommitCell>,
     /// The pool source of the job runner and the scheduler: `serve` sets the source of its live generation; with none, they
     /// run on the pool of this backend.
     pub(crate) source: Option<ferrobase_js::JobsPoolSource>,
@@ -879,7 +879,8 @@ fn hub_limits(settings: &Settings) -> Limits {
         max_connections_per_user: sync.max_connections_per_user,
         max_closing_sockets: sync.max_closing_sockets,
         max_calls_in_flight: sync.max_calls_in_flight,
-        call_limit: server_code.call_limit,
+        // `ready.limits.callLimitMs` is the longest time that a call can take: the wall backstop (ruling 16 of g88).
+        call_limit: server_code.call_wall_limit,
         ping_interval: sync.ping_interval,
         idle_timeout: sync.idle_timeout,
         aggregate_interval: sync.aggregate_interval,
@@ -919,16 +920,14 @@ pub(crate) fn open_backend_checking(
         write_key_retention: retention.write_keys,
         generation_checks,
     });
-    // A fresh seed run (ruling 7): one job at a time, and a job starts only when no `after` run is queued or running.
+    // A fresh seed run (ruling 7): one job at a time, and a job starts only when the after runner has no `after` row that
+    // runs or is due.
     let jobs = match seed {
         Some(_) => ferrobase_js::JobSettings { concurrency: 1, wait_for_after: true, ..server_code.jobs() },
         None => server_code.jobs(),
     };
-    // Each commit goes to the hub first, then to the `after` listener of the pool of the cell (the pool of this open, until
-    // the swap of an operation of `serve` replaces it). Neither waits (spec 9.4 of part 3).
-    let commit = CommitCell::new();
-    commit.set(&pool);
-    let (to_hub, after) = (hub.on_commit(), commit.listener());
+    // The commits store the `after` runs of the hooks of this pool (until the swap of an operation of `serve` publishes
+    // the hooks of a new pool): the pool publishes them when the database is attached (ruling 4 of g88).
     // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f of 1c). The database opens before
     // the service, so the cell keeps the changes until `attach`.
     let user_changes = UserChanges::new();
@@ -936,10 +935,7 @@ pub(crate) fn open_backend_checking(
     let mut options = Options {
         packages: Some(Arc::new(packages)),
         on_user_changes: user_changes.callback(),
-        on_commit: Box::new(move |commit: Arc<Commit>| {
-            to_hub(commit.clone());
-            after(commit);
-        }),
+        on_commit: hub.on_commit(),
         // A raise (rows changed with no `_seq`) closes each sync connection, so that each client takes snapshots.
         on_raise: hub.on_raise(),
         // A new audit set changes the read rule of `audit`: each sync connection that reads it closes and takes snapshots.
@@ -990,7 +986,6 @@ pub(crate) fn open_backend_checking(
         user_changes,
         seeded: seed.is_some(),
         dev_mark: seed.is_some(),
-        commit,
         source: None,
     })
 }
@@ -1023,7 +1018,7 @@ pub(crate) fn finish_backend(
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
     let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, keep_mail } = *with;
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source, channels } = opened;
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, source, channels } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
     // review of Task 13).
@@ -1038,6 +1033,10 @@ pub(crate) fn finish_backend(
             mark_dev(&database).map_err(StartFailure::After)?;
         }
         hub.attach(database.clone(), schema_version.clone());
+        // `attach` publishes the set of `after` hooks (g88). No hooked record write can commit between the open and here:
+        // the migrations and their data steps write on the raw connection of the writer, with change capture off (no
+        // hook runs), `mark_dev` writes a meta row, and no client or server code has the database yet (the hub has no
+        // server code, and the pool gets the database only here). So no commit misses its `after` rows.
         pool.attach(database.clone());
         // The audit entries of the JS packages (registry `ferrobase.audit`), before the first write of a client or of server
         // code. The load checked them against this schema, so a refusal here is a bug: the start stops. The stamp is 0, the
@@ -1101,7 +1100,10 @@ pub(crate) fn finish_backend(
                 Arc::new(move || pool.clone())
             }
         };
-        let jobs = Jobs::start_with_source(source.clone(), database.clone(), jobs)
+        // The after runner beside the job runner (ruling 8 of g88): the places, the backlog level and the kind of the pool,
+        // the attempts and the delays of the jobs.
+        let after = jobs.for_after_of(pool.settings());
+        let (jobs, after) = Jobs::start_pair(source.clone(), database.clone(), jobs, after)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         // A seed run starts none: a fire of a schedule is a time of the system, and a snapshot must not hold it.
@@ -1113,10 +1115,10 @@ pub(crate) fn finish_backend(
                     .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?,
             )
         };
-        Ok((schema_version, ledger, seq, jobs, cron, service, files, mail, push))
+        Ok((schema_version, ledger, seq, (jobs, after), cron, service, files, mail, push))
     });
     match started {
-        Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
+        Ok((schema_version, ledger, seq, (jobs, after), cron, auth, files, mail, push)) => {
             let rust_functions = RustFunctions::default();
             // The stop of a Rust package ends the open subscriptions of its channels (plan 2d-2, ruling AF).
             let rust_channels = RustChannels::for_hub(&hub);
@@ -1125,6 +1127,7 @@ pub(crate) fn finish_backend(
                 database,
                 pool,
                 jobs,
+                after,
                 cron,
                 schema_version,
                 ledger,
@@ -1140,7 +1143,6 @@ pub(crate) fn finish_backend(
                 rust_functions,
                 rust_channels,
                 started_packages,
-                commit,
                 channels,
                 calls: Arc::new(ferrobase_sync::calls::NoCalls),
             })

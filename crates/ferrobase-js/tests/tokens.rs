@@ -112,13 +112,7 @@ fn server_of(bundle: ferrobase_js::Bundle, key: Option<Arc<dyn TokenKey>>, setti
     };
     let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(clock.clone()), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -132,6 +126,15 @@ fn server_of(bundle: ferrobase_js::Bundle, key: Option<Arc<dyn TokenKey>>, setti
 }
 
 impl Server {
+    /// Runs the `after` rows of the commits so far until none runs or is due: an after runner on the runtime of the
+    /// server (ruling 8 of g88), which stops at the end of the call.
+    fn settle(&self) {
+        self.runtime.block_on(async {
+            let after = support::after_runner(&self.pool, &self.db);
+            support::settle(&after).await;
+        });
+    }
+
     /// The result of the job `name`, as JSON, with the hang guard as its failure path.
     fn run(&self, name: &str, payload: &Json) -> Json {
         let (pool, name, payload) = (self.pool.clone(), name.to_string(), payload.to_string());
@@ -199,7 +202,12 @@ impl Server {
 
     fn route(&self, request: RouteRequest) -> tokio::task::JoinHandle<RouteResponse> {
         let pool = self.pool.clone();
-        let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits).await })
     }
 
@@ -1156,6 +1164,7 @@ fn the_proof_does_not_cross() {
     let seen = server.body(server.route(server.request("GET", &format!("/redeem-write/{id}/{}", sessions.last_code()))));
     assert_eq!(seen, json!({ "package": "notes", "email": "ann@example.com" }), "the redeeming call sees its proof");
     assert_eq!(server.body(server.route(server.request("GET", "/proof"))), Json::Null, "request 2 sees no proof");
+    server.settle();
     server.pool.wait_for_requests_containing_for_tests("mark:after-proof:", 1);
     let after: Vec<String> = server.pool.requests_for_tests().into_iter().filter(|seen| seen.starts_with("mark:after-proof:")).collect();
     assert_eq!(after, vec!["mark:after-proof:null".to_string()], "an after run sees no proof");
@@ -1178,7 +1187,12 @@ fn the_proof_does_not_cross() {
         client: None,
     };
     let pool = server.pool.clone();
-    let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+    let limits = RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    };
     let answer = server
         .runtime
         .block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits)).await.expect("the call answers") })
@@ -1248,6 +1262,7 @@ fn start_is_refused_in_an_after_run_and_a_job() {
     let sessions = Arc::new(RecordingSessions::default());
     server.pool.attach_sessions(sessions.clone());
     assert_eq!(server.body(server.route(server.request("GET", "/keep"))), "kept");
+    server.settle();
     server.pool.wait_for_requests_containing_for_tests("mark:after:", 1);
     let after: Vec<String> = server.pool.requests_for_tests().into_iter().filter(|seen| seen.starts_with("mark:after:")).collect();
     assert_eq!(after, vec!["mark:after:undefined:unavailable_here".to_string()], "an after run");

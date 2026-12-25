@@ -38,6 +38,7 @@
 ## Review Focus
 
 1. A package with a `.js` file that has Flow types but no `@flow` comment and is not in `react-native`: the build must fail with the file's name, not write a broken bundle.
+   Note: reversed 2026-12-22 by nb-g38. Metro's Babel strips Flow from every file with no pragma, so such a file now builds (when a Flow parse finds Flow types in it). Only a file that is neither JavaScript nor Flow fails with its name; type arguments of a call in such a file are an error with the file's name.
 2. An app with no codegen component, no Reanimated and no uniwind: each transform must do nothing, and the build must pass.
 3. An image that is not a PNG (JPEG, WebP): the asset module must carry its real size, or the build must say that it cannot read the size. A size of 0×0 is a layout defect in the app.
 4. A cancelled build and a failed Hermes step: the output directory of the last good build must stay complete.
@@ -151,7 +152,7 @@ git add -A && git commit -m "build: native target with Metro's resolve rules, th
 - A TypeScript file gets the TypeScript strip (`no_empty_export: true`) before the worklets pass.
 - A file that got the Flow strip gets no worklets pass.
 - Transform order in the hook after this task: Flow strip, or else worklets.
-- Note: reversed by G43 (nb-g43). One strips Flow, then runs the worklets transform (`@vxrn/compiler` `transformWorklets.ts:164-190`), and packages ship raw worklets. A Flow file that is not a codegen spec now gets the Flow strip, then the worklets pass.
+- Note: reversed by G43 (nb-g43). One strips Flow, then runs the worklets transform (`@vxrn/compiler` `transformWorklets.ts:164-190`), and packages ship raw worklets. A Flow file that is not a codegen spec now gets the Flow strip, then the worklets pass. This holds also for a package file that the Flow parse finds (nb-g38).
 
 - [ ] **Step 1: Failing tests.** `native_swc.rs`: `worklet_function_gets_its_workletized_form` (input `function f(){'worklet';return 1}` → output contains `__workletHash` and `__initData`); `worklets_reads_tsx` (a `.tsx` id with a typed worklet); `needs_worklets_is_false_for_a_dependency_other_than_reanimated`. `native.rs`: `app_without_reanimated_builds_with_no_worklets_pass` (the generated app; the bundle has no `__workletHash`; Review Focus 2).
 - [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-build --test native_swc --test native` → the new tests fail to compile.
@@ -174,7 +175,7 @@ git add -A && git commit -m "build: native target with Metro's resolve rules, th
 **Rules:**
 - Codegen is always on. It runs before the Flow strip, on a file that passes One's file test (`is_codegen_spec`).
 - Transform order after this task: codegen, then Flow strip, or else worklets.
-- Note: reversed by G43 (nb-g43). One strips Flow, then runs the worklets transform (`@vxrn/compiler` `transformWorklets.ts:164-190`), and packages ship raw worklets. A Flow file that is not a codegen spec now gets the Flow strip, then the worklets pass; a codegen spec gets codegen, then the Flow strip, and no worklets pass.
+- Note: reversed by G43 (nb-g43). One strips Flow, then runs the worklets transform (`@vxrn/compiler` `transformWorklets.ts:164-190`), and packages ship raw worklets. A Flow file that is not a codegen spec now gets the Flow strip, then the worklets pass; a codegen spec gets codegen, then the Flow strip, and no worklets pass. This holds also for a package file that the Flow parse finds (nb-g38).
 - The tool (Node, a developer tool): for each spec path in `specs.txt` (paths in `example/node_modules`), run `@babel/core` with `babel-plugin-syntax-hermes-parser` (Flow) or `@babel/plugin-syntax-typescript`, and `@react-native/babel-plugin-codegen`; write `<n>.expected.js`; write the package versions to `versions.json`. `specs.txt` holds every file under `example/node_modules/react-native` and the other installed packages that passes the file test (the tool finds them with `--scan` and writes the list). The Babel packages are `devDependencies` of `example` only if they are not already installed; state in the commit which were added.
 - The test: for each spec, `reprint(codegen(spec))` equals `reprint(expected)` after the two normalisations of spike Q1 (the crate's `.colorAttribute ?? { process: … }` → `.colorAttribute`; `readonly ` removed). Any other difference fails. The test asserts that `specs.txt` has at least 16 lines and that each spec file exists.
 
@@ -463,3 +464,11 @@ These tasks need the iOS simulator and the Android emulator of `spike/answers2/V
 ## Note: G47
 
 G47 (nb-g47): main fields are now Metro's `react-native`, `browser`, `main`; a tsconfig alias to a package directory resolves through `exports`, because the main fields gave a second copy of a dual package.
+
+## Note: NB-1
+
+NB-1 (nb-nb1): the conditions are now `["react-native"]`; Rolldown adds `import` or `require` by the kind of import, so an `import` no longer has `require` on, as Metro. The web conditions do not change (another lane owns them). A condition miss is still an error: Metro's fall back to the main fields is NB-5.
+
+## Note: NB-5
+
+NB-5 (nb-nb5): on native, an `exports` miss of a bare import falls back to the main fields with the warning `exports_fallback`, as Metro (`native/exports_fallback.rs`).

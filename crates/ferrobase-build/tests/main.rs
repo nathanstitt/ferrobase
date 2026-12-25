@@ -40,6 +40,7 @@ mod native_swc;
 mod ota_update;
 mod output;
 mod packages_module;
+mod precheck_corpus;
 mod proof;
 mod react_compiler;
 mod react_compiler_cache;
@@ -58,6 +59,8 @@ mod uniwind_native;
 mod updates_only;
 mod web_worklets;
 
+#[path = "support/flow_package.rs"]
+mod flow_package;
 #[path = "support/generate_app.rs"]
 mod generate_app;
 #[path = "support/hermes_vm.rs"]

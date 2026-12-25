@@ -4,8 +4,14 @@ use std::path::Path;
 /// A web app with no real dependency: a stand-in `one` package gives the two names that the entry imports.
 fn tiny_web_app(index: &str) -> tempfile::TempDir {
     let dir = ferrobase_testlog::private_tempdir();
+    write_tiny_web_app(dir.path(), index);
+    dir
+}
+
+/// The files of [`tiny_web_app`] in the directory `dir`.
+fn write_tiny_web_app(dir: &Path, index: &str) {
     let write = |relative: &str, text: &str| {
-        let file = dir.path().join(relative);
+        let file = dir.join(relative);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     };
@@ -18,7 +24,6 @@ fn tiny_web_app(index: &str) -> tempfile::TempDir {
     write("node_modules/thirdparty/other.js", "export const here = 1\n");
     write("lib/names.ts", "export const known = 1\n");
     write("app/index.tsx", index);
-    dir
 }
 
 #[tokio::test]
@@ -50,6 +55,31 @@ async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_n
         );
         assert!(error.contains("index.tsx") && error.contains(needle), "{error}");
     }
+}
+
+/// Plan nb-nb5 (R1): the web build has no `exports` fallback. The package of the native fallback test
+/// (`native::an_exports_miss_falls_back_to_the_main_fields_on_native`, `fx-fb-root`), whose `exports` give no file
+/// for the web conditions, stops the web build with the import's file and name; its main fields are not used.
+#[tokio::test]
+async fn an_exports_miss_fails_the_web_build() {
+    let app = tiny_web_app("import { m } from 'fx-fb-root'\nexport default function Page() { return m }\n");
+    write_file(
+        app.path(),
+        "node_modules/fx-fb-root/package.json",
+        "{\"name\": \"fx-fb-root\", \"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}}",
+    );
+    for (file, suffix) in [("main.js", "MAIN"), ("rn.js", "RN"), ("exp.js", "EXP")] {
+        write_file(app.path(), &format!("node_modules/fx-fb-root/{file}"), &format!("export const m = 'MARKER_FXFBROOT_{suffix}'\n"));
+    }
+    let out = ferrobase_testlog::private_tempdir();
+    let result =
+        ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await;
+    let error = match result {
+        Ok(output) => panic!("the web build passed: {:?}", output.warnings),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("index.tsx") && error.contains("fx-fb-root"), "{error}");
+    assert!(!out.path().join("index.html").exists(), "the web build wrote its output");
 }
 
 // The web guard (spec 5.1): a web module must not import a file under the canonical `<app>/packages/<name>/server/` or `ferrobase:server`.
@@ -320,4 +350,88 @@ async fn safe_area_listed_keeps_its_copy_on_the_web() {
     let js = safe_area_web_js("{\"name\":\"tiny\",\"devDependencies\":{\"react-native-safe-area-context\":\"5.11.1\"}}").await;
     assert!(js.contains("MARKER_NPM_SAFE_AREA"), "the npm copy is in the bundle");
     assert!(!js.contains("MARKER_ONE_SAFE_AREA"), "One's copy is not in the bundle");
+}
+
+/// The tiny web app with the package `name` (entry `index.js` = `index`, and `t.js` = `export type T = string`), and a
+/// route that imports `names` from it.
+fn web_app_with_package(name: &str, index: &str, names: &str) -> tempfile::TempDir {
+    let route = format!("import {{ {names} }} from '{name}'\nexport default function Page() {{ return String([{names}]) }}\n");
+    let app = tiny_web_app(&route);
+    write_file(app.path(), &format!("node_modules/{name}/package.json"), &format!("{{\"name\": \"{name}\", \"main\": \"index.js\"}}"));
+    write_file(app.path(), &format!("node_modules/{name}/index.js"), index);
+    write_file(app.path(), &format!("node_modules/{name}/t.js"), "export type T = string\n");
+    app
+}
+
+/// Expo's web build runs the same Babel preset as Metro, which strips Flow types from every file of `node_modules`
+/// with or without a `@flow` comment, so the web build does too (`react-native-blob-util` 0.25.1 ships Flow with no
+/// comment).
+#[tokio::test]
+async fn a_flow_package_without_a_flow_comment_builds_on_the_web() {
+    let app = web_app_with_package("typed", crate::flow_package::TYPED_INDEX, "addCode, MARKER_TYPED");
+    let out = ferrobase_testlog::private_tempdir();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+    let js = js_text(out.path());
+    assert!(js.contains("MARKER_TYPED"), "{js}");
+    assert!(!js.contains("code: string"), "{js}");
+}
+
+/// Expo's web build runs Metro's Babel preset, which removes a class field with no value in every file: the web build
+/// matches it for a plain script of `node_modules`, so the value that the parent sets survives. App source keeps it.
+#[tokio::test]
+async fn a_field_with_no_value_in_a_package_script_is_removed_on_the_web() {
+    let index = "class B { constructor() { this['marker' + 'Field'] = 1 } }\nexport class A extends B { markerField; }\n";
+    let app = web_app_with_package("fields", index, "A");
+    write_file(app.path(), "app/local.js", "export class L { appField; }\n");
+    write_file(
+        app.path(),
+        "app/index.tsx",
+        "import { A } from 'fields'\nimport { L } from './local'\nexport default function Page() { return String([A, L]) }\n",
+    );
+    let out = ferrobase_testlog::private_tempdir();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+    let js = js_text(out.path());
+    let has_field = |name: &str| js.lines().any(|line| line.trim() == format!("{name};"));
+    assert!(js.contains("this[\"markerField\"] = 1") || js.contains("this['markerField'] = 1"), "{js}");
+    assert!(!has_field("markerField"), "{js}");
+    assert!(has_field("appField"), "{js}");
+}
+
+/// The rules of `node_modules` scripts (the Flow parse, the class-field rule) read the path inside the app: an app in a
+/// folder below one named `node_modules` keeps the standard behavior for its own source. A field with no value stays,
+/// and a `.js` file with Flow types and no `@flow` comment fails with Rolldown's error.
+#[tokio::test]
+async fn an_app_below_a_folder_named_node_modules_keeps_the_rules_of_app_source() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = work.path().join("node_modules/proj");
+    write_tiny_web_app(&app, "import { L } from '../lib/local'\nexport default function Page() { return String(L) }\n");
+    write_file(&app, "lib/local.js", "export class L { appField; }\n");
+    let out = work.path().join("out");
+    let options = ferrobase_build::BuildOptions { minify: false, ..Default::default() };
+    ferrobase_build::build_web(&app, &out, &options).await.unwrap();
+    let js = js_text(&out);
+    assert!(js.lines().any(|line| line.trim() == "appField;"), "{js}");
+    write_file(&app, "lib/local.js", "export const L: number = 1\n");
+    let error = ferrobase_build::build_web(&app, &work.path().join("out2"), &options).await.unwrap_err();
+    assert_eq!(error.code(), "web_build_failed", "{error}");
+    assert!(error.to_string().contains("lib/local.js"), "{error}");
+}
+
+/// A Flow package with no `@flow` comment and type arguments of a call fails on the web, as on native (Metro's Babel
+/// reads them as comparisons or refuses the file), with the web step's error and the file's name.
+#[tokio::test]
+async fn a_flow_package_with_type_arguments_fails_on_the_web() {
+    let index = "export const n: number = 1\nexport const m = new Map<string, number>()\n";
+    let app = web_app_with_package("typed-args", index, "n, m");
+    let out = ferrobase_testlog::private_tempdir();
+    let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "web_transform", "{error}");
+    let ferrobase_build::BuildError::WebTransform { step, file, .. } = &error else { panic!("{error:?}") };
+    assert_eq!((*step, file.as_str()), ("flow-strip", "node_modules/typed-args/index.js"), "{error}");
 }

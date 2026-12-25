@@ -266,7 +266,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "test-build")
+    support::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "test-build")
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
