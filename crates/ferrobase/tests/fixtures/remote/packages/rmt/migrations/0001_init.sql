@@ -11,6 +11,7 @@ CREATE TABLE "rmt_boards" (
 CREATE INDEX "ix_rmt_boards:_seq" ON "rmt_boards" ("_seq");
 CREATE TABLE "rmt_drops" (
     "id" TEXT PRIMARY KEY NOT NULL,
+    "data" TEXT CONSTRAINT "ck_rmt_drops_data" CHECK (json_valid("data") AND octet_length("data") <= 16),
     "note" TEXT CONSTRAINT "ck_rmt_drops_note" CHECK (octet_length("note") <= 10),
     "owner" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
     "title" TEXT NOT NULL,

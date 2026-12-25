@@ -384,3 +384,62 @@ jobs.define('writes', async () => {{
     let refused = json!(["invalid_row", "body"]);
     assert_eq!(server.ran("writes"), Ok(json!([[refused, refused, refused, refused, refused], ["0123456789"]])));
 }
+
+/// Notes whose `data` holds at most 10 bytes of JSON text.
+fn limited_json_schema() -> Schema {
+    const LIMITED: &str = r#"{
+        "formatVersion": 6,
+        "collections": {
+            "notes": {
+                "fields": {
+                    "title": { "type": "text", "required": true },
+                    "data": { "type": "json", "required": false, "maxBytes": 10 }
+                },
+                "indexes": [],
+                "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+            }
+        }
+    }"#;
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), LIMITED).unwrap()
+}
+
+/// A db write and a batch of server code with a `json` value above `maxBytes` are `invalid_row` with the field, and
+/// the `before` hook runs for none of them.
+#[test]
+fn a_json_value_of_server_code_above_max_bytes_runs_no_hook() {
+    let source = format!(
+        "import {{ hooks, jobs, db, log }} from 'ferrobase:server'
+const ID = '{id}'
+const LONG = ['1234567']
+hooks.before('notes/notes', 'create', async ({{ record }}) => {{ log.info('ran', `json ${{record.title}}`) }})
+hooks.before('notes/notes', 'update', async ({{ record }}) => {{ log.info('ran', `json ${{record.title}}`) }})
+hooks.guard('notes/notes', 'create', ({{ values }}) => {{ log.info('ran', `json guard ${{values.title}}`) }})
+const refused = async (write) => {{
+    try {{ await write() }} catch (e) {{ return [e.code, e.field] }}
+    return 'no error'
+}}
+jobs.define('writes', async () => {{
+    await db.create('notes/notes', {{ id: ID, title: 'kept', data: ['123456'] }})
+    const codes = [
+        await refused(() => db.create('notes/notes', {{ title: 'long', data: LONG }})),
+        await refused(() => db.update('notes/notes', ID, {{ data: LONG }})),
+        await refused(() => db.batch([{{ create: 'notes/notes', record: {{ title: 'long', data: LONG }} }}])),
+        await refused(() => db.batch([{{ update: 'notes/notes', id: ID, set: {{ data: LONG }} }}])),
+        // A write as a user runs the guard in the transaction.
+        await refused(() => db.as({{ id: '{user}', role: 'member' }}).create('notes/notes', {{ title: 'long', data: LONG }})),
+    ]
+    return [codes, (await db.find('notes/notes')).map((r) => r.data)]
+}})
+",
+        id = test_id("n1"),
+        user = test_id("u1"),
+    );
+    let server = server_of(limited_json_schema, support::CALL_MEMORY, &source);
+    let refused = json!(["invalid_row", "data"]);
+    assert_eq!(server.ran("writes"), Ok(json!([[refused, refused, refused, refused, refused], [["123456"]]])));
+    let ran = |title: &str| {
+        events::with_field("context", "ran").iter().filter(|event| event.fields.get("message").is_some_and(|text| text == title)).count()
+    };
+    // Only the first create of `kept` ran the hook: no update and no create of a refused value.
+    assert_eq!((ran("json kept"), ran("json long"), ran("json guard long")), (1, 0, 0));
+}

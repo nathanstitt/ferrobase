@@ -103,7 +103,8 @@ pub fn write_batch(
         // read, gets `None` from `stored_rows`.
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        if let Err(refusal) = code.guard(held.as_mut(), user, &origin, &ops, &old) {
+        // A value above its `maxBytes` is refused here, before a guard gets a copy of it.
+        if let Err(refusal) = database.check_max_bytes(&ops).and_then(|()| code.guard(held.as_mut(), user, &origin, &ops, &old)) {
             drop(session);
             return refused(database, (user, key), &ops, refusal);
         }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer};
 use crate::{
     audit::{AUDIT_COLLECTION, AuditSet, is_audit},
     authority::Authority,
+    connection::MAX_STORED_VALUE_BYTES,
     database::normalize_value,
     expand::{ExpandError, ExpandPlan},
     expr::{Columns, Expr, ExprError, Sql},
@@ -27,7 +28,7 @@ use crate::{
 /// `{"_session": "mfa"}`, `{"_session": "kind"}`, `{"_session": "package"}` and `{"_session": "reason"}` of a rule (1c
 /// spec section 22a; the last two from the package-sessions plan). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
-/// `thumbs` (part 1e-2); a `text` field can also have `maxBytes`.
+/// `thumbs` (part 1e-2); a `text` or `json` field can also have `maxBytes`.
 pub const FORMAT_VERSION: u64 = 6;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
@@ -289,7 +290,8 @@ pub struct Field {
     pub read: Option<Expr>,
     /// Who may change the field's value: a condition on the user and the row. `None`: every user who may write the row.
     pub write: Option<Expr>,
-    /// The most UTF-8 bytes of a text value; `None`: no limit. Only a text field has one.
+    /// The most bytes of a value as the store holds it: the UTF-8 text of a text field, the JSON text of a json field;
+    /// `None`: no limit. Only a text and a json field have one.
     pub max_bytes: Option<u64>,
 }
 
@@ -893,15 +895,30 @@ const FILE_DEFAULT: &str = "a file field cannot have a default";
 /// holds exactly.
 pub(crate) const MAX_SAFE_INTEGER_BYTES: u64 = 9_007_199_254_740_991;
 
-/// The `maxBytes` of a file or text field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
-fn field_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
-    let refused = || format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}");
+/// The largest `maxBytes` of a text or json field: no value of a row is larger than [`MAX_STORED_VALUE_BYTES`].
+const MAX_VALUE_FIELD_BYTES: u64 = MAX_STORED_VALUE_BYTES as u64;
+
+/// The `maxBytes` of a file field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
+fn file_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
+    max_bytes_up_to(json, MAX_SAFE_INTEGER_BYTES)
+        .ok_or_else(|| format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}"))
+}
+
+/// The `maxBytes` of a text or json field: null or an integer from 1 to the store limit of a row.
+fn value_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
+    max_bytes_up_to(json, MAX_VALUE_FIELD_BYTES).ok_or_else(value_max_bytes_refusal)
+}
+
+fn value_max_bytes_refusal() -> String {
+    format!("\"maxBytes\" must be null or an integer from 1 to {MAX_VALUE_FIELD_BYTES}, the most bytes that a row of the store holds")
+}
+
+/// `Some(None)` for null, `Some(Some(bytes))` for an integer from 1 to `most`, `None` for any other value.
+fn max_bytes_up_to(json: serde_json::Value, most: u64) -> Option<Option<u64>> {
     match json {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::Number(number) => {
-            number.as_u64().filter(|bytes| (1..=MAX_SAFE_INTEGER_BYTES).contains(bytes)).map(Some).ok_or_else(refused)
-        }
-        _ => Err(refused()),
+        serde_json::Value::Null => Some(None),
+        serde_json::Value::Number(number) => number.as_u64().filter(|bytes| (1..=most).contains(bytes)).map(Some),
+        _ => None,
     }
 }
 
@@ -1102,8 +1119,8 @@ fn compile_field(
         if public.is_some() {
             return Err(only("public", "file"));
         }
-        if max_bytes.is_some() && field_type != "text" {
-            return Err(only("maxBytes", "text or file"));
+        if max_bytes.is_some() && field_type != "text" && field_type != "json" {
+            return Err(only("maxBytes", "text, json or file"));
         }
         if types.is_some() {
             return Err(only("types", "file"));
@@ -1113,8 +1130,8 @@ fn compile_field(
         }
     }
     // A file field takes its own `maxBytes` into its options below.
-    let text_max_bytes = match &max_bytes {
-        Some(json) if field_type == "text" => field_max_bytes(json.clone())?,
+    let value_limit = match &max_bytes {
+        Some(json) if field_type == "text" || field_type == "json" => value_max_bytes(json.clone())?,
         _ => None,
     };
     let field_type = match field_type.as_str() {
@@ -1126,7 +1143,7 @@ fn compile_field(
         "json" => FieldType::Json,
         "file" => FieldType::File(FileOptions {
             public: public.ok_or("a field of type file needs \"public\"")?,
-            max_bytes: field_max_bytes(max_bytes.ok_or("a field of type file needs \"maxBytes\"")?)?,
+            max_bytes: file_max_bytes(max_bytes.ok_or("a field of type file needs \"maxBytes\"")?)?,
             types: types.ok_or("a field of type file needs \"types\"")?,
             thumbs: thumbs.ok_or("a field of type file needs \"thumbs\"")?,
         }),
@@ -1153,7 +1170,7 @@ fn compile_field(
         other => return Err(format!("unknown type \"{other}\"")),
     };
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
-    Ok(Field { field_type, required, default, read, write, max_bytes: text_max_bytes })
+    Ok(Field { field_type, required, default, read, write, max_bytes: value_limit })
 }
 
 /// Refuses an `offboard` value other than `reassign`, and the option on a field that is not a relation to the core
@@ -1179,11 +1196,11 @@ fn id_field() -> Field {
 fn field_problem(field: &Field) -> Option<String> {
     // The compiler makes neither case; a field that code builds fails closed here.
     if let Some(max_bytes) = field.max_bytes {
-        if !matches!(field.field_type, FieldType::Text) {
-            return Some("\"maxBytes\" is only for a field of type text; the limit of a file is in its options".into());
+        if !matches!(field.field_type, FieldType::Text | FieldType::Json) {
+            return Some("\"maxBytes\" is only for a field of type text or json; the limit of a file is in its options".into());
         }
-        if max_bytes == 0 {
-            return Some(format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}"));
+        if !(1..=MAX_VALUE_FIELD_BYTES).contains(&max_bytes) {
+            return Some(value_max_bytes_refusal());
         }
     }
     if let FieldType::Enum(values) = &field.field_type {

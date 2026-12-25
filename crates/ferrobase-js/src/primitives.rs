@@ -2474,7 +2474,8 @@ fn with_session(
         let stored = database.stored_rows(user, &ids).map_err(|cause| DbError::from(&cause))?;
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        if let Err(refusal) = pool.guard_until(lease, user, &origin, &ops, &old, ends) {
+        // A value above its `maxBytes` is refused here, before a guard gets a copy of it.
+        if let Err(refusal) = database.check_max_bytes(&ops).and_then(|()| pool.guard_until(lease, user, &origin, &ops, &old, ends)) {
             // A decided refusal of a guard is the answer of the key (as for a client key, spec 8.4).
             let answer = match &key {
                 Some(key) => database.store_job_refusal(key, authority, &ops, &refusal).err().unwrap_or(refusal),

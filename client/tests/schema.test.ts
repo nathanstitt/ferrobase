@@ -315,13 +315,21 @@ describe('compiled schema', () => {
         expect(Object.keys(compiled.collections.notes?.fields.long ?? {})).toEqual(['type', 'required'])
     })
 
-    it('refuses a maxBytes of a text field that is not an integer from 1 to 2^53 - 1', () => {
-        for (const maxBytes of [0, 1.5, -1, Number.MAX_SAFE_INTEGER + 1, Number.NaN, '10' as never, null as never]) {
-            const build = () => defineSchema({ notes: collection({ fields: { body: text({ maxBytes }) } }) })
-            expect(build, String(maxBytes)).toThrow(/^collection "notes", field "body": maxBytes must be an integer from 1 to 9007199254740991$/)
+    it('compiles maxBytes of a json field, and no key with no value', () => {
+        const { compiled } = defineSchema({ notes: collection({ fields: { short: json({ maxBytes: 10 }), long: json() } }) })
+        expect(compiled.collections.notes?.fields.short).toEqual({ type: 'json', required: false, maxBytes: 10 })
+        expect(Object.keys(compiled.collections.notes?.fields.long ?? {})).toEqual(['type', 'required'])
+    })
+
+    it.each([
+        ['text', (maxBytes: number) => text({ maxBytes })],
+        ['json', (maxBytes: number) => json({ maxBytes })],
+    ])('refuses a maxBytes of a %s field that is not an integer from 1 to 16 MiB', (_kind, field) => {
+        const build = (maxBytes: number) => () => defineSchema({ notes: collection({ fields: { body: field(maxBytes) } }) })
+        for (const maxBytes of [0, 1.5, -1, 16_777_217, Number.MAX_SAFE_INTEGER, Number.NaN, '10' as never, null as never]) {
+            expect(build(maxBytes), String(maxBytes)).toThrow(/^collection "notes", field "body": maxBytes must be an integer from 1 to 16777216$/)
         }
-        const largest = () => defineSchema({ notes: collection({ fields: { body: text({ maxBytes: Number.MAX_SAFE_INTEGER }) } }) })
-        expect(largest).not.toThrow()
+        expect(build(16_777_216)).not.toThrow()
     })
 
     it('turns unique: true on a field into an index, after the declared indexes, in field order', () => {

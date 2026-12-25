@@ -147,3 +147,22 @@ fn a_text_above_max_bytes_is_422_invalid_row() {
     let (status, _, body) = insert("c-key-long-text-03", "d2", "0123456789");
     assert_eq!(status, 200, "{body}");
 }
+
+/// The HTTP data API gives 422 `invalid_row` for a json value above the `maxBytes` of its field (`data` of `drops`:
+/// 16 bytes of JSON text). Twin: a value of 16 bytes passes.
+#[test]
+fn a_json_value_above_max_bytes_is_422_invalid_row() {
+    let app = RemoteApp::start();
+    let token = app.scoped_token("ann", &["read", "write"]);
+    let insert = |key: &str, row_name: &str, data: Value| {
+        let row = serde_json::json!({"id": test_id(row_name), "title": "t", "owner": RemoteApp::user_id("ann"), "data": data});
+        let ops = serde_json::json!({"ops": [{"op": "insert", "collection": "rmt/drops", "row": row}]});
+        write_request_with_id(app.url(), &token, Some(key), &ops)
+    };
+    let (status, _, body) = insert("c-key-long-json-01", "d1", serde_json::json!({"a": "123456789"}));
+    assert_eq!((status, body["error"]["code"].as_str()), (422, Some("invalid_row")), "{body}");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("\"data\"") && message.contains("is 17 bytes of JSON text; the most is 16"), "{body}");
+    let (status, _, body) = insert("c-key-long-json-02", "d2", serde_json::json!({"a": "12345678"}));
+    assert_eq!(status, 200, "{body}");
+}

@@ -91,6 +91,21 @@ fn a_text_column_with_max_bytes_checks_its_bytes() {
 }
 
 #[test]
+fn a_json_column_with_max_bytes_checks_its_bytes_and_stays_json() {
+    let field = Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, max_bytes: Some(10) };
+    let definition = column_definition("demo_notes", "data", &field).expect("definition");
+    assert_eq!(definition, r#""data" TEXT CONSTRAINT "ck_demo_notes_data" CHECK (json_valid("data") AND octet_length("data") <= 10)"#);
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
+    conn.execute_batch(&format!("CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, {definition}) STRICT;")).expect("create");
+    let insert = |id: &str, value: Option<&str>| conn.execute("INSERT INTO t (id, data) VALUES (?1, ?2)", (id, value));
+    insert("bytes", Some(r#"["éééé"]"#)).expect_err("8 characters, 12 bytes");
+    insert("at", Some(r#"["éé"]"#)).expect("8 bytes");
+    insert("null", None).expect("null");
+    insert("long", Some(r#"["123456x"]"#)).expect_err("11 bytes");
+    insert("text", Some("{")).expect_err("not json");
+}
+
+#[test]
 fn an_int_and_a_date_column_check_their_range_and_a_nullable_one_takes_null() {
     for (field_type, max, check) in [
         (FieldType::Int, MAX_INT, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -9007199254740991 AND 9007199254740991)"#),

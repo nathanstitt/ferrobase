@@ -47,7 +47,7 @@ use crate::{
     packages::PackageAccess,
     raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, TriggerMap, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
-    scalar::{Row, Scalar, User, Value, text_bytes, value_problem},
+    scalar::{Row, Scalar, User, Value, limit_problem, text_bytes, type_problem, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
     seed::SeedSource,
     server_read::{ByteStop, RowsWithin},
@@ -1812,28 +1812,44 @@ fn may_name<'a>(spec: &'a Collection, authority: &'a Authority, sent: &'a BTreeS
 }
 
 /// Each key must be a field with a value that fits it. With `complete`, every field must be present.
-/// The values must be normalized first. `may_name` is that of `check_row_size`.
+/// The values must be normalized first. The `max_bytes` of a field binds only a field that `written` names (an update
+/// is not refused for a stored value of a field that it does not write). `may_name` is that of `check_row_size`.
 fn check_types(
     name: &CollectionName,
     spec: &Collection,
     row: &Row,
     complete: bool,
+    written: &dyn Fn(&str) -> bool,
     may_name: &dyn Fn(&str) -> bool,
 ) -> Result<(), WriteError> {
-    let invalid =
-        |field: &str, message: String| WriteError::InvalidRow { collection: name.clone(), message, field: Some(field.to_string()) };
     for (field, value) in row {
         let Some(spec_field) = spec.fields.get(field) else {
-            return Err(invalid(field, format!("field \"{field}\" does not exist")));
+            return Err(invalid_field(name, field, format!("field \"{field}\" does not exist")));
         };
-        if let Some(problem) = value_problem(spec_field, value) {
-            return Err(invalid(field, format!("field \"{field}\" {problem}")));
+        let problem = if written(field) { value_problem(spec_field, value) } else { type_problem(spec_field, value) };
+        if let Some(problem) = problem {
+            return Err(invalid_field(name, field, format!("field \"{field}\" {problem}")));
         }
     }
     if complete && let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
-        return Err(invalid(field, format!("field \"{field}\" is missing")));
+        return Err(invalid_field(name, field, format!("field \"{field}\" is missing")));
     }
     check_row_size(name, row, may_name)
+}
+
+fn invalid_field(name: &CollectionName, field: &str, message: String) -> WriteError {
+    WriteError::InvalidRow { collection: name.clone(), message, field: Some(field.to_string()) }
+}
+
+/// Refuses a value that a write sends (the row of an insert, the `set` of an update) above the `maxBytes` of its
+/// field. It runs before a hook gets a copy of the values. An unknown field passes here: `check_types` refuses it.
+fn check_max_bytes(name: &CollectionName, spec: &Collection, sent: &Row) -> Result<(), WriteError> {
+    for (field, value) in sent {
+        if let Some(problem) = spec.fields.get(field).and_then(|spec_field| limit_problem(spec_field, value)) {
+            return Err(invalid_field(name, field, format!("field \"{field}\" {problem}")));
+        }
+    }
+    Ok(())
 }
 
 /// The bytes that SQLite's record of a row needs beside the fields: `_version`, `_seq` and the sizes of the record.
@@ -2678,7 +2694,8 @@ fn changed_id(collection: CollectionName) -> WriteError {
 }
 
 /// Applies one op of the batch, for `authority`. The rule steps are the three `authorize_*` functions
-/// (`crate::authority`); the validation steps run for each authority. With a session, the guards (only with
+/// (`crate::authority`); the validation steps run for each authority. A sent value above the `maxBytes` of its field is
+/// refused first, before a guard or a `before` hook gets the op. With a session, the guards (only with
 /// `place.guards_in_tx` and a user) run before the rules, and the `before` hooks run after the rules and the first
 /// type check, before the second `normalize`; for a delete, after the rule and
 /// before the statement. The values that a hook gives back pass the type check, the id check and the relation
@@ -2709,13 +2726,14 @@ pub(crate) fn apply(
             let spec = unknown(w.schema, &collection)?;
             // Every field of `row` here is one that the write sent.
             check_row_size(&collection, &row, &|_| true)?;
+            check_max_bytes(&collection, spec, &row)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
                 run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
             }
             let (sent, row) = prepare_insert(spec, row);
             // The rules see the new row after defaults and normalization, before the hook and before it is stored.
             authorize_insert(w.conn, w.schema, &collection, spec, authority, &sent, &row)?;
-            check_types(&collection, spec, &row, true, &may_name(spec, authority, &sent, &row))?;
+            check_types(&collection, spec, &row, true, &|_| true, &may_name(spec, authority, &sent, &row))?;
             check_new_id(&collection, &row)?;
             let id = id_text(&row);
             let mut row = match session.as_deref_mut() {
@@ -2725,7 +2743,7 @@ pub(crate) fn apply(
                 None => row,
             };
             normalize(spec, &mut row);
-            check_types(&collection, spec, &row, true, &may_name(spec, authority, &sent, &row))?;
+            check_types(&collection, spec, &row, true, &|_| true, &may_name(spec, authority, &sent, &row))?;
             // The create rule ran on the row with this id.
             if id_text(&row) != id {
                 return Err(changed_id(collection));
@@ -2744,6 +2762,7 @@ pub(crate) fn apply(
         Op::Update { collection, id, set } => {
             let spec = unknown(w.schema, &collection)?;
             check_row_size(&collection, &set, &|_| true)?;
+            check_max_bytes(&collection, spec, &set)?;
             let sent: BTreeSet<String> = set.keys().cloned().collect();
             // A row that the user cannot read is no row, for the guards and for the answer (`visible_to`).
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
@@ -2756,7 +2775,7 @@ pub(crate) fn apply(
             // The rules run before the hook, on the stored row and on the merged row; the table still holds
             // the old version of this row. Then the type check of `set`.
             authorize_update(w.conn, w.schema, &collection, spec, authority, &id, &old, &set, &new)?;
-            check_types(&collection, spec, &set, false, &may_name(spec, authority, &sent, &old))?;
+            check_types(&collection, spec, &set, false, &|_| true, &may_name(spec, authority, &sent, &old))?;
             let mut new = match session.as_deref_mut() {
                 Some(session) => {
                     run_before_hooks(w, session, (place, hook_authority), &mut time, &collection, Operation::Update, new, Some(&old))?
@@ -2764,8 +2783,10 @@ pub(crate) fn apply(
                 None => new,
             };
             normalize(spec, &mut new);
+            // The update writes what the writer sent and what a hook changed (`update_row` assigns the changed fields).
+            let written = |field: &str| sent.contains(field) || old.get(field) != new.get(field);
             // What the writer may read is what the stored row shows it, not the row that is refused.
-            check_types(&collection, spec, &new, true, &may_name(spec, authority, &sent, &old))?;
+            check_types(&collection, spec, &new, true, &written, &may_name(spec, authority, &sent, &old))?;
             if id_text(&new) != id {
                 return Err(changed_id(collection));
             }
@@ -10688,6 +10709,27 @@ impl Database {
     #[must_use]
     pub fn schema(&self) -> Arc<Schema> {
         self.served.snapshot().0
+    }
+
+    /// Refuses a value of `ops` above the `maxBytes` of its field, as the write does. A caller that runs the guards of
+    /// a client batch before the write calls it first, so that no guard gets a copy of such a value.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_row` with the field. An unknown collection passes: the write refuses it.
+    pub fn check_max_bytes(&self, ops: &[Op]) -> Result<(), WriteError> {
+        let schema = self.schema();
+        for op in ops {
+            let (collection, sent) = match op {
+                Op::Insert { collection, row } => (collection, row),
+                Op::Update { collection, set, .. } => (collection, set),
+                Op::Delete { .. } => continue,
+            };
+            if let Some(spec) = schema.collections.get(collection) {
+                check_max_bytes(collection, spec, sent)?;
+            }
+        }
+        Ok(())
     }
 
     /// The record layer of the packages now (`Options::packages`, or the access of the last operation).

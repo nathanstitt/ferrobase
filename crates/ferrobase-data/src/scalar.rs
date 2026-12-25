@@ -83,14 +83,31 @@ fn type_name(field_type: &FieldType) -> String {
 /// normalized for its field first (the write path's `normalize_value`). The one rule for a row value
 /// (of an insert, an update or a hook) and for a default: the int and date ranges, the enum values,
 /// the depth and the numbers of a json value, and text without a NUL character (SQL text functions stop at a NUL, and
-/// no SQL literal can hold one). A text also stays within the `max_bytes` of its field.
+/// no SQL literal can hold one). The value also stays within the `max_bytes` of its field ([`limit_problem`]).
 pub(crate) fn value_problem(field: &Field, value: &Value) -> Option<String> {
-    if let (FieldType::Text, Some(max), Value::Text(text)) = (&field.field_type, field.max_bytes, value) {
-        let bytes = text.len();
-        if u64::try_from(bytes).map_or(true, |bytes| bytes > max) {
-            return Some(format!("is {bytes} bytes of text; the most is {max}"));
-        }
-    }
+    limit_problem(field, value).or_else(|| type_problem(field, value))
+}
+
+/// Why a value is above the `max_bytes` of its field, or `None`. It counts what the store gets: the UTF-8 bytes of a
+/// text, and the bytes of the JSON text of a `json` value (a stored value: its stored text). A value of a `json` field
+/// that is not normalized yet counts as its normalized form: the write path calls this before the first guard.
+pub(crate) fn limit_problem(field: &Field, value: &Value) -> Option<String> {
+    let max = field.max_bytes?;
+    let (bytes, what) = match (&field.field_type, value) {
+        (_, Value::Null) | (FieldType::Json, Value::Json(serde_json::Value::Null)) => return None,
+        (FieldType::Json, Value::Text(text)) => (json_bytes(text), "JSON text"),
+        (FieldType::Json, Value::Bool(flag)) => (json_bytes(flag), "JSON text"),
+        (FieldType::Json, Value::Int(int)) => (json_bytes(int), "JSON text"),
+        (FieldType::Json, Value::Real(real)) => (json_bytes(real), "JSON text"),
+        (_, Value::Text(text)) => (text.len(), "text"),
+        (_, Value::Json(_) | Value::StoredJson(_)) => (text_bytes(value), "JSON text"),
+        _ => return None,
+    };
+    u64::try_from(bytes).map_or(true, |bytes| bytes > max).then(|| format!("is {bytes} bytes of {what}; the most is {max}"))
+}
+
+/// [`value_problem`] with no look at the `max_bytes` of the field: for a field that a write does not write.
+pub(crate) fn type_problem(field: &Field, value: &Value) -> Option<String> {
     let fits = match (&field.field_type, value) {
         (_, Value::Null) => return (!field.nullable()).then(|| "cannot be null".into()),
         (FieldType::Int, Value::Int(int)) => (-MAX_INT..=MAX_INT).contains(int),
@@ -562,6 +579,16 @@ impl rusqlite::ToSql for Value {
 /// The bytes of a value as a text column stores it; 0 for a value that is no text. A `json` value that cannot be
 /// written is as large as can be, so that a size check refuses it.
 pub(crate) fn text_bytes(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.len(),
+        Value::Json(json) => json_bytes(json),
+        Value::StoredJson(stored) => stored.text().len(),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Real(_) => 0,
+    }
+}
+
+/// The bytes of the JSON text of `value`, with no copy of it; `usize::MAX` when it cannot be written.
+fn json_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -573,15 +600,8 @@ pub(crate) fn text_bytes(value: &Value) -> usize {
             Ok(())
         }
     }
-    match value {
-        Value::Text(text) => text.len(),
-        Value::Json(json) => {
-            let mut count = Count(0);
-            serde_json::to_writer(&mut count, json).map_or(usize::MAX, |()| count.0)
-        }
-        Value::StoredJson(stored) => stored.text().len(),
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Real(_) => 0,
-    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(usize::MAX, |()| count.0)
 }
 
 #[cfg(test)]
