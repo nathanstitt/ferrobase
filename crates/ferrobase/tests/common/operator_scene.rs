@@ -8,8 +8,9 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
+use ferrobase::data_http::limit::LimitSettings;
 use ferrobase::data_http::{BackendSource, DataApi, router};
-use ferrobase::operator_http::{AuthSource, OperatorService};
+use ferrobase::operator_http::{AuthSource, OperatorService, RunBoard};
 use ferrobase::routes_http::AuthRouteCaller;
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::test_support::{SettingsPatch, Signed, TestAuth, TestUser};
@@ -38,6 +39,17 @@ pub struct OperatorScene {
     pub auth: TestAuth,
     router: Router,
     log: Capturing,
+    /// The run notifier of the service.
+    pub board: Arc<RunBoard>,
+}
+
+/// The numbers of the run polls that a test changes.
+#[derive(Default)]
+pub struct Limits {
+    /// The requests in flight of each credential.
+    pub in_flight: Option<usize>,
+    /// The polls that wait at the same time.
+    pub max_waiting: Option<usize>,
 }
 
 impl OperatorScene {
@@ -48,19 +60,32 @@ impl OperatorScene {
 
     /// The scene with the settings `patch`.
     pub async fn start_with(patch: SettingsPatch) -> OperatorScene {
+        OperatorScene::start_limited(patch, Limits::default()).await
+    }
+
+    /// The scene with the settings `patch` and the limits `limits`.
+    pub async fn start_limited(patch: SettingsPatch, limits: Limits) -> OperatorScene {
         let log = Capturing::start();
         let auth = TestAuth::start(patch).await;
         let backend: BackendSource = Arc::new(|| None);
         let held = auth.auth().clone();
         let source: AuthSource = Arc::new(move || Some(held.clone()));
-        let api = DataApi::new(
+        let board = RunBoard::new();
+        let mut service = OperatorService::new(source).with_board(board.clone());
+        if let Some(most) = limits.max_waiting {
+            service = service.with_max_waiting(most);
+        }
+        let mut api = DataApi::new(
             backend,
             Arc::new(AuthRouteCaller::of(auth.auth())),
             PlainHttpPeers::loopback_only(),
             Arc::new(auth.clock().clone()),
         )
-        .with_operator(Arc::new(OperatorService::new(source)));
-        OperatorScene { auth, router: router(Arc::new(api)), log }
+        .with_operator(Arc::new(service));
+        if let Some(in_flight) = limits.in_flight {
+            api = api.with_limits(LimitSettings { in_flight, ..LimitSettings::STANDARD });
+        }
+        OperatorScene { auth, router: router(Arc::new(api)), log, board }
     }
 
     /// The scene with no operator service.
@@ -74,7 +99,7 @@ impl OperatorScene {
             PlainHttpPeers::loopback_only(),
             Arc::new(auth.clock().clone()),
         );
-        OperatorScene { auth, router: router(Arc::new(api)), log }
+        OperatorScene { auth, router: router(Arc::new(api)), log, board: RunBoard::new() }
     }
 
     /// One request below `/api/ferrobase/v1/` with the body `body`, from a loopback peer.

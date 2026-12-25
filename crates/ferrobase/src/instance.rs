@@ -332,6 +332,11 @@ impl Instance {
         // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
         // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
         let plain_http = http::serve_plain_http(&auth);
+        // The runs of operator functions that a stop left active end now, after the start marked the package operations
+        // and before a route serves (plan G16 PR 2, ruling 15). The notifier of the runs is one value of the instance.
+        let marking = database.clone();
+        ferrobase_log::spawn_blocking(move || crate::operator_http::mark_at_start(&marking)).await??;
+        let run_board = crate::operator_http::RunBoard::new();
         let mail = auth.clone();
         let auth_http = HttpState::new(auth, hub.clone()).with_plain_http(plain_http.clone());
         let url = listener_port.map(|port| format!("http://127.0.0.1:{port}"));
@@ -494,7 +499,7 @@ impl Instance {
         let data_routes = data_http::router(Arc::new(
             data_http::DataApi::new(data_backend, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone(), data_clock)
                 .with_files(file_service)
-                .with_operator(Arc::new(crate::operator_http::OperatorService::new(operator_auth))),
+                .with_operator(Arc::new(crate::operator_http::OperatorService::new(operator_auth).with_board(run_board))),
         ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
         #[cfg(feature = "test-support")]

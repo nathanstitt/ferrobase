@@ -145,6 +145,7 @@ mod operation_native;
 mod operation_ota;
 mod operation_start;
 mod operator_api;
+mod operator_runs;
 mod optimize_open;
 mod org_logs;
 mod ota_command;

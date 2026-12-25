@@ -1,6 +1,10 @@
 //! The test-only operator change `POST operator/_test/change {group, fn?, sessionOnly?}` (plan G16 PR 2, ruling 22). It
 //! runs the checks of a real change route and `Auth::operator_step_up`, and it answers the proof. It changes nothing
 //! and writes no change event. A product build has no such route.
+//!
+//! `POST operator/_test/runs {group, fn, state?, packageOp?}` begins a run as the caller, and
+//! `POST operator/_test/runs/{id} {state?, step?, progress?, result?}` changes it, both through the `RunBoard`. No
+//! product route writes a run yet.
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -9,12 +13,17 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::response::Response;
 use axum::routing::post;
+use ferrobase_auth::Actor;
 use ferrobase_auth::operator::OperatorGroup;
 use ferrobase_auth::operator_grants::{OperatorCall, StepUpNeed, StepUpProof, is_function_name};
+use ferrobase_data::WriteError;
+use ferrobase_data::operator_runs::{NewRun, RunChange, RunCredential, RunLinks, RunState};
+use ferrobase_sync::auth::SessionKind;
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Logged, OpRoute, OperatorCaller, grant_header, refusal_of, serve, stopped};
+use super::{Logged, OpRoute, OperatorCaller, OperatorService, grant_header, refusal_of, serve, stopped};
 use crate::data_http::errors::ApiError;
 use crate::data_http::{DataApi, PREFIX, Refusal, json_answer, read_body, run_held};
 use crate::routes_http::refuse;
@@ -35,7 +44,97 @@ struct Change {
 
 /// The test routes of the operator API.
 pub(super) fn routes() -> Router<Arc<DataApi>> {
-    Router::new().route(&format!("{PREFIX}/operator/_test/change"), post(change_route).fallback(other_method_post))
+    Router::new()
+        .route(&format!("{PREFIX}/operator/_test/change"), post(change_route).fallback(other_method_post))
+        .route(&format!("{PREFIX}/operator/_test/runs"), post(runs_route).fallback(other_method_post))
+        .route(&format!("{PREFIX}/operator/_test/runs/{{id}}"), post(runs_route).fallback(other_method_post))
+}
+
+async fn runs_route(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::TestRuns, peer, request).await
+}
+
+/// The body of a new test run.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Begin {
+    group: String,
+    #[serde(rename = "fn")]
+    function: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    package_op: Option<String>,
+}
+
+/// The body of a change of a test run.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    step: Option<String>,
+    #[serde(default)]
+    progress: Option<Value>,
+    #[serde(default)]
+    result: Option<Value>,
+}
+
+fn state_of(text: &str) -> Option<RunState> {
+    [RunState::Queued, RunState::Running, RunState::Done, RunState::DoneWithErrors, RunState::Failed, RunState::Interrupted]
+        .into_iter()
+        .find(|state| state.as_str() == text)
+}
+
+/// Begins a run (path `_test/runs`), or changes the run of the path.
+pub(super) async fn runs(
+    api: &DataApi,
+    service: &OperatorService,
+    checked: OperatorCaller,
+    parts: &axum::http::request::Parts,
+    body: &mut Option<Body>,
+    request_id: &str,
+) -> Result<Response, Refusal> {
+    let bytes = read_body(api, &parts.headers, body).await?;
+    let invalid = || Box::new(ApiError::invalid_request("the body is not of the form of a test run").response());
+    let id = match parts.uri.path().rsplit_once('/') {
+        Some((_, "runs")) | None => None,
+        Some((_, id)) => Some(percent_decode_str(id).decode_utf8().map_err(|_| invalid())?.into_owned()),
+    };
+    let OperatorCaller { auth, caller, actor, place, .. } = checked;
+    let Actor::User { id: user, .. } = actor else { return Err(invalid()) };
+    let database = auth.database().clone();
+    let board = service.board.clone();
+    let written = match id {
+        None => {
+            let begin: Begin = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let new = NewRun {
+                group: OperatorGroup::parse(&begin.group).ok_or_else(invalid)?.name(),
+                function: begin.function,
+                actor: user.as_str().to_owned(),
+                credential: if caller.kind == SessionKind::ApiToken { RunCredential::Token } else { RunCredential::Session },
+                state: begin.state.as_deref().map_or(Some(RunState::Queued), state_of).ok_or_else(invalid)?,
+                links: RunLinks { package_op: begin.package_op, backup_set: None },
+            };
+            run_held(place, move || board.begin(&database, new)).await
+        }
+        Some(id) => {
+            let step: Step = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let state = step.state.as_deref().map(|text| state_of(text).ok_or_else(invalid)).transpose()?;
+            let change = RunChange { state, step: step.step, progress: step.progress, result: step.result, ..RunChange::default() };
+            run_held(place, move || board.change(&database, &id, change)).await
+        }
+    };
+    match written.map_err(|error| stopped(&error, request_id))? {
+        Ok(row) => Ok(json_answer(&json!(row))),
+        Err(error) => Err(write_refusal(&error)),
+    }
+}
+
+fn write_refusal(error: &WriteError) -> Refusal {
+    let status = if error.code() == "run_not_found" { 404 } else { 409 };
+    Box::new(ApiError::new(status, error.code(), &error.to_string()).response())
 }
 
 async fn change_route(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {

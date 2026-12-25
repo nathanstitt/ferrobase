@@ -6,16 +6,20 @@
 //! actor and the group need. Next come the body, the work on a blocking thread, and one log line. The server reads
 //! no body byte before these checks pass. A change also runs `Auth::operator_step_up` after its group check.
 //!
+//! The run routes (`runs`) give the runs of long operator work: a long-poll on one run and a list. The [`RunBoard`]
+//! wakes the polls.
+//!
 //! The log line has the target `ferrobase::operator_api` and the event `operator_api`. It never holds a body, a header
 //! value, a grant or a key value. An error line of the same target has the event `operator_api_error`.
 mod access;
 mod grants;
+mod runs;
 #[cfg(feature = "test-support")]
 mod test_routes;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -33,6 +37,7 @@ use crate::data_http::{DataApi, PREFIX, REQUEST_ID, Refusal, error_code, finish_
 use crate::routes_http::refuse;
 
 pub(crate) use self::access::OperatorCaller;
+pub use self::runs::{MAX_WAITING_POLLS, POLL_WAIT, RunBoard, mark_at_start};
 
 /// The target of the log line of an operator request.
 const TARGET: &str = "ferrobase::operator_api";
@@ -44,13 +49,37 @@ pub type AuthSource = Arc<dyn Fn() -> Option<Arc<Auth>> + Send + Sync>;
 /// The operator functions of one server.
 pub struct OperatorService {
     auth: AuthSource,
+    board: Arc<RunBoard>,
+    poll_wait: Duration,
+    max_waiting: usize,
 }
 
 impl OperatorService {
     /// The service on the auth source `auth`.
     #[must_use]
     pub fn new(auth: AuthSource) -> OperatorService {
-        OperatorService { auth }
+        OperatorService { auth, board: RunBoard::new(), poll_wait: POLL_WAIT, max_waiting: MAX_WAITING_POLLS }
+    }
+
+    /// The service with the run notifier `board`, which the writers of the runs share.
+    #[must_use]
+    pub fn with_board(mut self, board: Arc<RunBoard>) -> OperatorService {
+        self.board = board;
+        self
+    }
+
+    /// The service with the longest wait of a poll `wait`, on the clock of the API.
+    #[must_use]
+    pub fn with_poll_wait(mut self, wait: Duration) -> OperatorService {
+        self.poll_wait = wait;
+        self
+    }
+
+    /// The service with at most `most` polls that wait at the same time.
+    #[must_use]
+    pub fn with_max_waiting(mut self, most: usize) -> OperatorService {
+        self.max_waiting = most;
+        self
     }
 
     /// The auth service of now.
@@ -69,6 +98,8 @@ pub(crate) fn routes() -> Router<Arc<DataApi>> {
         .route(&at("me"), get(me).fallback(other_method_get))
         .route(&at("grants"), get(grants_list).post(grants_create).fallback(other_method_grants))
         .route(&at("grants/{id}"), delete(grants_revoke).fallback(other_method_delete))
+        .route(&at("runs"), get(runs_list).fallback(other_method_get))
+        .route(&at("runs/{id}"), get(runs_get).fallback(other_method_get))
         .route(&at("{*rest}"), any(unknown));
     #[cfg(feature = "test-support")]
     let router = router.merge(test_routes::routes());
@@ -86,6 +117,13 @@ pub(crate) enum OpRoute {
     GrantsList,
     /// `DELETE grants/{id}`.
     GrantsRevoke,
+    /// `GET runs`.
+    RunsList,
+    /// `GET runs/{id}`.
+    RunsGet,
+    /// `POST _test/runs` and `POST _test/runs/{id}` (only with `test-support`).
+    #[cfg(feature = "test-support")]
+    TestRuns,
     /// `POST _test/change` (only with `test-support`).
     #[cfg(feature = "test-support")]
     TestChange,
@@ -124,6 +162,10 @@ impl OpRoute {
             OpRoute::GrantsCreate => "grants.create",
             OpRoute::GrantsList => "grants.list",
             OpRoute::GrantsRevoke => "grants.revoke",
+            OpRoute::RunsList => "runs.list",
+            OpRoute::RunsGet => "runs.get",
+            #[cfg(feature = "test-support")]
+            OpRoute::TestRuns => "test.runs",
             #[cfg(feature = "test-support")]
             OpRoute::TestChange => "test.change",
             OpRoute::Unknown => "unknown",
@@ -135,7 +177,9 @@ impl OpRoute {
     pub(crate) fn need(self) -> Option<Need> {
         let need = |read, group, event| Some(Need { read, group, event });
         match self {
-            OpRoute::Me | OpRoute::GrantsList => need(true, GroupNeed::None, None),
+            OpRoute::Me | OpRoute::GrantsList | OpRoute::RunsList | OpRoute::RunsGet => need(true, GroupNeed::None, None),
+            #[cfg(feature = "test-support")]
+            OpRoute::TestRuns => need(false, GroupNeed::None, None),
             OpRoute::GrantsRevoke => need(false, GroupNeed::None, None),
             OpRoute::GrantsCreate => need(false, GroupNeed::Any, Some("operator.grant.created")),
             #[cfg(feature = "test-support")]
@@ -168,6 +212,14 @@ async fn grants_list(State(api): State<Arc<DataApi>>, ConnectInfo(peer): Connect
 
 async fn grants_revoke(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, OpRoute::GrantsRevoke, peer, request).await
+}
+
+async fn runs_list(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::RunsList, peer, request).await
+}
+
+async fn runs_get(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, OpRoute::RunsGet, peer, request).await
 }
 
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -223,6 +275,10 @@ async fn answer(
         OpRoute::GrantsCreate => grants::create(api, checked, parts, body, request_id, logged).await,
         OpRoute::GrantsList => grants::list(checked, request_id).await,
         OpRoute::GrantsRevoke => grants::revoke(checked, parts.uri.path(), request_id).await,
+        OpRoute::RunsList => runs::list(checked, &parts.uri, request_id).await,
+        OpRoute::RunsGet => runs::get(api, service, checked, &parts.uri, request_id).await,
+        #[cfg(feature = "test-support")]
+        OpRoute::TestRuns => test_routes::runs(api, service, checked, parts, body, request_id).await,
         #[cfg(feature = "test-support")]
         OpRoute::TestChange => test_routes::change(api, checked, parts, body, request_id, logged).await,
         // `access::checked` refuses each of these before it gives a caller.

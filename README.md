@@ -155,7 +155,7 @@ An API token has the scopes that it was made with: `read`, `write` and `admin` (
 | v1 `POST call/<name>` of a `read` function; of a `write` function | `read`; `read` and `write` |
 | v1 `POST files` (the receipt of the upload) | `write` |
 | v1 `GET files/<id>` | `read` |
-| v1 `operator/*` reads (`GET operator/me`, `GET operator/grants`; see "Operator functions for an app") | `read` and `admin` |
+| v1 `operator/*` reads (`GET operator/me`, `GET operator/grants`, `GET operator/runs`; see "Operator functions for an app") | `read` and `admin` |
 | v1 `DELETE operator/grants/<id>` (`204`) | `admin` |
 | v1 `POST operator/grants` | a session only (an API token gets `not_allowed`) |
 | Each other route of `/api/auth` | an API token is refused (`not_allowed`) |
@@ -1600,6 +1600,8 @@ An app screen can call operator functions as a signed-in user. A script can call
 | `POST grants` with `{group, fn?, singleUse?, minutes?}` | the group of the body; a session only | `201 {grant, id, expiresAt}` |
 | `GET grants` | none | The live grants of the user: `[{id, group, fn, singleUse, createdAt, expiresAt}]`, with no secret |
 | `DELETE grants/<id>` | none | `204`; `404 not_found` when the user has no live grant with this id |
+| `GET runs/<id>?since=<rev>` | none; see "Runs" | The run; with `since`, a long-poll |
+| `GET runs?group&before&limit` | none; see "Runs" | `{runs, next}`, newest start first |
 
 - **Groups.** A route needs an operator group (see "Operator groups" in "Auth"). A superuser holds each group. Each request reads the groups again from the users row, so a change of role applies at once.
 - **The checks.** Each request runs these checks in this order. The server reads no body byte before checks 1 to 6 pass. A route whose body names a group checks that group after the body.
@@ -1621,7 +1623,19 @@ An app screen can call operator functions as a signed-in user. A script can call
 
   A stale session proof is `reauth_required` with no `reason`.
 - **Events.** A new grant, each use and each revoke write the auth events `operator.grant.created`, `operator.grant.used` and `operator.grant.revoked`. They have no secret. A `forbidden` of `POST grants` writes `operator.grant.created` with the outcome `forbidden`. When it comes before the body, the row has no group. Each user has a bound on refused rows, as for failed sign-ins (`auth.throttle.accountFailures`). Past the bound, the newest row counts the rest.
-- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
+- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
+
+#### Runs
+
+A run is the record of one long operator function. No function makes a run yet. A function that starts long work will answer `202` with `{run}` first. The id of that run is the handle that a screen keeps.
+
+- **The record.** A run is `{id, group, fn, actor, credential, state, step, rev, progress, result, error, links, createdAt, updatedAt, endedAt}`. `state` is `queued`, `running`, `done`, `done_with_errors`, `failed` or `interrupted`. `links` is `{packageOp, backupSet}`. Times are in milliseconds. `rev` is 1 at the start, and it is one more after each change.
+- **Who reads a run.** A superuser reads each run. Another user reads the runs that the user started, and the runs of a group that the user holds. Else the answer is 404 `not_found`, as for an unknown id. An API token needs the scopes `admin` and `read`.
+- **Long-poll.** `GET runs/<id>` answers at once. With `?since=<rev>`, it answers at once when the run has a greater `rev`. Else it answers when the run changes. After at most 25 s, it answers `200` with the same run. A client then sends the request again with the `rev` that it got.
+- **Limits.** A poll holds one of the 16 requests in flight of its credential while it waits. The server holds at most 256 waiting polls. A poll past this limit gets 503 `server_busy` with `Retry-After: 1`.
+- **List.** `GET runs` gives `{runs, next}`. `limit` is 1 to 100, and the default is 50. `group` keeps one operator group. `before` takes a run id, and `next` is the `before` of the next page, or `null`. Another key is 400 `invalid_request`.
+- **Start marks.** At each start of `serve`, a `queued` or `running` run ends. A run of an ended package operation gets the state of that operation. Each other run becomes `interrupted`. The server writes one `warn` line `operator_run_interrupted` for each run. A read-only app writes one `warn` line `operator_runs_not_marked`, and the next start marks the runs. `dev` marks no runs.
+- **Retention.** The server deletes ended runs that are older than 90 days, and ended runs past the newest 10,000. It does this at each start and at each new run. It never deletes an active run.
 
 ### Text from the server is data
 

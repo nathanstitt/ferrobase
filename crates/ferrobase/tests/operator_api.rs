@@ -20,19 +20,24 @@ use crate::remote_support::{RemoteApp, request};
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// Each operator route of this task (ruling 2), with a path that the route takes.
-const ROUTES: [(&str, &str); 5] = [
+const ROUTES: [(&str, &str); 9] = [
     ("GET", "operator/me"),
     ("POST", "operator/grants"),
     ("GET", "operator/grants"),
     ("DELETE", "operator/grants/abcdefabcdef"),
     ("POST", "operator/_test/change"),
+    ("GET", "operator/runs"),
+    ("GET", "operator/runs/01J0000000000000000000000"),
+    ("POST", "operator/_test/runs"),
+    ("POST", "operator/_test/runs/01J0000000000000000000000"),
 ];
 
-/// The routes of [`ROUTES`] that need a group: each but `me`, the grant list and the grant revoke.
+/// The routes of [`ROUTES`] that need a group: the grant create and the test change.
 const GROUP_ROUTES: [(&str, &str); 2] = [("POST", "operator/grants"), ("POST", "operator/_test/change")];
 
 /// The fixed names of the routes of the log line (ruling 2).
-const ROUTE_NAMES: [&str; 7] = ["me", "grants.create", "grants.list", "grants.revoke", "test.change", "unknown", "method"];
+const ROUTE_NAMES: [&str; 10] =
+    ["me", "grants.create", "grants.list", "grants.revoke", "runs.list", "runs.get", "test.change", "test.runs", "unknown", "method"];
 
 /// The id of an API token text `<prefix>_<id>_<secret>`.
 fn token_id(token: &str) -> &str {
