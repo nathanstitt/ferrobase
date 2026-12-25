@@ -1039,6 +1039,38 @@ describe('a sign-out and the read of its refresh token (G141)', () => {
         expect([...storage.values.keys()]).toEqual([])
     })
 
+    it('signOutAll with a read that never ends: storage, nothing is sent, and the delete waits for the read', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+            const inner = memoryStorage()
+            await inner.set(keysOf(URL).refresh, 'fb_rt_s1')
+            const events: string[] = []
+            const storage = {
+                get: () => {
+                    events.push('read starts')
+                    return new Promise<string | null>(() => undefined)
+                },
+                set: (key: string, value: string | null) => {
+                    events.push(`set ${value}`)
+                    return inner.set(key, value)
+                },
+            }
+            const fake = fakeFetch({})
+            const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+            const result = await auth.signOutAll()
+            await vi.advanceTimersByTimeAsync(999)
+            expect(events).toEqual(['read starts'])
+            await vi.advanceTimersByTimeAsync(1)
+            expect((await result.server).error?.code).toBe('storage')
+            expect(fake.seen).toEqual([])
+            expect((await result.storage).stored).toBe(true)
+            expect(events).toEqual(['read starts', 'set null'])
+            expect([...inner.values.keys()]).toEqual([])
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
     it('a read that never ends: the server result says storage, and the token is then deleted', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
         try {
@@ -1291,6 +1323,90 @@ function recordingStorage(lateValue: string) {
 describe('the repair of a late write (G141)', () => {
     afterEach(() => {
         vi.useRealTimers()
+    })
+
+    it('a repair that lands late is repaired again: a removal that reported stored is never undone', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        let sessions = 0
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => {
+                sessions += 1
+                return json(answer('A', `s${sessions}`))
+            },
+        })
+        const inner = memoryStorage()
+        // While `hold`, a write of the refresh token lands only when the test calls it.
+        const control = { hold: false, held: [] as (() => Promise<void>)[] }
+        const storage = {
+            get: inner.get,
+            set(key: string, value: string | null): Promise<void> {
+                if (!control.hold || key !== keysOf(URL).refresh) return inner.set(key, value)
+                control.hold = false
+                const gate = deferred<void>()
+                const landed = gate.promise.then(() => inner.set(key, value))
+                control.held.push(() => {
+                    gate.resolve()
+                    return landed
+                })
+                return landed
+            },
+        }
+        const land = async (index: number) => {
+            await control.held[index]?.()
+            await vi.advanceTimersByTimeAsync(0)
+        }
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+        // The first write of a token hangs; the second one, of a later sign-in, is kept.
+        control.hold = true
+        const first = outcomeOf(auth.signIn('a', 'pw'))
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(first.now).toBe('storage')
+        await auth.signIn('a', 'pw')
+        // The first write lands; its repair hangs.
+        control.hold = true
+        await land(0)
+        expect(control.held.length).toBe(2)
+        const result = await auth.signOut()
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect((await result.storage).stored).toBe(true)
+        expect([...inner.values.keys()]).toEqual([])
+        await land(1)
+        expect([...inner.values.keys()]).toEqual([])
+    })
+
+    it('a sign-out during the write of a new token reads it after that write, and sends it', async () => {
+        const bodies: unknown[] = []
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1_000)),
+            '/api/auth/refresh': () => json({ ...answer('A', 's1'), refreshToken: 'fb_rt_s1_2' }),
+            '/api/auth/sign-out': (_path, init) => {
+                bodies.push(JSON.parse(String(init?.body)))
+                return json({})
+            },
+        })
+        const storage = recordingStorage('fb_rt_s1_2')
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const refreshed = auth.accessToken()
+        await storage.writing.promise
+        const result = await auth.signOut()
+        storage.late.resolve()
+        await refreshed
+        expect((await result.server).serverEnded).toBe(true)
+        expect(bodies).toEqual([{ refreshToken: 'fb_rt_s1_2' }])
+        expect((await result.storage).stored).toBe(true)
+        expect(await storage.get(keysOf(URL).refresh)).toBeNull()
+    })
+
+    it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31])('createAuth refuses a storageTimeoutMs of %s', (storageTimeoutMs) => {
+        expect(() => createAuth({ url: URL, storageTimeoutMs })).toThrow(TypeError)
+        expect(() => createAuth({ url: URL, storageTimeoutMs })).toThrow('storageTimeoutMs')
+    })
+
+    it('createAuth takes the ends of the range of storageTimeoutMs', () => {
+        for (const storageTimeoutMs of [1, 2 ** 31 - 1]) {
+            expect(() => createAuth({ url: URL, plainStorage: memoryStorage(), storageTimeoutMs })).not.toThrow()
+        }
     })
 
     it('waits for a read of its key that runs', async () => {

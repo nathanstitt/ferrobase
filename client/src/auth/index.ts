@@ -130,6 +130,9 @@ export const REQUEST_TIMEOUT_MS = 30_000
 
 export { STORAGE_TIMEOUT_MS } from './storage.ts'
 
+/** The longest delay of a timer. */
+const MAX_TIMER_MS = 2 ** 31 - 1
+
 /** `store` as the auth module uses it: the calls of one key run in order, and each has a time limit. */
 function orderedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
     const order = inKeyOrder(timeoutMs)
@@ -156,23 +159,28 @@ function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder): 
         work.catch(() => undefined)
         return Promise.race([work, late]).finally(() => clearTimeout(timer))
     }
-    const write = (key: string, value: string | null): Promise<void> => {
-        const mine = { value }
-        latest.set(key, mine)
-        const work = store.set(key, value)
+    // Writes the value of `marker`. When it lands and the latest write of the key is another one, that value is written
+    // again. So a repair that lands late is repaired too; each new repair needs a newer write.
+    const put = (key: string, marker: { value: string | null }): Promise<void> => {
+        const work = store.set(key, marker.value)
         work.then(
             () => {
-                if (latest.get(key) !== mine) rewrite(key)
+                if (latest.get(key) !== marker) rewrite(key)
             },
             () => undefined
         )
         return work
     }
+    const write = (key: string, value: string | null): Promise<void> => {
+        const mine = { value }
+        latest.set(key, mine)
+        return put(key, mine)
+    }
     // The value is read when the write starts: a write that was asked for before it is not undone.
     const rewrite = (key: string) => {
         order(key, async () => {
             const newest = latest.get(key)
-            if (newest !== undefined) await limited(store.set(key, newest.value), 'answer a write')
+            if (newest !== undefined) await limited(put(key, newest), 'answer a write')
         }).catch(() => undefined)
     }
     return {
@@ -201,7 +209,8 @@ export interface CreateAuthOptions {
     /**
      * The longest wait for one read or write of `storage` or `plainStorage`, in ms; then the operation fails with
      * `storage`, and the next store operations run (review of Task 19). The calls of one key run in order; the time
-     * starts when the call starts, not while it waits for the earlier ones. Left out: {@link STORAGE_TIMEOUT_MS}.
+     * starts when the call starts, not while it waits for the earlier ones. An integer from 1 to 2147483647, else
+     * `createAuth` throws `TypeError`. Left out: {@link STORAGE_TIMEOUT_MS}.
      */
     storageTimeoutMs?: number
 }
@@ -327,6 +336,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const base = options.url.replace(/\/+$/, '')
     const fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
     const storageTimeoutMs = options.storageTimeoutMs ?? STORAGE_TIMEOUT_MS
+    // A timer runs a delay outside this range after 1 ms: each call would be passed by, and the calls would overlap.
+    if (!Number.isInteger(storageTimeoutMs) || storageTimeoutMs < 1 || storageTimeoutMs > MAX_TIMER_MS) {
+        throw new TypeError(`createAuth: storageTimeoutMs must be an integer from 1 to ${MAX_TIMER_MS}, not ${String(storageTimeoutMs)}`)
+    }
     const storage = orderedStorage(options.storage ?? memoryStorage(), storageTimeoutMs)
     const plainStorage = orderedStorage(options.plainStorage ?? localStorageOf() ?? memoryStorage(), storageTimeoutMs)
     const store = createAuthStore()

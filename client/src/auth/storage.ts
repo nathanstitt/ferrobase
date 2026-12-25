@@ -24,6 +24,8 @@ export type KeyOrder = <T>(key: string, call: () => Promise<T>) => Promise<T>
  *
  * A call that did not end `timeoutMs` after its start is passed by: the next call of its key starts. No call fails
  * only because it waited: behind `n` calls that hang, it starts after at most `n` times `timeoutMs`.
+ *
+ * The queue of a key has no length limit: each entry is a call of the app that runs, and each hung call is passed by.
  */
 export function inKeyOrder(timeoutMs = STORAGE_TIMEOUT_MS): KeyOrder {
     // The calls that wait, of each key that has a call that runs.
