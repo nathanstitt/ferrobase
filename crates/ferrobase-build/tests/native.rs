@@ -834,25 +834,52 @@ async fn the_export_conditions_of_native_follow_the_kind_of_import() {
     assert!(failing.is_empty(), "(platform, package, markers found) that are not the wanted one: {failing:?}");
 }
 
-/// The cost of Metro's conditions with no fall back to the main fields: an `import` of a package whose `exports`
-/// match only `require` stops the build, where a `require()` of it builds.
+/// An `import` of a package whose `exports` match only `require` falls back to the main fields, as Metro, with the
+/// warning `exports_fallback`; a `require()` of it takes the `exports` file with no warning. With no main field and
+/// no `index` the fallback fails too, and the import stops the build.
 #[tokio::test]
-async fn an_import_of_a_require_only_export_fails_on_native() {
+async fn an_import_of_a_require_only_export_falls_back_on_native() {
     let (_work, app) = app();
-    add_kind_package(&app, "fx-k-cjs", r#"{".":{"require":"./req.cjs"}}"#);
+    let exports = r#"{".":{"require":"./req.cjs"}}"#;
+    add_kind_package(&app, "fx-k-cjs", exports);
+    add_package(
+        &app,
+        "fx-k-cjs",
+        &[
+            ("package.json", &format!("{{\"name\":\"fx-k-cjs\",\"main\":\"./main.cjs\",\"exports\":{exports}}}")),
+            ("main.cjs", "exports.m = 'MARKER_FXKCJS_MAIN'\n"),
+        ],
+    );
     std::fs::write(app.join("app/kcjs.tsx"), "import { m } from 'fx-k-cjs'\nexport default function KCjs() { return m }\n").unwrap();
-    let Err(error) = bundle(&app, &options(Platform::Ios)).await else { panic!("the import of a require-only export built") };
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXKCJS_MAIN") && !code.contains("MARKER_FXKCJS_REQ"), "the bundle has not the main field's file");
+    let wrong = fallback_warning_mismatches(&fallback_warnings(&output), &[("app/kcjs.tsx", "fx-k-cjs", "fx-k-cjs")], &app);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    std::fs::write(app.join("app/kcjs.tsx"), "const { m } = require('fx-k-cjs')\nexport default function KCjs() { return m }\n").unwrap();
+    let twin = out.path().join("twin");
+    let output = build_native(&app, &twin, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the twin must build: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(twin.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXKCJS_REQ") && !code.contains("MARKER_FXKCJS_MAIN"));
+    assert!(fallback_warnings(&output).is_empty(), "{:#?}", output.warnings);
+
+    add_kind_package(&app, "fx-k-cjs0", exports);
+    std::fs::write(app.join("app/kcjs.tsx"), "import { m } from 'fx-k-cjs0'\nexport default function KCjs() { return m }\n").unwrap();
+    let Err(error) = bundle(&app, &options(Platform::Ios)).await else { panic!("the import with no file to fall back to built") };
     let diagnostics = error.diagnostics();
     assert!(
         diagnostics
             .iter()
-            .any(|d| d.code == "unresolved_import" && d.file.as_deref() == Some("app/kcjs.tsx") && d.message.contains("fx-k-cjs")),
+            .any(|d| d.code == "unresolved_import" && d.file.as_deref() == Some("app/kcjs.tsx") && d.message.contains("fx-k-cjs0")),
         "{diagnostics:?}"
     );
-
-    std::fs::write(app.join("app/kcjs.tsx"), "const { m } = require('fx-k-cjs')\nexport default function KCjs() { return m }\n").unwrap();
-    let code = bundle(&app, &options(Platform::Ios)).await.unwrap_or_else(|e| panic!("the twin must build: {e}"));
-    assert!(code.contains("MARKER_FXKCJS_REQ"));
 }
 
 /// `one` 2.24.0 imports `nanoid/non-secure` (nanoid 3.3.20, whose `exports` list `require` before `import`). Its
