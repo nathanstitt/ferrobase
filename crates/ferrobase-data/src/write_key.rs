@@ -113,9 +113,10 @@ impl JobWriteKey {
         self.replacing(job_events_hash(events))
     }
 
-    /// The key that replaces this one with a transaction.
+    /// The key that replaces what the place of this one holds, before its write is known: a transaction computes its
+    /// own hash, and a record or event write gets one (`replacing_write`, `replacing_events`).
     #[must_use]
-    pub fn replacing_transaction(&self) -> JobWriteKey {
+    pub fn replacing_place(&self) -> JobWriteKey {
         self.replacing(PayloadHash::default())
     }
 

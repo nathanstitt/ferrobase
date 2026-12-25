@@ -371,7 +371,7 @@ The README part "Indexes" has the user form of the rule.
 - The error code is `audit_event`. Nothing is written.
 - An event joins the commit of its transaction, or makes a commit of its own. An events-only batch is a commit.
 - Hooks (`before`, `beforeCommit`) and guards refuse an event with `unavailable_here`: an event joins no savepoint.
-- In a job run, an event outside `db.transaction` takes the next write key of the run, as a record write does. So a run again does not write it two times (ruling L7). A different event at the same order number is a divergence, and the event goes out with no key.
+- In a job run, an event outside `db.transaction` takes the next write key of the run, as a record write does. So a run again does not write it two times (ruling L7). A different event at the same order number is a divergence, and the event replaces the key of that number in its commit (G130).
 - An event with a record counts in the cap of that record (ruling L5).
 - Read: a superuser reads each event. A manager reads an event with no collection or of a `managers` collection. Each record branch and parent branch of `_auditTarget` has `op IS NOT 'event'`, so the readers of a record never read an event.
 - JS: `db.audit.event(event)` on the module's `db`, `db.withActor(u)`, `ctx.admin.db` and their transaction handles. It gives `Promise<void>`. `db.as(u)` and `ctx.db` of a route do not have it.

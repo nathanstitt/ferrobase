@@ -158,20 +158,27 @@ fn a_job_write_whose_answer_is_above_the_limit_is_answer_too_large() {
     assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "no row was written");
 }
 
-/// The key of a job transaction stores the result of its callback.
+/// The key of a job transaction that writes stores the result of its callback: a first run, a run that diverged (its
+/// key replaces the stored one), and a commit with no `JobBegin`, where the writer cannot know that nothing was written.
 #[test]
 fn a_job_transaction_whose_result_is_above_the_limit_is_answer_too_large() {
-    let dir = ferrobase_testlog::private_tempdir();
-    let db = Arc::new(open(dir.path()));
-    let session = Scripted::boxed(HookTable::default(), Vec::new()).0;
-    let tx = crate::scripted::full_transaction(&db, Origin::new("job".into(), None), session).unwrap();
-    let write = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("n1", &[])], records: true });
-    assert!(matches!(write, TxReply::Written(_)), "{write:?}");
-    let result = format!("\"{}\"", "x".repeat(MAX_STORED_VALUE_BYTES));
-    let reply = tx.request(TxRequest::Commit { key: Some(JobCommit { key: job(0), result }) });
-    let TxReply::Failed(error) = reply else { panic!("the commit passed: {reply:?}") };
-    assert_eq!(error.code, "answer_too_large", "{}", error.message);
-    assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "no row was written");
+    for (begin, key) in [(None, job(0)), (Some(job(0)), job(0)), (Some(job(0).replacing_place()), job(0).replacing_place())] {
+        let dir = ferrobase_testlog::private_tempdir();
+        let db = Arc::new(open(dir.path()));
+        let session = Scripted::boxed(HookTable::default(), Vec::new()).0;
+        let tx = crate::scripted::full_transaction(&db, Origin::new("job".into(), None), session).unwrap();
+        if let Some(key) = begin {
+            let begun = tx.request(TxRequest::JobBegin { key });
+            assert!(matches!(begun, TxReply::Allowed(_)), "{begun:?}");
+        }
+        let write = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("n1", &[])], records: true });
+        assert!(matches!(write, TxReply::Written(_)), "{write:?}");
+        let result = format!("\"{}\"", "x".repeat(MAX_STORED_VALUE_BYTES));
+        let reply = tx.request(TxRequest::Commit { key: Some(JobCommit { key: key.clone(), result }) });
+        let TxReply::Failed(error) = reply else { panic!("{key:?}: the commit passed: {reply:?}") };
+        assert_eq!(error.code, "answer_too_large", "{key:?}: {}", error.message);
+        assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "{key:?}: a row was written");
+    }
 }
 
 /// An `after` hook refuses no write: the values of its run are not in one row, also when the JSON text of one value is

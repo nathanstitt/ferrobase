@@ -77,7 +77,7 @@ pub(crate) struct JobRun {
     /// key of its own takes one, in the order in which their requests come.
     next: Arc<AtomicU32>,
     /// True after a divergence (spec 11.4): the write at an order number was another write than the stored one. From
-    /// then on a later write with no key of its own goes out as a new write, with no key and no number.
+    /// then on a write with no key of its own goes out as a new write that replaces the key of its number.
     diverged: Arc<AtomicBool>,
 }
 
@@ -87,14 +87,14 @@ impl JobRun {
         JobRun { id, next: Arc::new(AtomicU32::new(0)), diverged: Arc::new(AtomicBool::new(false)) }
     }
 
-    /// The key of the next write: the job's own key, or the next order number (an own key takes no number); no key
-    /// after a divergence.
+    /// The key of the next write: the job's own key, or the next order number (an own key takes no number). After a
+    /// divergence the key of a number replaces what its place holds, so that it matches the last run that committed.
     fn key(&self, own: Option<WriteKey>) -> Option<JobWriteKey> {
-        match own {
-            Some(key) => Some(JobWriteKey::Own { job: self.id.clone(), key }),
-            None if self.diverged.load(Ordering::SeqCst) => None,
-            None => Some(JobWriteKey::Order { job: self.id.clone(), number: self.next.fetch_add(1, Ordering::SeqCst) }),
+        if let Some(key) = own {
+            return Some(JobWriteKey::Own { job: self.id.clone(), key });
         }
+        let key = JobWriteKey::Order { job: self.id.clone(), number: self.next.fetch_add(1, Ordering::SeqCst) };
+        Some(if self.has_diverged() { key.replacing_place() } else { key })
     }
 
     /// True after a divergence of the run.
@@ -304,8 +304,6 @@ struct Parsed {
     request: Request,
     key: Option<WriteKey>,
     result: Option<String>,
-    /// The places of the create ops of a write whose id the run made (`makeId`).
-    generated: Vec<usize>,
     /// The user that the text names in `as`.
     named: Option<User>,
     /// The caller of a route that the transaction of this `begin` acts for (`route_rules` sets it).
@@ -709,8 +707,6 @@ fn parse(
         None => Authority::Full,
     };
     let op = text_of(&message, "op", &name)?.to_string();
-    // The places of the create ops of a job run whose id `makeId` made (spec 11.4).
-    let mut generated = Vec::new();
     let request = match op.as_str() {
         "begin" => Request::Begin,
         "commit" => Request::Commit,
@@ -752,12 +748,6 @@ fn parse(
                 return Err(invalid(&name, "a write has a list of ops"));
             };
             let ops = items.iter().map(|item| op_of(item, &name)).collect::<Result<Vec<Op>, DbError>>()?;
-            generated = items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.get("generated") == Some(&Value::Bool(true)))
-                .map(|(place, _)| place)
-                .collect();
             // Fail closed (ruling R5): a write with no flag is refused, never served with a default.
             let Some(Value::Bool(records)) = message.get("records") else {
                 return Err(invalid(&name, "a write has a boolean records"));
@@ -926,7 +916,7 @@ fn parse(
         (Some(Value::String(result)), Request::Commit) => Some(result.clone()),
         (Some(_), _) => return Err(invalid(&name, "only a commit has a result, and a result is JSON text")),
     };
-    Ok(Parsed { name, view, request, key, result, generated, named, bound: None, actor })
+    Ok(Parsed { name, view, request, key, result, named, bound: None, actor })
 }
 
 /// The authority of a request that reads or writes records.
@@ -1695,7 +1685,7 @@ enum Answer {
 }
 
 async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside: &Outside, parsed: Parsed) -> Answer {
-    let Parsed { name, view, request, key, result, generated, bound, actor, .. } = parsed;
+    let Parsed { name, view, request, key, result, bound, actor, .. } = parsed;
     let (in_transaction, transaction_key, again) = match scope {
         CallScope::InTransaction { tx, key, again, .. } => (Some(tx.clone()), key.clone(), *again),
         CallScope::Outside => (None, None, false),
@@ -1752,7 +1742,7 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         (_, _, Request::BuildDone) => TxReply::Failed(invalid(&name, "the end of a build hook was not served first")),
         (_, _, Request::AuditLog { .. }) => TxReply::Failed(invalid(&name, "a read of the audit log was not served first")),
         (_, _, Request::Read(_)) => TxReply::Failed(invalid(&name, "a read request was not served first")),
-        (Some(tx), View::Transaction, Request::Data(request)) => match job_write(outside, again, request, generated).await {
+        (Some(tx), View::Transaction, Request::Data(request)) => match job_write(outside, again, request).await {
             Ok(request) => on_handle(tx, request, outside).await,
             Err(refusal) => TxReply::Failed(refusal),
         },
@@ -1775,15 +1765,10 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
                 Some(key @ JobWriteKey::Order { .. }) => {
                     match on_handle_unclaimed(tx.clone(), TxRequest::JobCheck { key: key.clone() }).await {
                         TxReply::JobChecked(JobChecked::New) => Some(key),
-                        TxReply::JobChecked(JobChecked::Fresh) => Some(key.replacing_transaction()),
-                        TxReply::JobChecked(JobChecked::Differs { conflict }) => {
+                        TxReply::JobChecked(JobChecked::Fresh) => Some(key.replacing_place()),
+                        TxReply::JobChecked(JobChecked::Differs) => {
                             diverge(outside, &key);
-                            if conflict {
-                                let _rolled_back = on_handle(tx, TxRequest::Rollback, outside).await;
-                                let message = "a create of the transaction has an id that exists already";
-                                return Answer::Reply(TxReply::Failed(error("conflict", message)));
-                            }
-                            Some(key.replacing_transaction())
+                            Some(key.replacing_place())
                         }
                         TxReply::JobChecked(JobChecked::Same(stored)) => {
                             // The publishes of this run go with its writes: the first run sent them.
@@ -1847,15 +1832,8 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         }
         // A record write keeps the sequence of its commit for its answer (`written_text`).
         (None, _, Request::Data(TxRequest::Write { authority, ops, records })) => {
-            let target = Target {
-                authority,
-                origin: write_origin(outside, actor.as_ref()),
-                ops,
-                records,
-                key: job_key,
-                run: outside.job.clone(),
-                generated,
-            };
+            let target =
+                Target { authority, origin: write_origin(outside, actor.as_ref()), ops, records, key: job_key, run: outside.job.clone() };
             return match outside_write(outside, target).await {
                 Ok(written) => Answer::Written(written),
                 Err(refusal) => Answer::Reply(TxReply::Failed(refusal)),
@@ -2085,8 +2063,10 @@ enum Stored {
 /// the refusal. A record write or an event write at an order number is a divergence, and the commit of the transaction
 /// replaces its key. A stored transaction at an order number runs again, and its hash is compared at its commit (G130).
 async fn stored_transaction(outside: &Outside, key: Option<JobWriteKey>) -> Result<Stored, DbError> {
-    let Some(key) = key else {
-        return Ok(Stored::Begin(None));
+    let key = match key {
+        // After a divergence the key is not read: the commit replaces what it holds.
+        None | Some(JobWriteKey::Replace { .. }) => return Ok(Stored::Begin(key)),
+        Some(key) => key,
     };
     let database = outside.database.clone();
     let looked = key.clone();
@@ -2099,7 +2079,7 @@ async fn stored_transaction(outside: &Outside, key: Option<JobWriteKey>) -> Resu
             // Another write is at the place: the transaction replaces its key. The run diverges at the end of the
             // transaction (`diverge`), not now.
             if refusal.code == "key_reused" && key.number().is_some() {
-                Ok(Stored::Begin(Some(key.replacing_transaction())))
+                Ok(Stored::Begin(Some(key.replacing_place())))
             } else {
                 Err(refusal)
             }
@@ -2315,7 +2295,7 @@ async fn outside_request(
             // A commit of its own, with the claim of the request, as a record write has. In a job run it has the key of
             // its order number, as a record write has (`serve_parsed`): a run again gets the stored number and writes
             // nothing. A run again with another write at that place diverges (spec 11.4): the event goes out again as a
-            // new write with no key. An event in `db.transaction` has the key of the transaction.
+            // new write that replaces that key. An event in `db.transaction` has the key of the transaction.
             let origin = write_origin(outside, actor);
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
@@ -2325,6 +2305,8 @@ async fn outside_request(
             let written = blocking(move || {
                 let events = vec![event];
                 let key = match key {
+                    // After a divergence the key is not read: the write replaces what it holds.
+                    Some(key @ JobWriteKey::Replace { .. }) => Some(key.replacing_events(&events)),
                     Some(key) => match database.stored_job_events(&key, &events).map_err(|cause| DbError::from(&cause))? {
                         Some(Err(refusal)) if run.as_ref().is_some_and(|run| run.diverges(&key, &DbError::from(&refusal))) => {
                             Some(key.replacing_events(&events))
@@ -2369,24 +2351,22 @@ struct Target {
     key: Option<JobWriteKey>,
     /// The job run of the call, for a write with a key.
     run: Option<JobRun>,
-    /// The places of the create ops whose id the run made (`makeId`, also through `newId()`).
-    generated: Vec<usize>,
 }
 
 /// The one create-as-update rule of a job run (spec 11.4; the ruling of 2026-12-10), for a record write after a
-/// divergence and for a write of a transaction of a run again: the places of the create ops, among those of `generated`
-/// (an id that the run made), whose row exists and a stored create of this job in the same collection made (an earlier
-/// run of the job made it). Each becomes an update of that row with the values of the create (`Op::create_as_update`),
-/// and the `warn` event `job_create_as_update` says so. The update rule of the authority of the write applies. Each
-/// other create keeps its id and stays a create.
+/// divergence and for a write of a transaction of a run again: the places of the create ops whose row exists and a
+/// stored create of this job in the same collection made (an earlier run of the job made it), whoever made the id (the
+/// run or the app). Each becomes an update of that row with the values of the create (`Op::create_as_update`), and the
+/// `warn` event `job_create_as_update` says so. The update rule of the authority of the write applies. Each other
+/// create keeps its id and stays a create.
 ///
 /// # Errors
 ///
 /// The read of a row failed.
-fn run_rows(database: &Database, run: &JobRun, ops: &[Op], generated: &[usize]) -> Result<Vec<usize>, DbError> {
+fn run_rows(database: &Database, run: &JobRun, ops: &[Op]) -> Result<Vec<usize>, DbError> {
     let mut places = Vec::new();
-    for &place in generated {
-        let Some(Op::Insert { collection, row }) = ops.get(place) else { continue };
+    for (place, op) in ops.iter().enumerate() {
+        let Op::Insert { collection, row } = op else { continue };
         let Some(RowValue::Text(id)) = row.get("id") else { continue };
         // Only a row that a run of this job made (a stored create of the job in this collection made its id) is
         // updated: a row with the same id that another writer made is not the run's, and the create fails as a create
@@ -2403,7 +2383,7 @@ fn run_rows(database: &Database, run: &JobRun, ops: &[Op], generated: &[usize]) 
             job_id = %run.id,
             collection = %collection,
             place,
-            "job_create_as_update: a create of a run again has an id of the run whose row an earlier run made; it updates that row"
+            "job_create_as_update: a create of a run again has an id whose row an earlier run made; it updates that row"
         );
         places.push(place);
     }
@@ -2412,15 +2392,15 @@ fn run_rows(database: &Database, run: &JobRun, ops: &[Op], generated: &[usize]) 
 
 /// A request of server code on the open transaction: in a job run again or after a divergence, a write with creates
 /// that `run_rows` finds goes as a `JobWrite`. Each other request goes as it is.
-async fn job_write(outside: &Outside, again: bool, request: TxRequest, generated: Vec<usize>) -> Result<TxRequest, DbError> {
+async fn job_write(outside: &Outside, again: bool, request: TxRequest) -> Result<TxRequest, DbError> {
     let Some(run) = outside.job.clone().filter(|run| again || run.has_diverged()) else { return Ok(request) };
-    if generated.is_empty() || !matches!(request, TxRequest::Write { .. }) {
+    if !matches!(&request, TxRequest::Write { ops, .. } if ops.iter().any(|op| matches!(op, Op::Insert { .. }))) {
         return Ok(request);
     }
     let database = outside.database.clone();
     blocking(move || {
         let TxRequest::Write { ops, .. } = &request else { return Ok(request) };
-        let as_updates = run_rows(&database, &run, ops, &generated)?;
+        let as_updates = run_rows(&database, &run, ops)?;
         Ok(if as_updates.is_empty() { request } else { TxRequest::JobWrite { write: Box::new(request), as_updates } })
     })
     .await
@@ -2473,16 +2453,21 @@ fn ended() -> DbError {
 /// The reads of a record write before its server session: the stored answer of its key, and the creates of a run
 /// again (see `write`).
 fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) -> Result<Ready, DbError> {
-    let Target { authority, origin, mut ops, records, key, run, generated } = target;
+    let Target { authority, origin, mut ops, records, key, run } = target;
     if claim.is_gone() {
         return Err(ended());
     }
     // A run again: a stored refusal is the answer, and a stored commit goes to the writer with no session and no guard,
     // and the writer gives its stored answer (the records as they were at the commit). Only this run writes the keys of
     // its job, so the writer finds what this read finds.
-    let stored = match &key {
-        Some(key) => database.stored_job_answer(key, &authority, &ops).map_err(|cause| DbError::from(&cause))?,
-        None => None,
+    // After a divergence the key is not read: the write replaces what it holds.
+    let (key, stored) = match key {
+        Some(key @ JobWriteKey::Replace { .. }) => (Some(key.replacing_write(&authority, &ops)), None),
+        Some(key) => {
+            let stored = database.stored_job_answer(&key, &authority, &ops).map_err(|cause| DbError::from(&cause))?;
+            (Some(key), stored)
+        }
+        None => (None, None),
     };
     let (key, replayed) = match (stored, key, &run) {
         // The diverged write replaces the key at its place, with the hash of the ops as the code sent them.
@@ -2493,10 +2478,10 @@ fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) 
         (Some(Ok(_)), key, _) => (key, true),
         (None, key, _) => (key, false),
     };
-    // After a divergence a create with an id of the run meets the row that an earlier run made with it: it updates that
-    // row, so the run ends with the values of this run and no `conflict` (spec 11.4).
+    // After a divergence a create meets the row that an earlier run made with its id: it updates that row, so the run
+    // ends with the values of this run and no `conflict` (spec 11.4).
     if let Some(run) = run.as_ref().filter(|run| run.has_diverged()) {
-        for place in run_rows(database, run, &ops, &generated)? {
+        for place in run_rows(database, run, &ops)? {
             if let Some(op) = ops.get_mut(place) {
                 op.create_as_update();
             }

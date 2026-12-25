@@ -190,14 +190,14 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
 
     /// Compares the writes of the transaction with what `key` stores (G130).
     fn job_check(&mut self, key: &JobWriteKey) -> TxReply {
-        let (hash, emulated) = self.w.batch.job.as_ref().map_or_else(|| (JobTx::default().hash(), 0), |job| (job.hash(), job.emulated));
+        let hash = self.w.batch.job.as_ref().map_or_else(|| JobTx::default().hash(), JobTx::hash);
         let checked = match stored_transaction_on(self.w.conn, key) {
             Ok(None) => Ok(JobChecked::New),
             Ok(Some(stored)) if stored.fresh => Ok(JobChecked::Fresh),
             Ok(Some(stored)) => stored_key(self.w.conn, &Keyed::job_transaction(key, hash)).map(|answer| match answer {
                 None => JobChecked::New,
                 Some(Ok(_)) => JobChecked::Same(stored.result),
-                Some(Err(WriteError::KeyReused)) => JobChecked::Differs { conflict: emulated > 0 },
+                Some(Err(WriteError::KeyReused)) => JobChecked::Differs,
                 Some(Err(refusal)) => JobChecked::Refused(DbError::from(&refusal)),
             }),
             Err(error) => Err(error),
@@ -227,9 +227,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 }
             }
         }
-        if let Some(mut job) = self.w.batch.job.take() {
+        if let Some(job) = &self.w.batch.job {
             job.adjust(self.w, &mut request);
-            self.w.batch.job = Some(job);
         }
         let raw = matches!(request, TxRequest::Sql { .. }).then_some(self.w.batch.raw_writes);
         let reply = self.dispatch_in_time(request, session);
@@ -565,14 +564,17 @@ struct JobStore {
     created: Option<String>,
 }
 
-/// The [`JobStore`] of `commit` with the writes `job`.
-fn job_store(commit: JobCommit, job: &JobTx) -> Result<Box<JobStore>, WriteError> {
+/// The [`JobStore`] of `commit` with the writes `job`: `None` for a transaction with no `JobBegin`, whose writes the
+/// writer did not follow, so it stores the result (bounded, as each stored answer) and no creates.
+fn job_store(commit: JobCommit, job: Option<JobTx>) -> Result<Box<JobStore>, WriteError> {
     let ordered = commit.key.number().is_some();
+    let wrote = job.as_ref().is_none_or(JobTx::wrote);
+    let job = job.unwrap_or_default();
     let created = ordered
         .then(|| serde_json::to_string(&job.touched.stored()))
         .transpose()
         .map_err(|error| write_storage(format!("the creates of a job write key: {error}")))?;
-    let result = (!ordered || job.wrote()).then_some(commit.result);
+    let result = (!ordered || wrote).then_some(commit.result);
     Ok(Box::new(JobStore { keyed: Keyed::job_transaction(&commit.key, job.hash()), result, created }))
 }
 
@@ -668,8 +670,8 @@ pub(crate) fn serve_transaction(
                     let _ = reply.send(answer);
                 }
                 None => {
-                    let job = w.batch.job.take().unwrap_or_default();
-                    match key.map(|commit| job_store(commit, &job)).transpose() {
+                    let job = w.batch.job.take();
+                    match key.map(|commit| job_store(commit, job)).transpose() {
                         Ok(store) => break Stop::Commit(reply, claim, store),
                         Err(error) => {
                             let _ = reply.send(TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(error))));

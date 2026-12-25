@@ -985,10 +985,10 @@ jobs.define('d', async ({ job }) => {
     assert_eq!((events[0].field("job_id"), events[0].field("collection")), (Some(job.as_str()), Some("notes/results")));
 }
 
-/// The twin of Q6: a create with an id that the app gave (not an id of the run) stays a create in the rerun: it fails
-/// with `conflict`, and no create becomes an update.
+/// The twin of Q6 (G130): a create with an id that the app gave, of a row that the first run made, becomes an update
+/// too, so the job does not fail for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rerun_create_of_an_id_that_the_app_gave_stays_a_create() {
+async fn a_rerun_create_of_an_id_that_the_app_gave_updates_the_row_of_the_first_run() {
     let given = test_id("given");
     let server = server_with_jobs(
         SCHEMA,
@@ -1004,11 +1004,9 @@ async fn a_rerun_create_of_an_id_that_the_app_gave_stays_a_create() {
     server.idle().await;
     server.advance(ms(10_000));
     server.idle().await;
-    let row = server.job_row("d");
-    assert_eq!(row.state, "failed");
-    assert!(row.error.as_deref().is_some_and(|error| error.contains("exists already")), "{row:?}");
-    assert_eq!(server.rows_with_ids(), [(given, "v1".to_string(), None)]);
-    assert!(server.events.named("job_create_as_update").is_empty());
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+    assert_eq!(server.rows_with_ids(), [(given, "v2".to_string(), None)]);
+    assert_eq!(server.events.named("job_create_as_update").len(), 1, "{:?}", server.events.all());
 }
 
 /// Review 4, item 1: after a divergence, a create of an id of the run whose row this job did NOT make (bob wrote a row

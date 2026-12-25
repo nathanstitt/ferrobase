@@ -58,9 +58,6 @@ pub(crate) struct JobTx {
     pub(crate) touched: Touched,
     /// A run again (the key of the place is stored): what the first run created and deleted there.
     replay: Option<Touched>,
-    /// The creates with an id of the app that [`JobTx::adjust`] made updates. A transaction with such a create does not
-    /// commit when its hash differs: it fails, as the create would.
-    pub(crate) emulated: usize,
 }
 
 /// What one request adds to the hash of the transaction.
@@ -106,38 +103,18 @@ impl JobTx {
         }
     }
 
-    /// Makes the writes of a run again run against the rows as the first run left them, so that the comparison can
-    /// finish: a create with an id that the first run created here updates the row, and a delete that the first run made
-    /// of a row that is gone does nothing. A create of an id that the run made is an update already
-    /// (`TxRequest::JobWrite`); each other one counts in `emulated`, and only a run that replays commits nothing of it.
-    /// The hash is of the request as the code sent it ([`part`]), so this changes no comparison.
-    pub(crate) fn adjust(&mut self, w: &Writing<'_, '_>, request: &mut TxRequest) {
+    /// Drops each delete of a run again that the first run made of a row that is gone, so that the comparison can
+    /// finish. The hash is of the request as the code sent it ([`part`]), so this changes no comparison. The creates of
+    /// rows that an earlier run made are updates already (`TxRequest::JobWrite`).
+    pub(crate) fn adjust(&self, w: &Writing<'_, '_>, request: &mut TxRequest) {
         let (Some(first), TxRequest::Write { ops, .. }) = (&self.replay, request) else { return };
-        let mut kept = Vec::with_capacity(ops.len());
-        for mut op in ops.drain(..) {
-            match &op {
-                Op::Insert { collection, row } => {
-                    if let Some(Value::Text(id)) = row.get("id")
-                        && first.created.contains(&(collection.to_string(), id.clone()))
-                        // A failed read leaves the create as it is: it then fails as a create.
-                        && exists(w, collection, &RowId::from(id.clone())) == Some(true)
-                    {
-                        self.emulated += 1;
-                        op.create_as_update();
-                    }
-                }
-                // Only a read that found no row drops a delete.
-                Op::Delete { collection, id } => {
-                    let first_deleted = first.deleted.contains(&(collection.to_string(), id.as_str().to_string()));
-                    if first_deleted && exists(w, collection, id) == Some(false) {
-                        continue;
-                    }
-                }
-                Op::Update { .. } => {}
+        ops.retain(|op| match op {
+            // Only a read that found no row drops a delete: a failed one leaves it, and it then fails as a delete.
+            Op::Delete { collection, id } => {
+                !(first.deleted.contains(&(collection.to_string(), id.as_str().to_string())) && exists(w, collection, id) == Some(false))
             }
-            kept.push(op);
-        }
-        *ops = kept;
+            Op::Insert { .. } | Op::Update { .. } => true,
+        });
     }
 }
 

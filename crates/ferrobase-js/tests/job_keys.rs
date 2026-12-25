@@ -282,10 +282,9 @@ fn the_order_number_counts_only_writes() {
 }
 
 /// K3 (changed by the ruling after the review of Task 2B): a run again that makes another write at a place stops the
-/// replay: that write goes out as a new write with no key, as with no keys at all. Here it is a second create of n1, so
-/// it fails with `conflict`, not `key_reused`; the row keeps the values of the first run, and the server logs
-/// `job_replay_diverged` with the job id and the place. Mutation: a hash mismatch is the answer (no divergence) → the
-/// code is `key_reused`.
+/// replay: that write goes out as a new write. Here it is a second create of n1, a row of the run, so it updates that
+/// row (G130), not `key_reused`, and the server logs `job_replay_diverged` with the job id and the place. Mutation: a
+/// hash mismatch is the answer (no divergence) → the code is `key_reused`.
 #[test]
 fn another_write_at_a_place_stops_the_replay() {
     let (n1, owner) = (id("n1"), id("alice"));
@@ -298,11 +297,8 @@ fn another_write_at_a_place_stops_the_replay() {
     ));
     assert_eq!(server.run("one", "{\"title\":\"a\"}"), Ok("\"ok\"".to_string()));
     let events = collect_events();
-    match server.run_logged(&events, "one", "{\"title\":\"b\"}") {
-        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
-        other => panic!("the new write of the run again did not throw conflict: {other:?}"),
-    }
-    assert_eq!(server.title("n1"), Some(Value::Text("a".to_string())));
+    assert_eq!(server.run_logged(&events, "one", "{\"title\":\"b\"}"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.title("n1"), Some(Value::Text("b".to_string())));
     let diverged = events.named("job_replay_diverged");
     assert_eq!(diverged.len(), 1, "{:?}", events.all());
     assert_eq!((diverged[0].field("job_id"), diverged[0].field("place")), (Some(JOB), Some("0")));
@@ -499,7 +495,7 @@ fn a_run_whose_writes_depend_on_its_reads_stops_the_replay_and_ends() {
     let events = collect_events();
     assert_eq!(server.run_logged(&events, "sweep", "{\"fail\":false}"), Ok("\"ok\"".to_string()));
     assert_eq!(server.count(&notes()), 0);
-    assert_eq!(server.job_keys().len(), 1, "a write after the divergence stored a key");
+    assert_eq!(server.job_keys().len(), 2, "each write of the diverged run has the key of its place");
     let diverged = events.named("job_replay_diverged");
     assert_eq!(diverged.len(), 1, "{:?}", events.all());
     assert_eq!((diverged[0].field("job_id"), diverged[0].field("place")), (Some(JOB), Some("0")));
@@ -647,7 +643,7 @@ fn a_rerun_with_some_same_and_some_new_transactions() {
         .collect();
     titles.sort();
     assert_eq!(titles, ["a", "b", "d", "x"]);
-    assert_eq!(server.job_keys(), keys, "a transaction after the divergence stored a key");
+    assert_eq!(server.job_keys().len(), keys.len() + 1, "each transaction of the diverged run has the key of its place");
     let diverged = events.named("job_replay_diverged");
     assert_eq!(diverged.len(), 1, "{:?}", events.all());
     assert_eq!(diverged[0].field("place"), Some("2"));
@@ -720,10 +716,10 @@ jobs.define('move', async ({{ payload }}) => {{
     assert_eq!(server.count(&notes()), 1);
 }
 
-/// G130: a create with an id of the app is no create of the run (the rule of a record write): when the transaction of a
-/// run again writes other values, it fails with `conflict` and leaves the row.
+/// G130: a create with an id of the app of a row that the run made: when the transaction of a run again writes other
+/// values, it updates that row (the one rule of G118), and the next run replays it.
 #[test]
-fn a_diverged_transaction_create_with_an_id_of_the_app_is_a_conflict() {
+fn a_diverged_transaction_create_with_an_id_of_the_app_updates_the_row_of_the_run() {
     let (own, owner) = (id("own"), id("alice"));
     let server = server(&format!(
         "jobs.define('own', async ({{ payload }}) => {{
@@ -733,11 +729,11 @@ fn a_diverged_transaction_create_with_an_id_of_the_app_is_a_conflict() {
 "
     ));
     assert_eq!(server.run("own", "{\"title\":\"a\"}"), Ok("\"ok\"".to_string()));
-    match server.run("own", "{\"title\":\"b\"}") {
-        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
-        other => panic!("the create replaced the row: {other:?}"),
-    }
-    assert_eq!(server.title("own"), Some(Value::Text("a".to_string())));
+    assert_eq!(server.run("own", "{\"title\":\"b\"}"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.title("own"), Some(Value::Text("b".to_string())));
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "own", "{\"title\":\"b\"}"), Ok("\"ok\"".to_string()));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
 }
 
 /// G130 (M2): a replayed transaction drops only the deletes that the first run made: a delete of another row that is
@@ -875,8 +871,62 @@ jobs.define('one', async ({{ payload }}) => {{
     assert_eq!((server.jobs(), server.seq(), server.job_keys(), server.count(&notes())), (2, after, keys, 1));
 }
 
+/// G130 (I3): each write of a diverged run replaces the key of its place, also at the places after the divergence, so
+/// the next run replays them all. Run 2 diverges at place 1 and writes places 1 and 2. Mutation: a write after the
+/// divergence has no key → run 3 diverges at place 2 and enqueues again.
+#[test]
+fn every_write_of_a_diverged_run_replaces_the_key_of_its_place() {
+    let (n1, owner) = (id("n1"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('other', () => {{}})
+jobs.define('one', async ({{ payload }}) => {{
+    await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'first' }})
+    await db.update('notes/notes', '{n1}', {{ title: payload.title }})
+    await db.transaction(async (tx) => {{ await jobs.enqueue('other', {{ title: payload.title }}, {{ delay: 60_000 }}) }})
+    if (payload.fail) throw new Error('the run stops after its writes')
+    return 'ok'
+}})
+"
+    ));
+    assert!(matches!(server.run("one", "{\"title\":\"a\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert!(matches!(server.run("one", "{\"title\":\"b\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let (after, keys) = (server.seq(), server.job_keys());
+    assert_eq!((server.jobs(), keys.len()), (2, 3));
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "one", "{\"title\":\"b\",\"fail\":false}"), Ok("\"ok\"".to_string()));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+    assert_eq!((server.jobs(), server.seq(), server.job_keys()), (2, after, keys));
+    assert_eq!(server.title("n1"), Some(Value::Text("b".to_string())));
+}
+
+/// G130: after a divergence, a create with an id of the app of a row that an earlier run of the job made updates that
+/// row (the one rule of G118), so a retry does not fail for ever. A row that another writer made stays, and the create
+/// is a `conflict`. Mutation: only an id of `newId()` becomes an update → `conflict` at each run again.
+#[test]
+fn after_a_divergence_a_create_with_an_id_of_the_app_updates_the_row_of_the_run() {
+    let (own, other, owner) = (id("own"), id("other"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('one', async ({{ payload }}) => {{
+    await db.create('notes/notes', {{ owner: '{owner}', private: false, title: payload.title }})
+    await db.create('notes/notes', {{ id: payload.id, owner: '{owner}', private: false, title: payload.title }})
+    return 'ok'
+}})
+"
+    ));
+    let payload = |title: &str, row: &str| format!("{{\"title\":\"{title}\",\"id\":\"{row}\"}}");
+    assert_eq!(server.run("one", &payload("a", &own)), Ok("\"ok\"".to_string()));
+    assert_eq!(server.run("one", &payload("b", &own)), Ok("\"ok\"".to_string()));
+    assert_eq!((server.title("own"), server.count(&notes())), (Some(Value::Text("b".to_string())), 2));
+    server.db.write_as(&Authority::Full, vec![note("other", "theirs")]).unwrap();
+    match server.run("one", &payload("c", &other)) {
+        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
+        result => panic!("the create replaced the row of another writer: {result:?}"),
+    }
+    assert_eq!(server.title("other"), Some(Value::Text("theirs".to_string())));
+}
+
 /// P5 (review of Task 2B): the authority of a write is part of its hash. Run 1 writes n1 as alice; run 2 writes the same
-/// row with full authority: that is another write, so the replay stops, and the new write fails with `conflict`.
+/// row with full authority: that is another write, so the replay stops, and the new write updates the row of the run.
 /// Mutation: the hash has the ops only → run 2 replays the write of alice and returns `ok`.
 #[test]
 fn the_authority_is_part_of_the_hash_of_a_job_write() {
@@ -892,15 +942,14 @@ fn the_authority_is_part_of_the_hash_of_a_job_write() {
     ));
     let as_alice = format!("{{\"user\":{},\"fail\":true}}", user_json(&alice()));
     assert!(matches!(server.run("who", &as_alice), Err(CallError::Thrown { .. })));
-    match server.run("who", "{\"user\":null,\"fail\":false}") {
-        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
-        other => panic!("the write with full authority replayed the write of alice: {other:?}"),
-    }
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "who", "{\"user\":null,\"fail\":false}"), Ok("\"ok\"".to_string()));
+    assert_eq!(events.named("job_replay_diverged").len(), 1, "the write of alice was replayed: {:?}", events.all());
 }
 
 /// P6 (review of Task 2B): a transaction at the place of a stored record write is a divergence too: the transaction
-/// runs with no key, and its create of the row that the first run made fails with `conflict`. Mutation: the begin gives
-/// the mismatch as the answer → `key_reused`.
+/// replaces that key, and its create of the row that the first run made updates it. Mutation: the begin gives the
+/// mismatch as the answer → `key_reused`.
 #[test]
 fn a_transaction_at_the_place_of_a_record_write_stops_the_replay() {
     let (n5, owner) = (id("n5"), id("alice"));
@@ -915,10 +964,7 @@ fn a_transaction_at_the_place_of_a_record_write_stops_the_replay() {
     ));
     assert_eq!(server.run("shape", "{\"tx\":false}"), Ok("\"ok\"".to_string()));
     let events = collect_events();
-    match server.run_logged(&events, "shape", "{\"tx\":true}") {
-        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
-        other => panic!("the transaction did not run as a new write: {other:?}"),
-    }
+    assert_eq!(server.run_logged(&events, "shape", "{\"tx\":true}"), Ok("\"ok\"".to_string()));
     assert_eq!(events.named("job_replay_diverged").len(), 1, "{:?}", events.all());
     assert_eq!(server.job_keys().len(), 1);
 }

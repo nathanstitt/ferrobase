@@ -686,9 +686,8 @@ pub enum TxRequest {
         as_updates: Vec<usize>,
     },
     /// The first request of the transaction of a job run at an order number (G130): the writer keeps the hash of each
-    /// write and of the authority of each read for its key. When the key is stored (a run again), a create of a row
-    /// that the first run created here updates it and a delete that the first run made of a row that is gone does
-    /// nothing. The answer is [`TxReply::Allowed`]: true for a run again, also for a key that the commit replaces.
+    /// write and of the authority of each read for its key. When the key is stored (a run again), a delete that the
+    /// first run made of a row that is gone does nothing. The answer is [`TxReply::Allowed`]: true for a run again, also for a key that the commit replaces.
     JobBegin {
         /// The key of the transaction.
         key: crate::write_key::JobWriteKey,
@@ -713,10 +712,7 @@ pub enum JobChecked {
     /// The same hash is stored with a refusal: roll back and give it.
     Refused(DbError),
     /// Another hash is stored: the run diverged. Commit, and replace the key.
-    Differs {
-        /// A create with an id of the app met the row that the first run made: it is a `conflict`, so roll back.
-        conflict: bool,
-    },
+    Differs,
 }
 
 impl TxRequest {

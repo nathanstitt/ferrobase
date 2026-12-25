@@ -1657,16 +1657,10 @@ let newIdCount = 0
 let txScope = null
 let txIndex = 0
 
-// The ids that this job run made from its job id (`makeId` with a label), so that a create with such an id says so
-// (`generated`): after a divergence Rust turns the create into an update of the row that an earlier run made with it.
-let runIds = new MapConstructor()
-
 /** A new id: the id of `label` in a job run, else a random ULID that Rust makes. */
 function makeId(label) {
     if (jobRunId === null || label === null) return native.newId()
-    const id = native.jobId(jobRunId, label)
-    MapSet(runIds, id, true)
-    return id
+    return native.jobId(jobRunId, label)
 }
 
 /**
@@ -1680,25 +1674,16 @@ function writeScope(view, key) {
     return `w:${nextOrder++}`
 }
 
-/**
- * Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from
- * its label. In a job run a create whose id the run made (here, or by `newId()`) says so (`generated`): after a
- * divergence Rust turns it into an update of the row that an earlier run made with that id (spec 11.4).
- */
+/** Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from its label. */
 function assignIds(view, ops, scope) {
     let index = 0
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i]
-        if (op.create === undefined) continue
-        if (op.record.id !== undefined) {
-            if (jobRun && MapGet(runIds, op.record.id) === true) defineValue(op, 'generated', true)
-            continue
-        }
+        if (op.create === undefined || op.record.id !== undefined) continue
         let label = null
         if (view === 'tx') label = txScope === null ? null : `${txScope}:${txIndex++}`
         else if (scope !== null) label = `${scope}:${index++}`
         defineValue(op.record, 'id', makeId(label))
-        if (label !== null && jobRunId !== null) defineValue(op, 'generated', true)
     }
 }
 
@@ -3191,7 +3176,6 @@ async function runCall(kind, index, input) {
         jobRunId = jobRun && typeof context.__afterIds === 'string' ? context.__afterIds : null
         delete context.__afterIds
     }
-    runIds = new MapConstructor()
     callKind = kind
     resetTimers()
     nextOrder = 0
