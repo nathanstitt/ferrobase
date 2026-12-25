@@ -865,6 +865,23 @@ mod tests {
         assert_eq!(convert(vec![raw(Some(not_utf8), None)]), vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, None)]);
     }
 
+    /// A stored json text with a token key of serde_json does not convert: its row is unreadable.
+    #[test]
+    fn an_old_row_with_a_token_key_in_its_json_is_unreadable() {
+        let json = r#"{"formatVersion":6,"collections":{"items":{"fields":{"data":{"type":"json","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), json).unwrap();
+        let columns = BTreeMap::from([(items(), vec!["id".into(), "data".into(), "_version".into()])]);
+        for marker in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+            let old = vec![
+                Stored::Text(crate::test_id("i1").into_bytes()),
+                Stored::Text(format!(r#"{{"{marker}":"1"}}"#).into_bytes()),
+                Stored::Integer(1),
+            ];
+            let changes = to_changes(vec![raw(Some(old), None)], &schema, &table_names(&schema), &columns);
+            assert_eq!(changes, vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, None)], "{marker}");
+        }
+    }
+
     /// The operations of the hooked changes of `raw`, read with `schema`; `None` for an unreadable change. The tables and
     /// the columns come from [`schema()`].
     fn hooked(raw: Vec<RawChange>, schema: &Schema) -> Vec<(Operation, Option<RecordChange>)> {

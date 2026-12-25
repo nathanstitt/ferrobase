@@ -182,14 +182,14 @@ fn scalar_from_json(value: serde_json::Value) -> Result<Scalar, serde_json::Valu
 #[derive(Debug, Clone)]
 pub struct StoredJson(Arc<str>);
 
-/// The value of the stored text of a `json` field. The check accepts exactly what a parse into a `serde_json::Value`
-/// accepts: also its recursion limit and its check of `\u` escapes. A text with an object whose first key is serde_json's
-/// number token or raw-value token is read in its own way by that parse (`arbitrary_precision`, `raw_value`), so it is
-/// parsed as before (rulings R15 and R25 of G118), whatever the features of the build.
+/// The value of the stored text of a `json` field. `ferrobase_json::check_text` refuses a key that serde_json reads as
+/// its own marker; then the check accepts exactly what a parse into a `serde_json::Value` accepts: also its recursion
+/// limit and its check of `\u` escapes.
 fn stored_json(text: &str) -> Result<Value, serde_json::Error> {
-    if serde_json::from_str::<Checked>(text)?.token_object {
-        return serde_json::from_str(text).map(Value::Json);
-    }
+    ferrobase_json::check_text(text.as_bytes())?;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    Checked::deserialize(&mut deserializer)?;
+    deserializer.end()?;
     Ok(Value::StoredJson(StoredJson(Arc::from(text))))
 }
 
@@ -204,11 +204,10 @@ impl StoredJson {
     ///
     /// # Errors
     ///
-    /// The error of the parse. The check accepts what the parse accepts, and sends each text that the parse reads in its
-    /// own way (the token objects) to the parse, so a value that `Value::from_stored` made is expected not to fail.
-    /// Callers still map the error.
+    /// The error of the parse. The check accepts what the parse accepts, so a value that `Value::from_stored` made is
+    /// expected not to fail. Callers still map the error.
     pub fn value(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::from_str(self.text())
+        ferrobase_json::from_str(self.text())
     }
 }
 
@@ -221,29 +220,10 @@ impl Serialize for StoredJson {
     }
 }
 
-/// The key by which serde_json (`arbitrary_precision`) gives a number as a map of one entry to its text.
-const NUMBER_TOKEN: &str = "$serde_json::private::Number";
-
-/// The key by which serde_json (`raw_value`) gives a raw value. That feature is on in the product (axum and swc turn it
-/// on), and then a parse into a `serde_json::Value` reads an object with this first key as a raw value.
-const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
-
 /// A JSON value that was checked and not kept. It goes through `deserialize_any`, as the Deserialize of
 /// `serde_json::Value` does, so it has the same recursion limit and the same check of strings. `IgnoredAny` skips a value
 /// with neither check, so it accepts a text that a parse refuses.
-#[derive(Default)]
-struct Checked {
-    /// The text has an object whose first key is [`RAW_VALUE_TOKEN`], or [`NUMBER_TOKEN`] as a written key (not a
-    /// number): a parse reads such an object in its own way.
-    token_object: bool,
-    /// A string equal to [`NUMBER_TOKEN`].
-    is_token: bool,
-    /// A string equal to [`RAW_VALUE_TOKEN`].
-    is_raw_token: bool,
-    /// A string that serde_json gave as an owned `String`: only the text of a number comes so. A string of the text comes
-    /// borrowed, or through the scratch buffer.
-    owned: bool,
-}
+struct Checked;
 
 impl<'de> Deserialize<'de> for Checked {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Checked, D::Error> {
@@ -261,43 +241,39 @@ impl<'de> serde::de::Visitor<'de> for CheckedVisitor {
     }
 
     fn visit_bool<E>(self, _: bool) -> Result<Checked, E> {
-        Ok(Checked::default())
+        Ok(Checked)
     }
 
     fn visit_i64<E>(self, _: i64) -> Result<Checked, E> {
-        Ok(Checked::default())
+        Ok(Checked)
     }
 
     fn visit_i128<E>(self, _: i128) -> Result<Checked, E> {
-        Ok(Checked::default())
+        Ok(Checked)
     }
 
     fn visit_u64<E>(self, _: u64) -> Result<Checked, E> {
-        Ok(Checked::default())
+        Ok(Checked)
     }
 
     fn visit_u128<E>(self, _: u128) -> Result<Checked, E> {
-        Ok(Checked::default())
+        Ok(Checked)
     }
 
     fn visit_f64<E>(self, _: f64) -> Result<Checked, E> {
-        Ok(Checked::default())
+        Ok(Checked)
     }
 
-    fn visit_str<E>(self, text: &str) -> Result<Checked, E> {
-        Ok(Checked { is_token: text == NUMBER_TOKEN, is_raw_token: text == RAW_VALUE_TOKEN, ..Checked::default() })
-    }
-
-    fn visit_string<E>(self, text: String) -> Result<Checked, E> {
-        Ok(Checked { is_token: text == NUMBER_TOKEN, is_raw_token: text == RAW_VALUE_TOKEN, owned: true, ..Checked::default() })
+    fn visit_str<E>(self, _: &str) -> Result<Checked, E> {
+        Ok(Checked)
     }
 
     fn visit_unit<E>(self) -> Result<Checked, E> {
-        Ok(Checked::default())
+        Ok(Checked)
     }
 
     fn visit_none<E>(self) -> Result<Checked, E> {
-        Ok(Checked::default())
+        Ok(Checked)
     }
 
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Checked, D::Error> {
@@ -305,24 +281,14 @@ impl<'de> serde::de::Visitor<'de> for CheckedVisitor {
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<Checked, A::Error> {
-        let mut token_object = false;
-        while let Some(item) = items.next_element::<Checked>()? {
-            token_object |= item.token_object;
-        }
-        Ok(Checked { token_object, ..Checked::default() })
+        while items.next_element::<Checked>()?.is_some() {}
+        Ok(Checked)
     }
 
-    /// Also a number: serde_json gives a number as a map of [`NUMBER_TOKEN`] to its text as an owned `String`. An
-    /// object of the text with that first key has a value that is not so. A first key [`RAW_VALUE_TOKEN`] always comes
-    /// from the text: this check reads no raw value.
+    /// Also a number: with `arbitrary_precision`, serde_json gives a number as a map of one entry to its text.
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<Checked, A::Error> {
-        let mut token_object = false;
-        let mut first = true;
-        while let Some((key, value)) = fields.next_entry::<Checked, Checked>()? {
-            token_object |= value.token_object || (first && (key.is_raw_token || (key.is_token && !value.owned)));
-            first = false;
-        }
-        Ok(Checked { token_object, ..Checked::default() })
+        while fields.next_entry::<Checked, Checked>()?.is_some() {}
+        Ok(Checked)
     }
 }
 
@@ -724,46 +690,22 @@ mod tests {
         assert_eq!(written, r#"{"a":1.50}"#);
     }
 
-    /// Ruling R15: with `arbitrary_precision`, an object whose first key is serde_json's number token is a number to a
-    /// parse. Such a text reads as the parse reads it: an error for text that is no number, else the number.
+    /// A stored text with a token key of serde_json is refused, at each depth, at each place in its object and with an
+    /// escape in the key: a parse would read such an object as other JSON. The twin: the token as a string value is text.
     #[test]
-    fn a_stored_object_with_the_number_token_reads_as_the_parse_reads_it() {
-        let wrong = r#"{"$serde_json::private::Number":"x"}"#;
-        let result = Value::from_stored(&FieldType::Json, ValueRef::Text(wrong.as_bytes()));
-        assert!(matches!(result, Err(StoredValueError::Json(_))), "{result:?}");
-        assert!(serde_json::from_str::<serde_json::Value>(wrong).is_err());
-
-        let one = stored_json(r#"{"$serde_json::private::Number":"1"}"#);
-        assert!(matches!(&one, Value::Json(json) if *json == serde_json::json!(1)), "{one:?}");
-        assert_eq!(serde_json::to_string(&one).unwrap(), "1");
-    }
-
-    /// The scan finds the number token in a nested object and in a key with an escape, as the parse reads each.
-    #[test]
-    fn a_nested_or_escaped_number_token_reads_as_the_parse_reads_it() {
-        for text in [r#"[{"$serde_json::private::Number":"1"}]"#, r#"{"$serde_json::private::Num\u0062er":"1"}"#] {
-            let stored = stored_json(text);
-            let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
-            assert!(matches!(&stored, Value::Json(json) if *json == parsed), "{text}: {stored:?}, the parse {parsed:?}");
-        }
-    }
-
-    /// Ruling R25: serde_json's `raw_value` feature is on in the product (axum and swc turn it on), and then a parse reads
-    /// an object whose first key is the raw-value token in its own way. Such a text reads as the parse of this build reads
-    /// it, with the feature on and with it off.
-    #[test]
-    fn a_stored_object_with_the_raw_value_token_reads_as_the_parse_reads_it() {
+    fn a_stored_text_with_a_token_key_is_refused() {
         for text in [
+            r#"{"$serde_json::private::Number":"1"}"#,
+            r#"[{"$serde_json::private::Number":"1"}]"#,
+            r#"{"a":1,"$serde_json::private::Number":"1"}"#,
+            r#"{"$serde_json::private::Num\u0062er":"1"}"#,
             r#"{"$serde_json::private::RawValue":"[1]"}"#,
             r#"{"$serde_json::private::RawValue":5}"#,
-            r#"{"$serde_json::private::RawValue":"[1"}"#,
         ] {
-            let stored = Value::from_stored(&FieldType::Json, ValueRef::Text(text.as_bytes()));
-            match (stored, serde_json::from_str::<serde_json::Value>(text)) {
-                (Ok(Value::Json(stored)), Ok(parsed)) => assert_eq!(stored, parsed, "{text}"),
-                (Err(StoredValueError::Json(_)), Err(_)) => {}
-                (stored, parsed) => panic!("{text}: from_stored gave {stored:?}, the parse {parsed:?}"),
-            }
+            let result = Value::from_stored(&FieldType::Json, ValueRef::Text(text.as_bytes()));
+            assert!(matches!(result, Err(StoredValueError::Json(_))), "{text}: {result:?}");
         }
+        let twin = stored_json(r#"["$serde_json::private::Number","$serde_json::private::RawValue"]"#);
+        assert!(matches!(twin, Value::StoredJson(_)), "{twin:?}");
     }
 }

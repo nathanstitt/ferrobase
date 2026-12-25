@@ -3306,7 +3306,7 @@ pub(crate) struct StoredAnswer<'a> {
 fn stored_answer_records(text: Option<&str>) -> Result<Vec<Row>, WriteError> {
     text.map_or_else(
         || Ok(Vec::new()),
-        |text| serde_json::from_str(text).map_err(|e| write_storage(format!("the stored answer of a write key does not parse: {e}"))),
+        |text| ferrobase_json::from_str(text).map_err(|e| write_storage(format!("the stored answer of a write key does not parse: {e}"))),
     )
 }
 
@@ -10077,7 +10077,7 @@ impl Database {
                     .map_err(|error| QueryError::Storage(error.to_string()))?;
                 let Some(created) = row else { return Ok(false) };
                 let Some(created) = created else { continue };
-                let created: Vec<(String, String)> = serde_json::from_str(&created)
+                let created: Vec<(String, String)> = ferrobase_json::from_str(&created)
                     .map_err(|error| QueryError::Storage(format!("the stored creates of a job write key do not parse: {error}")))?;
                 if created.contains(&wanted) {
                     return Ok(true);
