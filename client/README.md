@@ -268,7 +268,7 @@ routes.post('/embeds', async (request, ctx) => {
 
 - `fn({ params, path }, ctx)` runs at each load of a matched page, with no user. `ctx` is `{ params, admin: { db } }` (frozen). `ctx.admin.db` has full authority; the imported `db` throws `unavailable_here`. The answer is `'any'`, `'none'` or a list of at most 32 origins (`https://host[:port]`, or `http://` for local development). Use `https` origins in production.
 - Each failure (a throw, a timeout, a bad answer, one bad origin, the server busy) gives `'none'`, and the page still loads. The server replaces only the `frame-ancestors` part of the policy, and removes `X-Frame-Options` only when an origin can frame the page.
-- Each load of a matched page counts in class R, by the client address. At most 4 frame calls run at one time; a load past it gets `'none'`.
+- Each load of a matched page counts in class R, by the client address. At most 4 frame calls run at one time. At most 64 more loads wait, each at most 1 s. A load that finds the queue full, or whose wait ends, gets `'none'`.
 - The page runs signed out in the frame: the browser does not send the session cookie to a frame of another site. Give the page a public route for its data, and limit that route with `ctx.limit`.
 - The policy holds only for the document that the server sent. A page that allows a frame must not link into the rest of the app and must not offer sign-in.
 - Show only the framable screen at each path that the pattern matches: do not put other client screens of the same shape under its prefix. A literal segment matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`).

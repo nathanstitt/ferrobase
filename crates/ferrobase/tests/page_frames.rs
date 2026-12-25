@@ -113,14 +113,8 @@ fn stderr_text(stderr: &mpsc::Receiver<String>) -> String {
 
 impl Served {
     fn start(app: tempfile::TempDir) -> Served {
-        Served::start_with(app, &[])
-    }
-
-    /// As [`Served::start`], with the flags `flags` of `serve`.
-    fn start_with(app: tempfile::TempDir, flags: &[&str]) -> Served {
         let data = ferrobase_testlog::private_tempdir();
-        let mut child =
-            common::serve_command(app.path(), data.path()).args(flags).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = common::serve_command(app.path(), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut pipe = child.stderr.take().unwrap();
         let (text, stderr) = mpsc::channel();
         // The receiver, not a join, waits for the reader, so a pipe that stays open fails at the guard.
@@ -399,29 +393,4 @@ fn a_package_connect_src_origin_is_in_the_framed_page_and_in_each_other_page() {
     assert_eq!(connect_src(&framed), connect_src(&plain));
     assert_eq!(frame_sources(csp(&framed)), "https://a.example");
     assert_eq!(frame_sources(csp(&plain)), "'none'");
-}
-
-/// G136: more page loads than frame call permits wait for one, so each load of a burst gets the answer of the function.
-/// The function holds its permit for 20 ms of the clock of server code (server code has no timer). Four shared threads
-/// let the four calls run at one time on a machine of any size.
-#[test]
-fn forty_page_loads_at_once_all_get_the_answer_of_the_function() {
-    let app = example_with_forms_code(
-        "import { pages } from 'ferrobase:server'\npages.frameAncestors('/p/forms/:token', () => {\n    const end = Date.now() + 20\n    while (Date.now() < end) {}\n    return 'any'\n})\n",
-    );
-    let served = Served::start_with(app, &["--shared-threads", "4"]);
-    let server = served.server();
-    let start = std::sync::Barrier::new(40);
-    let answers: Vec<String> = std::thread::scope(|scope| {
-        let loads: Vec<_> = (0..40)
-            .map(|_| {
-                ferrobase_log::spawn_scoped(scope, || {
-                    start.wait();
-                    frame_sources(csp(&navigate(server, "/p/forms/x"))).to_string()
-                })
-            })
-            .collect();
-        loads.into_iter().map(|load| load.join().unwrap()).collect()
-    });
-    assert_eq!(answers, vec!["*"; 40]);
 }

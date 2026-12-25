@@ -852,8 +852,10 @@ async fn a_page_load_past_the_queue_wait_gets_none_and_a_log() {
     tokio::time::pause();
     let mut load = pin!(policy());
     assert_eq!(futures_util::poll!(load.as_mut()), Poll::Pending, "no permit: the page load waits for one");
-    tokio::time::advance(FRAME_QUEUE_WAIT).await;
-    assert_eq!(load.await, Some(FrameAncestors::None), "the wait ended: no origin can frame the page");
+    tokio::time::advance(FRAME_QUEUE_WAIT - Duration::from_millis(1)).await;
+    assert_eq!(futures_util::poll!(load.as_mut()), Poll::Pending, "1 ms before the end of the wait");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert_eq!(load.as_mut().now_or_never(), Some(Some(FrameAncestors::None)), "the wait ended: no origin can frame the page");
     tokio::time::resume();
     let lines = log.named("frame_ancestors_failed");
     assert_eq!(lines.len(), 1, "{lines:?}");

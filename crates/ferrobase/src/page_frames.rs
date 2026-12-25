@@ -94,7 +94,7 @@ pub struct WebPages {
     pub site: Arc<Site>,
     /// The route service whose pool has the frame functions; `None` asks no function (each page keeps `'none'`).
     pub frames: Option<Arc<RouteService>>,
-    /// The frame calls that can start now, of this instance only.
+    /// The running frame calls and the waiting page loads, of this instance only.
     calls: Arc<FrameCalls>,
 }
 
@@ -158,9 +158,24 @@ pub async fn frame_policy(
 mod tests {
     //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input.
     use std::sync::Arc;
+    use std::task::Poll;
 
-    use super::{FRAME_CALL_PERMITS, WebPages};
+    use super::{FRAME_CALL_PERMITS, FrameCalls, WebPages};
     use crate::static_files::{Site, StaticSite};
+
+    /// G136: a burst of more page loads than permits, and not more than the queue holds, gets a permit for each load.
+    /// No load gives its permit back before the test lets the held ones go, and the clock is paused, so no wait ends.
+    #[tokio::test(start_paused = true)]
+    async fn forty_page_loads_at_once_all_get_a_permit() {
+        let calls = FrameCalls::default();
+        let held = calls.places.try_acquire_many(u32::try_from(FRAME_CALL_PERMITS).unwrap()).unwrap();
+        let mut loads: Vec<_> = (0..40).map(|_| Box::pin(async { calls.place().await.is_some() })).collect();
+        for load in &mut loads {
+            assert_eq!(futures_util::poll!(load.as_mut()), Poll::Pending, "no permit: the page load waits for one");
+        }
+        drop(held);
+        assert_eq!(futures_util::future::join_all(loads).await, vec![true; 40]);
+    }
 
     /// Ruling C1: the fallback of `app_router` clones `WebPages` for each request, so each clone must hold the one cap of
     /// the instance. A cap of each clone would let each request run a frame call.
