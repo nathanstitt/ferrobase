@@ -285,6 +285,7 @@ fn a_reader_cannot_write() {
     let source = card(bob, &seeded.shared_book, "shared-card.vcf");
     let answer = client.send("MOVE", &source, &[("Destination", &destination)], b"");
     assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("need-privileges"), "{}", shown(&answer));
     let shared = card_row(&dav, bob, &seeded.shared_card).unwrap_or_else(|| panic!("no shared card"));
     assert_eq!(shared["book"], json!(seeded.shared_book), "the card did not move");
     let answer = client.send("MOVE", &card(bob, &seeded.bob_book, "bob.vcf"), &[("Destination", &destination)], b"");
@@ -513,6 +514,57 @@ fn a_group_by_its_kind_column_has_its_members_checked() {
     assert_eq!(answer.status, 201, "the MOVE twin: {}", shown(&answer));
     let moved = card_row(&dav, ann, &id).unwrap_or_else(|| panic!("no row"));
     assert_eq!(moved["book"], json!(seeded.shared_book), "the group moved");
+}
+
+/// The `kind` column alone makes a COPY check the members when GET gives the stored text: a PUT stores a group, so the
+/// mark is current, then a web write takes the KIND line out of the text and keeps `kind: group`. The COPY of those
+/// bytes to `Shared`, where the members are not, is 403 `dav_group_member_invalid`: with no `kind` column the copy would
+/// be a card of no group, and no other check would refuse it.
+#[test]
+fn a_copy_of_stored_bytes_reads_the_kind_column() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let bare = String::from_utf8(fixture("g09-nokind-members-ann.vcf")).unwrap_or_default();
+    let group = bare.replace("FN:", "KIND:group\r\nFN:");
+    let source = card(ann, &seeded.ann_book, "stored-group.vcf");
+    let answer = put(&client, &source, group.as_bytes(), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let row = card_named(&dav, ann, &seeded.ann_book, "stored-group.vcf").unwrap_or_else(|| panic!("no row"));
+    let id = row["id"].as_str().unwrap_or_default().to_string();
+    let written = dav.sync_write(ann, json!([{ "op": "update", "collection": "contacts/cards", "id": id, "set": { "vcf": bare } }]));
+    assert!(written["error"].is_null(), "{written}");
+    assert_eq!(get(&client, &source, &[]).body, bare.as_bytes(), "GET gives the stored bytes, with no KIND line");
+
+    let answer = client.send("COPY", &source, &[("Destination", &card(ann, &seeded.shared_book, "copy.vcf"))], b"");
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_group_member_invalid"), "{}", shown(&answer));
+    assert_eq!(cards_of_uid(&dav, ann, "group-9@example.test").len(), 1, "no copy");
+}
+
+/// A PUT follows the new text, not the stored `kind` column: onto the group `Team`, a text of `KIND:individual` with a
+/// MEMBER line of no card is stored, and the card is a group no more. The twin: the same line in a text of `KIND:group`
+/// is 403 `dav_group_member_invalid`.
+#[test]
+fn a_put_over_a_group_follows_the_new_text() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = card(ann, &seeded.ann_book, "team.vcf");
+    let text = |kind: &str| {
+        format!(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c44\r\nKIND:{kind}\r\nFN:Team\r\n\
+             MEMBER:urn:uuid:ffffffff-0000-4000-8000-000000000000\r\nEND:VCARD\r\n"
+        )
+    };
+    let answer = put(&client, &path, text("group").as_bytes(), &[]);
+    assert_eq!(answer.status, 403, "the twin: {}", shown(&answer));
+    assert!(answer.xml().contains("dav_group_member_invalid"), "{}", shown(&answer));
+
+    let answer = put(&client, &path, text("individual").as_bytes(), &[]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let team = card_row(&dav, ann, &seeded.ann_group).unwrap_or_else(|| panic!("no team"));
+    assert_eq!(team["kind"], json!("individual"), "{team}");
 }
 
 /// Ruling 11 for MOVE (fix round 1): a MOVE of a group to a book that does not hold its members is 403

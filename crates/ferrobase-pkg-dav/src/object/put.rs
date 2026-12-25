@@ -36,7 +36,7 @@ use super::etag::etag_of;
 use super::mark::mark_of;
 use super::{CodecCtx, IndexValues, ObjectEntry, Parsed, PutOutcome, deleted_holders, rows_of_uid};
 use crate::caldav::home::CalendarRef;
-use crate::carddav::home::{BookRef, group_member_invalid, members_readable, row_is_group};
+use crate::carddav::home::{BookRef, group_member_invalid, members_readable};
 use crate::carddav::index::checked_members;
 use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
@@ -133,8 +133,8 @@ pub(crate) struct Checked {
 /// The check of the codec of `entry` on `text` for a parent with the zone `zone` (spec 16.1 step 2), in
 /// `resolve::blocking`. The log lines of the check name `entry` and the row `row` (ruling 13). A card with more than
 /// [`crate::carddav::home::MAX_MEMBERS`] members is refused here with the answer of a member that names no card (R-C5).
-/// `column_group` is true when the stored `kind` column of the row that the write reads is `group`: then the card is a
-/// group with no kind line in the text too (fix round 2 of Task 3).
+/// `column_group` is true when a COPY copies a row whose stored `kind` column is `group`: then the card is a group with
+/// no kind line in the text too (fix round 2 of Task 3). A PUT gives false: its new text alone says what the card is.
 ///
 /// # Errors
 /// The precondition refusal of the text; 500 for a panic of the parse (S35: `resolve::blocking` maps it).
@@ -527,8 +527,9 @@ impl Store<'_> {
 
 /// The write of `ops` as the user, in one transaction with the delete of the dead properties of each key of `keys`
 /// (a replaced row), after the UID check of `uid` in the calendar `parent` (the rows `own` left out) runs again (S22).
-/// Both run under the gate `objects` of the state: no other object write of this instance runs between them. The gate
-/// is held across the blocking write only, never across a hook.
+/// Both run under the gate `objects` of the state: no other object write of this instance runs between them. No
+/// `beforeWrite` or `beforeDelete` hook runs under the gate. The write itself can run up to 3 guard attempts, and each
+/// can run JS guards, so the gate is held across them.
 async fn write_checked(
     target: &Target<'_>,
     entry: &ObjectEntry,
@@ -571,17 +572,17 @@ pub async fn put_object(target: &Target<'_>, entry: &ObjectEntry, headers: &Head
     let mut place = Place::of(target.path, target.resource)?;
     let new_id = new_row_id(target.state)?;
     let subject = place.row().and_then(|row| text_of(row, "id")).unwrap_or(&new_id).to_string();
-    let group = |place: &Place| place.row().is_some_and(|row| row_is_group(entry, row));
-    let mut checked = check_text(target, entry, place.zone(), text, &subject, group(&place)).await?;
+    // A PUT writes each index column from the new text, so the text alone says if the card is a group: the stored
+    // `kind` column does not count.
+    let mut checked = check_text(target, entry, place.zone(), text, &subject, false).await?;
     let store = Store { target, entry, headers, mode: Mode::Put, new_id };
     for attempt in 0..2 {
         if attempt > 0 {
             let resource = resolve(target.state, target.user, target.mapping, target.path).await?;
             place = Place::of(target.path, &resource)?;
-            // The index read the zone of the calendar: a zone that changed since gives another index. A row that became
-            // a group since gives a member check that the first check did not make.
-            if place.zone() != checked.zone || (group(&place) && checked.members.is_empty()) {
-                checked = check_text(target, entry, place.zone(), checked.text.clone(), &subject, group(&place)).await?;
+            // The index read the zone of the calendar: a zone that changed since gives another index.
+            if place.zone() != checked.zone {
+                checked = check_text(target, entry, place.zone(), checked.text.clone(), &subject, false).await?;
             }
         }
         if let Some(outcome) = store.attempt(&place, &checked, Vec::new()).await? {
