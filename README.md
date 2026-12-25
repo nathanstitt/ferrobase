@@ -2176,7 +2176,7 @@ There is no `--dry-run`: a re-run of an environment is the check, because it cha
 
 Exit 0: done. Exit 1: an error. Exit 2: a usage error. `--json` prints the report (`env`, `run`, `state`, `seeded`, `deleted`, `kept`, `released`, `jobsRun`) as one JSON document. For a run in place, `jobsRun` is 0: the jobs that the rows set off run as normal server work.
 
-`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
+`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. `server.mail()` gives the mails that the server captured, from the control route `/_test/mail` (see "Captured mail in tests" in "Email"). A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
 
 ### A demo that removes the rows of visitors
 
@@ -4985,6 +4985,10 @@ Each key is a deployment value (see "Configuration"). A key has no flag.
 |---|---|---|---|
 | `mail.transport` | `capture` | `capture` or `smtp` | Where mail goes |
 | `mail.from` | none | `user@domain` or `Name <user@domain>` | The sender of each mail. Required for `smtp` |
+| `mail.maxAttachmentBytes` | 10 485 760 (10 MiB) | 0 to 26 214 400 (25 MiB) | The most bytes of all attachments of one `mail.send`, before encoding |
+| `mail.maxAttachments` | 10 | 0 to 50 | The most attachments of one `mail.send` |
+| `mail.maxMessageBytes` | 20 971 520 (20 MiB) | 1 048 576 to 36 700 160 (1 MiB to 35 MiB) | The most bytes of one encoded message of `mail.send` |
+| `mail.maxRecipients` | 50 | 1 to 500 | The most recipients (`to`, `cc` and `bcc`) of one `mail.send` |
 | `mail.replyTo` | none | one address | The `Reply-To` of each mail |
 | `mail.smtp.host` | none | a host name or an IP address | The SMTP server. Required for `smtp` |
 | `mail.smtp.port` | 465 for `tls`, else 587 | 1 to 65 535 | The port of the SMTP server |
@@ -4994,6 +4998,7 @@ Each key is a deployment value (see "Configuration"). A key has no flag.
 | `mail.smtp.timeoutSeconds` | 30 | 1 to 300 | The time limit of one send |
 | `mail.smtp.pool` | 2 | 1 to 64 | The most connections open at one time |
 | `mail.sendsPerMinute` | 60 | 1 to 10 000 | The most `mail.send` calls in one minute |
+| `mail.packageSendsPerMinute` | half of `mail.sendsPerMinute`, at least 1 (30) | 1 to 10 000 | The most `mail.send` calls of one package in one minute |
 
 An address is ASCII only. A host name with other letters must be written as punycode (`xn--…`). Auth uses the same rule: a sign-up, an invite, an email change or a created user with a non-ASCII local part (`josé@example.test`) or a label of more than 63 bytes is refused with `invalid_email`.
 
@@ -5032,7 +5037,7 @@ A new password has effect at the next send, with no restart. A user name with no
 
 **Connections.** The server holds no pool of idle connections. It opens one connection for each mail and closes it when the mail is sent. `mail.smtp.pool` is the most connections open at one time. Server code can use at most the larger of 1 and `pool - 1` of them, so with a `pool` of 2 or more one connection is always free for the mail of auth. The wait for a connection counts in `mail.smtp.timeoutSeconds`.
 
-**Failures.** The queue of auth mail does not retry a mail that fails: the user asks again. A send that times out can still be delivered late by the SMTP server; the server never retries it. The log line of a failed mail holds the kind, the SMTP code and the transport. It never holds an address, a subject, a text or a password.
+**Failures.** The queue of auth mail does not retry a mail that fails: the user asks again. A send that times out after the whole mail was sent can still be delivered late by the SMTP server; the server never retries it. The log line of a failed mail holds the kind, the SMTP code and the transport. No log line holds an address of the mail, a subject, a text or a password. One exception: the reply text of a refused recipient. The server replaces each word that holds `@` in that text with `<address>`, so a reply that names an address with no `@` keeps that text.
 
 ### Templates
 
@@ -5076,34 +5081,126 @@ The kinds are `reset`, `verify`, `email_change`, `email_change_notice`, `email_i
 
 ### Mail in server code
 
-The export `mail` of `ferrobase:server` sends one mail to one address, from `mail.from`. Call it again for each address.
+The export `mail` of `ferrobase:server` sends one mail from `mail.from` to the recipients of `to`, `cc` and `bcc`.
 
 ```ts
 import { mail } from 'ferrobase:server'
 
 export async function welcome(address: string, name: string): Promise<void> {
-    await mail.send({ to: address, template: 'welcome', data: { name } })
-    await mail.send({ to: address, subject: 'Hello', text: 'Plain text', html: '<p>Hello</p>', replyTo: 'support@example.test' })
+    await mail.send({ to: { address, name }, template: 'welcome', data: { name } })
+}
+
+export async function report(pdf: Uint8Array): Promise<readonly string[]> {
+    const sent = await mail.send({
+        to: ['ann@example.test', { address: 'bob@example.test', name: 'Bob Stone' }],
+        cc: 'team@example.test',
+        bcc: 'archive@example.test',
+        replyTo: { address: 'support@example.test', name: 'Support' },
+        fromName: 'Reports',
+        subject: 'The report of May',
+        text: 'The report is attached.',
+        html: '<p>The report is attached.</p>',
+        attachments: [{ name: 'may.pdf', type: 'application/pdf', bytes: pdf }],
+        header: { name: 'X-Report-Id', value: 'r-2026-05' },
+    })
+    return sent.refused
 }
 ```
 
-- `to` and `replyTo` are one bare address: no name and no list. The content is either `template` (a template of the app) with `data` (a plain object, at most 64 KiB of JSON), or `subject` and `text` with an optional `html`. Any other option (`cc`, `bcc`, `from`) is `invalid_request`: server code sets no other header.
-- The answer is `{ transport, code }`. `transport` is `smtp` or `capture`. `code` is the SMTP code of the answer, or null when the transport has none.
-- Server code cannot use the name of a template of auth: `template: 'reset'` is refused, so a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
-- A call throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`, because it waits on the network.
-- `mail.sendsPerMinute` limits the calls of the whole server in a fixed window of one minute. A call counts when it starts, also when it fails. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
+**Recipients.**
+
+- An address is a text (`ann@example.test`) or an object `{ address, name }`. `name` is optional.
+- `to`, `cc` and `bcc` each take one address or a list of addresses. `to` must have at least one address.
+- `replyTo` is one address. It replaces `mail.replyTo` for this mail.
+- The address of `mail.from` does not change. `fromName` replaces the name of `mail.from` for this mail.
+- An address is one bare address, in ASCII. A bad address in `to`, `cc`, `bcc` or `replyTo` is `invalid_email`.
+- A name (`name`, `fromName`) is 1 to 128 bytes of UTF-8. It has no `"`, `<`, `>`, line break or hidden character. It has no space at its start or at its end, and no two spaces next to each other (also other white space, such as U+00A0). A name with non-ASCII letters (`Zoë Müller`) is sent as an encoded word.
+- One address must not be two times in `to`, `cc` and `bcc`. The check ignores the case of letters (`Ann@Example.test` and `ann@example.test` are one address). A mail with an address two times is `invalid_request`.
+- A `bcc` address is only in the envelope of the mail. No header of the mail holds it, so the other recipients cannot see it.
+- The recipients of one mail (`to`, `cc` and `bcc` together) are at most `mail.maxRecipients` (default 50, at most 500). More recipients is `too_many_recipients`.
+
+**Content.** The content is one of two forms. The first form is `template` (a template of the app) with `data` (a plain object, at most 64 KiB of JSON). The second form is `subject` and `text`, with an optional `html`. The subject is one line of at most 512 bytes. A text or an HTML part is at most 1 MiB. An unknown option (`from`, `headers`) is `invalid_request`.
+
+**Wrong types.** A value of a wrong type is a `TypeError` with no code. Examples: no `to` option, and a value that is not a string where a string is necessary. An unknown or old key in an address, an attachment or a header object is also a `TypeError` (`email`, `filename`, `contentType`, `content`). An empty list `to: []` is not a type error: it is `invalid_request`.
+
+**Attachments.**
+
+- An attachment is `{ name, type, bytes }`. All three are required.
+- `name` is the filename: 1 to 255 bytes of UTF-8, with no `"`, `<`, `>`, `/`, `\`, line break or hidden character. The space rule of a name applies too.
+- `type` is a content type `token/token` (`application/pdf`) of at most 127 bytes, with no parameters.
+- `bytes` is a `Uint8Array`, another view (`DataView`, `Int16Array`, a `subarray`) or an `ArrayBuffer`. The server sends only the bytes of the view. A text is not accepted: encode it first (`new TextEncoder().encode(text)`).
+- One mail has at most `mail.maxAttachments` attachments (default 10, at most 50). More attachments is `limit_exceeded`.
+- The bytes of all attachments of one mail, before encoding, are at most `mail.maxAttachmentBytes` (default 10 MiB, at most 25 MiB). More bytes is `attachment_too_large`.
+- The encoded mail (headers, parts and attachments in base64) is at most `mail.maxMessageBytes` (default 20 MiB, at most 35 MiB). A larger mail is `limit_exceeded`. The default lets 10 MiB of attachments go with a text and an HTML part of 1 MiB each.
+- The mails in flight share a byte budget of (`mail.smtp.pool` + 1) × `mail.maxMessageBytes`, also for `capture`. Before the build, a send takes an estimate of the encoded size of its mail from the budget. It gives the bytes back when the send ends, also when it fails. When the budget is full, the send waits until a send in flight ends. Thus many large sends at one time wait. The budget bounds the encoded size of the mails in flight, not all of their memory: while the server builds a mail, it briefly holds about 3 times the bytes of its attachments (the bytes of the request, the copy of the builder and the encoded text).
+
+**The memory rule of attachments.** The attachments of one send must fit the memory of the call. The server copies the bytes once, out of the JS heap. That copy counts against the memory of the call (16 MiB, `--shared-call-memory-mb`) until the send ends. The JS makes no second copy.
+
+- 10 MiB of attachments fit a call of 16 MiB. Send them as views of bytes that you already have. Do not join them into one new buffer first: that needs the memory two times.
+- When the attachments do not fit the free memory of the call, the send is `attachment_too_large`, and the call goes on. The message names `routeMemoryMb`. A second large send in flight in the same call can get this code.
+- Jobs, `after` hooks and listeners always have the memory of a call (16 MiB by default). Only a route or an `rpc.define` function can have more: set `routeMemoryMb` in the manifest of the package (see "Packages"). For the 25 MiB ceiling of `mail.maxAttachmentBytes`, set `routeMemoryMb` to about 27 or more.
+- The server makes the base64 in Rust, out of the memory of the call.
+
+**Headers.**
+
+- Each mail of server code has the header `X-Ferrobase-Origin: package/<name>`. `<name>` is the package of the code that sends the mail. The app's own code is a package too. The server writes this header, and server code cannot change it.
+- Each mail of server code has the header `Auto-Submitted` (RFC 3834). The option `autoSubmitted` sets its value: `auto-generated` (the default), `auto-replied`, `auto-forwarded` or `no`. Use `no` only for a mail that a person writes and sends through server code, for example a message from one user to another user. Another value is `invalid_request`.
+- The option `header` adds one header of the app: `{ name, value }`. The name is `X-` and then letters, digits or `-`, at most 64 bytes. The name must not start with `X-Ferrobase-`. The name must not be a header that the server writes. These headers are `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `Reply-To`, `MIME-Version`, `Content-Type`, `Content-Transfer-Encoding`, `Content-Disposition` and `Auto-Submitted`. Case is ignored. The value is 1 to 256 bytes of UTF-8 with no line break or hidden character. A non-ASCII value is sent as encoded words. A bad name or value is `invalid_request`.
+- The mail of auth has none of these headers.
+- A line break or a hidden character in a text of a header is `invalid_request`. These texts are the subject, a name, a filename, a type and the header of the app. The message of an error names the field (`cc[2].name`, `header.value`), never the value.
+- A hidden character is a control character, a format character (the Unicode category Cf, for example U+00AD, U+200B and U+202E), U+2028, U+2029, U+034F, U+115F, U+1160, U+2800, U+3164, a variation selector (U+FE00 to U+FE0F and U+E0100 to U+E01EF) or a tag character (U+E0000 to U+E007F). These characters are not visible, or they change the order of the text.
+- A text of a header can hold `=?`, the start of an encoded word. The server then sends the whole text as an encoded word (a filename in the RFC 2231 form). Thus a mail client shows the text as the app wrote it, and does not decode it into other text.
+
+**The answer.** The answer is `{ transport, code, recipients, refused }`.
+
+- `transport` is `smtp` or `capture`.
+- `code` is the SMTP code of the answer, or null when the transport has none.
+- `recipients` is the number of recipients: `to`, `cc` and `bcc`.
+- `refused` is the list of the addresses that the SMTP server refused. The server took the mail for the other recipients. The list is in the order of the request: `to`, then `cc`, then `bcc`. It is empty when the server refused no address, and always empty for `capture`. An address in `refused` got no mail. A 4xx refusal is temporary, so you can send to that address again later. A 5xx refusal is permanent: a new send to that address fails again.
+- When the SMTP server refuses each recipient, no recipient gets the mail, and the call throws (`mail_refused` or `mail_deferred`, see the table).
+- The SMTP server sends a reply text for a refused address. That text is only in the log of the server. It is never in the answer or in an error. In the log, each control character of the reply is replaced by a space, each other hidden character is removed, and each word that holds `@`, `＠` (U+FF20) or `%40` is replaced by `<address>`.
+
+**`mail.limits()`** gives the limits of this server: `{ maxRecipients, maxAttachments, maxAttachmentBytes, maxMessageBytes, sendsPerMinute, packageSendsPerMinute }`. `packageSendsPerMinute` is the value that the server uses, also when it is the derived default. It throws `unavailable_here` in the places where `mail.send` throws it.
+
+**Other rules.**
+
+- Server code cannot use the name of a template of auth: `template: 'reset'` is refused. Thus a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
+- A call waits on the network. Thus it throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`.
+- `mail.sendsPerMinute` limits the mails of the whole server in a fixed window of one minute. Server code sends at most that number of mails a minute. One `mail.send` call counts one mail, whatever its number of recipients.
+- `mail.packageSendsPerMinute` limits the mails of one package in a fixed window of one minute. Each package has a window of its own. When no layer sets the key, its value is half of `mail.sendsPerMinute`, rounded down, and at least 1 (30 for the default of 60). Thus one package cannot use all the mail of the server. A call counts one mail in the window of its package and one mail in the total. When one of the two windows is full, the call is `rate_limited` and counts in neither window. The message names the key of the full window. The mail of `codes.issue({ proof: 'email' })` counts in the window of its package too. When a layer sets `mail.packageSendsPerMinute` to `mail.sendsPerMinute` or more, `serve` writes one warning at the start. The server counts the call after the checks of the options, of the number of recipients and of the attachments. A call that these checks refuse does not count. A call that fails later counts. Examples: `invalid_email` when the server parses an address, `not_found`, a mail larger than `mail.maxMessageBytes` and an SMTP failure. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
 
 | Code | When |
 |---|---|
-| `invalid_request` | A value that the checks refuse: an unknown option, a bad address, a subject with a line break, a text that is too large |
+| `invalid_request` | A value that the checks refuse: an unknown option, an empty list `to: []`, an address two times, a bad name, filename, type, subject or header, a text that is too large |
+| `invalid_email` | An address of `to`, `cc`, `bcc` or `replyTo` that is not one bare address |
 | `not_found` | No template of that name |
-| `rate_limited` | Over `mail.sendsPerMinute` |
-| `mail_refused` | The SMTP server refused the mail (a 5xx code). Do not try again |
-| `mail_failed` | Any other failure: a 4xx code, the network, TLS, time or credentials. It can work later |
-| `limit_exceeded` | The call has too many mails and fetches in flight |
-| `unavailable_here` | Not allowed in this place |
+| `rate_limited` | Over `mail.sendsPerMinute` or `mail.packageSendsPerMinute` |
+| `too_many_recipients` | More recipients than `mail.maxRecipients` (or 500) |
+| `attachment_too_large` | More attachment bytes than `mail.maxAttachmentBytes` (or 25 MiB), or attachments that do not fit the memory of the call |
+| `limit_exceeded` | More attachments than `mail.maxAttachments` (or 50), a mail larger than `mail.maxMessageBytes`, or too many mails and fetches of the call in flight |
+| `mail_refused` | The SMTP server refused the mail. It sent a 5xx reply to MAIL, to DATA or to the end of the data. Or it refused each recipient, with at least one 5xx. Do not try again |
+| `mail_deferred` | The mail was certainly not sent, so a retry is safe. One cause is a fault before or during the connect, TLS or AUTH, also a 5xx reply there. Another cause is a 4xx reply to MAIL, to DATA or to the end of the data. A third cause is a 4xx refusal of each recipient. A refused password is also `mail_deferred`: check `mail.smtp.username` and `mail.smtp.password` |
+| `mail_failed` | The outcome is unknown: the connection closed, failed or timed out after the whole mail was sent. The mail can be delivered, so a retry can send the mail two times |
+| `unavailable_here` | Not allowed in this place, or the server has no mail service |
 
-In a job, a call that throws is tried again by the job rules. A send that timed out may be delivered late, so a job that tries again can send the mail two times.
+In a job, a call that throws is tried again by the job rules. Only `mail_failed` can come after the SMTP server got the whole mail: the server may deliver that mail late. So a job that tries again after `mail_failed` can send the mail two times. A retry after `mail_deferred` is safe.
+
+**Captured mail in tests.** With `mail.transport` set to `capture`, each mail of server code is one line of `captured-mail.jsonl`. The line has the fields of auth mail. Its `to` is the first `to` address. The line also has these fields:
+
+- `recipients`: `to`, `cc` and `bcc`, each a list of `{ address, name }`. A `bcc` address is only in `recipients.bcc`.
+- `reply_to`, `reply_to_name` and `from_name`.
+- `headers`: `Auto-Submitted`, `X-Ferrobase-Origin` and the header of the app.
+- `attachments`: the `name`, `type`, `bytes` and lower-hex `sha256` of each attachment. The line never holds the content.
+
+The capture transport builds the mail and makes the same checks as SMTP, also `mail.maxMessageBytes`. A mail that these checks refuse is not captured.
+
+`ferrobase test-server` has the control route `POST /_test/mail`. It gives the last 1,000 captured mails, the oldest first, as `{ mails, dropped }`. Each mail has the fields of its line with camelCase names: `replyTo`, `replyToName`, `fromName`, `recipients`, `headers` and `attachments`. With `mail.transport` set to `smtp` the list is empty. In `@ferrobase/client/testing`, `server.mail({ to?, kind?, settle? })` gives the same list (see `client/README.md`). `serve` and `dev` do not have this route. A captured mail holds live links and tokens, so use the route only in tests.
+
+```ts
+const [last] = (await server.mail({ kind: 'app' })).slice(-1)
+expect(last?.recipients?.bcc).toEqual([{ address: 'archive@example.test' }])
+expect(last?.headers?.['X-Ferrobase-Origin']).toBe('package/notes')
+```
 
 ## Push
 

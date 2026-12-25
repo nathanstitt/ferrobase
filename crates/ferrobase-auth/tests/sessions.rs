@@ -763,15 +763,14 @@ impl std::io::Write for Lines {
 }
 
 fn mail(n: usize) -> Mail {
-    Mail {
-        to: format!("user{n}@example.test"),
-        kind: MailKind::Reset,
-        subject: format!("subject {n}"),
-        text: format!("text {n}"),
-        html: None,
-        link: Some(format!("https://app.example.test/reset#token=fb_reset_{n}")),
-        reply_to: None,
-    }
+    Mail::auth(
+        format!("user{n}@example.test"),
+        MailKind::Reset,
+        format!("subject {n}"),
+        format!("text {n}"),
+        None,
+        Some(format!("https://app.example.test/reset#token=fb_reset_{n}")),
+    )
 }
 
 /// Spec 15.1 and the capture mailer: a warning at start; `<data>/captured-mail.jsonl` with mode 0600 and one JSON

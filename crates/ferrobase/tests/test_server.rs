@@ -1073,6 +1073,33 @@ fn a_signed_url_of_the_test_server_has_the_port_of_its_listener() {
     assert_eq!(response.into_string().unwrap(), "hello");
 }
 
+/// `/_test/mail` gives a mail of server code with the fields of its capture line, in camelCase: the bcc only under
+/// `recipients.bcc`, the headers (`Auto-Submitted`, the origin, the app header), the name of the From, and the SHA-256 of
+/// each attachment (never its content).
+#[test]
+fn the_mail_route_gives_the_captured_mails() {
+    use sha2::Digest as _;
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let sent = server.post("/api/notes/mail");
+    assert_eq!(sent["recipients"], 3, "{sent}");
+    let captured = server.control("/_test/mail", &json!({}));
+    let mails = captured["mails"].as_array().unwrap();
+    assert_eq!(mails.len(), 1, "{captured}");
+    let mail = &mails[0];
+    assert_eq!(mail["to"], "ann@example.test", "{mail}");
+    assert_eq!(mail["subject"], "Hello", "{mail}");
+    assert_eq!(mail["recipients"]["to"], json!([{"address": "ann@example.test", "name": "Ann"}]), "{mail}");
+    assert_eq!(mail["recipients"]["cc"], json!([{"address": "cat@example.test"}]), "{mail}");
+    assert_eq!(mail["recipients"]["bcc"], json!([{"address": "bob@example.test"}]), "{mail}");
+    let headers = json!({"Auto-Submitted": "auto-replied", "X-Ferrobase-Origin": "package/notes", "X-Harness-Loop": "h.example"});
+    assert_eq!(mail["headers"], headers, "{mail}");
+    assert_eq!(mail["fromName"], "Harness", "{mail}");
+    assert!(mail.get("from_name").is_none(), "{mail}");
+    let sha: String = sha2::Sha256::digest(b"hi").iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(mail["attachments"], json!([{"name": "a.txt", "type": "text/plain", "bytes": 2, "sha256": sha}]), "{mail}");
+}
+
 /// The web build of the seed fixture of Task 6 (`demo` and `extra`), made once for each test process, in a private
 /// directory of that process (as the harness). The build does not depend on the copy of the app that a test serves, so
 /// each test copies the fixture itself: the cache of snapshots is in the copy.
