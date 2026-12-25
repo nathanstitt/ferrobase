@@ -1592,3 +1592,56 @@ fn offboard_does_not_change_the_field() {
     let listed: BTreeSet<(String, String)> = schema.offboard_fields().map(|(c, f)| (c.to_string(), f.to_string())).collect();
     assert_eq!(listed, BTreeSet::from([("notes/things".to_string(), "marked".to_string())]));
 }
+
+#[test]
+fn a_text_field_takes_max_bytes_and_another_type_does_not() {
+    let text = |max: &str| format!(r#""body":{{"type":"text","required":false,"maxBytes":{max}}}"#);
+    for max in ["10", "null", "9007199254740991"] {
+        let result = Schema::from_compiled(&package("notes"), &one(&text(max), "", "null"));
+        assert!(result.is_ok(), "maxBytes {max}: {result:?}");
+    }
+    for max in ["0", "-1", "1.5", "\"10\"", "9007199254740992"] {
+        refused_field(&text(max), "body", "\"maxBytes\" must be null or an integer from 1 to 9007199254740991");
+    }
+    let only = "\"maxBytes\" is only for a field of type text or file";
+    refused_field(r#""size":{"type":"int","required":false,"maxBytes":10}"#, "size", only);
+    refused_field(r#""data":{"type":"json","required":false,"maxBytes":null}"#, "data", only);
+}
+
+#[test]
+fn a_field_built_in_code_with_a_bad_max_bytes_is_refused_by_validate() {
+    let fields = concat!(
+        r#""body":{"type":"text","required":false},"size":{"type":"int","required":false},"#,
+        r#""cover":{"type":"file","required":false,"public":false,"maxBytes":null,"types":[],"thumbs":[]}"#,
+    );
+    let json = one(fields, "", "null");
+    let loaded = Schema::from_compiled(&package("notes"), &json).unwrap();
+    let validated = |field: &str, max_bytes: u64| {
+        let mut schema = loaded.clone();
+        let collection = schema.collections.get_mut(&address("notes/things")).unwrap();
+        collection.fields.get_mut(field).unwrap().max_bytes = Some(max_bytes);
+        schema.validate().map_err(|error| chain(&error))
+    };
+    assert_eq!(validated("body", 1), Ok(()));
+    for (field, max_bytes, what) in [
+        ("size", 10, "\"maxBytes\" is only for a field of type text"),
+        // The limit of a file is in its options, so a limit here would bind nothing.
+        ("cover", 10, "\"maxBytes\" is only for a field of type text"),
+        ("body", 0, "\"maxBytes\" must be null or an integer from 1 to 9007199254740991"),
+    ] {
+        let error = validated(field, max_bytes).expect_err(field);
+        assert!(error.contains("notes/things") && error.contains(&format!("\"{field}\"")) && error.contains(what), "{error}");
+    }
+}
+
+#[test]
+fn a_default_longer_than_max_bytes_is_refused() {
+    refused_field(
+        r#""body":{"type":"text","required":false,"maxBytes":4,"default":"ééé"}"#,
+        "body",
+        "the default is 6 bytes of text; the most is 4",
+    );
+    let at_the_limit = one(r#""body":{"type":"text","required":false,"maxBytes":4,"default":"éé"}"#, "", "null");
+    let result = Schema::from_compiled(&package("notes"), &at_the_limit);
+    assert!(result.is_ok(), "{result:?}");
+}

@@ -32,7 +32,7 @@ use serde_json::{Map, Value, json};
 use crate::pool::{Generation, Shared};
 #[cfg(not(feature = "test-support"))]
 use crate::primitives::error_text;
-use crate::primitives::{CallScope, hook_request, is_primitive, reply_text, secret_in_lease};
+use crate::primitives::{CallScope, hook_request, is_primitive, read_memory, reply_text, secret_in_lease};
 use crate::queue::Kind;
 use crate::side::{refused_in_hook, side_kind};
 use crate::trace::{Outcome, record_end};
@@ -115,7 +115,8 @@ impl Lease {
         let request = if is_primitive(text) {
             // The schema plans an `expand`. The pool is attached to the database before any call.
             let schema = self.shared.pool.get().and_then(Weak::upgrade).and_then(|pool| pool.database()).map(|database| database.schema());
-            hook_request(scope, text, schema.as_deref(), who)
+            // A lease holds a write runtime: its memory limit bounds the reads of the hook (owner answer O3).
+            hook_request(scope, text, schema.as_deref(), who, read_memory(self.shared.runtime.memory_bytes))
         } else {
             // A request of `__test` (feature `test-support`): a gate of the test, or a `Sql` request with the text
             // (`wait:<name>`, `mark:<name>`), which the transaction server of a test reads. With no test functions,

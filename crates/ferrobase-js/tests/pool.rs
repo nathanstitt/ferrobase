@@ -11,7 +11,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use ferrobase_data::{Busy, HookError, HookSession, HookTimer, TimeoutKind, TxRequest};
-use ferrobase_js::{EngineCounts, Lease, LoadError, Pool, PoolError, PoolSettings};
+use ferrobase_js::{EngineCounts, Lease, LoadError, Pool, PoolError, PoolSettings, RuntimeSettings};
 use support::{
     CallUntil, MemoryTx, before_create, call_on_thread, collect_events, far, guard_at, note, on_thread, pool_schema, pool_settings,
     pool_timed, pool_with, seen, within_guard,
@@ -314,6 +314,24 @@ fn settings_that_cannot_work_refuse_the_start() {
     let defaults = PoolSettings::default();
     assert_eq!(defaults.places_of_a_thread(), 128);
     assert!(defaults.write_runtimes >= 2 && defaults.shared_threads >= 1 && defaults.server_sessions >= 1);
+}
+
+/// g123: a memory limit of 0 means no limit to QuickJS and gives the reads of a call no default byte bound, so the pool
+/// refuses it at the start, also with no shared thread.
+#[test]
+fn a_memory_limit_of_0_refuses_the_start() {
+    let runtime = RuntimeSettings { memory_bytes: 0, ..RuntimeSettings::default() };
+    let cases = [
+        ("runtime.memory_bytes", PoolSettings { runtime, ..pool_settings(1) }),
+        ("shared_call_memory_bytes", PoolSettings { shared_threads: 0, shared_call_memory_bytes: 0, ..pool_settings(1) }),
+    ];
+    for (name, settings) in cases {
+        match Pool::start(support::bundle(""), Arc::new(pool_schema()), settings) {
+            Err(PoolError::Settings(text)) => assert!(text.contains(&format!("{name} is 0")), "{text}"),
+            Err(other) => panic!("expected a settings error for {name}, got {other}"),
+            Ok(_) => panic!("the pool started with {name} of 0"),
+        }
+    }
 }
 
 #[test]

@@ -2119,3 +2119,248 @@ jobs.define('same', (ctx) => ctx.db === db)
     settle(&server);
     assert_eq!(server.get(&authors(), "au").and_then(|row| row.get("name").cloned()), Some(text("true:2")));
 }
+
+/// g123: `fields` works on each surface: db, tx, db.as(user), ctx.db of a before hook, ctx.db of a guard (on the
+/// guard's reader and on the lease of a transaction), ctx.admin.db of a route. Each answer has only id, _version and
+/// title (the hook's list is empty: id and _version).
+#[test]
+fn fields_works_on_every_surface_of_db() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "import {{ routes }} from 'ferrobase:server'
+const keys = (row) => Object.keys(row).sort().join(',')
+jobs.define('global', async () => keys(await db.get('notes/notes', '{n1}', {{ fields: ['title'] }})))
+jobs.define('tx', async () => keys((await db.transaction((tx) => tx.find('notes/notes', {{ fields: ['title'] }})))[0]))
+jobs.define('as', async ({{ payload }}) => keys((await db.as(payload.user).find('notes/notes', {{ fields: ['title'] }}))[0]))
+hooks.before('notes/notes', 'create', async ({{ record, db }}) => {{
+    record.title = keys((await db.find('notes/authors', {{ fields: [] }}))[0])
+}})
+hooks.guard('notes/notes', 'update', async ({{ db }}) => {{
+    throw reject('seen', keys(await db.get('notes/notes', '{n1}', {{ fields: ['title'] }})))
+}})
+jobs.define('guard', async ({{ payload }}) => {{
+    try {{
+        await db.transaction((tx) => tx.as(payload.user).update('notes/notes', '{n1}', {{ title: 'y' }}))
+        return 'ran'
+    }} catch (e) {{
+        return e.reason + ' ' + e.message
+    }}
+}})
+routes.get('/admin-fields', async (request, ctx) => new Response(keys((await ctx.admin.db.find('notes/notes', {{ fields: ['title'] }}))[0])), {{ public: true }})
+"
+    ));
+    server.seed(vec![author("a1", "ann"), insert(note("n1", "alice", false, "n1"))]);
+    let payload = format!("{{\"user\":{}}}", user_json(&alice()));
+    let fields = "_version,id,title";
+    assert_eq!(server.run("global", "null").map(|text| json(&text)), Ok(serde_json::json!(fields)), "db.get");
+    assert_eq!(server.run("tx", "null").map(|text| json(&text)), Ok(serde_json::json!(fields)), "tx.find");
+    assert_eq!(server.run("as", &payload).map(|text| json(&text)), Ok(serde_json::json!(fields)), "db.as(user).find");
+    assert_eq!(route_body(&server, "/admin-fields"), fields, "ctx.admin.db.find");
+    server.write(&alice(), vec![insert(note("n2", "alice", false, "x"))]).unwrap();
+    assert_eq!(server.title("n2"), Some(text("_version,id")), "ctx.db.find of a before hook");
+    let update = Op::Update { collection: notes(), id: n1.clone().into(), set: [("title".to_string(), text("y"))].into() };
+    match server.write(&alice(), vec![update]) {
+        Err(WriteError::Rejected { message, .. }) => assert_eq!(message, fields, "ctx.db.get of a guard of a client write"),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
+    }
+    assert_eq!(
+        server.run("guard", &payload).map(|text| json(&text)),
+        Ok(serde_json::json!(format!("seen {fields}"))),
+        "ctx.db.get of a guard in a transaction"
+    );
+}
+
+/// g123: a bad `fields`, `expand` item or `maxBytes` throws: a wrong type is a `TypeError` of the JS half; a name that
+/// the schema does not have, a name given twice and a `maxBytes` that is not an integer from 1 to 2^53 - 1 are
+/// `invalid_request` of the data core.
+#[test]
+fn bad_fields_options_throw() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('bad', async () => {{
+    const tries = [
+        () => db.find('notes/notes', {{ fields: 'title' }}),
+        () => db.find('notes/notes', {{ fields: [1] }}),
+        () => db.find('notes/notes', {{ fields: ['nope'] }}),
+        () => db.find('notes/notes', {{ fields: ['title', 'title'] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: ['a'], extra: 1 }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x' }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 1, fields: [] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: [1] }}] }}),
+        () => db.find('notes/notes', {{ expand: [3] }}),
+        () => db.find('notes/notes', {{ maxBytes: '1' }}),
+        () => db.find('notes/notes', {{ maxBytes: Infinity }}),
+        () => db.find('notes/notes', {{ maxBytes: 10, expand: ['x'] }}),
+        () => db.find('notes/notes', {{ maxBytes: 1.5 }}),
+        () => db.find('notes/notes', {{ maxBytes: -1 }}),
+        () => db.find('notes/notes', {{ maxBytes: 0 }}),
+        () => db.find('notes/notes', {{ maxBytes: 2 ** 53 }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: 'title' }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: [1] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: ['nope'] }}),
+        () => db.get('notes/notes', '{n1}', 'title'),
+        // An absent maxBytes (undefined, null) with expand is no TypeError: the request reaches Rust, which refuses the
+        // unknown path `x`.
+        () => db.find('notes/notes', {{ maxBytes: undefined, expand: ['x'] }}),
+        () => db.find('notes/notes', {{ maxBytes: null, expand: ['x'] }}),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? 'TypeError' : e.code) }}
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    let got = server.run("bad", "null").map(|text| json(&text));
+    let (t, i, x) = ("TypeError", "invalid_request", "invalid_expand");
+    assert_eq!(got, Ok(serde_json::json!([t, t, i, i, t, t, t, t, t, t, t, t, i, i, i, i, t, t, i, t, x, x])));
+}
+
+/// g123 guard: a `fields` property that app code put on `Object.prototype` is not an option of `db.find` or `db.get`:
+/// the rows still hold every field.
+#[test]
+fn an_inherited_fields_option_is_not_an_option() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('inherited', async () => {{
+    Object.prototype.fields = ['title']
+    Object.prototype.maxBytes = 'not a number'
+    try {{
+        const found = await db.find('notes/notes', {{}})
+        const got = await db.get('notes/notes', '{n1}', {{}})
+        return ['owner' in found[0], 'owner' in got]
+    }} finally {{
+        delete Object.prototype.fields
+        delete Object.prototype.maxBytes
+    }}
+}})
+jobs.define('accessor', async () => {{
+    const getter = (key, value) => Object.defineProperty({{}}, key, {{ get() {{ return value }}, enumerable: true }})
+    const tries = [
+        () => db.find('notes/notes', getter('fields', ['title'])),
+        () => db.get('notes/notes', '{n1}', getter('fields', ['title'])),
+        () => db.find('notes/notes', getter('maxBytes', 10)),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? e.message : 'other ' + e.code) }}
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(server.run("inherited", "null").map(|text| json(&text)), Ok(serde_json::json!([true, true])));
+    assert_eq!(
+        server.run("accessor", "null").map(|text| json(&text)),
+        Ok(serde_json::json!([
+            "db.find: fields must be a data property",
+            "db.get: fields must be a data property",
+            "db.find: maxBytes must be a data property",
+        ]))
+    );
+}
+
+/// g123 fix round 2: the JS half reads each entry of `fields` once, and the request holds the value that it checked: a
+/// Proxy whose `get` gives another value than its descriptor cannot slip a number past the check.
+#[test]
+fn a_proxy_cannot_give_the_request_other_fields_than_the_check_saw() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "const keys = (row) => Object.keys(row).sort().join(',')
+jobs.define('proxy', async () => {{
+    const names = new Proxy(['title'], {{ get(target, key, receiver) {{ return key === '0' ? 1 : Reflect.get(target, key, receiver) }} }})
+    const found = await db.find('notes/notes', {{ fields: names }})
+    const got = await db.get('notes/notes', '{n1}', {{ fields: names }})
+    return [keys(found[0]), keys(got)]
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(server.run("proxy", "null").map(|text| json(&text)), Ok(serde_json::json!(["_version,id,title", "_version,id,title"])));
+}
+
+/// g123 fix round 2, the second layer: a request that skips the JS checks (`__test.request`) with a bad entry of
+/// `fields` or a bad expand item is `invalid_request` of Rust, never `server_error` and never ignored.
+#[test]
+fn rust_refuses_a_bad_field_list_that_skips_the_js_checks() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('raw', async () => {{
+    const ask = async (request) => JSON.parse(await __test.request(JSON.stringify({{ name: 'db.x', view: 'global', as: null, collection: 'notes/notes', ...request }})))
+    const requests = [
+        {{ op: 'find', fields: ['title', 1] }},
+        {{ op: 'find', fields: 'title' }},
+        {{ op: 'get', id: '{n1}', fields: [null] }},
+        {{ op: 'find', expand: [{{ path: 'x', fields: ['a'], extra: 1 }}] }},
+        {{ op: 'find', expand: [{{ path: 1, fields: [] }}] }},
+        {{ op: 'find', expand: [{{ path: 'x' }}] }},
+        {{ op: 'find', expand: [{{ path: 'x', fields: [2] }}] }},
+        {{ op: 'find', expand: [3] }},
+    ]
+    const out = []
+    for (const request of requests) {{
+        const answer = await ask(request)
+        out.push(answer.error === undefined ? 'ran' : answer.error.code)
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    let i = "invalid_request";
+    assert_eq!(server.run("raw", "null").map(|text| json(&text)), Ok(serde_json::json!([i, i, i, i, i, i, i, i])));
+}
+
+/// g123 fix round 1: an entry of `fields` (also of the `fields` of an expand item) that is not a string is a `TypeError`
+/// that names the entry by its index and its kind; an expand item with a symbol key or an accessor is a `TypeError`.
+#[test]
+fn a_bad_entry_of_fields_is_a_type_error_that_names_it() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('entries', async () => {{
+    const tries = [
+        () => db.find('notes/notes', {{ fields: [undefined] }}),
+        () => db.find('notes/notes', {{ fields: [null] }}),
+        () => db.find('notes/notes', {{ fields: ['title', 1] }}),
+        () => db.find('notes/notes', {{ fields: [() => 1] }}),
+        () => db.find('notes/notes', {{ fields: [Symbol('s')] }}),
+        () => db.find('notes/notes', {{ fields: [1n] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: [undefined] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: ['title', null] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: ['a', undefined] }}] }}),
+        () => db.find('notes/notes', {{ expand: ['y', {{ path: 'x', fields: [null] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: [], [Symbol('s')]: 1 }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ get path() {{ return 'x' }}, fields: [] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', get fields() {{ return [] }} }}] }}),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? e.message : 'other ' + e.code) }}
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(
+        server.run("entries", "null").map(|text| json(&text)),
+        Ok(serde_json::json!([
+            "db.find: fields[0] is undefined, not a field name",
+            "db.find: fields[0] is null, not a field name",
+            "db.find: fields[1] is a number, not a field name",
+            "db.find: fields[0] is a function, not a field name",
+            "db.find: fields[0] is a symbol, not a field name",
+            "db.find: fields[0] is a bigint, not a field name",
+            "db.get: fields[0] is undefined, not a field name",
+            "db.get: fields[1] is null, not a field name",
+            "db.find: expand[0].fields[1] is undefined, not a field name",
+            "db.find: expand[1].fields[0] is null, not a field name",
+            "db.find: expand[0] has a symbol key: an expand item is a path or an object { path, fields }",
+            "db.find: expand[0].path must be a data property",
+            "db.find: expand[0].fields must be a data property",
+        ]))
+    );
+}

@@ -178,7 +178,15 @@ fn full_write(ops: Vec<Op>) -> TxRequest {
 }
 
 fn all_notes() -> TxRequest {
-    TxRequest::Find { authority: Authority::Full, collection: name("notes"), filter: None, order: Vec::new(), limit: None, expand: None }
+    TxRequest::Find {
+        authority: Authority::Full,
+        collection: name("notes"),
+        filter: None,
+        order: Vec::new(),
+        limit: None,
+        expand: None,
+        shape: ferrobase_data::ReadShape::default(),
+    }
 }
 
 fn failed(reply: TxReply) -> DbError {
@@ -297,7 +305,8 @@ fn a_transaction_reads_its_own_writes_and_commits_one_commit() {
     assert_eq!(written(tx.request(full_write(vec![note("b", "two")]))).len(), 1);
 
     assert_eq!(records(tx.request(all_notes())).len(), 2, "a read in the transaction sees its own writes");
-    let get = TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("a").into() };
+    let get =
+        TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("a").into(), fields: None, memory_bytes: None };
     assert!(matches!(tx.request(get), TxReply::Record(Some(_))));
     // A reader is not blocked by the open transaction, and sees the state before it.
     assert!(fx.db.find_records(&Authority::Full, &name("notes"), None, &[], None).unwrap().is_empty());
@@ -766,7 +775,15 @@ fn authors_find_ends_the_transaction(error: fn() -> WriteError) -> RequestFault 
 type ErrorCase = (&'static str, fn() -> WriteError);
 
 fn find_authors() -> TxRequest {
-    TxRequest::Find { authority: Authority::Full, collection: name("authors"), filter: None, order: Vec::new(), limit: None, expand: None }
+    TxRequest::Find {
+        authority: Authority::Full,
+        collection: name("authors"),
+        filter: None,
+        order: Vec::new(),
+        limit: None,
+        expand: None,
+        shape: ferrobase_data::ReadShape::default(),
+    }
 }
 
 #[test]
@@ -1005,6 +1022,7 @@ fn the_end_of_db_transaction_stops_a_find_with_an_expand_that_runs() {
         order: Vec::new(),
         limit: None,
         expand: Some(expand),
+        shape: ferrobase_data::ReadShape::default(),
     };
     let reply = tx.request(find);
     assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-expand");
@@ -1076,6 +1094,7 @@ fn the_end_of_db_transaction_stops_the_expand_statement_that_runs() {
         order: Vec::new(),
         limit: None,
         expand: Some(expand),
+        shape: ferrobase_data::ReadShape::default(),
     };
     let reply = tx.request(find);
     let started = started.lock().unwrap().clone();

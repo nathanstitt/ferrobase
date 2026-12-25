@@ -819,6 +819,7 @@ fn a_transaction_with_no_record_change_runs_no_before_commit_hook() {
         order: Vec::new(),
         limit: None,
         expand: None,
+        shape: ferrobase_data::ReadShape::default(),
     };
     assert!(matches!(tx.request(find), TxReply::Records(_)));
     assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), start.seq);
@@ -1003,6 +1004,7 @@ fn a_storage_error_in_a_before_commit_hook_is_fatal() {
                 order: Vec::new(),
                 limit: None,
                 expand: None,
+                shape: ferrobase_data::ReadShape::default(),
             };
             let _ignored = tx.serve(find, session);
             Ok(HookReply::Done)

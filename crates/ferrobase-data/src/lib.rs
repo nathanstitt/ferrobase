@@ -80,11 +80,12 @@ pub use cron::CronRow;
 pub use database::{
     AuditInstall, BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_MAX_CHANGE_BYTES,
     DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Durability,
-    FOLLOW_LIMIT, FollowError, FollowRead, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NextGeneration, OPTIMIZE_INTERVAL, OldRow, Op,
-    OpenError, OperationError, OptimizeReport, Options, Page, PageAfter, QueryError, Readers, RequestFault, Resume, ResumeRefusal,
-    RowLimits, RowLimitsInvalid, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport, UserChange, WriteAlso, WriteClaim,
-    WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of, database_file, ensure_backup_owner_id,
-    page_after_range, raise_unstamped, replace_backup_owner_id, replace_database_id, replace_database_id_in, timer_is_held,
+    ExpandBound, FOLLOW_LIMIT, FollowError, FollowRead, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NextGeneration, OPTIMIZE_INTERVAL,
+    OldRow, Op, OpenError, OperationError, OptimizeReport, Options, Page, PageAfter, QueryError, ReadBound, ReadOptionError, ReadShape,
+    Readers, RequestFault, Resume, ResumeRefusal, RowLimits, RowLimitsInvalid, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL,
+    TrimReport, UserChange, WriteAlso, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of,
+    database_file, ensure_backup_owner_id, page_after_range, raise_unstamped, replace_backup_owner_id, replace_database_id,
+    replace_database_id_in, timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};
@@ -135,7 +136,7 @@ pub use search::{
 pub use seat::{SeatActor, SeatCause, SeatCodeSource, SeatCounts, SeatInput, SeatKind, SeatUser, is_seat_op};
 #[cfg(any(test, feature = "test-support"))]
 pub use seat::{SeatHook, SeatScript};
-pub use server_read::{ByteStop, MAX_FIND_ROWS, RowsWithin};
+pub use server_read::{ByteStop, FindQuery, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
     Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
     HookTable, JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer,

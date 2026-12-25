@@ -2026,19 +2026,120 @@ function listOption(name, options, key, nullAllowed) {
     return plainValue(list, key)
 }
 
+/**
+ * The value of the own property `key` of `object`, which must be a data property (`label` names it in the error); a
+ * missing property gives `undefined`. A getter is never run: it would run app code while the request is half made.
+ */
+function ownData(name, object, key, label) {
+    const descriptor = ReflectGetOwnPropertyDescriptor(object, key)
+    if (descriptor === undefined) return undefined
+    if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) throw typeError(name, `${label} must be a data property`)
+    return descriptor.value
+}
+
+/** The kind of a value that is not a field name, for an error message. The value itself is not shown. */
+function kindOf(value) {
+    if (value === undefined || value === null) return StringConstructor(value)
+    return `a ${typeof value}`
+}
+
+/**
+ * The length of the array `list`, from its own `length` descriptor, so that a Proxy's `get` is never asked; `label`
+ * names the list in the error.
+ */
+function ownLength(name, list, label) {
+    const length = ownData(name, list, 'length', `${label}.length`)
+    if (typeof length !== 'number') throw typeError(name, `${label} must be an array`)
+    return length
+}
+
+/**
+ * The copy of a list of field names, made in ONE pass over the original: each entry is read once, from its own data
+ * descriptor, checked to be a string, and that same value goes into the copy (an array with no prototype). A second read
+ * (the copy of `plainValue`) could get another value from a Proxy than the check saw. An error names the entry.
+ */
+function copyFieldNames(name, list, label) {
+    if (!ArrayIsArray(list)) throw typeError(name, `${label} must be an array of field names`)
+    const length = ownLength(name, list, label)
+    const out = nullList()
+    for (let i = 0; i < length; i++) {
+        const entry = ownData(name, list, StringConstructor(i), `${label}[${i}]`)
+        if (typeof entry !== 'string') throw typeError(name, `${label}[${i}] is ${kindOf(entry)}, not a field name`)
+        append(out, entry)
+    }
+    return out
+}
+
+/** The `fields` option of a read: a list of field names, or null when it is not given. The data core checks each name. */
+function fieldsOption(name, options) {
+    const fields = ownOption(name, options, 'fields')
+    if (fields === undefined || fields === null) return null
+    return copyFieldNames(name, fields, 'fields')
+}
+
+/**
+ * The copy of one item of `expand`, made in one pass as `copyFieldNames`: a path, or a plain object whose own keys are
+ * exactly `path` (a string) and `fields` (an array of field names), both data properties, for the fields of the last
+ * node of the path. A symbol key, another key and an accessor are refused.
+ */
+function copyExpandItem(name, item, label) {
+    if (typeof item === 'string') return item
+    const why = 'an expand item is a path or an object { path, fields }'
+    if (!isPlainObject(item)) throw typeError(name, `${label} is ${kindOf(item)}: ${why}`)
+    const keys = ReflectOwnKeys(item)
+    for (let k = 0; k < keys.length; k++) {
+        if (typeof keys[k] !== 'string') throw typeError(name, `${label} has a symbol key: ${why}`)
+        if (keys[k] !== 'path' && keys[k] !== 'fields') throw typeError(name, `${label} has the key ${StringSlice(keys[k], 0, 64)}: ${why}`)
+    }
+    const path = ownData(name, item, 'path', `${label}.path`)
+    if (typeof path !== 'string') throw typeError(name, `${label}.path must be a string`)
+    const fields = ownData(name, item, 'fields', `${label}.fields`)
+    if (fields === undefined) throw typeError(name, `${label} has no fields: ${why}`)
+    return { __proto__: null, path, fields: copyFieldNames(name, fields, `${label}.fields`) }
+}
+
+/** The `expand` option of `db.find`: a list of paths and `{ path, fields }` objects, or null when it is not given. */
+function expandOption(name, options) {
+    const expand = ownOption(name, options, 'expand')
+    if (expand === undefined || expand === null) return null
+    if (!ArrayIsArray(expand)) throw typeError(name, 'expand must be an array')
+    const length = ownLength(name, expand, 'expand')
+    const out = nullList()
+    for (let i = 0; i < length; i++) {
+        const label = `expand[${i}]`
+        append(out, copyExpandItem(name, ownData(name, expand, StringConstructor(i), label), label))
+    }
+    return out
+}
+
 function findOptions(name, collection, options) {
-    const out = { where: null, orderBy: null, limit: null, expand: null }
+    const out = { where: null, orderBy: null, limit: null, expand: null, fields: null, maxBytes: null }
     if (options === undefined || options === null) return out
     if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
     out.where = whereOption(name, collection, options)
     out.orderBy = listOption(name, options, 'orderBy', false)
-    out.expand = listOption(name, options, 'expand', true)
+    out.expand = expandOption(name, options)
+    out.fields = fieldsOption(name, options)
     const limit = ownOption(name, options, 'limit')
     if (limit !== undefined) {
         if (typeof limit !== 'number' || !NumberIsFinite(limit)) throw typeError(name, 'limit must be a number')
         out.limit = limit
     }
+    const maxBytes = ownOption(name, options, 'maxBytes')
+    if (maxBytes !== undefined && maxBytes !== null) {
+        if (typeof maxBytes !== 'number' || !NumberIsFinite(maxBytes)) throw typeError(name, 'maxBytes must be a number')
+        // The expand path bounds its related rows by their JSON bytes, a second unit (ruling R8).
+        if (out.expand !== null) throw typeError(name, 'maxBytes cannot be given with expand')
+        out.maxBytes = maxBytes
+    }
     return out
+}
+
+/** The options of `db.get`: `fields`, or `{ fields: null }` when no options are given. */
+function getOptions(name, options) {
+    if (options === undefined || options === null) return { fields: null }
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    return { fields: fieldsOption(name, options) }
 }
 
 /** The options of `db.aggregate`: `where`, `groupBy` and `measures`, as the `agg` frame has them. */
@@ -2481,9 +2582,10 @@ function makeView(P, view, as, prefix, actor = null) {
     }
     // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
     const functions = {
-        async get(collection, id) {
+        async get(collection, id, options) {
             checkScope(name('get'), view)
             const fields = { collection: collectionArg(name('get'), collection), id: idArg(name('get'), id) }
+            defineValue(fields, 'fields', getOptions(name('get'), options).fields)
             return (await request('get', 'get', fields)).record
         },
         async find(collection, options) {
