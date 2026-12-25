@@ -1,9 +1,16 @@
 //! The cap on the change bytes of one transaction (`Options::max_change_bytes`, `writes.maxChangeBytes`): the stored
 //! bytes of the old and new values of each row change count, the changes of foreign-key actions and of raw SQL
 //! included. A transaction over the cap rolls back with `write_too_large`.
+use crate::scripted::{self, Scripted, record_of};
 use crate::support;
+use crate::timer::TestTimer;
 
-use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, Origin, PackageName, Row, Schema, SqlValue, Value};
+use std::sync::{Arc, Mutex};
+
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, HookReply, HookTable, Op, Operation, Options, Origin, PackageName, Row, Schema,
+    SqlValue, TxReply, TxRequest, Value,
+};
 
 /// The cap of each test: 2 MiB.
 const CAP: u64 = 2 * 1024 * 1024;
@@ -19,6 +26,14 @@ const SCHEMA: &str = r#"{
         "items": {
             "fields": {
                 "folder": { "type": "relation", "target": "folders", "required": true, "onDelete": "cascade" },
+                "body": { "type": "text", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "links": {
+            "fields": {
+                "folder": { "type": "relation", "target": "folders", "required": false, "onDelete": "setNull" },
                 "body": { "type": "text", "required": false }
             },
             "indexes": [],
@@ -63,7 +78,13 @@ impl Fx {
     /// A database with the cap [`CAP`] and the folder `f1`.
     fn new() -> Fx {
         let dir = ferrobase_testlog::private_tempdir();
-        let options = Options { max_change_bytes: CAP, durability: Durability::Off, ..Options::default() };
+        // A held timer: no hook limit comes by real time.
+        let options = Options {
+            max_change_bytes: CAP,
+            durability: Durability::Off,
+            hook_timer: Arc::new(TestTimer::default()),
+            ..Options::default()
+        };
         let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
         let ddl = support::ddl(&schema());
         db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -137,4 +158,53 @@ fn a_write_just_under_the_cap_commits() {
     fx.db.write_as(&Authority::Full, vec![item("i1", bytes)]).unwrap();
     fx.db.write_as(&Authority::Full, vec![item("i2", bytes)]).unwrap();
     assert!(fx.there("items", "i1") && fx.there("items", "i2"));
+}
+
+#[test]
+fn a_set_null_action_over_the_cap_rolls_back() {
+    let fx = Fx::new();
+    for index in 0..30 {
+        let row: Row = [
+            ("id".to_string(), Value::Text(id(&format!("l{index}")))),
+            ("folder".to_string(), Value::Text(id("f1"))),
+            ("body".to_string(), Value::Text("x".repeat(100 * 1024))),
+        ]
+        .into();
+        fx.db.write_as(&Authority::Full, vec![Op::Insert { collection: name("links"), row }]).unwrap();
+    }
+    let delete = Op::Delete { collection: name("folders"), id: id("f1").into() };
+    let error = fx.db.write_as(&Authority::Full, vec![delete]).expect_err("the set-null updates are over the cap");
+    assert_eq!(error.code(), "write_too_large", "{error}");
+    check_message(&error.to_string());
+    assert!(fx.there("folders", "f1"), "the delete rolled back");
+    let link = fx.db.get_record(&Authority::Full, &name("links"), &id("l0").into()).unwrap().unwrap();
+    assert_eq!(link["folder"], Value::Text(id("f1")), "the set-null rolled back");
+}
+
+/// A hook cannot keep a transaction that a write of the hook put over the cap: the count is of the whole transaction.
+#[test]
+fn a_nested_write_over_the_cap_that_the_hook_catches_still_fails_the_transaction() {
+    let fx = Fx::new();
+    let caught: Arc<Mutex<Option<String>>> = Arc::default();
+    let slot = caught.clone();
+    let hook: scripted::Script = Arc::new(move |call, tx, session, _| {
+        let ops = (0..3).map(|index| item(&format!("i{index}"), 800 * 1024)).collect();
+        let reply = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops }, session);
+        let TxReply::Failed(error) = reply else { panic!("{reply:?}") };
+        *slot.lock().unwrap() = Some(error.code.to_string());
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let mut table = HookTable::default();
+    table.before.insert((name("folders"), Operation::Create), vec![0]);
+    let (session, seen) = Scripted::boxed(table, vec![hook]);
+    let user = ferrobase_data::test_user(id("alice"), "member");
+    let error = fx
+        .db
+        .write_keyed_with(&Authority::User(user), Origin::new("nested".into(), None), None, vec![folder("f2")], Some(session))
+        .expect_err("the nested write is over the cap");
+    assert_eq!(seen.count(), 1);
+    assert_eq!(caught.lock().unwrap().as_deref(), Some("write_too_large"));
+    assert_eq!(error.code(), "write_too_large", "{error}");
+    assert!(!fx.there("folders", "f2"), "nothing of the outer write is stored");
+    assert!((0..3).all(|index| !fx.there("items", &format!("i{index}"))), "nothing of the nested write is stored");
 }
