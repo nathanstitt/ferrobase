@@ -192,6 +192,8 @@ fn own_uid() -> u32 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_http_socket_takes_only_the_shard_or_the_supervisor_uid() {
     use tokio::io::AsyncWriteExt as _;
+    ferrobase_testlog::keep_call_sites_open();
+    let capture = ferrobase_testlog::Capturing::start();
     let scene = Scene::start().await;
     let (me, other, third) = (own_uid(), own_uid() + 1, own_uid() + 2);
     let gid = nix::unistd::getegid().as_raw();
@@ -216,6 +218,10 @@ async fn the_http_socket_takes_only_the_shard_or_the_supervisor_uid() {
         serving.abort();
     }
     scene.stop().await;
+    let lines = capture.named("a connection of a socket of the shard from another uid is closed");
+    let events: Vec<_> = lines.iter().map(|line| line.field("event")).collect();
+    assert_eq!(events, [Some("http_peer_refused"); 2], "one line for each refusal, none for a twin: {lines:?}");
+    assert!(lines.iter().all(|line| line.level == tracing::Level::WARN), "{lines:?}");
 }
 
 /// H1 (ruling 18), in both directions: a note that acme writes is read only through `Ferrobase-Org: acme`, and a note

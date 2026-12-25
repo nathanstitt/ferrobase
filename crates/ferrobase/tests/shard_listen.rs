@@ -310,6 +310,8 @@ async fn p23_none_listener_refuses_a_name() {
 /// other test). Mutation: no check of the peer serves the two refused lines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p24_listen_socket_takes_only_the_shard_or_the_supervisor_uid() {
+    ferrobase_testlog::keep_call_sites_open();
+    let capture = ferrobase_testlog::Capturing::start();
     let harness = Harness::new();
     let acme = Org::new("acme", true);
     harness.open(&acme).await;
@@ -330,6 +332,10 @@ async fn p24_listen_socket_takes_only_the_shard_or_the_supervisor_uid() {
         serving.abort();
     }
     harness.stop().await;
+    let lines = capture.named("a connection of a socket of the shard from another uid is closed");
+    let events: Vec<_> = lines.iter().map(|line| line.field("event")).collect();
+    assert_eq!(events, [Some("listen_peer_refused"); 2], "one line for each refusal, none for a twin: {lines:?}");
+    assert!(lines.iter().all(|line| line.level == tracing::Level::WARN), "{lines:?}");
 }
 
 /// M2 (ruling 19) [Security]: a connection reaches the listener of the org of its line only. The org `beta` serves its

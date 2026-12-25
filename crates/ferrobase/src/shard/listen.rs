@@ -23,9 +23,9 @@
 //! The trust basis: the shard believes the line (the org, the peer address, and a name that makes a package treat a
 //! plain stream as TLS) because only the supervisor can write it. The socket directory belongs to the shard and has the
 //! mode 0700 and the socket 0600, or with a supervisor the directory 0710 and the socket 0660, both of the supervisor
-//! group (plan 9-1 ruling 5, plan 9-2 ruling 42). Then the accept checks the uid of the peer, as the config socket does: only the uid of the shard
-//! or the uid of the supervisor passes ([`super::supervisor_peer_ok`]); another peer, also one of the supervisor group, closes
-//! with no byte and one `warn` line.
+//! group (plan 9-1 ruling 5, plan 9-2 ruling 42). Then the accept checks the uid of the peer, as the config socket does:
+//! only the uid of the shard or the uid of the supervisor passes ([`super::supervisor_peer_ok`]); another peer, also one
+//! of the supervisor group, closes with no byte and one `warn` line.
 //!
 //! The accept loop and the read of the line are of the shard (detached tasks); once the org is known, the connection is
 //! of the org: its line goes in the `org` span, and the listener serves it on a task of the org. Each connection counts

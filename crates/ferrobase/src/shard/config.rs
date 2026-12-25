@@ -19,13 +19,12 @@ use ferrobase_auth::{Actor, control::ControlRequest};
 use serde::de::DeserializeOwned;
 
 use super::{
-    OpenRequest, OrgName, Shard, ShardCode, ShardError, Supervisor,
+    OpenRequest, OrgName, Shard, ShardCode, ShardError, Supervisor, peer_ok,
     protocol::{
         CLOSE_PATH, CONTROL_OPS, CONTROL_PATH, CloseAnswer, CloseBody, ControlBody, DEFAULT_DRAIN_MS, EVENTS_PATH, ErrorAnswer, ErrorBody,
         MAX_CONTROL_BODY, MAX_DRAIN_MS, OPEN_PATH, ORG_HEADER, ORGS_PATH, OpenAnswer, OpenBody, OrgsAnswer, READ_ONLY_PATH, ReadOnlyAnswer,
         ReadOnlyBody, SNAPSHOT_PATH, STATS_PATH, SnapshotBody,
     },
-    supervisor_peer_ok,
 };
 
 /// The router of the config socket of `shard`.
@@ -56,7 +55,7 @@ impl Connected<IncomingStream<'_, PeerChecked>> for ConfigPeer {
 }
 
 /// The listener of the config socket (plan 9-2, ruling 42): it reads the uid of the peer of each connection and closes
-/// the connection at once, with no byte read, unless [`supervisor_peer_ok`] takes the uid.
+/// the connection at once, with no byte read, unless `peer_ok` takes the uid.
 pub(super) struct PeerChecked {
     inner: tokio::net::UnixListener,
     /// The effective uid of the shard.
@@ -78,21 +77,10 @@ impl Listener for PeerChecked {
     async fn accept(&mut self) -> (tokio::net::UnixStream, ConfigPeer) {
         loop {
             let (stream, _) = Listener::accept(&mut self.inner).await;
-            match stream.peer_cred() {
-                Ok(peer) if supervisor_peer_ok(peer.uid(), self.own, self.supervisor) => return (stream, ConfigPeer { uid: peer.uid() }),
-                Ok(peer) => {
-                    tracing::warn!(
-                        event = "config_peer_refused",
-                        uid = peer.uid(),
-                        "a connection of the config socket from another uid is closed"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        event = "config_peer_refused",
-                        %error,
-                        "the uid of a connection of the config socket cannot be read; the connection is closed"
-                    );
+            if peer_ok(&stream, "config_peer_refused", self.own, self.supervisor) {
+                // The uid that `peer_ok` read: the kernel keeps it for the whole connection.
+                if let Ok(peer) = stream.peer_cred() {
+                    return (stream, ConfigPeer { uid: peer.uid() });
                 }
             }
         }
