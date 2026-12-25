@@ -1563,7 +1563,7 @@ impl Place {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Some(CallEvent::Request { request, text, package, .. }) if is_database(&text) => {
+                Some(CallEvent::Request { request, text, bytes, package }) if is_database(&text) => {
                     let package = package.unwrap_or_else(|| call_package.clone());
                     // The limit of the call also ends a request that waits (for a write runtime, the writer or a
                     // read). A record write that the writer has begun is the exception: no write commits after the
@@ -1572,7 +1572,8 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()), package);
+                    let request_of_js = (text.as_str(), bytes);
+                    let primitive = self.primitive(&mut scope, call, deadline, request_of_js, (claim.clone(), job.clone()), package);
                     let mut primitive = std::pin::pin!(primitive);
                     let mut closed = false;
                     let answer = loop {
@@ -1605,7 +1606,8 @@ impl Place {
                         }
                     };
                     if let Some(runtime) = self.thread.runtime().as_ref() {
-                        let _ = runtime.answer(id, request, answer);
+                        let (answer, bytes) = answer;
+                        let _ = runtime.answer_bytes(id, request, answer, bytes);
                     }
                 }
                 Some(CallEvent::Request { request, text, bytes, .. }) => {
@@ -1785,21 +1787,22 @@ impl Place {
         scope: &mut CallScope,
         call: &TopCall,
         ends: Instant,
-        text: &str,
+        (text, bytes): (&str, Option<bytes::Bytes>),
         (claim, job): (Arc<WriteClaim>, Option<JobRun>),
         package: PackageName,
-    ) -> String {
+    ) -> (String, Option<bytes::Bytes>) {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
-            return crate::primitives::error_text(&ferrobase_data::DbError {
+            let refusal = crate::primitives::error_text(&ferrobase_data::DbError {
                 code: "unavailable_here",
                 message: "db does not work here: the pool has ended".to_string(),
                 field: None,
                 reason: None,
             });
+            return (refusal, None);
         };
         let database = match crate::primitives::attached(&pool) {
             Ok(database) => database,
-            Err(answer) => return answer,
+            Err(answer) => return (answer, None),
         };
         let route = call.route.as_ref().map(|route| route.scope());
         let access = self.generation.access.clone();
@@ -1825,7 +1828,7 @@ impl Place {
             seed,
             seq,
         };
-        let answer = serve_outside(scope, &outside, text).await;
+        let answer = serve_outside(scope, &outside, text, bytes).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
         let Outside { pool, .. } = outside;

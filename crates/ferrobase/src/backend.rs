@@ -788,6 +788,8 @@ pub(crate) struct Services {
     /// The one convert service of the process (`serve`) or of the dev session: each backend and each live operation
     /// shares it, so there is one set of places.
     pub(crate) convert: Arc<ferrobase_convert::service::Convert>,
+    /// The hub of the backend, whose rooms serve the `yjs` functions.
+    pub(crate) hub: Arc<Hub>,
 }
 
 /// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
@@ -812,6 +814,7 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
     pool.attach_convert(Arc::new(crate::convert_bridge::AppConvertService(services.convert.clone())));
+    crate::yjs_service::attach(pool, &services.hub, &services.database);
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -1051,6 +1054,7 @@ pub(crate) fn finish_backend(
             push: push.clone(),
             channels: channels.clone(),
             convert: convert.clone(),
+            hub: hub.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an

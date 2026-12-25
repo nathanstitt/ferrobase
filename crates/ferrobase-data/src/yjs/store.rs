@@ -7,9 +7,9 @@ use super::{
     VersionKind, VersionRow, storage, stored, unsigned,
 };
 use crate::authority::{CheckOperation, check_on};
-use crate::database::{Database, QueryError, read_row};
+use crate::database::{Database, QueryError, read_database_id, read_row};
 use crate::names::{CollectionName, RowId, UserId};
-use crate::scalar::{Row, Value};
+use crate::scalar::{Row, User, Value};
 use crate::schema::Schema;
 
 /// A write of the store, as a command of the writer.
@@ -86,6 +86,55 @@ fn known(conn: &Connection, document: &DocumentId) -> Result<DocumentRow, StoreE
     document_row(conn, document.as_str())?.ok_or_else(|| StoreError::UnknownDocument(document.clone()))
 }
 
+/// The stored parts of `document`, in the open transaction of `conn`.
+fn load_on(conn: &Connection, document: &DocumentId) -> Result<Loaded, StoreError> {
+    let row = known(conn, document)?;
+    let checkpoint = checkpoint_of(conn, document.as_str())?.map(|(_, state)| state);
+    let log = log_of(conn, document.as_str(), row.checkpoint_seq, row.seq)?;
+    Ok(Loaded {
+        document: document.clone(),
+        target: target_of(row.target)?,
+        seq: row.seq,
+        checkpoint_seq: row.checkpoint_seq,
+        checkpoint,
+        log,
+        log_bytes: row.log_bytes,
+        log_rows: row.log_rows,
+        text_seq: row.text_seq,
+        notified_seq: row.notified_seq,
+    })
+}
+
+/// The stored parts of the document of `target` in an open write transaction ([`crate::TxRequest::YjsLoad`]), for a
+/// caller that must have the update right: `NotAllowed` when `user` fails the update rule of the row, `Gone` when the
+/// row or its document is not there.
+pub(crate) fn load_for_write_on(
+    conn: &Connection,
+    schema: &Schema,
+    target: &DocTarget,
+    user: Option<&User>,
+) -> Result<Result<Loaded, AppendRefusal>, StoreError> {
+    let stored_target = (target.collection.to_string(), target.record.as_str().to_string(), target.field.clone());
+    if let Some(user) = user
+        && let Some(refusal) = refusal_of(conn, schema, &stored_target, &BatchSource::Users(vec![user.clone()]))?
+    {
+        return Ok(Err(refusal));
+    }
+    let found: Option<String> = conn
+        .prepare_cached("SELECT id FROM _yjs_documents WHERE collection = ?1 AND record = ?2 AND field = ?3")
+        .and_then(|mut statement| statement.query_row([&stored_target.0, &stored_target.1, &stored_target.2], |row| row.get(0)).optional())
+        .map_err(storage)?;
+    let Some(document) = found else { return Ok(Err(AppendRefusal::Gone)) };
+    Ok(Ok(load_on(conn, &DocumentId::from(document.as_str()))?))
+}
+
+/// Writes a version of a document in the open transaction of `conn` ([`crate::TxRequest::YjsVersion`]).
+pub(crate) fn version_on(conn: &Connection, document: &DocumentId, row: &VersionRow, state: &[u8]) -> Result<(), StoreError> {
+    known(conn, document)?;
+    let by = row.created_by.as_ref().map(UserId::as_str);
+    insert_version(conn, document.as_str(), &row.id, (row.seq, state), (row.kind, row.label.as_deref(), by), row.created_at)
+}
+
 /// The target of a stored row; a collection that does not parse is a fault of the store.
 fn target_of((collection, record, field): (String, String, String)) -> Result<DocTarget, StoreError> {
     let collection = CollectionName::parse(&collection).map_err(storage)?;
@@ -153,13 +202,18 @@ pub(crate) fn append_on(
     if batch.expect_seq.is_some_and(|expected| expected != row.seq) {
         return Ok(Err(AppendRefusal::Stale { seq: row.seq }));
     }
-    if let Some((id, state, label)) = &batch.version {
+    if let Some(built_for) = batch.database_id
+        && built_for != read_database_id(conn).map_err(storage)?
+    {
+        return Ok(Err(AppendRefusal::DatabaseChanged));
+    }
+    if let Some(version) = &batch.version {
         let inserted = insert_version(
             conn,
             batch.document.as_str(),
-            id,
-            (row.seq, state),
-            (VersionKind::BeforeApply, Some(label.as_str()), None),
+            &version.id,
+            (row.seq, &version.state),
+            (version.kind, version.label.as_deref(), None),
             now_ms,
         );
         match inserted {
@@ -396,28 +450,8 @@ impl Database {
     ///
     /// `unknown_document`; `storage`; `server_busy` when a stop round stopped the read.
     pub fn yjs_load(&self, document: &DocumentId) -> Result<Loaded, StoreError> {
-        self.with_reader(|conn| {
-            Ok((|| {
-                // `with_reader` runs this in one read transaction.
-                let tx = conn;
-                let row = known(tx, document)?;
-                let checkpoint = checkpoint_of(tx, document.as_str())?.map(|(_, state)| state);
-                let log = log_of(tx, document.as_str(), row.checkpoint_seq, row.seq)?;
-                Ok(Loaded {
-                    document: document.clone(),
-                    target: target_of(row.target)?,
-                    seq: row.seq,
-                    checkpoint_seq: row.checkpoint_seq,
-                    checkpoint,
-                    log,
-                    log_bytes: row.log_bytes,
-                    log_rows: row.log_rows,
-                    text_seq: row.text_seq,
-                    notified_seq: row.notified_seq,
-                })
-            })())
-        })
-        .map_err(read_failure)?
+        // `with_reader` runs this in one read transaction.
+        self.with_reader(|conn| Ok(load_on(conn, document))).map_err(read_failure)?
     }
 
     /// Appends the batches in order in one writer transaction (ruling 13): each batch is checked (its document, the right

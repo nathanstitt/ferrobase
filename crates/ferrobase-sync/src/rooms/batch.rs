@@ -20,7 +20,7 @@ use std::{
 use bytes::Bytes;
 use ferrobase_data::{
     FieldType, User,
-    yjs::{BatchSource, DocumentId},
+    yjs::{BatchSource, DocumentId, VersionWrite},
 };
 use ferrobase_yjs::{
     ServerEdit, YDoc, apply_with_roots, check_dependencies, has_new_blocks_of, has_new_deletes_of, state_vector_of, touches_protected,
@@ -90,7 +90,9 @@ pub(crate) struct Entry {
 pub(crate) struct ServerPart {
     pub(crate) source: BatchSource,
     pub(crate) expect_seq: Option<u64>,
-    pub(crate) version: Option<(String, Vec<u8>, String)>,
+    pub(crate) version: Option<VersionWrite>,
+    /// The database id of the build of a restore: the store refuses the batch when it is another one.
+    pub(crate) database_id: Option<u64>,
 }
 
 /// One batch of a room: its updates, in the order of their apply.
@@ -428,6 +430,12 @@ impl Rooms {
                 self.break_with(room, work);
                 return;
             };
+            // The committed content that the members do not have: the store is ahead of the room after an append that did not
+            // go through it (a row transaction, ruling 14). It is read before the open batches go into the document again.
+            let news = (load.seq > work.seq)
+                .then(|| load.doc.encode_diff(&work.committed_vector()).ok())
+                .flatten()
+                .and_then(|diff| frame_for(room.document(), FrameKind::Update, load.seq, diff));
             let again = Again::checks(&protected, load.server_id, load.server_id == current.server_id);
             let refused_in_flight = work.flight.as_ref().and_then(|flight| {
                 flight.entries.iter().enumerate().find_map(|(index, entry)| {
@@ -464,6 +472,11 @@ impl Rooms {
             }
             work.take_load(&load);
             room.replace(Opened { doc: load.doc, server_id: load.server_id, target: current.target.clone() });
+            if let Some(frame) = news {
+                for (conn, joined) in room.members() {
+                    room.deliver(&conn, joined, frame.clone());
+                }
+            }
             sync_count(room, work);
             self.notify_changed();
             return;

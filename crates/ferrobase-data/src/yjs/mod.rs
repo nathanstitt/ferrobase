@@ -5,7 +5,7 @@ mod settle;
 mod store;
 
 pub(crate) use settle::{fill_new, settle, yjs_fields};
-pub(crate) use store::{YjsAnswer, YjsOp, append_on, yjs_alone};
+pub(crate) use store::{YjsAnswer, YjsOp, append_on, load_for_write_on, version_on, yjs_alone};
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -244,8 +244,24 @@ pub struct AppendBatch {
     pub source: BatchSource,
     /// The sequence that the sender expects the document to have, when it expects one.
     pub expect_seq: Option<u64>,
-    /// A `before_apply` version to write first: (id, the full state before the batch, label).
-    pub version: Option<(String, Vec<u8>, String)>,
+    /// A version of the state before the batch, to write first.
+    pub version: Option<VersionWrite>,
+    /// The database id that the sender built the batch for, when the batch holds that id's server client id (a restore):
+    /// the batch is refused when the database id is another one at the commit (a data step changed it).
+    pub database_id: Option<u64>,
+}
+
+/// The version that a batch writes first, in its transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionWrite {
+    /// The id of the version.
+    pub id: String,
+    /// The full state before the batch.
+    pub state: Vec<u8>,
+    /// The kind: `before_apply` or `before_restore`.
+    pub kind: VersionKind,
+    /// The label.
+    pub label: Option<String>,
 }
 
 /// Why a batch was left out. A refused batch leaves no row.
@@ -263,6 +279,8 @@ pub enum AppendRefusal {
     /// The `before_apply` version of the batch has the id of a version that exists (code `conflict`). Only this batch is
     /// left out (ruling 13).
     VersionTaken,
+    /// The database id is not the one of [`AppendBatch::database_id`] (code `storage`: the sender can build it again).
+    DatabaseChanged,
 }
 
 /// The outcome of one batch.

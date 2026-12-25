@@ -8,7 +8,7 @@ use ferrobase_data::{
 use ferrobase_sync::{
     limits::{HubConfig, Limits, YjsLimits},
     rooms::AppendOptions,
-    test_support::{Client, Frame, TestClock, TestServer, start_with_config_and_clock, test_id},
+    test_support::{Client, Frame, Held, TestClock, TestServer, start_with_config_and_clock, test_id},
     yjs_wire::{FrameKind, YjsFrame},
 };
 use serde_json::{Value, json};
@@ -278,6 +278,7 @@ fn append_in_store(server: &TestServer, name: &str, update: Vec<u8>) -> Vec<ferr
         source: BatchSource::Server { notify_from: None },
         expect_seq: None,
         version: None,
+        database_id: None,
     };
     let appended = server.database.yjs_append(vec![batch]).unwrap();
     assert!(appended[0].outcome.is_ok(), "{appended:?}");
@@ -468,4 +469,77 @@ async fn a_store_notice_for_a_loading_room_starts_the_timer() {
     assert_eq!(server.hub.rooms().text_deadline(&document("d1")), Some(clock.now_ms() + millis(delay())));
     gate.release();
     assert_eq!(client.next_binary().await.kind, FrameKind::StateReply);
+}
+
+/// Ruling 65: a start scan that finds the store busy is tried again after the text delay, with no open and no append.
+#[tokio::test]
+async fn a_busy_start_scan_is_tried_again() {
+    let (server, clock) = serve(YjsLimits::default()).await;
+    append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    let rooms = server.hub.rooms().clone();
+    rooms.fail_next_stale_scan();
+    server.hub.write_stale_texts();
+    rooms.until("the scan fails", |rooms| rooms.stale_scan_fails() == 1).await;
+    clock.advance(delay());
+    rooms.until("the text of d1", |_| text_seq(&server, "d1") == 1).await;
+    assert_eq!(body_text(&server, "d1"), text("quokka"));
+}
+
+/// As `SCHEMA`, with a read rule that depends on `members` and a field read rule.
+const GUARDED: &str = r#"{
+    "formatVersion": 7,
+    "collections": {
+        "members": {
+            "fields": { "project": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
+        },
+        "docs": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "secret": { "type": "text", "required": false, "read": { "_user": { "role": { "_eq": "admin" } } } },
+                "body": { "type": "yjs", "required": true, "protectedKeys": [],
+                          "text": { "field": "body_text", "from": "text:t" } },
+                "body_text": { "type": "text", "required": false, "derived": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "title" } } } },
+                "create": {}, "update": {}, "delete": {}
+            }
+        }
+    }
+}"#;
+
+/// Ruling 65: a full query that read the state after a text write does not skip that write's commit, so a subscriber of a
+/// collection with a field read rule does not keep the old `_version`.
+#[tokio::test]
+async fn a_full_query_does_not_skip_the_commit_of_a_text_write() {
+    let config = HubConfig::default();
+    let server = start_with_config_and_clock(GUARDED, config, TestClock::at(1_800_000_000_000)).await;
+    let member = |name: &str| json!([{"op": "insert", "collection": "notes/members", "row": {"id": test_id(name), "project": "plan"}}]);
+    server.write_full(member("m1")).unwrap();
+    insert(&server, "d1");
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let mut held = Held::default();
+    client.send(json!({"t": "sub", "id": "s", "collection": "notes/docs", "where": null})).await;
+    loop {
+        let message = client.next().await;
+        held.apply(&message);
+        if message["t"] == "snapshot" {
+            break;
+        }
+    }
+    let permits = server.hub.hold_feed_permits().await;
+    // A change of the dependency: a full query, which waits for a permit while the text is written.
+    server.write_full(member("m2")).unwrap();
+    append_in_store(&server, "d1", text_update(7, "t", "quokka"));
+    server.hub.write_stale_texts();
+    server.hub.rooms().until("the text of d1", |_| text_seq(&server, "d1") == 1).await;
+    let last = server.write_full(member("m3")).unwrap();
+    drop(permits);
+    client.apply_until_commit(&mut held, last).await;
+    let row = &held.subs["s"][test_id("d1").as_str()];
+    let Some(Scalar::Int(version)) = field(&server, "d1", "_version") else { panic!("a row has a version") };
+    assert_eq!(row["_version"].as_i64(), Some(version), "{row}");
 }

@@ -14,10 +14,12 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use ferrobase_data::yjs::{AppendBatch, AppendRefusal, Appended, BatchSource, DocTarget, DocumentId, StoreError};
+use ferrobase_data::yjs::{
+    AppendBatch, AppendRefusal, Appended, BatchSource, DocTarget, DocumentId, StoreError, VersionKind, VersionWrite,
+};
 use ferrobase_yjs::{
-    YDoc, apply_with_roots, check_dependencies, has_new_blocks_of, has_new_deletes_of, merge_updates_with_limits, restore_update,
-    scan_update,
+    ReadLimits, YDoc, apply_with_roots, check_dependencies, has_new_blocks_of, has_new_deletes_of, merge_updates_with_limits,
+    restore_update, scan_update, server_client_id,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -97,7 +99,7 @@ impl ServerAppendError {
     }
 
     /// The error of a failed store call, by its code.
-    fn of_store(failure: &StoreError) -> ServerAppendError {
+    pub(super) fn of_store(failure: &StoreError) -> ServerAppendError {
         match failure.code() {
             "storage" => ServerAppendError::Storage,
             "server_busy" => ServerAppendError::ServerBusy,
@@ -118,9 +120,10 @@ impl ServerAppendError {
             AppendRefusal::Gone => ServerAppendError::Gone,
             AppendRefusal::Stale { seq } => ServerAppendError::Stale { seq },
             AppendRefusal::VersionTaken => {
-                tracing::warn!(code = "conflict", "the before_apply version of a server append has a used id");
+                tracing::warn!(code = "conflict", "the version of a server append has a used id");
                 ServerAppendError::ServerError
             }
+            AppendRefusal::DatabaseChanged => ServerAppendError::Storage,
         }
     }
 }
@@ -602,7 +605,7 @@ impl Rooms {
             return Err(refusal);
         }
         let entry = Entry { update, from: From::Server(Some(reply)) };
-        self.push_server_batch(room, &mut work, entry, options, version);
+        self.push_server_batch(room, &mut work, entry, options, (version, None));
         Ok(())
     }
 
@@ -622,12 +625,21 @@ impl Rooms {
         self.reload_if_behind(room, &mut work)?;
         let opened = room.opened().map_err(|_| ServerAppendError::Storage)?;
         let limits = self.limits().read_limits.clone();
+        // The id that the build writes with: the store refuses the batch when the database has another one then (N-1).
+        let database_id = database.database_id().map_err(|_| ServerAppendError::Storage)?;
+        if server_client_id(database_id) != opened.server_id {
+            return Err(ServerAppendError::Storage);
+        }
         // The committed state, from the store with the room's server id (I-2); its load takes the apply weight of its
         // stored parts before it builds the document (ruling 32, M-7).
         let committed =
             load_document(&database, room.document(), &limits, Some(opened.server_id), Some(self.apply_budget())).map_err(|refusal| {
                 if refusal == OpenRefusal::ServerBusy { ServerAppendError::ServerBusy } else { ServerAppendError::Storage }
             })?;
+        let current_state = committed.doc.encode_state().map_err(|_| ServerAppendError::Storage)?;
+        // The memory of the restore (Task 7 review M7) is taken from the apply budget before it starts.
+        let _weight =
+            self.apply_budget().take(restore_weight(&current_state, version_state, &limits)?).ok_or(ServerAppendError::ServerBusy)?;
         let version =
             YDoc::load_with_limits(opened.server_id, limits, Some(version_state), &[]).map_err(|_| ServerAppendError::InvalidUpdate)?;
         let edit = restore_update(&committed.doc, &version).map_err(|_| ServerAppendError::InvalidUpdate)?;
@@ -647,12 +659,13 @@ impl Rooms {
             return Err(refusal);
         }
         let entry = Entry { update: edit.bytes().to_vec(), from: From::Restore(edit, Some(reply)) };
-        self.push_server_batch(room, &mut work, entry, options, None);
+        let before = VersionWrite { id: self.new_version_id(), state: current_state, kind: VersionKind::BeforeRestore, label: None };
+        self.push_server_batch(room, &mut work, entry, options, (Some(before), Some(database_id)));
         Ok(())
     }
 
     /// The `before_apply` version of a server append with a label: a new id, the committed state from the store.
-    fn version_of(&self, room: &Arc<Room>, options: &AppendOptions) -> Result<Option<(String, Vec<u8>, String)>, ServerAppendError> {
+    fn version_of(&self, room: &Arc<Room>, options: &AppendOptions) -> Result<Option<VersionWrite>, ServerAppendError> {
         let Some(label) = options.version_label.clone() else { return Ok(None) };
         let database = self.database().map_err(|_| ServerAppendError::Storage)?;
         let opened = room.opened().map_err(|_| ServerAppendError::Storage)?;
@@ -664,7 +677,7 @@ impl Rooms {
                     },
                 )?;
         let state = committed.doc.encode_state().map_err(|_| ServerAppendError::Storage)?;
-        Ok(Some((self.new_version_id(), state, label)))
+        Ok(Some(VersionWrite { id: self.new_version_id(), state, kind: VersionKind::BeforeApply, label: Some(label) }))
     }
 
     /// Puts the own batch of a server append or a restore at the end of the closed batches, and wakes the writer.
@@ -674,7 +687,7 @@ impl Rooms {
         work: &mut super::batch::Work,
         entry: Entry,
         options: AppendOptions,
-        version: Option<(String, Vec<u8>, String)>,
+        (version, database_id): (Option<VersionWrite>, Option<u64>),
     ) {
         let source = match options.source {
             BatchSource::Server { notify_from } => BatchSource::Server { notify_from: notify_from.or(options.notify_from) },
@@ -682,11 +695,22 @@ impl Rooms {
         };
         let id = work.new_id();
         let bytes = entry.update.len();
-        let server = ServerPart { source, expect_seq: options.expect_seq, version };
+        let server = ServerPart { source, expect_seq: options.expect_seq, version, database_id };
         work.closed.push_back(Batch { id, entries: vec![entry], bytes, server: Some(server) });
         sync_count(room, work);
         self.queue_room(room);
+        self.count_server_batch();
     }
+}
+
+/// The apply weight of a restore of `version` over `current`: 4 times the current state, the version state, 100 bytes for
+/// each struct of each state (the root kinds), and the state bytes.
+pub(super) fn restore_weight(current: &[u8], version: &[u8], limits: &ReadLimits) -> Result<u64, ServerAppendError> {
+    let structs = |state: &[u8]| scan_update(state, limits).map(|scan| scan.structs).map_err(|_| ServerAppendError::InvalidUpdate);
+    let kinds = structs(current)?.saturating_add(structs(version)?);
+    let kinds = kinds.saturating_mul(100);
+    let bytes = len_of(current).saturating_mul(5).saturating_add(len_of(version).saturating_mul(2));
+    Ok(bytes.saturating_add(kinds))
 }
 
 /// The store batch of `batch` of `document` with its merged update: a batch of clients names each distinct user.
@@ -698,8 +722,16 @@ fn append_of(document: &DocumentId, batch: &Batch, data: Vec<u8>) -> AppendBatch
             source: server.source.clone(),
             expect_seq: server.expect_seq,
             version: server.version.clone(),
+            database_id: server.database_id,
         },
-        None => AppendBatch { document: document.clone(), data, source: client_source(batch), expect_seq: None, version: None },
+        None => AppendBatch {
+            document: document.clone(),
+            data,
+            source: client_source(batch),
+            expect_seq: None,
+            version: None,
+            database_id: None,
+        },
     }
 }
 

@@ -5364,7 +5364,8 @@ struct Query<'a> {
 /// skipped: it returns M. An id query gives the rows at M of the ids that commit `seq` changed and
 /// nothing about the rows that later commits changed, so it returns `seq`: each later commit is then
 /// handled for its own ids (its id query finds the same fingerprint and sends nothing for a row that
-/// this one sent already), and a later dependency change still makes its full query.
+/// this one sent already), and a later dependency change still makes its full query. A full query of a
+/// collection with a field read rule and a derived field returns `seq` too (ruling 65).
 ///
 /// # Errors
 ///
@@ -5482,7 +5483,12 @@ async fn follow(
         read_seq = snapshot.seq,
         "diff"
     );
-    Ok(if scope.is_some() { seq } else { snapshot.seq.max(seq) })
+    // With a field read rule the fingerprint of a row has no `_version`, and no row holds a derived field: a later
+    // commit that wrote only the derived field must still be handled (`expire_derived`), or the client keeps an old
+    // `_version` (ruling 65).
+    let version_needs_each_commit =
+        definition.fields.values().any(|field| field.read.is_some()) && definition.fields.values().any(|field| field.derived);
+    Ok(if scope.is_some() || version_needs_each_commit { seq } else { snapshot.seq.max(seq) })
 }
 
 /// Logs the end of a queried subscription (names and codes only) and gives its `error` frame's content.

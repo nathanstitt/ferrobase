@@ -972,6 +972,61 @@ declare module 'ferrobase:server' {
         redeem(options: { readonly id: string; readonly code: string; readonly purpose: string }): Promise<string>
     }
 
+    /** The `yjs` field of one row. The field can be of another package. */
+    export interface YjsTarget {
+        readonly collection: string
+        readonly id: string
+        readonly field: string
+    }
+
+    /** A kept version of a document. `createdBy` is `null` for a version of server code with full authority. */
+    export interface YjsVersion {
+        readonly id: string
+        readonly seq: number
+        readonly kind: string
+        readonly label: string | null
+        readonly createdBy: string | null
+        readonly createdAt: number
+    }
+
+    /**
+     * The documents of the `yjs` fields. In a route or a function a call checks the row rules of the caller (read for
+     * `state` and `versions`, update for the others); in a job and a hook it has full authority. They work in a call only,
+     * not while the module loads and not in a guard or a hook of a write (`unavailable_here`).
+     */
+    export const yjs: {
+        /**
+         * The full encoded state and its document sequence. With `seq`, the state at that sequence, when it is kept (else
+         * `not_retained`).
+         */
+        state(target: YjsTarget, options?: { readonly seq?: number }): Promise<{ state: Uint8Array; seq: number }>
+        /**
+         * Appends one Yjs v1 update as new edits, and returns the new sequence. With `expectSeq`, it commits only at that
+         * sequence (else `stale_revision` with `seq`). With `version`, the state before it is kept under that label.
+         * An update over the slice size is applied as slices: a failure after the first one throws `partial_apply` with
+         * `cause`, `seq`, `applied` and `slices`. In `db.transaction` such an update throws `update_too_large`.
+         */
+        apply(target: YjsTarget, update: Uint8Array, options?: { readonly expectSeq?: number; readonly version?: string }): Promise<number>
+        /** Keeps the current state as a version. */
+        createVersion(target: YjsTarget, options?: { readonly label?: string; readonly kind?: 'manual' | 'auto' }): Promise<{ id: string; seq: number }>
+        /** The versions of the document, oldest first. */
+        versions(target: YjsTarget): Promise<YjsVersion[]>
+        /** Deletes a version. `false` when the document has no version with that id. */
+        deleteVersion(target: YjsTarget, versionId: string): Promise<boolean>
+        /** Keeps the current state, then makes the content equal to the version with new edits. Returns the new sequence. */
+        restore(target: YjsTarget, versionId: string, options?: { readonly expectSeq?: number }): Promise<number>
+        /**
+         * A signed credential for one document. It holds while the row `share` exists (a row of this package) and until
+         * `expiresAt` (milliseconds since the Unix epoch).
+         */
+        shareToken(options: {
+            readonly document: YjsTarget
+            readonly role: 'read' | 'edit'
+            readonly share: { readonly collection: string; readonly id: string }
+            readonly expiresAt: number
+        }): Promise<string>
+    }
+
     /** The database with full authority. */
     export const db: AdminDb
 

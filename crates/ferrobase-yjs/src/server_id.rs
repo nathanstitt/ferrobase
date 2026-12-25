@@ -331,6 +331,8 @@ pub(crate) struct WireStruct {
     pub(crate) right_origin: Option<(u64, u64)>,
     /// The parent id, when the parent is an item (not a root by name).
     pub(crate) parent: Option<(u64, u64)>,
+    /// The place of the bytes of the struct in the update, as (first, end). Only [`read_update`] sets it.
+    pub(crate) at: (usize, usize),
 }
 
 /// An Update V1, as [`read_update`] reads it.
@@ -340,6 +342,8 @@ pub(crate) struct WireUpdate {
     pub(crate) groups: Vec<(u64, u64, Vec<WireStruct>)>,
     /// Each delete-set entry, as (client, ranges of (clock, len)), in wire order.
     pub(crate) deletes: Vec<(u64, Vec<(u64, u64)>)>,
+    /// The place of the first byte of the delete set in the update.
+    pub(crate) deletes_at: usize,
 }
 
 /// Reads the whole wire of `update` with the grammar of [`scan_update`], and keeps each struct with the ids that it
@@ -361,7 +365,9 @@ pub(crate) fn read_update(update: &[u8]) -> Result<WireUpdate, DocError> {
         let mut clock = start;
         let mut group = Vec::new();
         for _ in 0..structs {
-            let found = wire.structure()?;
+            let first = update.len() - wire.bytes.len();
+            let mut found = wire.structure()?;
+            found.at = (first, update.len() - wire.bytes.len());
             clock += found.length;
             if clock >= CLOCK_END {
                 return invalid();
@@ -370,6 +376,7 @@ pub(crate) fn read_update(update: &[u8]) -> Result<WireUpdate, DocError> {
         }
         read.groups.push((client, start, group));
     }
+    read.deletes_at = update.len() - wire.bytes.len();
     for _ in 0..wire.count(2)? {
         let client = wire.client()?;
         let mut ranges = Vec::new();

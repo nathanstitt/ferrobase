@@ -1132,6 +1132,7 @@ impl Operations {
                 push: context.push.clone(),
                 channels: context.channels.clone(),
                 convert: context.convert.clone(),
+                hub: context.hub.clone(),
             };
             backend::attach_services(&pool, &services, app);
             // `secret set` and `secrets.get` of the new set know its secret keys (ruling 41).

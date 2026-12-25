@@ -15,7 +15,7 @@ use ferrobase_data::{
     AppendBatch, AppendRefusal, Appended, Authority, BatchSource, CollectionName, Compacted, DEFAULT_WAL_CEILING, Database, DocTarget,
     DocumentId, HookCall, HookDeadline, HookError, HookKind, HookReply, HookSession, HookTable, Op, Operation, Options, Origin,
     PackageName, QueryError, Row, RowId, Schema, ShareSource, StoreError, TxReply, TxRequest, TxServer, User, Value, VersionKind,
-    VersionRow, WriteError, YjsAppendFault, test_id,
+    VersionRow, VersionWrite, WriteError, YjsAppendFault, test_id,
 };
 
 use crate::events;
@@ -145,7 +145,26 @@ fn server(document: &DocumentId, data: &[u8]) -> AppendBatch {
         source: BatchSource::Server { notify_from: None },
         expect_seq: None,
         version: None,
+        database_id: None,
     }
+}
+
+/// A `before_apply` version of the text `before`.
+fn before_apply(id: &str) -> Option<VersionWrite> {
+    Some(VersionWrite { id: id.to_string(), state: b"before".to_vec(), kind: VersionKind::BeforeApply, label: Some("apply".into()) })
+}
+
+/// N-1 (Task 10): a batch that was built for another database id is left out, and writes no version.
+#[test]
+fn a_batch_of_another_database_id_is_refused() {
+    let fx = fx();
+    let document = fx.doc("d1", "alice", "b1");
+    let id = fx.db.database_id().unwrap();
+    let built_for =
+        |database_id: u64| AppendBatch { database_id: Some(database_id), version: before_apply("v1"), ..server(&document, b"a") };
+    assert_eq!(fx.append(vec![built_for(id ^ 1)]), vec![refused(&document, AppendRefusal::DatabaseChanged)]);
+    assert_eq!((fx.db.yjs_load(&document).unwrap().seq, fx.db.yjs_versions(&document).unwrap().len()), (0, 0));
+    assert_eq!(fx.append(vec![built_for(id)]), vec![ok(&document, 1)]);
 }
 
 fn by_users(document: &DocumentId, data: &[u8], users: Vec<User>) -> AppendBatch {
@@ -358,8 +377,7 @@ fn a_version_with_the_append_is_atomic() {
     let fx = fx();
     let document = fx.doc("d1", "alice", "b1");
     fx.append(vec![server(&document, b"a")]);
-    let with_version =
-        |id: &str| AppendBatch { version: Some((id.to_string(), b"before".to_vec(), "apply".into())), ..server(&document, b"b") };
+    let with_version = |id: &str| AppendBatch { version: before_apply(id), ..server(&document, b"b") };
     assert_eq!(fx.append(vec![with_version("v1")]), vec![ok(&document, 2)]);
     let versions = fx.db.yjs_versions(&document).unwrap();
     assert_eq!(versions.len(), 1);
@@ -386,8 +404,7 @@ fn a_version_with_the_append_is_atomic() {
 fn a_used_version_id_in_a_transaction_is_conflict_for_its_batch() {
     let fx = fx();
     let document = fx.doc("d1", "alice", "b1");
-    let with_version =
-        |id: &str| AppendBatch { version: Some((id.to_string(), b"before".to_vec(), "apply".into())), ..server(&document, b"b") };
+    let with_version = |id: &str| AppendBatch { version: before_apply(id), ..server(&document, b"b") };
     assert_eq!(fx.append(vec![with_version("v1")]), vec![ok(&document, 1)]);
     let tx = fx.db.transaction(origin("yjs-version"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
     let taken = tx.request(TxRequest::YjsAppend(with_version("v1")));

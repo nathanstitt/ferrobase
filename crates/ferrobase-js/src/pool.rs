@@ -35,6 +35,7 @@ use crate::shared::SharedTestCounts;
 use crate::shared::{self, CallError, ThreadStart, Threads, TopCall};
 use crate::tokens::TokenKey;
 use crate::watchdog;
+use crate::yjs::AppYjs;
 use crate::{Bundle, EngineCounts, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
 use crate::{Class, Place, RouteLookup};
 
@@ -708,6 +709,8 @@ pub struct Pool {
     push: Mutex<Option<Arc<dyn AppPush>>>,
     /// The convert service of `convert` (`attach_convert`).
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
+    /// The service of the `yjs` functions (`attach_yjs`).
+    yjs: Mutex<Option<Arc<dyn AppYjs>>>,
     /// The read of the audit log of `ctx.auth.events` (`attach_auth_events`).
     auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
     /// What the seed calls need from the binary (`attach_seed`).
@@ -817,6 +820,7 @@ impl Pool {
             channels: Mutex::new(None),
             push: Mutex::new(None),
             convert: Mutex::new(None),
+            yjs: Mutex::new(None),
             auth_events: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
@@ -1445,6 +1449,16 @@ impl Pool {
     /// `unavailable_here`.
     pub fn attach_convert(&self, convert: Arc<dyn AppConvert>) {
         *self.convert.lock().unwrap_or_else(PoisonError::into_inner) = Some(convert);
+    }
+
+    /// Gives the pool the service of the `yjs` functions. With none attached, each of them is `unavailable_here`.
+    pub fn attach_yjs(&self, yjs: Arc<dyn AppYjs>) {
+        *self.yjs.lock().unwrap_or_else(PoisonError::into_inner) = Some(yjs);
+    }
+
+    /// The attached service of the `yjs` functions.
+    pub(crate) fn yjs(&self) -> Option<Arc<dyn AppYjs>> {
+        self.yjs.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The attached convert service.

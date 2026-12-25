@@ -1986,6 +1986,8 @@ pub(crate) struct Batch {
     /// The outcome of each Yjs batch of the transaction (`TxRequest::YjsAppend`): it commits when one was appended, and
     /// after its commit the writer gives them to `Options::on_yjs_append`.
     pub(crate) yjs_appended: Vec<crate::yjs::Appended>,
+    /// The Yjs versions of the transaction (`TxRequest::YjsVersion`): it commits when it is above 0.
+    pub(crate) yjs_versions: usize,
 }
 
 impl Batch {
@@ -2000,6 +2002,7 @@ impl Batch {
             kv_written: 0,
             seeded_written: 0,
             yjs_appended: Vec::new(),
+            yjs_versions: 0,
         }
     }
 }
@@ -6443,7 +6446,7 @@ fn refuse_cut_restore(dir: &Path) -> Result<(), OpenError> {
     }
 }
 
-fn read_database_id(conn: &Connection) -> Result<u64, QueryError> {
+pub(crate) fn read_database_id(conn: &Connection) -> Result<u64, QueryError> {
     let id: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).map_err(storage)?;
     Ok(u64::from_le_bytes(id.to_le_bytes()))
 }

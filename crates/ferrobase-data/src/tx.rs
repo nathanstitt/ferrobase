@@ -86,7 +86,10 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
             TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
-            TxRequest::YjsAppend(_) => Some(unavailable("a guard cannot write a Yjs document: a guard reads only")),
+            TxRequest::YjsAppend(_) | TxRequest::YjsVersion(_) => {
+                Some(unavailable("a guard cannot write a Yjs document: a guard reads only"))
+            }
+            TxRequest::YjsLoad { .. } => Some(unavailable("a guard cannot load a Yjs document")),
             TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
                 Some(unavailable("a guard cannot read or change the record of seeding"))
             }
@@ -151,6 +154,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Enqueue(job) => self.enqueue(&job),
             TxRequest::Kv(op) => self.kv(&op),
             TxRequest::YjsAppend(batch) => self.yjs_append(batch),
+            TxRequest::YjsLoad { target, user } => self.yjs_load_for_write(&target, user.as_ref()),
+            TxRequest::YjsVersion(version) => self.yjs_version(&version),
             TxRequest::SeedOwned { package, env, collection, id } => self.seed_owned(&package, &env, &collection, &id),
             TxRequest::SeedMark { package, env, collection, id, run } => self.seed_mark(&package, &env, &collection, &id, run),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
@@ -178,6 +183,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let jobs_before = self.w.batch.jobs_added;
         let kv_before = self.w.batch.kv_written;
         let yjs_before = self.w.batch.yjs_appended.len();
+        let versions_before = self.w.batch.yjs_versions;
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
@@ -218,6 +224,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         self.w.batch.jobs_added = jobs_before;
         self.w.batch.kv_written = kv_before;
         self.w.batch.yjs_appended.truncate(yjs_before);
+        self.w.batch.yjs_versions = versions_before;
         self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
         if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
     }
@@ -275,6 +282,44 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
             Err(error) => TxReply::Failed(error),
+        }
+    }
+
+    /// `TxRequest::YjsLoad`: the document rows of the rows of this transaction are made first (they are else made at its
+    /// commit), so that the document of a new row is there.
+    fn yjs_load_for_write(&mut self, target: &crate::yjs::DocTarget, user: Option<&User>) -> TxReply {
+        if self.w.cap.is_none() {
+            return unavailable("a Yjs load works only in an explicit transaction (db.transaction)");
+        }
+        if let Err(error) = crate::yjs::settle(self.w.conn, self.w.feed, self.w.clock.now_ms()) {
+            return self.failure(error);
+        }
+        match crate::yjs::load_for_write_on(self.w.conn, self.w.schema, target, user) {
+            Ok(Ok(loaded)) => TxReply::YjsLoaded(Box::new(loaded)),
+            Ok(Err(refusal)) => TxReply::Failed(DbError {
+                code: if refusal == crate::yjs::AppendRefusal::NotAllowed { "not_allowed" } else { "unknown_document" },
+                message: "the document cannot be written by this caller, or it is not there".into(),
+                field: None,
+                reason: None,
+            }),
+            Err(error) => self.fail(WriteError::Storage(error.to_string())),
+        }
+    }
+
+    /// `TxRequest::YjsVersion`: a version row in the transaction.
+    fn yjs_version(&mut self, version: &crate::session::NewVersion) -> TxReply {
+        if self.w.cap.is_none() {
+            return unavailable("a Yjs version works only in an explicit transaction (db.transaction)");
+        }
+        match crate::yjs::version_on(self.w.conn, &version.document, &version.row, &version.state) {
+            Ok(()) => {
+                self.w.batch.yjs_versions += 1;
+                TxReply::Done
+            }
+            Err(crate::yjs::StoreError::VersionTaken(_)) => {
+                TxReply::Failed(DbError { code: "conflict", message: "a version has this id already".into(), field: None, reason: None })
+            }
+            Err(error) => self.fail(WriteError::Storage(error.to_string())),
         }
     }
 

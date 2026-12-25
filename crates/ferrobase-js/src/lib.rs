@@ -68,6 +68,8 @@ mod watchdog;
 mod web;
 mod web_crypto;
 mod web_natives;
+mod yjs;
+pub use yjs::{AppYjs, RestoreCopy, YjsCallError, YjsCaller, YjsErrorCode, YjsFuture};
 
 pub use bundle::{Bundle, BundleModule, BundlePackage, instance_of, module_of};
 pub use bytes::{DataViewGetters, js_bytes_to_vec};

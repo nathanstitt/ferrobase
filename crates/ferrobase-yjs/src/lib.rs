@@ -29,4 +29,4 @@ pub use server_id::{
     SERVER_ID_END, SERVER_ID_MIN, ScannedUpdate, UpdateScan, clocks_of, has_new_blocks_of, has_new_deletes_of, scan_update,
     server_client_id, state_vector_of,
 };
-pub use split::check_dependencies;
+pub use split::{SLICE_BYTES, check_dependencies, split_update};

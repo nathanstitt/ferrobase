@@ -115,6 +115,7 @@ fn append(server: &TestServer, name: &str, update: Vec<u8>) -> u64 {
         source: BatchSource::Server { notify_from: None },
         expect_seq: None,
         version: None,
+        database_id: None,
     };
     let appended = server.database.yjs_append(vec![batch]).unwrap();
     appended[0].outcome.unwrap()

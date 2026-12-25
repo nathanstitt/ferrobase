@@ -501,6 +501,18 @@ pub enum TxRequest {
     /// commits with the transaction (one commit sequence with its row writes); a rollback leaves none of it. The answer is
     /// [`TxReply::YjsAppended`]. A guard gets `unavailable_here`.
     YjsAppend(crate::yjs::AppendBatch),
+    /// The stored parts of the document of `target` as the open transaction sees them (its own rows and appends too), for
+    /// an append or a version of the same transaction. With a `user`, the user must pass the update rule of the row. The
+    /// answer is [`TxReply::YjsLoaded`]; a guard gets `unavailable_here`.
+    YjsLoad {
+        /// The field of the row.
+        target: crate::yjs::DocTarget,
+        /// The caller; `None` for full authority.
+        user: Option<crate::scalar::User>,
+    },
+    /// A version of a document with its full state, in the open transaction. The answer is [`TxReply::Done`]. A guard
+    /// gets `unavailable_here`.
+    YjsVersion(Box<NewVersion>),
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
@@ -513,6 +525,17 @@ pub enum TxRequest {
     },
     /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
     Rollback,
+}
+
+/// The version of [`TxRequest::YjsVersion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewVersion {
+    /// The document.
+    pub document: crate::yjs::DocumentId,
+    /// The row of the version.
+    pub row: crate::yjs::VersionRow,
+    /// The full state.
+    pub state: Vec<u8>,
 }
 
 /// The answer to a [`TxRequest`].
@@ -538,6 +561,8 @@ pub enum TxReply {
     Kv(crate::kv::KvAnswer),
     /// The answer of `YjsAppend`: the outcome of the batch.
     YjsAppended(crate::yjs::Appended),
+    /// The answer of `YjsLoad`.
+    YjsLoaded(Box<crate::yjs::Loaded>),
     /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as
     /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
     /// survives a crash of the process; a power loss can lose it (spec section 8.10).

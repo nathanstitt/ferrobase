@@ -94,6 +94,7 @@ pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
 pub mod utc_zone;
+pub mod yjs_service;
 pub mod yjs_settings;
 
 use std::{

@@ -178,6 +178,7 @@ impl Fx {
             source: BatchSource::Server { notify_from: None },
             expect_seq: None,
             version: None,
+            database_id: None,
         };
         let appended = self.db.yjs_append(vec![batch]).unwrap();
         assert!(appended.iter().all(|one| one.outcome.is_ok()), "{appended:?}");

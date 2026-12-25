@@ -551,9 +551,14 @@ export function yjs(options?: YjsFieldOptions): FieldSpec<string, false, true, '
     return spec(compiled, false)
 }
 
-/** The bytes of a text in UTF-8, as the server counts them. */
+/** The bytes of a text in UTF-8, as the server counts them. The schema evaluator has no `TextEncoder`. */
 function utf8Bytes(text: string): number {
-    return new TextEncoder().encode(text).length
+    let bytes = 0
+    for (const character of text) {
+        const code = character.codePointAt(0) ?? 0
+        bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+    }
+    return bytes
 }
 
 const EXTRACTOR_KINDS: readonly string[] = ['text', 'xmlFragment', 'map']

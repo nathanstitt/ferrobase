@@ -456,6 +456,7 @@ fn big_document(server: &TestServer, name: &str) {
         source: BatchSource::Server { notify_from: None },
         expect_seq: None,
         version: None,
+        database_id: None,
     };
     server.database.yjs_append(vec![batch]).unwrap()[0].outcome.as_ref().unwrap();
 }

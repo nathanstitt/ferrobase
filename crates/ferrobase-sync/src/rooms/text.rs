@@ -4,7 +4,7 @@
 //! document, which also holds batches with no commit) into the derived field.
 //!
 //! The timers are by document, not by room, so a timer outlives a park and an append of a row transaction needs no room.
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use ferrobase_data::{
     Authority, CollectionName, Database, FieldType, Op, QueryError, Schema, Value, WriteError, YjsText,
@@ -135,10 +135,15 @@ impl Rooms {
         }
     }
 
+    /// The end of one text delay from now, and the wait until it.
+    fn text_wait(&self) -> (Duration, impl Future<Output = ()> + Send + use<>) {
+        let at = self.now().saturating_add(self.limits().text_delay);
+        (at, self.clock().sleep_until(i64::try_from(at.as_millis()).unwrap_or(i64::MAX)))
+    }
+
     /// Starts the text timer of `document` again. It needs a tokio runtime.
     pub(crate) fn arm_text(&self, document: &DocumentId) {
-        let at = self.now().saturating_add(self.limits().text_delay);
-        let wait = self.clock().sleep_until(i64::try_from(at.as_millis()).unwrap_or(i64::MAX));
+        let (at, wait) = self.text_wait();
         let (rooms, id) = (self.this(), document.clone());
         let mut timers = locked(&self.text_timers);
         timers.last = timers.last.saturating_add(1);
@@ -225,9 +230,29 @@ impl Rooms {
     /// Queues each document whose text is behind its appends: the start of the server, on the writer task (ruling 63).
     pub(crate) async fn queue_stale_texts(&self) {
         let Ok(database) = self.database() else { return };
-        let stale = blocking(move || database.yjs_stale_texts(&text_fields(&database.schema()))).await;
+        let busy = self.take_stale_scan_busy();
+        let stale = blocking(move || {
+            if busy {
+                return Err(StoreError::Busy);
+            }
+            database.yjs_stale_texts(&text_fields(&database.schema()))
+        })
+        .await;
         match stale {
             Ok(Ok(documents)) => documents.iter().for_each(|document| self.queue_stale_text(document)),
+            Ok(Err(StoreError::Busy)) => {
+                // Ruling 65: tried again after the text delay. The wait starts before the failure is counted, so that
+                // a test that moves its clock after the count ends it.
+                let wait = self.text_wait().1;
+                let rooms = self.this();
+                ferrobase_spawn::spawn(async move {
+                    wait.await;
+                    if let Some(rooms) = rooms.upgrade() {
+                        rooms.write_stale_texts();
+                    }
+                });
+                self.count_stale_scan_fail();
+            }
             _ => tracing::warn!(code = "storage", "the documents with old text were not read; each one is written at its next open"),
         }
     }

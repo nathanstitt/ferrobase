@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::{
     test_user,
-    yjs::{AppendBatch, BatchSource, DocTarget, DocumentId},
+    yjs::{AppendBatch, BatchSource, DocTarget, DocumentId, VersionKind},
 };
 use ferrobase_sync::{
     limits::{HubConfig, Limits, YjsLimits},
@@ -364,6 +364,7 @@ fn store_append(server: &TestServer, document: &str, update: Vec<u8>) -> u64 {
         source: BatchSource::Server { notify_from: None },
         expect_seq: None,
         version: None,
+        database_id: None,
     };
     server.database.yjs_append(vec![batch]).unwrap()[0].outcome.unwrap()
 }
@@ -1109,6 +1110,26 @@ fn restore_options() -> AppendOptions {
     AppendOptions { check_server_id: false, ..server_options() }
 }
 
+/// Task 15 (Task 7 review M7): a restore takes a weight for the memory of its states from the apply budget, and writes a
+/// `before_restore` version of the state before it. The twin: a budget with room.
+#[tokio::test]
+async fn a_restore_weighs_its_states_and_keeps_the_state_before_it() {
+    for (budget, expected, versions) in [(200_000, Err(ServerAppendError::ServerBusy), 0), (2_000_000, Ok(2), 1)] {
+        let (server, _clock) = server_with(|yjs| yjs.apply_budget_bytes = budget).await;
+        insert(&server, "docs", &["d1"], "alice");
+        let rooms = server.hub.rooms().clone();
+        // The load of this state takes 400 bytes of the budget (one struct); the restore takes more than 500,000.
+        let long = item(A_ID, 0, None, &"s".repeat(100_000));
+        assert_eq!(rooms.server_append(&target(&server, "d1"), long, server_options()).await, Ok(1));
+        assert_eq!(rooms.server_restore(&target(&server, "d1"), version_of("v"), restore_options()).await, expected, "{budget}");
+        let kept = server.database.yjs_versions(&DocumentId::from(document_of("d1"))).unwrap();
+        assert_eq!(
+            kept.iter().map(|version| (version.kind, version.seq)).collect::<Vec<_>>(),
+            vec![(VersionKind::BeforeRestore, 1); versions]
+        );
+    }
+}
+
 /// W21 (I-2): a restore beside an open client batch is built on the committed state and commits, and the client edit
 /// commits after it. A second restore while the first is in commit is `ServerBusy` at once, and commits sent again.
 #[tokio::test]
@@ -1208,6 +1229,8 @@ async fn a_store_notice_reloads_the_room() {
     // The load counts before its document goes into the room: wait for the document.
     rooms.until("the reload", |_| stored(&server, &document) == in_room(&server, &document)).await;
     assert_eq!(rooms.loads(), 2);
+    // Each member gets the content of the transaction.
+    assert_eq!((broadcast(&mut a).await, broadcast(&mut b).await), (1, 1));
     send(&mut a, &document, 1, item(A_ID, 0, Some((9, 0)), "a")).await;
     clock.advance(WINDOW);
     assert_eq!(ack(&mut a, 1).await, 2);
@@ -1614,7 +1637,7 @@ async fn compaction_by_log_bytes_and_by_ratio() {
 /// `ServerBusy` at once; after the held apply, both commit.
 #[tokio::test]
 async fn a_server_append_and_a_restore_over_the_budget_are_server_busy() {
-    let (server, clock) = server_with(|yjs| yjs.apply_budget_bytes = 600).await;
+    let (server, clock) = server_with(|yjs| yjs.apply_budget_bytes = 799).await;
     insert(&server, "docs", &["d1", "d2"], "alice");
     let (document, other) = (document_of("d1"), document_of("d2"));
     let rooms = server.hub.rooms().clone();
@@ -1637,7 +1660,7 @@ async fn a_server_append_and_a_restore_over_the_budget_are_server_busy() {
     assert!(settle(&mut a, &other).await.is_empty());
     clock.advance(WINDOW);
     assert_eq!(ack(&mut a, 1).await, 1);
-    // The restore first: its copy of one struct (400) fits the budget alone.
+    // The restore first: its copy of one struct (400) and the weight of the restore fit the budget alone.
     assert_eq!(rooms.server_restore(&target(&server, "d1"), version_of("v"), restore_options()).await, Ok(2));
     assert_eq!(rooms.server_append(&target(&server, "d1"), item(9, 1, Some((9, 0)), "t"), server_options()).await, Ok(3));
     assert_eq!(rows(&server, &document), 3);

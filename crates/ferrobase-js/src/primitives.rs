@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
+use bytes::Bytes;
 use ferrobase_data::{
     AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession, JobCommit, JobWriteKey,
     KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, QueryError, Row, RowId, Schema,
@@ -248,7 +249,7 @@ struct Parsed {
     actor: Option<ferrobase_data::UserId>,
 }
 
-fn error(code: &'static str, message: impl Into<String>) -> DbError {
+pub(crate) fn error(code: &'static str, message: impl Into<String>) -> DbError {
     DbError { code, message: message.into(), field: None, reason: None }
 }
 
@@ -274,13 +275,13 @@ fn refuse_ungranted(request: &TxRequest, name: &str, package: &PackageName, gran
     ))
 }
 
-fn unavailable(name: &str, why: &str) -> DbError {
+pub(crate) fn unavailable(name: &str, why: &str) -> DbError {
     error("unavailable_here", format!("{name} does not work here: {why}"))
 }
 
 /// A refusal of a request whose form is wrong. The JS half checks the types first (a `TypeError`), so this is a defect
 /// of the JS half: `server_error`.
-fn invalid(name: &str, why: &str) -> DbError {
+pub(crate) fn invalid(name: &str, why: &str) -> DbError {
     error("server_error", format!("{name}: the request of the primitive is not valid: {why}"))
 }
 
@@ -657,7 +658,6 @@ fn caller_check(request: &mut Request, caller: &User) {
 /// (its session ended, its user disabled, its actor demoted, its token ended) gets `session_ended`. `None` for a request
 /// that needs no check, and for a call with no caller.
 async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<RouteIdentity>, DbError> {
-    let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
     // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue, a
     // KV write, and the issue or the use of a one-time code (each writes the table of the codes). A caller that is gone
     // makes none of them, in any view that acts in the call of that caller. `tokens.sign` and `tokens.verify` write
@@ -674,8 +674,18 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
                     | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. } | KvOp::Limit { .. })
             )
     );
-    let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
-    let name = parsed.name.clone();
+    if !needs || parsed.view == View::Global {
+        return Ok(None);
+    }
+    recheck_caller(outside, &parsed.name).await
+}
+
+/// The caller of a route call as it is now; `None` for a call with no caller to read again. A caller that is gone gets
+/// `session_ended`.
+pub(crate) async fn recheck_caller(outside: &Outside, name: &str) -> Result<Option<RouteIdentity>, DbError> {
+    let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
+    let Some(recheck) = recheck else { return Ok(None) };
+    let name = name.to_string();
     // A function call marks its record: the hub closes the socket of a caller that is gone also when the function catches
     // the refusal and answers with a value.
     let record = outside.seq.clone();
@@ -1070,6 +1080,9 @@ pub(crate) fn hook_request(
     schema: Option<&Schema>,
     who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
 ) -> Result<TxRequest, String> {
+    if crate::yjs::request_of(request).is_some() {
+        return Err(error_text(&unavailable("yjs", "a guard, a hook, a seat rule and a data step have no yjs")));
+    }
     let parsed = match parse(request, schema, who.0, who.1) {
         Ok(parsed) => parsed,
         // A seat rule learns nothing from a request, not even why its form is wrong.
@@ -1139,7 +1152,7 @@ pub(crate) fn hook_request(
 }
 
 /// Runs `work` on tokio's blocking pool. A panic of the work is a server error.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
     // The work runs in the context of its call (its span and its subscriber), as the writer does.
     let context = crate::TraceContext::capture();
     match ferrobase_log::spawn_blocking(move || context.run(work)).await {
@@ -1152,7 +1165,21 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// The answer is the JSON text for the JS half.
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
-pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
+pub(crate) async fn serve_outside(
+    scope: &mut CallScope,
+    outside: &Outside,
+    request: &str,
+    bytes: Option<Bytes>,
+) -> (String, Option<Bytes>) {
+    let (text, bytes) = match crate::yjs::request_of(request) {
+        Some(message) => crate::yjs::serve(scope, outside, message, bytes).await,
+        None => (serve_database(scope, outside, request).await, None),
+    };
+    (with_divergence(outside, text), bytes)
+}
+
+/// One request of the database primitive that is not of `yjs`.
+async fn serve_database(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
     let schema = outside.database.schema();
     let ruled = match parse(request, Some(&schema), &outside.package, &outside.access) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
@@ -1163,7 +1190,7 @@ pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, requ
         },
         Err(refusal) => Err(refusal),
     };
-    let text = match ruled {
+    match ruled {
         Ok(parsed) => match serve_parsed(scope, outside, parsed).await {
             Answer::Reply(reply) => {
                 // The commit of a `db.transaction` gives its sequence here; a write or a raw statement outside a
@@ -1177,7 +1204,11 @@ pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, requ
             Answer::Text(text) => text,
         },
         Err(refusal) => reply_text(&TxReply::Failed(refusal)),
-    };
+    }
+}
+
+/// `text` with `diverged: true` after a divergence of the job run (spec 11.4).
+fn with_divergence(outside: &Outside, text: String) -> String {
     if !outside.job.as_ref().is_some_and(JobRun::has_diverged) {
         return text;
     }
@@ -1373,8 +1404,14 @@ async fn stored_transaction(outside: &Outside, key: Option<JobWriteKey>) -> Resu
 /// A request on the handle of the open transaction, on the blocking pool, with the claim of the request: at the end of
 /// the call, a request that the writer has not begun does not run, and a `Commit` that the call abandons before the
 /// commit step rolls back (`TxHandle::request_claimed`).
-async fn on_handle(tx: Arc<TxHandle>, request: TxRequest, outside: &Outside) -> TxReply {
-    let claim = AbandonOnDrop(outside.claim.clone());
+pub(crate) async fn on_handle(tx: Arc<TxHandle>, request: TxRequest, outside: &Outside) -> TxReply {
+    on_handle_claimed(tx, request, outside.claim.clone()).await
+}
+
+/// [`on_handle`] with its own claim. A claim is for one request of the handle, so a primitive request that asks the
+/// handle more than one time (`yjs`: a load, then an append) makes a claim for each ask.
+pub(crate) async fn on_handle_claimed(tx: Arc<TxHandle>, request: TxRequest, claim: Arc<WriteClaim>) -> TxReply {
+    let claim = AbandonOnDrop(claim);
     let held = claim.0.clone();
     let answer = blocking(move || Ok(tx.request_claimed(request, held))).await.unwrap_or_else(TxReply::Failed);
     drop(claim);
@@ -1572,7 +1609,10 @@ async fn outside_request(
             drop(claim);
             answered
         }
-        TxRequest::YjsAppend(_) => Err(append_outside_transaction()),
+        // `parse` makes none of these: a `yjs` request outside a transaction goes to the service (`yjs::serve`).
+        TxRequest::YjsAppend(_) | TxRequest::YjsLoad { .. } | TxRequest::YjsVersion(_) => {
+            Err(unavailable("yjs", "this request works only in a transaction"))
+        }
         TxRequest::Commit { .. } | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
         // `parse` makes these only as `Request::Seed`, which `serve_parsed` serves on the handle of a seed's transaction.
         TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
@@ -1580,13 +1620,6 @@ async fn outside_request(
         }
     };
     answer.unwrap_or_else(TxReply::Failed)
-}
-
-/// The refusal of a Yjs append of a call outside a transaction: a store write there would go around the room of the
-/// document, and its clients would not get the update (review I6). Task 15 routes it through `Rooms::server_append` and
-/// removes this refusal.
-fn append_outside_transaction() -> DbError {
-    unavailable("yjs", "an append outside a transaction must go through the room of the document")
 }
 
 /// A record write of a call: who writes, where it comes from, its ops, and the key of a write of a job run.
@@ -1775,6 +1808,8 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
         TxReply::Enqueued(id) => Ok(json!({ "enqueued": id })),
         TxReply::Kv(answer) => Ok(kv_answer(answer)),
         TxReply::YjsAppended(appended) => Ok(appended_value(appended)),
+        // The server reads a loaded document itself: its state never goes to the JS half as this answer.
+        TxReply::YjsLoaded(_) => Err(serde::ser::Error::custom("a loaded document has no JSON form")),
         TxReply::Failed(refusal) => Ok(error_value(refusal)),
     };
     value
@@ -1791,6 +1826,7 @@ fn appended_value(appended: &ferrobase_data::Appended) -> Value {
         Err(ferrobase_data::AppendRefusal::NotAllowed) => json!({ "appended": { "document": document, "refused": "not_allowed" } }),
         Err(ferrobase_data::AppendRefusal::Gone) => json!({ "appended": { "document": document, "refused": "unknown_document" } }),
         Err(ferrobase_data::AppendRefusal::VersionTaken) => json!({ "appended": { "document": document, "refused": "conflict" } }),
+        Err(ferrobase_data::AppendRefusal::DatabaseChanged) => json!({ "appended": { "document": document, "refused": "storage" } }),
         Err(ferrobase_data::AppendRefusal::Stale { seq }) => {
             json!({ "appended": { "document": document, "refused": "stale_revision", "seq": seq } })
         }
@@ -1869,15 +1905,6 @@ mod tests {
         assert_eq!(hook_code("route"), "unavailable_here");
         assert_eq!(hook_code("admin"), "unavailable_here");
         assert_eq!(hook_code("ctx"), "capability_missing");
-    }
-
-    /// Review I6: a Yjs append of a call outside a transaction is `unavailable_here` until Task 15 routes it through the
-    /// room. The JS half makes no such request today, so the test holds the refusal that `outside_request` gives.
-    #[test]
-    fn a_yjs_append_outside_a_transaction_is_unavailable_here() {
-        let refusal = append_outside_transaction();
-        assert_eq!(refusal.code, "unavailable_here");
-        assert!(refusal.message.contains("room"), "{}", refusal.message);
     }
 
     /// `channels.publish` in a guard, a `before` or `beforeCommit` hook (both are `CallScope::Hook`) and a data step is

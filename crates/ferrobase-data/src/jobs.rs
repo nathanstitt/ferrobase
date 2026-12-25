@@ -379,6 +379,7 @@ pub(crate) fn commits(feed: &Feed<'_>, batch: &Batch) -> bool {
         || batch.jobs_added > 0
         || batch.kv_written > 0
         || batch.yjs_appended.iter().any(|appended| appended.outcome.is_ok())
+        || batch.yjs_versions > 0
 }
 
 /// The id of a new job: a ULID from the time and 10 random bytes. A database with a seed takes the id from it, so a

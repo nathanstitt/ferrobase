@@ -122,8 +122,8 @@ pub use seat::{SeatHook, SeatScript};
 pub use server_read::MAX_FIND_ROWS;
 pub use session::{
     Busy, DbError, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession, HookTable,
-    JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer, Written,
-    write_error,
+    JobCommit, Limit, NewVersion, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer,
+    Written, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};
@@ -135,5 +135,5 @@ pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
 pub use yjs::YjsAppendFault;
 pub use yjs::{
     AppendBatch, AppendRefusal, Appended, BatchSource, Compacted, DocTarget, DocumentId, Loaded, ShareSource, StoreError, VersionKind,
-    VersionRow,
+    VersionRow, VersionWrite,
 };

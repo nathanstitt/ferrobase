@@ -43,7 +43,7 @@ pub(crate) struct Load {
 
 /// The apply weight of the stored parts of a document: the scan of the checkpoint and of each log batch (a part that
 /// does not scan does not load either, and adds nothing).
-fn weight_of_parts<'a>(parts: impl Iterator<Item = &'a [u8]>, limits: &ReadLimits) -> u64 {
+pub(crate) fn weight_of_parts<'a>(parts: impl Iterator<Item = &'a [u8]>, limits: &ReadLimits) -> u64 {
     parts.filter_map(|part| ferrobase_yjs::scan_update(part, limits).ok()).fold(0, |total, scan| total.saturating_add(weight_of(&scan)))
 }
 

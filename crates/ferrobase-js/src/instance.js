@@ -9,6 +9,7 @@ export const registries = api.registries
 export const routes = api.routes
 export const rpc = api.rpc
 export const channels = api.channels
+export const yjs = api.yjs
 export const listeners = api.listeners
 export const kv = api.kv
 export const files = api.files

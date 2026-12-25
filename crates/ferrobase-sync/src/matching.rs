@@ -7,8 +7,8 @@
 //! projected row without `_version`, so that a write that changes only fields the user cannot read sends
 //! that user nothing (its copy then keeps an older `_version`). For a collection without field read
 //! rules, the whole row with `_version`, as before: every write of a visible row is an update. A `derived` field is
-//! not such a field: each reader of the row may read what it holds, so a write of only it is an update too, with no
-//! derived field in the row (spec 17: the text write is a row change).
+//! in no row that a user gets: no user reads it. A write of only it is an update too (spec 17: the text write is a
+//! row change), so that the client has the new `_version`.
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hasher},

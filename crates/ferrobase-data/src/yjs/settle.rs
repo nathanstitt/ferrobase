@@ -118,7 +118,10 @@ pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), 
                 match inserted {
                     Ok(_) => {}
                     Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::ConstraintViolation => {
-                        return Err(WriteError::Taken { collection, fields: vec![field] });
+                        // A load in the open transaction settled this row already (`TxRequest::YjsLoad`).
+                        if !holds(conn, &document, (&collection, &record, &field)).map_err(write_storage)? {
+                            return Err(WriteError::Taken { collection, fields: vec![field] });
+                        }
                     }
                     Err(error) => return Err(write_storage(error)),
                 }
@@ -129,6 +132,13 @@ pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// True when the `_yjs_documents` row of `document` is the one of `owner` (collection, record, field).
+fn holds(conn: &Connection, document: &str, owner: (&CollectionName, &str, &str)) -> rusqlite::Result<bool> {
+    let (collection, record, field) = owner;
+    conn.prepare_cached("SELECT 1 FROM _yjs_documents WHERE id = ?1 AND collection = ?2 AND record = ?3 AND field = ?4")?
+        .exists(rusqlite::params![document, collection.to_string(), record, field])
 }
 
 /// The text of a stored value.

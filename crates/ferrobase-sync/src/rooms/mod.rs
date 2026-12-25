@@ -17,6 +17,7 @@ mod batch;
 mod compact;
 pub(crate) mod open;
 mod room;
+mod server_copy;
 pub mod share;
 pub(crate) mod socket;
 mod text;
@@ -38,6 +39,7 @@ use tokio::sync::{Notify, mpsc};
 pub use access::RecheckFault;
 pub(crate) use batch::UpdateAnswer;
 pub use room::{Room, RoomState};
+pub use server_copy::CopyRestore;
 pub use writer::{AppendOptions, ServerAppendError};
 
 use crate::{chunks::ReassemblyBudget, limits::YjsLimits, server::blocking};
@@ -205,8 +207,14 @@ struct Hooks {
     checkpoints: std::sync::atomic::AtomicUsize,
     /// The text passes that ended.
     text_passes: std::sync::atomic::AtomicUsize,
+    /// The batches of server code that rooms took into their queues.
+    server_batches: std::sync::atomic::AtomicUsize,
     /// The next row write of a text pass is busy (`fail_next_text_write`).
     text_write_busy: std::sync::atomic::AtomicBool,
+    /// The next start scan of the old texts is busy (`fail_next_stale_scan`).
+    stale_scan_busy: std::sync::atomic::AtomicBool,
+    /// The start scans that failed.
+    stale_scan_fails: std::sync::atomic::AtomicUsize,
     /// The park checkpoints that the writer task started.
     parks_on_writer: std::sync::atomic::AtomicUsize,
     /// The room frames that came to a connection before its `state_reply` went out whole.
@@ -759,7 +767,7 @@ impl Rooms {
     }
 
     /// A new id of a version row: a ULID of the time now.
-    fn new_version_id(&self) -> String {
+    pub fn new_version_id(&self) -> String {
         let now_ms = u64::try_from(self.clock().now_ms()).unwrap_or(0);
         let mut random = [0u8; 10];
         if getrandom::fill(&mut random).is_err() {
@@ -827,12 +835,34 @@ impl Rooms {
         self.notify_changed();
     }
 
+    /// Counts a batch of server code that a room took into its queue (a test reading).
+    pub(crate) fn count_server_batch(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.server_batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify_changed();
+    }
+
     /// True once after `fail_next_text_write`; false in production.
     fn take_text_write_busy(&self) -> bool {
         #[cfg(feature = "test-support")]
         return self.hooks.text_write_busy.swap(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(not(feature = "test-support"))]
         false
+    }
+
+    /// True once after `fail_next_stale_scan`.
+    pub(crate) fn take_stale_scan_busy(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        return self.hooks.stale_scan_busy.swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(feature = "test-support"))]
+        false
+    }
+
+    /// Counts a start scan that failed (a test reading).
+    pub(crate) fn count_stale_scan_fail(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.stale_scan_fails.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify_changed();
     }
 
     /// Counts a checkpoint of a compaction or a park (a test reading).
@@ -1013,10 +1043,27 @@ impl Rooms {
         self.hooks.text_write_busy.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The next start scan of the old texts finds the store busy.
+    pub fn fail_next_stale_scan(&self) {
+        self.hooks.stale_scan_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The start scans that failed so far.
+    #[must_use]
+    pub fn stale_scan_fails(&self) -> usize {
+        self.hooks.stale_scan_fails.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The text passes (spec 17) that ended so far.
     #[must_use]
     pub fn text_passes(&self) -> usize {
         self.hooks.text_passes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The batches of server code that rooms took into their queues so far.
+    #[must_use]
+    pub fn server_batches_pushed(&self) -> usize {
+        self.hooks.server_batches.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The room frames so far that came to a connection before its `state_reply` went out whole, and the `closed` frames
