@@ -499,7 +499,11 @@ impl Drive<'_> {
             bail!("seed_failed: the Rust package {name} says that it has a seed (has_seed) and gives none (seed_missing)");
         };
         // The future of the seed drops at the end of this statement, with its clone of the context.
-        let outcome = tokio::time::timeout(self.limit, seed).await;
+        #[cfg(not(feature = "test-support"))]
+        let limit = self.limit;
+        #[cfg(feature = "test-support")]
+        let limit = crate::test_hooks::rust_seed_limit(name.as_str(), self.limit);
+        let outcome = tokio::time::timeout(limit, seed).await;
         end.end();
         if outcome.is_err() {
             tracing::warn!(package = %name, "seed_rust_stopping: the Rust seed met seed.limitMs; the run waits until its blocking work stops");
@@ -509,7 +513,7 @@ impl Drive<'_> {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => bail!("seed_failed: the seed of the Rust package {name} failed: {error}"),
             Err(_) => {
-                bail!("seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)", self.limit.as_millis())
+                bail!("seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)", limit.as_millis())
             }
         }
     }

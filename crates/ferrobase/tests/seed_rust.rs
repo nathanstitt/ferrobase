@@ -266,10 +266,20 @@ fn line_with<'a>(text: &'a str, part: &str) -> Option<(usize, &'a str)> {
 #[test]
 fn a_rust_seed_at_its_limit_stops_its_blocking_work_first() {
     let app = app_with(&["fbtest"]);
+    // The short limit is for the seed of `fbstopprobe` only; each other seed of the run does real work, and no time is
+    // enough for it on each machine. The fixture's JS seeds, which the limit of the pool covers, are taken out (`extra`
+    // has nothing else), and the seed of `fbtest` gets the default limit (the test seam).
+    std::fs::remove_dir_all(app.path().join("packages/extra")).unwrap();
+    let manifest = app.path().join("packages/demo/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("    seed: 'seed.ts',\n"), "the fixture's manifest changed: {text}");
+    std::fs::write(&manifest, text.replace("    seed: 'seed.ts',\n", "")).unwrap();
+    std::fs::remove_file(app.path().join("packages/demo/seed.ts")).unwrap();
     let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path()));
     install(app.path(), &["fbtest", "fbstopprobe"]);
-    let output = run(&mut seed_command(app.path(), dir.path(), "test", &["--in-place", "--seed-limit-ms", "300"]));
+    let mut command = seed_command(app.path(), dir.path(), "test", &["--in-place", "--seed-limit-ms", "300"]);
+    let output = run(command.env("FERROBASE_TEST_SEED_LIMIT_OF", "fbstopprobe"));
     let stderr = stderr_of(&output);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("fbstopprobe") && stderr.contains("seed.limitMs"), "{stderr}");
