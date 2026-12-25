@@ -448,6 +448,7 @@ mod fake {
         answers: BTreeMap<(&'static str, String), Answer>,
         fails: BTreeMap<String, DnsError>,
         held: BTreeMap<String, watch::Receiver<Option<Vec<Ipv4Addr>>>>,
+        held_ptr: BTreeMap<IpAddr, watch::Receiver<Option<Vec<String>>>>,
         queries: Mutex<Vec<(String, String)>>,
     }
 
@@ -482,7 +483,14 @@ mod fake {
                     answers.insert((kind, key), answer_of(kind, value).map_err(at)?);
                 }
             }
-            Ok(FakeDns { answers, fails, held: BTreeMap::new(), queries: Mutex::new(Vec::new()) })
+            Ok(FakeDns { answers, fails, held: BTreeMap::new(), held_ptr: BTreeMap::new(), queries: Mutex::new(Vec::new()) })
+        }
+
+        /// Holds the PTR lookup of `ip`, as [`FakeDns::hold_a`] holds an A lookup.
+        pub fn hold_ptr(&mut self, ip: IpAddr) -> watch::Sender<Option<Vec<String>>> {
+            let (answer, held) = watch::channel(None);
+            self.held_ptr.insert(ip, held);
+            answer
         }
 
         /// Holds the A lookup of `name`: the lookup waits until the test sends `Some(addresses)` on the returned sender.
@@ -630,6 +638,16 @@ mod fake {
         }
 
         fn ptr(&self, ip: IpAddr) -> DnsFuture<'_, Vec<String>> {
+            if let Some(held) = self.held_ptr.get(&ip) {
+                self.queries.lock().unwrap_or_else(PoisonError::into_inner).push(("ptr".to_string(), ip.to_string()));
+                let mut held = held.clone();
+                return Box::pin(async move {
+                    match held.wait_for(Option::is_some).await {
+                        Ok(answer) => capped(answer.clone().into_iter().flatten()),
+                        Err(_) => Err(DnsError::Failed("fake".to_string())),
+                    }
+                });
+            }
             let answer = self.lookup("ptr", ip.to_string(), |answer| if let Answer::Ptr(found) = answer { Some(found) } else { None });
             Box::pin(std::future::ready(answer))
         }

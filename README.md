@@ -2932,17 +2932,18 @@ bind = ["mailproto.smtp"]
 | `451 4.7.1` | A filter `tempfail` |
 | `452 4.2.2` | A full mailbox at RCPT |
 | `452 4.5.3` | More than `maxRecipients` recipients |
+| `452 4.3.1` | The spool is full: `spoolBudget` is used up, or the free disk space is below `spoolFreeMargin` |
 | `500 5.5.2` | An unknown command, or a line that is too long |
 | `501 5.5.4` | A bad argument |
 | `502 5.5.1` | A command that port 25 does not serve (`AUTH`, `EXPN`) |
-| `503 5.5.1` | A bad command order |
+| `503 5.5.1` | A bad command order, or `BDAT` after `HELO` |
 | `550 5.1.1` | An unknown recipient |
 | `550 5.7.1` | Relay access denied, a DNSBL listing, a DMARC reject, `From` fields of more than one domain, a filter `reject` |
-| `552 5.3.4` | Over `maxMessageBytes`, or a header section over 256 KiB |
+| `552 5.3.4` | Over `maxMessageBytes`, or a header section that is too large: over 256 KiB, or over 65,536 fields |
 | `554 5.4.6` | More than `maxReceivedHeaders` `Received` fields (a mail loop) |
 | `554 5.6.0` | An empty message |
 | `554 5.7.1` | A virus |
-| `555 5.5.4` | A MAIL or RCPT parameter that the server does not know or does not offer (RFC 5321 4.1.1.11) |
+| `555 5.5.4` | A MAIL or RCPT parameter that the server does not know or does not offer (RFC 5321 4.1.1.11), or any `MAIL` parameter after `HELO` |
 
 - Over `maxMessageBytes` in DATA, the session reads the rest of the data, drops it, and answers `552 5.3.4`.
 - A BDAT chunk that alone is over `maxMessageBytes` gets `552 5.3.4`, and the session closes. The session cannot skip the bytes of a chunk that it does not read.
@@ -2965,6 +2966,9 @@ bind = ["mailproto.smtp"]
 
 - All checks of one message have one time limit of 30 s and at most 100 DNS lookups. A lookup after the limit fails, and that check gives `temperror`. The DMARC record of the `From` domain and its aligned SPF and DKIM lookups come first, so a slow lookup that the sender chooses cannot stop the DMARC action.
 - A failed lookup gives `temperror`, never `none`, `pass` or `fail`.
+- The PTR lookups of SPF (the `ptr` mechanism and the `%{p}` macro) have a budget of 5 s for each message. After it, each PTR lookup is "no name", never `temperror`, and the other checks go on. So a slow PTR zone cannot stop the DMARC action of the `From` domain.
+- A message with no `From` field gives DMARC `permerror`.
+- The `From` domains are the domains of the parse of the package and of `mail-auth` together. A message whose two parsers see different `From` domains counts as `From` fields of more than one domain.
 - **Known limit:** the SPF void-lookup limit of RFC 7208 4.6.4 (more than 2 void lookups gives `permerror`, a SHOULD) is not applied. `mail-auth` 0.17.3 does not have it.
 - The ARC check looks up at most 10 key names. A valid chain that needs more gives ARC `permerror`, never `temperror`. Only the first 10 DKIM signatures of a message are checked; each later one is `neutral`.
 - A DMARC fail with `p=reject` gets `550 5.7.1 DMARC policy of <domain> rejects the message`; with `dmarcReject = junk`, or with `p=quarantine`, the message goes to `junk`. An ARC `pass` whose newest sealer is in `arcTrustedSealers` turns this action off.

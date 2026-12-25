@@ -107,6 +107,7 @@ fn score(raw: &[u8], auth: &AuthResults, dnsbl: &DnsblResult, settings: &MailSet
     let parsed = parse(raw);
     let envelope = envelope();
     let ours = ours();
+    let raw = &bytes::Bytes::copy_from_slice(raw);
     let input = FilterInput { id: "tx-1", envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
     score_message(&input, settings)
 }
@@ -635,6 +636,7 @@ async fn chain_with(inst: &MailInstance, raw: &[u8], auth: &AuthResults, dnsbl: 
     let parsed = parse(raw);
     let envelope = envelope();
     let ours = ours();
+    let raw = &bytes::Bytes::copy_from_slice(raw);
     let input = FilterInput { id: "tx-1", envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
     run_chain(inst, &input, path).await
 }

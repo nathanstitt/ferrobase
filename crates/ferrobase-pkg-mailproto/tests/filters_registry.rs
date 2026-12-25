@@ -175,6 +175,7 @@ async fn chain(inst: &MailInstance, raw: &[u8], path: InboundPath) -> FilterResu
     let auth = passing();
     let dnsbl = DnsblResult::default();
     let ours = vec!["a.test".to_string()];
+    let raw = &bytes::Bytes::copy_from_slice(raw);
     let input = FilterInput { id: ID, envelope: &envelope, raw, parsed: &parsed, auth: &auth, dnsbl: &dnsbl, our_domains: &ours };
     run_chain(inst, &input, path).await
 }
@@ -473,6 +474,7 @@ async fn the_input_is_capped() {
     let auth = passing();
     let dnsbl = DnsblResult::default();
     let ours = vec!["a.test".to_string()];
+    let raw = bytes::Bytes::copy_from_slice(&raw);
     let input = FilterInput { id: ID, envelope: &envelope, raw: &raw, parsed: &parsed, auth: &auth, dnsbl: &dnsbl, our_domains: &ours };
     let current = score_message(&input, &inst.settings);
     let value = filter_input(&input, &current);

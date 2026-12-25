@@ -32,7 +32,7 @@ use crate::smtp::session::RcptRefusal;
 use crate::smtp::{Envelope, SessionLimits};
 use crate::store::blob::{RawError, RawSource, put_raw};
 use crate::store::deliver::{CopyMeta, CopyOutcome, CopyPlan, CopyTarget, QuotaMode, Signed, Store, StoreError, store_copies};
-use crate::store::parse::{CalendarPart, MAX_HEADER_BLOCK_BYTES, ParsedMessage, PartEntry, parse_message};
+use crate::store::parse::{CalendarPart, ParsedMessage, PartEntry, parse_message};
 use crate::store::pending::PrivateWrite;
 use crate::store::trace::{Prepared, TraceInput, prepare, trace_block};
 
@@ -238,7 +238,7 @@ pub async fn receive(inst: &Arc<MailInstance>, envelope: Envelope, raw: Bytes, p
     }
     // Owner answer Q4 (fix round 1, I2): port 25 refuses a header block that is too large; the provider of the webhook
     // path accepted the message already, so that path stores it as `junk` with the reason `header_too_large`.
-    let header = if prepared.header_bytes > MAX_HEADER_BLOCK_BYTES { HeaderBlock::TooLarge } else { HeaderBlock::InLimit };
+    let header = if prepared.header_too_large() { HeaderBlock::TooLarge } else { HeaderBlock::InLimit };
     if header == HeaderBlock::TooLarge && path == InboundPath::Smtp {
         return InboundOutcome::refused(&codec::HEADER_TOO_BIG);
     }
@@ -272,7 +272,7 @@ pub(crate) async fn deliver(
         tracing::warn!(event = "mail_inbound_failed", id, code = "no_data", "the data or the files service is missing");
         return InboundOutcome::StorageFailed;
     };
-    let (auth, dkim_b) = AuthResults::check_signed(inst, &envelope, &prepared.stripped, &prepared.parsed).await;
+    let (auth, dkim_b) = AuthResults::check_signed(inst, id, &envelope, &prepared.stripped, &prepared.parsed).await;
     let reader = data.clone();
     let Some(domains) = blocking(id, "domains", move || our_domains(&reader)).await else {
         return InboundOutcome::StorageFailed;

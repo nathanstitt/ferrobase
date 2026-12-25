@@ -832,6 +832,29 @@ async fn the_webhook_path_keeps_a_large_header_block_as_junk() {
     assert!(!reasons.contains("header_too_large"), "{reasons}");
 }
 
+/// D6d (B-I1 of the final review): a `From` after 65,537 bare-LF fields (a header block below 256 KiB, but over the
+/// field limit of the parse) is a header block that is too large: port 25 refuses it with `552 5.3.4` and stores
+/// nothing, and the webhook path stores it as `junk` with the reason `header_too_large`. It is never accepted. The twin
+/// with no extra fields is `accept`.
+#[tokio::test]
+async fn a_header_block_over_the_field_limit_is_too_large() {
+    let fx = fixture(&[]).await;
+    let raw = format!("{}{}", crate::auth_results::many_fields(), message("d6d@b.test", "x@b.test"));
+    let smtp = receive(&fx.inst, envelope(vec![ann()]), Bytes::from(raw.clone()), InboundPath::Smtp).await;
+    assert!(matches!(&smtp, InboundOutcome::Rejected { reply: 552, code, .. } if code == "5.3.4"), "port 25: {smtp:?}");
+    assert!(fx.messages(&ann_box()).is_empty(), "port 25 stores nothing");
+
+    let webhook = receive(&fx.inst, envelope(vec![ann()]), Bytes::from(raw), InboundPath::Webhook).await;
+    let (verdict, reasons, _) = verdict_reasons_dmarc(&fx, &one_id(&webhook));
+    assert_eq!(verdict, "junk");
+    assert!(reasons.split(' ').any(|reason| reason == "header_too_large"), "{reasons}");
+
+    let twin = receive(&fx.inst, envelope(vec![bob()]), Bytes::from(message("d6d-twin@b.test", "x@b.test")), InboundPath::Webhook).await;
+    let (verdict, reasons, _) = verdict_reasons_dmarc(&fx, &one_id(&twin));
+    assert_eq!(verdict, "accept");
+    assert!(!reasons.contains("header_too_large"), "{reasons}");
+}
+
 /// D6c (fix round 1, I2): the other checks of `receive` hold on the webhook path, each with a passing twin: above
 /// `maxMessageBytes` is `552 5.3.4` (the twin at the limit is stored), no bytes is `554 5.6.0`, and more `Received`
 /// fields than `maxReceivedHeaders` is `554 5.4.6` (the twin at the limit is stored).

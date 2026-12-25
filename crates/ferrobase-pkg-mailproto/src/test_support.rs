@@ -71,18 +71,21 @@ pub fn private_up() -> &'static str {
 struct HarnessSecrets {
     values: BTreeMap<String, String>,
     fail: bool,
+    /// The thread of each read ([`MailHarness::secret_threads`]).
+    threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
 }
 
 impl HarnessSecrets {
     /// The secrets `secrets` (key and value).
     fn of(secrets: &[(&str, &str)]) -> HarnessSecrets {
         let values = secrets.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect();
-        HarnessSecrets { values, fail: false }
+        HarnessSecrets { values, fail: false, threads: Arc::default() }
     }
 }
 
 impl PackageSecrets for HarnessSecrets {
     fn get(&self, _package: &PackageName, key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        self.threads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::thread::current().id());
         if self.fail {
             return Err(PackageSecretError::Unavailable("the test store fails".to_string()));
         }
@@ -116,6 +119,8 @@ pub struct MailHarness {
     push: Arc<RecordingPush>,
     /// The crash seam of [`MailHarness::with_after_commit_paused`].
     after_commit_paused: bool,
+    /// The threads of the reads of the secret store ([`MailHarness::secret_threads`]).
+    secret_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
 }
 
 /// The registries of the catalogue of [`MailHarness::with_registry`].
@@ -248,7 +253,8 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_failing_secrets(settings: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, None, HarnessSecrets { values: BTreeMap::new(), fail: true }).await
+        let secrets = HarnessSecrets { values: BTreeMap::new(), fail: true, threads: Arc::default() };
+        MailHarness::build(settings, MANAGER_ROLES, None, None, secrets).await
     }
 
     /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
@@ -393,6 +399,7 @@ impl MailHarness {
         let pool = js_pool.clone();
         let pool_source: PoolSource = Arc::new(move || pool.clone());
         let push = Arc::new(RecordingPush::default());
+        let secret_threads = Arc::clone(&secrets.threads);
         let cx = PackageContext::new(
             package.clone(),
             PackageDb::new(database.clone(), scope.clone()),
@@ -419,7 +426,14 @@ impl MailHarness {
             None => cx,
         });
         register_offboard(&auth, &cx, offboard_scope);
-        MailHarness { auth, files_dir, cx, roles: Mutex::default(), js_pool, files, push, after_commit_paused: false }
+        MailHarness { auth, files_dir, cx, roles: Mutex::default(), js_pool, files, push, after_commit_paused: false, secret_threads }
+    }
+
+    /// The thread of each read of the secret store of the context, in order (B-I3 of the final review: a test checks
+    /// that no read runs on the thread of the async code).
+    #[must_use]
+    pub fn secret_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.secret_threads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// An instance of the context whose resolver is an empty `FakeDns`: each lookup is `NXDOMAIN`, so a test that ends

@@ -146,6 +146,16 @@ pub struct Prepared {
     pub header_bytes: usize,
 }
 
+impl Prepared {
+    /// True when the header block is too large (owner answer Q4): over `MAX_HEADER_BLOCK_BYTES`, or with a field that
+    /// the parse skipped (`ParsedMessage::header_limit`, B-I1 of the final review). Port 25 refuses it with `552 5.3.4`;
+    /// the webhook path stores it as `junk` with the reason `header_too_large`.
+    #[must_use]
+    pub fn header_too_large(&self) -> bool {
+        self.header_bytes > crate::store::parse::MAX_HEADER_BLOCK_BYTES || self.parsed.header_limit
+    }
+}
+
 /// Strips our own `Authentication-Results` (the `authserv-id` is the host name of the instance), refuses an empty
 /// result, parses once with the limits of the instance, and counts the `Received` fields (rulings 13, 28). Each scan of
 /// the bytes (up to `maxMessageBytes`) runs in one `spawn_blocking` task, never on the async thread; the task owns

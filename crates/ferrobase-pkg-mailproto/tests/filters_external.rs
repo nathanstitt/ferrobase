@@ -137,6 +137,7 @@ async fn chain_with(inst: &MailInstance, raw: &[u8], auth: &AuthResults, dnsbl: 
     let parsed = parse(raw);
     let envelope = envelope();
     let ours = vec!["a.test".to_string()];
+    let raw = &bytes::Bytes::copy_from_slice(raw);
     let input = FilterInput { id: ID, envelope: &envelope, raw, parsed: &parsed, auth, dnsbl, our_domains: &ours };
     run_chain(inst, &input, path).await
 }
@@ -162,6 +163,7 @@ async fn check_full(rspamd: &Rspamd, raw: &[u8], envelope: &Envelope, password: 
     let ours = vec!["a.test".to_string()];
     let dnsbl = DnsblResult::default();
     let auth = passing();
+    let raw = &bytes::Bytes::copy_from_slice(raw);
     let input = FilterInput { id: ID, envelope, raw, parsed: &parsed, auth: &auth, dnsbl: &dnsbl, our_domains: &ours };
     rspamd.check(&input, password, ID).await
 }
@@ -680,9 +682,14 @@ async fn rspamd_headers() {
     let raw = clean();
     for secret in [Some(PASSWORD), None] {
         let secrets: Vec<(&str, &str)> = secret.map(|password| ("rspamd.password", password)).into_iter().collect();
-        let (_h, inst) = instance(&[("rspamd.url", &rspamd_url)], &secrets).await;
+        let (h, inst) = instance(&[("rspamd.url", &rspamd_url)], &secrets).await;
         let before = fake.requests().len();
         chain(&inst, &raw, &passing(), InboundPath::Smtp).await;
+        // B-I3 of the final review: the secret store reads the database, so the read runs on a blocking thread, never
+        // on the thread of this test's runtime (one thread: `#[tokio::test]`).
+        let threads = h.secret_threads();
+        assert!(!threads.is_empty(), "the secret was read");
+        assert!(!threads.contains(&std::thread::current().id()), "no read on the async thread: {threads:?}");
         let requests = fake.requests();
         let [request] = requests.get(before..).unwrap_or_default() else { panic!("one request: {requests:?}") };
         assert_eq!((request.method.as_str(), request.path.as_str()), ("POST", "/checkv2"));

@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_pkg_mailproto::auth_results::{
     AUTH_DEADLINE, Aligned, ArcResult, AuthCheck, AuthResult, AuthResults, DkimResult, DmarcCause, DmarcPolicy, DmarcResult, DnsBridge,
-    IprevResult, MAX_DKIM_CHECKED, MAX_PVALUE, SpfResult,
+    IprevResult, MAX_DKIM_CHECKED, MAX_PVALUE, PTR_BUDGET, SpfResult,
 };
 use ferrobase_pkg_mailproto::dns::{Dns, FakeDns};
 use ferrobase_pkg_mailproto::dnsbl::DnsblResult;
@@ -477,8 +477,8 @@ async fn dmarc_of(raw: &str, client: &str) -> (ParsedMessage, AuthResults) {
 }
 
 /// A9 (ruling 28, B8, security C17, C49): a `From` of `a.test` (`p=reject`) after more than 256 KiB of other fields is
-/// not in the index, and DMARC is `permerror`, never the `pass` or `fail` that `mail-auth` reads; `sender_verified` is
-/// false. Two `From` domains (in two fields or in one) are `permerror` with the cause `two_domains` and the strongest
+/// not in the index, and DMARC is `permerror` with the policy of `a.test` (B-I1 of the final review), never the `pass`
+/// or `fail` that `mail-auth` reads; `sender_verified` is false. Two `From` domains (in two fields or in one) are `permerror` with the cause `two_domains` and the strongest
 /// policy. A From that `mail-auth` refuses keeps the policy of the index domain, also when a name of its walk cannot
 /// exist. The twin: the same messages with no padding give the results of A3.
 #[tokio::test]
@@ -495,7 +495,8 @@ async fn the_from_of_the_index_is_the_from_of_dmarc() {
         let padded = format!("{padding}{raw}");
         let (parsed, results) = dmarc_of(&padded, client).await;
         assert!(!parsed.parse_ok || parsed.from_address.is_empty(), "the index has no From: {:?}", parsed.from_address);
-        assert_eq!(results.dmarc, from_mismatch(DmarcPolicy::None, ""), "no index domain, so no policy: {results:?}");
+        // B-I1 of the final review: `mail-auth` reads the From that the index skipped, so its policy is kept.
+        assert_eq!(results.dmarc, from_mismatch(DmarcPolicy::Reject, ""), "the policy of the From that mail-auth reads: {results:?}");
         assert!(!results.sender_verified("a.test"), "{results:?}");
         assert!(!results.sender_verified(""), "{results:?}");
     }
@@ -552,6 +553,35 @@ async fn the_from_of_the_index_is_the_from_of_dmarc() {
     }
 }
 
+/// 65,537 fields `a:` with a bare LF (3 bytes each, so the header block is below `MAX_HEADER_BLOCK_BYTES`): one more
+/// than the field limit of `mail-parser`.
+pub(crate) fn many_fields() -> String {
+    "a:\n".repeat(65_537)
+}
+
+/// A9b (B-I1 of the final review, security C17): a `From` of `a.test` (`p=reject`) after 65,537 bare-LF fields. The
+/// parse skips it (`header_limit`, no index From), `mail-auth` reads it: DMARC is `permerror` with the policy `reject`,
+/// so the DMARC action applies. The twin with no extra fields: the index has the From, and DMARC is `fail`. M2 of the
+/// final review: a message with no `From` at all is `permerror` with the cause `from` and no policy.
+#[tokio::test]
+async fn a_from_after_the_field_limit_keeps_its_policy() {
+    let fields = many_fields();
+    assert!(fields.len() < MAX_HEADER_BLOCK_BYTES, "below the size limit");
+    let (parsed, results) = dmarc_of(&format!("{fields}{BODY}"), OTHER).await;
+    assert!(parsed.header_limit, "the parse skipped fields");
+    assert_eq!(parsed.from_address, "", "the index has no From");
+    assert_eq!(results.dmarc, from_mismatch(DmarcPolicy::Reject, ""), "{results:?}");
+
+    let (parsed, results) = dmarc_of(BODY, OTHER).await;
+    assert!(!parsed.header_limit, "twin: no field was skipped");
+    assert_eq!(results.dmarc, dmarc(AuthResult::Fail, DmarcPolicy::Reject, "a.test", Aligned::None), "twin: {results:?}");
+
+    let no_from = BODY.replacen("From: Ann <ann@a.test>\r\n", "", 1);
+    let (parsed, results) = dmarc_of(&no_from, OTHER).await;
+    assert_eq!(parsed.from_address, "", "no From");
+    assert_eq!(results.dmarc, from_mismatch(DmarcPolicy::None, ""), "no From is permerror: {results:?}");
+}
+
 /// The DMARC result of a From that `mail-auth` reads in another way than the index: `permerror`, with the cause and
 /// the policy `policy` of the index domain `domain`.
 fn from_mismatch(policy: DmarcPolicy, domain: &str) -> DmarcResult {
@@ -575,6 +605,43 @@ async fn the_time_budget_is_a_deadline() {
     assert_eq!(results.spf.result, AuthResult::Pass, "the twin: {results:?}");
     assert_eq!(results.dmarc.result, AuthResult::Pass, "the twin: {results:?}");
     assert_eq!(results.iprev.result, AuthResult::Pass, "the twin: {results:?}");
+}
+
+/// The checks of an unsigned `BODY` from `client` (MAIL FROM `ann@a.test`) where the SPF record of `a.test` is
+/// `v=spf1 ptr a:mx.a.test -all` and `mx.a.test` is `GOOD`. With `hold`, the PTR lookup of `client` does not end.
+async fn ptr_record_check(client: &str, hold: bool) -> (AuthResults, Vec<(String, String)>) {
+    let mut table = table();
+    table["txt"]["a.test"] = json!(["v=spf1 ptr a:mx.a.test -all"]);
+    table["a"]["mx.a.test"] = json!([GOOD]);
+    table["ptr"][client] = json!(["mx.b.test"]);
+    let mut dns = FakeDns::from_json(&table).expect("the table");
+    let held = hold.then(|| dns.hold_ptr(client.parse().expect("an address")));
+    let dns = Arc::new(dns);
+    let checked = tokio::time::timeout(HANG_GUARD, check_on(&dns, BODY, &envelope(client, "ann@a.test"), AUTH_DEADLINE)).await;
+    drop(held);
+    checked.unwrap_or_else(|_| panic!("the checks did not end at the deadline of {AUTH_DEADLINE:?}"))
+}
+
+/// B-I2 of the final review (RFC 7208 5.5, 7.3): the PTR zone of the client belongs to the sender. A held PTR answer
+/// stops at `PTR_BUDGET` (5 s), so the later term `a:mx.a.test` of the From domain's SPF record is still looked up:
+/// from `OTHER`, SPF is `fail` and DMARC `fail` with `p=reject`, never `temperror`. From `GOOD`, SPF and DMARC pass.
+/// Twins: with a PTR answer that comes at once, the same results. The clock of Tokio is paused.
+#[tokio::test(start_paused = true)]
+async fn a_slow_ptr_zone_does_not_stop_dmarc() {
+    assert_eq!(PTR_BUDGET, Duration::from_secs(5));
+    for hold in [true, false] {
+        let started = tokio::time::Instant::now();
+        let (results, queries) = ptr_record_check(OTHER, hold).await;
+        assert!(queries.contains(&("a".to_string(), "mx.a.test".to_string())), "hold {hold}: the later term was looked up: {queries:?}");
+        assert_eq!(results.spf.result, AuthResult::Fail, "hold {hold}: {results:?}");
+        assert_eq!(results.dmarc, dmarc(AuthResult::Fail, DmarcPolicy::Reject, "a.test", Aligned::None), "hold {hold}: {results:?}");
+        if hold {
+            assert!(started.elapsed() >= PTR_BUDGET, "the held PTR waited for the budget");
+        }
+        let (results, _) = ptr_record_check(GOOD, hold).await;
+        assert_eq!(results.spf.result, AuthResult::Pass, "hold {hold}: {results:?}");
+        assert_eq!(results.dmarc, dmarc(AuthResult::Pass, DmarcPolicy::Reject, "a.test", Aligned::Spf), "hold {hold}: {results:?}");
+    }
 }
 
 /// The deadline and a slow lookup that the sender chooses: the SPF record of the HELO name `helo.evil.test` names

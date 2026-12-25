@@ -152,8 +152,9 @@ pub struct FilterInput<'a> {
     pub id: &'a str,
     /// The envelope of the transaction.
     pub envelope: &'a Envelope,
-    /// The bytes of the message (`Prepared::stripped`, ruling 28).
-    pub raw: &'a [u8],
+    /// The bytes of the message (`Prepared::stripped`, ruling 28). A `Bytes`, so the rspamd request sends a cheap clone
+    /// and no copy (M4 of the final review).
+    pub raw: &'a bytes::Bytes,
     /// The one parse of `raw` (ruling 28).
     pub parsed: &'a ParsedMessage,
     /// The auth results of the message.
@@ -394,11 +395,16 @@ async fn rspamd_step(inst: &MailInstance, input: &FilterInput<'_>, mut current: 
     let Some(rspamd) = &inst.external.rspamd else {
         return (current, Next::Go);
     };
-    let answer = match (rspamd, inst.cx.secret("rspamd.password")) {
-        (Ok(rspamd), Ok(password)) => rspamd.check(input, password.as_deref().map(String::as_str), input.id).await,
-        (Err(kind), _) => Err(*kind),
-        // The error of the secret store is not logged: it is not needed to find the cause, and it can name a key.
-        (Ok(_), Err(_)) => Err("secret"),
+    // B-I3 of the final review: the secret store reads the database and decrypts, so the read runs on a blocking
+    // thread, not on the async worker. A read at each check keeps a rotation of the secret live. The error of the
+    // secret store is not logged: it is not needed to find the cause, and it can name a key.
+    let cx = std::sync::Arc::clone(&inst.cx);
+    let answer = match rspamd {
+        Ok(rspamd) => match ferrobase_spawn::spawn_blocking(move || cx.secret("rspamd.password")).await {
+            Ok(Ok(password)) => rspamd.check(input, password.as_deref().map(String::as_str), input.id).await,
+            Ok(Err(_)) | Err(_) => Err("secret"),
+        },
+        Err(kind) => Err(*kind),
     };
     let next = match answer {
         Ok(answer) => {

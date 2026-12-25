@@ -154,6 +154,10 @@ pub struct ParsedMessage {
     pub calendar: Option<CalendarPart>,
     /// Whether the parser read the message. When false, one part covers the input and the header fields are empty.
     pub parse_ok: bool,
+    /// True when the parser skipped a field of the top header block (`PartFlags::HEADER_LIMIT` of the root part: more
+    /// than the 65,536 fields of `mail-parser`, or a block over [`MAX_HEADER_BLOCK_BYTES`]). A skipped field can be a
+    /// `From` that `mail-auth` still reads, so such a block counts as too large (B-I1 of the final review).
+    pub header_limit: bool,
 }
 
 /// Never fails. Input above `max_message_bytes` is indexed as one part (no parse). `MessageParser::max_parts` is set from
@@ -229,6 +233,7 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
         received_count: headers.all(HeaderName::Received).count(),
         calendar,
         parse_ok: true,
+        header_limit: root.root_part().flags().contains(PartFlags::HEADER_LIMIT),
     }
 }
 
@@ -551,6 +556,7 @@ fn unparsed(raw: &[u8]) -> ParsedMessage {
         received_count: 0,
         calendar: None,
         parse_ok: false,
+        header_limit: false,
     }
 }
 

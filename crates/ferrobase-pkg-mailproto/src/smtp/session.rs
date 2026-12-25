@@ -59,7 +59,6 @@ use crate::quota::{QuotaRoom, room};
 use crate::route::{Recipient, RouteError, is_role_address, resolve, targets};
 use crate::settings::DnsblAction;
 use crate::store::blob::RawError;
-use crate::store::parse::MAX_HEADER_BLOCK_BYTES;
 use crate::store::trace::prepare;
 
 /// The most messages of one instance whose bytes are in memory at the end of their data, for the auth checks, the parse,
@@ -1308,7 +1307,7 @@ impl SmtpSession {
         if prepared.received > self.limits.max_received {
             return refuse(codec::MAIL_LOOP, "loop", total);
         }
-        if prepared.header_bytes > MAX_HEADER_BLOCK_BYTES {
+        if prepared.header_too_large() {
             return refuse(codec::HEADER_TOO_BIG, "header_too_large", total);
         }
         let outcome = crate::inbound::deliver(

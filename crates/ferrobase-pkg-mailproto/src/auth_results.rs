@@ -104,6 +104,15 @@ pub const MAX_PVALUE: usize = 255;
 /// 100 lookups of a message when each answers in less than 0.3 s; each lookup of `HickoryDns` also has its own limit.
 pub const AUTH_DEADLINE: Duration = Duration::from_secs(30);
 
+/// The time budget of the PTR-based lookups of the SPF walks of one message (B-I2 of the final review): the PTR of the
+/// client for the `ptr` term and the `%{p}` macro, and the A or AAAA lookups of the PTR names that they validate. The
+/// budget starts at the first such lookup and holds for all of them. The client address and its reverse zone belong to
+/// the sender, so without it, held PTR answers could use [`AUTH_DEADLINE`], and the later terms of the From domain's
+/// SPF record would be `temperror`. After the budget, a PTR-based lookup is not sent and stays out of the caches: a
+/// DNS error of `ptr` fails to match (RFC 7208 5.5), and `%{p}` becomes `unknown` (RFC 7208 7.3), never `temperror`.
+/// The cost: a correct `ptr` match whose lookups take more than 5 s fails to match (`ptr` is "SHOULD NOT be used").
+pub const PTR_BUDGET: Duration = Duration::from_secs(5);
+
 /// The most lookups of one SPF check (RFC 7208, section 4.6.4), as `mail-auth` counts them.
 const SPF_LOOKUPS: u32 = 10;
 
@@ -323,6 +332,10 @@ pub struct DnsBridge {
     from_policy: DmarcPolicy,
     /// [`DnsBridge::set_from_domains`].
     from_domains: Vec<String>,
+    /// The end of the [`PTR_BUDGET`] of this message, from its first PTR-based lookup.
+    ptr_deadline: Option<tokio::time::Instant>,
+    /// True while the SPF walk sends a PTR-based lookup: the lookup then also has the [`PTR_BUDGET`].
+    in_ptr: bool,
 }
 
 impl std::fmt::Debug for DnsBridge {
@@ -354,7 +367,26 @@ impl DnsBridge {
             deadline: None,
             from_policy: DmarcPolicy::None,
             from_domains: Vec::new(),
+            ptr_deadline: None,
+            in_ptr: false,
         })
+    }
+
+    /// The deadline of the next lookup: the deadline of the message, and in a PTR-based part of the SPF walk also the
+    /// end of the [`PTR_BUDGET`], the earlier of the two.
+    fn lookup_deadline(&self) -> Option<tokio::time::Instant> {
+        match (self.deadline, self.ptr_deadline.filter(|_| self.in_ptr)) {
+            (Some(deadline), Some(ptr)) => Some(deadline.min(ptr)),
+            (deadline, ptr) => deadline.or(ptr),
+        }
+    }
+
+    /// Starts a PTR-based part of the SPF walk; the first one starts the [`PTR_BUDGET`].
+    fn enter_ptr(&mut self) {
+        self.in_ptr = true;
+        if self.ptr_deadline.is_none() {
+            self.ptr_deadline = Some(tokio::time::Instant::now() + PTR_BUDGET);
+        }
     }
 
     /// The deadline of the lookups of this bridge (the time budget of one message, [`AUTH_DEADLINE`]). At and after
@@ -408,6 +440,11 @@ impl DnsBridge {
         let from = a_label(from_domain);
         let mail_from_domain = spf_domain(mail_from, helo);
         let spf_ip = spf_address(client);
+        // `mail-auth` can read a `From` that the parse of the index skipped (B-I1 of the final review: more fields than
+        // the limit of `mail-parser`). Its domains join the From domains, so the kept policy covers each From domain
+        // that a check can read.
+        let authors: &[String] = message.as_ref().map_or(&[], AuthenticatedMessage::from_addresses);
+        self.add_from_domains(authors);
 
         // First the lookups of the From domain and of the identities that can align with it. The sender does not
         // choose their records, so the limit cannot cut them to make the DMARC result `temperror`.
@@ -425,7 +462,6 @@ impl DnsBridge {
             self.target = Target::Spf;
             self.walk_spf(spf_ip, mail_from_domain, mail_from, helo).await;
         }
-        let authors: &[String] = message.as_ref().map_or(&[], AuthenticatedMessage::from_addresses);
         let mut signatures: Vec<&Signature> =
             message.iter().flat_map(AuthenticatedMessage::dkim_signatures).map(|signature| &signature.header).collect();
         // The signatures after the first `MAX_DKIM_CHECKED` are not checked (spec 12.4): their keys are not looked up.
@@ -581,6 +617,31 @@ impl DnsBridge {
         self.from_domains = domains.iter().map(|domain| a_label(domain)).collect();
     }
 
+    /// Adds the domain of each address of `authors` (the `From` addresses that `mail-auth` read) to the From domains,
+    /// in A-label form, each one time.
+    fn add_from_domains(&mut self, authors: &[String]) {
+        for address in authors {
+            let Some((_, domain)) = address.rsplit_once('@') else { continue };
+            let domain = a_label(domain);
+            if !domain.is_empty() && !self.from_domains.contains(&domain) {
+                self.from_domains.push(domain);
+            }
+        }
+    }
+
+    /// The number of different From domains: those of [`DnsBridge::set_from_domains`], those that `mail-auth` read
+    /// (after [`DnsBridge::prepare`]), and the index domain `from` when it is not empty. More than one is a From of
+    /// more than one domain (ruling 28).
+    #[must_use]
+    pub fn from_domain_count(&self, from: &str) -> usize {
+        let from = a_label(from);
+        let mut domains: HashSet<&str> = self.from_domains.iter().map(String::as_str).collect();
+        if !from.is_empty() {
+            domains.insert(&from);
+        }
+        domains.len()
+    }
+
     /// The DMARC tree walk of the From domain `from` (A-label form) and its A records, then the policy walk of each
     /// other From domain, and the policy of [`DnsBridge::from_policy`]. Gives the organizational domain of `from`
     /// (`None` when DMARC does not apply).
@@ -643,7 +704,7 @@ impl DnsBridge {
 
     /// One more lookup, when the message has not reached [`MAX_LOOKUPS`] or its deadline.
     fn take_lookup(&mut self) -> bool {
-        if self.deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        if self.lookup_deadline().is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             self.count.late += 1;
             return false;
         }
@@ -676,7 +737,7 @@ impl DnsBridge {
         if !self.take_lookup() {
             return TxtRecord::Error(Error::Dns(mail_auth::DnsError::Resolver("over_limit".to_string())));
         }
-        let record = match within(self.deadline, self.dns.txt(&dns_name(&key))).await {
+        let record = match within(self.lookup_deadline(), self.dns.txt(&dns_name(&key))).await {
             Ok(texts) => kind.parse(&texts.into_iter().map(String::into_bytes).collect::<Vec<_>>()),
             Err(DnsError::NxDomain) => TxtRecord::Error(not_found(ResponseCode::NXDomain)),
             Err(DnsError::NoRecords) => TxtRecord::Error(not_found(ResponseCode::NoError)),
@@ -729,7 +790,7 @@ impl DnsBridge {
             && !self.failed.contains(&FailedLookup::A(key.clone()))
             && self.take_lookup()
         {
-            let lookup = within(self.deadline, self.dns.a(&dns_name(&key))).await;
+            let lookup = within(self.lookup_deadline(), self.dns.a(&dns_name(&key))).await;
             match self.answer(lookup) {
                 Some(answer) => {
                     self.cache().ipv4.map.insert(key.clone(), answer);
@@ -757,7 +818,7 @@ impl DnsBridge {
             && !self.failed.contains(&FailedLookup::Aaaa(key.clone()))
             && self.take_lookup()
         {
-            let lookup = within(self.deadline, self.dns.aaaa(&dns_name(&key))).await;
+            let lookup = within(self.lookup_deadline(), self.dns.aaaa(&dns_name(&key))).await;
             match self.answer(lookup) {
                 Some(answer) => {
                     self.cache().ipv6.map.insert(key.clone(), answer);
@@ -790,7 +851,7 @@ impl DnsBridge {
             && !self.failed.contains(&FailedLookup::Mx(key.clone()))
             && self.take_lookup()
         {
-            let lookup = within(self.deadline, self.dns.mx(&dns_name(&key))).await.map(group_mx);
+            let lookup = within(self.lookup_deadline(), self.dns.mx(&dns_name(&key))).await.map(group_mx);
             match self.answer(lookup) {
                 Some(answer) => {
                     self.cache().mx.map.insert(key.clone(), answer);
@@ -809,7 +870,7 @@ impl DnsBridge {
     /// The PTR names of `ip`, each with a last dot, as `mail-auth` keeps them.
     async fn fill_ptr(&mut self, ip: IpAddr) -> Vec<Box<str>> {
         if !self.cache().ptr.map.contains_key(&ip) && !self.failed.contains(&FailedLookup::Ptr(ip)) && self.take_lookup() {
-            let lookup = within(self.deadline, self.dns.ptr(ip))
+            let lookup = within(self.lookup_deadline(), self.dns.ptr(ip))
                 .await
                 .map(|names| names.into_iter().filter(|name| name != ".").map(|name| fqdn(&name)).collect::<Vec<_>>());
             match self.answer(lookup) {
@@ -896,7 +957,9 @@ impl DnsBridge {
                     if !can_lookup() {
                         return;
                     }
+                    self.enter_ptr();
                     vars.set_validated_domain(self.validated_domain(ip, &domain).await);
+                    self.in_ptr = false;
                     has_p = true;
                 }
                 match &directive.mechanism {
@@ -937,7 +1000,9 @@ impl DnsBridge {
                         if !can_lookup() {
                             return;
                         }
+                        self.enter_ptr();
                         self.fill_ptr_names(ip, ip).await;
+                        self.in_ptr = false;
                     }
                     Mechanism::Exists { macro_string } => {
                         if !can_lookup() {
@@ -957,7 +1022,9 @@ impl DnsBridge {
                     if !can_lookup() {
                         return;
                     }
+                    self.enter_ptr();
                     vars.set_validated_domain(self.validated_domain(ip, &domain).await);
+                    self.in_ptr = false;
                     has_p = true;
                 }
                 let name = redirect.eval(&vars, &domain, true).into_owned();
@@ -1181,7 +1248,7 @@ impl AuthResults {
     /// check, and DMARC has the cause [`DmarcCause::Internal`] and the policy of the From domain of the index (step 1
     /// then does the DMARC lookups of that domain only).
     pub async fn check_with(dns: Arc<dyn Dns>, envelope: &Envelope, raw: &Bytes, parsed: &ParsedMessage, budget: Duration) -> AuthResults {
-        AuthResults::check_signed_with(dns, envelope, raw, parsed, budget).await.0
+        AuthResults::check_signed_with(dns, "", envelope, raw, parsed, budget).await.0
     }
 
     /// [`AuthResults::check`], and the signature key of the dedupe of the inbound path (Task 11 carry 2, R-MAIL-2; fix
@@ -1189,20 +1256,23 @@ impl AuthResults {
     /// domain of the index or a subdomain of it, that has no `l=` and whose `h=` covers `Message-ID` and `From`; then
     /// `:` and the SHA-256 (lower-case hex) of the header block of `raw`. `None` when no signature is so: such a message
     /// is never a duplicate. The hash of the header block makes a copy with an added unsigned field a different key, so
-    /// a replay of a signed message with such a field cannot hide the clean message.
+    /// a replay of a signed message with such a field cannot hide the clean message. `id` is the transaction id of the
+    /// message, for the log line of a check that did not run.
     pub async fn check_signed(
         inst: &MailInstance,
+        id: &str,
         envelope: &Envelope,
         raw: &Bytes,
         parsed: &ParsedMessage,
     ) -> (AuthResults, Option<String>) {
-        AuthResults::check_signed_with(Arc::clone(&inst.dns), envelope, raw, parsed, AUTH_DEADLINE).await
+        AuthResults::check_signed_with(Arc::clone(&inst.dns), id, envelope, raw, parsed, AUTH_DEADLINE).await
     }
 
     /// [`AuthResults::check_signed`] with the resolver `dns` and the time budget `budget` (see
     /// [`AuthResults::check_with`]). A check that does not end has no signature key.
     pub async fn check_signed_with(
         dns: Arc<dyn Dns>,
+        id: &str,
         envelope: &Envelope,
         raw: &Bytes,
         parsed: &ParsedMessage,
@@ -1211,7 +1281,7 @@ impl AuthResults {
         let deadline = tokio::time::Instant::now().checked_add(budget);
         let from_domain = index_from_domain(parsed);
         let failed = |code: &str, policy: DmarcPolicy| {
-            tracing::warn!(event = "mail_auth_failed", code, "the auth checks of a message did not run");
+            log_auth_failed(id, code);
             (AuthResults::unchecked(envelope, &from_domain, policy), None)
         };
         let Ok(mut bridge) = DnsBridge::new(dns) else {
@@ -1238,7 +1308,7 @@ impl AuthResults {
             helo: envelope.helo.clone(),
             mail_from: envelope.mail_from.clone(),
             from_domain: from_domain.clone(),
-            two_domains: parsed.from_domains.len() > 1,
+            two_domains: bridge.from_domain_count(&from_domain) > 1,
         };
         // The checks read only the filled caches: a miss fails at once (the resolver has no name server), so the
         // blocking thread does not wait on the network.
@@ -1349,6 +1419,12 @@ struct CheckInput {
 /// parse reads the fields in order and stops at the end of the section. 0 when `mail-auth` finds no field.
 fn header_section_len(raw: &[u8]) -> usize {
     AuthenticatedMessage::parse(raw).map_or(0, |message| message.body_offset())
+}
+
+/// The `warn` line of the checks of the message `id` that did not run, with the step `code` (security C50: a log line
+/// names the message by its id).
+fn log_auth_failed(id: &str, code: &str) {
+    tracing::warn!(event = "mail_auth_failed", id, code, "the auth checks of a message did not run");
 }
 
 /// The signature key of [`AuthResults::check_signed`]: the base64 `b=` of the first checked signature of `checked` that
@@ -1479,7 +1555,8 @@ fn dmarc_result(output: &DmarcOutput, from_domain: &str, from_policy: DmarcPolic
         cause: Some(DmarcCause::From),
         r#override: None,
     };
-    if !output.domain().eq_ignore_ascii_case(from_domain) {
+    // A message with no From domain in the index is `permerror` too (security C17), also when `mail-auth` read none.
+    if from_domain.is_empty() || !output.domain().eq_ignore_ascii_case(from_domain) {
         return result;
     }
     result.cause = None;
@@ -1872,6 +1949,14 @@ mod tests {
         assert_eq!(results.dmarc.policy, DmarcPolicy::Reject);
         assert_eq!(results.spf, SpfResult { result: AuthResult::TempError, domain: "a.test".to_string() });
         assert_eq!(results.to_json()["dmarc"]["cause"], serde_json::json!("internal"));
+    }
+
+    /// M1 of the final review (security C50): the line of checks that did not run names the message by its id.
+    #[test]
+    fn the_failed_line_names_the_message() {
+        let (log, ()) = ferrobase_testlog::capture(|| log_auth_failed("01JTEST", "checks"));
+        let lines: Vec<_> = log.events.iter().map(|event| (event.field("event"), event.field("id"), event.field("code"))).collect();
+        assert_eq!(lines, [(Some("mail_auth_failed"), Some("01JTEST"), Some("checks"))]);
     }
 
     /// A name that cannot exist (a label of 64 octets, a name over 255 octets) is not looked up; a valid name is.

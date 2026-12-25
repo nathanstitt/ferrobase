@@ -163,7 +163,7 @@ impl Rspamd {
             value.set_sensitive(true);
             headers.append(HeaderName::from_static("password"), value);
         }
-        let request = self.client.post(self.url.clone()).headers(headers).body(input.raw.to_vec());
+        let request = self.client.post(self.url.clone()).headers(headers).body(input.raw.clone());
         let mut answer = request.send().await.map_err(|_| "request")?;
         if !answer.status().is_success() {
             return Err("status");
