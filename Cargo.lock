@@ -2312,6 +2312,7 @@ dependencies = [
  "hmac 0.13.0",
  "ipnet",
  "oxc_sourcemap",
+ "peak_alloc",
  "reqwest",
  "rquickjs",
  "rusqlite",
