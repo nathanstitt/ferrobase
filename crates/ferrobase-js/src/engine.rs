@@ -610,6 +610,10 @@ impl Unit {
         let Action::Enter { target: CallTarget::Hook { kind: HookKind::BeforeCommit, .. }, input } = action else {
             return None;
         };
+        // A call past its wall end parses nothing: the check of its ends, which follows, ends it.
+        if timer.now() >= deadline {
+            return None;
+        }
         // The watchdog sees the parse as work of the call.
         control.set_running(Some((call, deadline)));
         let failed = self

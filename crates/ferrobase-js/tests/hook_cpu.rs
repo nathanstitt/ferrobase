@@ -9,6 +9,7 @@
 use crate::support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -553,25 +554,46 @@ fn the_end_of_the_call_ends_the_guards_before_the_wall_limit() {
 /// The CPU time of the parse of the changes on a `ParseTimer`: more than the budget of the call.
 const PARSE: Duration = Duration::from_millis(50);
 
-/// A held test timer on which the parse of the changes of a `beforeCommit` hook uses `PARSE` of CPU time.
-struct ParseTimer(Arc<TestTimer>);
+/// A held test timer that counts the parses of the changes of a `beforeCommit` hook, and moves itself by
+/// `during_parse` at each one.
+struct ParseTimer {
+    timer: Arc<TestTimer>,
+    parses: AtomicUsize,
+    during_parse: fn(&TestTimer),
+}
+
+impl ParseTimer {
+    fn new(timer: &Arc<TestTimer>, during_parse: fn(&TestTimer)) -> Arc<ParseTimer> {
+        Arc::new(ParseTimer { timer: timer.clone(), parses: AtomicUsize::new(0), during_parse })
+    }
+
+    fn parses(&self) -> usize {
+        self.parses.load(Ordering::SeqCst)
+    }
+}
 
 impl HookTimer for ParseTimer {
     fn now(&self) -> std::time::Instant {
-        self.0.now()
+        self.timer.now()
     }
 
     fn thread_cpu(&self) -> Option<Duration> {
-        self.0.thread_cpu()
+        self.timer.thread_cpu()
     }
 
     fn held(&self) -> bool {
-        self.0.held()
+        self.timer.held()
     }
 
     fn input_parsed(&self) {
-        self.0.advance(PARSE);
+        self.parses.fetch_add(1, Ordering::SeqCst);
+        (self.during_parse)(&self.timer);
     }
+}
+
+/// A pool of one write runtime for `POOL_PRELUDE` + `body` on `clock`.
+fn parse_pool(body: &str, settings: PoolSettings, clock: Arc<ParseTimer>) -> Arc<Pool> {
+    Pool::start_with_timer(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), settings, clock).unwrap()
 }
 
 /// A `beforeCommit` call of the registration 0 over `count` created notes.
@@ -591,13 +613,61 @@ fn before_commit_over(count: usize) -> HookCall {
 #[test]
 fn the_parse_of_before_commit_changes_does_not_count_in_its_cpu() {
     let timer = TestTimer::held();
-    let clock: Arc<dyn HookTimer> = Arc::new(ParseTimer(timer.clone()));
+    let clock = ParseTimer::new(&timer, |timer| timer.advance(PARSE));
     let body = "hooks.beforeCommit('notes/notes', ({ changes }) => { if (changes.length !== 20000) throw new Error('changes') })\n";
-    let pool = Pool::start_with_timer(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), pool_settings(1), clock).unwrap();
+    let pool = parse_pool(body, pool_settings(1), clock.clone());
     let deadline = HookDeadline { cpu: Some(Duration::from_millis(20)), wall: timer.now() + WALL };
     let outcome = lease(&pool).call(before_commit_over(20_000), &mut MemoryTx::default(), deadline);
     assert_eq!(outcome.reply, Ok(HookReply::Done));
+    assert_eq!(clock.parses(), 1, "the changes were not parsed before the call");
     assert_eq!(outcome.cpu, Duration::ZERO, "the parse counted in the CPU time of the call");
+}
+
+/// The wall end of the call still holds the parse of the changes.
+#[test]
+fn a_parse_of_before_commit_changes_past_the_wall_end_ends_the_call() {
+    let timer = TestTimer::held();
+    let clock = ParseTimer::new(&timer, |timer| timer.advance_wall(WALL));
+    let pool = parse_pool("hooks.beforeCommit('notes/notes', () => {})\n", pool_settings(1), clock.clone());
+    let deadline = HookDeadline { cpu: Some(SHORT), wall: timer.now() + WALL };
+    let outcome = lease(&pool).call(before_commit_over(1), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Err(HookError::Timeout(TimeoutKind::Wall)));
+}
+
+/// The memory limit of the write runtime still holds the parse of the changes, and the runtime that it ends is made
+/// again for the next call.
+#[test]
+fn a_parse_of_before_commit_changes_past_the_memory_limit_ends_the_call() {
+    let timer = TestTimer::held();
+    let clock = ParseTimer::new(&timer, |_| {});
+    let mut settings = pool_settings(1);
+    settings.runtime.memory_bytes = 4 * 1024 * 1024;
+    let pool = parse_pool("hooks.beforeCommit('notes/notes', () => {})\n", settings, clock.clone());
+    let deadline = HookDeadline { cpu: None, wall: timer.now() + WALL };
+    let outcome = lease(&pool).call(before_commit_over(50_000), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Err(HookError::OutOfMemory));
+    let outcome = lease(&pool).call(before_commit_over(1), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Ok(HookReply::Done));
+    assert_eq!(clock.parses(), 2);
+}
+
+/// A call whose wall end is past at its first turn ends there, and its changes are not parsed.
+#[test]
+fn a_call_past_its_wall_end_parses_no_changes() {
+    let timer = TestTimer::held();
+    let clock = ParseTimer::new(&timer, |_| {});
+    let thread = support::start(
+        "import { hooks } from 'ferrobase:server'\nhooks.beforeCommit('notes/notes', () => {})\n",
+        ferrobase_js::RuntimeKind::Write,
+        clock.clone(),
+    );
+    let mut driver = support::Driver::new(clock.clone());
+    let target = ferrobase_js::CallTarget::Hook { kind: ferrobase_data::HookKind::BeforeCommit, index: 0 };
+    let call = driver.call(1, None, target, "{\"changes\":[]}", timer.now());
+    assert!(thread.begin(call).is_ok());
+    driver.started(1);
+    assert_eq!(driver.ended(1), ferrobase_js::CallEnd::Timeout(ferrobase_js::TimeoutOf::Call));
+    assert_eq!(clock.parses(), 0);
 }
 
 /// The body of a `beforeCommit` hook counts in its CPU budget.

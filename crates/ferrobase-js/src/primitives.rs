@@ -2411,6 +2411,13 @@ mod tests {
         let refusal = hook_request(&CallScope::Hook, (&request, Some(b"{}")), None, (&package, &access, &grants)).map(drop).unwrap_err();
         assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "server_error", "{refusal}");
         assert!(refusal.contains("beside the request"), "{refusal}");
+        // With no `payload` in the JSON, the request still needs its bytes, and they are UTF-8.
+        let request = json!({ "view": "ctx", "op": "enqueue", "name": "jobs.enqueue", "job": "j", "delay": 0 }).to_string();
+        for bytes in [None, Some(&b"\xff"[..])] {
+            let refusal = hook_request(&CallScope::Hook, (&request, bytes), None, (&package, &access, &grants)).map(drop).unwrap_err();
+            assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "server_error", "{bytes:?}: {refusal}");
+            assert!(refusal.contains("UTF-8 text beside the request"), "{bytes:?}: {refusal}");
+        }
     }
 
     /// M5 of the final review: in a hook the view match comes before the grant check, so a request of a view that a hook
