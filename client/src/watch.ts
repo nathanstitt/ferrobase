@@ -8,8 +8,9 @@ import type { FerrobaseError, RefusedWatch } from './protocol.ts'
 /** What a watch calls. No handler runs after the result of `watch()` was called. A handler that throws is reported as `handler_failed`. */
 export interface WatchHandlers {
     /**
-     * Names of the watch with a commit in the last window of the server. After a reconnect it gets every accepted name one
-     * time, as a commit while the socket was down gives no signal.
+     * Names of the watch with a commit in the last window of the server. It also gets every accepted name one time after a
+     * reconnect, and at the first answer of a watch that was made while the socket was down or that the message rate
+     * refused: a commit in such a gap gives no signal.
      */
     onChange(collections: string[]): void
     /** Names that the server does not watch (`not_allowed`, `unknown_collection`), at the first `watching` of each socket. */
@@ -49,7 +50,7 @@ interface LiveWatch {
     sent: boolean
     // The `watching` of `wireId` came.
     answered: boolean
-    // A socket closed while the watch was open: the next `watching` reports every accepted name.
+    // Time passed with no watch on the server (no socket, or a refusal for rate): the next `watching` reports every accepted name.
     missed: boolean
     // 'open', 'ended' (the server or the connection ended it), or 'closed' (the app ended it: no handler runs after that).
     state: 'open' | 'ended' | 'closed'
@@ -146,7 +147,8 @@ export function createWatches(port: WatchPort): Watches {
         open(collections, handlers) {
             const entry = newWatch(collections, handlers, 'open')
             watches.add(entry)
-            if (port.ready()) {
+            entry.missed = !port.ready()
+            if (!entry.missed) {
                 sendWatch(entry)
             }
             return () => close(entry)
@@ -215,6 +217,7 @@ export function createWatches(port: WatchPort): Watches {
             }
             // The message rate is not an end: the `watch` goes again, with a new id, after the wait of the rate.
             if (!entry.answered && error.code === 'rate_limited') {
+                entry.missed = true
                 forgetWire(entry)
                 port.afterRateRetry(() => {
                     if (entry.state === 'open' && entry.wireId === null && port.ready()) {

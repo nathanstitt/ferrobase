@@ -267,8 +267,9 @@ export interface Connection<R extends UnknownRpc = UnknownRpc> {
     /**
      * Watches `collections` (`<package>/<name>`, at most 64) for commits (protocol 9): a change signal with no row data.
      * The result ends the watch, and no handler runs after it. After each reconnect the `watch` goes again with a new id,
-     * and `onChange` gets every accepted name once. A refusal of the whole watch calls `onError` once and ends it. On a
-     * connection that is closed for good, `onError` gets the error after the call returns, and nothing is sent.
+     * and `onChange` gets every accepted name once. It gets them also at the first answer of a watch that was made while
+     * the socket was down, or that the message rate refused. A refusal of the whole watch calls `onError` once and ends it.
+     * On a connection that is closed for good, `onError` gets the error after the call returns, and nothing is sent.
      */
     watch(collections: readonly string[], handlers: WatchHandlers): () => void
     /**

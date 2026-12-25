@@ -145,8 +145,8 @@ stop()
 ```
 
 - **The names.** A name is `<package>/<collection>`. A watch has 1 to 64 names, and takes one place of the 100 subscriptions of a connection.
-- **`onChange`** gets the watched names that had a commit in the last window of the server (250 ms). It also runs for a write to a row that the user cannot read. After a reconnect it gets every accepted name one time, because the server does not replay signals.
-- **`onRefused`** gets the names that the server does not watch: `unknown_collection`, or `not_allowed` (the collection has no read rule). The other names stay watched. It runs again after each reconnect.
+- **`onChange`** gets the watched names that had a commit in the last window of the server (250 ms). It also runs for a write to a row that the user cannot read. It also gets every accepted name one time after a reconnect, and at the first answer of a watch that was made while the socket was down or that the message rate refused. A commit in such a gap gives no signal, and the server does not replay signals.
+- **`onRefused`** gets the names that the server does not watch: `unknown_collection`, `not_allowed` (the collection has no read rule) or `forbidden` (the read rule reads no row field and refuses the user). The other names stay watched. It runs again after each reconnect.
 - **`onError`** runs one time, and then the watch is ended: `too_many_subscriptions`, `insufficient_scope` (an API token with no `read` scope) or `invalid_message` (0 or more than 64 names). A `close()` of the connection gives `closed`. A `watch()` on a connection that is closed gives `offline`.
 - **The end.** The returned function sends `unwatch`, which takes no token of the rate. No handler runs after it.
 

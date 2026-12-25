@@ -162,7 +162,47 @@ describe('watch() on a fake socket', () => {
         expect(after.errors).toEqual(['offline'])
     })
 
-    it('a watch that the rate refuses goes again with a new id', async () => {
+    it('a watch made while the socket is down calls onChange with all accepted names once at its watching', async () => {
+        const { connection, socket } = openReady()
+        const seen = recorder()
+        socket(0).fireClose(1006)
+        connection.watch(['reports/reports', 'crm/contacts'], seen.handlers)
+        await vi.advanceTimersByTimeAsync(Math.ceil((RECONNECT_DELAYS_MS[0] ?? 0) * 1.2) + 1)
+        socket(1).fireOpen()
+        socket(1).receive(ready(0, 'a'.repeat(32), true, LIMITS))
+        expect(seen.changes).toEqual([])
+        const id = watchId(socket(1))
+        socket(1).receive({ t: 'watching', id, refused: [REFUSED] })
+        socket(1).receive({ t: 'watching', id, refused: [REFUSED] })
+        expect(seen.changes).toEqual([['reports/reports']])
+    })
+
+    it('a watch stopped while its frame waits in the send queue sends nothing', async () => {
+        const fakes = fakeSockets()
+        const connection = connect({
+            url: 'ws://fake/ws',
+            auth: () => fakeToken('alice'),
+            webSocketFactory: fakes.factory,
+            random: () => 0.5,
+            now: () => Date.now(),
+        })
+        connections.push(connection)
+        const socket = fakes.sockets[0]
+        if (!socket) throw new Error('no socket')
+        socket.fireOpen()
+        socket.receive(ready(0, 'a'.repeat(32), false, { ...LIMITS, ratePerSecond: 1, rateBurst: 1 }))
+        const seen = recorder()
+        connection.watch(['reports/reports'], seen.handlers)
+        const stop = connection.watch(['crm/contacts'], seen.handlers)
+        // The twin of the check: the second frame still waits.
+        expect(framesOf(socket, 'watch').map((frame) => frame.collections)).not.toContainEqual(['crm/contacts'])
+        stop()
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(framesOf(socket, 'watch').map((frame) => frame.collections)).toEqual([['reports/reports']])
+        expect(framesOf(socket, 'unwatch')).toEqual([])
+    })
+
+    it('a watch that the rate refuses goes again with a new id and then reports every name', async () => {
         const { connection, socket } = openReady()
         const seen = recorder()
         connection.watch(['reports/reports'], seen.handlers)
@@ -173,8 +213,10 @@ describe('watch() on a fake socket', () => {
         const second = watchId(socket(0), 1)
         expect(second).not.toBe(first)
         socket(0).receive({ t: 'watching', id: second, refused: [] })
+        socket(0).receive({ t: 'watching', id: second, refused: [] })
         expect(seen.errors).toEqual([])
-        expect(seen.changes).toEqual([])
+        // A write during the wait of the rate had no signal.
+        expect(seen.changes).toEqual([['reports/reports']])
     })
 
     it('protocol 9 in hello', () => {
