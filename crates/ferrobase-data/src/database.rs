@@ -309,6 +309,10 @@ pub struct Options {
     pub row_limits: RowLimits,
     /// The time limits of the hooks of a session and the hook depth ([`HookLimits::default`]).
     pub hook_limits: HookLimits,
+    /// The most bytes of the old and new values of the row changes of one transaction
+    /// ([`DEFAULT_MAX_CHANGE_BYTES`], `writes.maxChangeBytes`): text and blob lengths, 8 for a number, 0 for null.
+    /// A transaction over it rolls back with `write_too_large`.
+    pub max_change_bytes: u64,
     /// The timer that measures the hook time of a transaction ([`SystemTimer`]); a test gives its own.
     pub hook_timer: Arc<dyn HookTimer>,
     /// A failure point for tests: it runs before each request of server code on the open transaction, on the
@@ -461,6 +465,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             hook_limits: HookLimits::default(),
+            max_change_bytes: DEFAULT_MAX_CHANGE_BYTES,
             hook_timer: Arc::new(SystemTimer),
             #[cfg(any(test, feature = "test-support"))]
             request_fault: None,
@@ -494,6 +499,9 @@ pub enum Durability {
 
 /// The default ceiling of the WAL file: 256 MiB.
 pub const DEFAULT_WAL_CEILING: u64 = 256 * 1024 * 1024;
+
+/// The default of [`Options::max_change_bytes`]: 256 MiB.
+pub const DEFAULT_MAX_CHANGE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What a trim removed, and the horizon after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1057,6 +1065,19 @@ pub enum WriteError {
     /// failed count. The write is refused (fail closed). Its code is `seat_check_failed`.
     #[error("the seat rule of the app could not be checked; the write is refused")]
     SeatCheckFailed,
+    /// The old and new values of the row changes of the transaction are over `writes.maxChangeBytes`
+    /// ([`Options::max_change_bytes`]); nothing of it is written. `bytes` is the count when the writer stopped, so the
+    /// whole write can be larger. Its code is `write_too_large`.
+    #[error(
+        "the old and new values of the rows that this transaction changes have {bytes} bytes, more than \
+         writes.maxChangeBytes ({cap}); nothing is written"
+    )]
+    TooLarge {
+        /// The counted bytes.
+        bytes: u64,
+        /// The cap.
+        cap: u64,
+    },
 }
 
 /// The text of [`WriteError::Offboard`].
@@ -1099,6 +1120,7 @@ impl WriteError {
             WriteError::AuditEvent(_) => crate::audit::AUDIT_EVENT,
             WriteError::SeatRefused { .. } => "seat_refused",
             WriteError::SeatCheckFailed => "seat_check_failed",
+            WriteError::TooLarge { .. } => "write_too_large",
         }
     }
 
@@ -1128,8 +1150,9 @@ impl WriteError {
 
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
     /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy`, `read_only` and
-    /// `unknown_actor` (the user can be enabled) and `seat_check_failed` can pass on a retry, and `key_reused` and a
-    /// stored answer are not new refusals, so none of them is stored. `seat_refused` is the app's decision, as `rejected`
+    /// `unknown_actor` (the user can be enabled) and `seat_check_failed` can pass on a retry, as `write_too_large` can
+    /// after the operator raises the cap, and `key_reused` and a stored answer are not new refusals, so none of them is
+    /// stored. `seat_refused` is the app's decision, as `rejected`
     /// is: it is stored, and a hook's write that gets it can catch it. An offboard error is not a decision about a
     /// payload: a package can decide otherwise on a retry.
     pub(crate) fn is_decided(&self) -> bool {
@@ -1145,6 +1168,7 @@ impl WriteError {
                 | WriteError::Stored { .. }
                 | WriteError::Offboard { .. }
                 | WriteError::SeatCheckFailed
+                | WriteError::TooLarge { .. }
         )
     }
 }
@@ -2427,7 +2451,7 @@ pub(crate) fn apply(
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &row, None)?;
             let version = w.batch.deleted.version_after(w.conn, w.feed, &collection, &id)?;
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
-            layer.finish(insert_row(w.conn, &collection, spec, &row, w.batch.seq, version))?;
+            finish_record(w.feed, layer.finish(insert_row(w.conn, &collection, spec, &row, w.batch.seq, version)))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
         Op::Update { collection, id, set } => {
@@ -2461,7 +2485,7 @@ pub(crate) fn apply(
             }
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
-            layer.finish(update_row(w.conn, &collection, spec, &id, &old, &new, w.batch.seq))?;
+            finish_record(w.feed, layer.finish(update_row(w.conn, &collection, spec, &id, &old, &new, w.batch.seq)))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
         Op::Delete { collection, id } => {
@@ -2480,11 +2504,18 @@ pub(crate) fn apply(
             let start = w.feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
-            layer.finish(delete_row(w.conn, &collection, &id))?;
-            version_set_null_rows(w.conn, w.feed, start, w.batch.seq)?;
+            finish_record(w.feed, layer.finish(delete_row(w.conn, &collection, &id)))?;
+            finish_record(w.feed, version_set_null_rows(w.conn, w.feed, start, w.batch.seq))?;
             Ok(None)
         }
     }
+}
+
+/// The result of a record statement: `write_too_large` when its changes put the transaction over the cap, before the
+/// error of the statement itself.
+fn finish_record<T>(feed: &Feed<'_>, done: Result<T, WriteError>) -> Result<T, WriteError> {
+    feed.capture.check()?;
+    done
 }
 
 /// The version check of `Database::write_checked`: `old` is the stored row that the authority can see, so a row that is gone
@@ -3105,6 +3136,7 @@ fn write_batch(
         if let Some(gone) = transaction_gone(&tx) {
             return Err(gone);
         }
+        feed.capture.check()?;
     }
     // An enqueue is a change too (plan 2, E10): a batch whose ops cancel out and whose hook enqueued commits its job.
     if !crate::jobs::commits(feed, &batch) {
@@ -3222,6 +3254,8 @@ pub(crate) fn finish_batch(
     audit_refused()?;
     // A named actor is read in this transaction: a disable that committed before it is seen.
     crate::audit::check_actor(&tx, audit.actor)?;
+    // Also here: a statement of the caller's own (the `also` of a system write) has no check of its own.
+    feed.capture.check()?;
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
     crate::files::refs::settle(&tx, feed, at)?;
     // Before the stamp: each audit row has the `_seq` of this commit, so the stamp leaves it, and it goes out with it.
@@ -3239,6 +3273,8 @@ pub(crate) fn finish_batch(
         )
         .map_err(write_storage)?;
     }
+    // Again: the audit writer and the stamp change rows too.
+    feed.capture.check()?;
     // The last step before the commit: from here the write is decided.
     claim_commit(claim)?;
     tx.commit().map_err(write_storage)?;
@@ -3438,6 +3474,8 @@ fn system_batch(
         return Err(error);
     }
     also(&tx)?;
+    // Before the commits below, which have no `finish_batch`.
+    feed.capture.check()?;
     let number = |seq: i64| u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")));
     // A seed put whose row keeps its values (`quiet_unchanged`) commits its mark only, as `ctx.put` does (the T5 ruling of
     // plan 4d). Its UPDATE touched no `_version` or `_seq`, so the row stays as it was.
@@ -3499,6 +3537,7 @@ fn offboard_batch(
         return Err(error);
     }
     also(&tx, &report)?;
+    feed.capture.check()?;
     if dry_run {
         // The drop rolls back each change of the write: rows, private tables and the jobs that it enqueued.
         drop(tx);
@@ -5014,6 +5053,7 @@ fn writer_loop(
         readers: _,
         row_limits: _,
         hook_limits,
+        max_change_bytes,
         hook_timer,
         request_fault,
         on_user_changes,
@@ -5035,6 +5075,7 @@ fn writer_loop(
             readers: _,
             row_limits: _,
             hook_limits,
+            max_change_bytes,
             hook_timer,
             on_user_changes,
             mut packages,
@@ -5067,7 +5108,7 @@ fn writer_loop(
     // migrations (the server's start) runs no second one at its first write, and a database that no one optimizes runs
     // its first one a day after the open.
     let mut last_optimize: i64 = clock.now_ms();
-    let capture = Capture::default();
+    let capture = Capture::capped(max_change_bytes);
     capture.install(&conn);
     let triggers = TriggerMap::default();
     // The values that the schema fixes (fact B7 of plan 4c): an operation replaces each of them, and `columns`, before

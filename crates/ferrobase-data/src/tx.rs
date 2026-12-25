@@ -617,7 +617,10 @@ pub(crate) fn serve_transaction(
             // The mark of a seeded row is no change of a record: it commits with no stamp and no new number, so a put of the
             // values that a row has gives no client a change (plan 4d, review 1 of Task 5).
             let marked = if batch.seeded_written > 0 {
-                tx.commit().map_err(|error| write_storage(format!("the commit of a seed mark failed: {error}")))
+                // A commit with no `finish_batch`: the changes of the transaction can cancel out and still be over the cap.
+                feed.capture
+                    .check()
+                    .and_then(|()| tx.commit().map_err(|error| write_storage(format!("the commit of a seed mark failed: {error}"))))
             } else {
                 roll_back(tx, origin);
                 Ok(())

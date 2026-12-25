@@ -738,6 +738,7 @@ fn the_codes_of_the_refusals() {
         (DataError::Storage("s".into()), "storage"),
         (DataError::UnknownActor, "unknown_actor"),
         (DataError::AuditReadOnly, "audit_read_only"),
+        (DataError::TooLarge { message: "m".into() }, "write_too_large"),
     ];
     for (error, code) in cases {
         assert_eq!(error.code(), code, "{error:?}");

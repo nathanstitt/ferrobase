@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -54,6 +54,21 @@ impl<'a> From<&'a Stored> for ValueRef<'a> {
     }
 }
 
+/// The bytes of one value as the cap of a transaction counts it: the length of a text or a blob, 8 for a number, 0
+/// for null.
+fn stored_bytes(value: ValueRef<'_>) -> u64 {
+    match value {
+        ValueRef::Null => 0,
+        ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+    }
+}
+
+/// The counted bytes of the old and new values of `change`.
+fn change_bytes(change: &RawChange) -> u64 {
+    change.old.iter().chain(&change.new).flatten().map(|value| stored_bytes(value.into())).sum()
+}
+
 /// The values of one table row, by column index, as SQLite reported them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawChange {
@@ -80,6 +95,13 @@ pub struct Capture {
     /// The row changes of `_jobs` that the hook saw while recording was off: a closure that adds a job must wake the
     /// job runner, which finds a new row only after a wake.
     jobs_unrecorded: Arc<AtomicUsize>,
+    /// The counted bytes of the changes of the transaction (`change_bytes`).
+    bytes: Arc<AtomicU64>,
+    /// True once `bytes` passed `cap`: the hook then keeps no more values, so the transaction cannot commit
+    /// ([`Capture::check`]). Only `clear` and `take` reset it.
+    over: Arc<AtomicBool>,
+    /// The most counted bytes of one transaction (`Options::max_change_bytes`).
+    cap: u64,
 }
 
 /// The table of the jobs (`crate::jobs::JOBS_DDL`).
@@ -93,6 +115,9 @@ impl Default for Capture {
             raw: Arc::new(AtomicBool::new(false)),
             unrecorded: Arc::new(AtomicUsize::new(0)),
             jobs_unrecorded: Arc::new(AtomicUsize::new(0)),
+            bytes: Arc::new(AtomicU64::new(0)),
+            over: Arc::new(AtomicBool::new(false)),
+            cap: u64::MAX,
         }
     }
 }
@@ -122,6 +147,20 @@ fn copy_value(value: rusqlite::Result<ValueRef<'_>>) -> Stored {
 }
 
 impl Capture {
+    /// A capture that takes at most `cap` counted bytes in one transaction.
+    pub fn capped(cap: u64) -> Capture {
+        Capture { cap, ..Capture::default() }
+    }
+
+    /// The refusal of a transaction whose changes are over the cap. The hook cannot fail a statement, so each writer
+    /// path asks this after a statement and before its commit.
+    pub fn check(&self) -> Result<(), WriteError> {
+        if self.over.load(Ordering::SeqCst) {
+            return Err(WriteError::TooLarge { bytes: self.bytes.load(Ordering::SeqCst), cap: self.cap });
+        }
+        Ok(())
+    }
+
     /// Installs the hook on the writer connection. The hook only copies values: it runs no SQL.
     pub fn install(&self, conn: &Connection) {
         let buffer = self.buffer.clone();
@@ -129,6 +168,7 @@ impl Capture {
         let raw = self.raw.clone();
         let unrecorded = self.unrecorded.clone();
         let jobs_unrecorded = self.jobs_unrecorded.clone();
+        let (bytes, over, cap) = (self.bytes.clone(), self.over.clone(), self.cap);
         conn.preupdate_hook(Some(move |_action, _db: &str, table: &str, case: &PreUpdateCase| {
             if table.starts_with('_') {
                 if table == JOBS_TABLE && !enabled.load(Ordering::SeqCst) {
@@ -138,6 +178,26 @@ impl Capture {
             }
             if !enabled.load(Ordering::SeqCst) {
                 unrecorded.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            // Counted before any copy, so that the values past the cap take no memory.
+            let size: u64 = match case {
+                PreUpdateCase::Insert(new) => {
+                    (0..new.get_column_count()).map(|i| new.get_new_column_value(i).map_or(0, stored_bytes)).sum()
+                }
+                PreUpdateCase::Delete(old) => {
+                    (0..old.get_column_count()).map(|i| old.get_old_column_value(i).map_or(0, stored_bytes)).sum()
+                }
+                PreUpdateCase::Update { old_value_accessor: old, new_value_accessor: new } => (0..old.get_column_count())
+                    .map(|i| old.get_old_column_value(i).map_or(0, stored_bytes))
+                    .chain((0..new.get_column_count()).map(|i| new.get_new_column_value(i).map_or(0, stored_bytes)))
+                    .sum(),
+                PreUpdateCase::Unknown => return,
+            };
+            if bytes.fetch_add(size, Ordering::SeqCst).saturating_add(size) > cap {
+                over.store(true, Ordering::SeqCst);
+            }
+            if over.load(Ordering::SeqCst) {
                 return;
             }
             let (old, new) = match case {
@@ -207,14 +267,25 @@ impl Capture {
 
     /// Forgets the changes after the first `len`: a savepoint that rolled back undid them.
     pub fn truncate(&self, len: usize) {
-        lock(&self.buffer).truncate(len);
+        let mut buffer = lock(&self.buffer);
+        let undone: u64 = buffer.iter().skip(len).map(change_bytes).sum();
+        buffer.truncate(len);
+        self.bytes.fetch_sub(undone, Ordering::SeqCst);
+    }
+
+    /// Starts the count of the next transaction at zero.
+    fn reset_count(&self) {
+        self.bytes.store(0, Ordering::SeqCst);
+        self.over.store(false, Ordering::SeqCst);
     }
 
     pub fn clear(&self) {
         lock(&self.buffer).clear();
+        self.reset_count();
     }
 
     pub fn take(&self) -> Vec<RawChange> {
+        self.reset_count();
         std::mem::take(&mut *lock(&self.buffer))
     }
 }

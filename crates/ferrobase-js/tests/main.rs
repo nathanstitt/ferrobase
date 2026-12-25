@@ -9,6 +9,7 @@ mod auth_delete;
 mod auth_events;
 mod batch_records;
 mod capabilities;
+mod change_cap;
 mod channels;
 mod convert;
 mod cron;

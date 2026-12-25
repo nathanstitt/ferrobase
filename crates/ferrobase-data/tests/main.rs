@@ -44,6 +44,7 @@ mod auth_scope;
 mod authority;
 mod before_commit;
 mod blob_store;
+mod change_cap;
 mod check;
 mod commit_wake;
 mod cron_table;

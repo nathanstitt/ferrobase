@@ -156,6 +156,7 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("sync.maxClosingSockets", Ceiling::Fixed("1024")),
     ("sync.maxConnections", Ceiling::Fixed("10000")),
     ("sync.maxConnectionsPerUser", Ceiling::Fixed("32")),
+    ("writes.maxChangeBytes", Ceiling::Fixed("268435456")),
 ];
 
 /// The defaults of the core of the two `shard.org.*` sizes that the derived ceilings read.

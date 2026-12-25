@@ -175,6 +175,8 @@ pub(crate) fn map_guard(error: WriteError) -> AuthError {
             })),
         WriteError::NotFound { .. } => not_found(),
         WriteError::Conflict { .. } => conflict("a user with this id exists"),
+        // A user delete cascades, and its offboard moves rows.
+        WriteError::TooLarge { .. } => AuthError::new("write_too_large", 413, error.to_string()),
         _ if error.to_string().contains("last_superuser") => {
             AuthError::new("last_superuser", 409, "the last superuser cannot lose the flag, be disabled or be deleted")
         }

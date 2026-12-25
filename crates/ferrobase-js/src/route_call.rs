@@ -543,7 +543,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "not_found" => app(404),
         "invalid_target" | "invalid_email" => app(422),
         "conflict" => app(409),
-        "too_large" => app(413),
+        "too_large" | "write_too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
         "server_busy" | "hook_timeout" => with_retry_after(503, app(503)),
         "read_only" => with_wait(503, app(503), READ_ONLY_RETRY_AFTER_SECONDS),
@@ -824,6 +824,7 @@ mod tests {
             ("insecure_transport", 403),
             ("origin_refused", 403),
             ("seat_refused", 402),
+            ("write_too_large", 413),
         ];
         for (code, status) in cases {
             assert_eq!(answer(&thrown(code)), (status, code.to_string(), None), "{code}");
