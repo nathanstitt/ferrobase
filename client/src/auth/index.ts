@@ -38,7 +38,7 @@ import { type ProviderHelpers, providerHelpers } from './provider.ts'
 import { type PushHelpers, pushHelpers } from './push.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
-import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
+import { inKeyOrder, type KeyOrder, keyOrdered, keysOf, localStorageOf, memoryStorage, signedOutKeyOf, STORAGE_TIMEOUT_MS, type TokenStorage } from './storage.ts'
 import { clockOffsetOf, sessionOfToken } from './token-claims.ts'
 
 export type {
@@ -128,8 +128,13 @@ export interface SignOutResult {
 /** The default of `requestTimeoutMs`. */
 export const REQUEST_TIMEOUT_MS = 30_000
 
-/** The default of `storageTimeoutMs`. */
-export const STORAGE_TIMEOUT_MS = 10_000
+export { STORAGE_TIMEOUT_MS } from './storage.ts'
+
+/** `store` as the auth module uses it: the calls of one key run in order, and each has a time limit. */
+function orderedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
+    const order = inKeyOrder(timeoutMs)
+    return keyOrdered(timedStorage(store, timeoutMs, order), order)
+}
 
 /**
  * `store` with a time limit on each operation: an operation that does not settle in `timeoutMs` fails with `storage`.
@@ -137,9 +142,10 @@ export const STORAGE_TIMEOUT_MS = 10_000
  *
  * A write can land after a later write of the same key was asked for: after its time limit, or after a sign-out or a
  * sign-in wrote the key again (review of Task 20, item 2). Then the value of the latest write is written again, so a
- * late refresh token never stays after the removal of a sign-out.
+ * late refresh token never stays after the removal of a sign-out. That write runs in `order`, as each other call of the
+ * key.
  */
-function timedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
+function timedStorage(store: TokenStorage, timeoutMs: number, order: KeyOrder): TokenStorage {
     // The latest write of each key, in the order of the calls.
     const latest = new Map<string, { value: string | null }>()
     const limited = <T>(work: Promise<T>, what: string): Promise<T> => {
@@ -156,12 +162,18 @@ function timedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
         const work = store.set(key, value)
         work.then(
             () => {
-                const newest = latest.get(key)
-                if (newest !== undefined && newest !== mine) store.set(key, newest.value).catch(() => undefined)
+                if (latest.get(key) !== mine) rewrite(key)
             },
             () => undefined
         )
         return work
+    }
+    // The value is read when the write starts: a write that was asked for before it is not undone.
+    const rewrite = (key: string) => {
+        order(key, 'write', async () => {
+            const newest = latest.get(key)
+            if (newest !== undefined) await limited(store.set(key, newest.value), 'answer a write')
+        }).catch(() => undefined)
     }
     return {
         get: (key) => limited(store.get(key), 'answer a read'),
@@ -188,7 +200,8 @@ export interface CreateAuthOptions {
     requestTimeoutMs?: number
     /**
      * The longest wait for one read or write of `storage` or `plainStorage`, in ms; then the operation fails with
-     * `storage`, and the next store operations run (review of Task 19). Left out: {@link STORAGE_TIMEOUT_MS}.
+     * `storage`, and the next store operations run (review of Task 19). The calls of one key run in order, and a call
+     * waits at most this long for the earlier ones; then it fails too. Left out: {@link STORAGE_TIMEOUT_MS}.
      */
     storageTimeoutMs?: number
 }
@@ -314,8 +327,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const base = options.url.replace(/\/+$/, '')
     const fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
     const storageTimeoutMs = options.storageTimeoutMs ?? STORAGE_TIMEOUT_MS
-    const storage = timedStorage(options.storage ?? memoryStorage(), storageTimeoutMs)
-    const plainStorage = timedStorage(options.plainStorage ?? localStorageOf() ?? memoryStorage(), storageTimeoutMs)
+    const storage = orderedStorage(options.storage ?? memoryStorage(), storageTimeoutMs)
+    const plainStorage = orderedStorage(options.plainStorage ?? localStorageOf() ?? memoryStorage(), storageTimeoutMs)
     const store = createAuthStore()
     const keys = keysOf(base)
     const signOutListeners = new Set<() => void | Promise<void>>()

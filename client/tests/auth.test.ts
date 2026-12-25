@@ -7,7 +7,7 @@ import { join, relative } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
 import { type SecureStorageOptions, secureStorage } from '../src/auth/native.ts'
-import { keysOf, sha256Hex } from '../src/auth/storage.ts'
+import { keyOrdered, keysOf, localStorageOf, memoryStorage as memoryTokenStorage, sha256Hex, type TokenStorage } from '../src/auth/storage.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
 import { FakeSocket, fakeSockets } from './fake-socket.ts'
@@ -19,6 +19,8 @@ const keychain = vi.hoisted(() => ({
     items: new Map<string, string>(),
     calls: [] as [string, string][],
     refuseNextSet: false,
+    // A read never settles.
+    hangGet: false,
     // The platform of the fake native module. On iOS, react-native-keychain 11.0.0 names `getSecurityLevel` in its
     // TurboModule spec and the generated spec registers it, but its iOS module lacks the method: the call ends the app
     // (an unrecognized selector, G46). The fake throws in its place, and `levelCalls` counts the call.
@@ -49,7 +51,13 @@ vi.mock('react-native-keychain', () => ({
     async getGenericPassword(options?: { service?: string }) {
         const service = options?.service ?? ''
         keychain.calls.push(['get', service])
+        if (keychain.hangGet) await new Promise<never>(() => undefined)
         const password = keychain.items.get(service)
+        // Android decrypts after it finds the item: a delete or a write that lands in that time fails the read (G141).
+        await new Promise((resolve) => setImmediate(resolve))
+        if (keychain.items.get(service) !== password) {
+            throw new Error('Empty key extracted!')
+        }
         return password === undefined ? false : { username: service, password, service, storage: 'fake' }
     },
     async setGenericPassword(username: string, password: string, options?: { service?: string; accessible?: string; securityLevel?: string }) {
@@ -295,6 +303,142 @@ describe('the keys of the stores', () => {
             user: `ferrobase.user.${sha256Hex('https://app.example.com').slice(0, 16)}`,
             refresh: `ferrobase.refresh.${sha256Hex('https://app.example.com').slice(0, 16)}`,
         })
+    })
+})
+
+/** `inner` as a slow store: a read ends when `hold` resolves, and fails when its value changed in that time. */
+function heldReads(inner: TokenStorage) {
+    const control = { hold: Promise.resolve() }
+    const storage: TokenStorage = {
+        async get(key) {
+            const before = await inner.get(key)
+            await control.hold
+            if ((await inner.get(key)) !== before) throw new Error('Empty key extracted!')
+            return before
+        },
+        set: (key, value) => inner.set(key, value),
+    }
+    return { control, storage }
+}
+
+describe('the contract of each token storage in the client: the calls of one key run in order (G141)', () => {
+    const local = new Map<string, string>()
+    const adapters: [string, () => TokenStorage][] = [
+        ['memoryStorage', memoryTokenStorage],
+        [
+            'localStorageOf',
+            () => {
+                vi.stubGlobal('localStorage', {
+                    getItem: (key: string) => local.get(key) ?? null,
+                    setItem: (key: string, value: string) => local.set(key, value),
+                    removeItem: (key: string) => local.delete(key),
+                })
+                const storage = localStorageOf()
+                if (storage === null) throw new Error('no localStorage')
+                return storage
+            },
+        ],
+        [
+            'secureStorage on iOS',
+            () => {
+                keychain.platform = 'ios'
+                return secureStorage({ platform: 'ios' })
+            },
+        ],
+        [
+            'secureStorage on Android',
+            () => {
+                keychain.platform = 'android'
+                keychain.level = 'SECURE_HARDWARE'
+                return secureStorage({ platform: 'android' })
+            },
+        ],
+    ]
+
+    afterEach(() => {
+        vi.unstubAllGlobals()
+    })
+
+    for (const [name, make] of adapters) {
+        it(`${name}: a get that started before a set or a delete gives the old value and does not throw, also when the get is slow`, async () => {
+            const slow = heldReads(make())
+            const storage = keyOrdered(slow.storage)
+            const key = `ferrobase.refresh.${name}`
+            for (const next of ['new', null]) {
+                await storage.set(key, 'old')
+                let release = () => {}
+                slow.control.hold = new Promise<void>((resolve) => {
+                    release = resolve
+                })
+                const read = storage.get(key)
+                const write = storage.set(key, next)
+                const readAfter = storage.get(key)
+                // A write that does not wait for the read lands now.
+                await new Promise<void>((resolve) => setImmediate(resolve))
+                release()
+                await expect(read).resolves.toBe('old')
+                await write
+                await expect(readAfter).resolves.toBe(next)
+            }
+        })
+    }
+
+    it('a failed call does not stop the next call of its key', async () => {
+        keychain.platform = 'ios'
+        keychain.refuseNextSet = true
+        const storage = keyOrdered(secureStorage({ platform: 'ios' }))
+        const refused = storage.set('ferrobase.refresh.f', 'token')
+        const next = storage.set('ferrobase.refresh.f', 'token 2')
+        await expect(refused).rejects.toThrow(FerrobaseError)
+        await next
+        await expect(storage.get('ferrobase.refresh.f')).resolves.toBe('token 2')
+    })
+})
+
+describe('a key store call that never settles (G141)', () => {
+    afterEach(() => {
+        vi.useRealTimers()
+        keychain.hangGet = false
+    })
+
+    it('a later sign-in of the same key works after storageTimeoutMs', async () => {
+        keychain.items.clear()
+        keychain.platform = 'ios'
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        let sessions = 0
+        const fetcher = (async (input: string | URL | Request) => {
+            if (!String(input).endsWith('/api/auth/sign-in')) return new Response('{}')
+            sessions += 1
+            return new Response(
+                JSON.stringify({
+                    accessToken: 'a.b.c',
+                    expiresAt: Date.now() + 3_600_000,
+                    refreshToken: `fb_rt_${sessions}`,
+                    user: { id: 'A', name: 'A', email: 'a@example.test', username: null, role: 'member', superuser: false, emailVerified: false },
+                    session: { id: `s${sessions}`, kind: 'user', mfa: false, provedAt: 0, package: null, reason: null },
+                })
+            )
+        }) as typeof fetch
+        const url = 'https://hung.example.test'
+        const auth = createAuth({ url, storage: secureStorage({ platform: 'ios' }), plainStorage: memoryStorage(), fetch: fetcher, storageTimeoutMs: 1_000 })
+        await auth.signIn('a', 'pw')
+        keychain.hangGet = true
+        await auth.signOut()
+        // The product's timeout of the hung read.
+        await vi.advanceTimersByTimeAsync(1_000)
+        keychain.hangGet = false
+        let outcome = 'pending'
+        void auth.signIn('a', 'pw').then(
+            () => {
+                outcome = 'signed in'
+            },
+            (error: unknown) => {
+                outcome = error instanceof FerrobaseError ? `rejected ${error.code}` : `rejected ${String(error)}`
+            }
+        )
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(outcome).toBe('signed in')
+        expect(keychain.items.get(keysOf(url).refresh)).toBe('fb_rt_2')
     })
 })
 

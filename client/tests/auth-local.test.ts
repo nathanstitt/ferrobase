@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ACCESS_TOKEN_MARGIN_MS, type Auth, createAuth } from '../src/auth/index.ts'
 import { authLinkOf } from '../src/auth/link.ts'
-import { keysOf } from '../src/auth/storage.ts'
+import { inKeyOrder, keyOrdered, keysOf } from '../src/auth/storage.ts'
 import { type Connection, connect } from '../src/connection.ts'
 import { FerrobaseError, memoryQueue } from '../src/index.ts'
 import { webSessionKeys } from '../src/testing.ts'
@@ -957,5 +957,298 @@ describe('webSessionKeys', () => {
         const { auth, refreshes } = await start({ [keys.user]: 'A', [keys.signedOut]: '1' })
         expect(refreshes).toBe(0)
         expect(auth.state).toBe('signedOut')
+    })
+})
+
+/**
+ * A store with the order of the Android key store forced: a read ends one turn of the event loop after it starts, and
+ * fails when its value changed in that time. `failGet` fails each read.
+ */
+function lateReadStorage() {
+    const inner = memoryStorage()
+    const control = { failGet: false }
+    return {
+        control,
+        values: inner.values,
+        async get(key: string) {
+            if (control.failGet) throw new Error('E_CRYPTO_FAILED')
+            const before = await inner.get(key)
+            await new Promise<void>((resolve) => setImmediate(resolve))
+            if ((await inner.get(key)) !== before) throw new Error('Empty key extracted!')
+            return before
+        },
+        set: inner.set,
+    }
+}
+
+describe('a sign-out and the read of its refresh token (G141)', () => {
+    // `signedIn`: the life of the access token in memory, or null for an auth object that only has the stored token (an
+    // entry that is not the current one).
+    async function native(signedIn: number | null) {
+        const bodies: [string, unknown][] = []
+        const record = (answered: () => unknown) => (path: string, init: RequestInit | undefined) => {
+            bodies.push([path, JSON.parse(String(init?.body))])
+            return json(answered())
+        }
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + (signedIn ?? HOUR))),
+            '/api/auth/refresh': record(() => answer('A', 's1')),
+            '/api/auth/sign-out': record(() => ({})),
+            '/api/auth/sign-out-all': record(() => ({})),
+        })
+        const storage = lateReadStorage()
+        if (signedIn === null) await storage.set(keysOf(URL).refresh, 'fb_rt_s1')
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        if (signedIn !== null) await auth.signIn('a', 'pw')
+        return { auth, storage, fake, bodies }
+    }
+
+    const signOut = (auth: Auth) => auth.signOut()
+    const signOutAll = (auth: Auth) => auth.signOutAll()
+    const one: [string, unknown][] = [['/api/auth/sign-out', { refreshToken: 'fb_rt_s1' }]]
+    const all: [string, unknown][] = [
+        ['/api/auth/refresh', { refreshToken: 'fb_rt_s1' }],
+        ['/api/auth/sign-out-all', { apiTokens: false }],
+    ]
+    const cases: [string, number | null, typeof signOut, [string, unknown][]][] = [
+        ['signOut with a live token', HOUR, signOut, one],
+        ['signOut with an expired token', 1_000, signOut, one],
+        ['signOut of an entry that is not current', null, signOut, one],
+        ['signOutAll with no token', null, signOutAll, all],
+        ['signOutAll with an expired token', 1_000, signOutAll, all],
+    ]
+
+    it.each(cases)('%s: the server call goes out, and the token is deleted', async (_name, signedIn, call, sent) => {
+        const { auth, storage, bodies } = await native(signedIn)
+        const result = await call(auth)
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(bodies).toEqual(sent)
+        expect((await result.storage).stored).toBe(true)
+        expect([...storage.values.keys()]).toEqual([])
+    })
+
+    it.each(cases)('%s, the read fails: nothing is sent, the server result says storage, the token is deleted', async (_name, signedIn, call) => {
+        const { auth, storage, fake } = await native(signedIn)
+        storage.control.failGet = true
+        const sentBefore = fake.seen.length
+        const result = await call(auth)
+        const server = await result.server
+        expect([server.serverEnded, server.error?.code]).toEqual([false, 'storage'])
+        expect(fake.seen.length).toBe(sentBefore)
+        expect((await result.storage).stored).toBe(true)
+        expect([...storage.values.keys()]).toEqual([])
+    })
+
+    it('a read that never ends: the server result says storage, and the token is then deleted', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+            const inner = memoryStorage()
+            await inner.set(keysOf(URL).refresh, 'fb_rt_s1')
+            const storage = { get: () => new Promise<string | null>(() => undefined), set: inner.set }
+            const fake = fakeFetch({})
+            const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+            const result = await auth.signOut()
+            // The product's timeout.
+            await vi.advanceTimersByTimeAsync(1_000)
+            expect((await result.server).error?.code).toBe('storage')
+            expect(fake.seen).toEqual([])
+            expect((await result.storage).stored).toBe(true)
+            expect([...inner.values.keys()]).toEqual([])
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+})
+
+/**
+ * A store that records when each call starts and ends. A read or a write ends when its gate (`gates`, in the order of
+ * the calls) resolves; a call with no gate never ends.
+ */
+function gatedStorage(gates: (Promise<void> | null)[]) {
+    const events: string[] = []
+    let calls = 0
+    const call = async (name: string) => {
+        const gate = gates[calls]
+        calls += 1
+        events.push(`${name} starts`)
+        if (gate === null || gate === undefined) await new Promise<never>(() => undefined)
+        await gate
+        events.push(`${name} ends`)
+    }
+    return {
+        events,
+        get: async (key: string) => {
+            await call(`get ${key}`)
+            return null
+        },
+        set: (key: string, value: string | null) => call(`set ${key} ${value}`),
+    }
+}
+
+/** How `call` ended: `pending` while it did not. */
+function outcomeOf(call: Promise<unknown>) {
+    const outcome = { now: 'pending' }
+    call.then(
+        () => {
+            outcome.now = 'done'
+        },
+        (error: unknown) => {
+            outcome.now = error instanceof FerrobaseError ? error.code : String(error)
+        }
+    )
+    return outcome
+}
+
+describe('the order of the calls of one key (G141)', () => {
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    const ordered = (gates: (Promise<void> | null)[]) => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const store = gatedStorage(gates)
+        return { events: store.events, storage: keyOrdered(store, inKeyOrder(1_000)) }
+    }
+
+    it('a call of an idle key starts at once, also while a call of another key runs', () => {
+        const { events, storage } = ordered([null, null])
+        void storage.get('a')
+        void storage.set('b', 'x')
+        expect(events).toEqual(['get a starts', 'set b x starts'])
+    })
+
+    it('behind a call that hangs, the later calls still run one at a time, in order', async () => {
+        const second = deferred<void>()
+        const third = deferred<void>()
+        const { events, storage } = ordered([null, second.promise, third.promise, Promise.resolve()])
+        void storage.get('a')
+        await vi.advanceTimersByTimeAsync(500)
+        const read = outcomeOf(storage.get('a'))
+        const write = outcomeOf(storage.set('a', 'x'))
+        const last = outcomeOf(storage.get('a'))
+        // The hung call is passed by 1000 ms after its start.
+        await vi.advanceTimersByTimeAsync(500)
+        expect(events).toEqual(['get a starts', 'get a starts'])
+        second.resolve()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(events.slice(2)).toEqual(['get a ends', 'set a x starts'])
+        third.resolve()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(events.slice(4)).toEqual(['set a x ends', 'get a starts', 'get a ends'])
+        expect([read.now, write.now, last.now]).toEqual(['done', 'done', 'done'])
+    })
+
+    it('the calls queued behind a hung call do not start together at their time limit: each waits for the one before it', async () => {
+        const second = deferred<void>()
+        const { events, storage } = ordered([null, second.promise, Promise.resolve()])
+        void storage.get('a')
+        await vi.advanceTimersByTimeAsync(500)
+        const read = outcomeOf(storage.get('a'))
+        const write = outcomeOf(storage.set('a', 'x'))
+        const last = outcomeOf(storage.get('a'))
+        // Past the time limit of each queued call, while the call after the hung one still runs.
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(events).toEqual(['get a starts', 'get a starts'])
+        expect([write.now, last.now]).toEqual(['storage', 'storage'])
+        second.resolve()
+        await vi.advanceTimersByTimeAsync(0)
+        // The write runs, after the read before it. The read whose caller has its failure does not.
+        expect(events.slice(2)).toEqual(['get a ends', 'set a x starts', 'set a x ends'])
+        expect(read.now).toBe('done')
+    })
+
+    it('the wait of a call is one time limit, however many calls hang: a read then does not run, a write runs in its turn', async () => {
+        const { events, storage } = ordered([null, null, Promise.resolve(), Promise.resolve()])
+        void storage.get('a')
+        void storage.set('a', 'hung')
+        const write = outcomeOf(storage.set('a', 'x'))
+        const read = outcomeOf(storage.get('a'))
+        await vi.advanceTimersByTimeAsync(999)
+        expect([write.now, read.now]).toEqual(['pending', 'pending'])
+        await vi.advanceTimersByTimeAsync(1)
+        expect([write.now, read.now]).toEqual(['storage', 'storage'])
+        expect(events).toEqual(['get a starts', 'set a hung starts'])
+        // The second hung call is passed by too.
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(events.slice(2)).toEqual(['set a x starts', 'set a x ends'])
+    })
+})
+
+/**
+ * A store that does not order its calls, and records when each starts and ends. The first write of `lateValue` is held
+ * until `late` resolves; a read is held while `read` is set.
+ */
+function recordingStorage(lateValue: string) {
+    const inner = memoryStorage()
+    const events: string[] = []
+    const late = deferred<void>()
+    const writing = deferred<void>()
+    const control = { read: null as { started: () => void; end: Promise<void> } | null }
+    let held = false
+    return {
+        events,
+        late,
+        writing,
+        control,
+        async get(key: string) {
+            const hold = control.read
+            control.read = null
+            const value = await inner.get(key)
+            if (hold !== null) {
+                events.push('read starts')
+                hold.started()
+                await hold.end
+                events.push('read ends')
+            }
+            return value
+        },
+        async set(key: string, value: string | null) {
+            if (value === lateValue && !held) {
+                held = true
+                writing.resolve()
+                await late.promise
+            }
+            events.push(`set ${value}`)
+            await inner.set(key, value)
+        },
+    }
+}
+
+describe('the repair of a late write (G141)', () => {
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    it('waits for a read of its key that runs', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        let refreshes = 0
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1_000)),
+            '/api/auth/refresh': () => {
+                refreshes += 1
+                return json({ ...answer('A', 's1'), refreshToken: `fb_rt_s1_${refreshes + 1}` })
+            },
+        })
+        const storage = recordingStorage('fb_rt_s1_2')
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+        await auth.signIn('a', 'pw')
+        const first = auth.accessToken().catch(() => null)
+        await storage.writing.promise
+        await vi.advanceTimersByTimeAsync(1_000)
+        await first
+        // A later write of the key, then a read that runs while the late write lands.
+        await auth.signIn('a', 'pw')
+        const started = deferred<void>()
+        const end = deferred<void>()
+        storage.control.read = { started: () => started.resolve(), end: end.promise }
+        const second = auth.accessToken()
+        await started.promise
+        storage.events.length = 0
+        storage.late.resolve()
+        await settle()
+        end.resolve()
+        await second
+        await settle()
+        expect(storage.events.slice(0, 3)).toEqual(['set fb_rt_s1_2', 'read ends', 'set fb_rt_s1'])
     })
 })
