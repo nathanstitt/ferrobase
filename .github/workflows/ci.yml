@@ -185,6 +185,9 @@ jobs:
             # Each temporary directory, of production and test code, is made with mode 0700, never with the umask.
             - run: tools/check-private-tempdir.sh
             - run: tools/check-private-tempdir-test.sh
+            # Production code parses JSON only through ferrobase_json, which refuses the token keys of serde_json.
+            - run: tools/check-json-boundary.sh
+            - run: tools/check-json-boundary-test.sh
             # Code reads the ferrobase keys of package.json only through the one list (ferrobase-config's app_keys.rs).
             - run: tools/check-package-json-keys.sh
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
