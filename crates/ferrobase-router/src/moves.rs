@@ -473,6 +473,29 @@ pub(super) fn copy_trees(data: &std::path::Path, deploy: &std::path::Path, prefi
     Ok(copied)
 }
 
+/// Removes each database of [`RESTORABLE`] that `files` does not name from `<org>/data/db/`, with its side files
+/// ([`SIDE_FILES`]): the org had no such database at the copy (M-6). By descriptor, with no follow of a link; an org
+/// with no `data/db/` has nothing to remove.
+///
+/// # Errors
+///
+/// The error of the system.
+pub(super) fn remove_unlisted_databases(org: &std::path::Path, files: &[String]) -> std::io::Result<()> {
+    let data = fsat::open_dir(fsat::open_dir_path(org)?, std::ffi::OsStr::new("data"))?;
+    let db_name = std::ffi::OsStr::new("db");
+    if fsat::facts_at(&data, db_name)?.is_none() {
+        return Ok(());
+    }
+    let db = fsat::open_dir(&data, db_name)?;
+    for name in RESTORABLE.iter().filter(|name| !files.iter().any(|file| file == *name)) {
+        fsat::unlink_at(&db, std::ffi::OsStr::new(name))?;
+        for suffix in SIDE_FILES {
+            fsat::unlink_at(&db, std::ffi::OsStr::new(&format!("{name}{suffix}")))?;
+        }
+    }
+    std::fs::File::from(db).sync_all()
+}
+
 /// Puts the trees `trees` back into `data` from `<deploy>/<prefix>-<tree>` ([`crate::packages::restore_data`]), and
 /// removes each other tree of [`TREES`] from `data`: the org had none of it at the copy.
 ///
@@ -485,7 +508,7 @@ pub(super) fn restore_trees(data: &std::path::Path, deploy: &std::path::Path, pr
             crate::packages::restore_data(&data.join(tree), &deploy.join(format!("{prefix}-{tree}")))?;
             continue;
         }
-        match std::fs::symlink_metadata(data) {
+        match std::fs::symlink_metadata(data.join(tree)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
             Ok(_) => {}

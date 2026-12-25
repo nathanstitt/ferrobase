@@ -467,9 +467,6 @@ pub(crate) enum Program {
     Verified {
         /// The open file (close-on-exec).
         file: std::os::fd::OwnedFd,
-        /// The lock of the spawns of the engine: the copy of the descriptor that the child inherits is open only while
-        /// the lock is held.
-        lock: Arc<std::sync::Mutex<()>>,
     },
 }
 
@@ -482,6 +479,7 @@ fn fd_path(fd: &std::os::fd::OwnedFd) -> std::path::PathBuf {
 /// Starts the child of `spec`, in `cgroup` when given (the pid goes to `cgroup.procs` before this returns). `on_free`
 /// releases its slot and `on_exit` removes its table entry: this function calls each of them once on each path, also
 /// when it gives an error, and never before the end of what the child left (fix round 2, N4). `fault` is a test seam.
+/// The caller holds the lock of the spawns of its engine (M-1).
 ///
 /// # Errors
 ///
@@ -496,12 +494,11 @@ pub(crate) fn start(
     (on_exit, on_free): (impl FnOnce() + Send + 'static, impl FnOnce() + Send + 'static),
 ) -> Result<Started, PrivError> {
     // A binary of `bin/` starts from its open file. A copy of the descriptor with no close-on-exec is the one that the
-    // child gets (a script needs it after the `exec`, as its interpreter opens the path); it is open only while the
-    // lock of the spawns is held, so no other child of this engine inherits it.
-    let (mut command, inherited, spawns) = match &program {
-        Program::Path => (tokio::process::Command::new(&spec.program), None, None),
-        Program::Verified { file, lock } => {
-            let spawns = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // child gets (a script needs it after the `exec`, as its interpreter opens the path); it is open only during this
+    // call, and each spawn of the engine holds the lock of the spawns, so no other child of the process inherits it.
+    let (mut command, inherited) = match &program {
+        Program::Path => (tokio::process::Command::new(&spec.program), None),
+        Program::Verified { file } => {
             let inherited = match nix::unistd::dup(file) {
                 Ok(inherited) => inherited,
                 Err(errno) => {
@@ -517,7 +514,7 @@ pub(crate) fn start(
             };
             let mut command = tokio::process::Command::new(fd_path(&inherited));
             command.arg0(&spec.program);
-            (command, Some(inherited), Some(spawns))
+            (command, Some(inherited))
         }
     };
     command
@@ -538,7 +535,6 @@ pub(crate) fn start(
     let spawned = command.spawn();
     // The child has its copy of the descriptor now (or no child started): this process closes its own.
     drop(inherited);
-    drop(spawns);
     drop(program);
     let mut child = match spawned {
         Ok(child) => child,

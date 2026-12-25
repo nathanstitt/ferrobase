@@ -378,6 +378,11 @@ impl World {
         self.template.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The next new fake refuses each of its opens with `status` and `code`.
+    pub(crate) fn refuse_next_open(&self, status: u16, code: &str) {
+        self.template().refuse_next_open.push_back((status, code.to_string()));
+    }
+
     /// The `i`th shard that started (from 0), after it started.
     pub(crate) async fn shard(&self, i: usize) -> Arc<Attached> {
         let mut count = self.count.clone();

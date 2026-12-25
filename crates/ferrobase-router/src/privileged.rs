@@ -262,7 +262,7 @@ impl Privileged {
     /// A [`PrivError`].
     pub async fn spawn(&self, form: SpawnForm) -> Result<ChildHandle, PrivError> {
         match self {
-            Privileged::Direct(direct) => direct.spawn(&form),
+            Privileged::Direct(direct) => direct.spawn(&form).await,
             Privileged::Helper(client) => client.spawn(form).await,
         }
     }
@@ -505,8 +505,8 @@ impl Direct {
     }
 
     /// Starts the child of `form`; a drop of its handle stops it.
-    fn spawn(&self, form: &SpawnForm) -> Result<ChildHandle, PrivError> {
-        let (id, started) = self.engine.spawn(0, form)?;
+    async fn spawn(&self, form: &SpawnForm) -> Result<ChildHandle, PrivError> {
+        let (id, started) = self.engine.spawn(0, form).await?;
         // R-9-2: a build or a package job gets a pid file, so the next start kills it when this router is killed. (A
         // shard has its own pid file, `run/<shard>/<generation>.pid`.) In `Helper` mode the helper ends its children
         // when the router dies (ruling 40).

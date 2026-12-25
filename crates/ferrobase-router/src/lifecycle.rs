@@ -124,6 +124,21 @@ const REFUSED_STORE: &str = "store";
 /// The reason of a refused open: the org files cannot be made or written.
 const REFUSED_ORG_FILES: &str = "org_files";
 
+/// The reason of a refused open: the placement has no shard for the org (a shard of its key did not start).
+const NO_SHARD: &str = "no_shard";
+
+/// The reason of a refused open: the shard ended while the org opened.
+const SHARD_ENDED: &str = "shard_ended";
+
+/// The reason of a refused open: the shard refused the open with a code of its own.
+const SHARD_REFUSED: &str = "shard_refused";
+
+/// The reason of a refused open: the open got no answer from the shard.
+const NO_ANSWER: &str = "no_answer";
+
+/// The start of the reason of a refused open whose build failed: `build_failed:<code>`.
+const BUILD_FAILED_PREFIX: &str = "build_failed:";
+
 /// A refused open: the reason of its event (ruling 23) and the answer of the caller.
 struct Refusal {
     reason: Cow<'static, str>,
@@ -139,7 +154,7 @@ impl Refusal {
     /// The refusal of a failed build with the code `code`: the reason `build_failed:<code>` (a code is lower case
     /// letters and `_` only, `builds::failure_code`).
     fn build_failed(code: &str) -> Refusal {
-        Refusal { reason: Cow::Owned(format!("build_failed:{code}")), error: unavailable() }
+        Refusal { reason: Cow::Owned(format!("{BUILD_FAILED_PREFIX}{code}")), error: unavailable() }
     }
 }
 
@@ -1367,8 +1382,10 @@ impl Inner {
                 return Err(unavailable());
             }
         };
-        // The first open after a pre-open copy checks the new binary (9-3 ruling 31).
-        let upgrade = if opener == Opener::Request { self.copied_upgrade(&row).await } else { None };
+        // The first open after a pre-open copy checks the new binary (9-3 ruling 31), whatever opens the org (I-3): an
+        // open of an operation runs the new binary on the data too, so its good end ends the copy, and a later failed
+        // open never puts the copy over the writes after it.
+        let upgrade = self.copied_upgrade(&row).await;
         match self.open_row(entry, opener, &row, choice).await {
             Ok(open) => {
                 if let Some(copied) = upgrade {
@@ -1606,7 +1623,7 @@ impl Inner {
             }
             other => {
                 tracing::error!(org = %slug, error = %other, "the org has no shard; it does not open");
-                Refusal::new("no_shard")
+                Refusal::new(NO_SHARD)
             }
         }
     }
@@ -1666,7 +1683,7 @@ impl Inner {
             tracing::warn!(org = %slug, shard = %handle.name, "the shard ended while the org opened");
             self.leave(slug, handle).await;
             self.placement.failed(slug);
-            return Tried::Failed("shard_ended");
+            return Tried::Failed(SHARD_ENDED);
         };
         match code_of(&answer) {
             None if answer.is_ok() => Tried::Opened,
@@ -1699,7 +1716,7 @@ impl Inner {
                 tracing::error!(org = %slug, shard = %handle.name, code, "the shard refused the open of the org");
                 self.leave(slug, handle).await;
                 self.placement.failed(slug);
-                Tried::Failed("shard_refused")
+                Tried::Failed(SHARD_REFUSED)
             }
             None => {
                 // No answer: the open can still succeed in the shard, so the shard holds the org (and its directory)
@@ -1707,7 +1724,7 @@ impl Inner {
                 let error = answer.as_ref().err().map_or_default(ToString::to_string);
                 tracing::error!(org = %slug, shard = %handle.name, error = %error, "the open of the org has no answer; the shard holds the org until a close");
                 self.placement.failed(slug);
-                Tried::Failed("no_answer")
+                Tried::Failed(NO_ANSWER)
             }
         }
     }

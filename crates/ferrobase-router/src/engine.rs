@@ -21,7 +21,7 @@ use crate::{
     build_key::{BUILD_OUT, BuildKey, BuildName, FIRST_DELETE_NUMBER, MAX_SEAL_ENTRIES, MAX_SEAL_MB, SealedBuild, is_build_id},
     cgroup::CgroupRoot,
     child::{self, ChildCmd, RunEvent, Sig, StartFault, Started},
-    forms::{Layout, SpawnForm, child_spec},
+    forms::{ChildSpec, Layout, SpawnForm, child_spec},
     fsat::{self, Facts, Kind, MAX_DEPTH, ReadStats},
     privileged::{Code, PrivError},
     reap,
@@ -66,8 +66,9 @@ pub(crate) struct Engine {
     exited: Arc<Notify>,
     /// The checks of the binaries of `bin/` (plan 9-3, ruling 29), with the table of the files that passed.
     binaries: Arc<Binaries>,
-    /// The spawns of a binary of `bin/` one at a time: the descriptor that the child inherits is open only during one
-    /// spawn, so no other child of this engine gets it.
+    /// The spawns of the engine one at a time (M-1): the descriptor of a binary of `bin/` that its child inherits is
+    /// open only during that spawn, and each child of the process starts through this lock, so no other child gets
+    /// that descriptor.
     exec_lock: Arc<Mutex<()>>,
     /// The owner that a binary of `bin/` must have in place of the root uid of `ids` (a test seam of the owner check).
     #[cfg(feature = "test-support")]
@@ -246,14 +247,22 @@ impl Engine {
 
     /// Starts the child of `form` for the session `session` (ruling 38): the form's checks, the `busy` check of its
     /// slot, its cgroup with its limits, the start, and `cgroup.procs`. Gives its id and the started child.
-    pub fn spawn(&self, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
+    pub async fn spawn(&self, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
         let spec = child_spec(form, &self.layout, &self.ids)?;
         // Checklist 14: a binary of `bin/` passes its checks at this spawn, and the child starts from the file that
-        // passed.
+        // passed. The first hash of a large binary takes time: it runs on a blocking thread (M-2).
         let exec = match form.binary() {
-            Some(hash) => Some(self.binaries.check(&self.root, hash, self.binary_owner())?),
+            Some(hash) => {
+                let (root, binaries, hash, owner) = (Arc::clone(&self.root), Arc::clone(&self.binaries), hash.clone(), self.binary_owner());
+                Some(joined(ferrobase_spawn::spawn_blocking(move || binaries.check(&root, &hash, owner)).await)?)
+            }
             None => None,
         };
+        self.spawn_checked(session, form, &spec, exec)
+    }
+
+    /// The rest of [`Engine::spawn`] after the check of the binary: `exec` is the open file that passed, if any.
+    fn spawn_checked(&self, session: u64, form: &SpawnForm, spec: &ChildSpec, exec: Option<OwnedFd>) -> Result<(u64, Started), PrivError> {
         let slot = if self.ids.range.is_some() { form.slot() } else { None };
         let id = {
             let mut table = lock(&self.table);
@@ -295,9 +304,13 @@ impl Engine {
             _ => None,
         };
         // `start` releases the slot and the entry itself, on each path (fix round 2, N4).
-        let program = exec.map_or(child::Program::Path, |file| child::Program::Verified { file, lock: Arc::clone(&self.exec_lock) });
-        let started =
-            child::start(&spec, program, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), (on_exit, on_free))?;
+        let program = exec.map_or(child::Program::Path, |file| child::Program::Verified { file });
+        // M-1: each spawn holds the lock, so the copy of the descriptor of a binary that one child inherits is never
+        // open while another child forks.
+        let started = {
+            let _spawns = self.exec_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            child::start(spec, program, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), (on_exit, on_free))?
+        };
         if let Some(entry) = lock(&self.table).children.get_mut(&id) {
             entry.control = Some(started.control.clone());
         }

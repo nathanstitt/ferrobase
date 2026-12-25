@@ -693,3 +693,28 @@ async fn t25_binary_of_an_org() {
     store.set_binary("acme", None).await.unwrap();
     assert_eq!(store.org_by_slug("acme").await.unwrap().unwrap().binary, None);
 }
+
+/// The last operation of a kind (Task 10, M-8): the newest row of that kind of that org, also when later rows of
+/// other kinds or of other orgs come after it; `None` when the org has no row of the kind.
+#[tokio::test]
+async fn t26_last_operation_of_a_kind() {
+    let dir = private_dir();
+    let store = Store::open_file(&file_in(&dir)).unwrap();
+    let acme = store.create_org(new_org("acme"), 1).await.unwrap();
+    let beta = store.create_org(new_org("beta"), 1).await.unwrap();
+    assert!(store.last_operation(&acme.id, "upgrade_copy").await.unwrap().is_none(), "no row");
+    let mut second = 0;
+    for (n, (org, kind)) in
+        [(&acme.id, "upgrade_copy"), (&acme.id, "upgrade_copy"), (&acme.id, "move"), (&beta.id, "upgrade_copy")].into_iter().enumerate()
+    {
+        let at = 10 + i64::try_from(n).unwrap();
+        let id = store.start_operation(org, kind, at).await.unwrap();
+        store.end_operation(id, "done", at, None).await.unwrap();
+        if n == 1 {
+            second = id;
+        }
+    }
+    let last = store.last_operation(&acme.id, "upgrade_copy").await.unwrap().unwrap();
+    assert_eq!((last.id, last.org.as_str(), last.kind.as_str()), (second, acme.id.as_str(), "upgrade_copy"));
+    assert!(store.last_operation(&acme.id, "package").await.unwrap().is_none(), "no row of that kind");
+}

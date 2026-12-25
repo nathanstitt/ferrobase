@@ -9,8 +9,11 @@ use std::{
 use serde_json::json;
 
 use super::{
-    Entry, Inner, Lifecycle,
-    moves::{Dest, RESTORABLE, copy_trees, deploy_dir, entry_names, remove_snapshot_files, restore_snapshot, restore_trees},
+    BUILD_FAILED_PREFIX, Entry, Inner, Lifecycle, NO_ANSWER, NO_SHARD, OPEN_FAILED, PREBUILT_MISMATCH, SHARD_ENDED, SHARD_REFUSED,
+    moves::{
+        Dest, RESTORABLE, copy_trees, deploy_dir, entry_names, remove_snapshot_files, remove_unlisted_databases, restore_snapshot,
+        restore_trees,
+    },
 };
 use crate::{
     binaries::BinaryHash,
@@ -36,6 +39,9 @@ const UPGRADE_FAILED: &str = "failed";
 
 /// The state of a pre-open copy that a later pre-open copy of the same org replaced: its copy is removed.
 const UPGRADE_REPLACED: &str = "replaced";
+
+/// The kind of the org event of a failed first open after a pre-open copy; its detail is the reason of the refusal.
+const UPGRADE_REVERTED_EVENT: &str = "upgrade_reverted";
 
 /// What the step of a rollout did for one org.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,10 +82,13 @@ pub fn upgrade_dir(root: &Path, slug: &str, id: i64) -> PathBuf {
     deploy_dir(root, slug).join(format!("upgrade-{id}"))
 }
 
-/// True when the refusal `reason` of a first open can come from the new binary: a shard of it did not start, or the
-/// build with it failed. A back-off, a failed store or a held org is no verdict on the binary.
+/// True when the refusal `reason` of a first open can come from the new binary (I-2): a shard of it did not start,
+/// ended, refused the open or gave no answer, the build with it failed, or the shard refused that build. A back-off,
+/// a failed store, a held org, a lost helper, a failed give, an operation with no end or failed org files is no verdict
+/// on the binary.
 pub(super) fn upgrade_failure(reason: &str) -> bool {
-    reason == "no_shard" || reason.starts_with("build_failed:")
+    [NO_SHARD, SHARD_ENDED, SHARD_REFUSED, NO_ANSWER, OPEN_FAILED, PREBUILT_MISMATCH].contains(&reason)
+        || reason.starts_with(BUILD_FAILED_PREFIX)
 }
 
 impl Lifecycle {
@@ -214,14 +223,13 @@ impl Inner {
 
     /// The pre-open copy of the org `row` that waits for its first open, or `None`.
     pub(super) async fn copied_upgrade(&self, row: &OrgRow) -> Option<CopiedUpgrade> {
-        let operations = match self.store.operations(&row.id).await {
-            Ok(operations) => operations,
+        let last = match self.store.last_operation(&row.id, UPGRADE_COPY_KIND).await {
+            Ok(last) => last?,
             Err(error) => {
-                tracing::error!(org = %row.slug, error = %error, "the store cannot read the operations of an org; no pre-open copy is checked at this open");
+                tracing::error!(org = %row.slug, error = %error, "the store cannot read the last pre-open copy of an org; no pre-open copy is checked at this open");
                 return None;
             }
         };
-        let last = operations.into_iter().rev().find(|operation| operation.kind == UPGRADE_COPY_KIND)?;
         if last.state != UPGRADE_COPIED || last.ended_at.is_none() {
             return None;
         }
@@ -276,6 +284,8 @@ impl Inner {
             tracing::error!(org = %slug, operation = copied.id, error = %error, "the revert of a pre-open copy was not written");
         }
         tracing::warn!(org = %slug, operation = copied.id, reason = %reason, "the first open with the new binary failed; the pre-open copy came back and the org has its old binary");
+        // M-7: `org events` shows the revert, also after the end of its rollout.
+        self.event(&row.id, UPGRADE_REVERTED_EVENT, Some(reason)).await;
         let Some(rollout) = copied.note.rollout else { return };
         let now = self.timer.now_ms();
         let detail = format!("halted at the org {slug}: its first open with the new binary failed ({reason})");
@@ -293,7 +303,8 @@ impl Inner {
         }
     }
 
-    /// Puts the pre-open copy `copied` of `slug` back: the databases of `db/`, then `files/` and `packages/`.
+    /// Puts the pre-open copy `copied` of `slug` back: each database of [`RESTORABLE`] that the copy does not hold is
+    /// removed (with its side files), then the databases of the copy go back into `db/`, then `files/` and `packages/`.
     async fn restore_upgrade(&self, slug: &str, copied: &CopiedUpgrade) -> Result<(), String> {
         self.free_holder(slug).await.map_err(|_| "a shard holds the org and did not close it".to_string())?;
         let pending = self.pending().get(slug).copied();
@@ -303,6 +314,9 @@ impl Inner {
         let (org, root, owned) = (self.org_dir(slug), self.settings.root.clone(), slug.to_string());
         let (id, files, trees) = (copied.id, copied.note.files.clone(), copied.note.trees.clone());
         ferrobase_spawn::spawn_blocking(move || {
+            // M-6: a database that the new binary made goes, so that the old binary never opens a database that the
+            // new binary migrated.
+            remove_unlisted_databases(&org, &files)?;
             if !files.is_empty() {
                 restore_snapshot(&org, &upgrade_dir(&root, &owned, id).join("db"), &files)?;
             }
@@ -363,4 +377,22 @@ fn copy_org_files(root: &Path, slug: &str, id: i64, bound: u64) -> std::io::Resu
     std::fs::File::from(fsat::open_dir_path(&slug_path)?).sync_all()?;
     std::fs::File::from(deploy).sync_all()?;
     Ok((files, trees))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::upgrade_failure;
+
+    /// I-2: each refusal that a shard of the new key gives is a verdict on the binary; the other refusals are not.
+    #[test]
+    fn the_refusals_that_are_a_verdict_on_the_binary() {
+        let verdicts =
+            ["open_failed", "shard_refused", "no_answer", "shard_ended", "prebuilt_mismatch", "no_shard", "build_failed:compile_failed"];
+        let others = ["back_off", "store", "held", "helper_lost", "give_failed", "operation", "org_files", "no_room", "no_build"];
+        let all: Vec<&str> = verdicts.iter().chain(others.iter()).copied().collect();
+        let found: BTreeSet<&str> = all.into_iter().filter(|reason| upgrade_failure(reason)).collect();
+        assert_eq!(found, BTreeSet::from(verdicts));
+    }
 }

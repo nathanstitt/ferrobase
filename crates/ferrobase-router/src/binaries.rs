@@ -4,11 +4,20 @@
 //! The process that starts a child (the root helper, or the router in `Direct` mode) checks a binary of `bin/` at each
 //! spawn, by descriptor: `bin/` is opened from the descriptor of the root with no follow of a link, and must be a
 //! directory of the owner (root, or the own uid) that group and others cannot write; the file is opened from `bin/`
-//! with `O_NOFOLLOW`, and its `fstat` must give a regular file of the owner, with no group or other write bit, one
-//! link, on a mount with no `noexec`. The SHA-256 of the bytes that are read from that descriptor must be the hex of
-//! the name. A table `hash → (dev, ino, size, mtime, ctime)` keeps the files that passed, so each file is hashed once;
-//! a file with other facts is hashed again. The child is started from the same open file (`/proc/self/fd/<n>`), so no
-//! name is looked up again between the check and the `exec`.
+//! with `O_NOFOLLOW`, and its `fstat` must give a regular file of the owner, with no group or other write bit, no
+//! set-user-id or set-group-id bit, one link, on a mount with no `noexec`. The SHA-256 of the bytes that are read from
+//! that descriptor must be the hex of the name. A table `hash → (dev, ino, size, mtime, ctime)` keeps the verdict of
+//! the hash of each file, good or bad, so a file that does not change is hashed once; a file with other facts is
+//! hashed again. The child is started from the same open file (`/proc/self/fd/<n>`), so no name is looked up again
+//! between the check and the `exec`.
+//!
+//! The trust model: the check binds the inode, not the bytes, and only the owner of `bin/` (root in `Helper` mode) can
+//! change a binary. Two gaps stay, and only that owner can use them. A process that opened the file for writing before
+//! a `chown` or `chmod`, and that closes that descriptor between the hash and the `exec`, can change the bytes (a write
+//! descriptor that stays open makes the `exec` fail with `ETXTBSY`). And a write of the same size in the same tick of
+//! the file system clock keeps the stamp (kernels before 6.13 have coarse timestamps), so the cached verdict stays.
+//! To close both, a later version can copy the bytes into a `memfd`, seal it with `F_SEAL_WRITE`, hash that copy and
+//! start the child from it.
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -107,8 +116,7 @@ impl From<BinaryHash> for String {
     }
 }
 
-/// The facts of a file that passed its check: when they are the same at the next check, its bytes are not hashed
-/// again.
+/// The facts of a file that was hashed: when they are the same at the next check, its bytes are not hashed again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     dev: u64,
@@ -118,10 +126,17 @@ struct Stamp {
     ctime: (i64, i64),
 }
 
-/// The checks of the binaries of `bin/`, with the table of the files that passed.
+/// The checks of the binaries of `bin/`, with the table of the verdicts of their hashes.
 #[derive(Debug, Default)]
 pub struct Binaries {
-    passed: Mutex<HashMap<BinaryHash, Stamp>>,
+    /// The stamp of each file that was hashed, and true when its bytes were the hash of its name.
+    hashed: Mutex<HashMap<BinaryHash, (Stamp, bool)>>,
+    /// The count of the hashes of files (a seam of the unit tests).
+    #[cfg(test)]
+    hashes: std::sync::atomic::AtomicUsize,
+    /// When true, each file is on a `noexec` mount (a seam of the unit tests).
+    #[cfg(test)]
+    all_no_exec: std::sync::atomic::AtomicBool,
 }
 
 impl Binaries {
@@ -143,7 +158,8 @@ impl Binaries {
     }
 
     /// The binaries of `bin/` of the root `root` that pass [`Binaries::check`] for the owner `owner`: at most
-    /// [`MAX_BINARIES`], in the order of the directory. A name of another form is not listed.
+    /// [`MAX_BINARIES`], in the order of the directory (the read stops at that bound). A name of another form is not
+    /// listed.
     ///
     /// # Errors
     ///
@@ -152,10 +168,7 @@ impl Binaries {
     pub fn list(&self, root: &OwnedFd, owner: u32) -> Result<Vec<BinaryHash>, PrivError> {
         let dir = open_bin(root, owner)?;
         let mut names = Vec::new();
-        fsat::for_each_name(&dir, None, |name| -> Result<(), ListError> {
-            if names.len() >= MAX_BINARIES {
-                return Ok(());
-            }
+        let walked = fsat::for_each_name(&dir, None, |name| -> Result<(), ListError> {
             let Some(hash) = std::str::from_utf8(name.to_bytes()).ok().and_then(BinaryHash::of_file_name) else { return Ok(()) };
             match self.check_in(&dir, &hash, owner) {
                 Ok(_file) => names.push(hash),
@@ -163,13 +176,17 @@ impl Binaries {
                 Err(PrivError::Code(Code::BadPath)) => {}
                 Err(error) => return Err(ListError::Priv(error)),
             }
+            // The read of the directory stops at the bound of the list.
+            if names.len() >= MAX_BINARIES {
+                return Err(ListError::Full);
+            }
             Ok(())
-        })
-        .map_err(|error| match error {
-            ListError::Priv(error) => error,
-            ListError::Io(error) => PrivError::io("read the names of bin/", &error),
-        })?;
-        Ok(names)
+        });
+        match walked {
+            Ok(()) | Err(ListError::Full) => Ok(names),
+            Err(ListError::Priv(error)) => Err(error),
+            Err(ListError::Io(error)) => Err(PrivError::io("read the names of bin/", &error)),
+        }
     }
 
     /// The check of the binary `hash` of the open `bin/` directory `dir`.
@@ -195,34 +212,50 @@ impl Binaries {
         let stat = fstat(&file).map_err(|errno| PrivError::io("read the facts of a binary", &fsat::io_error(errno)))?;
         let facts = fsat::facts_of(&file).map_err(|error| PrivError::io("read the facts of a binary", &error))?;
         let stamp = Stamp::of(&stat, &facts);
-        let good = facts.kind == fsat::Kind::File && facts.uid == owner && facts.mode & 0o022 == 0 && facts.nlink == 1;
-        if !good || facts.id != before.id || no_exec(&file)? {
+        // M-4: a set-user-id or set-group-id file would run each child with the ids of its owner.
+        let good =
+            facts.kind == fsat::Kind::File && facts.uid == owner && facts.mode & 0o022 == 0 && facts.mode & 0o6000 == 0 && facts.nlink == 1;
+        if !good || facts.id != before.id || self.no_exec(&file)? {
             self.forget(hash);
             return Err(bad_path());
         }
-        if self.passed.lock().unwrap_or_else(PoisonError::into_inner).get(hash) == Some(&stamp) {
-            return Ok(file);
+        // The verdict of an earlier hash of the same file stays while its facts do not change (M-3: a bad file that a
+        // list sees again and again is hashed once).
+        let known = self.hashed.lock().unwrap_or_else(PoisonError::into_inner).get(hash).copied();
+        match known {
+            Some((known, true)) if known == stamp => return Ok(file),
+            Some((known, false)) if known == stamp => return Err(bad_path()),
+            _ => {}
         }
+        #[cfg(test)]
+        self.hashes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let copy = file.try_clone().map_err(|error| PrivError::io("copy the descriptor of a binary", &error))?;
         let sha256 = match fsat::sha256_exact(copy, stamp.size) {
             Ok(sha256) => sha256,
+            // The file changed during the read: no verdict.
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                 self.forget(hash);
                 return Err(bad_path());
             }
             Err(error) => return Err(PrivError::io("read a binary", &error)),
         };
-        if sha256 != hash.bytes() {
-            self.forget(hash);
-            return Err(bad_path());
-        }
-        self.passed.lock().unwrap_or_else(PoisonError::into_inner).insert(hash.clone(), stamp);
-        Ok(file)
+        let passed = sha256 == hash.bytes();
+        self.hashed.lock().unwrap_or_else(PoisonError::into_inner).insert(hash.clone(), (stamp, passed));
+        if passed { Ok(file) } else { Err(bad_path()) }
     }
 
-    /// The file of `hash` failed: its next check hashes it again.
+    /// The file of `hash` failed a check of its facts: its next check hashes it again.
     fn forget(&self, hash: &BinaryHash) {
-        self.passed.lock().unwrap_or_else(PoisonError::into_inner).remove(hash);
+        self.hashed.lock().unwrap_or_else(PoisonError::into_inner).remove(hash);
+    }
+
+    /// True when the file `file` is on a mount with `noexec`.
+    fn no_exec(&self, file: &OwnedFd) -> Result<bool, PrivError> {
+        #[cfg(test)]
+        if self.all_no_exec.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(true);
+        }
+        no_exec(file)
     }
 }
 
@@ -232,6 +265,8 @@ enum ListError {
     Priv(PrivError),
     /// The read of the names failed.
     Io(std::io::Error),
+    /// The list has [`MAX_BINARIES`] names: the read stops.
+    Full,
 }
 
 impl From<std::io::Error> for ListError {
@@ -292,5 +327,68 @@ fn no_exec(file: &OwnedFd) -> Result<bool, PrivError> {
         // The helper runs on Linux only; a test on another system has no `noexec` mount.
         let _ = file;
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::atomic::Ordering};
+
+    use super::{Binaries, BinaryHash};
+    use crate::privileged::{Code, PrivError};
+
+    /// A root with `bin/` (mode 0755), and the open root.
+    fn root_with_bin() -> (tempfile::TempDir, std::os::fd::OwnedFd) {
+        let root = crate::private_temp::private_tempdir("binaries-").unwrap();
+        std::fs::create_dir(root.path().join("bin")).unwrap();
+        std::fs::set_permissions(root.path().join("bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fd = crate::fsat::open_dir_path(root.path()).unwrap();
+        (root, fd)
+    }
+
+    /// Writes `body` into `bin/` of `root` with the name of `hash` (or of its own hash) and the mode 0755.
+    fn put(root: &Path, body: &str, hash: Option<&BinaryHash>) -> BinaryHash {
+        let stage = root.join("stage");
+        std::fs::write(&stage, body).unwrap();
+        let hash = hash.cloned().unwrap_or_else(|| BinaryHash::parse(&crate::privileged::sha256_file(&stage).unwrap()).unwrap());
+        let path = root.join("bin").join(hash.file_name());
+        std::fs::rename(&stage, &path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        hash
+    }
+
+    /// The own uid: the owner of the files of the test.
+    fn own() -> u32 {
+        nix::unistd::geteuid().as_raw()
+    }
+
+    /// M-3: a file whose bytes are not the hash of its name is hashed once while it does not change; a change hashes
+    /// it again. The twin: a good file is listed, and is hashed once too.
+    #[test]
+    fn an_unchanged_bad_file_is_hashed_once() {
+        let (root, fd) = root_with_bin();
+        let wrong = BinaryHash::parse(&"ab".repeat(32)).unwrap();
+        put(root.path(), "echo bad", Some(&wrong));
+        let good = put(root.path(), "echo good", None);
+        let binaries = Binaries::new();
+        for _ in 0..3 {
+            assert_eq!(binaries.list(&fd, own()).unwrap(), vec![good.clone()], "only the good file is listed");
+        }
+        assert_eq!(binaries.hashes.load(Ordering::Relaxed), 2, "each file was hashed once");
+        put(root.path(), "echo other bad bytes", Some(&wrong));
+        assert_eq!(binaries.list(&fd, own()).unwrap(), vec![good], "the changed file is still bad");
+        assert_eq!(binaries.hashes.load(Ordering::Relaxed), 3, "the changed file was hashed again");
+    }
+
+    /// M-9: a file on a `noexec` mount is `bad_path`; the twin on a mount with no `noexec` passes.
+    #[test]
+    fn a_file_on_a_noexec_mount_is_refused() {
+        let (root, fd) = root_with_bin();
+        let good = put(root.path(), "echo good", None);
+        let binaries = Binaries::new();
+        binaries.all_no_exec.store(true, Ordering::Relaxed);
+        assert!(matches!(binaries.check(&fd, &good, own()), Err(PrivError::Code(Code::BadPath))), "a noexec mount");
+        binaries.all_no_exec.store(false, Ordering::Relaxed);
+        assert!(binaries.check(&fd, &good, own()).is_ok(), "the twin: no noexec");
     }
 }

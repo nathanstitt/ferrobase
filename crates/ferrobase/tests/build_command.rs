@@ -811,7 +811,8 @@ fn the_memory_limit_is_checked_by_sampling_the_resident_size() {
 
 /// The regression of the memory limit on Linux: the peak of the build is its own, not the peak of its parent. Before
 /// the fix the build read `ru_maxrss`, which Linux carries over the fork and the exec, so a build that a large router
-/// starts failed `memory_limit` at once. Here the parent touches more memory than the limit before the start.
+/// starts failed `memory_limit` at once. Here the parent touches more memory than the limit before the start: the test
+/// process holds the build's own peak plus 512 MiB (about 700 MB) while the second build runs.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_memory_limit_does_not_count_the_peak_of_the_parent() {

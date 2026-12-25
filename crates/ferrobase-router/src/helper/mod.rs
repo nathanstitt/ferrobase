@@ -703,7 +703,7 @@ async fn serve_connection(mut stream: UnixStream, helper: Arc<Helper>, _place: O
                     }
                 }
             },
-            Request::Spawn { session, form } => match spawn(&helper, session, &form) {
+            Request::Spawn { session, form } => match spawn(&helper, session, &form).await {
                 Ok((child, started)) => {
                     run_child(stream, &helper, child, started).await;
                     return;
@@ -882,9 +882,9 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
 }
 
 /// A `Spawn`: the session, its limits, then the start.
-fn spawn(helper: &Helper, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
+async fn spawn(helper: &Helper, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
     admit(helper, session, true).map_err(PrivError::Code)?;
-    let (child, started) = helper.engine.spawn(session, form)?;
+    let (child, started) = helper.engine.spawn(session, form).await?;
     tracing::info!(op = "spawn", kind = form.kind(), name = %form.name(), slot = ?form.slot(), child, pid = started.pid, "the helper started a child");
     Ok((child, started))
 }

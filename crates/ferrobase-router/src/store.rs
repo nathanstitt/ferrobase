@@ -1238,6 +1238,35 @@ impl Store {
         .await
     }
 
+    /// The last operation of the kind `kind` of the org `org` (an org id), or `None`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn last_operation(&self, org: &str, kind: &str) -> Result<Option<OperationRow>, StoreError> {
+        let (org, kind) = (org.to_owned(), kind.to_owned());
+        self.read(move |conn| {
+            let row = conn
+                .prepare_cached(
+                    "SELECT id, org, kind, state, started_at, ended_at, detail FROM operations WHERE org = ?1 AND kind = ?2 ORDER BY id DESC LIMIT 1",
+                )?
+                .query_row(params![org, kind], |row| {
+                    Ok(OperationRow {
+                        id: row.get(0)?,
+                        org: row.get(1)?,
+                        kind: row.get(2)?,
+                        state: row.get(3)?,
+                        started_at: row.get(4)?,
+                        ended_at: row.get(5)?,
+                        detail: row.get(6)?,
+                    })
+                })
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
     /// Each operation with no end, in the order of their start: the router restores each at its start (ruling 20).
     ///
     /// # Errors

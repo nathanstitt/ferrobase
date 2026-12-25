@@ -86,9 +86,12 @@ pub fn check_memory(need: u64, free: Option<u64>) -> Result<(), String> {
 /// The highest resident set size that this process has had since its exec, in bytes, from the operating system.
 /// On Linux it is `VmHWM` of `/proc/self/status`, not `ru_maxrss`: Linux keeps the peak of the parent across the fork
 /// and the exec in `ru_maxrss`, so the child of a large router (or of a large test process) looked like a large build
-/// and failed `--max-memory` at once. Elsewhere it is `getrusage` (`ru_maxrss`: bytes on macOS, KiB on the other
-/// systems). `None` where the platform gives no such value (not Unix) or the read fails; the caller then reports no
-/// number.
+/// and failed `--max-memory` at once. `VmHWM` can count too low for memory that an allocator gave back with
+/// `madvise(MADV_DONTNEED)` or `MADV_FREE` between two samples: the kernel does not raise the high-water mark for
+/// it. The cgroup memory limit is the real bound of a build, so that gap is accepted. Elsewhere it is `getrusage`
+/// (`ru_maxrss`: bytes on macOS, KiB on the other systems). `None` where the platform gives no such value (not Unix)
+/// or the read fails (a Linux sandbox with no `/proc`); the caller then reports no number, and a build with
+/// `--max-memory` refuses to run (`memory_limit_unsupported`) and never runs with no check.
 #[must_use]
 pub fn peak_resident_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]

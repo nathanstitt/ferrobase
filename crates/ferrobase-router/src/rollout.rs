@@ -4,7 +4,9 @@
 //! shard of the key with the new binary, a closed org gets the pre-open copy and the new binary
 //! ([`Lifecycle::upgrade_org`]). `orgs.binary` of an org changes only when its step is done. The first org whose step
 //! did not pass halts the rollout, with its slug in the detail; an org of the same batch ends its step first, so no org
-//! stays `Moving`. At most one rollout is active or halted (the index `rollouts_open` of the store).
+//! stays `Moving`. An org that has the binary already passes with no step, and an org that is archived or purged fails
+//! with no step and does not halt the rollout. At most one rollout is active or halted (the index `rollouts_open` of
+//! the store), and one run of it goes at a time.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -18,7 +20,7 @@ use crate::{
     lifecycle::{Lifecycle, MoveError, MoveOutcome, UpgradeStep},
     privileged::Privileged,
     settings::RouterSettings,
-    store::{OrgStatus, RolloutOrgRow, RolloutOrgState, RolloutRow, RolloutState, Store, StoreError},
+    store::{OrgRow, OrgStatus, RolloutOrgRow, RolloutOrgState, RolloutRow, RolloutState, Store, StoreError},
 };
 
 /// The default of `--parallel` (ruling 30); never above `router.moves.concurrency`.
@@ -83,6 +85,12 @@ pub struct Rollouts {
     privileged: Arc<Privileged>,
     settings: Arc<RouterSettings>,
     timer: Arc<dyn Timer>,
+    /// Held by the run of [`Rollouts::run_until_idle`] (I-1): a second run (a resume, a new start) waits for it, and
+    /// then reads the state of the rollout again.
+    run: Arc<tokio::sync::Mutex<()>>,
+    /// The count of the runs that waited for the run before them (a test seam).
+    #[cfg(feature = "test-support")]
+    waits: Arc<tokio::sync::watch::Sender<usize>>,
 }
 
 impl std::fmt::Debug for Rollouts {
@@ -112,7 +120,23 @@ impl Rollouts {
         settings: Arc<RouterSettings>,
         timer: Arc<dyn Timer>,
     ) -> Rollouts {
-        Rollouts { store, lifecycle, privileged, settings, timer }
+        Rollouts {
+            store,
+            lifecycle,
+            privileged,
+            settings,
+            timer,
+            run: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(feature = "test-support")]
+            waits: Arc::new(tokio::sync::watch::channel(0).0),
+        }
+    }
+
+    /// The count of the runs that waited for the run before them (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn run_waits(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.waits.subscribe()
     }
 
     /// `router upgrade start` (ruling 30): the `active` rollout and one `pending` row for each org. The caller then runs
@@ -121,6 +145,7 @@ impl Rollouts {
     /// # Errors
     ///
     /// `invalid_binary`; `invalid_parallel` (0, or above `router.moves.concurrency`); `empty_orgs`; `unknown_org`;
+    /// `org_not_active` for an org of the list that is not `active`;
     /// `unknown_binary` when the root helper does not list the binary (ruling 32); `rollout_active`; a failure of the
     /// store or of the helper. A refusal writes no row.
     pub async fn start(&self, start: RolloutStart) -> Result<i64, RolloutError> {
@@ -149,7 +174,8 @@ impl Rollouts {
         Ok(id)
     }
 
-    /// The ids of the orgs of a start: the orgs of `slugs`, or each `active` org whose binary is not `binary`.
+    /// The ids of the orgs of a start: the orgs of `slugs`, each `active` (M-10: else `org_not_active`), or each
+    /// `active` org whose binary is not `binary`. An org of `slugs` that has `binary` already passes with no step.
     async fn org_ids(&self, slugs: Option<&[String]>, binary: &BinaryHash) -> Result<Vec<String>, RolloutError> {
         let Some(slugs) = slugs else {
             let orgs = self.store.orgs().await.map_err(|error| store_error(&error))?;
@@ -162,8 +188,11 @@ impl Rollouts {
         let mut ids = BTreeSet::new();
         for slug in slugs {
             match self.store.org_by_slug(slug).await {
-                Ok(Some(org)) => {
+                Ok(Some(org)) if org.status == OrgStatus::Active && !org.purged => {
                     ids.insert(org.id);
+                }
+                Ok(Some(org)) => {
+                    return Err(RolloutError::new("org_not_active", 409, format!("the org {slug} is {}, not active", org.status.as_str())));
                 }
                 Ok(None) => return Err(RolloutError::new("unknown_org", 404, format!("no org has the slug {slug}"))),
                 Err(error) => return Err(store_error(&error)),
@@ -174,8 +203,18 @@ impl Rollouts {
 
     /// The task of the active rollout: takes its pending orgs, at most `parallel` at one time, until none is pending
     /// (the rollout is then `done`) or the rollout is not active (halted). A failure of the store has one `error` line
-    /// and ends the run; a resume runs it again.
+    /// and ends the run; a resume runs it again. One run goes at a time (I-1): a run that starts while another one
+    /// goes waits for it, and then reads the state again (a resume during a run is not lost: the run reads the state
+    /// after each batch).
     pub async fn run_until_idle(&self) {
+        let _run = match self.run.try_lock() {
+            Ok(run) => run,
+            Err(_) => {
+                #[cfg(feature = "test-support")]
+                self.waits.send_modify(|count| *count += 1);
+                self.run.lock().await
+            }
+        };
         loop {
             let rollout = match self.store.open_rollout().await {
                 Ok(Some(rollout)) if rollout.state == RolloutState::Active => rollout,
@@ -193,20 +232,38 @@ impl Rollouts {
 
     /// One batch of the rollout `rollout`; false when the run ends (the rollout is done or halted, or the store failed).
     async fn run_batch(&self, rollout: &RolloutRow) -> bool {
-        let (rows, slugs) = match self.rows_and_slugs(rollout.id).await {
+        let (rows, orgs) = match self.rows_and_orgs(rollout.id).await {
             Ok(found) => found,
             Err(error) => {
                 tracing::error!(rollout = rollout.id, error = %error, "the store cannot read the orgs of the rollout; it waits for a resume");
                 return false;
             }
         };
-        let mut pending: Vec<(String, String)> = rows
-            .iter()
-            .filter(|row| row.state == RolloutOrgState::Pending)
-            .map(|row| (slugs.get(&row.org).cloned().unwrap_or_default(), row.org.clone()))
-            .collect();
+        let mut pending: Vec<(String, String)> = Vec::new();
+        for row in rows.iter().filter(|row| row.state == RolloutOrgState::Pending) {
+            // M-11: an org that is gone gets no step; M-10: nor does an org that has the binary already.
+            let skip = match orgs.get(&row.org) {
+                None => Some((RolloutOrgState::Failed, "the org is gone")),
+                Some(org) if org.purged || matches!(org.status, OrgStatus::Archived | OrgStatus::Purging) => {
+                    Some((RolloutOrgState::Failed, "the org is gone (archived or purged)"))
+                }
+                Some(org) if org.binary.as_deref() == Some(rollout.binary.as_str()) => {
+                    Some((RolloutOrgState::Passed, "the org has the binary already"))
+                }
+                Some(org) => {
+                    pending.push((org.slug.clone(), org.id.clone()));
+                    None
+                }
+            };
+            if let Some((state, detail)) = skip {
+                tracing::info!(rollout = rollout.id, org = %row.org, state = state.as_str(), detail, "an org of the rollout gets no step");
+                if !self.set_org(rollout.id, &row.org, state, Some(detail)).await {
+                    return false;
+                }
+            }
+        }
         if pending.is_empty() {
-            self.set_state(rollout.id, RolloutState::Done, Some("each org passed")).await;
+            self.set_state(rollout.id, RolloutState::Done, Some("each org ended its step")).await;
             tracing::info!(rollout = rollout.id, "the rollout is done");
             return false;
         }
@@ -214,9 +271,12 @@ impl Rollouts {
         let batch: Vec<(String, String)> = pending.into_iter().take(usize::try_from(rollout.parallel).unwrap_or(1)).collect();
         let to = BinaryHash::parse(&rollout.binary);
         let mut steps = Vec::new();
+        let mut stopped = false;
         for (slug, org) in batch {
             if !self.set_org(rollout.id, &org, RolloutOrgState::Running, None).await {
-                return false;
+                // I-1: the steps that started already end, and their states are written, before the run ends.
+                stopped = true;
+                break;
             }
             let (lifecycle, owned, to, id) = (self.lifecycle.clone(), slug.clone(), to.clone(), rollout.id);
             let task = ferrobase_spawn::spawn(async move { lifecycle.upgrade_org(&owned, to, Some(id)).await });
@@ -237,14 +297,14 @@ impl Rollouts {
             self.set_state(rollout.id, RolloutState::Halted, Some(&detail)).await;
             return false;
         }
-        true
+        !stopped
     }
 
-    /// The org rows of the rollout `id`, and the slug of each org id.
-    async fn rows_and_slugs(&self, id: i64) -> Result<(Vec<RolloutOrgRow>, BTreeMap<String, String>), StoreError> {
+    /// The org rows of the rollout `id`, and the row of each org, by id.
+    async fn rows_and_orgs(&self, id: i64) -> Result<(Vec<RolloutOrgRow>, BTreeMap<String, OrgRow>), StoreError> {
         let rows = self.store.rollout_orgs(id).await?;
-        let slugs = self.store.orgs().await?.into_iter().map(|org| (org.id, org.slug)).collect();
-        Ok((rows, slugs))
+        let orgs = self.store.orgs().await?.into_iter().map(|org| (org.id.clone(), org)).collect();
+        Ok((rows, orgs))
     }
 
     /// Sets the state of the org `org` of the rollout `id`; false when the rollout is done or the store failed (one
@@ -315,12 +375,12 @@ impl Rollouts {
             None => self.store.rollouts().await.map_err(|error| store_error(&error))?.into_iter().max_by_key(|rollout| rollout.id),
         };
         let Some(rollout) = rollout else { return Ok(json!({ "rollout": null })) };
-        let (rows, slugs) = self.rows_and_slugs(rollout.id).await.map_err(|error| store_error(&error))?;
+        let (rows, orgs) = self.rows_and_orgs(rollout.id).await.map_err(|error| store_error(&error))?;
         let orgs: Vec<Value> = rows
             .iter()
             .map(|row| {
                 json!({
-                    "slug": slugs.get(&row.org),
+                    "slug": orgs.get(&row.org).map(|org| org.slug.as_str()),
                     "state": row.state.as_str(),
                     "fromBinary": row.from_binary,
                     "detail": row.detail,
