@@ -526,9 +526,9 @@ fn answer_model(data: Vec<u8>) -> Result<String, Cause> {
 /// True when `text` is the JSON text of one value. The check makes no tree (`IgnoredAny`) and runs with no recursion
 /// limit, so the caller bounds the depth first (`depth_within`).
 fn is_one_json_value(text: &str) -> bool {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    deserializer.disable_recursion_limit();
-    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut deserializer).is_ok() && deserializer.end().is_ok()
+    let mut probe = serde_json::Deserializer::from_str(text);
+    probe.disable_recursion_limit();
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut probe).is_ok() && probe.end().is_ok()
 }
 
 /// The value of the checked model text `text`. The depth of the text is bounded (`answer_model`), so the parse runs

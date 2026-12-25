@@ -109,6 +109,17 @@ expect_fail use_json_as "$s" 'use axum::Json as J;\nasync fn a(J(body): J<T>) {}
 expect_fail use_json_as_in_a_block "$s" 'use axum::{\n    Json as J,\n    Router,\n};\n' 2
 expect_fail with_rejection "$s" 'async fn a(WithRejection(Json(b), _): WithRejection<Json<T>, E>) {}\n' 1
 expect_fail json_in_a_tuple "$s" 'async fn a((State(s), Json(b)): (State<S>, Json<T>)) {}\n' 1
+expect_fail jwt_decode_value "$s" 'fn a(t: &str) {\n    let d = jsonwebtoken::decode::<Value>(t, &key, &v)?;\n}\n' 2
+expect_fail jwt_decode_claims "$s" 'fn a(t: &str) {\n    let d = jsonwebtoken :: decode :: <Claims>(t, &key, &v)?;\n}\n' 2
+expect_fail jwt_decode_inferred "$s" 'fn a(t: &str) {\n    let d: TokenData<Value> = jsonwebtoken::decode(t, &key, &v)?;\n}\n' 2
+expect_fail jwt_insecure_decode "$s" 'fn a(t: &str) {\n    let d = jsonwebtoken::insecure_decode::<Value>(t)?;\n}\n' 2
+expect_fail jwt_use_decode "$s" 'use jsonwebtoken::{DecodingKey, decode};\n' 1
+expect_fail jwt_use_block "$s" 'use jsonwebtoken::{\n    DecodingKey,\n    decode,\n};\n' 3
+expect_fail jwt_use_glob "$s" 'use jsonwebtoken::*;\n' 1
+expect_fail jwt_crate_alias "$s" 'use jsonwebtoken as jwt;\n' 1
+expect_fail reqwest_json_await "$s" 'async fn a(r: Response) {\n    let v: Value = r.json().await?;\n}\n' 2
+expect_fail reqwest_json_turbofish "$s" 'async fn a(r: Response) {\n    let v = r.json::<Value>().await?;\n}\n' 2
+expect_fail reqwest_json_turbofish_alone "$s" 'fn a(r: Response) {\n    let f = r\n        .json ::<T>();\n}\n' 3
 expect_error a_file_that_cannot_be_read "$s" 'fn a() {}\n' "$s"
 expect_error a_directory_that_cannot_be_read crates/x/src/sub/a.rs 'fn a(t: &str) {\n    serde_json::from_str::<T>(t);\n}\n' crates/x/src/sub
 
@@ -132,6 +143,10 @@ expect_pass the_boundary crates/ferrobase-json/src/lib.rs 'pub fn from_str(t: &s
 expect_pass fbtest crates/ferrobase-pkg-fbtest/src/lib.rs 'fn a(t: &str) {\n    let v: Value = serde_json::from_str(t).unwrap();\n}\n'
 expect_pass test_support_file crates/x/src/test_support.rs 'fn a(t: &str) {\n    let v: Value = serde_json::from_str(t).unwrap();\n}\n'
 expect_pass excluded_file crates/ferrobase-push/src/test_server.rs 'fn a(b: &[u8]) {\n    let v: Value = serde_json::from_slice(b).unwrap();\n}\n'
+expect_pass jwt_ignored_any "$s" 'fn a(t: &str) {\n    jsonwebtoken::decode::<serde::de::IgnoredAny>(t, &key, &v)?;\n    jsonwebtoken::decode::<IgnoredAny>(t, &key, &v)?;\n    let h = jsonwebtoken::decode_header(t)?;\n}\n'
+expect_pass jwt_use_other "$s" 'use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode_header, jwk::JwkSet};\n'
+expect_pass json_builders "$s" 'fn a(c: Client, b: &T) {\n    let l = tracing_subscriber::fmt::layer()\n        .json()\n        .with_current_span(true);\n    let s = tracing_subscriber::fmt().json().finish();\n    c.post(u).json(b).send();\n}\n'
+expect_pass a_split_service_entry crates/ferrobase-convert/src/service.rs 'fn a(text: &str) {\n    let mut probe = serde_json::Deserializer::from_str(text);\n    let mut deserializer = serde_json::Deserializer::from_str(text);\n}\n'
 expect_pass an_allowed_line crates/ferrobase-data/src/kv.rs 'fn a() {\n        if value.len() > MAX_KV_VALUE_BYTES || serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {\n    }\n}\n'
 
 count=$((count + 1))

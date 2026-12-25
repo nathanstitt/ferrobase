@@ -16,7 +16,15 @@
 #   `serde_json::Value`, or `Value` or its `as` name in a file with a `use serde_json::` that names it;
 # - axum's `Json` as an extractor: `Json<` (also `axum::Json<`, `extract::Json<`) before any `->` of the line, so in a
 #   parameter and not in an answer type; `Json::from_request`, `Json::from_bytes`, `JsonRejection`, or `Json as` in a
-#   `use`. `Json(value)` as an answer is not an extractor.
+#   `use`. `Json(value)` as an answer is not an extractor;
+# - a parse of a third-party crate that runs serde_json inside it: `jsonwebtoken::decode` with any type other than
+#   `IgnoredAny` (also with no turbofish, where the type is inferred), `jsonwebtoken::insecure_decode`, a
+#   `use jsonwebtoken::` that names `decode`, `insecure_decode` or `*`, `jsonwebtoken as`; reqwest's `.json::<` and
+#   `.json().await`. A builder call `.json()` with no `.await` on its line (tracing) and `.json(&body)` are not reads.
+#
+# What the check does not see: `T::deserialize(value)` with a serde_json `Value` as the deserializer (the Value was
+# made by a parse that the check does see, or by code); a reqwest `.json()` whose `.await` is on the next line; a parse
+# of any other third-party crate that runs serde_json inside it.
 #
 # A test-only item: a line `#[cfg(test)]` or `#[cfg(feature = "test-support")]` (the shipped build has no
 # `test-support`), then after more attribute lines the line of an item (`mod`, `fn`, `impl`, `struct`, `enum`, `union`,
@@ -53,7 +61,8 @@ crates/ferrobase-sync/src/protocol.rs|let _ = serde::de::DeserializeSeed::deseri
 crates/ferrobase-js/src/convert.rs|let mut deserializer = serde_json::Deserializer::from_str(text);|custom visitor, no Value
 crates/ferrobase-data/src/kv.rs|if value.len() > MAX_KV_VALUE_BYTES || serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {|custom visitor, no Value
 crates/ferrobase-build/src/output.rs|let mut deserializer = serde_json::Deserializer::from_str(text);|custom visitor, no Value
-crates/ferrobase-convert/src/service.rs|let mut deserializer = serde_json::Deserializer::from_str(text);|custom visitor, no Value (is_one_json_value); own Deserializer after check_text (parse_value)
+crates/ferrobase-convert/src/service.rs|let mut probe = serde_json::Deserializer::from_str(text);|custom visitor, no Value (is_one_json_value)
+crates/ferrobase-convert/src/service.rs|let mut deserializer = serde_json::Deserializer::from_str(text);|own Deserializer after check_text (parse_value)
 crates/ferrobase-convert/src/worker.rs|let mut deserializer = serde_json::Deserializer::from_slice(model);|own Deserializer after check_text
 crates/ferrobase-packages/src/manifest.rs|let mut deserializer = serde_json::Deserializer::from_str(json);|own Deserializer after check_text
 crates/ferrobase-auth/src/json.rs|serde_json::from_slice::<Unique>(bytes).map(|Unique(value)| value)|own Deserializer after check_text
@@ -107,6 +116,13 @@ BEGIN {
     sj_value = sj "(value" sp "::" sp ")?Value"
     json_type = "(^|[^[:alnum:]_:])(axum" sp "::" sp ")?(extract" sp "::" sp ")?Json" sp "<"
     json_call = word_start "Json" sp "(::" sp "<.*>" sp ")?::" sp "from_(request|bytes)|JsonRejection"
+    jwt = "(::)?jsonwebtoken" sp "::" sp
+    jwt_decode = jwt "(decode|insecure_decode)" word_end
+    jwt_ignored = jwt "decode" sp "::" sp "<" sp "(serde" sp "::" sp "de" sp "::" sp ")?IgnoredAny" sp ">"
+    jwt_use_start = word_start "use[[:space:]]+(::)?jsonwebtoken" sp "::"
+    jwt_use_bad = word_start "(decode|insecure_decode)" word_end "|\\*"
+    jwt_alias = word_start "jsonwebtoken[[:space:]]+as[[:space:]]"
+    json_read = "\\." sp "json" sp "(::" sp "<|\\(" sp "\\)" sp "\\." sp "await" word_end ")"
     test_only = "^[[:space:]]*#\\[cfg\\((test|feature[[:space:]]*=[[:space:]]*\"test-support\")\\)\\]"
     attribute = "^[[:space:]]*#\\[[^]]*\\][[:space:]]*"
     item_start = "^[[:space:]]*(pub(\\([^)]*\\))?[[:space:]]+)?((const|async|unsafe|extern([[:space:]]+\"[^\"]*\")?)[[:space:]]+)*(mod|fn|impl|struct|enum|union|use|const|static|type|trait|macro_rules!|extern[[:space:]]+crate)" word_end
@@ -198,6 +214,7 @@ NR == FNR {
 FNR == 1 {
     in_use = 0
     in_any_use = 0
+    in_jwt_use = 0
     skip = 0
     pending = 0
     has_names = names != ""
@@ -231,8 +248,15 @@ $0 ~ test_only {
     if ($0 ~ use_start) { in_use = 1 }
     if (in_use && $0 ~ use_bad) { bad = 1 }
     if (in_any_use && $0 ~ json_alias) { bad = 1 }
-    if (index($0, ";")) { in_use = 0; in_any_use = 0 }
+    if ($0 ~ jwt_use_start) { in_jwt_use = 1 }
+    if (in_jwt_use && $0 ~ jwt_use_bad) { bad = 1 }
+    if (index($0, ";")) { in_use = 0; in_any_use = 0; in_jwt_use = 0 }
     if ($0 ~ parse_fn || $0 ~ own_de || $0 ~ crate_alias || $0 ~ json_call) { bad = 1 }
+    if ($0 ~ jwt_alias || $0 ~ json_read) { bad = 1 }
+    # A decode into `IgnoredAny` builds no Value; each other decode of the line is a read.
+    decodes = $0
+    gsub(jwt_ignored, "", decodes)
+    if (decodes ~ jwt_decode) { bad = 1 }
     if ($0 ~ sj_parse_value || $0 ~ sj_ascribed_value || $0 ~ sj_from_str_value) { bad = 1 }
     if (has_names && ($0 ~ parse_value || $0 ~ ascribed_value || $0 ~ from_str_value)) { bad = 1 }
     head = $0
