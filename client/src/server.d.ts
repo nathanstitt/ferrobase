@@ -197,9 +197,32 @@ declare module 'ferrobase:server' {
     export interface WriteOptions {
         readonly key?: string
     }
+    /**
+     * The options of `create` and `update`. With `record: false` the write reads and gives no record (the promise
+     * resolves to `undefined`), so a write beside a large row does not hold that row in the call. This `record` is a
+     * flag; the `record` of a create op of `batch` is the row. `delete` and `batch` give no record and refuse it, and
+     * an unknown key is a `TypeError`.
+     *
+     * Outside a transaction, a write whose record does not fit in the memory of the call is still committed: it throws
+     * a [`FerrobaseError`] `written_not_sent` whose `seq` is the sequence of the commit. Read the row again, or write
+     * with `record: false`. A job run again gets the same error. Inside a transaction or a hook, running out of memory
+     * ends the call and the transaction rolls back.
+     */
+    export interface CreateOptions extends WriteOptions {
+        readonly record?: boolean
+    }
+    /** The options of `update`: as [`CreateOptions`]. */
+    export interface UpdateOptions extends WriteOptions {
+        readonly record?: boolean
+    }
     export interface UserDb extends ReadDb, AggregateDb {
-        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions): Promise<Rec<A>>
-        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions): Promise<Rec<A>>
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options: WriteOptions & { readonly record: false }): Promise<void>
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions & { readonly record?: true }): Promise<Rec<A>>
+        // A `record` known only at run time: the record or `undefined`.
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: CreateOptions): Promise<Rec<A> | undefined>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options: WriteOptions & { readonly record: false }): Promise<void>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions & { readonly record?: true }): Promise<Rec<A>>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: UpdateOptions): Promise<Rec<A> | undefined>
         delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
         batch(operations: readonly BatchOperation[], options?: WriteOptions): Promise<void>
     }
@@ -492,7 +515,8 @@ declare module 'ferrobase:server' {
     /**
      * A `before` hook of a `create`: it changes `record` in place. `authority` is that of the op: a write of the hook's
      * own `db` is `full`, and its hooks keep the caller as `user`. `origin` is that of the write of the op: the hooks of a
-     * write of the hook's own `db` see `hook`.
+     * write of the hook's own `db` see `hook`. A `json` field of each hook row is parsed at its first read, and one
+     * that no hook changes keeps its stored text (README "The rows of a hook").
      */
     export interface BeforeCreateContext<A extends Address> {
         readonly record: Rec<A>
@@ -1688,6 +1712,18 @@ declare module 'ferrobase:server' {
         removeSelf(options?: { readonly options?: Readonly<Record<string, unknown>>; readonly dryRun?: boolean }): Promise<DeleteAnswer>
     }
 
+    /**
+     * The error of a primitive. `seq` is only on `written_not_sent`: the sequence of the commit of a write whose record
+     * was not sent to the call.
+     */
+    export interface FerrobaseError extends Error {
+        readonly name: 'FerrobaseError'
+        readonly code: string
+        readonly field?: string
+        readonly reason?: string
+        readonly seq?: number
+    }
+
     /** The error that rejects a write: `throw reject('last_owner', 'A project needs one owner', { field: 'role' })`. */
     export function reject(code: string, message: string, options?: { readonly field?: string }): Error & {
         readonly code: 'rejected'
@@ -1712,6 +1748,14 @@ declare module 'ferrobase:server' {
      * then the ids are random (spec section 11.4).
      */
     export function newId(): string
+
+    /**
+     * The size in bytes (UTF-8) of the JSON of `record[field]`, for a row that a hook got or any other object. A `json`
+     * field of a hook row that no code read or set is measured by its stored text, with no parse; each other value by
+     * `JSON.stringify`. A field that the record does not have is 0. Throws a `TypeError` for a `record` that is not an
+     * object or a `field` that is not a string.
+     */
+    export function jsonBytes(record: object, field: string): number
 
     /**
      * The identity of the build that holds this code: the same values as `build` of `ferrobase:packages` (README "What

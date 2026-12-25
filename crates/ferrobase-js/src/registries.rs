@@ -574,7 +574,7 @@ fn read_result(text: &str, decl: &RegistryDecl) -> Result<Value, ValueFault> {
         return Err(ValueFault::new("$", format!("is longer than {MAX_REGISTRY_RESULT_BYTES} bytes of JSON")));
     }
     let not_ours = || ValueFault::new("$", "is not a result of the module");
-    let wrapper: Value = serde_json::from_str(text).map_err(|_| not_ours())?;
+    let wrapper: Value = ferrobase_json::from_str(text).map_err(|_| not_ours())?;
     let Some(object) = wrapper.as_object().filter(|object| object.len() == 1) else {
         return Err(not_ours());
     };

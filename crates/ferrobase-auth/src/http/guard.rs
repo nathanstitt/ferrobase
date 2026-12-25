@@ -238,6 +238,9 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
         let bytes = Bytes::from_request(request, state).await.map_err(|_| too_large())?;
+        // The check runs here too (and again in `parse_unique`) so that its refusal gets its own message; the message
+        // names no key, as the error of the check names only a fixed token.
+        ferrobase_json::check_text(&bytes).map_err(|_| invalid_request("the body has a key that is reserved"))?;
         // A key given two times in one object is not valid JSON here (review 10, item 8).
         let value = crate::json::parse_unique(&bytes).map_err(|error| {
             let what = match error.classify() {
@@ -446,5 +449,22 @@ mod tests {
             assert_eq!(with(refused).unwrap_err().code, "unsupported_media_type", "{refused}");
         }
         assert!(content_type_is_json(&HeaderMap::new()).is_err());
+    }
+
+    /// The options of a delete body (R44) read through [`JsonBody`], or the code of its refusal.
+    async fn delete_options(body: &str) -> Result<serde_json::Value, (&'static str, String)> {
+        let request = Request::new(Body::from(body.to_owned()));
+        let read = JsonBody::<super::super::admin_routes::DeleteBody>::from_request(request, &()).await;
+        read.and_then(|JsonBody(body)| body.options()).map(serde_json::Value::Object).map_err(|error| (error.code, error.message))
+    }
+
+    /// A body whose `options` (a JSON value) is the `RawValue` token object is `invalid_request`: the read must not put
+    /// the JSON of its string in its place. A key that only looks like the token is kept as it is.
+    #[tokio::test]
+    async fn a_json_body_with_the_raw_value_token_key_is_invalid_request() {
+        let token = delete_options(r#"{"options":{"$serde_json::private::RawValue":"{\"a\":1}"}}"#).await;
+        assert_eq!(token, Err(("invalid_request", "the body has a key that is reserved".to_owned())), "the token key");
+        let similar = delete_options(r#"{"options":{"$serde_json::private::RawValue ":"{\"a\":1}"}}"#).await;
+        assert_eq!(similar, Ok(serde_json::json!({"$serde_json::private::RawValue ": "{\"a\":1}"})), "a similar key");
     }
 }

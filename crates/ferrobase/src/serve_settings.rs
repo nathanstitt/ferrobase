@@ -553,7 +553,7 @@ pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &
 pub(crate) fn package_json(app: &Path) -> anyhow::Result<serde_json::Value> {
     let package_path = app.join("package.json");
     match std::fs::read_to_string(&package_path) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display())),
+        Ok(text) => ferrobase_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
         Err(error) => Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
     }

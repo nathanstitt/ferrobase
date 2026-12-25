@@ -22,6 +22,8 @@ serde_json = { workspace = true, features = ["unbounded_depth"] }
 # The answers of the seed requests (`seed.rs`) derive `Serialize`.
 serde.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The one JSON parse boundary: JSON text that JS code makes from user data parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 # The cron schedule (`CronSpec`, `CronError`), exported again by this crate.
 ferrobase-config = { path = "../ferrobase-config" }
 # The spawn helpers that keep the log dispatch of the app in each task and thread (plan 9-1, ruling 16).
@@ -70,11 +72,18 @@ axum.workspace = true
 rusqlite.workspace = true
 # The capture of the log events of the tests, with their fields and their spans.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The counting global allocator of `tests/delete_memory.rs` (the bar of G134).
+peak_alloc = "=0.3.0"
 
 # All integration tests in one binary: each test binary links the whole dependency tree.
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# Its own binary: it holds a counting global allocator.
+[[test]]
+name = "delete_memory"
+path = "tests/delete_memory.rs"
 
 # The cost of a runtime for each call on a shared thread (spec 21, risk 10). It measures; no test asserts it. It uses
 # the test functions of a runtime thread, so it needs the feature `test-support`.

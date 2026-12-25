@@ -337,6 +337,10 @@ pub struct Options {
     pub row_limits: RowLimits,
     /// The time limits of the hooks of a session and the hook depth ([`HookLimits::default`]).
     pub hook_limits: HookLimits,
+    /// The most bytes of the old and new values of the row changes of one transaction
+    /// ([`DEFAULT_MAX_CHANGE_BYTES`], `writes.maxChangeBytes`): text and blob lengths, 8 for a number, 0 for null.
+    /// A transaction over it rolls back with `write_too_large`.
+    pub max_change_bytes: u64,
     /// The timer that measures the hook time of a transaction ([`SystemTimer`]); a test gives its own.
     pub hook_timer: Arc<dyn HookTimer>,
     /// A failure point for tests: it runs before each request of server code on the open transaction, on the
@@ -489,6 +493,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             hook_limits: HookLimits::default(),
+            max_change_bytes: DEFAULT_MAX_CHANGE_BYTES,
             hook_timer: Arc::new(SystemTimer),
             #[cfg(any(test, feature = "test-support"))]
             request_fault: None,
@@ -522,6 +527,9 @@ pub enum Durability {
 
 /// The default ceiling of the WAL file: 256 MiB.
 pub const DEFAULT_WAL_CEILING: u64 = 256 * 1024 * 1024;
+
+/// The default of [`Options::max_change_bytes`]: 256 MiB.
+pub const DEFAULT_MAX_CHANGE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What a trim removed, and the horizon after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1095,6 +1103,19 @@ pub enum WriteError {
     /// failed count. The write is refused (fail closed). Its code is `seat_check_failed`.
     #[error("the seat rule of the app could not be checked; the write is refused")]
     SeatCheckFailed,
+    /// The old and new values of the row changes of the transaction are over `writes.maxChangeBytes`
+    /// ([`Options::max_change_bytes`]); nothing of it is written. `bytes` is the count when the writer stopped, so the
+    /// whole write can be larger. Its code is `write_too_large`.
+    #[error(
+        "the old and new values of the rows that this transaction changes have {bytes} bytes, more than \
+         writes.maxChangeBytes ({cap}); nothing is written"
+    )]
+    TooLarge {
+        /// The counted bytes.
+        bytes: u64,
+        /// The cap.
+        cap: u64,
+    },
 }
 
 /// The text of [`WriteError::Offboard`].
@@ -1138,6 +1159,7 @@ impl WriteError {
             WriteError::AuditEvent(_) => crate::audit::AUDIT_EVENT,
             WriteError::SeatRefused { .. } => "seat_refused",
             WriteError::SeatCheckFailed => "seat_check_failed",
+            WriteError::TooLarge { .. } => "write_too_large",
         }
     }
 
@@ -1168,8 +1190,9 @@ impl WriteError {
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
     /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy`, `read_only`,
     /// `write_conflict` (the guards run again on the new state) and `unknown_actor` (the user can be enabled) and
-    /// `seat_check_failed` can pass on a retry, and `key_reused` and a
-    /// stored answer are not new refusals, so none of them is stored. `seat_refused` is the app's decision, as `rejected`
+    /// `seat_check_failed` can pass on a retry, as `write_too_large` can after the operator raises the cap, and
+    /// `key_reused` and a stored answer are not new refusals, so none of them is stored. `seat_refused` is the app's
+    /// decision, as `rejected`
     /// is: it is stored, and a hook's write that gets it can catch it. An offboard error is not a decision about a
     /// payload: a package can decide otherwise on a retry.
     pub(crate) fn is_decided(&self) -> bool {
@@ -1186,6 +1209,7 @@ impl WriteError {
                 | WriteError::Stored { .. }
                 | WriteError::Offboard { .. }
                 | WriteError::SeatCheckFailed
+                | WriteError::TooLarge { .. }
         )
     }
 }
@@ -1604,11 +1628,28 @@ pub(crate) fn update_changes<'a>(spec: &Collection, set: &'a Row, old: &Row, use
 
 /// Whether two normalized values are the same for a field write rule: `Value` equality (an integer sent
 /// for a real field is normalized to the same real), except that two `json` values compare by value
-/// (`same_json`), so that a row that a JavaScript client read and sends back unchanged is unchanged.
+/// (`same_json`), so that a row that a JavaScript client read and sends back unchanged is unchanged. A stored json value is
+/// parsed for the compare; `Value`'s `==` would compare its numbers by their text. A text that does not parse is the same
+/// as nothing.
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Json(a), Value::Json(b)) => same_json(a, b),
+        (Value::StoredJson(a), Value::StoredJson(b)) if a.text() == b.text() => true,
+        (Value::StoredJson(_) | Value::Json(_), Value::StoredJson(_) | Value::Json(_)) => {
+            json_of(a).zip(json_of(b)).is_some_and(|(a, b)| same_json(&a, &b))
+        }
         _ => a == b,
+    }
+}
+
+/// The JSON value of a `json` field's value, parsed when it is stored text.
+fn json_of(value: &Value) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
+    match value {
+        Value::Json(json) => Some(std::borrow::Cow::Borrowed(json)),
+        // A text that does not parse gives no value, so `same_value` is false: the field counts as changed and its write
+        // rule is checked. The error fails closed.
+        Value::StoredJson(stored) => stored.value().ok().map(std::borrow::Cow::Owned),
+        _ => None,
     }
 }
 
@@ -1715,6 +1756,8 @@ pub(crate) fn normalize_value(field_type: &FieldType, value: Value) -> Value {
     match (field_type, value) {
         (FieldType::Real, Value::Int(int)) => Value::Real(int as f64),
         (FieldType::Json, Value::Json(J::Null)) => Value::Null,
+        // Only raw SQL stores the text `null`; it is null, as its parsed value was. JSON white space may be around it.
+        (FieldType::Json, Value::StoredJson(stored)) if stored.text().trim_matches([' ', '\t', '\n', '\r']) == "null" => Value::Null,
         (FieldType::Json, Value::Bool(flag)) => Value::Json(J::Bool(flag)),
         (FieldType::Json, Value::Int(int)) => Value::Json(J::from(int)),
         (FieldType::Json, Value::Real(real)) => serde_json::Number::from_f64(real).map_or(Value::Real(real), |n| Value::Json(J::Number(n))),
@@ -2541,7 +2584,7 @@ pub(crate) fn apply(
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &row, None)?;
             let version = w.batch.deleted.version_after(w.conn, w.feed, &collection, &id)?;
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
-            layer.finish(insert_row(w.conn, &collection, spec, &row, w.batch.seq, version))?;
+            finish_record(w.feed, layer.finish(insert_row(w.conn, &collection, spec, &row, w.batch.seq, version)))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
         Op::Update { collection, id, set } => {
@@ -2586,7 +2629,7 @@ pub(crate) fn apply(
             }
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
-            layer.finish(update_row(w.conn, &collection, spec, &id, &old, &new, w.batch.seq))?;
+            finish_record(w.feed, layer.finish(update_row(w.conn, &collection, spec, &id, &old, &new, w.batch.seq)))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
         Op::Delete { collection, id } => {
@@ -2616,11 +2659,18 @@ pub(crate) fn apply(
             let start = w.feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
-            layer.finish(delete_row(w.conn, &collection, &id))?;
-            version_set_null_rows(w.conn, w.feed, start, w.batch.seq)?;
+            finish_record(w.feed, layer.finish(delete_row(w.conn, &collection, &id)))?;
+            finish_record(w.feed, version_set_null_rows(w.conn, w.feed, start, w.batch.seq))?;
             Ok(None)
         }
     }
+}
+
+/// The result of a record statement: `write_too_large` when its changes put the transaction over the cap, before the
+/// error of the statement itself.
+fn finish_record<T>(feed: &Feed<'_>, done: Result<T, WriteError>) -> Result<T, WriteError> {
+    feed.capture.check()?;
+    done
 }
 
 /// The version check of `Database::write_checked`: `old` is the stored row that the authority can see, so a row that is gone
@@ -3163,7 +3213,8 @@ fn write_batch(
     // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
     // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
     // writer is the only writer, so the key that this read finds is the key that `begin_batch` finds. A client key
-    // gives the number only (`begin_batch`).
+    // gives the number only (`begin_batch`). A write that asks for no record gets none, whatever the key stores
+    // (ruling R19): `records` is not in the hash of the key, so a run again can ask other than the first run.
     if let Some(keyed) = key.filter(|keyed| keyed.is_job())
         && let Some(stored) = lookup_key(conn, &keyed.user, &keyed.key)?
     {
@@ -3171,7 +3222,8 @@ fn write_batch(
         let seq = match replay(stored, &keyed.hash)? {
             Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq) => seq,
         };
-        return Ok((Applied::Replayed(seq), stored_answer_records(records.as_deref())?));
+        let records = if wanted { stored_answer_records(records.as_deref())? } else { Vec::new() };
+        return Ok((Applied::Replayed(seq), records));
     }
     let (tx, seq) = match begin_batch(conn, key)? {
         Begun::Open(tx, seq) => (tx, seq),
@@ -3198,15 +3250,21 @@ fn write_batch(
         let collection = match &op {
             Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection.clone(),
         };
-        let create = matches!(op, Op::Insert { .. });
+        // The id comes from the op, not from the stored record: with `records` false there is none (ruling R10). A hook
+        // cannot change the id of an insert (`changed_id`), so it is the id that the insert stores.
+        let create = match &op {
+            Op::Insert { row, .. } => Some(String::from(id_text(row))),
+            Op::Update { .. } | Op::Delete { .. } => None,
+        };
         match apply(&mut w, current, authority, &place, op, wanted_version) {
-            Ok(Some(record)) => {
-                if create {
-                    created.push((collection.to_string(), String::from(id_text(&record))));
+            Ok(record) => {
+                if let Some(id) = create {
+                    created.push((collection.to_string(), id));
                 }
-                records.push((collection, record));
+                if let Some(record) = record {
+                    records.push((collection, record));
+                }
             }
-            Ok(None) => {}
             Err(error) => {
                 failure = Some(error);
                 break;
@@ -3239,6 +3297,7 @@ fn write_batch(
         if let Some(gone) = transaction_gone(&tx) {
             return Err(gone);
         }
+        feed.capture.check()?;
     }
     // An enqueue is a change too (plan 2, E10): a batch whose ops cancel out and whose hook enqueued commits its job.
     if !crate::jobs::commits(feed, &batch) {
@@ -3306,7 +3365,7 @@ pub(crate) struct StoredAnswer<'a> {
 fn stored_answer_records(text: Option<&str>) -> Result<Vec<Row>, WriteError> {
     text.map_or_else(
         || Ok(Vec::new()),
-        |text| serde_json::from_str(text).map_err(|e| write_storage(format!("the stored answer of a write key does not parse: {e}"))),
+        |text| ferrobase_json::from_str(text).map_err(|e| write_storage(format!("the stored answer of a write key does not parse: {e}"))),
     )
 }
 
@@ -3360,6 +3419,8 @@ pub(crate) fn finish_batch(
     audit_refused()?;
     // A named actor is read in this transaction: a disable that committed before it is seen.
     crate::audit::check_actor(&tx, audit.actor)?;
+    // Also here: a statement of the caller's own (the `also` of a system write) has no check of its own.
+    feed.capture.check()?;
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
     crate::files::refs::settle(&tx, feed, at)?;
     // Before the stamp: each audit row has the `_seq` of this commit, so the stamp leaves it, and it goes out with it.
@@ -3380,6 +3441,8 @@ pub(crate) fn finish_batch(
         )
         .map_err(write_storage)?;
     }
+    // Again: the audit writer and the stamp change rows too.
+    feed.capture.check()?;
     // The last step before the commit: from here the write is decided.
     claim_commit(claim)?;
     tx.commit().map_err(write_storage)?;
@@ -3611,6 +3674,8 @@ fn system_batch(
         return Err(error);
     }
     also(&tx)?;
+    // Before the commits below, which have no `finish_batch`.
+    feed.capture.check()?;
     let number = |seq: i64| u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")));
     // A seed put whose row keeps its values (`quiet_unchanged`) commits its mark only, as `ctx.put` does (the T5 ruling of
     // plan 4d). Its UPDATE touched no `_version` or `_seq`, so the row stays as it was.
@@ -3673,6 +3738,7 @@ fn offboard_batch(
         return Err(error);
     }
     also(&tx, &report)?;
+    feed.capture.check()?;
     if dry_run {
         // The drop rolls back each change of the write: rows, private tables and the jobs that it enqueued.
         drop(tx);
@@ -5245,6 +5311,7 @@ fn writer_loop(
         readers: _,
         row_limits: _,
         hook_limits,
+        max_change_bytes,
         hook_timer,
         request_fault,
         on_user_changes,
@@ -5266,6 +5333,7 @@ fn writer_loop(
             readers: _,
             row_limits: _,
             hook_limits,
+            max_change_bytes,
             hook_timer,
             on_user_changes,
             mut packages,
@@ -5300,7 +5368,7 @@ fn writer_loop(
     // migrations (the server's start) runs no second one at its first write, and a database that no one optimizes runs
     // its first one a day after the open.
     let mut last_optimize: i64 = clock.now_ms();
-    let capture = Capture::default();
+    let capture = Capture::capped(max_change_bytes);
     capture.install(&conn);
     let triggers = TriggerMap::default();
     // The values that the schema fixes (fact B7 of plan 4c): an operation replaces each of them, and `columns`, before
@@ -9936,6 +10004,7 @@ impl Database {
     /// there; the answer is then `server_error`, which the caller that has gone does not read. When the writer reaches
     /// it first, the write runs, and the caller's end waits for its answer (`WriteClaim`). A job whose call ended at its
     /// limit runs again later (spec section 8.9), so a write that committed after the end would be stored two times.
+    /// With `records` false the answer has no record (`db.batch`, and `{ record: false }`).
     /// `decided` is as for [`Database::write_checked`]: a write of a user whose guarded row changed is `write_conflict`.
     ///
     /// # Errors
@@ -9947,6 +10016,7 @@ impl Database {
         origin: Origin,
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
+        records: bool,
         (claim, decided): (Arc<WriteClaim>, crate::Decided),
     ) -> Result<Written, WriteError> {
         let authority = authority.clone();
@@ -9956,7 +10026,7 @@ impl Database {
             ops,
             key: None,
             session,
-            records: true,
+            records,
             claim: Some(claim),
             mark: None,
             decided: decided.generation,
@@ -10093,13 +10163,15 @@ impl Database {
     /// gives its stored answer, as a client key does, and runs no hook and no commit; the answer then has the record of
     /// each insert and update as it was at the commit, so that a run again of the job gets what the first run got. Else
     /// the write runs and its key, with its answer, is stored with its commit. A decided refusal is stored with the key.
-    /// An order number is checked by the authority and the ops of the write; an own key by the key only.
+    /// An order number is checked by the authority and the ops of the write; an own key by the key only. With `records`
+    /// false the key stores no record, and a stored key gives none.
     ///
     /// # Errors
     ///
     /// As [`Database::write_unless_gone`], `KeyReused` when the order number is stored with another write (the job run
     /// takes it as a divergence), and a stored refusal as [`WriteError::Stored`]. A `write_conflict` is not stored with
     /// the key.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `write_unless_gone` and the key of the job write")]
     pub fn write_job_unless_gone(
         &self,
         authority: &Authority,
@@ -10107,6 +10179,7 @@ impl Database {
         key: &JobWriteKey,
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
+        records: bool,
         (claim, decided): (Arc<WriteClaim>, crate::Decided),
     ) -> Result<Written, WriteError> {
         let keyed = Keyed::job_write(key, authority, &ops);
@@ -10117,7 +10190,7 @@ impl Database {
             ops,
             key: Some(keyed),
             session,
-            records: true,
+            records,
             claim: Some(claim),
             mark: None,
             decided: decided.generation,
@@ -10155,7 +10228,7 @@ impl Database {
                     .map_err(|error| QueryError::Storage(error.to_string()))?;
                 let Some(created) = row else { return Ok(false) };
                 let Some(created) = created else { continue };
-                let created: Vec<(String, String)> = serde_json::from_str(&created)
+                let created: Vec<(String, String)> = ferrobase_json::from_str(&created)
                     .map_err(|error| QueryError::Storage(format!("the stored creates of a job write key do not parse: {error}")))?;
                 if created.contains(&wanted) {
                     return Ok(true);

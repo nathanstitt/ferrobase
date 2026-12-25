@@ -188,7 +188,11 @@ fn done() -> Script {
 fn sets_total(total: i64) -> Script {
     script(move |_, tx, session, _| {
         let reply = tx.serve(
-            TxRequest::Write { authority: Authority::Full, ops: vec![set("entries", "e1", &[("total", Value::Int(total))])] },
+            TxRequest::Write {
+                records: true,
+                authority: Authority::Full,
+                ops: vec![set("entries", "e1", &[("total", Value::Int(total))])],
+            },
             session,
         );
         assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
@@ -262,7 +266,7 @@ fn committed(reply: TxReply) -> u64 {
 }
 
 fn full_write(ops: Vec<Op>) -> TxRequest {
-    TxRequest::Write { authority: Authority::Full, ops }
+    TxRequest::Write { records: true, authority: Authority::Full, ops }
 }
 
 /// The events of the request `request_id` whose field `event` is `name`.

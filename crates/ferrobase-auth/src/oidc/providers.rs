@@ -490,7 +490,7 @@ impl Auth {
                     }
                     // The secret of an Apple row is the team's key: it must sign (the variable of the environment wins).
                     if let Some(key) = env_value.as_ref().or(secret.as_ref()) {
-                        let fields: AppleFields = serde_json::from_str(apple).map_err(|error| kept.refuse(storage(error)))?;
+                        let fields: AppleFields = ferrobase_json::from_str(apple).map_err(|error| kept.refuse(storage(error)))?;
                         apple::client_secret(&fields.team_id, &fields.key_id, &client_id, key, now).map_err(|error| kept.refuse(error))?;
                     }
                 }
@@ -624,7 +624,7 @@ impl Auth {
             .db
             .auth_read(move |conn| conn.query_row("SELECT apple FROM _oauth_providers WHERE id = ?1", [key], |row| row.get(0)).optional())
             .map_err(storage)?;
-        text.flatten().map(|text| serde_json::from_str(&text).map_err(storage)).transpose()
+        text.flatten().map(|text| ferrobase_json::from_str(&text).map_err(storage)).transpose()
     }
 
     /// The client secret of the provider `id`: the variable of the environment, else the stored one.

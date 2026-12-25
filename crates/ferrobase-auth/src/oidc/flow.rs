@@ -266,7 +266,7 @@ pub(crate) fn s256(text: &str) -> String {
 fn kid_of(token: &str) -> Option<String> {
     let header = token.split('.').next()?;
     let bytes = BASE64URL_NOPAD.decode(header.as_bytes()).ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let value: Value = ferrobase_json::from_slice(&bytes).ok()?;
     value.get("kid")?.as_str().map(ToString::to_string)
 }
 
@@ -782,7 +782,7 @@ impl Auth {
                 // One use: the first try ends the flow, whatever it brings.
                 tx.execute("DELETE FROM _oauth_flows WHERE state_hash = ?1", [state_hash])?;
                 let identity: ProviderIdentity = result
-                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .and_then(|text| ferrobase_json::from_str(&text).ok())
                     .ok_or_else(|| kept.refuse(AuthError::storage("a flow with a code has no identity")))?;
                 if enabled_provider(tx, &provider)?.is_none() {
                     return Err(kept.refuse(invalid_code()));

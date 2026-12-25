@@ -163,21 +163,48 @@ pub(crate) enum Thrown {
     Message(String),
 }
 
+/// The cause of `error`, an error of rquickjs. rquickjs gives `Error::Unknown` when QuickJS gives no text for a JS
+/// string (a read into Rust: an argument of a native, a value that the engine reads). That read fails only when QuickJS
+/// cannot allocate the copy, and QuickJS has then thrown its out-of-memory error. So `Unknown` becomes `Exception`:
+/// each reader reads that pending error, and a native that returns it leaves it as the exception of the call. With no
+/// pending exception it becomes `Allocation`, which rquickjs throws as the out-of-memory error. Never the text
+/// "unknown error".
+pub(crate) fn with_cause(ctx: &Ctx<'_>, error: rquickjs::Error) -> rquickjs::Error {
+    match error {
+        rquickjs::Error::Unknown if ctx.has_exception() => rquickjs::Error::Exception,
+        rquickjs::Error::Unknown => rquickjs::Error::Allocation,
+        other => other,
+    }
+}
+
+/// A string argument of a native, read with [`with_cause`]: a copy that does not fit ends the call `out_of_memory`.
+/// A value that is not a string is a `TypeError` that names the types, as for `String`.
+pub(crate) struct Text(pub(crate) String);
+
+impl<'js> rquickjs::FromJs<'js> for Text {
+    fn from_js(ctx: &Ctx<'js>, value: rquickjs::Value<'js>) -> rquickjs::Result<Self> {
+        let text = <rquickjs::String<'js> as rquickjs::FromJs<'js>>::from_js(ctx, value)?;
+        text.to_string().map(Text).map_err(|error| with_cause(ctx, error))
+    }
+}
+
 impl Thrown {
     /// The thrown value of `error`: the message of an exception.
     pub(crate) fn of(ctx: &Ctx<'_>, error: rquickjs::Error) -> Thrown {
-        if !matches!(error, rquickjs::Error::Exception) {
-            return Thrown::Message(error.to_string());
+        match with_cause(ctx, error) {
+            rquickjs::Error::Exception => Thrown::read(ctx.catch(), false),
+            rquickjs::Error::Allocation => Thrown::OutOfMemory,
+            other => Thrown::Message(other.to_string()),
         }
-        Thrown::read(ctx.catch(), false)
     }
 
     /// As `of`, with the name and the stack of an exception, cut at `MAX_THROWN_BYTES`.
     pub(crate) fn with_stack(ctx: &Ctx<'_>, error: rquickjs::Error) -> Thrown {
-        if !matches!(error, rquickjs::Error::Exception) {
-            return Thrown::Message(cut(error.to_string(), MAX_THROWN_BYTES));
+        match with_cause(ctx, error) {
+            rquickjs::Error::Exception => Thrown::read(ctx.catch(), true),
+            rquickjs::Error::Allocation => Thrown::OutOfMemory,
+            other => Thrown::Message(cut(other.to_string(), MAX_THROWN_BYTES)),
         }
-        Thrown::read(ctx.catch(), true)
     }
 
     /// A thrown value: a rejection reason, or the exception of a failed job.
@@ -302,10 +329,17 @@ pub(crate) fn wtf8_lossy(bytes: &[u8]) -> String {
 
 /// The end of a call whose function failed with `error`, read inside the context: the thrown value of an exception.
 pub(crate) fn call_end_of_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> CallEnd {
-    if matches!(error, rquickjs::Error::Exception) {
-        return call_end_of(ctx.catch());
+    match with_cause(ctx, error) {
+        rquickjs::Error::Exception => call_end_of(ctx.catch()),
+        rquickjs::Error::Allocation => CallEnd::OutOfMemory,
+        other => CallEnd::Thrown {
+            code: None,
+            reason: None,
+            field: None,
+            message: cut(other.to_string(), MAX_THROWN_BYTES),
+            stack: String::new(),
+        },
     }
-    CallEnd::Thrown { code: None, reason: None, field: None, message: cut(error.to_string(), MAX_THROWN_BYTES), stack: String::new() }
 }
 
 fn thrown_text(thrown: rquickjs::Value<'_>) -> String {
@@ -321,8 +355,10 @@ fn thrown_text(thrown: rquickjs::Value<'_>) -> String {
 
 /// The message of a thrown JS value, or the Rust-side error text when nothing was thrown.
 pub(crate) fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
-    if !matches!(error, rquickjs::Error::Exception) {
-        return error.to_string();
+    match with_cause(ctx, error) {
+        rquickjs::Error::Exception => {}
+        rquickjs::Error::Allocation => return "out of memory".into(),
+        other => return other.to_string(),
     }
     let thrown = ctx.catch();
     if let Some(message) = thrown.as_exception().and_then(|exception| property_text(exception, "message")) {

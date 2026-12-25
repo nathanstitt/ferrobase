@@ -224,7 +224,7 @@ impl Server {
 /// The status, the headers and the whole body of a `Head` answer.
 fn head(server: &Server, answer: RouteResponse) -> (u16, Vec<(String, String)>, Vec<u8>) {
     match answer {
-        RouteResponse::Head { status, headers, body } => {
+        RouteResponse::Head { status, headers, body, .. } => {
             let bytes = server.runtime.block_on(read_all(body)).expect("the body of the answer is whole");
             (status, headers, bytes)
         }
@@ -1902,4 +1902,92 @@ fn the_pool_drops_the_forwarded_chain_too() {
     ];
     let answer = server.route_request(client_request(&server, "/headers", None, &headers));
     assert_eq!(json_of(&server, answer, 200), json!(["x-test"]));
+}
+
+/// G121-(3), owner decision D5: the error answer of a route call that committed has the seq of its last commit, the
+/// same rule as the RPC error body. A route that throws before any write has none; a `rejected` after a write keeps its
+/// status 400 and has the seq.
+#[test]
+fn a_route_that_fails_after_a_commit_answers_its_seq() {
+    let server = server(&format!(
+        "routes.post('/written/:how', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    if (ctx.params.how === 'rejected') throw reject('bad_title', 'the title is bad')
+    throw new Error('x')
+}})
+routes.post('/early', async () => {{ throw new Error('x') }})",
+        bob = bob_id()
+    ));
+    let seq_of = |answer: RouteResponse| match answer {
+        RouteResponse::Error { status, code, seq, .. } => (status, code, seq),
+        RouteResponse::Head { status, .. } => panic!("a head answer: {status}"),
+    };
+    let thrown = seq_of(server.route("POST", "/written/thrown", Some(alice())));
+    assert_eq!(thrown, (500, "server_error".to_string(), Some(server.db.seq().unwrap())), "the seq of the create");
+    assert_eq!(seq_of(server.route("POST", "/early", Some(alice()))), (500, "server_error".to_string(), None));
+    let rejected = seq_of(server.route("POST", "/written/rejected", Some(alice())));
+    assert_eq!(rejected, (400, "rejected".to_string(), Some(server.db.seq().unwrap())));
+    assert_eq!(server.count_notes_of(&bob_id()), 2, "both creates are stored");
+}
+
+/// Owner ruling (4) of Task 5: the route's own `Response` of any status, after a commit, has the seq of the last commit
+/// before its head; one with no commit has none.
+#[test]
+fn a_route_response_after_a_commit_has_its_seq() {
+    let server = server(&format!(
+        "routes.post('/answer/:status', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    return new Response('done', {{ status: Number(ctx.params.status) }})
+}})
+routes.post('/quiet', async () => new Response('quiet'))",
+        bob = bob_id()
+    ));
+    let seq_of = |answer: RouteResponse| match answer {
+        RouteResponse::Head { status, seq, .. } => (status, seq),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    };
+    for status in [200_u16, 409] {
+        let answer = seq_of(server.route("POST", &format!("/answer/{status}"), Some(alice())));
+        assert_eq!(answer, (status, Some(server.db.seq().unwrap())), "the seq of the create, status {status}");
+    }
+    assert_eq!(seq_of(server.route("POST", "/quiet", Some(alice()))), (200, None));
+}
+
+/// Owner ruling Q1 of Task 5: a call with no signed-in caller never names its commits. A public route with no caller
+/// that writes through `ctx.admin.db` has no seq in its own answer, and none in its error answer.
+#[test]
+fn a_route_with_no_caller_names_no_seq() {
+    let server = server(&format!(
+        "routes.post('/public/:how', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    if (ctx.params.how === 'fails') throw new Error('x')
+    return new Response('done')
+}}, {{ public: true }})",
+        bob = bob_id()
+    ));
+    match server.route("POST", "/public/answers", None) {
+        RouteResponse::Head { status, seq, .. } => assert_eq!((status, seq), (200, None)),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    }
+    match server.route("POST", "/public/fails", None) {
+        RouteResponse::Error { status, seq, .. } => assert_eq!((status, seq), (500, None)),
+        RouteResponse::Head { status, .. } => panic!("a head answer: {status}"),
+    }
+    assert_eq!(server.count_notes_of(&bob_id()), 2, "both creates are stored");
+}
+
+/// The seq of a route answer can come from the commit of a `db.transaction`, not only from a write outside one.
+#[test]
+fn a_route_answer_has_the_seq_of_a_transaction_commit() {
+    let server = server(&format!(
+        "routes.post('/tx', async (request, ctx) => {{
+    await ctx.admin.db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ owner: '{bob}', title: 'in tx' }}) }})
+    return new Response('done')
+}})",
+        bob = bob_id()
+    ));
+    match server.route("POST", "/tx", Some(alice())) {
+        RouteResponse::Head { status, seq, .. } => assert_eq!((status, seq), (200, Some(server.db.seq().unwrap()))),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    }
 }

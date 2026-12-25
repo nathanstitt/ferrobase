@@ -170,7 +170,7 @@ async fn call_rust(
     (authenticator, code): (Arc<dyn Authenticator>, Arc<dyn ServerCode>),
     (clock, limit): (Arc<dyn Clock>, Duration),
 ) -> CallAnswer {
-    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, .. } = request;
+    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, commits, .. } = request;
     // Arguments that do not fit the type of the function are the client's mistake: the answer is `invalid_request`, and the
     // handler does not run. It is no throw of server code, so it does not go through the whitelist of a route.
     if !(entry.function.args_fit)(&args) {
@@ -179,7 +179,7 @@ async fn call_rust(
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
     let session = session_of(&binding);
     let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
-    let record = CallRecord::new();
+    let record = CallRecord::recording(commits);
     let call = RustCall::new(identity, client.map(client_of), call_id, request_id, args, entry.cx, (record.clone(), code));
     // A call whose connection went away drops this future: a write that the writer has not begun then does not run, and a
     // begun one rolls back at its commit step (spec 8.9).
@@ -223,12 +223,12 @@ async fn call_js(
     authenticator: Arc<dyn Authenticator>,
     limits: RouteLimits,
 ) -> CallAnswer {
-    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, .. } = request;
+    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, commits, .. } = request;
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
     let session = session_of(&binding);
     let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
     let client = client.map(client_of);
-    match pool.rpc(found, RpcRequest { args, call_id, request_id, identity, client }, limits).await {
+    match pool.rpc_recording(found, RpcRequest { args, call_id, request_id, identity, client }, limits, commits).await {
         // A caller that a recheck found gone ends the call whatever the function returned or threw, as for a Rust function.
         Ok(answer) if answer.session_ended => gone_answer(answer.seq),
         Err(failure) if failure.session_ended => gone_answer(failure.seq),

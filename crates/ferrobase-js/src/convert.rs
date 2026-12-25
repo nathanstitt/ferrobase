@@ -284,7 +284,7 @@ fn write_parts(
 /// is at most `limits.input` bytes and each model text at most `limits.model` bytes (`LIMITS`; a unit test gives small
 /// ones).
 fn read_call(kind: SideKind, text: &str, bytes: Option<Bytes>, limits: Limits) -> Result<ConvertCall, String> {
-    let Some(Value::Object(mut json)) = serde_json::from_str::<Value>(text).ok() else {
+    let Some(Value::Object(mut json)) = ferrobase_json::from_str::<Value>(text).ok() else {
         return Err(invalid("a convert request is a JSON object"));
     };
     match kind {

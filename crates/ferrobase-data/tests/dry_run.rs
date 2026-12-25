@@ -119,7 +119,7 @@ fn enqueues_and_audits() -> Script {
         let reply = tx.serve(TxRequest::Enqueue(job), session);
         assert!(matches!(reply, TxReply::Enqueued(_)), "the enqueue of the hook: {reply:?}");
         let audit = Op::Insert { collection: name("audits"), row: row(&[("id", text(&test_id("a1"))), ("note", text("written"))]) };
-        let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![audit] }, session);
+        let reply = tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![audit] }, session);
         assert!(matches!(reply, TxReply::Written(_)), "the audit write of the hook: {reply:?}");
         Ok(HookReply::Done)
     })

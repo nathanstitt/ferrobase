@@ -33,7 +33,7 @@ pub fn decode(text: &str, hash: [u8; 16]) -> Result<PageAfter, ApiError> {
         return Err(invalid("the cursor is too long"));
     }
     let bytes = BASE64URL_NOPAD.decode(text.as_bytes()).map_err(|_| invalid("the cursor is not of the form"))?;
-    let document: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("the cursor is not of the form"))?;
+    let document: Value = ferrobase_json::from_slice(&bytes).map_err(|_| invalid("the cursor is not of the form"))?;
     if document.get("v").and_then(Value::as_u64) != Some(VERSION) {
         return Err(invalid("the cursor is of another version"));
     }
@@ -42,7 +42,7 @@ pub fn decode(text: &str, hash: [u8; 16]) -> Result<PageAfter, ApiError> {
     }
     let values: Vec<Scalar> = document
         .get("o")
-        .and_then(|values| serde_json::from_value(values.clone()).ok())
+        .and_then(|values| ferrobase_json::from_value(values.clone()).ok())
         .ok_or_else(|| invalid("the cursor is not of the form"))?;
     let id = document.get("id").and_then(Value::as_str).ok_or_else(|| invalid("the cursor is not of the form"))?;
     Ok(PageAfter { values, id: RowId::from(id) })
@@ -118,5 +118,19 @@ mod tests {
         }
         let twin = BASE64URL_NOPAD.encode(json!({"v": 1, "h": HEXLOWER.encode(&hash), "o": [], "id": "x"}).to_string().as_bytes());
         assert_eq!(decode(&twin, hash).ok(), Some(PageAfter { values: Vec::new(), id: RowId::from("x") }));
+    }
+
+    /// A cursor that decodes to the `RawValue` token object around a cursor of the form is `invalid_cursor`: the parse
+    /// must not put the JSON of its string in its place. A cursor of the form with an extra key that only looks like
+    /// the token decodes.
+    #[test]
+    fn a_cursor_with_the_raw_value_token_key_is_refused() {
+        let hash = query_hash("rmt/boards", &Value::Null, &Value::Null);
+        let inner = json!({"v": 1, "h": HEXLOWER.encode(&hash), "o": [], "id": "x"}).to_string();
+        let wrapped = BASE64URL_NOPAD.encode(json!({"$serde_json::private::RawValue": inner}).to_string().as_bytes());
+        assert_eq!(code_of(decode(&wrapped, hash)).as_deref(), Some("invalid_cursor"), "the token key");
+        let similar = json!({"v": 1, "h": HEXLOWER.encode(&hash), "o": [], "id": "x", "$serde_json::private::RawValue ": 1});
+        let similar = BASE64URL_NOPAD.encode(similar.to_string().as_bytes());
+        assert_eq!(decode(&similar, hash).ok(), Some(PageAfter { values: Vec::new(), id: RowId::from("x") }), "a similar key");
     }
 }

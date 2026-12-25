@@ -880,6 +880,37 @@ async fn each_control_path_refuses_a_request_that_fails_a_guard_check() {
     assert_eq!(status, 400, "an advance that overflows the clock is refused: {text}");
 }
 
+/// The control routes parse their body through ferrobase_json: a token key of serde_json (here in a field of the data of
+/// `/_test/record`, where serde_json would parse the text of its value again as JSON) is 400 `bad_request` and the record
+/// does not run. The twin: a key that only looks like the token (a space at its end) runs. The routes that read a body as
+/// axum's `Json` did keep its answers: 422 for a body of a wrong shape (a token key too), 400 for text that is not JSON.
+#[tokio::test]
+async fn a_control_body_with_a_token_key_is_refused() {
+    let token = ControlToken::generate().unwrap();
+    let stub = Arc::new(Stub::default());
+    let control = control_router(stub.clone(), GUARD_PORT, token.clone());
+    let right = right_headers(token.text());
+    let peer = "127.0.0.1:4000";
+    let records = || stub.records.load(std::sync::atomic::Ordering::SeqCst);
+    let record = |key: &str| format!(r#"{{"op":"create","collection":"kinds/cards","data":{{"title":{{"{key}":"\"x\""}}}}}}"#);
+
+    let (status, text) = through(&control, peer, "/_test/record", &record("$serde_json::private::RawValue"), &right).await;
+    let code = serde_json::from_str::<Value>(&text).map_or_default(|answer| answer["error"]["code"].clone());
+    assert_eq!((status, code, records()), (400, json!("bad_request"), 0), "a token key: {text}");
+    let (status, text) = through(&control, peer, "/_test/record", &record("$serde_json::private::RawValue "), &right).await;
+    assert_eq!((status, records()), (200, 1), "a key that only looks like the token: {text}");
+
+    let token_key = r#"{"advanceMs":5,"$serde_json::private::Number":"1"}"#;
+    for (body, want) in [(token_key, 422), (r#"{"advanceMs":"5"}"#, 422), ("{", 400), (r#"{"advanceMs":5} x"#, 400)] {
+        let (status, text) = through(&control, peer, "/_test/clock", body, &right).await;
+        assert_eq!(status, want, "/_test/clock {body}: {text}");
+    }
+    let (status, text) = through(&control, peer, "/_test/user", r#"{"role":5}"#, &right).await;
+    assert_eq!(status, 422, "/_test/user: {text}");
+    let (status, text) = through(&control, peer, "/_test/session", r#"{"email":"#, &right).await;
+    assert_eq!(status, 400, "/_test/session: {text}");
+}
+
 /// Review minor 3 of Task 3: when the after runner is gone, `/_test/settled` answers an error, not counts of zero (which
 /// would say that no hook failed). Mutation: zero counts for a gone runner → status 200.
 #[tokio::test]

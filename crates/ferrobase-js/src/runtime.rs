@@ -21,7 +21,7 @@ use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime,
 
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
 use crate::engine::{Engine, Fired};
-use crate::error::{Thrown, cut, escape_control};
+use crate::error::{Text, Thrown, cut, escape_control, with_cause};
 use crate::package_config::PackageConfig;
 use crate::routes::MAX_ROUTE_PATH_BYTES;
 use crate::side::Taken;
@@ -1436,7 +1436,7 @@ fn bounded(value: &Value<'_>, limit: usize) -> rquickjs::Result<Bounded> {
     let Some(text) = value.as_string() else {
         return Ok(Bounded::Absent);
     };
-    let converted = text.clone().to_cstring()?;
+    let converted = text.clone().to_cstring().map_err(|error| with_cause(value.ctx(), error))?;
     let bytes = converted.as_bytes();
     if bytes.len() > limit {
         return Ok(Bounded::TooLong);
@@ -1449,7 +1449,7 @@ fn cut_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<String>>
     let Some(text) = value.as_string() else {
         return Ok(None);
     };
-    let converted = text.clone().to_cstring()?;
+    let converted = text.clone().to_cstring().map_err(|error| with_cause(value.ctx(), error))?;
     let bytes = converted.as_bytes();
     Ok(Some(crate::error::wtf8_lossy(&bytes[..bytes.len().min(limit)])))
 }
@@ -1460,7 +1460,7 @@ fn log_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<(String,
     let Some(text) = value.as_string() else {
         return Ok(None);
     };
-    let converted = text.clone().to_cstring()?;
+    let converted = text.clone().to_cstring().map_err(|error| with_cause(value.ctx(), error))?;
     let bytes = converted.as_bytes();
     let cut = bytes.len() > limit;
     let head = &bytes[..bytes.len().min(limit)];
@@ -2102,9 +2102,12 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
     let log = state.clone();
     natives.set(
         "log",
-        Function::new(ctx.clone(), move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
-            log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), None)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |Text(level): Text, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
+                log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), None)
+            },
+        )?,
     )?;
     let bytes = state.clone();
     natives.set("randomBytes", Function::new(ctx.clone(), move |ctx: Ctx<'js>, count: usize| bytes.random_bytes(ctx, count))?)?;
@@ -2115,12 +2118,14 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
         "mathRandom",
         Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |seed| seed.source.next_f64(seed.stream())) })?,
     )?;
+    // The parse of the reply of a committed write (G121-(2)). Its rows may not fit in the call.
+    natives.set("parseWritten", parse_written_native(ctx)?)?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
     // The ids of a job run (spec 11.4): the same in each run of the job.
     natives.set(
         "jobId",
-        Function::new(ctx.clone(), |job: String, label: String| {
+        Function::new(ctx.clone(), |Text(job): Text, Text(label): Text| {
             ferrobase_data::job_ulid(&job, &label).ok_or_else(|| native_error("newId", "the id of the job run is not a ULID"))
         })?,
     )?;
@@ -2162,14 +2167,14 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
     let requests = state.clone();
     natives.set(
         "request",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| -> rquickjs::Result<Promise<'js>> {
             requests.request(&ctx, text, Asker::Global)
         })?,
     )?;
     let with_bytes = state.clone();
     natives.set(
         "requestBytes",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
             with_bytes.request_bytes(&ctx, text, view, Asker::Global)
         })?,
     )?;
@@ -2178,7 +2183,7 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
         "subtle",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, op: String, json: String, view: Value<'js>, slot: Option<u32>, generation: Option<u32>| {
+            move |ctx: Ctx<'js>, Text(op): Text, Text(json): Text, view: Value<'js>, slot: Option<u32>, generation: Option<u32>| {
                 subtle.subtle(&ctx, &op, json, &view, (slot, generation))
             },
         )?,
@@ -2194,6 +2199,51 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
     natives.set("test", test_natives(ctx, state)?)?;
     crate::web_natives::set_web_natives(ctx, &natives)?;
     ctx.globals().set("__ferrobaseNative", natives)
+}
+
+/// The fields of a write reply that `parse_written` reads when the parse fails. serde skips `written` with `IgnoredAny`,
+/// so no row is built.
+#[derive(serde::Deserialize)]
+struct WrittenHead {
+    seq: Option<u64>,
+    #[serde(default)]
+    diverged: bool,
+}
+
+/// The native `parseWritten(text)` (`parse_written`). Its argument is a [`Text`]: a copy of the text that does not fit
+/// ends the call `out_of_memory`.
+fn parse_written_native<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), |ctx: Ctx<'js>, Text(text): Text| parse_written(&ctx, &text))
+}
+
+/// `JSON.parse` of the reply text of a committed write (`{"seq":N,"written":[…]}`). QuickJS marks its out-of-memory
+/// error as uncatchable, so a parse that runs out of memory would end the call. Here Rust takes that error from the
+/// context; the mark goes with the error object, and the partial tree is freed. The answer is then
+/// `{ notSent: true, seq, diverged, message }`, with no prototype and read-only fields: the write is stored, its rows are not
+/// sent. Each other exception is thrown again as it was (facts test
+/// `a_native_parse_that_runs_out_of_memory_can_be_taken_in_rust`; ruling R22).
+fn parse_written<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
+    match ctx.json_parse(text) {
+        Err(rquickjs::Error::Exception) => {
+            let thrown = ctx.catch();
+            if !matches!(Thrown::read(thrown.clone(), false), Thrown::OutOfMemory) {
+                return Err(ctx.throw(thrown));
+            }
+            // Only a reply with a seq is of a committed write.
+            let Some((seq, head)) = serde_json::from_str::<WrittenHead>(text).ok().and_then(|head| Some((head.seq?, head))) else {
+                return Err(ctx.throw(thrown));
+            };
+            drop(thrown);
+            let not_sent = Object::new(ctx.clone())?;
+            not_sent.set_prototype(None)?;
+            not_sent.prop("notSent", Property::from(true))?;
+            not_sent.prop("seq", Property::from(seq))?;
+            not_sent.prop("diverged", Property::from(head.diverged))?;
+            not_sent.prop("message", Property::from(crate::primitives::WRITTEN_NOT_SENT_MESSAGE))?;
+            Ok(not_sent.into_value())
+        }
+        parsed => parsed,
+    }
 }
 
 /// The natives of the package `package` (`register`, `request`, `requestBytes` and `log`), which Rust gives to the
@@ -2214,7 +2264,7 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
         "log",
         Property::from(Function::new(
             ctx.clone(),
-            move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
+            move |Text(level): Text, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
                 log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), Some(&owner))
             },
         )?),
@@ -2223,7 +2273,7 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
     let owner = package.clone();
     natives.prop(
         "request",
-        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| -> rquickjs::Result<Promise<'js>> {
             requests.request(&ctx, text, Asker::Package(owner.clone()))
         })?),
     )?;
@@ -2232,7 +2282,7 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
     let owner = package.clone();
     natives.prop(
         "configGet",
-        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
+        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(key): Text| -> rquickjs::Result<Value<'js>> {
             settings.config_get(&ctx, &owner, &key)
         })?),
     )?;
@@ -2242,18 +2292,18 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
     let owner = package.clone();
     natives.prop(
         "schemaHas",
-        Property::from(Function::new(ctx.clone(), move |collection: String, field: Option<String>| -> &'static str {
-            names.schema_names.has(&owner, &collection, field.as_deref()).text()
+        Property::from(Function::new(ctx.clone(), move |Text(collection): Text, field: Option<Text>| -> &'static str {
+            names.schema_names.has(&owner, &collection, field.as_ref().map(|Text(field)| field.as_str())).text()
         })?),
     )?;
     let names = state.clone();
-    natives.prop("isTableName", Property::from(Function::new(ctx.clone(), move |name: String| names.schema_names.is_table(&name))?))?;
+    natives.prop("isTableName", Property::from(Function::new(ctx.clone(), move |Text(name): Text| names.schema_names.is_table(&name))?))?;
     natives.prop("readHoldMaxMs", Property::from(state.schema_names.hold_max_ms()))?;
     // `ctx.id(key)` of a seed (ruling 31): the package is the one that bound, so a seed cannot name the id of another's row.
     let owner = package.clone();
     natives.prop(
         "seedRowId",
-        Property::from(Function::new(ctx.clone(), move |env: String, key: String| -> Option<String> {
+        Property::from(Function::new(ctx.clone(), move |Text(env): Text, Text(key): Text| -> Option<String> {
             ferrobase_data::seed::seed_row_id(owner.as_str(), &env, &key)
         })?),
     )?;
@@ -2263,7 +2313,7 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
         "requestBytes",
         Property::from(Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
+            move |ctx: Ctx<'js>, Text(text): Text, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
                 with_bytes.request_bytes(&ctx, text, view, Asker::Package(owner.clone()))
             },
         )?),
@@ -2278,7 +2328,7 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
     let mark = state.clone();
     test.set(
         "mark",
-        Function::new(ctx.clone(), move |text: String| -> rquickjs::Result<()> {
+        Function::new(ctx.clone(), move |Text(text): Text| -> rquickjs::Result<()> {
             let (call, request) = mark.new_request("mark")?;
             mark.control.send(call, CallEvent::Request { request, text, bytes: None, package: None });
             Ok(())
@@ -2287,7 +2337,7 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
     let block = state.clone();
     test.set(
         "block",
-        Function::new(ctx.clone(), move |name: String| -> rquickjs::Result<()> {
+        Function::new(ctx.clone(), move |Text(name): Text| -> rquickjs::Result<()> {
             // A load has no call: its block sends no request (a test waits for the start of the reload instead).
             let request = match block.call.get() {
                 Some(_) => Some(block.new_request("block")?),
@@ -2304,14 +2354,14 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
     let raw = state.clone();
     test.set(
         "request",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| -> rquickjs::Result<Promise<'js>> {
             raw.request(&ctx, text, Asker::Test)
         })?,
     )?;
     let loads = state.clone();
     test.set("loads", Function::new(ctx.clone(), move || loads.control.loads.load(Ordering::SeqCst))?)?;
     let flags = state.clone();
-    test.set("flag", Function::new(ctx.clone(), move |name: String| flags.control.flag(&name))?)?;
+    test.set("flag", Function::new(ctx.clone(), move |Text(name): Text| flags.control.flag(&name))?)?;
     test.set("panic", Function::new(ctx.clone(), || -> rquickjs::Result<()> { panic!("__test.panic() in a native function") })?)?;
     test.set(
         "leak",
@@ -2396,6 +2446,49 @@ mod first_load_wait_tests {
         assert_eq!(first_load_wait_end(spawned, limit, Some(Some(late))), Some(late + THREAD_GRACE));
         assert_eq!(first_load_wait_end(spawned, limit, Some(None)), None);
         assert_eq!(first_load_wait_end(spawned, Duration::MAX, None), None);
+    }
+}
+
+/// The conversion of a native's argument (G121 fix round 2): a failure has a name, never rquickjs's "unknown error".
+#[cfg(test)]
+mod native_argument_tests {
+    use rquickjs::{Context, Runtime};
+
+    use super::parse_written_native;
+    use crate::call::CallEnd;
+    use crate::error::call_end_of_error;
+
+    /// A runtime of 8 MiB whose global `parseWritten` is the native of the module.
+    fn context() -> (Runtime, Context) {
+        let runtime = Runtime::new().unwrap();
+        runtime.set_memory_limit(8 * 1024 * 1024);
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| ctx.globals().set("parseWritten", parse_written_native(&ctx).unwrap()).unwrap());
+        (runtime, context)
+    }
+
+    /// A text of 2 Mi characters `€` is a wide JS string of 4 MiB, and its UTF-8 copy for the native is 6 MiB: the copy
+    /// does not fit. The call ends `out_of_memory`, as each other memory end does.
+    #[test]
+    fn a_native_string_argument_that_does_not_fit_ends_the_call_out_of_memory() {
+        let (_runtime, context) = context();
+        let end = context.with(|ctx| {
+            let source = "const text = '€'.repeat(2 * 1024 * 1024); try { parseWritten(text) } catch (e) { 'caught ' + e }";
+            match ctx.eval::<rquickjs::Value, _>(source) {
+                Ok(value) => panic!("the call went on: {value:?}"),
+                Err(error) => call_end_of_error(&ctx, error),
+            }
+        });
+        assert_eq!(end, CallEnd::OutOfMemory);
+    }
+
+    /// An argument of the wrong type is a `TypeError` that JS catches and that names the types.
+    #[test]
+    fn a_native_argument_of_the_wrong_type_is_a_type_error() {
+        let (_runtime, context) = context();
+        let caught: String = context.with(|ctx| ctx.eval("try { parseWritten(42) } catch (e) { e.name + ': ' + e.message }").unwrap());
+        assert!(caught.starts_with("TypeError: "), "{caught}");
+        assert!(caught.contains("string"), "{caught}");
     }
 }
 

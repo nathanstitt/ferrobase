@@ -111,7 +111,7 @@ fn json_string(text: &str) -> String {
 /// export, and each non-empty key of an object as a named export (a string name when the key is no identifier).
 /// `JSON.parse` keeps a key such as `__proto__` an own property.
 fn json_module(text: &str) -> Result<String, serde_json::Error> {
-    let value: serde_json::Value = serde_json::from_str(text)?;
+    let value: serde_json::Value = ferrobase_json::from_str(text)?;
     let mut code = format!("const json = JSON.parse({});\nexport default json;\n", json_string(&value.to_string()));
     if let serde_json::Value::Object(map) = &value {
         for (index, key) in map.keys().enumerate().filter(|(_, key)| !key.is_empty() && *key != "default") {
@@ -127,7 +127,7 @@ fn json_module(text: &str) -> Result<String, serde_json::Error> {
 pub(crate) fn app_name(app: &Path) -> String {
     let from_package = std::fs::read_to_string(app.join("package.json"))
         .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|text| ferrobase_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|json| json.get("name").and_then(|n| n.as_str()).map(String::from));
     from_package.unwrap_or_else(|| "app".to_string())
 }

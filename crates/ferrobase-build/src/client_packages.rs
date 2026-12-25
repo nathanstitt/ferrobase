@@ -271,7 +271,7 @@ fn listed_dependencies(app: &Path) -> Result<BTreeSet<String>, BuildError> {
     let file = Path::new("package.json");
     let text = std::fs::read_to_string(app.join(file)).map_err(io("read", file))?;
     let package: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
+        ferrobase_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
     let names = ["dependencies", "peerDependencies", "devDependencies"]
         .into_iter()
         .filter_map(|field| package.get(field).and_then(serde_json::Value::as_object))

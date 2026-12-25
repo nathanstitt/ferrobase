@@ -1629,7 +1629,7 @@ fn page_map(map: &str) -> String {
     if !map.contains(LAZY_PROXY_QUERY) {
         return map.to_string();
     }
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(map) else {
+    let Ok(mut value) = ferrobase_json::from_str::<serde_json::Value>(map) else {
         return map.to_string();
     };
     let proxies: Vec<bool> = value["sources"].as_array().map_or_default(|sources| {

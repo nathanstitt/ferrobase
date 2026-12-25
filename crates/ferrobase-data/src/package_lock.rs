@@ -21,7 +21,7 @@ fn list_text(list: &[String]) -> rusqlite::Result<String> {
 /// The platform list of a column.
 fn list_of(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<String>> {
     let text: String = row.get(index)?;
-    serde_json::from_str(&text)
+    ferrobase_json::from_str(&text)
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(error)))
 }
 

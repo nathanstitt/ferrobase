@@ -367,6 +367,8 @@ export type ServerMessage =
  * runtime of server code was free in time). The client sends a `sub`, a `keys` frame, an `agg` or a `write` again, 5
  * times at most in a row, and then the app gets the error. A write of the offline queue stays in the queue and goes
  * again until it gets an answer that it can keep (`TRANSIENT_CODES`).
+ * `write_too_large`: the old and new values of the rows that the write changes are over the server's
+ * `writes.maxChangeBytes`; nothing is written. The client does not send the write again.
  * `rejected`: server code refused the write (`reject(code, message, { field })`): `reason` is the app's code, the
  * message is the app's, and `field` names the field at fault when there is one. The write key keeps the answer.
  * `hook_timeout`: a hook of the write ran past its limit. The server does not keep it with the write key: the client
@@ -394,6 +396,7 @@ export type ServerErrorCode =
     | 'rejected'
     | 'server_error'
     | 'hook_timeout'
+    | 'write_too_large'
     | 'not_found'
     | 'conflict'
     | 'storage'
