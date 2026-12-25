@@ -85,8 +85,47 @@ impl fmt::Debug for AppPushRequest {
     }
 }
 
-/// The answer of a send.
+/// The end of the send to one device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushResult {
+    /// The service took the message.
+    Sent,
+    /// The message did not reach the service, or the service did not take it.
+    Failed,
+    /// The service calls the token invalid.
+    Gone,
+}
+
+/// One device of a send. It holds no token. `Debug` prints no id.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppPushDevice {
+    /// The id of the device row.
+    pub id: String,
+    /// The id of its user.
+    pub user: String,
+    /// `ios`, `android` or `unknown`.
+    pub platform: &'static str,
+    /// What became of the message.
+    pub result: PushResult,
+    /// The fixed word of the failure, or `unregistered` or `bad_token`; `None` for `Sent`.
+    pub reason: Option<&'static str>,
+    /// True when this call disabled the row.
+    pub disabled: bool,
+}
+
+impl fmt::Debug for AppPushDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppPushDevice")
+            .field("platform", &self.platform)
+            .field("result", &self.result)
+            .field("reason", &self.reason)
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer of a send.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPushCounts {
     /// The devices that the service took the message for.
     pub sent: u32,
@@ -94,6 +133,8 @@ pub struct AppPushCounts {
     pub failed: u32,
     /// The devices that the service disabled in this call.
     pub disabled: u32,
+    /// Each device that the send tried, in the order in which the devices were read.
+    pub devices: Vec<AppPushDevice>,
 }
 
 /// A refusal: a code that server code sees and a message with no value.
@@ -221,7 +262,25 @@ fn read(text: &str) -> Result<AppPushRequest, String> {
 
 /// The answer of a send.
 fn counts_answer(counts: &AppPushCounts) -> String {
-    json!({ "sent": counts.sent, "failed": counts.failed, "disabled": counts.disabled }).to_string()
+    let devices: Vec<Value> = counts.devices.iter().map(device_answer).collect();
+    json!({ "sent": counts.sent, "failed": counts.failed, "disabled": counts.disabled, "devices": devices }).to_string()
+}
+
+/// One entry of `devices`.
+fn device_answer(device: &AppPushDevice) -> Value {
+    let result = match device.result {
+        PushResult::Sent => "sent",
+        PushResult::Failed => "failed",
+        PushResult::Gone => "gone",
+    };
+    json!({
+        "id": device.id,
+        "user": device.user,
+        "platform": device.platform,
+        "result": result,
+        "reason": device.reason,
+        "disabled": device.disabled,
+    })
 }
 
 /// Checks the request `text` of `push.send` and gives the work that answers it, or the answer of a refusal.

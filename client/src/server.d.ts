@@ -1366,7 +1366,7 @@ declare module 'ferrobase:server' {
         ttlSeconds?: number
     }
 
-    /** The answer of `push.send`: `sent + failed + disabled` is the number of devices. */
+    /** The answer of `push.send`: `devices.length` is the number of devices that the call tried. */
     export interface PushSent {
         /** The devices that the push service took the message for. */
         readonly sent: number
@@ -1374,6 +1374,23 @@ declare module 'ferrobase:server' {
         readonly failed: number
         /** The devices that the push service called invalid and that the call disabled. */
         readonly disabled: number
+        /** Each device that the call tried, in the order in which the server read the devices. No entry holds a token. */
+        readonly devices: ReadonlyArray<PushSentDevice>
+    }
+
+    /** One device of `PushSent`. */
+    export interface PushSentDevice {
+        /** The id of the device. */
+        readonly id: string
+        /** The id of its user. */
+        readonly user: string
+        readonly platform: 'ios' | 'android' | 'unknown'
+        /** `gone`: the push service calls the token invalid. */
+        readonly result: 'sent' | 'failed' | 'gone'
+        /** `null` for `sent`; `unregistered` or `bad_token` for `gone`; the code of the failure for `failed`. */
+        readonly reason: string | null
+        /** True when this call disabled the device. */
+        readonly disabled: boolean
     }
 
     /**

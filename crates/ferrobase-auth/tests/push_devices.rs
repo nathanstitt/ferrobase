@@ -222,7 +222,7 @@ async fn targets_skip_disabled_devices_and_users() {
     auth.clock().advance(SECOND);
     let now = auth.clock().now_ms();
     let one = Disable { id: first.id.clone(), token: Zeroizing::new(t1()), reason: "bad_token" };
-    assert_eq!(auth.auth().push_disable(now, &[one]).expect("disable"), 1);
+    assert_eq!(auth.auth().push_disable(now, &[one]).expect("disable").len(), 1);
     let live = auth.auth().push_targets(PushTargets::Users(&users), 10).expect("targets");
     assert_eq!(live.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), vec![second.id.as_str()]);
     assert!(auth.auth().push_targets(PushTargets::Devices(std::slice::from_ref(&first.id)), 10).expect("by id").is_empty());
@@ -253,16 +253,16 @@ async fn a_disable_does_not_undo_a_new_registration() {
     auth.clock().advance(SECOND);
     auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("again");
     let disable = |token: &str| Disable { id: device.id.clone(), token: Zeroizing::new(token.to_string()), reason: "unregistered" };
-    assert_eq!(auth.auth().push_disable(started, &[disable(&t1())]).expect("disable"), 0);
+    assert_eq!(auth.auth().push_disable(started, &[disable(&t1())]).expect("disable").len(), 0);
     assert_eq!(view(&auth, &a.id, &device.id).disabled_at, None, "the row is live");
     // The twin: with no registration after the start, it is disabled; another token disables nothing.
     auth.clock().advance(SECOND);
     let later = auth.clock().now_ms();
-    assert_eq!(auth.auth().push_disable(later, &[disable(&"cd".repeat(32))]).expect("another token"), 0);
-    assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("disable"), 1);
+    assert_eq!(auth.auth().push_disable(later, &[disable(&"cd".repeat(32))]).expect("another token").len(), 0);
+    assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("disable").len(), 1);
     let after = view(&auth, &a.id, &device.id);
     assert_eq!((after.disabled_at, after.disabled_reason.as_deref()), (Some(later), Some("unregistered")));
-    assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("twice"), 0, "a disabled row is not disabled again");
+    assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("twice").len(), 0, "a disabled row is not disabled again");
 }
 
 /// D7b: a registration in the same millisecond as the start of the send is not undone; the twin: one millisecond before
@@ -275,9 +275,9 @@ async fn a_disable_does_not_undo_a_registration_of_the_same_millisecond() {
     let started = auth.clock().now_ms();
     auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("again");
     let disable = Disable { id: device.id.clone(), token: Zeroizing::new(t1()), reason: "unregistered" };
-    assert_eq!(auth.auth().push_disable(started, std::slice::from_ref(&disable)).expect("disable"), 0);
+    assert_eq!(auth.auth().push_disable(started, std::slice::from_ref(&disable)).expect("disable").len(), 0);
     assert_eq!(view(&auth, &a.id, &device.id).disabled_at, None, "the row is live");
-    assert_eq!(auth.auth().push_disable(started + 1, &[disable]).expect("twin"), 1);
+    assert_eq!(auth.auth().push_disable(started + 1, &[disable]).expect("twin").len(), 1);
 }
 
 /// D8: a registration clears a disable.
@@ -289,7 +289,7 @@ async fn a_registration_clears_a_disable() {
     auth.clock().advance(SECOND);
     let now = auth.clock().now_ms();
     let disable = Disable { id: device.id.clone(), token: Zeroizing::new(t1()), reason: "bad_token" };
-    assert_eq!(auth.auth().push_disable(now, &[disable]).expect("disable"), 1);
+    assert_eq!(auth.auth().push_disable(now, &[disable]).expect("disable").len(), 1);
     assert!(view(&auth, &a.id, &device.id).disabled_at.is_some());
     auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("again");
     let after = view(&auth, &a.id, &device.id);

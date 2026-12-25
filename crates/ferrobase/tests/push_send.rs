@@ -18,7 +18,7 @@ use ferrobase::push_service::{AuthPushSecret, PushSecrets, PushService};
 use ferrobase::push_settings::{PushSettings, PushTransport};
 use ferrobase_auth::push_devices::NewPushDevice;
 use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TestAuth};
-use ferrobase_js::push::{AppPushCounts, AppPushRefusal, AppPushRequest, AppPushTarget};
+use ferrobase_js::push::{AppPushCounts, AppPushDevice, AppPushRefusal, AppPushRequest, AppPushTarget, PushResult};
 use ferrobase_push::apns::ApnsConfig;
 use ferrobase_push::endpoints::{Endpoints, Roots};
 use ferrobase_push::pusher::PushLimits;
@@ -69,7 +69,17 @@ fn users(ids: &[&str]) -> AppPushTarget {
 }
 
 fn counts(sent: u32, failed: u32, disabled: u32) -> AppPushCounts {
-    AppPushCounts { sent, failed, disabled }
+    AppPushCounts { sent, failed, disabled, devices: Vec::new() }
+}
+
+/// The answer with its three numbers only, for the tests that do not read the devices.
+fn totals(answer: Result<AppPushCounts, AppPushRefusal>) -> Result<AppPushCounts, AppPushRefusal> {
+    answer.map(|answer| AppPushCounts { devices: Vec::new(), ..answer })
+}
+
+/// The entry of a device in the answer.
+fn entry(id: &str, user: &str, platform: &'static str, result: PushResult, reason: Option<&'static str>, disabled: bool) -> AppPushDevice {
+    AppPushDevice { id: id.to_owned(), user: user.to_owned(), platform, result, reason, disabled }
 }
 
 fn set_secret(auth: &TestAuth, value: &str) {
@@ -139,7 +149,7 @@ impl Rig {
     }
 
     async fn send(&self, request: AppPushRequest) -> Result<AppPushCounts, AppPushRefusal> {
-        guarded("the send", self.service.send(request)).await
+        totals(guarded("the send", self.service.send(request)).await)
     }
 
     async fn member(&self) -> String {
@@ -217,7 +227,7 @@ async fn a_re_registration_during_the_send_is_kept() {
     let task = ferrobase_log::spawn({
         let service = rig.service.clone();
         let target = users(&[&a]);
-        async move { service.send(request(target)).await }
+        async move { totals(service.send(request(target)).await) }
     });
     guarded("the request", rig.apns.held_reach(1)).await;
     // The clock does not move: the registration is in the millisecond of the start of the send.
@@ -235,6 +245,51 @@ async fn a_re_registration_during_the_send_is_kept() {
     rig.apns.answer(&hex(2), ApnsAnswer::Status { status: 410, reason: "Unregistered" });
     assert_eq!(rig.send(request(users(&[&b]))).await, Ok(counts(0, 0, 1)));
     assert!(rig.devices(&b)[0].disabled_at.is_some());
+}
+
+/// G110: the answer lists each device that the send tried, in the order of the ids, with its result.
+#[tokio::test]
+async fn the_answer_lists_each_device_with_its_result() {
+    let rig = Rig::start(600).await;
+    let a = rig.member().await;
+    let sent = register(&rig.auth, &a, "ios", &hex(1));
+    let gone = register(&rig.auth, &a, "android", "tok-a-android");
+    let failed = register(&rig.auth, &a, "ios", &hex(2));
+    rig.fcm.answer("tok-a-android", FcmAnswer::Error { status: 404, error_code: Some("UNREGISTERED") });
+    rig.apns.answer(&hex(2), ApnsAnswer::Status { status: 400, reason: "TopicDisallowed" });
+
+    let answer = guarded("the send", rig.service.send(request(users(&[&a])))).await.expect("an answer");
+    assert_eq!((answer.sent, answer.failed, answer.disabled), (1, 1, 1));
+    let mut expected = vec![
+        entry(&sent, &a, "ios", PushResult::Sent, None, false),
+        entry(&gone, &a, "android", PushResult::Gone, Some("unregistered"), true),
+        entry(&failed, &a, "ios", PushResult::Failed, Some("rejected"), false),
+    ];
+    expected.sort_by(|left, right| left.id.cmp(&right.id));
+    assert_eq!(answer.devices, expected);
+    let nobody = rig.member().await;
+    let answer = guarded("the send", rig.service.send(request(users(&[&nobody])))).await.expect("an answer");
+    assert_eq!(answer.devices, Vec::new(), "an empty target");
+}
+
+/// G110: a `410` for a row that a new registration keeps: the device is `gone` and not `disabled`.
+#[tokio::test]
+async fn a_device_kept_by_a_new_registration_is_gone_but_not_disabled() {
+    let rig = Rig::start(600).await;
+    let a = rig.member().await;
+    let id = register(&rig.auth, &a, "ios", &hex(1));
+    rig.apns.answer(&hex(1), ApnsAnswer::Status { status: 410, reason: "Unregistered" });
+    rig.apns.hold();
+    let task = ferrobase_log::spawn({
+        let service = rig.service.clone();
+        let target = users(&[&a]);
+        async move { service.send(request(target)).await }
+    });
+    guarded("the request", rig.apns.held_reach(1)).await;
+    register(&rig.auth, &a, "ios", &hex(1));
+    rig.apns.release();
+    let answer = guarded("the send", task).await.expect("the send task").expect("an answer");
+    assert_eq!(answer.devices, vec![entry(&id, &a, "ios", PushResult::Gone, Some("unregistered"), false)]);
 }
 
 /// P4: a token that moves to another user follows it: the old user has nothing to reach.
@@ -277,7 +332,7 @@ async fn limits_and_rate() {
     let send = |service: &Arc<PushService>, users: &[String]| {
         let service = service.clone();
         let request = request(AppPushTarget::Users(users.to_vec()));
-        async move { guarded("the send", service.send(request)).await }
+        async move { totals(guarded("the send", service.send(request)).await) }
     };
     let refused = send(&many, &ids).await.expect_err("520 devices are over the limit");
     assert_eq!(refused.code, "limit_exceeded");
@@ -294,7 +349,7 @@ async fn limits_and_rate() {
     let call = |target: &AppPushTarget| {
         let service = service.clone();
         let request = request(target.clone());
-        async move { guarded("the send", service.send(request)).await }
+        async move { totals(guarded("the send", service.send(request)).await) }
     };
     assert_eq!(call(&two).await, Ok(counts(2, 0, 0)));
     let limited = call(&two).await.expect_err("2 and 2 are 4 of 3");
@@ -456,7 +511,7 @@ async fn a_disable_that_a_stop_cuts_is_no_error() {
     let task = ferrobase_log::spawn({
         let service = rig.service.clone();
         let target = users(&[&a]);
-        async move { service.send(request(target)).await }
+        async move { totals(service.send(request(target)).await) }
     });
     guarded("the request", rig.apns.held_reach(1)).await;
     let Rig { auth, apns, .. } = rig;
@@ -487,7 +542,10 @@ async fn a_disable_that_a_stop_cuts_is_no_error() {
         })
         .expect("the table is dropped");
     rig.apns.release();
-    assert_eq!(guarded("the send", task).await.expect("the send task"), Ok(counts(0, 0, 0)));
+    let answer = guarded("the send", task).await.expect("the send task").expect("an answer");
+    assert_eq!((answer.sent, answer.failed, answer.disabled), (0, 0, 0));
+    assert_eq!(answer.devices.len(), 1, "{answer:?}");
+    assert_eq!((answer.devices[0].result, answer.devices[0].disabled), (PushResult::Gone, false), "the write failed");
     let lines: Vec<_> = log.all().into_iter().filter(|line| line.field("event") == Some("push_disable_failed")).collect();
     assert_eq!(lines.len(), 1, "{:?}", log.all());
     assert_eq!(lines[0].level, tracing::Level::WARN);
@@ -586,7 +644,7 @@ async fn capture_keeps_the_last_100() {
     let android = register(&auth, &a, "android", "tok-a-android");
     assert_eq!(service.transport(), "capture");
 
-    let answer = guarded("the send", service.send(request(users(&[&a])))).await;
+    let answer = totals(guarded("the send", service.send(request(users(&[&a])))).await);
     assert_eq!(answer, Ok(counts(2, 0, 0)));
     let captured = service.captured();
     let mut devices: Vec<&str> = captured.iter().map(|push| push.device.as_str()).collect();

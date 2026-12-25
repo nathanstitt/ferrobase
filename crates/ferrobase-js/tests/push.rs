@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema};
-use ferrobase_js::push::{AppPush, AppPushCounts, AppPushFuture, AppPushRequest, AppPushTarget};
+use ferrobase_js::push::{AppPush, AppPushCounts, AppPushDevice, AppPushFuture, AppPushRequest, AppPushTarget, PushResult};
 use ferrobase_js::{Pool, PoolDataSteps, PoolError, PoolSettings};
 use ferrobase_migrate::{DataStep, Direction};
 use serde_json::{Value, json};
@@ -48,11 +48,13 @@ struct RecordingPush {
     arrivals: watch::Sender<usize>,
     /// While false, a send does not end until the test opens the gate.
     gate: watch::Sender<bool>,
+    /// The device list of each answer.
+    devices: Mutex<Vec<AppPushDevice>>,
 }
 
 impl Default for RecordingPush {
     fn default() -> Self {
-        Self { requests: Mutex::default(), arrivals: watch::channel(0).0, gate: watch::channel(true).0 }
+        Self { requests: Mutex::default(), arrivals: watch::channel(0).0, gate: watch::channel(true).0, devices: Mutex::default() }
     }
 }
 
@@ -64,10 +66,11 @@ impl AppPush for RecordingPush {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner).push(request);
         self.arrivals.send_modify(|count| *count += 1);
         let mut gate = self.gate.subscribe();
+        let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner).clone();
         Box::pin(async move {
             // The sender lives as long as the service, which outlives each call.
             let _ = gate.wait_for(|open| *open).await;
-            Ok(AppPushCounts { sent, failed: 0, disabled: 0 })
+            Ok(AppPushCounts { sent, failed: 0, disabled: 0, devices })
         })
     }
 }
@@ -163,7 +166,7 @@ async fn send_to_users() {
         jobs.define('j', async () => push.send({{ users: ['{U1}', '{U2}'], title: 'Hi', data: {{ room: 'r1' }}, badge: 2, ttlSeconds: 60 }}))
         "
     ));
-    assert_eq!(server.json("j", "{}").await, json!({ "sent": 2, "failed": 0, "disabled": 0 }));
+    assert_eq!(server.json("j", "{}").await, json!({ "sent": 2, "failed": 0, "disabled": 0, "devices": [] }));
     let recorded = server.push.recorded();
     assert_eq!(recorded.len(), 1);
     let expected = AppPushRequest {
@@ -306,7 +309,7 @@ async fn no_to_json_rewrites_the_request() {
     ));
     let tampered = server.json("j", &json!({ "tamper": true }).to_string()).await;
     assert!(tampered[0].as_str().unwrap().contains("\"op\":\"push.send\""), "the tamper is in effect: {tampered}");
-    assert_eq!(tampered[1], json!({ "sent": 1, "failed": 0, "disabled": 0 }));
+    assert_eq!(tampered[1], json!({ "sent": 1, "failed": 0, "disabled": 0, "devices": [] }));
     let twin = server.json("j", &json!({ "tamper": false }).to_string()).await;
     assert_eq!(twin[1], tampered[1]);
     let recorded = server.push.recorded();
@@ -425,9 +428,9 @@ async fn no_service() {
     assert_eq!(server.json("j", "{}").await, json!("unavailable_here:push needs a server"));
 }
 
-/// The answer has the three counts, in this order.
+/// The answer has the three counts and the devices, in this order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_answer_is_the_three_counts() {
+async fn the_answer_is_the_counts_and_the_devices() {
     let server = server(&format!(
         r"
         jobs.define('j', async () => {{
@@ -436,5 +439,46 @@ async fn the_answer_is_the_three_counts() {
         }})
         "
     ));
-    assert_eq!(server.json("j", "{}").await, json!([["sent", "failed", "disabled"], 1]));
+    assert_eq!(server.json("j", "{}").await, json!([["sent", "failed", "disabled", "devices"], 1]));
+}
+
+/// G110: each device of the service reaches the app as plain values, with the word of each platform and result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_has_the_devices_of_the_service() {
+    let server = server(&format!(
+        r"
+        jobs.define('j', async () => {{
+            const answer = await push.send({{ users: ['{U1}'] }})
+            return [answer.devices, answer.devices.map((device) => Object.keys(device))]
+        }})
+        "
+    ));
+    let device = |id: &str, platform, result, reason, disabled| AppPushDevice {
+        id: id.to_string(),
+        user: U1.to_string(),
+        platform,
+        result,
+        reason,
+        disabled,
+    };
+    *server.push.devices.lock().unwrap_or_else(PoisonError::into_inner) = vec![
+        device(U1, "ios", PushResult::Sent, None, false),
+        device(U2, "android", PushResult::Failed, Some("timeout"), false),
+        device(U1, "unknown", PushResult::Gone, Some("bad_token"), true),
+    ];
+    let entry = |id: &str, platform: &str, result: &str, reason: Value, disabled: bool| json!({ "id": id, "user": U1, "platform": platform, "result": result, "reason": reason, "disabled": disabled });
+    let answer = server.json("j", "{}").await;
+    assert_eq!(
+        answer[0],
+        json!([
+            entry(U1, "ios", "sent", Value::Null, false),
+            entry(U2, "android", "failed", json!("timeout"), false),
+            entry(U1, "unknown", "gone", json!("bad_token"), true),
+        ])
+    );
+    for keys in answer[1].as_array().unwrap() {
+        let mut keys: Vec<&str> = keys.as_array().unwrap().iter().map(|key| key.as_str().unwrap()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["disabled", "id", "platform", "reason", "result", "user"]);
+    }
 }

@@ -1,6 +1,7 @@
 //! The push of one backend (plan 1e-7, Task 10): the devices of the auth service, the rate window, and the fan-out of the
 //! one `Pusher` of the process. No line of this module holds a key, a token, a title, a body or a data value: a failed
 //! send is one `warn` line with fixed fields.
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -8,7 +9,7 @@ use anyhow::{Context as _, anyhow};
 use ferrobase_auth::Auth;
 use ferrobase_auth::push_devices::{Disable, PushDeviceRow, PushTargets};
 use ferrobase_data::Clock;
-use ferrobase_js::push::{AppPush, AppPushCounts, AppPushFuture, AppPushRefusal, AppPushRequest, AppPushTarget};
+use ferrobase_js::push::{AppPush, AppPushCounts, AppPushDevice, AppPushFuture, AppPushRefusal, AppPushRequest, AppPushTarget, PushResult};
 use ferrobase_push::apns::Apns;
 use ferrobase_push::capture::{Capture, CapturedPush};
 use ferrobase_push::endpoints::Endpoints;
@@ -147,27 +148,40 @@ impl PushService {
             return Err(refusal("limit_exceeded", format!("a send reaches at most {MAX_DEVICES_PER_CALL} devices")));
         }
         if rows.is_empty() {
-            return Ok(AppPushCounts { sent: 0, failed: 0, disabled: 0 });
+            return Ok(AppPushCounts { sent: 0, failed: 0, disabled: 0, devices: Vec::new() });
         }
         self.take_rate(rows.len())?;
-        let (targets, rejected) = targets_of(rows);
+        // In the order of the read. Each entry starts as `rejected`; the outcome of the pusher replaces that.
+        let mut devices: Vec<AppPushDevice> = rows.iter().map(unsent).collect();
+        let (places, targets): (Vec<usize>, Vec<PushTarget>) = targets_of(rows).into_iter().unzip();
         let platforms: Vec<Platform> = targets.iter().map(|target| target.platform).collect();
         let outcomes = self.pusher.push(&message, targets).await;
 
         let mut tally = Tally::default();
-        for _ in 0..rejected {
+        for _ in places.len()..devices.len() {
             tally.record(None, Delivery::Failed("rejected"));
         }
         let mut disables = Vec::new();
-        for (outcome, platform) in outcomes.iter().zip(platforms) {
+        for ((outcome, platform), place) in outcomes.iter().zip(platforms).zip(places) {
             tally.record(Some(platform), outcome.delivery);
+            if let Some(device) = devices.get_mut(place) {
+                (device.result, device.reason) = match outcome.delivery {
+                    Delivery::Sent => (PushResult::Sent, None),
+                    Delivery::Failed(code) => (PushResult::Failed, Some(code)),
+                    Delivery::Invalid(reason) => (PushResult::Gone, Some(reason.as_str())),
+                };
+            }
             if let Delivery::Invalid(reason) = outcome.delivery {
                 disables.push(Disable { id: outcome.id.clone(), token: outcome.token.clone(), reason: reason.as_str() });
             }
         }
-        tally.disabled = self.disable(started, disables).await;
+        let disabled = self.disable(started, disables).await;
+        tally.disabled = u32::try_from(disabled.len()).unwrap_or(u32::MAX);
+        for device in &mut devices {
+            device.disabled = disabled.contains(&device.id);
+        }
         tally.log();
-        Ok(tally.counts())
+        Ok(tally.counts(devices))
     }
 
     /// The devices that `target` names, at most one more than a call may reach.
@@ -198,19 +212,19 @@ impl PushService {
         Err(refusal("rate_limited", format!("the server sends at most {limit} pushes a minute (push.sendsPerMinute)")))
     }
 
-    /// Disables the devices that a service called invalid, in the same call (ruling 16), and counts the rows that this call
-    /// really disabled (a row that a registration kept is not one, and nor is a row of a failed write). A fault is one
+    /// Disables the devices that a service called invalid, in the same call (ruling 16), and gives the ids of the rows that
+    /// this call really disabled (a row that a registration kept is not one, and nor is a row of a failed write). A fault is one
     /// `warn` line, because the rows stay and the next send disables them; a stop is no fault and writes none.
-    async fn disable(&self, started: i64, disables: Vec<Disable>) -> u32 {
+    async fn disable(&self, started: i64, disables: Vec<Disable>) -> HashSet<String> {
         if disables.is_empty() {
-            return 0;
+            return HashSet::new();
         }
-        let Some(auth) = self.auth.upgrade() else { return 0 };
+        let Some(auth) = self.auth.upgrade() else { return HashSet::new() };
         match ferrobase_log::spawn_blocking(move || auth.push_disable(started, &disables)).await {
-            Ok(Ok(count)) => u32::try_from(count).unwrap_or(u32::MAX),
+            Ok(Ok(ids)) => ids.into_iter().collect(),
             _ => {
                 tracing::warn!(event = "push_disable_failed", "the devices that a push service called invalid could not be disabled");
-                0
+                HashSet::new()
             }
         }
     }
@@ -254,20 +268,34 @@ fn stopping() -> AppPushRefusal {
     refusal("unavailable_here", "the server is stopping".to_owned())
 }
 
-/// The devices to send to, and the count of rows that no client can send to: a row whose platform or environment does not
-/// parse (the table forbids it) is failed as `rejected`, never a panic.
-fn targets_of(rows: Vec<PushDeviceRow>) -> (Vec<PushTarget>, usize) {
-    let mut rejected = 0;
-    let mut targets = Vec::with_capacity(rows.len());
-    for row in rows {
-        match (Platform::parse(&row.platform), Environment::parse(&row.environment)) {
-            (Some(platform), Some(environment)) => {
-                targets.push(PushTarget { id: row.id, user: row.user, platform, environment, bundle: row.bundle, token: row.token });
-            }
-            _ => rejected += 1,
-        }
+/// The entry of a row before its send.
+fn unsent(row: &PushDeviceRow) -> AppPushDevice {
+    let platform = match Platform::parse(&row.platform) {
+        Some(Platform::Ios) => "ios",
+        Some(Platform::Android) => "android",
+        None => "unknown",
+    };
+    AppPushDevice {
+        id: row.id.clone(),
+        user: row.user.clone(),
+        platform,
+        result: PushResult::Failed,
+        reason: Some("rejected"),
+        disabled: false,
     }
-    (targets, rejected)
+}
+
+/// The devices to send to, each with its place in `rows`. A row whose platform or environment does not parse (the table
+/// forbids it) is not one: no client can send to it, and it stays failed as `rejected`, never a panic.
+fn targets_of(rows: Vec<PushDeviceRow>) -> Vec<(usize, PushTarget)> {
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(place, row)| {
+            let platform = Platform::parse(&row.platform)?;
+            let environment = Environment::parse(&row.environment)?;
+            Some((place, PushTarget { id: row.id, user: row.user, platform, environment, bundle: row.bundle, token: row.token }))
+        })
+        .collect()
 }
 
 /// What a call did, for its counts and its one line.
@@ -304,8 +332,8 @@ impl Tally {
         }
     }
 
-    fn counts(&self) -> AppPushCounts {
-        AppPushCounts { sent: self.sent, failed: self.failed, disabled: self.disabled }
+    fn counts(&self, devices: Vec<AppPushDevice>) -> AppPushCounts {
+        AppPushCounts { sent: self.sent, failed: self.failed, disabled: self.disabled, devices }
     }
 
     /// One `warn` line for a call with a failure or a disable, else one `debug` line. No id, token or text is in it.

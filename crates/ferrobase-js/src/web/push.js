@@ -129,5 +129,5 @@ async function sendPush(P, options) {
     const fields = pushFields(options)
     // `askIn` throws the `FerrobaseError` of an answer with an error.
     const answer = await askIn(P, sideRequest('push.send', newSideHandle(), fields))
-    return { sent: answer.sent, failed: answer.failed, disabled: answer.disabled }
+    return { sent: answer.sent, failed: answer.failed, disabled: answer.disabled, devices: answer.devices }
 }

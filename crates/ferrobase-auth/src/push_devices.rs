@@ -314,32 +314,35 @@ impl Auth {
             .map_err(storage)
     }
 
-    /// Disables each row of `disables` whose token is the same and whose `last_seen_at < started_at` (a registration in the millisecond of the start is kept); the count.
+    /// Disables each row of `disables` whose token is the same and whose `last_seen_at < started_at` (a registration in the millisecond of the start is kept); the ids of the disabled rows.
     ///
     /// # Errors
     ///
     /// `storage`.
-    pub fn push_disable(&self, started_at: i64, disables: &[Disable]) -> AuthResult<usize> {
+    pub fn push_disable(&self, started_at: i64, disables: &[Disable]) -> AuthResult<Vec<String>> {
         if disables.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let now = self.timer.now_ms();
         let disables: Vec<(String, Zeroizing<String>, &'static str)> =
             disables.iter().map(|disable| (disable.id.clone(), disable.token.clone(), disable.reason)).collect();
-        let (_, count) = self
+        let (_, disabled) = self
             .db
             .system_write(Vec::new(), move |tx| {
-                let mut count = 0;
+                let mut disabled = Vec::new();
                 for (id, token, reason) in &disables {
-                    count += tx.execute(
+                    let changed = tx.execute(
                         "UPDATE _push_devices SET disabled_at = ?1, disabled_reason = ?2 \
                          WHERE id = ?3 AND token = ?4 AND last_seen_at < ?5 AND disabled_at IS NULL",
                         params![now, reason, id, token.as_str(), started_at],
                     )?;
+                    if changed > 0 {
+                        disabled.push(id.clone());
+                    }
                 }
-                Ok::<usize, WriteError>(count)
+                Ok::<Vec<String>, WriteError>(disabled)
             })
             .map_err(storage)?;
-        Ok(count)
+        Ok(disabled)
     }
 }
