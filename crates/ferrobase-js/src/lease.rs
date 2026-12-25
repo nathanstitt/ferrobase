@@ -708,13 +708,15 @@ pub(crate) fn authority_text(authority: HookAuthority) -> Result<&'static str, s
     }
 }
 
-/// The `origin` of a hook context: `client`, `server` or `hook`. A source that this runtime does not know fails the
-/// call, and the write is refused (fail closed): a hook never gets a wrong claim of where its write came from.
+/// The `origin` of a hook context: `client`, `server`, `hook` or `offboard` (only an `after` hook of a user delete). A
+/// source that this runtime does not know fails the call, and the write is refused (fail closed): a hook never gets a
+/// wrong claim of where its write came from.
 pub(crate) fn source_text(source: WriteSource) -> Result<&'static str, serde_json::Error> {
     match source {
         WriteSource::Client => Ok("client"),
         WriteSource::Server => Ok("server"),
         WriteSource::Hook => Ok("hook"),
+        WriteSource::Offboard => Ok("offboard"),
         _ => Err(serde::ser::Error::custom("the origin of the hook call has a source that the runtime does not know")),
     }
 }

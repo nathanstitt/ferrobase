@@ -47,7 +47,7 @@ use crate::{
     server_read::{ByteStop, RowsWithin},
     session::{
         DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin,
-        TxReply, TxRequest, Written, write_error,
+        TxReply, TxRequest, WriteSource, Written, write_error,
     },
     stamp::{SEQ, StampEnd, Stamped, stamp},
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
@@ -5641,8 +5641,10 @@ fn writer_loop(
                         // corrected): the listener uses the current generation. The delete writes in the auth scope and
                         // through the offboard steps, with no rule of a user. The caller of R44 (`offboard_write_by`)
                         // is the caller of the origin, so the hooks get `user` = that caller. The CLI, a seed,
-                        // `auth.admin.remove` and a self-delete give no caller, so the hooks get `user` = null.
-                        let commit_of = (&plain_origin(caller.as_ref()), HookAuthority::Full);
+                        // `auth.admin.remove` and a self-delete give no caller, so the hooks get `user` = null. The
+                        // source `Offboard` lets a hook tell this commit from other server writes (`ctx.origin`).
+                        let origin = Origin { source: WriteSource::Offboard, ..plain_origin(caller.as_ref()) };
+                        let commit_of = (&origin, HookAuthority::Full);
                         publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
                         published = seq;
                         wal.after_commit();

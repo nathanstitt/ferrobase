@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ferrobase_data::{
     AuthGuard, Authority, CollectionName, Database, Durability, HookLimits, OffboardParties, OffboardPlan, OffboardReport, OffboardTarget,
-    OffboardUser, Op, Options, PackageAccess, PackageName, Peers, Row, RowId, Schema, ServerCode, User, Value, WriteError, test_id,
+    OffboardUser, Op, Options, Origin, PackageAccess, PackageName, Peers, Row, RowId, Schema, ServerCode, User, Value, WriteError, test_id,
 };
 use ferrobase_js::{Bundle, BundleModule, BundlePackage, LoadError, Pool, PoolSettings, Registrations, RuntimeSettings, RuntimeThread};
 use serde_json::{Map, Value as Json, json};
@@ -67,6 +67,11 @@ const ALPHA_SCHEMA: &str = r#"{
             "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
+        "seen": {
+            "fields": { "entry": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
         "notes": {
             "fields": {
                 "owner": { "type": "relation", "target": "users", "onDelete": "restrict", "required": false, "offboard": "reassign" }
@@ -89,9 +94,13 @@ const BETA_SCHEMA: &str = r#"{
 }"#;
 
 /// The hooks of `alpha`: `ctx.options.case` picks what the main hook does. Each case that writes logs a row of
-/// `alpha/log` first, so that a test sees that nothing of a failed delete stays.
+/// `alpha/log` first, so that a test sees that nothing of a failed delete stays. The `after` hooks of `alpha/notes`,
+/// `alpha/log` and `users` keep `collection:op:origin` in `alpha/seen`, which has no hook.
 const ALPHA: &str = "import { hooks, reject, auth } from 'ferrobase:server'
 const note = (ctx, entry) => ctx.db.create('alpha/log', { entry: typeof entry === 'string' ? entry : JSON.stringify(entry) })
+for (const [address, op] of [['alpha/notes', 'update'], ['alpha/log', 'create'], ['users', 'update']]) {
+    hooks.after(address, op, async (ctx) => { await ctx.db.create('alpha/seen', { entry: `${address}:${op}:${ctx.origin}` }) })
+}
 hooks.before('alpha/log', 'create', ({ record }) => {
     if (record.entry === 'nested') throw reject('nested_no', 'the before hook refuses')
 })
@@ -218,10 +227,26 @@ struct Server {
 }
 
 /// The server of `alpha` and `beta` with the users `leaver` (member, with the email and the user name), `heir` and
-/// `other`, and the note `n1` of `leaver`.
+/// `other`, and the note `n1` of `leaver`. It has no shared thread, so no `after` run runs.
 fn server() -> Server {
+    server_with(PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 0, ..PoolSettings::default() })
+}
+
+/// [`server`] with one shared thread of 8 places, on which the `after` runs run.
+fn server_with_after() -> Server {
+    server_with(PoolSettings {
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: 1,
+        shared_call_memory_bytes: support::CALL_MEMORY,
+        shared_thread_memory_bytes: 8 * support::CALL_MEMORY,
+        after_calls: 8,
+        ..PoolSettings::default()
+    })
+}
+
+fn server_with(settings: PoolSettings) -> Server {
     let timer = TestTimer::held();
-    let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 0, ..PoolSettings::default() };
     let pool = Pool::start_with_timer(bundle(&[("alpha", ALPHA), ("beta", BETA)]), Arc::new(schema()), settings, timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
@@ -315,9 +340,32 @@ impl Server {
 
     /// The entries of the log of `package`, in no order that matters.
     fn log(&self, package: &str) -> Vec<String> {
+        self.entries(&format!("{package}/log"))
+    }
+
+    /// The entries of `alpha/seen` (`collection:op:origin` of each `after` run), sorted, after the `after` runs settle.
+    fn seen(&self) -> Vec<String> {
+        let settled = support::tokio_runtime().block_on(async { tokio::time::timeout(support::HANG_GUARD, self.pool.settled()).await });
+        assert!(settled.is_ok(), "the after runs did not settle in {:?}; counts {:?}", support::HANG_GUARD, self.pool.counts());
+        self.entries("alpha/seen")
+    }
+
+    /// A client batch of `user`, as the sync server makes it: the session, the guards, then the write.
+    fn client_write(&self, user: &User, ops: Vec<Op>) {
+        let mut session = self.pool.session(&ops).unwrap_or_else(|_| panic!("the pool gave no session for the client batch"));
+        let origin = Origin::client("offboard-test".to_string(), user.clone());
+        if let Some(session) = session.as_mut() {
+            let old = vec![None; ops.len()];
+            self.pool.guard(session.as_mut(), user, &origin, &ops, &old).unwrap();
+        }
+        self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session).unwrap();
+    }
+
+    /// The entries of the collection `address`, sorted.
+    fn entries(&self, address: &str) -> Vec<String> {
         let mut rows: Vec<String> = self
             .db
-            .query(&admin(), &collection(&format!("{package}/log")), None)
+            .query(&admin(), &collection(address), None)
             .unwrap()
             .rows
             .into_iter()
@@ -527,6 +575,32 @@ fn the_hook_writes_commit_with_the_delete() {
         other => panic!("not the refusal of beta: {other:?}"),
     }
     server.unchanged();
+}
+
+/// The `after` hooks of a user delete get `ctx.origin` `offboard`: for the users row, for each reassigned row and for
+/// each write of `hooks.offboard`. A system write gets `server` and a client batch `client`; the writes of the `after`
+/// runs (`alpha/seen`) have no hook, so they add no entry.
+#[test]
+fn an_after_hook_of_an_offboard_write_has_the_origin_offboard() {
+    let server = server_with_after();
+    server.delete(Delete { to: Some(heir()), ..Delete::keep(json!({ "case": "commit" })) }).unwrap();
+    assert_eq!(server.seen(), ["alpha/log:create:offboard", "alpha/notes:update:offboard", "users:update:offboard"]);
+
+    let note = |owner: &str| Op::Update {
+        collection: collection("alpha/notes"),
+        id: RowId::from(test_id("n1")),
+        set: row(&[("owner", text(&test_id(owner)))]),
+    };
+    server.db.system_write(vec![note("other")], |_| Ok(())).unwrap();
+    server.client_write(&ferrobase_data::test_user(test_id("other"), "member"), vec![note("heir")]);
+    let want = [
+        "alpha/log:create:offboard",
+        "alpha/notes:update:client",
+        "alpha/notes:update:offboard",
+        "alpha/notes:update:server",
+        "users:update:offboard",
+    ];
+    assert_eq!(server.seen(), want);
 }
 
 /// The `before` hook sees the rows as they were before the core reassign, the main hook after it; the counts of both

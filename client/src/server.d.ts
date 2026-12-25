@@ -446,11 +446,13 @@ declare module 'ferrobase:server' {
      * data API with its dry run, which a remote CLI `record write` uses), `server` for a write of server code (a route, an
      * RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and for
      * each write of an `after` hook (a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit`
-     * hook makes inside the transaction of another write, whatever that write was. `client` is set only for a real client
-     * batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from clients, use
-     * `fieldRules`; `origin` is for a hook that must act differently for a client write.
+     * hook makes inside the transaction of another write, whatever that write was. `offboard` is for the commit of a user
+     * delete, as its `after` hooks see it: the users row, each reassigned row and each write of `hooks.offboard`. Only an
+     * `after` hook gets `offboard`; a test of `origin === 'server'` does not match it. `client` is set only for a real
+     * client batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from
+     * clients, use `fieldRules`; `origin` is for a hook that must act differently for a client write.
      */
-    export type HookOrigin = 'client' | 'server' | 'hook'
+    export type HookOrigin = 'client' | 'server' | 'hook' | 'offboard'
 
     /**
      * A guard of a `create`: `values` is the record as sent. A guard runs only for a user's op: `authority` is `user`.
@@ -459,7 +461,7 @@ declare module 'ferrobase:server' {
     export interface GuardCreateContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly values: Readonly<New<A>>
         readonly db: ReadDb
     }
@@ -467,7 +469,7 @@ declare module 'ferrobase:server' {
     export interface GuardUpdateContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly values: Readonly<Partial<New<A>>>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
@@ -476,7 +478,7 @@ declare module 'ferrobase:server' {
     export interface GuardDeleteContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
@@ -489,7 +491,7 @@ declare module 'ferrobase:server' {
         readonly record: Rec<A>
         readonly user: Caller | null
         readonly authority: HookAuthority
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly db: Tx
     }
     /** A `before` hook of an `update`: it changes `record` in place. */
@@ -498,7 +500,7 @@ declare module 'ferrobase:server' {
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly db: Tx
     }
     /** A `before` hook of a `delete`: it can only reject. */
@@ -506,7 +508,7 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly db: Tx
     }
     /** One record that a transaction changed: `record` is null for a delete, `old` is null for a create. */
@@ -522,19 +524,20 @@ declare module 'ferrobase:server' {
      * transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is
      * `full`, also when its writes use `tx.as(user)`. `origin` is that of the depth-0 write too, one value for the
      * transaction, so it is never `hook`: a record that a `before` hook wrote in a client transaction still shows `client`.
+     * It is never `offboard`: a user delete runs no `beforeCommit` hook.
      */
     export interface BeforeCommitContext<A extends Address> {
         readonly changes: Change<A>[]
         readonly user: Caller | null
         readonly authority: HookAuthority
-        readonly origin: Exclude<HookOrigin, 'hook'>
+        readonly origin: Exclude<HookOrigin, 'hook' | 'offboard'>
         readonly db: Tx
     }
     /**
      * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
      * `authority` is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook
-     * wrote with full authority in a client transaction still shows `user` and `client`. The writes of the hook's own `db`
-     * are a new transaction: their hooks see `server`.
+     * wrote with full authority in a client transaction still shows `user` and `client`. The commit of a user delete shows
+     * `offboard`. The writes of the hook's own `db` are a new transaction: their hooks see `server`.
      */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>

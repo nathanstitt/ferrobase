@@ -256,7 +256,9 @@ hooks.after('notes/notes', 'create', async ({ record, seq, db }: AfterCreateCont
     await full.transaction(async (tx: Tx) => tx.get('notes/notes', record.id))
     log.info('notes.after', 'made', { seq })
 })
-hooks.after('notes/notes', 'update', ({ record, old }: AfterUpdateContext<'notes/notes'>) => {
+hooks.after('notes/notes', 'update', ({ record, old, origin }: AfterUpdateContext<'notes/notes'>) => {
+    // A user delete reassigns rows: no message for each of them.
+    if (origin === 'offboard') return
     log.info('notes.after', 'changed', { from: old.title, to: record.title })
 })
 hooks.after('notes/notes', 'delete', ({ record, user, authority }: AfterDeleteContext<'notes/notes'>) => {

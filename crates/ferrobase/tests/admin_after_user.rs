@@ -132,15 +132,16 @@ impl Drop for TestServer {
     }
 }
 
-/// One expected hook row: `op` of the user `record`, seen with `user`, the authority `full` and the origin `server`.
-fn row(op: &str, record: &str, user: &Value) -> String {
-    json!([op, record, user, "full", "server"]).to_string()
+/// One expected hook row: `op` of the user `record`, seen with `user`, the authority `full` and `origin`.
+fn row(op: &str, record: &str, user: &Value, origin: &str) -> String {
+    json!([op, record, user, "full", origin]).to_string()
 }
 
 /// A signed-in owner (a manager) creates, changes and deletes members through R40, R43 and R44: the hooks get the
 /// owner, with the session of the request. A superuser by an API token (scopes `read` and `admin`) changes a member
 /// through R43: the hook gets the superuser. The CLI changes a member through the control socket: the hook gets
-/// `null`. Each has the authority `full` and the origin `server`, and the writes add no other hook row.
+/// `null`. Each has the authority `full` and the origin `server`, but the R44 delete has the origin `offboard`, and the
+/// writes add no other hook row.
 #[test]
 fn an_after_hook_of_an_admin_route_write_gets_the_signed_in_user() {
     let (app, tmp) = (fixture_app(), ferrobase_testlog::private_tempdir());
@@ -174,12 +175,12 @@ fn an_after_hook_of_an_admin_route_write_gets_the_signed_in_user() {
     let by_owner = json!({"id": owner, "role": "owner", "session": session("user")});
     let by_root = json!({"id": root, "role": "admin", "session": session("api_token")});
     let mut want = vec![
-        row("create", &m5, &by_owner),
-        row("update", &m1, &by_owner),
-        // A delete keeps the row in the state "deleted" (spec 6a): an update.
-        row("update", &m2, &by_owner),
-        row("update", &m3, &by_root),
-        row("update", &m4, &Value::Null),
+        row("create", &m5, &by_owner, "server"),
+        row("update", &m1, &by_owner, "server"),
+        // A delete keeps the row in the state "deleted" (spec 6a): an update, of the offboard write.
+        row("update", &m2, &by_owner, "offboard"),
+        row("update", &m3, &by_root, "server"),
+        row("update", &m4, &Value::Null, "server"),
     ];
     want.sort();
     assert_eq!(added, want);
