@@ -345,6 +345,44 @@ pub(crate) fn failed_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, St
     statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
 }
 
+/// A `waiting` job of [`crate::Database::queued_jobs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedJob {
+    /// The id of the job.
+    pub id: String,
+    /// The package of the job.
+    pub package: String,
+    /// The name of the job.
+    pub name: String,
+    /// The runs that started.
+    pub attempts: u32,
+    /// Ms: not before this time.
+    pub run_at: i64,
+    /// The dedupe key.
+    pub key: Option<String>,
+}
+
+/// The first `limit` waiting rows in run order (the order of [`CLAIM`]), and true when more wait.
+pub(crate) fn queued_rows(conn: &Connection, limit: usize) -> rusqlite::Result<(Vec<QueuedJob>, bool)> {
+    let mut statement =
+        conn.prepare("SELECT id, package, name, attempts, run_at, key FROM _jobs WHERE state = 'waiting' ORDER BY run_at, id LIMIT ?1")?;
+    let mut rows = statement
+        .query_map([i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)], |row| {
+            Ok(QueuedJob {
+                id: row.get(0)?,
+                package: row.get(1)?,
+                name: row.get(2)?,
+                attempts: row.get(3)?,
+                run_at: row.get(4)?,
+                key: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    Ok((rows, more))
+}
+
 /// The `run_at` of the next waiting job.
 pub(crate) fn next_run_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
     conn.query_row("SELECT min(run_at) FROM _jobs WHERE state = 'waiting'", [], |row| row.get(0))

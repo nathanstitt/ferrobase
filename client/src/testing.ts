@@ -78,10 +78,19 @@ export interface TestServer {
     fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
         /**
-         * Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. Rejects with
-         * `job_end_failed` when the server could not store the end of a run.
+         * Resolves when no schedule is due, no job runs and nothing is due NOW at the server's clock: a delayed job or a
+         * retry in backoff does not run (use `drain` for those). Rejects with `job_end_failed` when the server could not
+         * store the end of a run.
          */
         idle(): Promise<void>
+        /**
+         * As `idle`, then moves the server's clock to each next queued job that is due within `withinMs` of the time of
+         * the call (default 0, at most 30 days), and waits for its run. `now` is the time of the server at the end, and
+         * `rounds` the count of the moves. Rejects with `drain_limit` after 1,000 moves.
+         */
+        drain(options?: { withinMs?: number }): Promise<{ now: number; rounds: number }>
+        /** The queued jobs in run order, at most 1,000; `more` is true when there are more. Running jobs are not queued. */
+        list(): Promise<{ jobs: QueuedJob[]; more: boolean }>
     }
     readonly hooks: {
         /** Resolves when no `after` hook is queued or running. */
@@ -203,6 +212,18 @@ export interface SignedIn {
 export interface BrowserSession extends SignedIn {
     /** The `Set-Cookie` value of the refresh token of the session. */
     readonly setCookie: string
+}
+
+/** A queued job of `TestServer.jobs.list`. */
+export interface QueuedJob {
+    readonly id: string
+    readonly name: string
+    readonly package: string
+    /** The number of the next run: the `job.attempt` that its handler gets. */
+    readonly attempt: number
+    /** The time of the server's clock from which it can run, in ms since the Unix epoch. */
+    readonly nextRunAt: number
+    readonly key: string | null
 }
 
 /** A session of `TestServer.sessionClaim`. */
@@ -577,6 +598,46 @@ function listOf(path: string, answer: unknown, key: string): unknown[] {
     return list
 }
 
+function drainedOf(answer: unknown): { now: number; rounds: number } {
+    if (
+        typeof answer === 'object' &&
+        answer !== null &&
+        'now' in answer &&
+        typeof answer.now === 'number' &&
+        'rounds' in answer &&
+        typeof answer.rounds === 'number'
+    ) {
+        return { now: answer.now, rounds: answer.rounds }
+    }
+    throw new Error(`/_test/jobs-drain answered ${JSON.stringify(answer)}`)
+}
+
+function isQueuedJob(value: unknown): value is QueuedJob {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'id' in value &&
+        typeof value.id === 'string' &&
+        'name' in value &&
+        typeof value.name === 'string' &&
+        'package' in value &&
+        typeof value.package === 'string' &&
+        'attempt' in value &&
+        typeof value.attempt === 'number' &&
+        'nextRunAt' in value &&
+        typeof value.nextRunAt === 'number' &&
+        'key' in value &&
+        isTextOrNull(value.key)
+    )
+}
+
+function queuedOf(answer: unknown): { jobs: QueuedJob[]; more: boolean } {
+    const jobs = listOf('/_test/jobs-list', answer, 'jobs')
+    const more: unknown = typeof answer === 'object' && answer !== null && 'more' in answer ? answer.more : undefined
+    if (!jobs.every(isQueuedJob) || typeof more !== 'boolean') throw new Error(`/_test/jobs-list answered ${JSON.stringify(answer)}`)
+    return { jobs, more }
+}
+
 /** A text or `null`: the type of a field of a captured mail that the mail may not have. */
 function isTextOrNull(value: unknown): value is string | null {
     return value === null || typeof value === 'string'
@@ -735,6 +796,8 @@ export async function startServer(options: {
             async idle() {
                 await control(target, '/_test/jobs-idle', {})
             },
+            drain: async (options) => drainedOf(await control(target, '/_test/jobs-drain', { withinMs: options?.withinMs ?? 0 })),
+            list: async () => queuedOf(await control(target, '/_test/jobs-list', {})),
         },
         hooks: {
             async settled() {

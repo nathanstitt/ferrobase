@@ -172,6 +172,11 @@ pub trait Control: Send + Sync {
     /// Resolves when no schedule is due, no job runs and no job is due. Refused with `job_end_failed` when the end of a
     /// run since the start was not stored.
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>>;
+    /// Waits as [`Control::jobs_idle`], then moves the clock to each next waiting job that is due within `within_ms` of the
+    /// time of the call, and waits again. Refused with `drain_limit` past [`DRAIN_ROUNDS`] moves, and as `jobs_idle`.
+    fn jobs_drain(&self, within_ms: i64) -> Pin<Box<dyn Future<Output = Result<Drained, UserRefusal>> + Send>>;
+    /// The waiting jobs in run order: the answer of `/_test/jobs-list`.
+    fn jobs_list(&self) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>>;
     /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch; `None` (and the clock does not
     /// move) when the time would overflow.
     fn advance(&self, by_ms: i64) -> Option<i64>;
@@ -201,6 +206,15 @@ pub trait Control: Send + Sync {
     fn open_sockets(&self) -> usize;
     /// A read or a write of one record with full authority (ruling 11): the answer of `/_test/record`.
     fn record(&self, request: RecordRequest) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>>;
+}
+
+/// The end of a drain (`/_test/jobs-drain`): the time of the clock, and the moves of the clock that it made.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct Drained {
+    /// In milliseconds since the Unix epoch.
+    pub now: i64,
+    /// The moves of the clock.
+    pub rounds: u32,
 }
 
 /// A session that `/_test/session` with `cookie: true` made: the user and its access token, and the `Set-Cookie` of its
@@ -1182,32 +1196,52 @@ impl Control for Running {
     }
 
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>> {
+        Box::pin(jobs_quiet(self.jobs.clone(), self.cron.clone()))
+    }
+
+    fn jobs_drain(&self, within_ms: i64) -> Pin<Box<dyn Future<Output = Result<Drained, UserRefusal>> + Send>> {
         let (jobs, cron) = (self.jobs.clone(), self.cron.clone());
-        // A task that ended with the server ends the wait. A request holds the tasks until it answers, so a stop that comes
-        // while a test still waits stops the runner at the end of that request. The stop waits for that request at most
-        // `STOP_LIMIT` (ruling 3b, `Slot::clear_router`); a reset waits for it with no bound (ruling 3a).
+        let (clock, database) = (self.clock.clone(), self.database.clone());
+        // Fixed at the call, so a chain of retries or of new jobs cannot push it.
+        let bound = ferrobase_data::Clock::now_ms(clock.as_ref()).saturating_add(within_ms);
         Box::pin(async move {
-            let Some(jobs) = jobs.upgrade() else { return Ok(()) };
-            let cron = match cron {
-                Some(cron) => match cron.upgrade() {
-                    Some(cron) => Some(cron),
-                    None => return Ok(()),
-                },
-                None => None,
-            };
-            let idle = |cron: &Option<Arc<Cron>>| -> Pin<Box<dyn Future<Output = ()> + Send>> {
-                match cron {
-                    Some(cron) => Box::pin(cron.idle()),
-                    None => Box::pin(std::future::ready(())),
+            let mut rounds = 0;
+            loop {
+                jobs_quiet(jobs.clone(), cron.clone()).await?;
+                let database = database.upgrade().ok_or_else(stopped)?;
+                let next = job_read(move || database.next_job_at()).await?;
+                let now = ferrobase_data::Clock::now_ms(clock.as_ref());
+                let Some(next) = next.filter(|next| *next <= bound) else { return Ok(Drained { now, rounds }) };
+                if rounds == DRAIN_ROUNDS {
+                    let message = format!("jobs were still due after {DRAIN_ROUNDS} moves of the clock");
+                    return Err(UserRefusal { status: StatusCode::CONFLICT, code: "drain_limit".to_string(), message });
                 }
-            };
-            if !until_quiet(|| idle(&cron), || jobs.idle(), IDLE_ROUNDS).await {
-                tracing::warn!(
-                    rounds = IDLE_ROUNDS,
-                    "/_test/jobs-idle: jobs or schedules were still pending after the last round; it answers anyway"
-                );
+                // `bound` is an `i64`, so the move to a time within it does not overflow.
+                clock.advance(next.saturating_sub(now).max(0));
+                rounds += 1;
             }
-            job_ends(&jobs)
+        })
+    }
+
+    fn jobs_list(&self) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>> {
+        let database = self.database.clone();
+        Box::pin(async move {
+            let database = database.upgrade().ok_or_else(stopped)?;
+            let (rows, more) = job_read(move || database.queued_jobs(JOBS_LISTED)).await?;
+            let jobs: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|job| {
+                    json!({
+                        "id": job.id,
+                        "name": job.name,
+                        "package": job.package,
+                        "attempt": job.attempts.saturating_add(1),
+                        "nextRunAt": job.run_at,
+                        "key": job.key,
+                    })
+                })
+                .collect();
+            Ok(json!({"jobs": jobs, "more": more}))
         })
     }
 
@@ -1481,6 +1515,47 @@ async fn session_answer(auth: &Arc<Auth>, email: String, refresh: bool) -> Resul
     .map_err(refuse)
 }
 
+/// The wait of `/_test/jobs-idle`: until no schedule is due, no job runs and no job is due; then [`job_ends`].
+///
+/// A task that ended with the server ends the wait. A request holds the tasks until it answers, so a stop that comes while
+/// a test still waits stops the runner at the end of that request. The stop waits for that request at most `STOP_LIMIT`
+/// (ruling 3b, `Slot::clear_router`); a reset waits for it with no bound (ruling 3a).
+async fn jobs_quiet(jobs: Weak<Jobs>, cron: Option<Weak<Cron>>) -> Result<(), UserRefusal> {
+    let Some(jobs) = jobs.upgrade() else { return Ok(()) };
+    let cron = match cron {
+        Some(cron) => match cron.upgrade() {
+            Some(cron) => Some(cron),
+            None => return Ok(()),
+        },
+        None => None,
+    };
+    let idle = |cron: &Option<Arc<Cron>>| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        match cron {
+            Some(cron) => Box::pin(cron.idle()),
+            None => Box::pin(std::future::ready(())),
+        }
+    };
+    if !until_quiet(|| idle(&cron), || jobs.idle(), IDLE_ROUNDS).await {
+        tracing::warn!(
+            rounds = IDLE_ROUNDS,
+            "/_test/jobs-idle: jobs or schedules were still pending after the last round; it answers anyway"
+        );
+    }
+    job_ends(&jobs)
+}
+
+/// A read of the job table on a blocking thread.
+async fn job_read<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, ferrobase_data::QueryError> + Send + 'static,
+) -> Result<T, UserRefusal> {
+    let failed = |error: String| UserRefusal {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "server_error".to_string(),
+        message: format!("the jobs were not read: {error}"),
+    };
+    ferrobase_log::spawn_blocking(read).await.map_err(|error| failed(error.to_string()))?.map_err(|error| failed(error.to_string()))
+}
+
 /// `job_end_failed` when the end of a run since the start was not stored: the state of the jobs is then not what the
 /// test made.
 fn job_ends(jobs: &Jobs) -> Result<(), UserRefusal> {
@@ -1492,6 +1567,15 @@ fn job_ends(jobs: &Jobs) -> Result<(), UserRefusal> {
 
 /// The most rounds that `/_test/jobs-idle` waits (`until_quiet`).
 const IDLE_ROUNDS: usize = 16;
+
+/// The largest `withinMs` of `/_test/jobs-drain`: 30 days.
+const DRAIN_WITHIN_MAX_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+/// The most moves of the clock of one `/_test/jobs-drain`.
+const DRAIN_ROUNDS: u32 = 1_000;
+
+/// The most jobs that `/_test/jobs-list` answers.
+const JOBS_LISTED: usize = 1_000;
 
 /// Waits until no job and no schedule is pending. A round waits for the schedules, then for the jobs (a fire of a schedule
 /// adds a job, and a job can add a job), then checks the schedules once more without waiting: a schedule that came due
@@ -1513,6 +1597,8 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 }
 
 /// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
+/// `/_test/jobs-drain` `{"withinMs": n}` (n of 0 to 30 days) answers `{"now", "rounds"}` (409 `drain_limit` past 1,000
+/// moves of the clock), `/_test/jobs-list` `{}` answers `{"jobs": [...], "more"}`,
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
 /// for the user that has the email (404 `not_found` for none; with `"cookie": true` the refresh cookie too). Plan test-e2e,
@@ -1545,10 +1631,12 @@ pub fn control_paths() -> Vec<&'static str> {
 }
 
 /// The one list of the control routes, which [`control_router`] and [`control_paths`] both read.
-fn control_routes() -> [(&'static str, axum::routing::MethodRouter<Arc<dyn Control>>); 9] {
+fn control_routes() -> [(&'static str, axum::routing::MethodRouter<Arc<dyn Control>>); 11] {
     [
         ("/_test/settled", post(settled)),
         ("/_test/jobs-idle", post(jobs_idle)),
+        ("/_test/jobs-drain", post(jobs_drain)),
+        ("/_test/jobs-list", post(jobs_list)),
         ("/_test/clock", post(clock)),
         ("/_test/user", post(user)),
         ("/_test/session", post(session)),
@@ -1635,6 +1723,30 @@ async fn settled(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Va
 async fn jobs_idle(State(control): State<Arc<dyn Control>>) -> Response {
     match control.jobs_idle().await {
         Ok(()) => Json(json!({})).into_response(),
+        Err(refusal) => refused(refusal),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DrainBody {
+    within_ms: i64,
+}
+
+async fn jobs_drain(State(control): State<Arc<dyn Control>>, Body(body): Body<DrainBody>) -> Response {
+    if !(0..=DRAIN_WITHIN_MAX_MS).contains(&body.within_ms) {
+        let message = format!("withinMs is a whole number from 0 to {DRAIN_WITHIN_MAX_MS}");
+        return refused(UserRefusal { status: StatusCode::BAD_REQUEST, code: "bad_request".to_string(), message });
+    }
+    match control.jobs_drain(body.within_ms).await {
+        Ok(drained) => Json(drained).into_response(),
+        Err(refusal) => refused(refusal),
+    }
+}
+
+async fn jobs_list(State(control): State<Arc<dyn Control>>, Body(EmptyBody {}): Body<EmptyBody>) -> Response {
+    match control.jobs_list().await {
+        Ok(answer) => Json(answer).into_response(),
         Err(refusal) => refused(refusal),
     }
 }

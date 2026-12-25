@@ -110,6 +110,30 @@ it('jobs.idle waits for a delayed job after clock.advance', async () => {
 // The requests that the test sends while the gate of the hook is closed (a count, not a time).
 const PROBES_WHILE_GATED = 200
 
+it('jobs.drain runs a delayed job', async () => {
+    const server = await start()
+    const before = await server.clock.now()
+    await server.fetch('/api/notes/later/d1', { method: 'POST' })
+    await server.jobs.idle()
+    expect(await mark(server, 'd1')).toBeNull()
+    const drained = await server.jobs.drain({ withinMs: 120_000 })
+    expect(drained.rounds).toBe(1)
+    expect(drained.now).toBeGreaterThanOrEqual(before + 60_000)
+    expect(await mark(server, 'd1')).toBe('done')
+})
+
+it('jobs.list gives the queued jobs', async () => {
+    const server = await start()
+    const before = await server.clock.now()
+    await server.fetch('/api/notes/later/l1', { method: 'POST' })
+    const { jobs, more } = await server.jobs.list()
+    expect(more).toBe(false)
+    expect(jobs.map(({ name, package: of, attempt, key }) => ({ name, of, attempt, key }))).toEqual([
+        { name: 'mark', of: 'notes', attempt: 1, key: null },
+    ])
+    expect(jobs[0]?.nextRunAt).toBeGreaterThan(before)
+})
+
 it('hooks.settled waits for an after hook', async () => {
     // The call limit of an `after` hook (10 s by default) ends a hook that waits at its gate. On a slow machine the probes
     // took longer than that (the hook's reads of its gate share the one shared thread with the probes), so this server has

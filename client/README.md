@@ -433,11 +433,15 @@ import { startServer } from '@ferrobase/client/testing'
 
 const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
 await server.clock.advance(60_000) // moves the clock of jobs, cron, timers and auth
-await server.jobs.idle() // no schedule is due and no job runs; rejects with `job_end_failed` when the end of a run was not stored
+await server.jobs.idle() // nothing is due NOW and no job runs; rejects with `job_end_failed` when the end of a run was not stored
+await server.jobs.drain({ withinMs: 120_000 }) // also runs each delayed job and retry that is due within 120 s
+const { jobs, more } = await server.jobs.list() // the queued jobs, at most 1,000
 await server.hooks.settled() // no `after` hook is queued or running
 const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
+
+The `key` of a job of `server.jobs.list()` is the key as the server stores it. For a job that another package enqueued, it is `<caller>\0<key>`: the name of the package that called, a NUL character, then the key.
 
 The options of `startServer` are `app` (required), `prebuilt`, `env`, `settings`, `throttles` and `binary`. `prebuilt` is a directory that `ferrobase build` made (`--prebuilt`): the server then builds nothing. Without `prebuilt`, the server builds the web app one time into a private temporary directory, and each reset uses that build. `env`, `settings` and `throttles` are below.
 

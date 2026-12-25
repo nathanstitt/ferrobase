@@ -7718,6 +7718,15 @@ impl Database {
         self.with_reader(|conn| crate::jobs::next_run_at_free(conn, full_json).map_err(storage))
     }
 
+    /// The first `limit` waiting jobs in run order, and true when more wait (read on a reader connection).
+    ///
+    /// # Errors
+    ///
+    /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
+    pub fn queued_jobs(&self, limit: usize) -> Result<(Vec<crate::jobs::QueuedJob>, bool), QueryError> {
+        self.with_reader(|conn| crate::jobs::queued_rows(conn, limit).map_err(storage))
+    }
+
     /// Sends one command of the job runner to the writer and waits for its answer.
     fn job_command(&self, command: crate::jobs::JobCommand) -> Result<crate::jobs::JobAnswer, WriteError> {
         let (reply, answer) = mpsc::channel();

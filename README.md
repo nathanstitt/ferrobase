@@ -6076,6 +6076,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 - `jobs.define(name, run, { concurrency })` caps the runs of one job name at one time (1 to 1,000). A job that hangs then holds only its own places. With no value there is no cap.
 - A job has a run at least one time for one enqueue. A failure, a stop of the server or the end of its thread can make it run again, so a job must be safe to run again. Each write of a run has a write key, so a run that starts again does not repeat a write that committed.
 - When the server cannot store the end of a run, the row stays `running` until the next start, the log gets `job_end_failed`, a fresh seed fails, and `server.jobs.idle()` of a test rejects with `job_end_failed`.
+- In a test, `server.jobs.idle()` resolves when nothing is due NOW at the server clock. It does not run a delayed job or a retry in backoff: use `server.jobs.drain({ withinMs })` for those. `server.jobs.list()` gives the queued jobs. These calls use the routes `/_test/jobs-idle`, `/_test/jobs-drain` and `/_test/jobs-list` of `ferrobase test-server` (see `client/README.md`).
 - A run that fails goes back to waiting after 10 s, then 20 s, 40 s and so on, up to `--job-retry-max-ms`. After the last attempt the job is `failed`, with its error, and stays for `--failed-job-retention-days`.
 - A job has full authority and no caller. A job that acts for a user uses `db.as(user)`.
 
