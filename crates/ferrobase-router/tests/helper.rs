@@ -2909,16 +2909,25 @@ fn g40_give_applies_each_directory_before_the_next() {
     assert_eq!(seen, Vec::<String>::new(), "no entry of a refused batch is changed");
 }
 
-/// The change time of `path` (with no follow of a link): a change of owner, also to the same owner, sets it.
-fn ctime_of(path: &Path) -> (i64, i64) {
-    let meta = std::fs::symlink_metadata(path).unwrap();
-    (meta.ctime(), meta.ctime_nsec())
+/// The group of `path` (with no follow of a link).
+fn gid_of(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path).unwrap().gid()
+}
+
+/// A group of the test user that is not its own group: a change to it, and from it, needs no root. The test fails when
+/// the user has none.
+fn supplementary_gid() -> u32 {
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    let groups = String::from_utf8(groups.stdout).unwrap();
+    let own = own_ids().1;
+    groups.split_whitespace().map(|gid| gid.parse().unwrap()).find(|gid| *gid != own).expect("a supplementary group")
 }
 
 /// G42 (fix round 1, I2): an entry that a slot uid swaps after the check of its batch and before its change is
 /// `bad_path`, and the file or link that took its name does not change. The seam swaps the checked file `f` for a hard
 /// link to a file of another org (another inode, two links), then the checked link `l` for another link. The twin:
-/// with no swap the give passes.
+/// with no swap the give passes, and it changes the group of each entry. A change shows in the group, not in the change
+/// time, which can be equal for two changes of one clock tick: each entry has another group before the give.
 #[test]
 fn g42_an_entry_swapped_after_its_check_is_bad_path_and_changes_nothing() {
     let parent = private_dir();
@@ -2932,32 +2941,35 @@ fn g42_an_entry_swapped_after_its_check_is_bad_path_and_changes_nothing() {
     std::fs::write(&other, "y").unwrap();
     let root_fd = ferrobase_router::privileged::open_root(&root).unwrap();
     let target = GiveTarget::Org("a".into());
+    let (own, foreign) = (own_ids().1, supplementary_gid());
+    let entries = [data.clone(), data.join("f"), data.join("l")];
+    for path in entries.iter().chain([&other]) {
+        std::os::unix::fs::lchown(path, None, Some(foreign)).unwrap();
+    }
     let twin = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |_| {});
     assert_eq!(twin.map(|plan| plan.entries), Ok(3), "the twin: data, f and l");
+    assert_eq!(entries.each_ref().map(|path| gid_of(path)), [own; 3], "the twin: the give changed the group of each entry");
 
-    let mut after_swap = None;
     let raced = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
         if name == "f" {
             std::fs::remove_file(data.join("f")).unwrap();
             std::fs::hard_link(&other, data.join("f")).unwrap();
-            after_swap = Some(ctime_of(&other));
         }
     });
     assert_eq!(raced.map(|_| ()), Err(PrivError::Code(Code::BadPath)), "a file swapped for a hard link");
-    assert_eq!(Some(ctime_of(&other)), after_swap, "the file of the other org did not change");
+    assert_eq!(gid_of(&other), foreign, "the file of the other org did not change");
 
     std::fs::remove_file(data.join("f")).unwrap();
     std::fs::write(data.join("f"), "f").unwrap();
-    let mut after_swap = None;
     let raced = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
         if name == "l" {
             std::fs::remove_file(data.join("l")).unwrap();
             std::os::unix::fs::symlink("elsewhere", data.join("l")).unwrap();
-            after_swap = Some(ctime_of(&data.join("l")));
+            std::os::unix::fs::lchown(data.join("l"), None, Some(foreign)).unwrap();
         }
     });
     assert_eq!(raced.map(|_| ()), Err(PrivError::Code(Code::BadPath)), "a link swapped for another link");
-    assert_eq!(Some(ctime_of(&data.join("l"))), after_swap, "the new link did not change");
+    assert_eq!(gid_of(&data.join("l")), foreign, "the new link did not change");
 }
 
 /// The key of the tree of S1 with the code of the seal before its read in batches (fix round 1, I3): the read in

@@ -632,7 +632,8 @@ impl StoreError {
     }
 }
 
-/// Checks `slug` for a new org: the org name rule of the shard (ruling 24), then the reserved list (ruling 6).
+/// Checks `slug` for a new org: the org name rule of the shard (ruling 24), then the reserved list (ruling 6), then the
+/// rule of a DNS label, as the slug is the first label of the host of the org.
 ///
 /// # Errors
 ///
@@ -643,6 +644,9 @@ pub fn check_slug(slug: &str) -> Result<(), StoreError> {
     }
     if RESERVED_SLUGS.contains(&slug) || slug.starts_with(ARCHIVED_PREFIX) {
         return Err(StoreError::SlugReserved);
+    }
+    if !ferrobase_shard_protocol::is_dns_name(slug) {
+        return Err(StoreError::InvalidSlug);
     }
     Ok(())
 }
@@ -1674,12 +1678,12 @@ impl Store {
     /// The rows of the name table `table`: of the org `org` (an org id), or of each org.
     async fn names_of(&self, table: &'static NameSql, org: Option<&str>) -> Result<Vec<NameRow>, StoreError> {
         #[cfg(feature = "test-support")]
-        if org.is_some() && std::ptr::eq(table, &MAIL_DOMAINS) && self.take_failing_name_read() {
+        if org.is_some() && table.verified_event == MAIL_DOMAINS.verified_event && self.take_failing_name_read() {
             return Err(StoreError::Closed);
         }
         #[cfg(feature = "test-support")]
         if org.is_none() {
-            self.count_list_read(if std::ptr::eq(table, &HOSTNAMES) { 1 } else { 2 });
+            self.count_list_read(if table.verified_event == HOSTNAMES.verified_event { 1 } else { 2 });
         }
         let org = org.map(str::to_owned);
         self.read(move |conn| {
@@ -2177,7 +2181,7 @@ struct NameSql {
 }
 
 /// The statements of `hostnames`.
-static HOSTNAMES: NameSql = NameSql {
+const HOSTNAMES: NameSql = NameSql {
     state_of: "SELECT state, fails FROM hostnames WHERE name = ?1 AND org = ?2",
     holder_of: "SELECT org FROM hostnames WHERE name = ?1",
     insert_verified: "INSERT INTO hostnames (name, org, state, primary_name, added_at, checked_at, verified_at, fails)
@@ -2202,7 +2206,7 @@ static HOSTNAMES: NameSql = NameSql {
 };
 
 /// The statements of `mail_domains`. A domain has no primary: its rows give 0 in that column.
-static MAIL_DOMAINS: NameSql = NameSql {
+const MAIL_DOMAINS: NameSql = NameSql {
     state_of: "SELECT state, fails FROM mail_domains WHERE name = ?1 AND org = ?2",
     holder_of: "SELECT org FROM mail_domains WHERE name = ?1",
     insert_verified: "INSERT INTO mail_domains (name, org, state, added_at, checked_at, verified_at, fails)

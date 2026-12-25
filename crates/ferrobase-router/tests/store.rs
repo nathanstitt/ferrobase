@@ -153,21 +153,21 @@ async fn t3_a_reserved_slug_is_refused() {
     }
 }
 
-/// T4: a slug that fails `is_org_name` is `invalid_slug`; the twin, a good slug, passes.
+/// T4: a slug that is no org name, or no DNS label of its host (a hyphen last), is `invalid_slug`; the twin, a good
+/// slug, passes.
 #[tokio::test]
 async fn t4_a_bad_slug_is_invalid() {
     let dir = private_dir();
     let store = Store::open_file(&file_in(&dir)).unwrap();
     let long = "a".repeat(64);
-    for slug in ["", "-acme", "Acme", "ac_me", "ac.me", "ac/me", "../x", "ac me", "é", long.as_str()] {
-        assert!(!ferrobase_shard_protocol::is_org_name(slug), "{slug}");
+    for slug in ["", "-acme", "Acme", "ac_me", "ac.me", "ac/me", "../x", "ac me", "é", "acme-", "a-b-", "-", long.as_str()] {
         let error = store.create_org(new_org(slug), 1).await.unwrap_err();
         assert!(matches!(error, StoreError::InvalidSlug), "{slug}: {error:?}");
         assert_eq!(error.code(), "invalid_slug");
     }
     assert!(store.orgs().await.unwrap().is_empty());
     let longest = "a".repeat(63);
-    for slug in ["acme", "0acme", "a-b-", longest.as_str()] {
+    for slug in ["acme", "0acme", "a-b", longest.as_str()] {
         store.create_org(new_org(slug), 1).await.unwrap();
     }
     assert_eq!(store.orgs().await.unwrap().len(), 4);

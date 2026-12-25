@@ -7236,7 +7236,7 @@ sudo -u ferrobase-router ferrobase-router --root /srv/ferrobase-router org list
 | `upgrade start\|status\|halt\|resume\|revert` | A rollout of a new binary (see "Rollouts and `bin/`"). |
 | `shard list` | The shards: for each one its `name`, its key (`app` and the `binary` SHA-256), `generation`, `pid`, `slot` (`Helper` mode), `shared`, `cap`, `orgs`, `full` (it holds `cap` orgs, or it answered that it is full) and `ending` (it ended or stops; no org goes there). |
 
-A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`, not first a hyphen). These slugs are reserved: `admin`, `www`, `services`, `imap`, `smtp`, `api`, `mail`, `mx`, `archived`, `autoconfig`, `autodiscover`, `mta-sts`, and each slug that starts with `archived-`. A slug is never free again: a deleted or purged org keeps its row. A purge that a restart cut goes on at the next start. The body of an admin request is at most 64 KiB, and the head and the body of a request must come in 30 s. The op itself has no time limit: a build or a package operation can run for longer.
+A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`) and is a DNS label, so no hyphen is first or last. These slugs are reserved: `admin`, `www`, `services`, `imap`, `smtp`, `api`, `mail`, `mx`, `archived`, `autoconfig`, `autodiscover`, `mta-sts`, and each slug that starts with `archived-`. A slug is never free again: a deleted or purged org keeps its row. A purge that a restart cut goes on at the next start. The body of an admin request is at most 64 KiB, and the head and the body of a request must come in 30 s. The op itself has no time limit: a build or a package operation can run for longer.
 
 ### Create an org
 
