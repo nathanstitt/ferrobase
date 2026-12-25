@@ -93,7 +93,8 @@ pub enum KvOp {
         /// The most keys: 1 to [`MAX_KV_LIST`].
         limit: usize,
     },
-    /// One hit on the fixed-window counter `key`: it counts only when the window has fewer than `max` hits.
+    /// One hit on the fixed-window counter `key` that counts `cost` hits: it counts only when the window has room for the
+    /// cost (its count plus `cost` is at most `max`). A refused hit counts nothing.
     Limit {
         /// The package whose counters the operation sees.
         package: String,
@@ -103,6 +104,8 @@ pub enum KvOp {
         max: i64,
         /// The length of a window in milliseconds: 1 to [`MAX_KV_TTL_MS`].
         window_ms: i64,
+        /// The hits that this one hit counts: 0 to [`MAX_KV_LIMIT_MAX`]; 1 for a plain hit.
+        cost: i64,
     },
 }
 
@@ -136,9 +139,11 @@ pub enum KvAnswer {
     Limit {
         /// True when the hit counted.
         allowed: bool,
-        /// The hits that the window still allows after this one; 0 for a refusal.
+        /// The hits that the window still allows after this one; for a refusal, the hits that the live window still allows
+        /// (`max` when no window is live).
         remaining: i64,
-        /// For a refusal, the milliseconds until the window ends (at least 1); 0 when the hit counted.
+        /// For a refusal, the milliseconds until the window ends (at least 1); 0 when the hit counted, and 0 for a cost above
+        /// `max`, which no window allows.
         retry_after_ms: i64,
     },
 }
@@ -160,7 +165,7 @@ fn check_key(field: &str, key: &str, least: usize) -> Result<(), DbError> {
 
 /// The checks of the operation (the JS half makes them first): a key of 1 to 512 bytes, a value of JSON text of at most 64
 /// KiB, a time to live of 1 ms to 30 days, a limit of 1 to 1,000, a prefix and an after of at most 512 bytes, a max of 1 to
-/// 1,000,000 and a window of 1 ms to 30 days.
+/// 1,000,000, a window of 1 ms to 30 days and a cost of 0 to 1,000,000.
 fn check(op: &KvOp) -> Result<(), DbError> {
     match op {
         KvOp::Get { key, .. } | KvOp::Delete { key, .. } => check_key("key", key, 1),
@@ -184,13 +189,16 @@ fn check(op: &KvOp) -> Result<(), DbError> {
             }
             Ok(())
         }
-        KvOp::Limit { key, max, window_ms, .. } => {
+        KvOp::Limit { key, max, window_ms, cost, .. } => {
             check_key("key", key, 1)?;
             if !(1..=MAX_KV_LIMIT_MAX).contains(max) {
                 return Err(refused("max", format!("a max is 1 to {MAX_KV_LIMIT_MAX}")));
             }
             if !(1..=MAX_KV_TTL_MS).contains(window_ms) {
                 return Err(refused("window", format!("a window is 1 to {MAX_KV_TTL_MS} milliseconds")));
+            }
+            if !(0..=MAX_KV_LIMIT_MAX).contains(cost) {
+                return Err(refused("cost", format!("a cost is 0 to {MAX_KV_LIMIT_MAX}")));
             }
             Ok(())
         }
@@ -220,7 +228,7 @@ fn upper_bound(prefix: &str) -> Option<String> {
 ///
 /// # Errors
 ///
-/// `invalid_row` for a key, a value, a time to live, a limit, a prefix, an after, a max or a window that is out of its
+/// `invalid_row` for a key, a value, a time to live, a limit, a prefix, an after, a max, a window or a cost that is out of its
 /// limit; `storage` for a failure of SQLite.
 pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAnswer, DbError> {
     check(op)?;
@@ -287,34 +295,45 @@ pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAn
             }
             Ok(KvAnswer::Keys { rows, more })
         }
-        KvOp::Limit { package, key, max, window_ms } => {
-            // One statement counts the hit: a new counter, a counter whose window ended (a new window), or a counter below
-            // `max`. A full live window makes the `WHERE` of the update false, so the row stays as it is and no row returns.
+        KvOp::Limit { package, key, max, window_ms, cost } => {
+            // One statement counts the hit with its cost: a new counter, a counter whose window ended (a new window), or a
+            // live counter with room for the cost. Else the `WHERE` of the insert (a cost above `max`) or of the update is
+            // false, so no row is made or changed and no row returns. The `WHERE` of the `SELECT` comes before `ON CONFLICT`,
+            // so SQLite parses the upsert.
             let mut statement = conn
                 .prepare_cached(
-                    "INSERT INTO _kv_limits (package, key, count, window_end) VALUES (?1, ?2, 1, ?3 + ?4) \
+                    "INSERT INTO _kv_limits (package, key, count, window_end) SELECT ?1, ?2, ?6, ?3 + ?4 WHERE ?6 <= ?5 \
                      ON CONFLICT (package, key) DO UPDATE SET \
-                     count = CASE WHEN _kv_limits.window_end <= ?3 THEN 1 ELSE _kv_limits.count + 1 END, \
-                     window_end = CASE WHEN _kv_limits.window_end <= ?3 THEN excluded.window_end ELSE _kv_limits.window_end END \
-                     WHERE _kv_limits.window_end <= ?3 OR _kv_limits.count < ?5 \
+                     count = CASE WHEN _kv_limits.window_end <= ?3 THEN ?6 ELSE _kv_limits.count + ?6 END, \
+                     window_end = CASE WHEN _kv_limits.window_end <= ?3 THEN ?3 + ?4 ELSE _kv_limits.window_end END \
+                     WHERE (_kv_limits.window_end <= ?3 AND ?6 <= ?5) OR (_kv_limits.window_end > ?3 AND _kv_limits.count + ?6 <= ?5) \
                      RETURNING count, window_end",
                 )
                 .map_err(|error| storage(&error))?;
-            let mut rows = statement.query(params![package, key, now_ms, window_ms, max]).map_err(|error| storage(&error))?;
+            let mut rows = statement.query(params![package, key, now_ms, window_ms, max, cost]).map_err(|error| storage(&error))?;
             let counted: Option<i64> =
                 rows.next().map_err(|error| storage(&error))?.map(|row| row.get(0)).transpose().map_err(|error| storage(&error))?;
             drop(rows);
             if let Some(count) = counted {
                 return Ok(KvAnswer::Limit { allowed: true, remaining: max.saturating_sub(count).max(0), retry_after_ms: 0 });
             }
-            // A refusal (ruling 4): the window end of the full counter, read in the same transaction of the writer.
+            // A refusal (ruling 4): the live counter, read in the same transaction of the writer.
             let mut statement = conn
-                .prepare_cached("SELECT window_end FROM _kv_limits WHERE package = ?1 AND key = ?2")
+                .prepare_cached("SELECT count, window_end FROM _kv_limits WHERE package = ?1 AND key = ?2 AND window_end > ?3")
                 .map_err(|error| storage(&error))?;
-            let mut rows = statement.query(params![package, key]).map_err(|error| storage(&error))?;
-            let window_end: Option<i64> =
-                rows.next().map_err(|error| storage(&error))?.map(|row| row.get(0)).transpose().map_err(|error| storage(&error))?;
-            let Some(window_end) = window_end else {
+            let mut rows = statement.query(params![package, key, now_ms]).map_err(|error| storage(&error))?;
+            let live: Option<(i64, i64)> = rows
+                .next()
+                .map_err(|error| storage(&error))?
+                .map(|row| Ok::<_, rusqlite::Error>((row.get(0)?, row.get(1)?)))
+                .transpose()
+                .map_err(|error| storage(&error))?;
+            let remaining = live.map_or(*max, |(count, _)| max.saturating_sub(count).max(0));
+            // No window allows a cost above `max`: a retry does not help.
+            if cost > max {
+                return Ok(KvAnswer::Limit { allowed: false, remaining, retry_after_ms: 0 });
+            }
+            let Some((_, window_end)) = live else {
                 return Err(DbError {
                     code: "storage",
                     message: "the counter of a refused limit hit is not in the key-value table".into(),
@@ -322,7 +341,7 @@ pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAn
                     reason: None,
                 });
             };
-            Ok(KvAnswer::Limit { allowed: false, remaining: 0, retry_after_ms: window_end.saturating_sub(now_ms).max(1) })
+            Ok(KvAnswer::Limit { allowed: false, remaining, retry_after_ms: window_end.saturating_sub(now_ms).max(1) })
         }
     }
 }

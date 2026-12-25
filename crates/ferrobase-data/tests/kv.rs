@@ -63,7 +63,18 @@ fn reopen(fx: Fx) -> Fx {
 }
 
 fn limit(package: &str, key: &str, max: i64, window_ms: i64) -> KvOp {
-    KvOp::Limit { package: package.into(), key: key.into(), max, window_ms }
+    costly(package, key, max, window_ms, 1)
+}
+
+/// A hit on (`package`, `key`) that counts `cost` hits.
+fn costly(package: &str, key: &str, max: i64, window_ms: i64, cost: i64) -> KvOp {
+    KvOp::Limit { package: package.into(), key: key.into(), max, window_ms, cost }
+}
+
+/// A hit that did not count, with `remaining` hits left in the live window; the window ends after `retry_after_ms` (0 for a
+/// cost above `max`, which no window allows).
+fn refused_with(remaining: i64, retry_after_ms: i64) -> KvAnswer {
+    KvAnswer::Limit { allowed: false, remaining, retry_after_ms }
 }
 
 /// A hit that counted, with `remaining` hits left in the window.
@@ -611,6 +622,8 @@ fn limit_values_out_of_range_are_invalid_row_and_the_bounds_pass() {
         (limit("app", "k", MAX_KV_LIMIT_MAX + 1, 1000), "max"),
         (limit("app", "k", 1, 0), "window"),
         (limit("app", "k", 1, MAX_KV_TTL_MS + 1), "window"),
+        (costly("app", "k", 1, 1000, -1), "cost"),
+        (costly("app", "k", 1, 1000, MAX_KV_LIMIT_MAX + 1), "cost"),
     ];
     for (op, field) in bad {
         let error = refusal(&fx, op.clone());
@@ -618,6 +631,57 @@ fn limit_values_out_of_range_are_invalid_row_and_the_bounds_pass() {
     }
     assert_eq!(fx.limit_keys(), BTreeSet::new(), "a refused value makes no counter");
     assert_eq!(fx.kv(limit("app", &long_key, MAX_KV_LIMIT_MAX, MAX_KV_TTL_MS)), allowed(MAX_KV_LIMIT_MAX - 1));
+    assert_eq!(fx.kv(costly("app", "c", MAX_KV_LIMIT_MAX, 1000, MAX_KV_LIMIT_MAX)), allowed(0), "the most cost passes");
+    assert_eq!(fx.kv(costly("app", "z", 1, 1000, 0)), allowed(1), "the least cost passes");
+}
+
+#[test]
+fn a_hit_with_a_cost_counts_its_cost() {
+    let fx = open();
+    assert_eq!(fx.kv(costly("app", "k", 10, 1000, 4)), allowed(6));
+    assert_eq!(fx.kv(costly("app", "k", 10, 1000, 4)), allowed(2));
+    assert_eq!(fx.kv(costly("app", "k", 10, 1000, 4)), refused_with(2, 1000), "4 more is over the max of 10");
+    assert_eq!(fx.count("app", "k"), Some(8), "the refused hit counted nothing");
+    assert_eq!(fx.kv(costly("app", "k", 10, 1000, 2)), allowed(0), "2 more fill the window exactly");
+    assert_eq!(fx.kv(limit("app", "k", 10, 1000)), refused(1000));
+}
+
+#[test]
+fn a_refused_costly_hit_counts_nothing() {
+    let fx = open();
+    assert_eq!(fx.kv(costly("app", "k", 5, 1000, 3)), allowed(2));
+    fx.clock.advance(Duration::from_millis(400));
+    assert_eq!(fx.kv(costly("app", "k", 5, 1000, 3)), refused_with(2, 600));
+    assert_eq!(fx.kv(costly("app", "k", 5, 1000, 3)), refused_with(2, 600), "the refusal before counted nothing");
+    assert_eq!(fx.count("app", "k"), Some(3));
+    // The twin: at the end of the window, the same hit starts a new window with its cost.
+    fx.clock.advance(Duration::from_millis(600));
+    assert_eq!(fx.kv(costly("app", "k", 5, 1000, 3)), allowed(2));
+    assert_eq!(fx.count("app", "k"), Some(3));
+    assert_eq!(fx.kv(costly("app", "k", 5, 1000, 2)), allowed(0));
+}
+
+#[test]
+fn a_cost_above_max_is_refused_with_no_row() {
+    let fx = open();
+    assert_eq!(fx.kv(costly("app", "k", 5, 1000, 6)), refused_with(5, 0), "no window allows a cost above the max");
+    assert_eq!(fx.count("app", "k"), None, "the refusal made no counter");
+    assert_eq!(fx.kv(costly("app", "k", 5, 1000, 5)), allowed(0), "the window starts at this hit");
+    assert_eq!(fx.kv(costly("app", "j", 5, 1000, 1)), allowed(4));
+    assert_eq!(fx.kv(costly("app", "j", 5, 1000, 6)), refused_with(4, 0), "in a live window too");
+    assert_eq!(fx.count("app", "j"), Some(1));
+}
+
+#[test]
+fn a_zero_cost_hit_counts_nothing() {
+    let fx = open();
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 0)), allowed(2));
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 1)), allowed(1));
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 0)), allowed(1));
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 1)), allowed(0));
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 0)), allowed(0), "a probe of a full window passes");
+    assert_eq!(fx.count("app", "k"), Some(2));
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 1)), refused(1000));
 }
 
 #[test]

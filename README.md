@@ -5776,7 +5776,7 @@ export async function addNote(owner: string): Promise<void> {
 - A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`. Do not try to find the client from a header.
 - A route of a Rust package reads the same address from the request extension `ferrobase_js::ClientAddress`. It must never read one of these headers itself (see "Rust packages", "The client address").
 
-`kv.limit({ key, max, windowMs })` counts one hit on the fixed-window counter `key` of the package. `ctx.limit` of a route and of a function of `rpc.define` is the same function. It works in a call only (not at load, and not in a guard: `unavailable_here`).
+`kv.limit({ key, max, windowMs, cost })` counts one hit on the fixed-window counter `key` of the package. The hit counts `cost` hits (default 1). `ctx.limit` of a route and of a function of `rpc.define` is the same function. It works in a call only (not at load, and not in a guard: `unavailable_here`).
 
 ```ts
 import { routes } from 'ferrobase:server'
@@ -5790,9 +5790,15 @@ routes.post('/contact', async (request, ctx) => {
 }, { public: true })
 ```
 
-- **The window.** The first counted hit starts a window of `windowMs`. A hit in the window counts only when the window has fewer than `max` hits. A refused hit does not count, so a sender that goes on does not make its wait longer. After the end of the window, the next hit starts a new window with a count of 1.
-- **The answer** is `{ allowed, remaining, retryAfterMs }`. A counted hit gives `allowed: true`, `remaining` = `max` minus the count after the hit, and `retryAfterMs: 0`. A refused hit gives `allowed: false`, `remaining: 0`, and `retryAfterMs` = the milliseconds to the end of the window (at least 1).
-- **The bounds.** `key` is 1 to 512 bytes of UTF-8. `max` is a whole number from 1 to 1,000,000. `windowMs` is a whole number of milliseconds from 1 to 30 days. A value out of its range is a `TypeError`, and no request goes to the server.
+To limit bytes, count a cost for each hit. `max` is at most 1,000,000, so count in KiB:
+
+```ts
+const hit = await ctx.limit({ key: `upload:${ctx.client.network}`, max: 102_400, windowMs: 3_600_000, cost: Math.ceil(bytes / 1024) })
+```
+
+- **The window.** The first counted hit starts a window of `windowMs`. A hit in the window counts only when the count of the window plus `cost` is at most `max`. A refused hit counts nothing, so a sender that goes on does not make its wait longer. After the end of the window, the next hit starts a new window with a count of `cost`. A `cost` of 0 counts nothing: it tells if the window is full.
+- **The answer** is `{ allowed, remaining, retryAfterMs }`. A counted hit gives `allowed: true`, `remaining` = `max` minus the count after the hit, and `retryAfterMs: 0`. A refused hit gives `allowed: false`, `remaining` = `max` minus the count of the live window, and `retryAfterMs` = the milliseconds to the end of the window (at least 1). With a `cost` of 1, `remaining` of a refusal is 0. No window allows a `cost` above `max`: that hit gives `allowed: false`, `remaining` = `max` minus the count of the live window (`max` when no window is live), and `retryAfterMs: 0`. It makes no counter.
+- **The bounds.** `key` is 1 to 512 bytes of UTF-8. `max` is a whole number from 1 to 1,000,000. `windowMs` is a whole number of milliseconds from 1 to 30 days. `cost` is a whole number from 0 to 1,000,000. A value out of its range is a `TypeError`, and no request goes to the server.
 - **One key, another `max`.** A lower `max` on a window whose count is already at or above it refuses at once, and the count does not grow.
 - **Parallel hits.** Each hit is one statement under the single writer. Parallel hits on one key never count more than `max`.
 - **In a transaction.** In a hook or in `db.transaction`, a hit is part of the transaction. A rollback takes the hit back. For an abuse limit, call `kv.limit` outside `db.transaction`, so that a failed write still counts.

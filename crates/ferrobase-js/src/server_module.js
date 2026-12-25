@@ -1304,13 +1304,14 @@ async function kvList(P, options) {
 }
 
 /**
- * `kv.limit({ key, max, windowMs })`: one hit on the fixed-window counter `key` of the package. The hit counts only when
- * the window has fewer than `max` hits; a refused hit does not count. The answer is `{ allowed, remaining, retryAfterMs }`.
+ * `kv.limit({ key, max, windowMs, cost })`: one hit on the fixed-window counter `key` of the package that counts `cost`
+ * hits (default 1). The hit counts only when the count of the window plus `cost` is at most `max`; a refused hit counts
+ * nothing. The answer is `{ allowed, remaining, retryAfterMs }`.
  * Each option out of its range is a `TypeError` (ruling 5), also a bad key, and no request goes to Rust.
  */
 async function kvLimit(P, options) {
     if (options === null || typeof options !== 'object') throw typeError('kv.limit', 'the options must be an object')
-    const { key, max, windowMs } = options
+    const { key, max, windowMs, cost = 1 } = options
     if (!kvTextOk(key) || key.length === 0) throw typeError('kv.limit', `the key must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`)
     if (typeof max !== 'number' || !NumberIsInteger(max) || max < 1 || max > MAX_KV_LIMIT) {
         throw typeError('kv.limit', `max must be a whole number from 1 to ${MAX_KV_LIMIT}`)
@@ -1318,7 +1319,10 @@ async function kvLimit(P, options) {
     if (typeof windowMs !== 'number' || !NumberIsInteger(windowMs) || windowMs < 1 || windowMs > MAX_KV_TTL) {
         throw typeError('kv.limit', `windowMs must be a whole number of milliseconds from 1 to ${MAX_KV_TTL} (30 days)`)
     }
-    const answer = (await askIn(P, kvRequest('kv.limit', 'limit', { key, max, windowMs }))).limit
+    if (typeof cost !== 'number' || !NumberIsInteger(cost) || cost < 0 || cost > MAX_KV_LIMIT) {
+        throw typeError('kv.limit', `cost must be a whole number from 0 to ${MAX_KV_LIMIT}`)
+    }
+    const answer = (await askIn(P, kvRequest('kv.limit', 'limit', { key, max, windowMs, cost }))).limit
     return { allowed: answer.allowed, remaining: answer.remaining, retryAfterMs: answer.retryAfterMs }
 }
 

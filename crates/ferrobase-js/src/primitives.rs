@@ -1044,7 +1044,7 @@ fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Res
             let whole = |field: &str| {
                 message.get(field).and_then(Value::as_i64).ok_or_else(|| invalid(name, &format!("{field} is a whole number")))
             };
-            Ok(KvOp::Limit { package, key: key()?, max: whole("max")?, window_ms: whole("windowMs")? })
+            Ok(KvOp::Limit { package, key: key()?, max: whole("max")?, window_ms: whole("windowMs")?, cost: whole("cost")? })
         }
         _ => Err(invalid(name, "the request names no known kind of KV operation")),
     }

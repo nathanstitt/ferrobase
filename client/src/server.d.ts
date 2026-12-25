@@ -1246,19 +1246,27 @@ declare module 'ferrobase:server' {
         }): Promise<{ key: string; value: T }[] & { readonly more: boolean; readonly cursor: string | null }>
         /**
          * One hit on the fixed-window counter `key` of the package. `key` is 1 to 512 bytes of UTF-8, `max` a whole number
-         * from 1 to 1,000,000, `windowMs` a whole number of milliseconds from 1 to 30 days; a value out of its range is a
-         * `TypeError`. The first hit starts a window of `windowMs`; a hit counts only when the window has fewer than `max`
-         * hits, and a refused hit does not count. When the window ends, the next hit starts a new one. Parallel hits never
-         * count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it
-         * back: for an abuse limit, call it outside `db.transaction`. Also `ctx.limit` of a route and of an RPC function.
+         * from 1 to 1,000,000, `windowMs` a whole number of milliseconds from 1 to 30 days, `cost` a whole number from 0 to
+         * 1,000,000 (default 1); a value out of its range is a `TypeError`. The first hit starts a window of `windowMs`. A
+         * hit counts `cost` hits, and it counts only when the count of the window plus `cost` is at most `max`. A refused
+         * hit counts nothing. A `cost` of 0 counts nothing: it tells if the window is full. When the window ends, the next
+         * hit starts a new one. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of
+         * the transaction, and a rollback takes it back: for an abuse limit, call it outside `db.transaction`. Also
+         * `ctx.limit` of a route and of an RPC function.
          */
-        limit(options: { readonly key: string; readonly max: number; readonly windowMs: number }): Promise<LimitAnswer>
+        limit(options: {
+            readonly key: string
+            readonly max: number
+            readonly windowMs: number
+            readonly cost?: number
+        }): Promise<LimitAnswer>
     }
 
     /**
      * The answer of `kv.limit`. `allowed` is true when the hit counted. `remaining` is the hits that the window still
-     * allows (0 for a refusal). `retryAfterMs` is, for a refusal, the milliseconds until the window ends; 0 when the hit
-     * counted.
+     * allows (for a refusal, the hits that the live window still allows, or `max` when no window is live). `retryAfterMs`
+     * is, for a refusal, the milliseconds until the window ends; 0 when the hit counted, and 0 when `cost` is more than
+     * `max`, because no window allows that hit.
      */
     export interface LimitAnswer {
         readonly allowed: boolean
