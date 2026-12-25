@@ -290,6 +290,63 @@ fn read_small(db: &Database, pieces: &[Piece], values: &[SqlValue]) -> Answer {
         .map_err(|error| error.message)
 }
 
+/// A sorter or a group record holds only rows that passed the filter of the statement, so a hidden row near the store
+/// limit is in none, also where SQLite has to load its value to sort.
+#[test]
+fn an_order_or_a_group_never_tells_a_hidden_long_value() {
+    let values = &values()[..3];
+    let range = "WHERE t.account = §0§ AND t.date >= §1§ AND t.date <= §2§";
+    let statements: Vec<(String, Vec<Piece>)> = [
+        format!("SELECT t.debit FROM §R§ AS t {range} ORDER BY t.date"),
+        format!("SELECT t.debit FROM §R§ AS t {range} ORDER BY t.date DESC, t.debit"),
+        format!("SELECT count(*) AS n, min(t.debit) AS d FROM §R§ AS t {range} GROUP BY t.date"),
+        format!("SELECT t.account, sum(t.debit) AS d FROM §R§ AS t {range} GROUP BY t.account ORDER BY max(t.date)"),
+        "SELECT t.debit FROM §R§ AS t ORDER BY t.date".to_string(),
+        "SELECT t.debit FROM §R§ AS t GROUP BY t.date, t.debit".to_string(),
+        // With a term that the index can test before the rule term.
+        format!("SELECT t.debit FROM §R§ AS t {range} AND t.date <> 'x' ORDER BY t.date"),
+        format!("SELECT t.debit FROM §R§ AS t {range} AND t.date <> 'x' GROUP BY t.date, t.debit"),
+    ]
+    .into_iter()
+    .map(|text| {
+        let made = pieces(&text, &Piece::Table(name("lines")));
+        (text, made)
+    })
+    .collect();
+    let long = |dir: &Path, rule, indexes, company: &str| {
+        let db = open(dir, rule, indexes, Row::Absent);
+        let mut row = line("x", company, "b2", 5, AMOUNT);
+        for (column, value) in &mut row.cells {
+            if *column == "date" {
+                *value = Value::Text(format!("2025-03-05{}", "x".repeat(ferrobase_data::MAX_STORED_VALUE_BYTES - 1024)));
+            }
+            if *column == "branch" && company == "c1" {
+                *value = text("b1");
+            }
+        }
+        insert_all(&db, vec![row]);
+        db
+    };
+    let mut leaks = Vec::new();
+    for rule in RULES {
+        for (set, indexes) in INDEXES.into_iter().enumerate() {
+            let dirs = [(); 3].map(|()| ferrobase_testlog::private_tempdir());
+            let absent = open(dirs[0].path(), rule, indexes, Row::Absent);
+            let hidden = long(dirs[1].path(), rule, indexes, "c2");
+            let visible = long(dirs[2].path(), rule, indexes, "c1");
+            for (attack, pieces) in &statements {
+                let expected = read_small(&absent, pieces, values);
+                assert!(expected.is_ok(), "{rule:?}, {set}, {attack} with no such row: {expected:?}");
+                if read_small(&hidden, pieces, values) != expected {
+                    leaks.push(format!("{rule:?}, indexes {set}: {attack}"));
+                }
+                assert_ne!(read_small(&visible, pieces, values), expected, "{rule:?}, {set}, {attack} does not reach the row");
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "a hidden row changed {} answers: {leaks:#?}", leaks.len());
+}
+
 /// A value above the memory of the call raises no error: not on a row that a comparison loads, in the filter of the
 /// statement or behind the seek of the fragment, where it would tell that a hidden row exists. The row has a `date`
 /// inside the range of the seek, so each index loads the value.

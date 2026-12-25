@@ -235,6 +235,23 @@ fn remove(collection: CollectionName, short: &str) -> Op {
     Op::Delete { collection, id: RowId::from(test_id(short)) }
 }
 
+/// An audit entry holds no long value, so it never makes a row above the store limit: a write of a long audited field
+/// succeeds, and its entry holds the markers with the sizes.
+#[test]
+fn a_large_update_of_an_audited_field_succeeds_and_its_entry_holds_markers() {
+    let fx = open();
+    let ten = 10 * 1_048_576;
+    let (old, new) = ("o".repeat(ten), "n".repeat(ten));
+    fx.db.write(&alice(), vec![insert("big", &old)]).unwrap();
+
+    let seq = fx.db.write(&alice(), vec![set("big", "title", &new)]).expect("the update of an audited field");
+
+    let rows = audited_at(&fx.db, seq);
+    assert_eq!(rows.len(), 1, "one entry");
+    let marker = serde_json::json!({ "_truncated": ten + 2 });
+    assert_eq!(rows[0].changes, serde_json::json!({ "title": [marker, marker] }));
+}
+
 /// One stored audit row, with no `id` and no `at`.
 #[derive(Debug, PartialEq)]
 struct Audited {
