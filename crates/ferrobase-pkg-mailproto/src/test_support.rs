@@ -22,6 +22,7 @@ use ferrobase_js::seed::{
     SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
 };
 use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings};
+use ferrobase_packages::Supervisor;
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{DataParts, PackageData};
@@ -125,7 +126,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn start_with_managers(settings: &[(&str, &str)], managers: &[&str]) -> MailHarness {
-        MailHarness::build(settings, managers, None, None).await
+        MailHarness::build(settings, managers, None, None, None).await
     }
 
     /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
@@ -134,7 +135,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_registry(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, false)), None).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, false)), None, None).await
     }
 
     /// As [`MailHarness::with_registry`], with one place for the registry calls and no wait for it: a call while another
@@ -144,7 +145,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_one_registry_place(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, true)), None).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, true)), None, None).await
     }
 
     /// The JS pool of [`MailHarness::with_registry`]; `None` for another harness.
@@ -158,7 +159,15 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_convert(settings: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, Some(test_convert())).await
+        MailHarness::build(settings, MANAGER_ROLES, None, Some(test_convert()), None).await
+    }
+
+    /// As [`MailHarness::start`], with no settings and with `supervisor` as the supervisor of the context.
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn start_with_supervisor(supervisor: Arc<dyn Supervisor>) -> MailHarness {
+        MailHarness::build(&[], MANAGER_ROLES, None, None, Some(supervisor)).await
     }
 
     /// The harness of each constructor.
@@ -168,6 +177,7 @@ impl MailHarness {
         managers: &[&str],
         registry: Option<(&str, bool)>,
         convert: Option<PackageConvert>,
+        supervisor: Option<Arc<dyn Supervisor>>,
     ) -> MailHarness {
         let compiled = DECL.schema.expect("the decl has a schema");
         let roles: Vec<String> = managers.iter().map(|role| format!("\"{role}\"")).collect();
@@ -222,6 +232,10 @@ impl MailHarness {
         });
         let cx = match convert {
             Some(convert) => cx.with_convert(convert),
+            None => cx,
+        };
+        let cx = match supervisor {
+            Some(supervisor) => cx.with_supervisor(supervisor),
             None => cx,
         };
         MailHarness { auth, _files_dir: files_dir, cx: Arc::new(cx), roles: Mutex::default(), js_pool }
