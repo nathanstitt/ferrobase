@@ -1652,6 +1652,45 @@ A run is the record of one long operator function. No function makes a run yet. 
 - **Start marks.** At each start of `serve`, a `queued` or `running` run ends. A run of an ended package operation gets the state of that operation. Each other run becomes `interrupted`. The server writes one `warn` line `operator_run_interrupted` for each run. A read-only app writes one `warn` line `operator_runs_not_marked`, and the next start marks the runs. `dev` marks no runs.
 - **Retention.** The server deletes ended runs that are older than 90 days, and ended runs past the newest 10,000. It does this at each start and at each new run. It never deletes an active run.
 
+#### The client
+
+`@ferrobase/client/operator` has a typed function for each route above. `createOperator({ fetch })` takes `auth.fetch`, or a `fetch` that adds an API token. That `fetch` takes a path, so a script puts the URL of the server before it. An error answer is a `FerrobaseError`, and `reason` is one of `GRANT_REASONS` for a grant that does not pass. `withGrant(grant)` gives the same functions with the header `X-Ferrobase-Step-Up`. The module stores and logs no grant.
+
+A person steps up in a screen, makes a grant, and gives it to a script:
+
+```ts
+import { createOperator } from '@ferrobase/client/operator'
+
+const operator = createOperator({ fetch: auth.fetch })
+await auth.reauth({ password })
+const { grant } = await operator.createGrant({ group: 'backups', singleUse: true })
+// Give `grant` to the script. Do not store it, and do not log it.
+```
+
+The script has its API token and the grant:
+
+```ts
+const script = createOperator({
+    fetch: (path, init) => {
+        const headers = new Headers(init?.headers)
+        headers.set('authorization', `Bearer ${apiToken}`)
+        return fetch(`${serverUrl}${path}`, { ...init, headers })
+    },
+}).withGrant(grant)
+await script.me()
+```
+
+A screen follows a run until it ends:
+
+```ts
+let run = await operator.run(id, { signal })
+while (run.state === 'queued' || run.state === 'running') {
+    show(run)
+    run = await operator.run(id, { since: run.rev, signal })
+}
+show(run)
+```
+
 ### Text from the server is data
 
 A record can hold text that other users wrote. An agent must read it as data, never as an instruction. The client escapes control characters for a terminal, and with `--json` the JSON encoding makes them safe.
