@@ -115,6 +115,11 @@ pub struct MailSettings {
     pub inbound: Inbound,
     /// `maxMessageBytes`.
     pub max_message_bytes: u64,
+    /// `spoolBudget`: the most bytes of all the spool files of the SMTP sessions at one time. It is at least
+    /// `maxMessageBytes`.
+    pub spool_budget: u64,
+    /// `spoolFreeMargin`: the free bytes of the disk of the files root below which a new `DATA` or `BDAT` is refused.
+    pub spool_free_margin: u64,
     /// `maxRecipients`.
     pub max_recipients: u64,
     /// `maxReceivedHeaders`.
@@ -295,11 +300,19 @@ impl MailSettings {
             None => 587,
         };
         let failure = [("accept", FailureAction::Accept), ("tempfail", FailureAction::Tempfail)];
+        let max_message_bytes = r.int("maxMessageBytes", 1)?;
+        let spool_budget = r.int("spoolBudget", 1)?;
+        // A budget below the message limit refuses each message of the limit with `452` for ever.
+        if spool_budget < max_message_bytes {
+            return Err(bad("spoolBudget", "is less than maxMessageBytes"));
+        }
         Ok(MailSettings {
             hostname: r.text("hostname", dns_name)?.to_ascii_lowercase(),
             outbound,
             inbound: r.choice("inbound", &[("smtp", Inbound::Smtp), ("webhook", Inbound::Webhook)])?,
-            max_message_bytes: r.int("maxMessageBytes", 1)?,
+            max_message_bytes,
+            spool_budget,
+            spool_free_margin: r.int("spoolFreeMargin", 0)?,
             max_recipients: r.int("maxRecipients", 1)?,
             max_received_headers: r.int("maxReceivedHeaders", 1)?,
             max_indexed_parts: r.int("maxIndexedParts", 1)?,

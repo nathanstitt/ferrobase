@@ -104,6 +104,8 @@ pub const DECL: PackageDecl = PackageDecl {
         key("outbound", STRING, None, "How mail leaves: direct, relay or postmark"),
         key("inbound", STRING, Some("\"smtp\""), "How mail comes in: smtp or webhook"),
         key("maxMessageBytes", INT, Some("26214400"), "The most bytes of one message"),
+        key("spoolBudget", INT, Some("419430400"), "The most bytes of all SMTP spool files at one time (at least maxMessageBytes)"),
+        key("spoolFreeMargin", INT, Some("1073741824"), "The free disk bytes of the files root below which DATA and BDAT get 452"),
         key("maxRecipients", INT, Some("100"), "The most recipients of one SMTP transaction"),
         key("maxReceivedHeaders", INT, Some("100"), "The most Received headers of one message (a loop check)"),
         key("maxIndexedParts", INT, Some("256"), "The most parts of one message in its part list"),

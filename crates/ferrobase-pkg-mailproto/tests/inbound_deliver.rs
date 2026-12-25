@@ -122,6 +122,7 @@ fn envelope(rcpts: Vec<(String, Recipient)>) -> Envelope {
         mail_from: "x@b.test".to_string(),
         rcpts,
         helo: "mx.b.test".to_string(),
+        extended: true,
         client: "192.0.2.1".parse().expect("an address"),
         tls: None,
         size_hint: None,

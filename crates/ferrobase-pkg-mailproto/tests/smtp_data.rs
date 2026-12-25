@@ -150,6 +150,13 @@ async fn too_large_is_552_and_dropped() {
     open_transaction(&mut client).await;
     assert_eq!(codes(&ask(&mut client, "BDAT 101 LAST\r\n").await), (552, "5.3.4"), "a chunk above the limit alone");
     assert_eq!(client.rest().await, b"", "the session closes: it does not read the chunk");
+
+    // M1 of the final review: the bytes of the chunk that came with the command are read before the close, so the
+    // close does not reset the connection, and the client reads the reply and the end of the stream.
+    let mut client = in_transaction(&fx).await;
+    client.send(&[&b"BDAT 101 LAST\r\n"[..], &[b'a'; 101]].concat()).await;
+    assert_eq!(codes(&client.reply().await), (552, "5.3.4"), "a chunk above the limit, with its bytes");
+    assert_eq!(client.rest().await, b"", "a clean end of the stream");
 }
 
 /// T5 (C22, ruling 13): with `maxReceivedHeaders = 3`, 4 `Received` fields are `554 5.4.6`; 3 pass.
@@ -237,6 +244,26 @@ async fn the_spool_is_private() {
         .expect("the session ends in the hang guard")
         .expect("the instance is alive");
     assert!(!path.exists(), "the spool file is gone after an early close");
+
+    // A-I2 of the final review: a close in the middle of a `BDAT` chunk removes its spool too.
+    let mut chunk = in_transaction(&fx).await;
+    let made = fx.inst.spool_paths().borrow().len();
+    chunk.send(b"BDAT 100\r\nX: 1\r\n").await;
+    let mut paths = fx.inst.spool_paths();
+    tokio::time::timeout(HANG_GUARD, paths.wait_for(|paths| paths.len() > made))
+        .await
+        .expect("the chunk has a spool in the hang guard")
+        .expect("the instance is alive");
+    let path = last_spool(&fx);
+    drop(chunk);
+    tokio::time::timeout(HANG_GUARD, ends.wait_for(|ends| ends.iter().filter(|end| **end == "client_closed").count() == 2))
+        .await
+        .expect("the session ends in the hang guard")
+        .expect("the instance is alive");
+    assert!(!path.exists(), "the spool file is gone after a close in a chunk");
+    // Each close removed its file on a blocking thread before the end line, never in the drop of the spool.
+    assert_eq!(*fx.inst.spool_budget.sync_drops().borrow(), 0, "no spool was dropped with its file");
+    assert_eq!(*fx.inst.spool_budget.used().borrow(), 0, "each spool gave its bytes back");
     assert_eq!(codes(&ask(&mut client, "QUIT\r\n").await), (221, "2.0.0"));
     let Fx { listener, .. } = fx;
     let counts = tokio::time::timeout(HANG_GUARD, listener.stop(HOUR)).await.expect("the stop ends before the hang guard");
@@ -292,12 +319,13 @@ async fn full_places(fx: &Fx) -> (watch::Sender<bool>, Vec<SmtpClient>) {
     (open, holders)
 }
 
-/// T7b (fix round 1, RFC 5321 4.5.3.2): the wait for a place has the bound `DATA_PLACE_WAIT` (10 min). With a bound of
-/// zero and each place held, the end of data answers `451 4.3.0` at once, and the transaction is gone. Twin: with a bound
-/// of one hour the same end of data waits, and gets `250` when the gate opens.
+/// T7b (fix round 1, RFC 5321 4.5.3.2.6): the wait for a place has the bound `DATA_PLACE_WAIT` (5 min, half of the
+/// 10 min of the client; M3 of the final review). With a bound of zero and each place held, the end of data answers
+/// `451 4.3.0` at once, and the transaction is gone. Twin: with a bound of one hour the same end of data waits, and gets
+/// `250` when the gate opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_place_wait_has_a_bound() {
-    assert_eq!(DATA_PLACE_WAIT, Duration::from_secs(600));
+    assert_eq!(DATA_PLACE_WAIT, Duration::from_secs(300));
     let fx = fixture(&[]).await;
     let (open, mut holders) = full_places(&fx).await;
     fx.inst.set_data_place_wait(Duration::ZERO);
@@ -350,4 +378,110 @@ async fn the_stop_ends_the_place_wait() {
     }
     let counts = tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ends before the hang guard").expect("the stop task");
     assert_eq!(counts.closed_stop, 0, "each session ended before the grace");
+}
+
+/// T9 (M2 of the final review; RFC 5321 4.1.1.11, RFC 3030 2): `HELO` offers no extension. After it, `MAIL FROM` with
+/// `SIZE`, `BODY` or `SMTPUTF8` is `555 5.5.4`, and `BDAT` is `503 5.5.1` with its bytes read (the next command gets its
+/// own reply). Twins: `MAIL FROM` with no parameter and `DATA` pass after `HELO`; after `EHLO` the parameters and `BDAT`
+/// pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helo_offers_no_extension() {
+    let fx = fixture(&[]).await;
+    let mut client = fx.client().await;
+    assert_eq!(ask(&mut client, "HELO c.test\r\n").await.0, 250);
+    for line in ["MAIL FROM:<x@b.test> SIZE=10\r\n", "MAIL FROM:<x@b.test> BODY=8BITMIME\r\n", "MAIL FROM:<x@b.test> SMTPUTF8\r\n"] {
+        assert_eq!(codes(&ask(&mut client, line).await), (555, "5.5.4"), "{line}");
+    }
+    open_transaction(&mut client).await;
+    client.send(b"BDAT 4 LAST\r\nab\r\n").await;
+    assert_eq!(codes(&client.reply().await), (503, "5.5.1"), "BDAT after HELO");
+    assert_eq!(codes(&ask(&mut client, "NOOP\r\n").await), (250, "2.0.0"), "the chunk bytes were read");
+    assert_accepted(&send_data(&mut client, b"Subject: x\r\n\r\nbody\r\n").await);
+
+    assert_eq!(ask(&mut client, "EHLO c.test\r\n").await.0, 250);
+    assert_eq!(codes(&ask(&mut client, "MAIL FROM:<x@b.test> SIZE=10 BODY=8BITMIME\r\n").await), (250, "2.1.0"), "twin");
+    assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
+    client.send(b"BDAT 4 LAST\r\nab\r\n").await;
+    assert_accepted(&client.reply().await);
+}
+
+/// Waits until the spool files of the instance hold `bytes` bytes.
+async fn spool_used(fx: &Fx, bytes: u64) {
+    let mut used = fx.inst.spool_budget.used();
+    tokio::time::timeout(HANG_GUARD, used.wait_for(|used| *used == bytes))
+        .await
+        .unwrap_or_else(|_| panic!("the spools hold {bytes} bytes in the hang guard"))
+        .expect("the instance is alive");
+}
+
+/// A message of `len` bytes (`len` is at least 16).
+fn sized(len: usize) -> Vec<u8> {
+    format!("Subject: x\r\n\r\n{}\r\n", "a".repeat(len - 16)).into_bytes()
+}
+
+/// T8 (A-I1 of the final review): the spool files of all sessions share `spoolBudget`. With a budget of 150 bytes and
+/// `maxMessageBytes = 100`: a session holds 100 bytes; the data of a second session that does not fit in the last 50
+/// gets `452 4.3.1` at the end, and its bytes go back. With 150 bytes held, `DATA` gets `452 4.3.1` before `354` (the
+/// transaction stays), and a first `BDAT` chunk gets `452 4.3.1` and ends the transaction. Twins: when the first session
+/// ends its data, its bytes go back, and the same `DATA` and `BDAT` get `250`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_spool_budget_bounds_the_spools() {
+    let fx = fixture(&[("maxMessageBytes", "100"), ("spoolBudget", "150")]).await;
+    let mut first = in_transaction(&fx).await;
+    assert_eq!(ask(&mut first, "DATA\r\n").await.0, 354);
+    first.send(&sized(100)).await;
+    spool_used(&fx, 100).await;
+
+    let mut over = in_transaction(&fx).await;
+    assert_eq!(send_data(&mut over, &sized(60)).await, (452, "4.3.1 Insufficient system storage".to_string()));
+    assert!(!last_spool(&fx).exists(), "the spool over the budget is gone");
+    spool_used(&fx, 100).await;
+
+    let mut second = in_transaction(&fx).await;
+    assert_eq!(ask(&mut second, "DATA\r\n").await.0, 354);
+    second.send(&sized(50)).await;
+    spool_used(&fx, 150).await;
+
+    let mut late = in_transaction(&fx).await;
+    let spools = fx.inst.spool_paths().borrow().len();
+    assert_eq!(ask(&mut late, "DATA\r\n").await, (452, "4.3.1 Insufficient system storage".to_string()), "no 354");
+    assert_eq!(fx.inst.spool_paths().borrow().len(), spools + 1, "the refused spool was made");
+    assert!(!last_spool(&fx).exists(), "the refused spool is gone");
+    late.send(&[&b"BDAT 10 LAST\r\n"[..], &[b'a'; 10]].concat()).await;
+    assert_eq!(late.reply().await, (452, "4.3.1 Insufficient system storage".to_string()), "a first chunk");
+    assert_eq!(codes(&ask(&mut late, "BDAT 0 LAST\r\n").await), (503, "5.5.1"), "the 452 of a chunk ended the transaction");
+
+    first.send(b".\r\n").await;
+    assert_accepted(&first.reply().await);
+    spool_used(&fx, 50).await;
+    open_transaction(&mut late).await;
+    assert_accepted(&send_data(&mut late, &sized(40)).await);
+    open_transaction(&mut late).await;
+    late.send(&[&b"BDAT 10 LAST\r\n"[..], &[b'a'; 10]].concat()).await;
+    assert_accepted(&late.reply().await);
+    second.send(b".\r\n").await;
+    assert_accepted(&second.reply().await);
+    spool_used(&fx, 0).await;
+}
+
+/// T8b (A-I1 of the final review): with less free space on the disk of the files root than `spoolFreeMargin`, `DATA`
+/// gets `452 4.3.1` before `354`, and a first `BDAT` chunk gets `452 4.3.1`. Twin: with free space of exactly the
+/// margin, both pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_disk_refuses_the_spool() {
+    let fx = fixture(&[("spoolFreeMargin", "1000")]).await;
+    fx.inst.set_free_space(Some(999));
+    let mut client = in_transaction(&fx).await;
+    assert_eq!(ask(&mut client, "DATA\r\n").await, (452, "4.3.1 Insufficient system storage".to_string()));
+    assert!(!last_spool(&fx).exists(), "the refused spool is gone");
+    client.send(&[&b"BDAT 10 LAST\r\n"[..], &[b'a'; 10]].concat()).await;
+    assert_eq!(client.reply().await, (452, "4.3.1 Insufficient system storage".to_string()), "a first chunk");
+
+    fx.inst.set_free_space(Some(1000));
+    open_transaction(&mut client).await;
+    assert_accepted(&send_data(&mut client, &sized(40)).await);
+    open_transaction(&mut client).await;
+    client.send(&[&b"BDAT 10 LAST\r\n"[..], &[b'a'; 10]].concat()).await;
+    assert_accepted(&client.reply().await);
+    assert_eq!(messages(&fx).len(), 2, "twin: the two messages pass");
 }

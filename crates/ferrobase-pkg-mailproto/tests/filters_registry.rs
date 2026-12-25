@@ -135,6 +135,7 @@ fn envelope() -> Envelope {
         mail_from: "bob@b.test".to_string(),
         rcpts: vec![("ann@a.test".to_string(), Recipient::Mailbox { mailbox: "ann".to_string(), address: "addr-ann".to_string() })],
         helo: "mx.b.test".to_string(),
+        extended: true,
         client: "192.0.2.1".parse().expect("an address"),
         tls: None,
         size_hint: None,

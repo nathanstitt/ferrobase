@@ -275,6 +275,45 @@ async fn plain_text_still_delivers_on_25() {
     assert_eq!(envelopes[1].protocol(), "ESMTPS");
 }
 
+/// S4b (M2 of the final review, RFC 3848): after `HELO` the protocol word is `SMTP`, on a plain and on a TLS session.
+/// Twin: after `EHLO` on the same TLS session it is `ESMTPS`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helo_is_smtp() {
+    let fx = tls_fixture(&[]).await;
+    let mut plain = fx.client().await;
+    assert_eq!(ask(&mut plain, "HELO c.test\r\n").await.0, 250);
+    transaction(&mut plain).await;
+    let mut client = fx.greeted().await.starttls(&fx.ca, NAME).await;
+    assert_eq!(ask(&mut client, "HELO c.test\r\n").await.0, 250);
+    transaction(&mut client).await;
+    assert_eq!(ask(&mut client, "EHLO c.test\r\n").await.0, 250);
+    transaction(&mut client).await;
+    let envelopes = fx.envelopes();
+    let words: Vec<_> = envelopes.iter().map(Envelope::protocol).collect();
+    assert_eq!(words, ["SMTP", "SMTP", "ESMTPS"]);
+    assert!(envelopes[1].tls.is_some(), "the second HELO is on TLS");
+}
+
+/// S7 (A-I2 of the final review): `STARTTLS` after a `BDAT` chunk that is not the last ends the transaction, and its
+/// spool file is removed on a blocking thread before the handshake: no spool is dropped with its file on disk. Twin: the
+/// TLS session then delivers a message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starttls_removes_the_spool_of_open_chunks() {
+    let fx = tls_fixture(&[]).await;
+    let mut client = fx.greeted().await;
+    assert_eq!(codes(&ask(&mut client, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
+    assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
+    assert_eq!(codes(&ask(&mut client, "BDAT 5\r\nX: 1\r").await), (250, "2.0.0"), "the first chunk");
+    let path = fx.inst.spool_paths().borrow().last().cloned().expect("the chunk has a spool");
+    assert!(path.exists(), "the spool of the open chunks");
+    let mut client = client.starttls(&fx.ca, NAME).await;
+    assert!(!path.exists(), "the spool is gone after the handshake");
+    assert_eq!(*fx.inst.spool_budget.sync_drops().borrow(), 0, "no spool was dropped with its file");
+    assert_eq!(*fx.inst.spool_budget.used().borrow(), 0, "the spool gave its bytes back");
+    assert_eq!(ask(&mut client, "EHLO c.test\r\n").await.0, 250);
+    transaction(&mut client).await;
+}
+
 /// S5: a `StartTls` listener with no `MailTls`, and a `Plain` listener (the `/plain` bind form, and each listener of a
 /// shard): `EHLO` does not list `STARTTLS`, and `STARTTLS` is `502 5.5.1`. Twin: the session goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

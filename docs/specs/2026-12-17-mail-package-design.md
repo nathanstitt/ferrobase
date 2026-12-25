@@ -1049,6 +1049,7 @@ When part 2d makes RPCs, the user routes become RPCs with the same bodies.
 | `451 4.7.1` | A filter `tempfail` (ClamAV or rspamd failure with `tempfail`) |
 | `452 4.2.2` | A full mailbox at RCPT |
 | `452 4.5.3` | Too many recipients |
+| `452 4.3.1` | The SMTP spool is full: `spoolBudget` is used up, or the free disk space of the files root is below `spoolFreeMargin` (mail-3, section 34) |
 | `454 4.7.0` | The sign-in throttle; a full hash queue |
 | `501 5.5.4` | A bad argument |
 | `503 5.5.1` | A bad command order |
@@ -1124,6 +1125,8 @@ Each key is `pkg.mailproto.<key>` (env `FERROBASE_PKG_MAILPROTO_<KEY>`). **[hard
 | `outbound` | `direct`, `relay`, `postmark` | required | Section 16.1 |
 | `inbound` | `smtp`, `webhook` | `smtp` | Section 13.1 |
 | `maxMessageBytes` | int | `26214400` | Section 25.4 |
+| `spoolBudget` | int | `419430400` (at least `maxMessageBytes`) | The most bytes of all SMTP spool files at one time (mail-3, section 34) |
+| `spoolFreeMargin` | int | `1073741824` | The free disk bytes of the files root below which DATA and BDAT get `452 4.3.1` (mail-3, section 34) |
 | `maxRecipients` | int | `100` | Section 12.1 |
 | `maxReceivedHeaders` | int | `100` | Section 12.1 |
 | `maxIndexedParts` | int | `256` | Section 10.2 |

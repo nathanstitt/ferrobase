@@ -2759,6 +2759,8 @@ A bad value stops the start of the package with `mail_setting_invalid` and the m
 | `outbound` | enum `direct`, `relay`, `postmark` | required | How mail leaves |
 | `inbound` | enum `smtp`, `webhook` | `smtp` | How mail comes in |
 | `maxMessageBytes` | int | `26214400` | The most bytes of one message |
+| `spoolBudget` | int | `419430400` | The most bytes of all SMTP spool files at one time (at least `maxMessageBytes`) |
+| `spoolFreeMargin` | int | `1073741824` | The free disk bytes of the files root below which DATA and BDAT get `452 4.3.1` |
 | `maxRecipients` | int | `100` | The most recipients of one SMTP transaction |
 | `maxReceivedHeaders` | int | `100` | The most `Received` headers (a loop check) |
 | `maxIndexedParts` | int | `256` | The most parts of one message in its part list |
@@ -2902,6 +2904,7 @@ bind = ["mailproto.smtp"]
 **The session.** `EHLO` lists `PIPELINING`, `SIZE <maxMessageBytes>`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, `CHUNKING` (BDAT) and, on a TLS bind, `STARTTLS`.
 
 - STARTTLS is offered, not required. A client that does not upgrade still delivers. The `Received` field of its message says `ESMTP`; after the upgrade it says `ESMTPS` and the TLS version (`TLSv1.3`).
+- After `HELO` (not `EHLO`), the session offers no extension. The `Received` field says `SMTP`. `BDAT` gets `503 5.5.1`, and a `MAIL` parameter (for example `SIZE`) gets `555 5.5.4`.
 - A bind in the `/plain` form offers no STARTTLS.
 - Port 25 has no `AUTH`: the reply is `502 5.5.1`.
 - A HELO or EHLO name is a domain name of 1 to 255 bytes (letters, digits, `-`, `.`) or an address literal. A name with `_` is refused with `501 5.5.4`.
@@ -2909,6 +2912,14 @@ bind = ["mailproto.smtp"]
 - The end of the data is CRLF-strict: only a line `.` CRLF after a CRLF ends it. `.` LF and LF `.` CRLF do not end it.
 - After `smtpIdle` with no command, the session sends `421 4.4.2` and closes.
 - At a stop, a session between commands gets `421 4.3.2`. A session in DATA completes its transaction first. The listeners stop before the tasks of the package, so a message in DATA completes while the after-commit work still runs. The grace is 5 s.
+- The grace of 5 s bounds the wait for a session in DATA. A delivery that is still running after it is cut. When the cut comes after the commit, the client gets no reply and sends the message again. A signed message is then a duplicate and is not stored again, but an unsigned message is stored two times.
+
+**The spool.** The session writes the data of a message to a spool file below the files root.
+
+- The bytes of all spool files at one time are at most `spoolBudget` (default 400 MiB, 16 messages of the default `maxMessageBytes`). A message that does not fit gets `452 4.3.1`, and the client sends it again later.
+- When the budget is used up, `DATA` and the first `BDAT` chunk of a message get `452 4.3.1` at once.
+- When the free space of the disk of the files root is below `spoolFreeMargin` (default 1 GiB), `DATA` and the first `BDAT` chunk get `452 4.3.1`. The margin keeps room for the database and its other writes.
+- The session removes each spool file at the end of its message, at a reset, at STARTTLS and at a close.
 
 **The replies.** Each reply of port 25 (spec 25.1):
 
@@ -2964,7 +2975,7 @@ bind = ["mailproto.smtp"]
 ```text
 Return-Path: <mail from>
 Received: from <helo> (<PTR name or "unknown"> [<ip>])
-	by <hostname> with <ESMTP|ESMTPS> (<TLS version> <cipher>) id <transaction id>;
+	by <hostname> with <SMTP|ESMTP|ESMTPS> (<TLS version> <cipher>) id <transaction id>;
 	<date>
 Authentication-Results: <hostname>; <results>
 ```

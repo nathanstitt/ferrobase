@@ -121,6 +121,11 @@ pub struct MailInstance {
     /// [`crate::smtp::session::DATA_PLACE_WAIT`].
     #[cfg(feature = "test-support")]
     data_place_wait: Mutex<Option<Duration>>,
+    /// The bytes of all the spool files of the sessions (`spoolBudget`; A-I1 of the final review).
+    pub spool_budget: Arc<crate::smtp::session::SpoolBudget>,
+    /// A test seam (feature `test-support`): the free bytes of the disk of the files root, in place of `statvfs`.
+    #[cfg(feature = "test-support")]
+    free_space: Mutex<Option<u64>>,
     /// The time (package clock, ms) of the last `mail_dnsbl_refused` line of each zone ([`MailInstance::note_refusal`]).
     dnsbl_refusals: Mutex<BTreeMap<String, i64>>,
     /// The path of each spool file that a session of this instance made, in order (feature `test-support`).
@@ -235,6 +240,26 @@ const HOUR_MS: i64 = 3_600_000;
 /// is longer than the hang guard of the tests, and a test that the wake does not reach fails.
 const CLOCK_CHECK: Duration = Duration::from_secs(300);
 
+/// The free bytes of the disk that holds `dir` for a user that is not root: the available blocks times the fragment
+/// size of `statvfs`.
+#[cfg(unix)]
+fn free_bytes(dir: &std::path::Path) -> std::io::Result<u64> {
+    let facts = nix::sys::statvfs::statvfs(dir).map_err(std::io::Error::from)?;
+    Ok(to_u64(facts.blocks_available()).saturating_mul(to_u64(facts.fragment_size())))
+}
+
+/// No `statvfs` off Unix: the check passes.
+#[cfg(not(unix))]
+fn free_bytes(_dir: &std::path::Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+/// `value` as a `u64`, `u64::MAX` when it does not fit. The `statvfs` counts are `u64` on Linux and narrower on macOS.
+#[cfg(unix)]
+fn to_u64<T: TryInto<u64>>(value: T) -> u64 {
+    value.try_into().unwrap_or(u64::MAX)
+}
+
 impl std::fmt::Debug for MailInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MailInstance").finish_non_exhaustive()
@@ -273,6 +298,7 @@ impl MailInstance {
         let (passes, _) = watch::channel(0);
         let dnsbl = Dnsbl::new(Arc::clone(&dns), settings.dnsbl_zones.clone());
         let external = crate::filters::External::new(&settings);
+        let spool_budget = crate::smtp::session::SpoolBudget::new(settings.spool_budget);
         Arc::new(MailInstance {
             cx,
             settings: Arc::new(settings),
@@ -324,6 +350,9 @@ impl MailInstance {
             data_gated: watch::Sender::new(0),
             #[cfg(feature = "test-support")]
             data_place_wait: Mutex::default(),
+            spool_budget,
+            #[cfg(feature = "test-support")]
+            free_space: Mutex::default(),
             dnsbl_refusals: Mutex::default(),
             #[cfg(feature = "test-support")]
             spool_paths: watch::Sender::new(Vec::new()),
@@ -413,6 +442,28 @@ impl MailInstance {
             return wait;
         }
         crate::smtp::session::DATA_PLACE_WAIT
+    }
+
+    /// Sets the test seam of the free space (feature `test-support`): the checks after this call read `free` bytes, and
+    /// `None` reads the disk again.
+    #[cfg(feature = "test-support")]
+    pub fn set_free_space(&self, free: Option<u64>) {
+        *self.free_space.lock().unwrap_or_else(PoisonError::into_inner) = free;
+    }
+
+    /// The free bytes of the disk that holds `dir`, for a user that is not root (`statvfs`, on a blocking thread), or
+    /// the value of the test seam (feature `test-support`).
+    ///
+    /// # Errors
+    /// The `statvfs` call failed, or its task did not end.
+    pub(crate) async fn free_space(&self, dir: std::path::PathBuf) -> std::io::Result<u64> {
+        #[cfg(feature = "test-support")]
+        if let Some(free) = *self.free_space.lock().unwrap_or_else(PoisonError::into_inner) {
+            return Ok(free);
+        }
+        ferrobase_spawn::spawn_blocking(move || free_bytes(&dir))
+            .await
+            .map_err(|_| std::io::Error::other("the free-space task did not end"))?
     }
 
     /// Waits for `lookup` ([`DnsblLookup::finish_with`]): a zone writes at most one `mail_dnsbl_refused` line in

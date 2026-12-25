@@ -83,6 +83,7 @@ fn envelope() -> Envelope {
         mail_from: "bob@b.test".to_string(),
         rcpts: vec![rcpt("ann@a.test", "ann"), rcpt("team@a.test", "team")],
         helo: "mx.b.test".to_string(),
+        extended: true,
         client: "192.0.2.1".parse().expect("an address"),
         tls: None,
         size_hint: None,

@@ -95,6 +95,11 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+# The free space of the disk of the files root before a spool starts (`statvfs`, A-I1 of the final review). The version and
+# the features of ferrobase-router; in Cargo.lock already.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs"] }
+
 [dev-dependencies]
 # The tests turn on the feature `test-support` of this crate (plan ruling 51).
 ferrobase-pkg-mailproto = { path = ".", features = ["test-support"] }

@@ -1860,6 +1860,7 @@ mod tests {
             mail_from: "ann@a.test".to_string(),
             rcpts: Vec::new(),
             helo: "mx.b.test".to_string(),
+            extended: true,
             client: IpAddr::from([192, 0, 2, 1]),
             tls: None,
             size_hint: None,

@@ -75,6 +75,9 @@ pub const MAIL_LOOP: Reply = Reply::fixed(554, [5, 4, 6], "Too many Received hea
 pub const EMPTY_MESSAGE: Reply = Reply::fixed(554, [5, 6, 0], "Message is empty");
 /// A failure of this server (the spool, a read, a task): the client tries again later.
 pub const LOCAL_ERROR: Reply = Reply::fixed(451, [4, 3, 0], "Temporary local problem, try again later");
+/// The spool budget (`spoolBudget`) is used up, or the disk of the files root has less free space than
+/// `spoolFreeMargin` (RFC 3463 4.3.1): the client tries again later.
+pub const INSUFFICIENT_STORAGE: Reply = Reply::fixed(452, [4, 3, 1], "Insufficient system storage");
 /// The reply to a `BDAT` chunk that is not the last.
 pub const CHUNK_OK: Reply = Reply::fixed(250, [2, 0, 0], "Chunk received");
 
@@ -154,6 +157,13 @@ pub fn mail_parameters_offered(from: &MailFrom<String>) -> bool {
         && from.hold_for == 0
         && from.hold_until == 0
         && from.mt_priority == 0
+}
+
+/// True when `MAIL FROM` has a parameter of an offered extension (`SIZE`, `BODY`, `SMTPUTF8`). After `HELO` these are
+/// refused, as `HELO` offers no extension.
+#[must_use]
+pub fn mail_has_parameters(from: &MailFrom<String>) -> bool {
+    from.size > 0 || from.flags != 0
 }
 
 /// True when `RCPT TO` has no parameter: the server offers no extension with a parameter of RCPT (no DSN, no RRVS, no

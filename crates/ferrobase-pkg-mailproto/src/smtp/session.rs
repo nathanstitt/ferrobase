@@ -66,10 +66,12 @@ use crate::store::trace::prepare;
 /// the filters and the store (ruling 7). Another end of data waits for a place, in [`DATA_PLACE_WAIT`].
 pub const MAX_PARALLEL_DATA: usize = 4;
 
-/// The longest wait of an end of data for one of the [`MAX_PARALLEL_DATA`] places: the time that a client waits for the
-/// reply to the end of the data (RFC 5321 4.5.3.2, 10 minutes). At the bound the answer is `451 4.3.0`; a stop of the
-/// listener ends the wait with `421 4.3.2`.
-pub const DATA_PLACE_WAIT: Duration = Duration::from_secs(600);
+/// The longest wait of an end of data for one of the [`MAX_PARALLEL_DATA`] places: half of the time that a client waits
+/// for the reply to the end of the data (RFC 5321 4.5.3.2.6, 10 minutes). The other half is for the work after the
+/// wait: the auth checks (30 s), ClamAV, rspamd, the registry and the store. A client that times out while the server
+/// still stores tries again, and a message with no DKIM key then becomes a duplicate (M3 of the final review). At the
+/// bound the answer is `451 4.3.0`; a stop of the listener ends the wait with `421 4.3.2`.
+pub const DATA_PLACE_WAIT: Duration = Duration::from_secs(300);
 
 /// The end of the data of a transaction: the reply, or a stop of the listener in the wait for a place.
 enum Ended {
@@ -77,37 +79,117 @@ enum Ended {
     Stop,
 }
 
+/// The bytes of all the spool files of one instance at one time (`spoolBudget`; A-I1 of the final review). Each
+/// [`Spool::write`] reserves its bytes first, and the drop of the [`Spool`] gives them back. Without it, the open
+/// sessions (`listen.maxConnections` × `maxMessageBytes`, about 25 GiB with the defaults) could fill the disk of the
+/// files root, which also holds the database.
+#[derive(Debug)]
+pub struct SpoolBudget {
+    /// The most bytes.
+    limit: u64,
+    /// The bytes that the spools hold now. A watch, so a test can wait for a count with no poll.
+    used: watch::Sender<u64>,
+    /// The spools that were dropped with their file still on disk (feature `test-support`): the drop removes the file on
+    /// the thread of the drop, which is only the fallback for a cancel and an unwind (A-I2 of the final review).
+    #[cfg(feature = "test-support")]
+    sync_drops: watch::Sender<u64>,
+}
+
+impl SpoolBudget {
+    /// A budget of `limit` bytes with none used.
+    #[must_use]
+    pub fn new(limit: u64) -> Arc<SpoolBudget> {
+        Arc::new(SpoolBudget {
+            limit,
+            used: watch::Sender::new(0),
+            #[cfg(feature = "test-support")]
+            sync_drops: watch::Sender::new(0),
+        })
+    }
+
+    /// Takes `bytes` of the budget. False, and nothing taken, when they do not fit.
+    fn reserve(&self, bytes: u64) -> bool {
+        let limit = self.limit;
+        self.used.send_if_modified(|used| match used.checked_add(bytes) {
+            Some(next) if next <= limit => {
+                *used = next;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Gives `bytes` back to the budget.
+    fn give_back(&self, bytes: u64) {
+        if bytes > 0 {
+            self.used.send_modify(|used| *used = used.saturating_sub(bytes));
+        }
+    }
+
+    /// True when no byte of the budget is free.
+    #[must_use]
+    pub fn used_up(&self) -> bool {
+        *self.used.borrow() >= self.limit
+    }
+
+    /// The bytes that the spools hold now: a test waits on it.
+    #[must_use]
+    pub fn used(&self) -> watch::Receiver<u64> {
+        self.used.subscribe()
+    }
+
+    /// The spools that were dropped with their file on disk (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn sync_drops(&self) -> watch::Receiver<u64> {
+        self.sync_drops.subscribe()
+    }
+}
+
 /// The bytes of one transaction on disk (mode 0600, in the temp area of the files root; owner answer Q1), removed on
-/// drop. The session writes to it, then [`Spool::finish`] flushes it, and [`Spool::read_all`] reads it.
+/// drop. The session writes to it, then [`Spool::finish`] flushes it, and [`Spool::read_all`] reads it. Its bytes count
+/// against the [`SpoolBudget`] until the drop.
 pub struct Spool {
-    /// The guard of the file: its drop removes the file.
-    temp: TempBlob,
+    /// The guard of the file: its drop removes the file. `None` after [`Spool::discard`].
+    temp: Option<TempBlob>,
     /// The open file; `None` after [`Spool::finish`].
     file: Option<BufWriter<tokio::fs::File>>,
-    /// The bytes written.
+    /// The bytes written (and reserved in `budget`).
     len: u64,
+    /// The budget of the instance.
+    budget: Arc<SpoolBudget>,
 }
 
 impl std::fmt::Debug for Spool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Spool").field("path", &self.temp.path()).field("len", &self.len).finish_non_exhaustive()
+        f.debug_struct("Spool").field("path", &self.path()).field("len", &self.len).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        self.budget.give_back(self.len);
+        #[cfg(feature = "test-support")]
+        if self.temp.as_ref().is_some_and(|temp| temp.path().is_some()) {
+            self.budget.sync_drops.send_modify(|drops| *drops = drops.saturating_add(1));
+        }
     }
 }
 
 impl Spool {
-    /// A new empty spool in the temp area of `files`.
+    /// A new empty spool in the temp area of `files`, whose bytes count against `budget`.
     ///
     /// # Errors
     /// The file cannot be made.
-    pub async fn create(files: &PackageFiles) -> std::io::Result<Spool> {
+    pub async fn create(files: &PackageFiles, budget: Arc<SpoolBudget>) -> std::io::Result<Spool> {
         let (temp, file) = files.temp().await?;
-        Ok(Spool { temp, file: Some(BufWriter::new(file)), len: 0 })
+        Ok(Spool { temp: Some(temp), file: Some(BufWriter::new(file)), len: 0, budget })
     }
 
     /// The path of the file while it exists.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
-        self.temp.path()
+        self.temp.as_ref().and_then(TempBlob::path)
     }
 
     /// The bytes written.
@@ -122,15 +204,20 @@ impl Spool {
         self.len == 0
     }
 
-    /// Adds `bytes` to the end of the file.
+    /// Reserves `bytes` in the budget, then adds them to the end of the file.
     ///
     /// # Errors
-    /// The write failed, or the spool is finished.
+    /// `ErrorKind::StorageFull` when the bytes do not fit in the budget (nothing is written); the write failed, or the
+    /// spool is finished.
     pub async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let file = self.file.as_mut().ok_or_else(|| std::io::Error::other("the spool is finished"))?;
-        file.write_all(bytes).await?;
-        self.len = self.len.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        Ok(())
+        let count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if !self.budget.reserve(count) {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        }
+        // The bytes count from the reserve: a failed write still holds them until the drop gives them back.
+        self.len = self.len.saturating_add(count);
+        file.write_all(bytes).await
     }
 
     /// Flushes and closes the file. A second call does nothing.
@@ -162,10 +249,11 @@ impl Spool {
 
     /// Closes the file and removes it on a blocking thread (`TempBlob::discard`). The drop of a spool also removes the
     /// file, on the thread of the drop: that is the fallback for a cancel and an unwind.
-    pub async fn discard(self) {
-        let Spool { temp, file, .. } = self;
-        drop(file);
-        temp.discard().await;
+    pub async fn discard(mut self) {
+        drop(self.file.take());
+        if let Some(temp) = self.temp.take() {
+            temp.discard().await;
+        }
     }
 }
 
@@ -178,6 +266,8 @@ struct Body {
     total: u64,
     /// True after a failure of the spool: the end answers `451 4.3.0`.
     failed: bool,
+    /// True when a write did not fit in the [`SpoolBudget`]: the end answers `452 4.3.1`.
+    no_room: bool,
     /// The ids of the log lines of the body.
     ids: LogIds,
 }
@@ -194,7 +284,7 @@ impl Body {
     /// The body of `spool` with the log ids `ids`; `None` is a spool that could not be made.
     fn new(spool: Option<Spool>, ids: LogIds) -> Body {
         let failed = spool.is_none();
-        Body { spool, total: 0, failed, ids }
+        Body { spool, total: 0, failed, no_room: false, ids }
     }
 
     /// True when the bytes are more than `max`.
@@ -202,8 +292,14 @@ impl Body {
         self.total > max
     }
 
+    /// True when the body cannot go on: over `max`, a failure of the spool, or no room in the budget.
+    fn ended(&self, max: u64) -> bool {
+        self.too_large(max) || self.failed || self.no_room
+    }
+
     /// Counts `bytes` and writes them to the spool while the count is in `max`. Over `max` the spool goes at once (its
-    /// file is removed), and later bytes are only counted.
+    /// file is removed), and later bytes are only counted. A write that does not fit in the [`SpoolBudget`] also
+    /// removes the spool.
     async fn take(&mut self, bytes: &[u8], max: u64) {
         self.total = self.total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         if self.too_large(max) {
@@ -213,6 +309,17 @@ impl Body {
         if let Some(spool) = self.spool.as_mut()
             && let Err(error) = spool.write(bytes).await
         {
+            if error.kind() == std::io::ErrorKind::StorageFull {
+                tracing::debug!(
+                    event = "mail_smtp_spool_full",
+                    id = self.ids.session.as_str(),
+                    transaction = self.ids.transaction.as_str(),
+                    "the spool budget has no room for the data"
+                );
+                self.discard().await;
+                self.no_room = true;
+                return;
+            }
             tracing::warn!(
                 event = "mail_smtp_spool_failed",
                 id = self.ids.session.as_str(),
@@ -322,6 +429,9 @@ pub struct SmtpSession {
     limits: SessionLimits,
     /// The name of the last `HELO` or `EHLO`; `None` before the first one and after `STARTTLS`.
     helo: Option<String>,
+    /// True when the last name came with `EHLO`: only then are the extensions offered (`BDAT`, the parameters of
+    /// `MAIL FROM`), and the `Received` line says `ESMTP` (RFC 3848).
+    extended: bool,
     /// The open transaction, from an accepted `MAIL FROM`.
     transaction: Option<Transaction>,
     /// The id of the session in its log lines.
@@ -386,6 +496,7 @@ impl SmtpSession {
             mode,
             limits,
             helo: None,
+            extended: false,
             transaction: None,
             id,
             out: Vec::new(),
@@ -616,6 +727,7 @@ impl SmtpSession {
             return self.answer(&codec::BAD_ARGUMENT);
         }
         self.helo = Some(host);
+        self.extended = extended;
         self.reset().await;
         let hostname = &self.inst.settings.hostname;
         if extended {
@@ -636,7 +748,8 @@ impl SmtpSession {
         if matches!(self.mode, SessionMode::Submission { .. }) {
             return self.answer(&codec::NOT_SERVED);
         }
-        if !codec::mail_parameters_offered(&from) {
+        // After `HELO` no extension is offered, so each parameter is unknown (RFC 5321 4.1.1.11).
+        if !codec::mail_parameters_offered(&from) || (!self.extended && codec::mail_has_parameters(&from)) {
             return self.answer(&codec::UNKNOWN_PARAMETER);
         }
         let size = u64::try_from(from.size).unwrap_or(u64::MAX);
@@ -651,6 +764,7 @@ impl SmtpSession {
             mail_from: from.address,
             rcpts: Vec::new(),
             helo,
+            extended: self.extended,
             client: self.conn.peer().ip(),
             tls: self.conn.tls().cloned(),
             size_hint: (size > 0).then_some(size),
@@ -890,7 +1004,7 @@ impl SmtpSession {
             );
             return None;
         };
-        match Spool::create(&files).await {
+        match Spool::create(&files, Arc::clone(&self.inst.spool_budget)).await {
             Ok(spool) => {
                 if let Some(path) = spool.path() {
                     self.inst.note_spool(path);
@@ -910,9 +1024,52 @@ impl SmtpSession {
         }
     }
 
+    /// The refusal of a new spool for lack of storage, or `None` when it can start: `452 4.3.1` when the
+    /// [`SpoolBudget`] is used up or the disk of the spool has less free space than `spoolFreeMargin`, `451 4.3.0` when
+    /// the free space cannot be read (one `warn` line).
+    async fn storage_refusal(&self, spool: &Spool) -> Option<Reply> {
+        if self.inst.spool_budget.used_up() {
+            return Some(codec::INSUFFICIENT_STORAGE);
+        }
+        let dir = spool.path().and_then(Path::parent)?.to_path_buf();
+        match self.inst.free_space(dir).await {
+            Ok(free) if free < self.inst.settings.spool_free_margin => Some(codec::INSUFFICIENT_STORAGE),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(
+                    event = "mail_smtp_spool_failed",
+                    id = self.id.as_str(),
+                    transaction = self.transaction_id(),
+                    code = %error.kind(),
+                    "the free space of the spool disk cannot be read"
+                );
+                Some(codec::LOCAL_ERROR)
+            }
+        }
+    }
+
+    /// A new spool for the open transaction that may start, or the reply when it may not: no spool (`451 4.3.0`), or
+    /// a [`SmtpSession::storage_refusal`].
+    async fn start_spool(&self) -> Result<Spool, Reply> {
+        let Some(spool) = self.new_spool().await else { return Err(codec::LOCAL_ERROR) };
+        if let Some(reply) = self.storage_refusal(&spool).await {
+            tracing::debug!(
+                event = "mail_smtp_data_refused",
+                id = self.id.as_str(),
+                transaction = self.transaction_id(),
+                code = reply.code,
+                "no storage for a new spool"
+            );
+            spool.discard().await;
+            return Err(reply);
+        }
+        Ok(spool)
+    }
+
     /// `DATA`: inside a transaction with a recipient and no `BDAT` chunk (ruling 8). The session makes the spool before
-    /// the `354` reply (a spool that cannot be made is `451 4.3.0`, and the transaction stays), reads the data to its end
-    /// mark, then answers the message ([`SmtpSession::end_message`]).
+    /// the `354` reply (a spool that cannot be made is `451 4.3.0`, no storage is `452 4.3.1`, and the transaction
+    /// stays), reads the data to its end mark, then answers the message ([`SmtpSession::end_message`]). On each close in
+    /// the data the spool file is removed on a blocking thread before the end line (A-I2 of the final review).
     async fn data(&mut self) -> Then {
         if matches!(self.mode, SessionMode::Submission { .. }) {
             return self.answer(&codec::NOT_SERVED);
@@ -920,13 +1077,18 @@ impl SmtpSession {
         if self.chunks.is_some() || !self.has_recipients() {
             return self.answer(&codec::BAD_SEQUENCE);
         }
-        let Some(spool) = self.new_spool().await else { return self.answer(&codec::LOCAL_ERROR) };
+        let spool = match self.start_spool().await {
+            Ok(spool) => spool,
+            Err(reply) => return self.answer(&reply),
+        };
         self.out.extend_from_slice(codec::START_DATA);
         if let Err(reason) = self.flush().await {
+            spool.discard().await;
             return Then::Close(reason);
         }
         let mut body = Body::new(Some(spool), self.log_ids());
         if let Err(reason) = self.read_data(&mut body).await {
+            body.discard().await;
             return Then::Close(reason);
         }
         self.end_data(body).await
@@ -934,8 +1096,11 @@ impl SmtpSession {
 
     /// The end of the data of the open transaction, whose bytes are in `body`: the reply, or at a stop of the listener in
     /// the wait for a place, `421 4.3.2` and the close.
-    async fn end_data(&mut self, body: Body) -> Then {
-        let Some(transaction) = self.transaction.take() else { return self.answer(&codec::BAD_SEQUENCE) };
+    async fn end_data(&mut self, mut body: Body) -> Then {
+        let Some(transaction) = self.transaction.take() else {
+            body.discard().await;
+            return self.answer(&codec::BAD_SEQUENCE);
+        };
         match self.end_message(&transaction, body).await {
             Ended::Reply(reply) => self.answer(&reply),
             Ended::Stop => Then::Close(self.close_with(&codec::SHUTTING_DOWN, "stop").await),
@@ -1004,29 +1169,47 @@ impl SmtpSession {
                 "a BDAT chunk is above the limit"
             );
             self.reset().await;
-            return self.close_with(&codec::TOO_BIG, "chunk_too_large").await.into();
+            let reason = self.close_with(&codec::TOO_BIG, "chunk_too_large").await;
+            // The bytes of the chunk that came are read, so the close does not reset the connection and lose the reply.
+            self.discard_ready().await;
+            return reason.into();
         }
         let submission = matches!(self.mode, SessionMode::Submission { .. });
-        if submission || !self.has_recipients() {
+        // `CHUNKING` is offered only after `EHLO` (RFC 3030 2): after `HELO`, `BDAT` is out of order.
+        if submission || !self.has_recipients() || !self.extended {
             let reply = if submission { codec::NOT_SERVED } else { codec::BAD_SEQUENCE };
-            let mut dropped = Body::new(None, self.log_ids());
-            if let Err(reason) = self.read_chunk(&mut dropped, size).await {
-                return Then::Close(reason);
-            }
-            return self.answer(&reply);
+            return self.drop_chunk(size, &reply).await;
         }
         let mut body = match self.chunks.take() {
             Some(body) => body,
-            None => Body::new(self.new_spool().await, self.log_ids()),
+            None => match self.start_spool().await {
+                Ok(spool) => Body::new(Some(spool), self.log_ids()),
+                // No spool (`451 4.3.0`) or no storage (`452 4.3.1`): the chunk is read and dropped, and the transaction
+                // ends, so a later chunk does not start a message with no first chunk.
+                Err(reply) => {
+                    self.reset().await;
+                    return self.drop_chunk(size, &reply).await;
+                }
+            },
         };
         if let Err(reason) = self.read_chunk(&mut body, size).await {
+            body.discard().await;
             return Then::Close(reason);
         }
-        if !last && !body.too_large(max) && !body.failed {
+        if !last && !body.ended(max) {
             self.chunks = Some(body);
             return self.answer(&codec::CHUNK_OK);
         }
         self.end_data(body).await
+    }
+
+    /// Reads and drops the `size` bytes of a refused chunk, then answers `reply`.
+    async fn drop_chunk(&mut self, size: usize, reply: &Reply) -> Then {
+        let mut dropped = Body::new(None, self.log_ids());
+        if let Err(reason) = self.read_chunk(&mut dropped, size).await {
+            return Then::Close(reason);
+        }
+        self.answer(reply)
     }
 
     /// Reads the `size` bytes of a chunk into `body`, at most [`CHUNK_READ`] bytes at a time.
@@ -1070,6 +1253,10 @@ impl SmtpSession {
         if body.too_large(self.limits.max_message_bytes) {
             body.discard().await;
             return refuse(codec::TOO_BIG, "too_large", total);
+        }
+        if body.no_room {
+            body.discard().await;
+            return refuse(codec::INSUFFICIENT_STORAGE, "no_storage", total);
         }
         if body.failed {
             body.discard().await;
@@ -1150,6 +1337,9 @@ impl SmtpSession {
     ///
     /// On an error the session ended, and this call wrote its end line.
     async fn start_tls(mut self) -> Result<SmtpSession, ()> {
+        // TLS ends the transaction (RFC 3207 4.2). The reset here removes the spool of open `BDAT` chunks on a blocking
+        // thread, before the destructure below drops them (A-I2 of the final review).
+        self.reset().await;
         if let Err(reason) = self.flush().await {
             log_end(&self.inst, &self.id, reason);
             return Err(());
@@ -1158,9 +1348,19 @@ impl SmtpSession {
         match tokio::time::timeout(limits.idle, conn.start_tls(TLS_GO)).await {
             // A new reply buffer: no reply of the plain part reaches the TLS part, also when a later change does not
             // flush first (RFC 3207 4.2). The DNSBL lookups are of the client address, which TLS does not change.
-            Ok(Ok(conn)) => {
-                Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new(), dnsbl, chunks: None })
-            }
+            Ok(Ok(conn)) => Ok(SmtpSession {
+                inst,
+                conn,
+                mode,
+                limits,
+                helo: None,
+                extended: false,
+                transaction: None,
+                id,
+                out: Vec::new(),
+                dnsbl,
+                chunks: None,
+            }),
             Ok(Err(error)) => {
                 tracing::debug!(event = "mail_smtp_tls_failed", id = id.as_str(), error = %error, "a STARTTLS handshake failed");
                 log_end(&inst, &id, "tls_failed");

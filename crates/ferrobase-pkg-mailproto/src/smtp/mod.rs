@@ -78,6 +78,8 @@ pub struct Envelope {
     pub rcpts: Vec<(String, Recipient)>,
     /// The name of the last `HELO` or `EHLO`.
     pub helo: String,
+    /// True when the name came with `EHLO`, false for `HELO` (RFC 3848: the protocol word).
+    pub extended: bool,
     /// The address of the client (`Conn::peer`; for a connection that a front relays, the client of the preamble).
     pub client: IpAddr,
     /// The TLS of the connection when the transaction started.
@@ -90,11 +92,16 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// The protocol word of the `Received` line (ruling 12, RFC 3848): `ESMTPS` when the transaction started on a TLS
-    /// connection (after `STARTTLS`, or TLS that a front ended), else `ESMTP`.
+    /// The protocol word of the `Received` line (ruling 12, RFC 3848): `SMTP` after `HELO` (RFC 3848 has no TLS word
+    /// for it; the TLS clause of the line still names the TLS), `ESMTPS` after `EHLO` on a TLS connection (after
+    /// `STARTTLS`, or TLS that a front ended), else `ESMTP`.
     #[must_use]
     pub fn protocol(&self) -> &'static str {
-        if self.tls.is_some() { "ESMTPS" } else { "ESMTP" }
+        match (self.extended, self.tls.is_some()) {
+            (false, _) => "SMTP",
+            (true, true) => "ESMTPS",
+            (true, false) => "ESMTP",
+        }
     }
 }
 

@@ -103,6 +103,7 @@ fn envelope_helo(client: &str, helo: &str, mail_from: &str) -> Envelope {
         mail_from: mail_from.to_string(),
         rcpts: Vec::new(),
         helo: helo.to_string(),
+        extended: true,
         client: client.parse().expect("an address"),
         tls: None,
         size_hint: None,

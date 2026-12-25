@@ -24,6 +24,8 @@ const SPEC_KEYS: &[&str] = &[
     "outbound",
     "inbound",
     "maxMessageBytes",
+    "spoolBudget",
+    "spoolFreeMargin",
     "maxRecipients",
     "maxReceivedHeaders",
     "maxIndexedParts",
@@ -97,6 +99,8 @@ const SPEC_TYPES: &[(&str, ConfigType, Option<&str>)] = &[
     ("outbound", S, None),
     ("inbound", S, Some("\"smtp\"")),
     ("maxMessageBytes", I, Some("26214400")),
+    ("spoolBudget", I, Some("419430400")),
+    ("spoolFreeMargin", I, Some("1073741824")),
     ("maxRecipients", I, Some("100")),
     ("maxReceivedHeaders", I, Some("100")),
     ("maxIndexedParts", I, Some("256")),
@@ -283,6 +287,8 @@ fn defaults_are_the_spec_values() {
     assert_eq!(got.hostname, "mx.example.test");
     assert_eq!(got.outbound, Outbound::Direct);
     assert_eq!(got.max_message_bytes, 26_214_400);
+    assert_eq!(got.spool_budget, 16 * 26_214_400, "16 messages of the limit");
+    assert_eq!(got.spool_free_margin, 1 << 30, "1 GiB");
     assert_eq!(got.max_recipients, 100);
     assert_eq!(got.plus_separator, "+");
     assert_eq!(got.thread_subject_days, 60);
@@ -349,6 +355,14 @@ fn bad_values_name_the_key() {
     let error = MailSettings::from_map(&map_with(&[("relay.host", json!("smtp.example.test")), ("relay.security", json!("none"))]))
         .expect_err("none with a public host");
     assert_eq!(error.key, "relay.security", "{error}");
+    // A spool budget below the message limit would refuse each message of the limit for ever (A-I1 of the final review).
+    let error = MailSettings::from_map(&map_with(&[("maxMessageBytes", json!(100)), ("spoolBudget", json!(99))]))
+        .expect_err("a budget below the limit");
+    assert_eq!(error, SettingError { key: "spoolBudget".to_string(), why: "is less than maxMessageBytes".to_string() });
+    let got =
+        MailSettings::from_map(&map_with(&[("maxMessageBytes", json!(100)), ("spoolBudget", json!(100)), ("spoolFreeMargin", json!(0))]))
+            .expect("twin: a budget of the limit");
+    assert_eq!((got.spool_budget, got.spool_free_margin), (100, 0));
     for loopback in ["127.0.0.1", "localhost", "::1"] {
         let got = MailSettings::from_map(&map_with(&[("relay.host", json!(loopback)), ("relay.security", json!("none"))]))
             .unwrap_or_else(|error| panic!("{loopback}: {error}"));
