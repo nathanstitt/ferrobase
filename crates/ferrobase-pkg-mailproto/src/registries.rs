@@ -77,17 +77,29 @@ pub fn check_filter_result(value: &Value) -> Result<(), ValueFault> {
         return Err(ValueFault::new("$.score", "is not a finite number"));
     }
     if let Some(reason) = object.get("reason") {
-        let ok = reason.as_str().is_some_and(|text| {
-            text.len() <= MAX_FILTER_REASON && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        });
-        if !ok {
-            return Err(ValueFault::new("$.reason", "is not at most 64 characters of [a-z0-9_]"));
+        let Some(text) = reason.as_str().filter(|text| {
+            (1..=MAX_FILTER_REASON).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        }) else {
+            return Err(ValueFault::new("$.reason", "is not 1 to 64 characters of [a-z0-9_]"));
+        };
+        // Plan mail-3, ruling M-2: the row of a message must not show a step that did not occur.
+        if crate::filters::is_reserved_reason(text) {
+            return Err(ValueFault::new("$.reason", "is a reason code of a step of the filter chain"));
         }
     }
-    if let Some(code) = object.get("smtpCode")
-        && !code.as_str().is_some_and(enhanced_code)
-    {
-        return Err(ValueFault::new("$.smtpCode", "is not an enhanced status code of class 4 or 5 (5.7.1)"));
+    if let Some(code) = object.get("smtpCode") {
+        let Some(code) = code.as_str().filter(|code| enhanced_code(code)) else {
+            return Err(ValueFault::new("$.smtpCode", "is not an enhanced status code of class 4 or 5 (5.7.1)"));
+        };
+        // Plan mail-3, ruling 21: the code is the reply of a refusal, so its class is the class of the verdict.
+        let class = match object.get("verdict").and_then(Value::as_str) {
+            Some("reject") => "5.",
+            Some("tempfail") => "4.",
+            _ => return Err(ValueFault::new("$.smtpCode", "needs the verdict reject or tempfail")),
+        };
+        if !code.starts_with(class) {
+            return Err(ValueFault::new("$.smtpCode", "has another class than the verdict (5 for reject, 4 for tempfail)"));
+        }
     }
     Ok(())
 }
@@ -160,4 +172,60 @@ fn enhanced_code(text: &str) -> bool {
     let class = parts.next();
     let digits = |part: Option<&str>| part.is_some_and(|part| (1..=3).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()));
     matches!(class, Some("4" | "5")) && digits(parts.next()) && digits(parts.next()) && parts.next().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::check_filter_result;
+
+    /// G1 (plan mail-3, ruling 21, rulings M-2 and F6; security C18): each bad form of a filter result is a
+    /// `ValueFault` at its key, and each good form passes.
+    #[test]
+    fn the_result_check() {
+        let bad = [
+            (json!({ "verdict": "virus" }), "$.verdict"),
+            (json!({ "score": "NaN" }), "$.score"),
+            (json!({ "reason": "Bad-Reason" }), "$.reason"),
+            (json!({ "reason": "" }), "$.reason"),
+            (json!({ "reason": "a".repeat(65) }), "$.reason"),
+            (json!({ "verdict": "reject", "smtpCode": "4.7.1" }), "$.smtpCode"),
+            (json!({ "verdict": "tempfail", "smtpCode": "5.7.1" }), "$.smtpCode"),
+            (json!({ "smtpCode": "5.7.1" }), "$.smtpCode"),
+            (json!({ "verdict": "junk", "smtpCode": "5.7.1" }), "$.smtpCode"),
+            (json!({ "verdict": "accept", "smtpCode": "5.7.1" }), "$.smtpCode"),
+            (json!({ "verdict": "reject", "smtpCode": "5.7" }), "$.smtpCode"),
+            (json!({ "reason": "virus" }), "$.reason"),
+            (json!({ "reason": "dmarc_reject" }), "$.reason"),
+            (json!({ "reason": "dmarc_quarantine" }), "$.reason"),
+            (json!({ "reason": "dmarc_temperror" }), "$.reason"),
+            (json!({ "reason": "clamav_error" }), "$.reason"),
+            (json!({ "reason": "rspamd_reject" }), "$.reason"),
+            (json!({ "reason": "registry_tempfail" }), "$.reason"),
+            (json!({ "reason": "dnsbl_zen_test" }), "$.reason"),
+            // Ruling T10-e: the codes of the built-in heuristics are reserved too.
+            (json!({ "reason": "no_date" }), "$.reason"),
+            (json!({ "reason": "executable_attachment" }), "$.reason"),
+        ];
+        for (value, path) in bad {
+            assert_eq!(check_filter_result(&value).map_err(|fault| fault.path), Err(path.to_string()), "{value}");
+        }
+        for good in [
+            json!(null),
+            json!({}),
+            json!({ "verdict": "reject", "score": 3.5, "reason": "app_rule", "smtpCode": "5.7.1" }),
+            json!({ "verdict": "tempfail", "smtpCode": "4.7.0" }),
+            json!({ "verdict": "junk", "score": 9, "reason": "app_rule" }),
+            json!({ "verdict": "discard" }),
+            json!({ "reason": "a".repeat(64) }),
+            json!({ "reason": "a" }),
+            // Only the exact code `virus` and the prefixes at the start are reserved.
+            json!({ "reason": "app_virus" }),
+            json!({ "reason": "my_clamav_rule" }),
+            json!({ "reason": "app_no_date" }),
+        ] {
+            assert!(check_filter_result(&good).is_ok(), "{good}");
+        }
+    }
 }

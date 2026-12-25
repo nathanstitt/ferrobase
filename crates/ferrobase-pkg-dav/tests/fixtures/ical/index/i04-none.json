@@ -1,0 +1,17 @@
+{
+  "uid": "i4-none@example.test",
+  "component": "VEVENT",
+  "summary": "Each Wednesday with no end",
+  "description": null,
+  "location": null,
+  "start": 1768392000000,
+  "end": 1768395600000,
+  "allDay": false,
+  "tz": null,
+  "rrule": "FREQ=WEEKLY;BYDAY=WE",
+  "recurrenceEnd": null,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

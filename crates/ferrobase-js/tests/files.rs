@@ -108,13 +108,7 @@ fn server_setup(code: &str, setup: &Setup) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        clock: Arc::new(clock),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(clock), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

@@ -1,0 +1,62 @@
+{
+  "cases": [
+    { "ics": "x08-a-start-duration.ics", "window": ["2026-02-10T12:00:00Z", "2026-02-10T13:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T10:00:00Z", "end": "2026-02-10T12:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-a-start-duration.ics", "window": ["2026-02-10T11:00:00Z", "2026-02-10T11:30:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T10:00:00Z", "end": "2026-02-10T12:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-a-start-duration.ics", "window": ["2026-02-10T09:00:00Z", "2026-02-10T10:00:00Z"], "instances": [] },
+    { "ics": "x08-a-start-duration.ics", "window": ["2026-02-10T12:00:01Z", "2026-02-10T13:00:00Z"], "instances": [] },
+
+    { "ics": "x08-b-start-due.ics", "window": ["2026-02-10T11:00:00Z", "2026-02-10T11:30:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T10:00:00Z", "end": "2026-02-10T12:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-b-start-due.ics", "window": ["2026-02-10T09:00:00Z", "2026-02-10T10:00:01Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T10:00:00Z", "end": "2026-02-10T12:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-b-start-due.ics", "window": ["2026-02-10T12:00:00Z", "2026-02-10T13:00:00Z"], "instances": [] },
+    { "ics": "x08-b-start-due.ics", "window": ["2026-02-10T09:00:00Z", "2026-02-10T10:00:00Z"], "instances": [] },
+    { "ics": "x08-b-start-equal-due.ics", "window": ["2026-02-10T09:00:00Z", "2026-02-10T10:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T10:00:00Z", "end": "2026-02-10T10:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-b-start-equal-due.ics", "window": ["2026-02-10T10:00:00Z", "2026-02-10T10:01:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T10:00:00Z", "end": "2026-02-10T10:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-b-start-equal-due.ics", "window": ["2026-02-10T10:01:00Z", "2026-02-10T11:00:00Z"], "instances": [] },
+
+    { "ics": "x08-c-start.ics", "window": ["2026-02-10T10:00:00Z", "2026-02-10T11:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T10:00:00Z", "end": "2026-02-10T10:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-c-start.ics", "window": ["2026-02-10T09:00:00Z", "2026-02-10T10:00:00Z"], "instances": [] },
+    { "ics": "x08-c-start.ics", "window": ["2026-02-10T10:00:01Z", "2026-02-10T11:00:00Z"], "instances": [] },
+
+    { "ics": "x08-d-due.ics", "window": ["2026-02-10T11:00:00Z", "2026-02-10T12:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T12:00:00Z", "end": "2026-02-10T12:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-d-due.ics", "window": ["2026-02-10T12:00:00Z", "2026-02-10T13:00:00Z"], "instances": [] },
+    { "ics": "x08-d-due.ics", "window": ["2026-02-10T11:00:00Z", "2026-02-10T11:30:00Z"], "instances": [] },
+
+    { "ics": "x08-e-completed-created.ics", "window": ["2026-02-05T00:00:00Z", "2026-02-06T00:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-01T00:00:00Z", "end": "2026-02-01T00:00:00Z", "recurrence_id": null, "all_day": false, "status": "COMPLETED", "transp": null } ] },
+    { "ics": "x08-e-completed-created.ics", "window": ["2026-01-31T00:00:00Z", "2026-02-01T00:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-01T00:00:00Z", "end": "2026-02-01T00:00:00Z", "recurrence_id": null, "all_day": false, "status": "COMPLETED", "transp": null } ] },
+    { "ics": "x08-e-completed-created.ics", "window": ["2026-02-11T00:00:00Z", "2026-02-12T00:00:00Z"], "instances": [] },
+    { "ics": "x08-e-completed-created.ics", "window": ["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"], "instances": [] },
+
+    { "ics": "x08-f-completed.ics", "window": ["2026-02-10T14:00:00Z", "2026-02-10T15:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T15:00:00Z", "end": "2026-02-10T15:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-f-completed.ics", "window": ["2026-02-10T15:00:00Z", "2026-02-10T16:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-10T15:00:00Z", "end": "2026-02-10T15:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-f-completed.ics", "window": ["2026-02-10T15:00:01Z", "2026-02-10T16:00:00Z"], "instances": [] },
+    { "ics": "x08-f-completed.ics", "window": ["2026-02-10T13:00:00Z", "2026-02-10T14:00:00Z"], "instances": [] },
+
+    { "ics": "x08-g-created.ics", "window": ["2026-01-31T00:00:00Z", "2026-02-01T00:00:01Z"], "instances": [
+      { "comp": 1, "start": "2026-02-01T00:00:00Z", "end": "2026-02-01T00:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-g-created.ics", "window": ["2027-01-01T00:00:00Z", "2027-01-02T00:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-02-01T00:00:00Z", "end": "2026-02-01T00:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-g-created.ics", "window": ["2026-01-31T00:00:00Z", "2026-02-01T00:00:00Z"], "instances": [] },
+
+    { "ics": "x08-h-none.ics", "window": ["2000-01-01T00:00:00Z", "2000-01-02T00:00:00Z"], "instances": [
+      { "comp": 1, "start": "1970-01-01T00:00:00Z", "end": "1970-01-01T00:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x08-h-none.ics", "window": ["2030-06-01T00:00:00Z", "2030-06-02T00:00:00Z"], "instances": [
+      { "comp": 1, "start": "1970-01-01T00:00:00Z", "end": "1970-01-01T00:00:00Z", "recurrence_id": null, "all_day": false, "status": null, "transp": null } ] },
+
+    { "ics": "x08-i-series.ics", "window": ["2026-02-11T12:00:00Z", "2026-02-12T10:00:00Z"], "instances": [] },
+    { "ics": "x08-i-series.ics", "window": ["2026-02-11T11:00:00Z", "2026-02-12T10:00:01Z"], "instances": [
+      { "comp": 1, "start": "2026-02-11T10:00:00Z", "end": "2026-02-11T12:00:00Z", "recurrence_id": "2026-02-11T10:00:00Z", "all_day": false, "status": null, "transp": null },
+      { "comp": 1, "start": "2026-02-12T10:00:00Z", "end": "2026-02-12T12:00:00Z", "recurrence_id": "2026-02-12T10:00:00Z", "all_day": false, "status": null, "transp": null } ] }
+  ]
+}

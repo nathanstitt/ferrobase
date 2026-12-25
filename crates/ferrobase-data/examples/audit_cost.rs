@@ -17,7 +17,7 @@ use ferrobase_data::{
     new_ulid,
 };
 
-const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
+const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The 12 fields of `bench/items` and of `bench/peers`.
 const FIELDS: &str = r#"{
@@ -73,7 +73,12 @@ fn schema(mode: Mode) -> Result<Schema, Failure> {
     };
     if let Some(registered) = registered {
         let fields = ["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"];
-        let entry = AuditEntry { fields: fields.iter().map(|field| (*field).to_string()).collect(), parent: None };
+        let entry = AuditEntry {
+            fields: fields.iter().map(|field| (*field).to_string()).collect(),
+            redact: Vec::new(),
+            parent: None,
+            readers: ferrobase_data::AuditReaders::Rule,
+        };
         schema.set_audit(AuditSet::new([(registered, entry)]));
     }
     schema.validate()?;

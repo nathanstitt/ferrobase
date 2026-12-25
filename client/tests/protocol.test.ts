@@ -120,13 +120,16 @@ describe('parseServerMessage', () => {
         maxChannelBytes: 16_384,
     }
     const user = { id: testId('alice'), role: 'member' }
-    const auth = { kind: 'user', mfa: false, scopes: null }
+    const auth = { kind: 'user', mfa: false, scopes: null, package: null, reason: null }
     const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, user, auth, limits }
 
     it('reads a ready with every field', () => {
         expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
-        const token = { ...fullReady, auth: { kind: 'api_token', mfa: false, scopes: ['read', 'write'] } }
+        const token = { ...fullReady, auth: { kind: 'api_token', mfa: false, scopes: ['read', 'write'], package: null, reason: null } }
         expect(parseServerMessage(JSON.stringify(token))).toEqual(token)
+        // A session that a package route started: its kind, its package and its reason.
+        const started = { ...fullReady, auth: { kind: 'package', mfa: false, scopes: null, package: 'demo', reason: 'demo visit' } }
+        expect(parseServerMessage(JSON.stringify(started))).toEqual(started)
     })
 
     it('refuses a ready that lacks a field or has a field of the wrong type', () => {
@@ -144,6 +147,9 @@ describe('parseServerMessage', () => {
             { auth: { ...auth, mfa: 'no' } },
             { auth: { kind: 'user', mfa: false } },
             { auth: { ...auth, scopes: ['read', 3] } },
+            { auth: { ...auth, package: 1 } },
+            { auth: { ...auth, reason: false } },
+            { auth: { kind: 'user', mfa: false, scopes: null } },
         ]) {
             expect(parseServerMessage(JSON.stringify({ ...fullReady, ...wrong })), JSON.stringify(wrong)).toBeNull()
         }

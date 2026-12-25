@@ -202,13 +202,14 @@ type Written = (Subject, Option<String>, Vec<(&'static str, i64)>);
 
 impl Subject {
     fn manager_sees(self) -> bool {
-        matches!(self, Subject::Reader | Subject::Managed | Subject::Deleted | Subject::UnknownRole)
+        matches!(self, Subject::Reader | Subject::Managed | Subject::Deleted | Subject::UnknownRole | Subject::Peer | Subject::Higher)
     }
 }
 
 /// The manager view: for each kind of `EVENTS` × each subject × each reader, the row is in or out of the reader's page
 /// as the design says. A superuser reads each row with each key; a manager reads only the listed kinds about the own
-/// user and the users below, with only the listed keys; R11 reads the own rows; a member is `forbidden`.
+/// user and each user that is not a superuser (also a peer and a higher role), with only the listed keys; R11 reads the
+/// own rows; a member is `forbidden`.
 #[tokio::test]
 async fn manager_view_matrix() {
     let auth = TestAuth::start(tinycld()).await;
@@ -449,6 +450,9 @@ const SUPERUSER_ONLY: &[&str] = &[
     "setup.locked",
     "mail.failed",
     "mail.dropped",
+    // The package-sessions plan, D10: superuser-only until the owner rules (fail closed).
+    "user.demo_set",
+    "user.demo_cleared",
 ];
 
 /// The table `MANAGER_EVENTS` of the design, written again here.
@@ -490,6 +494,8 @@ const DESIGN_TABLE: &[(&str, &[&str])] = &[
     ("impersonation.start", &["actor", "target"]),
     ("impersonation.stop", &["actor", "target", "reason"]),
     ("token.cli", &["session"]),
+    ("session.package_start", &["package", "reason", "proof"]),
+    ("user.created", &["package", "email"]),
 ];
 
 /// No kind of a superuser-only prefix is listed, nor `user.superuser_changed`; each listed kind is in `EVENTS`, once;
@@ -598,6 +604,27 @@ async fn filters_and_paging() {
             let refused = auth.auth().read_events(reader, query).expect_err("since >= until");
             assert_eq!(code(&refused), "invalid_request", "reader {reader_name}, since {since}, until {until}");
         }
+    }
+}
+
+/// The filter `user` with the id of an owner, read by an admin manager: the page holds the owner's rows of the listed
+/// kinds (owner decision 2026-12-23), and no row of a kind for a superuser only. The owner's own request fields stay.
+#[tokio::test]
+async fn a_manager_reads_the_rows_of_a_higher_role() {
+    let auth = TestAuth::start(tinycld()).await;
+    let manager = auth.make_user("admin").await;
+    let owner = auth.make_user("owner").await;
+    let rows = each_kind_about(&auth, Some(&owner.id)).await;
+    let as_manager = reader_of(&auth, &manager).await.expect("a manager");
+    let query = EventQuery { user: Some(owner.id.clone()), ..EventQuery::default() };
+    let page = read_all(&auth, &as_manager, &query);
+    let got: BTreeSet<i64> = page.iter().map(|event| event.id).collect();
+    let expected: BTreeSet<i64> = rows.iter().filter(|(kind, _)| listed(kind).is_some()).map(|(_, id)| *id).collect();
+    assert!(!expected.is_empty(), "the positive control: listed kinds are written");
+    assert_eq!(got, expected, "the owner's rows of the listed kinds");
+    for event in &page {
+        assert_eq!(event.user.as_deref(), Some(owner.id.as_str()), "only rows about the owner");
+        assert_eq!((event.ip.as_str(), event.user_agent.as_str()), (source().ip.as_str(), source().user_agent.as_str()), "{}", event.event);
     }
 }
 
@@ -890,6 +917,29 @@ async fn manager_payloads_hold_no_secret() {
     auth.clock().advance(Duration::from_secs(31));
     let reused = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     assert_eq!(reused.status, 401, "{reused:?}");
+
+    // session.package_start: the route of a package starts a session of x (the package-sessions design).
+    let package = auth.package_session(&x, "demo", "a visit", ferrobase_auth::package_sessions::Proof::Email).await;
+    secrets.of(&serde_json::to_value(&package).expect("the answer as JSON"));
+    // user.created: `ctx.auth.users.ensure` of a package makes a guest for a proved email.
+    let service = auth.auth().clone();
+    let ensured = ferrobase_spawn::spawn_blocking(move || {
+        let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+        let proof = Some(ferrobase_auth::package_sessions::ProvedEmail { package: &package, email: "made@example.test" });
+        let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+        service.package_ensure(ferrobase_auth::package_sessions::EnsureArgs {
+            package: &package,
+            proof,
+            email: "made@example.test",
+            role: "guest",
+            name: None,
+            ip,
+            user_agent: "a browser",
+        })
+    })
+    .await
+    .expect("the call ends");
+    assert!(ensured.is_ok_and(|ensured| ensured.created), "a user made by a package");
 
     // mfa.enabled: an enrolment in a session.
     let signed = auth.sign_in(&x).await;

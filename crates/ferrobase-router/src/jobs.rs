@@ -28,7 +28,7 @@ const PID_SUFFIX: &str = ".pid";
 /// The most bytes of a job pid file.
 const MAX_PID_FILE: u64 = 64;
 
-/// The result of [`write`].
+/// The result of [`write`](fn@write).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Written {
     /// The pid file is written (on Linux), or the system keeps no pid files (another system).

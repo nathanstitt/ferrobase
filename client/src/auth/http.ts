@@ -14,15 +14,23 @@ export interface UserView {
     emailVerified: boolean
 }
 
-/** The kind of a session: a person's session, an API token, or an impersonation session. */
-export type SessionKind = 'user' | 'api_token' | 'impersonation'
+/**
+ * The kind of a session: a person's session, an API token, an impersonation session, or a session that a package route
+ * started.
+ */
+export type SessionKind = 'user' | 'api_token' | 'impersonation' | 'package'
 
-/** The session of a session answer. */
+/**
+ * The session of a session answer. `package` and `reason` are those of a session of kind `package` (the package that
+ * started it, and why); `null` for each other kind.
+ */
 export interface SessionView {
     id: string
     kind: SessionKind
     mfa: boolean
     provedAt: number
+    package: string | null
+    reason: string | null
 }
 
 /** A pending step (1c spec section 19.1): the next call gives its token and a code. */
@@ -106,6 +114,10 @@ export interface SessionRow {
     userAgent: string
     ip: string
     mfa: boolean
+    /** The package of a session of kind `package`; `null` for each other kind. */
+    package: string | null
+    /** The reason of a session of kind `package`; `null` for each other kind. */
+    reason: string | null
 }
 
 // The types of the auth event log are in the leaf module `events.ts` (server code reads them from there).
@@ -171,7 +183,7 @@ export interface AdminUserRow {
     superuser: boolean
     disabled: boolean
     emailVerified: boolean
-    state: 'invited' | 'active' | 'disabled' | 'deleted'
+    state: 'invited' | 'active' | 'disabled' | 'deleted' | 'package'
     mfaEnrolled: boolean
     lastSignInAt: number | null
 }
@@ -250,6 +262,21 @@ export interface ProviderForce {
     force?: boolean
 }
 
+/** The choices of a user delete (plan offboard, D4, C1, C5). `options` goes to the offboard of each package unread, at
+ * most 4096 bytes of JSON; `dryRun` runs the delete and rolls it back, and gives the counts. */
+export interface DeleteOptions {
+    options?: Record<string, unknown>
+    dryRun?: boolean
+}
+
+/** The answer of a user delete (plan offboard, C2): the rows given to the new owner for each collection address
+ * (`<package>/<collection>.<field>`), and the counts of each package's offboard. */
+export interface DeleteResult {
+    reassigned: Record<string, number>
+    packages: Record<string, Record<string, number>>
+    dryRun: boolean
+}
+
 /** One request to a route. */
 export interface RouteRequest {
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
@@ -265,6 +292,26 @@ export interface RouteRequest {
 
 function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * The first field of `body` that a session answer must have and that is missing or of the wrong type (`accessToken`,
+ * `expiresAt`, `refreshToken`, `user.id`, `session.id`), or null when `body` is a session answer. It names the field only:
+ * a session answer holds live tokens, so no message prints the value.
+ */
+export function sessionAnswerProblem(body: unknown): string | null {
+    if (!isObject(body)) return 'the answer'
+    if (typeof body.accessToken !== 'string') return 'accessToken'
+    if (typeof body.expiresAt !== 'number') return 'expiresAt'
+    if (!(body.refreshToken === undefined || typeof body.refreshToken === 'string')) return 'refreshToken'
+    if (!isObject(body.user) || typeof body.user.id !== 'string') return 'user.id'
+    if (!isObject(body.session) || typeof body.session.id !== 'string') return 'session.id'
+    return null
+}
+
+/** True when `body` has the fields of a session answer that the client reads ({@link sessionAnswerProblem}). */
+export function isSessionAnswer(body: unknown): body is SessionAnswer {
+    return sessionAnswerProblem(body) === null
 }
 
 /**
@@ -310,7 +357,9 @@ export async function answerOf(response: Response): Promise<unknown> {
     const error = isObject(body) && isObject(body.error) ? body.error : null
     const code = typeof error?.code === 'string' ? error.code : 'invalid_message'
     const message = typeof error?.message === 'string' ? error.message : `The server answered ${response.status}`
-    throw new FerrobaseError(code, message)
+    // The `detail` of an offboard refusal or a reassign conflict tells the caller what to fix (plan offboard, D3, C3).
+    const detail = isObject(error?.detail) ? error.detail : undefined
+    throw new FerrobaseError(code, message, undefined, detail === undefined ? undefined : { detail })
 }
 
 /** The code of an error answer of `response`, or null when it is not one. The body stays unread. */

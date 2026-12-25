@@ -7,12 +7,12 @@
 //!
 //! The channels of the active Rust packages (plan 2d-2, Task 8; rulings 17-20) are in a table of their own,
 //! [`RustChannels`], which `LiveChannels` reads after the JS table. A Rust function rule runs as a task of the runtime
-//! under the call limit, with a `CallerDb` that acts for the user; a Rust package publishes through `HubChannels` too.
+//! under the wall backstop of the call limit, with a `CallerDb` that acts for the user; a Rust package publishes through `HubChannels` too.
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, NoServerCode, PackageName, ServerCode};
+use ferrobase_data::{Clock, CollectionName, NoServerCode, PackageName, ServerCode, SystemClock};
 use ferrobase_js::channels::{AppChannels, ChannelEntry, ChannelRuleSpec, RowCan as JsRowCan, RuleUse as JsRuleUse};
 use ferrobase_js::{CallError, RouteIdentity, RouteLimits, RouteScopes};
 use ferrobase_packages::package_channels::{ChannelPublisher, RustChannel, RustChannelRule, RustRuleCall, RustRuleHandler};
@@ -24,7 +24,7 @@ use ferrobase_sync::protocol::ErrorBody;
 use ferrobase_sync::server::Hub;
 
 use crate::calls_service::{AbandonOnDrop, Aborting, PoolSource};
-use crate::routes_http::{RouteSettings, binding_recheck_of};
+use crate::routes_http::{RouteSettings, binding_recheck_of, session_of, within_wall_limit};
 
 /// `ChannelService` over the pool of the live generation: the channels of its table, and its function rules run as route
 /// calls, with the limits of a route call and the recheck of the caller before each write of the rule's `db`. The channels
@@ -35,6 +35,8 @@ pub struct LiveChannels {
     limits: RouteLimits,
     rust: RustChannels,
     code: Arc<dyn ServerCode>,
+    /// The clock of the wall limit of a Rust function rule.
+    clock: Arc<dyn Clock>,
 }
 
 impl LiveChannels {
@@ -42,7 +44,22 @@ impl LiveChannels {
     /// the call limit and the wait for a place (a function rule is a route call: ruling 12 of plan 2d-2).
     #[must_use]
     pub fn new(pool: PoolSource, authenticator: Arc<dyn Authenticator>, settings: &RouteSettings) -> LiveChannels {
-        LiveChannels { pool, authenticator, limits: settings.limits, rust: RustChannels::default(), code: Arc::new(NoServerCode) }
+        LiveChannels {
+            pool,
+            authenticator,
+            limits: settings.limits,
+            rust: RustChannels::default(),
+            code: Arc::new(NoServerCode),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// The service whose Rust function rules read their wall limit on `clock`. The default is the clock of the system; a
+    /// test gives a `TestClock`, so that the limit comes only when the test moves the clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> LiveChannels {
+        self.clock = clock;
+        self
     }
 
     /// The service with the channels of the Rust packages in `rust`: it reads the JS table first, then this one.
@@ -154,14 +171,14 @@ impl RustChannels {
     }
 }
 
-/// Runs the function rule of `entry` for `request` as a task under `limit` (ruling 19): its `db` acts for the user of the
-/// connection, with the scopes, the mark and the recheck of the binding before each write. A timeout, a panic, an `Err`, and
-/// a user whom a recheck found gone are `false` with a log line, whatever the rule returned.
+/// Runs the function rule of `entry` for `request` as a task under the wall limit `limit` on `clock` (ruling 19): its `db`
+/// acts for the user of the connection, with the scopes, the mark and the recheck of the binding before each write. A
+/// timeout, a panic, an `Err`, and a user whom a recheck found gone are `false` with a log line, whatever the rule returned.
 async fn decide_rust(
     entry: RustEntry,
     request: RuleRequest,
     (authenticator, code): (Arc<dyn Authenticator>, Arc<dyn ServerCode>),
-    limit: Duration,
+    (clock, limit): (Arc<dyn Clock>, Duration),
 ) -> Result<bool, ErrorBody> {
     let RuleRequest { channel, key, rule, user, scopes, mark, binding, request_id } = request;
     let handler = match rule {
@@ -173,14 +190,15 @@ async fn decide_rust(
         return Err(ErrorBody::new("unknown_channel", "this channel has no function rule for this use".to_string()));
     };
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
+    let session = session_of(&binding);
+    let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
     let record = CallRecord::new();
     let call = RustCall::new(identity, None, request_id.clone(), request_id, serde_json::Value::Null, entry.cx, (record.clone(), code));
     // A rule whose connection went away drops this future: a write that the writer has not begun then does not run, and a
     // begun one rolls back at its commit step.
     let _abandon = AbandonOnDrop(record.clone());
     let rule_call = RustRuleCall::new(call, key);
-    let mut task = Aborting(ferrobase_log::spawn(async move { tokio::time::timeout(limit, handler(rule_call)).await }));
+    let mut task = Aborting(ferrobase_log::spawn(within_wall_limit(clock, limit, async move { handler(rule_call).await })));
     let ended = (&mut task.0).await;
     // The rule is over: no write of its `db` commits after this point.
     record.end().await;
@@ -266,7 +284,8 @@ impl ChannelService for LiveChannels {
         let in_js = pool.as_ref().is_some_and(|pool| pool.find_channel(&request.channel).is_some());
         if !in_js && let Some(entry) = self.rust.find(&request.channel) {
             let parts = (self.authenticator.clone(), self.code.clone());
-            return Box::pin(decide_rust(entry, request, parts, self.limits.call));
+            // A Rust rule has no CPU meter: it ends at the wall backstop of the call limit (ruling 15 of g88).
+            return Box::pin(decide_rust(entry, request, parts, (self.clock.clone(), self.limits.call_wall)));
         }
         let Some(pool) = pool else {
             tracing::warn!(channel = %request.channel, "channel_rule_refused: the server stops, so the function rule refuses");
@@ -278,7 +297,8 @@ impl ChannelService for LiveChannels {
             // The `db` of the rule acts for the connection: its scopes, its mark, and the recheck of its binding before each
             // write, as a function call of the socket.
             let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-            let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
+            let session = session_of(&binding);
+            let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
             match pool.channel_rule(&channel, use_of(rule), key, identity, request_id, limits).await {
                 Ok(pass) => Ok(pass),
                 // Each rule that did not run (no place in the wait, a retired pool, a swap that took the rule away) refuses:

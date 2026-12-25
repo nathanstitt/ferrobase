@@ -45,14 +45,18 @@ struct SessionRow {
     actor: Option<String>,
     /// True when the actor's row now is a superuser who is not disabled (final review of 1c, item 6).
     actor_may_act: bool,
+    /// The package that started a package session.
+    package: Option<String>,
+    /// The reason of a package session.
+    reason: Option<String>,
 }
 
 /// The session `id`, its user and its actor, with one read.
 fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
     conn.query_row(
         "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
-         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0 FROM _sessions s LEFT JOIN users u ON u.id = s.user \
-         LEFT JOIN users a ON a.id = s.actor WHERE s.id = ?1",
+         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0, s.package, s.reason FROM _sessions s \
+         LEFT JOIN users u ON u.id = s.user LEFT JOIN users a ON a.id = s.actor WHERE s.id = ?1",
         [id],
         |row| {
             let role: Option<String> = row.get(6)?;
@@ -68,6 +72,8 @@ fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Optio
                 last_used_at: row.get(5)?,
                 account: role.map(|role| (role, disabled.unwrap_or(true))),
                 actor: row.get(8)?,
+                package: row.get(10)?,
+                reason: row.get(11)?,
             })
         },
     )
@@ -168,13 +174,19 @@ fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, 
     if claimed.is_some_and(|(user, kind)| row.user != user || row.kind != kind) {
         return Err(AuthRefusal::InvalidToken);
     }
+    // An unknown kind text is refused (fail closed), and so is the kind of an API token, whose row is not in
+    // `_sessions`. The CHECK of the table gives a package row its package and reason; a row without them is refused.
+    let kind = match SessionKind::parse(&row.kind) {
+        Some(SessionKind::Package) if row.package.is_none() || row.reason.is_none() => return Err(AuthRefusal::InvalidToken),
+        Some(kind @ (SessionKind::User | SessionKind::Impersonation | SessionKind::Package)) => kind,
+        Some(SessionKind::ApiToken) | None => return Err(AuthRefusal::InvalidToken),
+    };
     let role = match check(auth, sid, &row, now) {
         Ok(role) => role,
         Err(Refused::AtLimit) => return Err(end_at_limit(auth, sid, now)),
         Err(Refused::Other(refusal)) => return Err(refusal),
     };
     auth.note_use(sid, now);
-    let kind = if row.kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
     // The socket ends at the session's absolute limit (review 15, item 5): the end of an impersonation session, or
     // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
     let expires_at = Some(row.expires_at);
@@ -190,9 +202,10 @@ fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, 
         _ => None,
     };
     Ok(Identity {
-        user: session_user(UserId::from(row.user), role, kind, row.mfa),
+        user: session_user(UserId::from(row.user), role, kind, row.mfa, row.package, row.reason),
         kind,
-        mfa: row.mfa,
+        // A package session never proves a second factor, whatever its row holds (as the hub and `session_user` do).
+        mfa: row.mfa && kind != SessionKind::Package,
         scopes: None,
         binding: Binding::Session(sid.to_string()),
         expires_at,
@@ -249,7 +262,7 @@ impl Authenticator for AuthAuthenticator {
         if may { Ok(()) } else { Err(AuthRefusal::SessionEnded) }
     }
 
-    /// The `token` frame (spec 9.2, D11): a new access token for a live session of kind `user`. It is signed on the
+    /// The `token` frame (spec 9.2, D11): a new access token for a live session of kind `user` or `package`. It is signed on the
     /// writer, in the transaction that raises `tokens_until` (spec 9.4), so an end of the session that commits first
     /// refuses it, and one that commits after it sees the new `exp`. No refresh token rotates.
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
@@ -272,10 +285,15 @@ impl Authenticator for AuthAuthenticator {
                     Err(Refused::AtLimit) => return Ok((Err(AuthRefusal::SessionEnded), end_at_limit_in(&service, tx, &id, now)?)),
                     Err(Refused::Other(refusal)) => return Ok((Err(refusal), Vec::new())),
                 }
-                if row.kind != SessionKind::User.as_str() {
-                    return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
-                }
-                let (token, expires_at) = service.access_token_of(&row.user, &id, SessionKind::User, now);
+                // A `user` session and a `package` session renew; the new token keeps the kind of the row. Each other
+                // kind is refused (fail closed).
+                let kind = match SessionKind::parse(&row.kind) {
+                    Some(kind @ (SessionKind::User | SessionKind::Package)) => kind,
+                    Some(SessionKind::Impersonation | SessionKind::ApiToken) | None => {
+                        return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
+                    }
+                };
+                let (token, expires_at) = service.access_token_within(&row.user, &id, kind, now, row.expires_at);
                 tx.execute("UPDATE _sessions SET tokens_until = max(tokens_until, ?1) WHERE id = ?2", rusqlite::params![expires_at, id])?;
                 Ok((Ok((token, expires_at)), Vec::new()))
             })

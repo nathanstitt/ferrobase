@@ -353,6 +353,7 @@ mod tests {
             triggers: &triggers,
             watched: &watched,
             audit: schema.audit(),
+            after: &crate::after_rows::AfterSet::default(),
         };
         let error = stamp(&conn, &feed, 1, 0, None).err().expect("the pass refuses a change it cannot map");
         assert_eq!(error.code(), "storage");
@@ -404,6 +405,7 @@ mod tests {
             triggers: &triggers,
             watched: &watched,
             audit: schema.audit(),
+            after: &crate::after_rows::AfterSet::default(),
         };
         let stamped = stamp(conn, &feed, SEQ_NOW, 0, None).unwrap().stamped;
         let row = conn.query_row("SELECT _seq, _version FROM audit WHERE id = 'a1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();

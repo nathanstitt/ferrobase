@@ -441,7 +441,7 @@ async fn a_reload_that_drops_an_audit_entry_stops_its_rows_after_the_install() {
     // The installs of the start come before this line; the install of the reload follows the swap, before or after the
     // line `reloaded`.
     next_event(&lines, &["reload_requested"]);
-    let ends = ["reloaded", "reload_failed", "schema_changed", "audit_installed", "audit_install_failed"];
+    let ends = ["reloaded", "reload_failed", "schema_changed", "audit_installed", "audit_install_failed", "audit_install_after_stop"];
     let (first, second) = (next_event(&lines, &ends), next_event(&lines, &ends));
     let mut seen = [first["fields"]["event"].clone(), second["fields"]["event"].clone()];
     seen.sort_by_key(ToString::to_string);

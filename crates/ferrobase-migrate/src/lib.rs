@@ -3,10 +3,10 @@
 //! A [`Shape`] is the part of a SQLite database that a schema decides: tables, columns, types,
 //! `NOT NULL`, defaults, the primary key, foreign keys, `CHECK` constraints and indexes.
 //! [`read_shape`] reads it from any database; [`wanted_shape`] builds the database that the canonical
-//! DDL of a schema makes ([`create_statements`]) and reads it back; [`compare`] lists the
+//! DDL of a schema makes ([`create_statements`]) and reads it back; [`compare`](fn@compare) lists the
 //! [`Difference`]s between two shapes. [`sql`] is the one place that writes a value or a name into SQL.
 //!
-//! [`generate`] writes the next migration of a package from the current shape, the schema and the
+//! [`generate`](fn@generate) writes the next migration of a package from the current shape, the schema and the
 //! developer's [`Decisions`]; [`render`] gives its file text and [`parse`] reads a file back.
 //!
 //! [`up`] and [`down`] run the migration files of the packages and keep the `_migrations` ledger;

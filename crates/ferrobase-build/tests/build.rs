@@ -215,6 +215,60 @@ async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server
         .unwrap();
 }
 
+/// Plan wrong-side-imports, ruling 10: a type-only import of server code does not make its file server code, so a
+/// route may import that file. The value import of the test above still does.
+#[tokio::test]
+async fn a_type_only_import_from_server_code_is_no_server_code() {
+    let app = tiny_web_app("import { known } from '../packages/notes/client/p'\nexport default function Page() { return known }\n");
+    write_file(app.path(), "packages/notes/server/index.ts", "import type { P } from '../client/p'\nexport const p: P | null = null\n");
+    write_file(app.path(), "packages/notes/client/p.ts", "export type P = { a: number }\nexport const known = 1\n");
+    let out = ferrobase_testlog::private_tempdir();
+    let result =
+        ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await;
+    assert!(result.is_ok(), "expected a build, got {:?}", result.err());
+}
+
+/// Review I1 of Task 3: the server build keeps `import { type P } from '../lib/p'` as `import '../lib/p'`, so `lib/p` runs
+/// on the server and stays server code: a route that imports it is refused, with a hint. The hint names the fix of each
+/// inline form that reaches the file: `import type` for `import { type P } from`, `export type` for
+/// `export { type P } from` (Task 3 re-review).
+#[tokio::test]
+async fn an_inline_type_import_from_server_code_is_server_code() {
+    let import = "import { type P } from '../lib/p'\nexport const p: P | null = null\n";
+    let export = "export { type P } from '../lib/p'\n";
+    // (server entry, the hint names `import type`, the hint names `export type`)
+    let rows = [(import.to_string(), true, false), (export.to_string(), false, true), (format!("{import}{export}"), true, true)];
+    let mut wrong = Vec::new();
+    for (index, import_type, export_type) in rows {
+        let app = tiny_web_app("import { known } from '../packages/notes/lib/p'\nexport default function Page() { return known }\n");
+        write_file(app.path(), "packages/notes/server/index.ts", &index);
+        write_file(app.path(), "packages/notes/lib/p.ts", "export type P = { a: number }\nexport const known = 1\n");
+        let out = ferrobase_testlog::private_tempdir();
+        let result =
+            ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+                .await;
+        let found = match &result {
+            Err(error @ ferrobase_build::BuildError::ServerCodeImported { importer, import, hint, .. }) => {
+                let hint = hint.as_deref().unwrap_or_default();
+                let message = error.to_string();
+                Some((
+                    importer.clone(),
+                    import.clone(),
+                    hint.contains("`import type`"),
+                    hint.contains("`export type`"),
+                    !hint.is_empty() && message.contains("hint:") && message.contains(hint),
+                ))
+            }
+            _ => None,
+        };
+        let expected = ("app/index.tsx".to_string(), "../packages/notes/lib/p".to_string(), import_type, export_type, true);
+        if found.as_ref() != Some(&expected) {
+            wrong.push((index, found, result.err().map(|error| error.to_string())));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A web app that imports `react-native-safe-area-context`, with One's copy and the npm copy installed; `package` is
 /// the text of its `package.json`.
 fn safe_area_web_app(package: &str) -> tempfile::TempDir {

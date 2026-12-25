@@ -3,6 +3,7 @@
 //! (`tests/numbers/main.rs`).
 mod assets;
 mod build;
+mod build_identity;
 mod cancel;
 mod client_imports;
 mod client_packages;
@@ -48,6 +49,7 @@ mod resolve;
 mod routes;
 mod schema;
 mod seed_entry;
+mod server_client_code;
 mod server_module;
 mod server_packages;
 mod sources;

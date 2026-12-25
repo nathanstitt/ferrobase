@@ -27,7 +27,7 @@ const MIGRATIONS: &str = "packages/notes/migrations";
 /// Adds a migration file to the copy of the app. Its one statement writes the marker row `marker` into `notes_notes`:
 /// a table that the schema does not declare would fail the shape check of the start, and a package migration writes no `_`
 /// table. The row needs a user, which the call makes first (the database exists: the app started once).
-fn add_migration(app: &Path, data: &Path, file: &str, marker: &str) {
+pub(crate) fn add_migration(app: &Path, data: &Path, file: &str, marker: &str) {
     common::seed_owner(data);
     std::fs::write(app.join(MIGRATIONS).join(file), common::marker_migration(marker)).unwrap();
 }
@@ -101,7 +101,7 @@ impl Start {
 }
 
 /// One start of `serve` to its ready line, then an orderly stop. Returns the stderr lines.
-fn start_and_stop(app: &Path, data: &Path) -> Vec<String> {
+pub(crate) fn start_and_stop(app: &Path, data: &Path) -> Vec<String> {
     let mut start = Start::spawn(app, data, &[]);
     start.ready();
     start.stop()
@@ -144,7 +144,7 @@ fn manifest_kind(set: &Path) -> String {
     manifest["kind"].as_str().unwrap().to_string()
 }
 
-fn index_of(log: &[String], needles: &[&str]) -> usize {
+pub(crate) fn index_of(log: &[String], needles: &[&str]) -> usize {
     log.iter()
         .position(|line| needles.iter().all(|needle| line.contains(needle)))
         .unwrap_or_else(|| panic!("no line with {needles:?}:\n{}", log.join("\n")))

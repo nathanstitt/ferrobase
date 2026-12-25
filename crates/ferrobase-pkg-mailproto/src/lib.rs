@@ -1,17 +1,25 @@
 //! The mail package of Ferrobase (`mailproto`): SMTP in and out, submission, IMAP and the mail data of an app. This crate
 //! holds the declaration of the package, its four registries, its settings and the text values of its collections. The
-//! four listeners are placeholders that close each connection until the tasks that serve them land (plan ruling 4).
+//! listener `smtp` (port 25) serves the SMTP session of inbound mail (mail-3, Task 13). The other three listeners are
+//! placeholders that close each connection until the tasks that serve them land (plan ruling 4).
 #![forbid(unsafe_code)]
 
+pub mod after_commit;
+pub mod auth_results;
 pub mod dns;
+pub mod dnsbl;
 pub mod extract;
+pub mod filters;
 pub mod folders;
 pub mod follower;
 pub mod http;
 pub mod ids;
+pub mod inbound;
 pub mod instance;
 pub mod members;
 pub mod model;
+mod offboard;
+pub mod push_batch;
 pub mod quota;
 pub mod reconcile;
 pub mod registries;
@@ -19,6 +27,7 @@ pub mod route;
 mod rows;
 pub mod seed;
 pub mod settings;
+pub mod smtp;
 pub mod store;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -30,9 +39,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
+use ferrobase_data::{OffboardCounts, OffboardError};
 use ferrobase_listen::{Conn, Handler, ListenLimits, Listener};
 use ferrobase_packages::manifest::ConfigType;
-use ferrobase_packages::rust::{AuditDecl, CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl};
+use ferrobase_packages::offboard::OffboardContext;
+use ferrobase_packages::package_data::DataError;
+use ferrobase_packages::rust::{
+    AuditDecl, AuditReaders, CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl,
+};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext,
 };
@@ -41,8 +55,10 @@ use tokio::io::AsyncWriteExt as _;
 use extract::adapter::ExtractAdapter;
 use extract::job::start_extract_task;
 pub use instance::MailInstance;
+pub use offboard::{TARGET_GUEST, TARGET_NO_MAILBOX};
 pub use registries::{BEFORE_SEND, DELIVERED, EXTRACT, FILTERS};
 pub use settings::{MailSettings, SettingError};
+use smtp::InboundHandler;
 
 /// A setting key of the declaration.
 const fn key(key: &'static str, key_type: ConfigType, default: Option<&'static str>, description: &'static str) -> KeyDecl {
@@ -88,6 +104,8 @@ pub const DECL: PackageDecl = PackageDecl {
         key("outbound", STRING, None, "How mail leaves: direct, relay or postmark"),
         key("inbound", STRING, Some("\"smtp\""), "How mail comes in: smtp or webhook"),
         key("maxMessageBytes", INT, Some("26214400"), "The most bytes of one message"),
+        key("spoolBudget", INT, Some("419430400"), "The most bytes of all SMTP spool files at one time (at least maxMessageBytes)"),
+        key("spoolFreeMargin", INT, Some("1073741824"), "The free disk bytes of the files root below which DATA and BDAT get 452"),
         key("maxRecipients", INT, Some("100"), "The most recipients of one SMTP transaction"),
         key("maxReceivedHeaders", INT, Some("100"), "The most Received headers of one message (a loop check)"),
         key("maxIndexedParts", INT, Some("256"), "The most parts of one message in its part list"),
@@ -192,7 +210,9 @@ pub const DECL: PackageDecl = PackageDecl {
     audit: &[AuditDecl {
         collection: "states",
         fields: &["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"],
+        redact: &[],
         parent: Some("mailbox"),
+        readers: AuditReaders::Rule,
     }],
 };
 
@@ -202,7 +222,34 @@ pub const DECL: PackageDecl = PackageDecl {
 /// the package is made for each list of the binary's packages; no `static` holds a state.
 #[derive(Default)]
 pub struct Mail {
-    made: Mutex<Option<Arc<MailInstance>>>,
+    made: Arc<Mutex<Made>>,
+}
+
+/// The instance of a [`Mail`]. A stopped instance is held weakly: it holds its context, which holds the auth service,
+/// and the offboard source of that auth service holds this `Mail`. So a strong hold after the stop would keep the auth
+/// service and its database alive when the package does not start again. A new start without a new router (the routes
+/// of the old router still hold the instance) gets the same instance back.
+#[derive(Default)]
+struct Made {
+    /// The instance of the router or of the start that runs.
+    live: Option<Arc<MailInstance>>,
+    /// The instance of the last stop, or of a start that failed.
+    stopped: std::sync::Weak<MailInstance>,
+}
+
+impl Made {
+    /// The live instance, else the stopped instance if something still holds it.
+    fn current(&self) -> Option<Arc<MailInstance>> {
+        self.live.clone().or_else(|| self.stopped.upgrade())
+    }
+
+    /// Holds `instance` weakly from now on, when it is the live instance.
+    fn demote(&mut self, instance: &Arc<MailInstance>) {
+        if self.live.as_ref().is_some_and(|live| Arc::ptr_eq(live, instance)) {
+            self.stopped = Arc::downgrade(instance);
+            self.live = None;
+        }
+    }
 }
 
 impl std::fmt::Debug for Mail {
@@ -220,15 +267,16 @@ impl Mail {
     /// The errors of [`MailInstance::of_context`] when a new instance cannot be made.
     pub fn state_for(&self, cx: &Arc<PackageContext>) -> Result<Arc<MailInstance>, PackageError> {
         let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(instance) = made.as_ref() {
+        if let Some(instance) = made.current() {
             if Arc::ptr_eq(&instance.cx, cx) {
-                return Ok(Arc::clone(instance));
+                made.live = Some(Arc::clone(&instance));
+                return Ok(instance);
             }
             tracing::error!(event = "mail_state_mismatch", "the start has another context than the router: it gets a new instance");
         }
-        *made = None;
+        *made = Made::default();
         let instance = MailInstance::of_context(cx)?;
-        *made = Some(Arc::clone(&instance));
+        made.live = Some(Arc::clone(&instance));
         Ok(instance)
     }
 
@@ -237,7 +285,14 @@ impl Mail {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn made_instance(&self) -> Option<Arc<MailInstance>> {
-        self.made.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.made.lock().unwrap_or_else(PoisonError::into_inner).current()
+    }
+
+    /// True when this `Mail` holds an instance strongly (feature `test-support`): from a router or a start until the stop.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn holds_instance(&self) -> bool {
+        self.made.lock().unwrap_or_else(PoisonError::into_inner).live.is_some()
     }
 }
 
@@ -278,18 +333,35 @@ fn limits_of(settings: &MailSettings) -> ListenLimits {
     }
 }
 
-/// Serves each bound listener of `cx` with the placeholder handler. Each listener is taken, so an org of a shard can open.
+/// The listener of inbound mail (port 25): the SMTP session of [`InboundHandler`] serves it.
+const INBOUND_LISTENER: &str = "smtp";
+
+/// The error of a listener `name` that cannot be served.
+fn listener_failed(name: &str, error: &ferrobase_listen::ListenError) -> PackageError {
+    PackageError { code: "mail_listener_failed", message: format!("the listener mailproto.{name} cannot be served: {error}") }
+}
+
+/// Serves the bound listener `smtp` of `instance` with [`InboundHandler`] and `limits` (spec 7.1, 12.1); `None` when it is
+/// not bound. The value of `inbound` does not change it: a package with `inbound = webhook` still serves a bound `smtp`
+/// (spec 13.1).
+fn serve_inbound(instance: &Arc<MailInstance>, limits: ListenLimits) -> Result<Option<Listener>, PackageError> {
+    let Some(bound): Option<BoundListener> = instance.context().take_bound(INBOUND_LISTENER) else { return Ok(None) };
+    // The handle of the package stops the listener with `Listener::stop`; this watch never turns true.
+    let (_never, stop) = tokio::sync::watch::channel(false);
+    let handler = Arc::new(InboundHandler::new(Arc::clone(instance)));
+    bound.serve(limits, handler, stop).map(Some).map_err(|error| listener_failed(INBOUND_LISTENER, &error))
+}
+
+/// Serves each other bound listener of `cx` with the placeholder handler. Each listener is taken, so an org of a shard can
+/// open.
 fn serve_placeholders(cx: &PackageContext, limits: ListenLimits) -> Result<Vec<Listener>, PackageError> {
     let mut listeners = Vec::new();
-    for declared in DECL.listeners {
+    for declared in DECL.listeners.iter().filter(|declared| declared.name != INBOUND_LISTENER) {
         let Some(bound): Option<BoundListener> = cx.take_bound(declared.name) else { continue };
         // The handle of the package stops each listener with `Listener::stop`; this watch never turns true.
         let (_never, stop) = tokio::sync::watch::channel(false);
         let handler = Arc::new(Placeholder { text: closing_text(declared.name) });
-        let listener = bound.serve(limits, handler, stop).map_err(|error| PackageError {
-            code: "mail_listener_failed",
-            message: format!("the listener mailproto.{} cannot be served: {error}", declared.name),
-        })?;
+        let listener = bound.serve(limits, handler, stop).map_err(|error| listener_failed(declared.name, &error))?;
         listeners.push(listener);
     }
     Ok(listeners)
@@ -308,43 +380,29 @@ impl RustPackage for Mail {
             tracing::debug!(event = "mail_router_no_instance", code = error.code, "the router made no instance");
         }
         let routes = instance.as_ref().map_or_else(|_| Router::new(), |instance| http::routes(Arc::clone(instance)));
-        *self.made.lock().unwrap_or_else(PoisonError::into_inner) = instance.ok();
+        *self.made.lock().unwrap_or_else(PoisonError::into_inner) = Made { live: instance.ok(), stopped: std::sync::Weak::new() };
         routes
     }
 
-    /// Gets the instance of `cx` (a bad setting stops the start and names the key), serves each bound listener with the
-    /// placeholder handler and starts the tasks of the instance and the extraction task. The handle stops each task and
-    /// waits for it, then stops each listener.
+    /// Gets the instance of `cx` (a bad setting stops the start and names the key), serves the bound listener `smtp` with
+    /// the SMTP session of inbound mail and each other bound listener with the placeholder handler, each with the caps of
+    /// `listen.maxConnections` and `listen.maxPerAddress`, and starts the tasks of the instance and the extraction task.
+    /// The handle stops each listener first (with the grace of 5 s for a session in DATA), then stops each task and
+    /// waits for it (C-M5 of the final review: a message in DATA ends while the after-commit runner still runs).
     ///
     /// A context with no convert service stops the start (`mail_no_convert`): the text of an attachment comes only from
     /// the convert worker (ruling 21), and the server process never parses an attachment.
+    /// After the stop, and after a start that fails, the `Mail` holds the instance weakly (`Made`).
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         let instance = self.state_for(&cx);
+        let made = Arc::clone(&self.made);
         Box::pin(async move {
             let instance = instance?;
-            let Some(convert) = instance.context().convert().cloned() else {
-                return Err(PackageError {
-                    code: "mail_no_convert",
-                    message: "the context has no convert service: the text of attachments needs the convert worker".to_string(),
-                });
-            };
-            let listeners = serve_placeholders(instance.context(), limits_of(&instance.settings))?;
-            let mut tasks = instance.start_tasks();
-            let extractor = Arc::new(ExtractAdapter::new(convert, &instance.settings));
-            tasks.push(start_extract_task(&instance, extractor));
-            Ok(PackageHandle::new(move || {
-                Box::pin(async move {
-                    instance.stop();
-                    for task in tasks {
-                        if task.await.is_err() {
-                            tracing::warn!(event = "mail_task_failed", code = "panic", "a task of the package ended with a panic");
-                        }
-                    }
-                    for listener in listeners {
-                        listener.stop(ferrobase_listen::DEFAULT_GRACE).await;
-                    }
-                })
-            }))
+            let started = start_instance(&instance, &made);
+            if started.is_err() {
+                made.lock().unwrap_or_else(PoisonError::into_inner).demote(&instance);
+            }
+            started
         })
     }
 
@@ -365,5 +423,58 @@ impl RustPackage for Mail {
 
     fn registry_types(&self) -> Option<&'static str> {
         Some(include_str!("../mailproto-registries.d.ts"))
+    }
+
+    /// Hands over or closes the leaver's addresses and sole-owned shared mailboxes (plan offboard, D6). The ids of new
+    /// rows come from the clock of the instance that the start made: a package that did not start has no step.
+    fn offboard(&self, cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
+        offboard::run(cx, &InstanceIds(self))
+    }
+}
+
+/// The start of `instance` (see [`Mail::start`]); the stop of the handle makes `made` hold the instance weakly.
+fn start_instance(instance: &Arc<MailInstance>, made: &Arc<Mutex<Made>>) -> Result<PackageHandle, PackageError> {
+    let Some(convert) = instance.context().convert().cloned() else {
+        return Err(PackageError {
+            code: "mail_no_convert",
+            message: "the context has no convert service: the text of attachments needs the convert worker".to_string(),
+        });
+    };
+    let limits = limits_of(&instance.settings);
+    let mut listeners: Vec<Listener> = serve_inbound(instance, limits)?.into_iter().collect();
+    listeners.extend(serve_placeholders(instance.context(), limits)?);
+    let mut tasks = instance.start_tasks();
+    let extractor = Arc::new(ExtractAdapter::new(convert, &instance.settings));
+    tasks.push(start_extract_task(instance, extractor));
+    let (instance, made) = (Arc::clone(instance), Arc::clone(made));
+    Ok(PackageHandle::new(move || {
+        Box::pin(async move {
+            // The listeners stop first: no new mail comes in after the stop of the tasks, and a session in DATA ends
+            // while the after-commit runner still runs.
+            let grace = instance.stop_grace();
+            for listener in listeners {
+                listener.stop(grace).await;
+            }
+            instance.stop();
+            for task in tasks {
+                if task.await.is_err() {
+                    tracing::warn!(event = "mail_task_failed", code = "panic", "a task of the package ended with a panic");
+                }
+            }
+            made.lock().unwrap_or_else(PoisonError::into_inner).demote(&instance);
+        })
+    }))
+}
+
+/// The ids of the new rows of the offboard step: of the clock of the instance that the start made. Each id reads the
+/// instance, so a step that makes no row needs none.
+struct InstanceIds<'a>(&'a Mail);
+
+impl ids::RowIds for InstanceIds<'_> {
+    fn new_id(&self) -> Result<String, DataError> {
+        let Some(instance) = self.0.made.lock().unwrap_or_else(PoisonError::into_inner).live.clone() else {
+            return Err(DataError::Storage("the package has no instance for the ids of new rows".to_string()));
+        };
+        ids::ClockIds::new(instance.context().clock()).new_id()
     }
 }

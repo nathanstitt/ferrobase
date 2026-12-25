@@ -1,7 +1,7 @@
 //! The registration table of the load of a server bundle (spec 6.1 and 7.2).
 use std::collections::BTreeMap;
 
-use ferrobase_data::{CollectionName, HookTable, Operation, PackageAccess, PackageGrants, PackageName, Schema};
+use ferrobase_data::{CollectionName, HookTable, OffboardPhase, Operation, PackageAccess, PackageGrants, PackageName, Schema};
 use serde_json::Value;
 
 use crate::channels::{
@@ -40,6 +40,10 @@ pub const MAX_JOB_NAME_BYTES: usize = 64;
 /// The longest position of a registration, in bytes. A longer position is cut.
 pub const MAX_POSITION_BYTES: usize = 512;
 
+/// The first segments that a page pattern of `pages.frameAncestors` cannot have (ASCII case is ignored): the paths of
+/// the API, of sync, of updates, of the build files and of the test routes are no page of the app.
+pub const RESERVED_PAGE_SEGMENTS: [&str; 5] = ["api", "ws", "ota", "assets", "_test"];
+
 /// The kind of a registration call of `ferrobase:server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationKind {
@@ -52,6 +56,10 @@ pub enum RegistrationKind {
     /// `hooks.beforeSeat`: a seat rule of the app. The data layer calls it before a write of `users` that gives a row a
     /// seat. It has no collection and no operation.
     Seat,
+    /// `hooks.offboard` and `hooks.offboard.before`: the offboard hook of a package, which a user delete calls in its
+    /// transaction (plan offboard, D3 and ruling C3). `operation` is `main` or `before`; it has no collection. At most one
+    /// of each phase for each package.
+    Offboard,
     /// `hooks.after`.
     After,
     /// `jobs.define`.
@@ -81,6 +89,9 @@ pub enum RegistrationKind {
     /// (`port`, `maxLine`, `maxFrame`, `idleMs`, `closeReply`, `hasConnect`), and `function` true when `onFrame` is a
     /// function (plan 3c-2, ruling 10).
     Listener,
+    /// `pages.frameAncestors`: `path` is the page pattern. The function gives the `frame-ancestors` sources of each page
+    /// document whose path matches the pattern.
+    FrameAncestors,
 }
 
 impl RegistrationKind {
@@ -95,6 +106,7 @@ impl RegistrationKind {
             "before" => Some(RegistrationKind::Before),
             "beforeCommit" => Some(RegistrationKind::BeforeCommit),
             "seat" => Some(RegistrationKind::Seat),
+            "offboard" => Some(RegistrationKind::Offboard),
             "after" => Some(RegistrationKind::After),
             "job" => Some(RegistrationKind::Job),
             "cron" => Some(RegistrationKind::Cron),
@@ -103,6 +115,7 @@ impl RegistrationKind {
             "channel" => Some(RegistrationKind::Channel),
             "channelRule" => Some(RegistrationKind::ChannelRule),
             "listener" => Some(RegistrationKind::Listener),
+            "frameAncestors" => Some(RegistrationKind::FrameAncestors),
             _ => None,
         }
     }
@@ -115,6 +128,7 @@ impl RegistrationKind {
             RegistrationKind::Before => "hooks.before",
             RegistrationKind::BeforeCommit => "hooks.beforeCommit",
             RegistrationKind::Seat => "hooks.beforeSeat",
+            RegistrationKind::Offboard => "hooks.offboard",
             RegistrationKind::After => "hooks.after",
             RegistrationKind::Job => "jobs.define",
             RegistrationKind::Cron => "cron.schedule",
@@ -126,6 +140,7 @@ impl RegistrationKind {
             RegistrationKind::Rpc => "rpc.define",
             RegistrationKind::Channel | RegistrationKind::ChannelRule => "channels.define",
             RegistrationKind::Listener => "listeners.define",
+            RegistrationKind::FrameAncestors => "pages.frameAncestors",
         }
     }
 
@@ -207,13 +222,32 @@ pub struct Registration {
     pub channel_rule: Option<ChannelRuleOf>,
     /// The registry of a `registries.provide` call.
     pub registry: Option<String>,
+    /// The page pattern of a `pages.frameAncestors` call: method `Get`, public, no stream.
+    pub frame: Option<RouteEntry>,
     /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
     pub step_down: bool,
+    /// The phase of an offboard hook; `None` for each other kind.
+    pub offboard_phase: Option<OffboardPhase>,
     /// The index of the function in the runtime: the order of the call in the load.
     pub index: usize,
     /// "server/index.js:12:7", as QuickJS gives it; in the table of a pool, mapped through the source map of the
     /// bundle ("server/index.ts:5:1") when the map has the position.
     pub position: String,
+    /// The fingerprint of an `after` hook (ruling B of g88): the hex SHA-256 of the source text of its function, which
+    /// the server build adds to the `hooks.after` call (`ferrobase_build::fingerprint_after_hooks`). `None` for each other
+    /// kind; the load refuses an `after` hook with none (`after_hook_fingerprint`).
+    pub fingerprint: Option<String>,
+}
+
+/// The fingerprint of an `after` hook (ruling B of g88): `Registration::fingerprint`.
+#[must_use]
+pub fn after_fingerprint(registration: &Registration) -> Option<&str> {
+    registration.fingerprint.as_deref()
+}
+
+/// True when `text` is a fingerprint: 64 lowercase hex digits.
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One schedule of `cron.schedule`, checked.
@@ -268,6 +302,9 @@ pub struct Registrations {
     pub channels: BTreeMap<String, ChannelEntry>,
     /// The listeners of `listeners.define`, by `<package>.<name>`.
     pub listeners: BTreeMap<String, ListenerEntry>,
+    /// The page patterns of `pages.frameAncestors` of all packages, in one table: a page path is not below a package, so
+    /// two patterns of one shape conflict, also in two packages.
+    pub frames: RouteTable,
 }
 
 impl Registrations {
@@ -298,6 +335,56 @@ impl Registrations {
     #[must_use]
     pub fn package_of(&self, index: usize) -> Option<&PackageName> {
         self.all.get(index).map(|registration| &registration.package)
+    }
+
+    /// The index of the `after` hook of `package` for `collection` and `operation` that the reference (`ordinal`,
+    /// `fingerprint`) of a stored run names (ruling 2 of g88): the hook at the place `ordinal` among the `after` hooks of
+    /// that package for that pair, when its fingerprint is `fingerprint`; else the first of those hooks, in registration
+    /// order, whose fingerprint is `fingerprint`. `None` when no hook of the package matches: the run never runs a hook of
+    /// another package, of another pair or of another kind.
+    #[must_use]
+    pub fn after_of(
+        &self,
+        package: &PackageName,
+        collection: &CollectionName,
+        operation: Operation,
+        ordinal: u32,
+        fingerprint: &str,
+    ) -> Option<usize> {
+        let indexes = self.hooks.after.get(&(collection.clone(), operation))?;
+        let own: Vec<usize> = indexes.iter().copied().filter(|&index| self.package_of(index) == Some(package)).collect();
+        // Each `after` hook of a table has a fingerprint (the load refuses one with none).
+        let matches = |index: &usize| self.all.get(*index).and_then(after_fingerprint) == Some(fingerprint);
+        let at = usize::try_from(ordinal).ok().and_then(|ordinal| own.get(ordinal));
+        at.filter(|index| matches(index)).or_else(|| own.iter().find(|index| matches(index))).copied()
+    }
+
+    /// The `after` hooks of the table as the writer reads them (ruling 4 of g88): for each collection and operation, a
+    /// reference of each hook in registration order, with its ordinal among the hooks of its package for that pair.
+    #[must_use]
+    pub fn after_set(&self) -> ferrobase_data::AfterSet {
+        let mut set = BTreeMap::new();
+        for (pair, indexes) in &self.hooks.after {
+            let mut ordinals: BTreeMap<&PackageName, u32> = BTreeMap::new();
+            let mut refs = Vec::with_capacity(indexes.len());
+            for &index in indexes {
+                // The load refuses an `after` hook with no fingerprint (`add`), so each hook here has one.
+                let Some((registration, fingerprint)) =
+                    self.all.get(index).and_then(|registration| Some((registration, after_fingerprint(registration)?)))
+                else {
+                    continue;
+                };
+                let ordinal = ordinals.entry(&registration.package).or_insert(0);
+                refs.push(ferrobase_data::HookRef {
+                    package: registration.package.clone(),
+                    ordinal: *ordinal,
+                    fingerprint: fingerprint.to_string(),
+                });
+                *ordinal = ordinal.saturating_add(1);
+            }
+            set.insert(pair.clone(), refs);
+        }
+        ferrobase_data::AfterSet::new(set)
     }
 
     /// Checks the raw table of a load against `schema`, with each position mapped through `map`
@@ -344,6 +431,7 @@ impl Registrations {
             functions: BTreeMap::new(),
             channels: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            frames: RouteTable::default(),
         };
         for (index, registration) in raw.into_iter().enumerate() {
             if registration.kind == RegistrationKind::Listener {
@@ -487,11 +575,65 @@ impl Registrations {
                 self.hooks.before.entry((collection.clone(), operation)).or_default().push(index);
             }
             (RegistrationKind::After, Some(collection), Some(operation), _) => {
-                self.hooks.after.entry((collection.clone(), operation)).or_default().push(index);
+                // The build gives each call the hash of its function or stops (fix round 2 of Task 3 of g88): a hook with
+                // no hash is code that no build made, and it would match no stored run.
+                let Some(fingerprint) = after_fingerprint(&registration) else {
+                    return Err(refuse_with(
+                        "after_hook_fingerprint",
+                        "after_hook_fingerprint: hooks.after: the call has no fingerprint of its function; call hooks.after(...) \
+                         on the hooks import of ferrobase:server, as `import { hooks } from 'ferrobase:server'`"
+                            .to_string(),
+                        &registration.position,
+                    ));
+                };
+                // One function on one key is one hook: two registrations of it would take the stored runs of each other.
+                let pair = (collection.clone(), operation);
+                let first = self
+                    .hooks
+                    .after
+                    .get(&pair)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&other| self.all.get(other))
+                    .find(|other| other.package == registration.package && after_fingerprint(other) == Some(fingerprint));
+                if let Some(first) = first {
+                    return Err(refuse_with(
+                        "after_hook_duplicate",
+                        format!(
+                            "after_hook_duplicate: hooks.after: one function is registered two times for {} {} of the package {}, \
+                             at {} and at {}; register it one time",
+                            collection,
+                            operation.as_str(),
+                            registration.package,
+                            first.position,
+                            registration.position
+                        ),
+                        &registration.position,
+                    ));
+                }
+                self.hooks.after.entry(pair).or_default().push(index);
             }
             (RegistrationKind::BeforeCommit, Some(collection), _, _) => self.hooks.before_commit.push((index, collection.clone())),
             // The seat rules run in the order of their registrations, and the first refusal wins.
             (RegistrationKind::Seat, _, _, _) => self.hooks.seat.push(index),
+            (RegistrationKind::Offboard, _, _, _) => {
+                let (hooks, function) = match registration.offboard_phase {
+                    Some(OffboardPhase::Main) => (&mut self.hooks.offboard, "hooks.offboard"),
+                    Some(OffboardPhase::Before) => (&mut self.hooks.offboard_before, "hooks.offboard.before"),
+                    None => {
+                        return Err(refuse("hooks.offboard: the registration is not complete".to_string(), &registration.position));
+                    }
+                };
+                // One hook for each phase and package: the order of two hooks of one package would be the order of the
+                // calls, which a reader of the code does not see.
+                if hooks.insert(registration.package.clone(), index).is_some() {
+                    return Err(refuse_with(
+                        "offboard_twice",
+                        format!("the package {} calls {function} twice", registration.package),
+                        &registration.position,
+                    ));
+                }
+            }
             (RegistrationKind::Job, _, _, Some(job)) => {
                 if self.jobs.insert((registration.package.clone(), job.clone()), index).is_some() {
                     return Err(refuse(
@@ -540,6 +682,29 @@ impl Registrations {
                             &registration.position,
                         ));
                     }
+                }
+            }
+            (RegistrationKind::FrameAncestors, _, _, _) if registration.frame.is_some() => {
+                if let Some(entry) = &registration.frame
+                    && let Err(held) = self.frames.insert_or_held(entry.clone())
+                {
+                    // The held entry is of a registration before this one: an index with no registration is a defect of the
+                    // indexes, which must not show as a conflict with the package of this registration.
+                    let Some(held_package) = self.all.get(held.index).map(|held| held.package.clone()) else {
+                        return Err(refuse(
+                            "pages.frameAncestors: the table of page patterns is not whole".to_string(),
+                            &registration.position,
+                        ));
+                    };
+                    return Err(refuse(
+                        format!(
+                            "frame_conflict: {} (package {held_package}) and {} (package {})",
+                            shown(held.pattern.text()),
+                            shown(entry.pattern.text()),
+                            registration.package
+                        ),
+                        &registration.position,
+                    ));
                 }
             }
             // The channel that comes after it claims it, or the load is refused (`check_channel_rules`).
@@ -690,9 +855,12 @@ fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>
         channel: None,
         channel_rule: None,
         registry,
+        frame: None,
         step_down: false,
+        offboard_phase: None,
         index,
         position: raw.position.clone(),
+        fingerprint: None,
     }
 }
 
@@ -726,6 +894,7 @@ fn job_name_ok(name: &str) -> bool {
 fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &PackageAccess) -> Result<Registration, LoadError> {
     let function = match raw.method.as_deref() {
         Some(method) if raw.kind == RegistrationKind::Route => format!("routes.{}", method.to_ascii_lowercase()),
+        _ if raw.kind == RegistrationKind::Offboard && raw.operation.as_deref() == Some("before") => "hooks.offboard.before".to_string(),
         _ => raw.kind.function_name().to_string(),
     };
     let function = function.as_str();
@@ -743,9 +912,14 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         channel: None,
         channel_rule: None,
         registry: None,
+        frame: None,
         step_down: false,
+        offboard_phase: None,
         index,
         position,
+        // `hooks.after` carries the hash that the build gave it in the `name` field (`server_module.js`). Rust checks it
+        // again: a text that is no hash is no fingerprint.
+        fingerprint: raw.name.as_deref().filter(|name| raw.kind == RegistrationKind::After && is_fingerprint(name)).map(String::from),
     };
     if let Some(argument) = raw.too_long {
         let (name, limit) = match argument {
@@ -809,8 +983,23 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         }
         return Ok(checked);
     }
+    if raw.kind == RegistrationKind::Offboard {
+        checked.offboard_phase = match raw.operation.as_deref() {
+            Some("main") => Some(OffboardPhase::Main),
+            Some("before") => Some(OffboardPhase::Before),
+            _ => return Err(refuse(format!("{function}: the phase is not `main` or `before`"), &checked.position)),
+        };
+        if !raw.function {
+            return Err(refuse(format!("{function}: the offboard hook is not a function"), &checked.position));
+        }
+        return Ok(checked);
+    }
     if raw.kind == RegistrationKind::Route {
         checked.route = Some(check_route(&raw, index, function, &checked.position)?);
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::FrameAncestors {
+        checked.frame = Some(check_frame(&raw, index, function, &checked.position)?);
         return Ok(checked);
     }
     if raw.kind == RegistrationKind::Rpc {
@@ -980,6 +1169,36 @@ fn check_route(raw: &RawRegistration, index: usize, function: &str, position: &s
         ));
     }
     Ok(RouteEntry { method, pattern, public, stream, index })
+}
+
+/// The checks of a `pages.frameAncestors` call, in the order of its arguments: the pattern, then the function. A pattern
+/// has no `*name` segment, so a sub-path never matches it, and its first segment is not a reserved one
+/// (`RESERVED_PAGE_SEGMENTS`), so it cannot name a path of the server.
+fn check_frame(raw: &RawRegistration, index: usize, function: &str, position: &str) -> Result<RouteEntry, LoadError> {
+    let Some(path) = &raw.path else {
+        return Err(refuse(format!("{function}: the path is not a text"), position));
+    };
+    let pattern = RoutePattern::parse(path)
+        .map_err(|error| refuse(format!("{function}: the path `{}` is not valid: {error}", shown(path)), position))?;
+    if path == "/" {
+        return Err(refuse(format!("{function}: the path `/` is the app index, which cannot be framed"), position));
+    }
+    if pattern.has_rest() {
+        return Err(refuse(
+            format!("{function}: the path `{}` is not valid: a page pattern has no `*name` segment", shown(path)),
+            position,
+        ));
+    }
+    if pattern.first_segment().is_some_and(|first| RESERVED_PAGE_SEGMENTS.iter().any(|reserved| first.eq_ignore_ascii_case(reserved))) {
+        return Err(refuse(
+            format!("{function}: the path `{}` is reserved: its first segment is api, ws, ota, assets or _test", shown(path)),
+            position,
+        ));
+    }
+    if !raw.function {
+        return Err(refuse(format!("{function}: the function of `{}` is not a function", shown(path)), position));
+    }
+    Ok(RouteEntry { method: RouteMethod::Get, pattern, public: true, stream: false, index })
 }
 
 /// The checks of a `rpc.define` call, in the order of its arguments: the name, the function, the scope. The package part of

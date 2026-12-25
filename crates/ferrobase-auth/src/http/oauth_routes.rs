@@ -197,7 +197,7 @@ async fn exchange(
     let request = request_of(&client);
     let work = state.auth.oauth_exchange(caller.as_ref(), &code, &verifier, body.name.as_deref(), second, &request);
     match class_t(&state, &client, work).await? {
-        Exchanged::SignedIn(SignedIn::Session(answer)) => Ok(session_response(answer, client.browser, state.settings.session_idle_days)),
+        Exchanged::SignedIn(SignedIn::Session(answer)) => Ok(session_response(*answer, client.browser, state.settings.session_idle_days)),
         Exchanged::SignedIn(SignedIn::Pending(pending)) => Ok(Json(json!({"pending": pending})).into_response()),
         Exchanged::Linked(identity) => Ok(Json(json!({"identity": identity})).into_response()),
         Exchanged::Proved(proof) => Ok(Json(proof).into_response()),

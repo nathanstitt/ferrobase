@@ -464,3 +464,7 @@ These tasks need the iOS simulator and the Android emulator of `spike/answers2/V
 ## Note: G47
 
 G47 (nb-g47): main fields are now Metro's `react-native`, `browser`, `main`; a tsconfig alias to a package directory resolves through `exports`, because the main fields gave a second copy of a dual package.
+
+## Note: NB-1
+
+NB-1 (nb-nb1): the conditions are now `["react-native"]`; Rolldown adds `import` or `require` by the kind of import, so an `import` no longer has `require` on, as Metro. The web conditions do not change (another lane owns them). A condition miss is still an error: Metro's fall back to the main fields is NB-5.

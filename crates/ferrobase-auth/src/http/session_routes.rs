@@ -1,6 +1,6 @@
 //! The routes of spec 12.1: R1 (`GET /config`), R2 (`POST /sign-in`), R3 (`POST /refresh`), R4 (`POST /sign-out`),
 //! R5 (`POST /sign-out-all`), R6 and R7 (`GET` and `PATCH /me`), R8 (`POST /reauth`), R9 (`GET /sessions`), R10
-//! (`DELETE /sessions/{id}`) and R11 (`GET /events`). The refresh token goes in the cookie of spec 7.2 for a browser (a
+//! (`DELETE /sessions/{id}`) and R11 (`GET /events`), and R57 (`DELETE /me`, the self-delete). The refresh token goes in the cookie of spec 7.2 for a browser (a
 //! request with an `Origin`), and in the body for a native app or a script.
 use axum::{
     Json, Router,
@@ -17,12 +17,14 @@ use zeroize::Zeroizing;
 use super::{
     HttpState,
     address::limit_key,
-    guard::{Bearer, ClientInfo, JsonBody, SessionIdPath, cookie_needs_origin, limit_text},
+    admin_routes::{DeleteBody, dry_run_of, query_of},
+    guard::{Bearer, ClientInfo, JsonBody, MaybeJsonBody, SessionIdPath, cookie_needs_origin, limit_text},
 };
 use crate::{
     AuthError, AuthResult,
     account::EVENTS_PAGE,
     mfa::SecondFactor,
+    ops::{DeleteRequest, account_delete},
     password::MAX_PASSWORD_BYTES,
     service::{Actor, Auth, Caller, Request, SessionAnswer, SignedIn},
     sessions::Channel,
@@ -47,19 +49,20 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/refresh", post(refresh))
         .route("/sign-out", post(sign_out))
         .route("/sign-out-all", post(sign_out_all))
-        .route("/me", get(me).patch(rename))
+        .route("/me", get(me).patch(rename).delete(delete_account))
         .route("/reauth", post(reauth))
         .route("/sessions", get(sessions))
         .route("/sessions/{id}", delete(end_session))
         .route("/events", get(events))
 }
 
-/// The caller of the bearer route `route` (its id in [`ROUTES`](super::ROUTES)). An impersonation session may call
-/// only the routes with `impersonation` (R4, R6, R9; review 10, item 6): else `not_allowed`.
+/// The caller of the bearer route `route` (its id in [`ROUTES`](super::ROUTES)). An impersonation session or a package
+/// session may call only the routes whose column `limited` allows its kind (review 10, item 6; decision D5): else
+/// `not_allowed`. The guard checks the same column first; this is the second check.
 pub(super) async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<Caller> {
     let caller = state.auth.bearer(bearer.0.as_ref().map(super::guard::BearerToken::expose)).await?;
-    if caller.kind == SessionKind::Impersonation && !impersonation_allowed(route) {
-        return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
+    if !super::LimitedKinds::of(route).allows(caller.kind) {
+        return Err(super::guard::kind_not_allowed(caller.kind));
     }
     match caller.scopes {
         Some(scopes) => super::api_token_allows(route, scopes)?,
@@ -71,11 +74,6 @@ pub(super) async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> A
     let user = caller.user.clone();
     state.auth.blocking(move |auth| auth.refuse_disabled(&user)).await?;
     Ok(caller)
-}
-
-/// True when [`ROUTES`](super::ROUTES) lets an impersonation session call `route`. An unknown id is false.
-fn impersonation_allowed(route: &str) -> bool {
-    super::ROUTES.iter().any(|info| info.id == route && info.impersonation)
 }
 
 /// The request of a route, as the service takes it.
@@ -127,6 +125,24 @@ async fn rename(
     let caller = caller(&state, &bearer, "R7").await?;
     let user = state.auth.blocking(move |auth| auth.rename(&caller, &body.name, &request_of(&client))).await?;
     Ok(Json(json!({"user": user})).into_response())
+}
+
+/// R57: the self-delete (plan offboard, ruling C6), with step-up. Keep mode only: the query takes `dryRun` and no
+/// `transferTo`; the body takes `options`. The answer is the counts of the delete.
+async fn delete_account(
+    State(state): State<HttpState>,
+    bearer: Bearer,
+    client: ClientInfo,
+    RawQuery(query): RawQuery,
+    MaybeJsonBody(body): MaybeJsonBody<DeleteBody>,
+) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer, "R57").await?;
+    let query = query_of(query.as_deref(), &["dryRun"])?;
+    let request =
+        DeleteRequest { transfer_to: None, options: body.unwrap_or_default().options()?, dry_run: dry_run_of(query.get("dryRun"))? };
+    let source = crate::sessions::source_of(&request_of(&client));
+    let answer = state.auth.blocking(move |auth| account_delete(auth, &caller, &request, &source)).await?;
+    Ok(Json(answer).into_response())
 }
 
 /// The most bytes of a second-factor code in a body: a recovery code with spaces, or six digits.
@@ -247,8 +263,11 @@ fn cookie_token(headers: &HeaderMap) -> Option<Zeroizing<String>> {
     })
 }
 
-/// The `Set-Cookie` line of a refresh token: exactly spec 7.2.
-fn set_cookie(token: &str, max_age: u64) -> Option<HeaderValue> {
+/// The `Set-Cookie` line of the refresh token `token`, exactly spec 7.2, that lives `idle_days` days
+/// (`auth.sessionIdleDays`). `None` for a token that is not a header value.
+#[must_use]
+pub fn refresh_cookie(token: &str, idle_days: u32) -> Option<HeaderValue> {
+    let max_age = u64::from(idle_days) * 24 * 60 * 60;
     HeaderValue::from_str(&format!("{REFRESH_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}")).ok()
 }
 
@@ -260,6 +279,16 @@ fn clear_cookie() -> HeaderValue {
 /// The answer of a session: the refresh token in the cookie for a browser, in the body for another client.
 pub(super) fn session_response(answer: SessionAnswer, browser: bool, idle_days: u32) -> Response {
     session_response_with(answer, browser, idle_days, None)
+}
+
+/// The answer of a session to a browser, as a sign-in gives it (`session_response` for a browser): the refresh token in
+/// the cookie of spec 7.2, with the idle time of the sessions of `auth`, and not in the body.
+///
+/// Only the route `/_test/session` of `ferrobase test-server` may call it (plan test-e2e, owner answer 3): it gives a test
+/// browser the session of a user with no password. The routes of `/api/auth` use `session_response`, which stays private.
+#[must_use]
+pub fn browser_session_response(auth: &Auth, answer: SessionAnswer) -> Response {
+    session_response(answer, true, auth.settings().session_idle_days)
 }
 
 /// [`session_response`] with one more field of the body (R26: `recoveryCodes`).
@@ -278,7 +307,7 @@ pub(super) fn session_response_with(
         object.insert(name.to_string(), value);
     }
     let mut response = Json(body).into_response();
-    if let Some(cookie) = token.as_deref().and_then(|token| set_cookie(token, u64::from(idle_days) * 24 * 60 * 60)) {
+    if let Some(cookie) = token.as_deref().and_then(|token| refresh_cookie(token, idle_days)) {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     response
@@ -304,7 +333,7 @@ async fn sign_in(State(state): State<HttpState>, client: ClientInfo, JsonBody(bo
     limit_text("password", &password, MAX_PASSWORD_BYTES)?;
     let request = Request { ip: client.ip, user_agent: &client.user_agent, browser: client.browser };
     match state.auth.sign_in_password(&body.name, &password, &request).await? {
-        SignedIn::Session(answer) => Ok(session_response(answer, client.browser, state.settings.session_idle_days)),
+        SignedIn::Session(answer) => Ok(session_response(*answer, client.browser, state.settings.session_idle_days)),
         SignedIn::Pending(pending) => Ok(Json(json!({"pending": pending})).into_response()),
     }
 }

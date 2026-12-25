@@ -4,7 +4,7 @@ import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, syml
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
-import { startServer, type TestServer } from '../src/testing.ts'
+import { CLAIM_PATH, startServer, type TestServer } from '../src/testing.ts'
 import { startServer as startServe } from './server.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
@@ -48,18 +48,21 @@ afterAll(() => {
 
 const started: TestServer[] = []
 
-async function start(): Promise<TestServer> {
-    const server = await startServer({ app, prebuilt: web, binary })
+async function start(settings?: Readonly<Record<string, string>>): Promise<TestServer> {
+    const server = await startServer({ app, prebuilt: web, binary, settings })
     started.push(server)
     return server
 }
 
-/** As `start`, with `name=value` in the environment of the server (the child takes the environment at its spawn). */
-async function startWithEnv(name: string, value: string): Promise<TestServer> {
+/**
+ * As `start`, with `name=value` in the environment of the server (the child takes the environment at its spawn), and
+ * the `settings` of the server.
+ */
+async function startWithEnv(name: string, value: string, settings?: Readonly<Record<string, string>>): Promise<TestServer> {
     const before = process.env[name]
     process.env[name] = value
     try {
-        return await start()
+        return await start(settings)
     } finally {
         if (before === undefined) Reflect.deleteProperty(process.env, name)
         else process.env[name] = before
@@ -110,8 +113,10 @@ const PROBES_WHILE_GATED = 200
 it('hooks.settled waits for an after hook', async () => {
     // The call limit of an `after` hook (10 s by default) ends a hook that waits at its gate. On a slow machine the probes
     // took longer than that (the hook's reads of its gate share the one shared thread with the probes), so this server has
-    // a limit far above the time-out of the test: only the gate ends the hook.
-    const server = await startWithEnv('FERROBASE_SERVER_CODE_CALL_LIMIT_MS', '3600000')
+    // a limit far above the time-out of the test: only the gate ends the hook. Each probe is a route call, and a call on a
+    // shared thread gets a new runtime and loads the bundle (13 ms in CI, more than 20 ms under load, so 200 probes took
+    // 3 to 6 s): with one idle runtime the probes reuse the runtime of the probe before.
+    const server = await startWithEnv('FERROBASE_SERVER_CODE_CALL_LIMIT_MS', '3600000', { 'serverCode.sharedIdleRuntimes': '1' })
     const written = await server.fetch('/api/notes/write/w1', { method: 'POST' })
     expect(await written.json()).toEqual({ written: true })
     // The hook is running (and waits at its gate, which only the test opens) once it has set its `started` mark.
@@ -119,14 +124,15 @@ it('hooks.settled waits for an after hook', async () => {
         // Not yet.
     }
     let answered = false
-    const settled = server.hooks.settled().then(() => {
+    const settled = server.hooks.settled().then((counts) => {
         answered = true
+        return counts
     })
     for (let probe = 0; probe < PROBES_WHILE_GATED; probe++) await mark(server, 'started-w1')
     expect(answered, 'settled answered while the hook waits at its gate').toBe(false)
     const opened = await server.fetch('/api/notes/open/w1', { method: 'POST' })
     expect(await opened.json()).toEqual({ opened: true })
-    await settled
+    expect(await settled).toEqual({ afterFailed: 0, afterAttemptsFailed: 0 })
     expect(await mark(server, 'w1')).toBe('done')
 })
 
@@ -189,29 +195,71 @@ it('ready_line_listeners_are_read', async () => {
     await quiet.stop()
 })
 
-// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock, and the offset of the seed's local
-// midnight); a line with no seed (an app with no seed) gives `undefined`, and a seed of another shape is refused.
+// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock, the offset of the seed's local
+// midnight, the environment and the key of the snapshot), and its `setupToken` is `server.setupToken`; a line with neither
+// (an app with no seed, a superuser exists) gives `undefined`, and a seed of another shape is refused.
 it('ready_line_seed_is_read', async () => {
-    const line = (seed: string) => `{"event":"ready","url":"http://127.0.0.1:1","seed":${seed}}`
-    const ready = line('{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-300}')
+    const line = (seed: string, more = '') => `{"event":"ready","url":"http://127.0.0.1:1","seed":${seed}${more}}`
+    const ready = line(
+        '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-300,"env":"test","key":"k1"}',
+        ',"setupToken":"fb_setup_x"'
+    )
     const seeded = await startServer({ app, binary: readyStub('seeded-server.sh', ready) })
-    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000, utcOffsetMinutes: -300 })
+    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000, utcOffsetMinutes: -300, env: 'test', key: 'k1' })
+    expect(seeded.setupToken).toBe('fb_setup_x')
     await seeded.stop()
     const plain = await startServer({ app, binary: readyStub('plain-server.sh', '{"event":"ready","url":"http://127.0.0.1:1"}') })
     expect(plain.seed).toBeUndefined()
+    expect(plain.setupToken).toBeUndefined()
     await plain.stop()
+    const id = '"env":"test","key":"k1"'
     const refused: [string, string][] = [
-        ['bad-seed-server.sh', '{"day":"2026-03-15","startMs":"1","utcOffsetMinutes":0}'],
-        ['bad-day-server.sh', '{"day":"2026-3-15","startMs":1773576000000,"utcOffsetMinutes":0}'],
-        ['no-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000}'],
-        ['wide-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":900}'],
-        ['low-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-841}'],
-        ['part-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":1.5}'],
-        ['text-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":"60"}'],
+        ['bad-seed-server.sh', `{"day":"2026-03-15","startMs":"1","utcOffsetMinutes":0,${id}}`],
+        ['bad-day-server.sh', `{"day":"2026-3-15","startMs":1773576000000,"utcOffsetMinutes":0,${id}}`],
+        ['no-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,${id}}`],
+        ['wide-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":900,${id}}`],
+        ['low-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-841,${id}}`],
+        ['part-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":1.5,${id}}`],
+        ['text-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":"60",${id}}`],
+        ['no-env-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":0,"key":"k1"}'],
+        ['no-key-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":0,"env":"test"}'],
+        ['number-key-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":0,"env":"test","key":1}'],
     ]
     for (const [name, seed] of refused) {
         await expect(startServer({ app, binary: readyStub(name, line(seed)) }), name).rejects.toThrow(/seed/)
     }
+})
+
+// Task 3 of plan test-e2e: `settings` reach the server as `--set` (a link template with `{origin}` is valid only when the
+// server replaced it with its own origin), `setupToken` makes the first superuser, `clock.now()` reads the clock, and
+// `reset()` gives a new setup token (which `setupToken` gives from then on) and puts the clock back to the real time.
+it('settings, setupToken, clock.now and reset', async () => {
+    const server = await startServer({ app, prebuilt: web, binary, settings: { 'auth.urls.setup': '{origin}/setup#token={token}' } })
+    started.push(server)
+    const first = server.setupToken
+    expect(first).toMatch(/^fb_setup_[A-Za-z0-9_-]+$/)
+    const before = await server.clock.now()
+    const moved = await server.clock.advance(86_400_000)
+    expect(moved).toBeGreaterThanOrEqual(before + 86_400_000)
+    expect(await server.clock.now()).toBeGreaterThanOrEqual(moved)
+    const answer = await server.reset()
+    expect(answer.seed).toBeUndefined()
+    expect(answer.setupToken).toMatch(/^fb_setup_/)
+    expect(answer.setupToken).not.toBe(first)
+    expect(server.setupToken).toBe(answer.setupToken)
+    expect(await server.clock.now()).toBeLessThan(moved)
+    const made = await server.fetch('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            token: server.setupToken,
+            id: '01JFZ9Q7X8K2M3N4P5R6S7T8V9',
+            email: 'root@example.test',
+            name: 'Root',
+            password: 'Correct-Horse-Battery-9-Staple',
+        }),
+    })
+    expect(made.status, await made.clone().text()).toBe(200)
 })
 
 // A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.
@@ -321,6 +369,48 @@ it('signIn of a role that is not a role name rejects with the answer of the serv
     await expect(server.signIn({ role: 'Not A Role' })).rejects.toThrow(/\/_test\/user answered 422.*invalid_role/s)
 })
 
+// The Task 5 review of plan test-e2e: each `/_test` call needs the control token of the ready line. A call with no token or
+// with another one is refused with 403 `forbidden`; the harness sends it, so its own calls pass.
+it('a control call with no control token or a wrong one is refused', async () => {
+    const server = await start()
+    const call = (headers: Record<string, string>) =>
+        fetch(`${server.url}/_test/user`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify({ role: 'member' }),
+        })
+    const refused: Record<string, string>[] = [{}, { 'x-ferrobase-control': 'fbc_wrong' }]
+    for (const headers of refused) {
+        const answer = await call(headers)
+        expect(answer.status).toBe(403)
+        expect(await answer.json()).toMatchObject({ error: { code: 'forbidden' } })
+    }
+    const reset = await fetch(`${server.url}/_test/reset`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    expect(reset.status).toBe(403)
+    await reset.body?.cancel()
+    expect((await server.signIn()).id).toMatch(/^[0-9A-Z]{26}$/)
+})
+
+it('sessionClaim gives a code that /_test/claim takes one time, with no control token, for the refresh cookie', async () => {
+    const server = await start()
+    const member = await server.signIn()
+    const claimed = await server.sessionClaim(`${member.id.toLowerCase()}@example.test`)
+    expect(claimed.id).toBe(member.id)
+    const claim = () =>
+        fetch(`${server.url}${CLAIM_PATH}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: claimed.claim }),
+        })
+    const first = await claim()
+    expect(first.status).toBe(200)
+    expect(first.headers.get('set-cookie')).toMatch(/^__Host-fb_refresh=[^;]+; Path=\/; Secure; HttpOnly; SameSite=Strict/)
+    await first.body?.cancel()
+    const second = await claim()
+    expect(second.status).toBe(403)
+    await second.body?.cancel()
+})
+
 it('serve has no /_test/user', async () => {
     const served = await startServe()
     try {
@@ -333,6 +423,99 @@ it('serve has no /_test/user', async () => {
     } finally {
         await served.stop()
     }
+})
+
+// Task 5 of plan test-e2e: `mail()` gives the mails of server code by `to` and `kind`, `push()` the captured push of a
+// device, `stats()` the open sockets, `records` reads and writes with full authority through the `before` hook of the
+// fixture, `session(email, { cookie: true })` gives the refresh cookie of a browser, and `reset()` empties the mails.
+it('mail, push, stats, records and a browser session', async () => {
+    const server = await start()
+    for (const to of ['a@example.test', 'b@example.test']) {
+        const sent = await server.fetch(`/api/notes/mail/${to}`, { method: 'POST' })
+        expect(await sent.json()).toEqual({ transport: 'capture', code: null })
+    }
+    expect((await server.mail()).map((mail) => mail.to)).toEqual(['a@example.test', 'b@example.test'])
+    const toA = await server.mail({ to: 'a@example.test', kind: 'app' })
+    expect(toA).toEqual([
+        { to: 'a@example.test', kind: 'app', subject: 'Hello', text: 'Hello a@example.test', html: null, link: null, replyTo: null },
+    ])
+    expect(await server.mail({ kind: 'invite' })).toEqual([])
+    expect(await server.stats()).toEqual({ openSockets: 0, droppedMails: 0 })
+
+    const member = await server.signIn()
+    const card = await server.records.create('kinds/cards', { title: 'one', owner: member.id })
+    expect(card.note).toBe('before:one')
+    expect((await server.records.get('kinds/cards', card.id))?.title).toBe('one')
+    expect((await server.records.update('kinds/cards', card.id, { title: 'two' })).title).toBe('two')
+    await server.records.delete('kinds/cards', card.id)
+    expect(await server.records.get('kinds/cards', card.id)).toBeNull()
+    await expect(server.records.create('kinds/cards', { owner: member.id })).rejects.toThrow(/answered 400.*invalid_row/s)
+
+    const device = await member.fetch('/api/push/devices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform: 'android', token: 'tok-harness-1', bundle: 'org.example.app', environment: 'production' }),
+    })
+    expect(device.status, await device.clone().text()).toBe(200)
+    const pushed = await member.fetch('/api/notes/push', { method: 'POST' })
+    expect(await pushed.json()).toEqual({ sent: 1, failed: 0, disabled: 0 })
+    const pushes = await server.push()
+    expect(pushes.map((push) => [push.user, push.platform])).toEqual([[member.id, 'android']])
+
+    const browser = await server.session(`${member.id.toLowerCase()}@example.test`, { cookie: true })
+    expect(browser.id).toBe(member.id)
+    expect(browser.setCookie).toMatch(/^__Host-fb_refresh=[^;]+; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=\d+$/)
+
+    // A mail of auth goes through its queue after the answer: `mail()` settles that queue first (the default), so the reset
+    // mail of the request is there with no wait in the test.
+    const email = `${member.id.toLowerCase()}@example.test`
+    const requested = await server.fetch('/api/auth/password/reset/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+    })
+    expect(requested.status, await requested.clone().text()).toBe(202)
+    const resets = await server.mail({ to: email, kind: 'reset' })
+    expect(resets.map((mail) => mail.to)).toEqual([email])
+
+    await server.reset()
+    expect(await server.mail()).toEqual([])
+})
+
+/** R13 (a password reset by mail) for `email`; the route answers 202 also when it sends no mail. */
+async function requestReset(server: TestServer, email: string): Promise<void> {
+    const requested = await server.fetch('/api/auth/password/reset/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+    })
+    expect(requested.status, await requested.clone().text()).toBe(202)
+}
+
+// Task 5c of plan test-e2e: the auth throttles are held by default (one worker is one client address), a mail that auth
+// does not send is in `droppedMail()` and counted in `stats()`, and `reset({ throttles: true })` counts the throttles in the
+// new database only.
+it('held throttles, dropped mails and a reset that counts the throttles', async () => {
+    const server = await start()
+    const member = await server.signIn()
+    const email = `${member.id.toLowerCase()}@example.test`
+    for (let index = 0; index < 4; index += 1) await requestReset(server, email)
+    expect(await server.mail({ to: email, kind: 'reset' })).toHaveLength(4)
+    await requestReset(server, 'Nobody@Example.test')
+    expect(await server.droppedMail()).toEqual([{ to: 'nobody@example.test', kind: 'reset', reason: 'unknown_target' }])
+    expect(await server.stats()).toEqual({ openSockets: 0, droppedMails: 1 })
+
+    await server.reset({ throttles: true })
+    expect(await server.droppedMail()).toEqual([])
+    const counted = `${(await server.signIn()).id.toLowerCase()}@example.test`
+    for (let index = 0; index < 4; index += 1) await requestReset(server, counted)
+    expect(await server.mail({ to: counted })).toHaveLength(3)
+    expect(await server.droppedMail({ to: counted })).toEqual([{ to: counted, kind: 'reset', reason: 'throttled' }])
+
+    await server.reset()
+    const held = `${(await server.signIn()).id.toLowerCase()}@example.test`
+    for (let index = 0; index < 4; index += 1) await requestReset(server, held)
+    expect(await server.mail({ to: held })).toHaveLength(4)
 })
 
 it('stop ends the child', async () => {

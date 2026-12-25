@@ -79,7 +79,7 @@ async fn accept(State(state): State<HttpState>, client: ClientInfo, JsonBody(bod
     limit_text("password", &password, MAX_PASSWORD_BYTES)?;
     let request = request_of(&client);
     match class_t(&state, &client, state.auth.invite_accept(&token, &body.name, &password, &request)).await? {
-        SignedIn::Session(answer) => Ok(session_response(answer, client.browser, state.settings.session_idle_days)),
+        SignedIn::Session(answer) => Ok(session_response(*answer, client.browser, state.settings.session_idle_days)),
         SignedIn::Pending(pending) => Ok(Json(json!({"pending": pending})).into_response()),
     }
 }
@@ -105,7 +105,7 @@ async fn setup(State(state): State<HttpState>, client: ClientInfo, JsonBody(body
     let args = SetupArgs { id: body.id, email: body.email, name: body.name, password: body.password, username: body.username };
     limit_text("password", &args.password, MAX_PASSWORD_BYTES)?;
     match state.auth.setup(&token, args, &request_of(&client)).await? {
-        SignedIn::Session(answer) => Ok(session_response(answer, client.browser, state.settings.session_idle_days)),
+        SignedIn::Session(answer) => Ok(session_response(*answer, client.browser, state.settings.session_idle_days)),
         SignedIn::Pending(pending) => Ok(Json(json!({"pending": pending})).into_response()),
     }
 }

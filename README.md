@@ -90,8 +90,10 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
 - **Seats:** the app can refuse a write that gives a user a seat (for example, a cap of the plan) with `hooks.beforeSeat`. The refusal comes before the write, in the same transaction. See "The seat rule" below.
-- **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
-- **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column does not start (`storage`). There is no upgrade path: start with a new data directory.
+- **Sessions from a package route:** the route of a package can sign a visitor in, after the visitor proves an email with a code that the server mails, or as the demo user of the package. Such a session has the kind `package` and can do almost nothing in `/api/auth`. See "Sessions from a package route" below.
+- **User delete:** a delete can give the user's rows to another user (`transferTo`), and each package can hand over or clean up in the same transaction (`hooks.offboard`, `RustPackage::offboard`). See "User delete and offboard" below.
+- **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of each user who is not a superuser (also a user of the same role or of a higher role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
+- **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column, whose `_sessions` has no `package` column, whose `_credentials` has no `package_made_at` column, or whose `_route_codes` has no `proof` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
 
@@ -196,6 +198,103 @@ seat rule not checked: server not running
 ```
 
 The CLI knows this from a mark (the `_meta` key `seat_rule`) that the server writes at each backend start, and under `serve` at each change of the server code and at an orderly stop. So the mark can be old: after a crash right after a code change, it can tell the rule of the code before. For a build that was never started, it is missing, so the command prints no line. A mark that cannot be read gives the line. With a running server, the CLI goes through the control socket, and the rule is checked.
+
+### Sessions from a package route
+
+The spec is section 22b of `docs/specs/2026-12-10-auth-1c-design.md`. A route of a package can start a session for a visitor. The server code is in "Server code", "Sessions from a route".
+
+**The flow.**
+
+1. The visitor types an email. A route calls `codes.issue({ ..., proof: 'email', mail })`. The server makes the code and mails it. Server code gets only `{ id }`, never the code.
+2. The visitor types the code. A second route calls `codes.redeem(...)`. This proves the email, for this route call only.
+3. In the same call, `ctx.auth.users.ensure({ email, role })` finds the user of that email, or makes one with the role `role`.
+4. In the same call, `ctx.auth.sessions.start(user.id, { reason })` starts the session. The route puts the answer in its body.
+5. The app calls `auth.adoptSession(answer)` of `@ferrobase/client/auth`, and is signed in.
+
+A demo user skips steps 1 to 3: `ctx.auth.sessions.start(user.id, { reason, demo: true })` needs no proof when the user has the demo marker of this package.
+
+**No capability.** Any package may call `ensure` and `start`. The manifest has no field for it, and no grant is necessary. The bound is fixed: a package never starts a session of a superuser, of a user whose role is in `auth.managerRoles`, of a user of `auth.firstRole`, of a user whose role is `owner` or `admin`, or of a user whose role is not in `auth.roles` (`invalid_target`). `ensure` refuses the same roles. Give `ensure` a constant role, never a value from the request. With the default settings (`auth.roles` is `["member"]`, so `member` is the first role), no user can get a package session. Set the roles first, for example in `package.json`:
+
+```json
+{ "ferrobase": { "auth": { "roles": ["owner", "member", "guest"], "firstRole": "owner" } } }
+```
+
+**What a package session can do.** It reads and writes data as its user, on the socket, in v1, in routes and in RPC. In `/api/auth` it calls only R3 (refresh), R4 (sign-out), R6 (`me`) and R9 (it sees only its own row). Each other route gets 403 `not_allowed`, so it changes no password, email, MFA, API token, app password or name. It never passes step-up. Each route of `/api/push/devices`, `GET` too, gets 403 `not_allowed`: many visitors can share one demo user, so a device of one visitor would get the pushes of the others. Rules read `session.kind` (`'package'`), `session.package` and `session.reason`.
+
+**The limits.**
+
+- **`ttlMs`** of `start` is 300000 (5 minutes) to `auth.sessionMaxDays`. Without it, the normal limits hold. Give a short `ttlMs` for a demo.
+- **The idle end:** a package session ends after `auth.sessionIdleDays` (30) with no use, as each session does.
+- **The cap:** `auth.packageSessions.maxPerUser` (default 1000) live sessions for one user and one package. A start at the cap ends the oldest (reason `replaced`). One demo user can take many visitors.
+- **Throttles (class K):** 30 starts, ensures and code mails in 15 minutes for one client address (`auth.throttle.packageSessions`); 5 code mails for one email in `auth.throttle.windowMinutes` (15) (`auth.throttle.packageCodesPerEmail`); 10 email-proof starts in 15 minutes for one user; 600 demo starts in 60 minutes for one user and one package. A wrong code of an email-proof code counts in class T (30 in 15 minutes for one address). Over a limit: `rate_limited`.
+
+**The browser and the cookie.** A request with an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header is a browser. A browser start needs the app's own `Origin`, else `origin_refused` (403): a page of another site cannot sign a visitor in. The refresh token of a browser goes only into the cookie `__Host-fb_refresh`, which Rust adds to the answer of the route; JS cannot set that cookie. A browser has one such cookie, so a start in a browser replaces the cookie of the session that the browser had. That old session does not end: it stays live with no cookie until its idle limit ends it. To end it, sign out first. A native request gets `refreshToken` in the answer. Note: the `fetch` of Node sends `Sec-Fetch-Mode: cors`, so a Node script needs an allowed `Origin`. A session starts only in a `POST`, `PUT`, `PATCH` or `DELETE` request: a link or an image of another site sends a `GET`.
+
+**When the session ends.** A route that throws, answers 500 or more, or answers before its start ends (a start that it did not await) ends the session (reason `route_failed`), and sends no cookie. An uninstall of the package ends its sessions (reason `package_revoked`): a live uninstall at once, an uninstall with no server at the next start. A clear of the demo marker of a user ends the demo sessions of that user (reason `demo_cleared`). A disable, a delete and a sign-out everywhere end them as each session.
+
+**The demo marker.** `users.demo_package` names the one package whose route can start a session of the user with no proof. The user and a manager read it. Only these set it:
+
+- a seed: `ctx.users.create({ email, role: 'guest', demo: true })` (always the package of the seed; such a user may have no password, and signs in only through the route; a rerun without `demo` clears the marker);
+- the CLI: `ferrobase auth set-demo --user <id or email> --package <name>`, or `--clear`;
+- R43 `{ "demoPackage": "<name>" }` or `{ "demoPackage": null }`, by a superuser with step-up.
+
+A superuser, a manager, a user of the first role or a user whose role is `owner` or `admin` cannot get the marker (`invalid_target`). A marked user cannot become one (`demo_user_role`, 409). No one but its seed sets the password of a marked user: R45, a reset token in R14 and `set-password` give `demo_user_password` (409). Clear the marker first. A set writes the event `user.demo_set`, a clear `user.demo_cleared`; only a superuser reads them. `ensure` writes `user.created`, and `start` writes `session.package_start`; a manager reads both.
+
+```bash
+cargo run --release -p ferrobase -- auth set-demo --data /tmp/ferrobase-data --user demo@example.test --package demo
+cargo run --release -p ferrobase -- auth set-demo --data /tmp/ferrobase-data --user demo@example.test --clear
+```
+
+### User delete and offboard
+
+The spec is section 6c of `docs/specs/2026-12-10-auth-1c-design.md`. A user delete keeps the `users` row in the state "deleted" (section 6a). In the same writer transaction, it runs the offboard: the packages hand over or clean up what the leaver owns.
+
+- **Two modes.** Keep (no `transferTo`): the rows of the leaver stay and point at the deleted row. Transfer (`transferTo` is a user id): core writes the new owner into each field that a schema declares as a reassign field. The hooks of the packages run in both modes; in Keep mode `ctx.to` is null.
+- **A reassign field.** Declare it in `schema.ts` with `relation('users', { offboard: 'reassign' })`. Only a single relation to the core collection `users` can have the key; each other use is the schema error `offboard_field_invalid`. The option adds no column, so it needs no migration. Core rewrites each row with a validated update (types, required, unique, relations, change capture) with full authority, with no rules and no hooks. There is no row cap: the writer holds the transaction for the time that the rewrite takes. A unique clash stops the delete with `conflict`. Use the hook, not the declaration, for a table of memberships.
+
+  ```ts
+  tasks: collection({
+      fields: {
+          title: text(),
+          owner: relation('users', { onDelete: 'setNull', offboard: 'reassign' }),
+      },
+  }),
+  ```
+
+- **The order** in the transaction: the `before` hooks of each package (`hooks.offboard.before`, `RustPackage::offboard_before`), the core reassign, the main hooks (`hooks.offboard`, `RustPackage::offboard`), then the state "deleted", the clean-up, the end of the sessions and the event. Each phase runs in package-name order. The leaver is still live while the hooks run. The delete runs no `beforeCommit` hook. Its `after` hooks run after the commit, with `user` = the signed-in caller of R44, and null for the CLI, a seed, `auth.admin.remove` and a self-delete.
+- **Fail closed.** A refusal or a failure of any part rolls the whole delete back: no reassign, no package write, no state change, no event.
+- **Dry run.** `dryRun` runs all of the delete, then rolls it back. The answer has the same counts. No event, no session end, and a `jobs.enqueue` of a hook is dropped.
+
+The calls:
+
+- **R44** `DELETE /api/auth/admin/users/{id}?transferTo=<user id>&dryRun=true`, with an optional body `{ "options": {…} }`. A manager with step-up, as before. `options` is one JSON object of at most 4096 bytes, which core does not read: it goes to the hooks and to the event. The answer is 200 `{ reassigned, packages, dryRun }`. `reassigned` maps each `<package>/<collection>.<field>` to the count of rewritten rows; `packages` maps each package to the counts of its hooks. The client call is `auth.admin.remove(id, { transferTo?, options?, dryRun? })`.
+- **R57** `DELETE /api/auth/me?dryRun=true`, with the same optional body: the user deletes the own account. It needs step-up. An impersonation session and an API token get `not_allowed`. It is Keep mode only: `transferTo` is `invalid_request`. The client call is `auth.deleteAccount({ options?, dryRun? })`.
+- **Server code:** `auth.admin.remove(userId, { transferTo?, options?, dryRun? })` and `auth.removeSelf({ options?, dryRun? })` of `ferrobase:server`, in a route, an RPC function or a listener. They act as the user of the call (see "Server code", "The offboard hooks").
+- **The CLI and the control socket:** `ferrobase auth delete-user --user <id or email> [--transfer-to <id or email>] [--options <json>] [--dry-run]`, and the op `user.delete` with `{ user, transfer_to?, options?, dry_run? }`. The command needs a running server: with no server it fails with `offboard_unavailable`, because only the server runs the hooks of the packages.
+- **Seeds:** `ctx.users.delete` and the seed clean-up run the offboard in Keep mode before the purge. A refusal fails the seed step. A seed run starts no Rust package, so a seed delete runs no Rust step.
+
+The new owner must be a user that is not deleted, not disabled, and not the leaver. The delete checks this in its transaction. Core allows a guest; a package can refuse one (mail does).
+
+The delete ends each session of the leaver, also each package session (see "Sessions from a package route"), with the reason `deleted`. The demo marker `users.demo_package` stays on the deleted row. `ensure` and `start` refuse a deleted user (`not_found`), so the marker gives no session.
+
+The event `user.deleted` (R48, superuser) has the detail `{ email, transfer_to, options, reassigned, packages }`, also `self: true` for a self-delete and `via: <package>` for a delete of server code. It commits with the delete or not at all. The record audit log records the reassign and the writes of the hooks: the actor is the signed-in user (the manager or the superuser) for R44, `system` for a seed, `cli` for the CLI, the user of the call for `auth.admin.remove`, and the leaver for R57 and `auth.removeSelf`.
+
+The codes:
+
+| Code | Status | When |
+|---|---|---|
+| `transfer_target_invalid` | 400 | The new owner is not a user, is deleted or disabled, or is the leaver |
+| `invalid_request` | 400 | A bad `options` (no object, over 4096 bytes), another query key, a key twice, `transferTo` on R57 |
+| `not_allowed` | 403 | An impersonation session or an API token; server code with no user of the call, or with no right over the target |
+| `reauth_required` | 403 | R57 and `auth.removeSelf` with no fresh step-up proof |
+| `conflict` | 409 | A reassign clashes with a unique index. `error.detail` is `{ field, index, package }` |
+| `offboard_refused` | 409 | A package refused. `error.detail` is `{ package, reason, message }` |
+| `last_owner`, `last_superuser` | 409 | The delete would remove the last owner or the last enabled superuser |
+| `offboard_failed` | 500 | A hook threw, timed out, hit the memory limit or gave bad counts; a Rust step failed. `error.detail` is `{ package }`; the cause goes to the server log only |
+| `server_busy` | 503 | No runtime of the server code is free for the hooks; send the request again |
+| `offboard_unavailable` | 503 | The CLI with no server |
+
+The client calls throw a `FerrobaseError` whose `detail` holds `error.detail`.
 
 ### Behind a reverse proxy
 
@@ -552,7 +651,29 @@ The build does not use Rolldown's module cache. `--cache` is only for the output
 
 ### What `build.json` holds
 
-`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file that a client can get: all files except `build.json` and the server bundle, with `bytes` and `sha256`), `formatVersion` (4), `routes` (One's route key to the chunk of that route), `server` and `styles` (the stylesheets, in link order). `server` is `{ "files": { ... }, "modules": [ { "file": "server/chunk-<hash>.js", "map": "server/chunk-<hash>.js.map" } ], "packages": [ { "entry": "server/<package>.js", "map": "server/<package>.js.map", "name": "<package>", "version": "<version>" } ], "stepModules": [ { "file": "server/steps/<package>/<stem>.js", "key": "<package>/<stem>", "package": "<package>" } ] }`; `packages` has one entry module for each package that has server code, with the version of the package, in dependency order (the load order), `modules` has the chunks that are no entry, `stepModules` has the stored module of each data step that can have a `down` (one module with no chunk, and no source map), and `files` lists every file of the server bundle with `bytes` and `sha256`. `serve --prebuilt` refuses an output whose `packages` are not the packages of the app that have server code, at the same versions and in the same order. The `buildId` is a hash of the output (the files of `files` and of `server.files`, and the list of packages), of the options that change the output and of the public env values. Thus one `buildId` names the client code and the server code that go together, and a change of server code alone changes it. The same app, options and public values give the same bytes and the same `buildId`, on any machine. A `build.json` of `formatVersion` 1, 2 or 3 is refused: `serve --prebuilt` does not start, and `build` does not write into that directory (`output_older_format`). Delete the directory and build again.
+`build.json` is the manifest of the output. Its fields, in this order: `build` (the build identity, below), `buildId`, `clientBuildId` (the id of the client part only, below), `entry` (the entry chunk), `files` (every file that a client can get: all files except `build.json` and the server bundle, with `bytes` and `sha256`), `formatVersion` (5), `inputs` (only for `build --data`: the package set and the schema inputs of the data directory; the build ids do not cover it; absent for other builds), `routes` (One's route key to the chunk of that route), `server` and `styles` (the stylesheets, in link order). `server` is `{ "files": { ... }, "modules": [ { "file": "server/chunk-<hash>.js", "map": "server/chunk-<hash>.js.map" } ], "packages": [ { "entry": "server/<package>.js", "map": "server/<package>.js.map", "name": "<package>", "version": "<version>" } ], "stepModules": [ { "file": "server/steps/<package>/<stem>.js", "key": "<package>/<stem>", "package": "<package>" } ] }`; `packages` has one entry module for each package that has server code, with the version of the package, in dependency order (the load order), `modules` has the chunks that are no entry, `stepModules` has the stored module of each data step that can have a `down` (one module with no chunk, and no source map), and `files` lists every file of the server bundle with `bytes` and `sha256`. `serve --prebuilt` refuses an output whose `packages` are not the packages of the app that have server code, at the same versions and in the same order. The `buildId` is a hash of the output (the files of `files` and of `server.files`, and the list of packages), of the options that change the output and of the public env values. Thus one `buildId` names the client code and the server code that go together, and a change of server code alone changes it. The same app, options, public values, commits and `SOURCE_DATE_EPOCH` give the same bytes and the same `buildId`, on any machine. The commits are the commit of the app and the commit of each package. For a package directory, that is the HEAD of its repository, also when the directory is a link to another repository. For an npm package, it is the `gitHead` of its `package.json`. `FERROBASE_BUILD_COMMIT` sets only `app.commit`. The `clientBuildId` is the same hash without the server bundle: a change of server code alone keeps it. A web client reads it from the page and sends it in `hello`, so a swap of server code only does not close the client. A `build.json` of `formatVersion` 1 to 4 is refused: `serve --prebuilt` does not start, and `build` does not write into that directory (`output_older_format`). Delete the directory and build again.
+
+`build` is the build identity: `{ "app": { "builtAt": <ms since 1970 or null>, "commit": <hex or null> }, "packages": { "<package>": { "commit": <hex or null>, "version": "<version>" } }, "server": { "version": "<version of ferrobase>" } }`. `packages` has every package of the built set. A commit is 40 or 64 lower-case hex characters. The client code gets the same value from `ferrobase:packages` (see "The module `ferrobase:packages`"). The `buildId` covers the identity, also when no code imports it. Thus a new commit gives a new `buildId`. The `clientBuildId` covers the identity only through the client files. When client code imports `ferrobase:packages`, a new commit or a new package changes those files and the `clientBuildId`, and the open web clients reload after the deploy. When no client code imports it, the client files and the `clientBuildId` stay the same, and a current client stays open (for example after an install of a package with server code only).
+
+Each command that loads the app (`build`, `build-native`, `serve`, `dev`, `types`, `seed`, `migrate` and the others) computes the identity one time for that load. The client builds, the server bundle and `build.json` of one load hold the same value. The values:
+
+- `app.commit`: the value of the environment variable `FERROBASE_BUILD_COMMIT`, when it is set. The value must be exactly 40 or 64 lower-case hex characters. When the variable is not set, `app.commit` is the HEAD commit of the git repository that holds the app directory. The variable does not change the commit of a package.
+- `app.builtAt`: the value of the environment variable `SOURCE_DATE_EPOCH` × 1000 when it is set. It must be 1 to 12 digits, from 0 to 253402300799 (9999-12-31). Else it is `null`.
+- A bad value of one of the two variables stops each command that loads the app, with `invalid_build_commit` or `invalid_source_date_epoch` (see "Error codes"). An empty value is a bad value. Only the process environment gives the two variables: `.env` files and the env file of the supervisor do not, also for `build --data` and `serve`.
+- The HEAD commit: the binary reads the files of `.git` itself, with no `git` program. It finds the first `.git` in the directory or in a parent directory. That `.git` is a directory, or a file `gitdir: <path>` (a worktree, with its `commondir`). The binary reads `HEAD`. A detached `HEAD` is its commit. A `ref: refs/…` goes to the loose ref file, else to its line in `packed-refs`. The binary reads no `GIT_DIR` or other git variable. These give `null`, with no error and no warning:
+  - a `.git` that is a link;
+  - a ref that is a `ref:` again, or a bad ref name;
+  - a file that is too large (64 KiB; `packed-refs` 16 MiB);
+  - a file that is not a regular file, or a file name that is a link;
+  - any other problem.
+
+  The binary does not follow a link in the last part of a path. It follows a link in a directory part, for example a `.git/refs` that is a link. The result is always 40 or 64 hex characters or `null`.
+- `packages[<name>].commit`: for a package of the app or of the operator (a directory), the HEAD commit of the repository that holds its directory, after the binary follows links. Thus a `packages/<name>` that is a link to another repository gets the commit of that repository. For an npm package, the `gitHead` field of its `package.json` when it is 40 or 64 lower-case hex characters, else `null`. For a Rust package of the binary, `null`.
+- `server.version`: the version of the `ferrobase` binary.
+
+`serve --prebuilt` gives server code the `build` of `build.json`, not a value of its own process. Thus the server code always has the identity of the client that the server serves. The native bundles that `serve --prebuilt --native` builds get the same value. The stored module of a data step (its `down`) gets the `build` of the server that runs it. It does not get the `build` of the older build that stored it. `ferrobase dev` reads the identity again at each load of the app (the start, and each change of a manifest or a package), not at each commit: a new commit shows after the next load.
+
+The build reads no clock. To get `builtAt`, set `SOURCE_DATE_EPOCH` in CI, for example `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`. A new commit gives a new `buildId`.
 
 ### Env values
 
@@ -675,7 +796,7 @@ Run of 2026-12-06, branch `react-compiler`. The compiler adds about 12 ms to a b
 ### Output contract
 
 - Stdout has only the result. Progress, warnings and errors in text go to stderr. The command asks nothing.
-- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`, `server`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none), `warnings` and `reactCompiler` (see "The React Compiler report" below).
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`build`, `buildId`, `clientBuildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`, `server`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none), `warnings` and `reactCompiler` (see "The React Compiler report" below).
 - Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). `line` and `column` both count from 1. `column` counts characters (Unicode scalar values), not bytes. With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`. A failed build also gives what it found before the error: the warnings (`warning:` lines on stderr, and `warnings` in the JSON when there are some), and, when React Compiler ran before the error, the React Compiler lines on stderr and `reactCompiler` in the JSON. For example, a syntax error gives the `syntax_error` error, the `react_compiler_failed` warning of that file, and the report of the other files.
 - Exit `2`: a usage error (from the argument parser). Nothing is built.
 - A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it. The warning codes are in the table below. A file that React Compiler cannot compile is a warning (`react_compiler_failed`), not an error: the exit code stays `0`.
@@ -729,14 +850,16 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `syntax_error`, `unresolved_import`, `missing_export` | Rolldown found a syntax error, an import that does not resolve, or an import of a name that app code does not export. They have file, line and column. Any other Rolldown kind has its own name in lower case. |
 | `duplicate_declaration` | `build`, `build-native` and both dev servers: a TypeScript module declares one name twice where Metro (Babel) refuses it: a value import and a `let`/`const`/class of the same name; a value import and a later `var` or function (none before the import); a default or namespace import and any value declaration or enum; or, in a module, two function declarations, a function and a class, or a function and a `var` in one scope. It has the file, line and column of the second declaration and names the first, as written in the file. Type merges, overloads, `declare` forms, type-only imports and the function pairs of a file with no module syntax (`import`, `export`, `import.meta`, top-level `await`) stay allowed, as in Babel. JavaScript modules give `syntax_error` for these (Oxc). |
 | `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. A syntax error of uniwind's CSS entry in a native build (`build-native` and `dev --native`) is also `css_error`, with its line and column; a syntax error of a stylesheet that the entry imports stays `tailwind_error` with no line. |
-| `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
-| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. The message of `server_code_imported` names the importer and the import chain from the start of the graph (a route or another client file) to the server file (`a > b > c`). `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
+| `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. `invalid_route_file` is also a route file of a package that is in its `routes` and its `publicRoutes` as one real file (see "The mount"). |
+| `route_conflict_package`, `route_public_dir_missing` | `route_conflict_package` has three causes (see "The mount"). A route of the shell is at the mount of a package or below it. A mount of routes holds a mount of public routes. A mount starts at a reserved name. `route_public_dir_missing`: a package has `client.publicRoutes`, and the app has no `ferrobase.packageRoutes.publicDir`. The message names the package and the key. |
+| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. The message of `server_code_imported` names the importer and the import chain from the start of the graph (a route or another client file) to the server file (`a > b > c`). For the web and native builds, server code is each file under `packages/<p>/server/`, and each file of the package that the server entry, the seed or a data step imports by a relative path, at any depth. `import type` and `export type … from` are no import here, and the walk does not go into a `client.only` folder. An inline type import (`import { type X } from`, `export { type X } from`) counts, because the server build keeps it as a bare import and so runs the file. A file that server code reaches only through such an import is server code. The message then gives a hint: in the server file, write `import type` (or `export type`). A relative value import of a `shared/` file from server code also makes that file server code. To use a `shared/` file from both sides, import it in server code by the npm name of the package (`@acme/notes/shared/…`). `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
 | `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
 | `tsconfig_unreadable`, `tsconfig_outside_app` | The tsconfig. |
 | `tailwind_error`, `uniwind_error`, `package_missing`, `unsupported_version`, `build_script_failed` | Tailwind and uniwind (also: `DEBUG` set in the environment of a Tailwind build). |
 | `public_file_error`, `route_chunk_missing`, `no_entry_chunk`, `bundler_setup_failed`, `web_build_failed` | `public/` files; the output of Rolldown. |
 | `output_not_a_build`, `output_dir_invalid`, `source_maps_dir_invalid` | The output or source map directory is refused; the message names the path that is not part of a build. |
 | `output_older_format` | The output directory holds a build of an older format (its `build.json` has a lower `formatVersion`). The build does not replace it. Delete the directory and build again, or choose another directory. |
+| `invalid_build_commit`, `invalid_source_date_epoch` | The process environment has a bad `FERROBASE_BUILD_COMMIT` (not 40 or 64 lower-case hex characters) or a bad `SOURCE_DATE_EPOCH` (not whole seconds from 0 to 253402300799). Each command that loads the app stops. The message names the variable and the rule, not the value (see "What `build.json` holds"). |
 | `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
@@ -753,7 +876,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `react_compiler_config` | `build` and `build-native`: the setting of React Compiler cannot be read. `package.json` is not valid JSON, its `ferrobase` is not an object, or `ferrobase.reactCompiler` is not `true` or `false`; or the `package.json` of the app's `react` has no `version`. |
 | `react_compiler_react_version` | `build` and `build-native`: React Compiler is on and the app's React cannot run its output. The React is older than 19, or it has no module `react/compiler-runtime` with the export `c` (an early prerelease of 19). A prerelease build `0.0.0-…` with that module is accepted. Use React 19, or set `"ferrobase": { "reactCompiler": false }` in `package.json`. |
 | `react_compiler_other_react` | `build` and `build-native`: React Compiler compiled a file of a package inside the app that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. A package outside the app (linked from another directory) and a client package (a directory of `packages/` or a companion) do not get this error: the build resolves their React imports from the app. |
-| `client_package_two_copies` | `build` and `build-native`: the build resolved two copies of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` or `@tanstack/react-db`. There are two causes. The build found two package roots (for example, an npm package holds its own copy): the error names the two copies by their paths relative to the app. Or the build found two or more files of one package entry (for example, a tsconfig alias to a file of the package, or a `require()` and an `import` of a dual package): the error names each file and its importers. Remove the second copy or the alias, or make the package a peer dependency. |
+| `client_package_two_copies` | `build` and `build-native`: the build resolved two copies of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` or `@tanstack/react-db`. There are two causes. The build found two package roots (for example, an npm package holds its own copy): the error names the two copies by their paths relative to the app. Or the build found two or more files of one package entry (for example, a tsconfig alias to a file of the package, or a `require()` and an `import` of a dual package): the error names each file and its importers. On the web and on native, a `require()` and an `import` of a dual package give two files for each order of its `import` and `require` keys. Remove the second copy or the alias, or make the package a peer dependency. |
 | `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
 | `package_not_a_peer` | A file of a package imports a package by its npm name, and that package is not a peer. Name it in `peerVersions`. See "Imports between packages". |
 | `package_import_optional` | A file imports an optional peer with no `?optional`. In the shell: a plain import of a package that `ferrobase.optionalPackages` names, also when it is installed. |
@@ -763,6 +886,8 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `package_import_optional_use` | A use of the binding of a `?optional` import that is not a member with a fixed name or a presence test (for example `cal ?? x` or `const { a } = cal`). |
 | `package_npm_name_taken` | Two installed packages have one npm name, or `ferrobase.optionalPackages` gives an installed package another npm name than it has. The load of the package set stops. |
 | `package_exports`, `app_optional_packages` | The load of the package set stops. `package_exports`: the `exports` of a package's `package.json` has a bad shape, or the file cannot be read or is not JSON. `app_optional_packages`: `ferrobase.optionalPackages` of the app's `package.json` is not an object of package names with npm names, or it gives two packages one npm name. |
+| `app_client_only` | `ferrobase.clientOnly` of the app's `package.json` is wrong (see "The shell: `ferrobase.clientOnly`"). It is not a list of at most 16 folders. Or a folder is not a relative path of normal parts, has a part that starts with `.`, is given two times, or is inside another folder of the list. Or a folder does not exist, is not a directory, or is, holds or is inside `packages/`, `node_modules/` or `public/` (also through a link). The load of the package set stops. The message names the field. |
+| `app_package_routes` | `ferrobase.packageRoutes` of the app's `package.json` is wrong (see "The mount"). It is not an object with only the keys `dir` and `publicDir`. Or a directory has a bad form, or a path of the core would hide it. Or the two URL paths overlap. Or a URL path overlaps a declared top-level path of an installed Rust package. The load of the package set stops. A build that mounts the routes of a package also checks the form of the key, with the same code. The message names the field. |
 
 The server bundle (the server entry of each package and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from the entry. A warning does not stop the build.
 
@@ -778,6 +903,7 @@ The server bundle (the server entry of each package and what it imports) has the
 | `server_install_script` | A warning, not an error. A package of the server bundle has a `preinstall`, `install` or `postinstall` script, and no native addon. Ferrobase never runs an install script. The message gives the script and its text. | If the package needs the result of the script, it does not work on the server: use another package. Else no action is necessary. |
 | `server_cross_package_import` | A file of one package imports a file of another package: by a relative path, by a link, or through a file that belongs to no package. The message names the importer, its package, the import and the package that owns the file. | A file of a package: import the module by the npm name of its package, as an entry of its `exports` (see "Imports between packages"). A file that belongs to no package (for example `lib/x.ts`): remove its import of the package file. Or move the shared code to an npm module. |
 | `package_import_not_pure` | A server file imports an entry of another package, and the imports of that entry reach `ferrobase:server`. The code of that package would run with its own instance for a call of the importer. The message names the import and the files from the entry to the module that imports `ferrobase:server` (`a -> b -> c`). | Import only a pure module of the peer: a module whose imports never reach `ferrobase:server`. Move the code that needs `ferrobase:server` out of the entry. |
+| `client_code_imported` | Server code imports client code. Client code is `react-native`, `one`, `ferrobase:packages`, or `react-dom` (each with its submodules). It is also each file in a `client.only` folder of a package (see "Packages: client code") and in a `ferrobase.clientOnly` folder of the app (see "The shell: `ferrobase.clientOnly`"). `react-dom/server` and `react-dom/static` stay allowed, and so do their `server.*` and `static.*` forms (such as `react-dom/server.browser` and `react-dom/static.edge`), for example to render the HTML of a mail. `react` and its submodules stay allowed too. Server code is each module of the server bundle: the server entry, the seed, the data steps, each file that they import (also of `shared/`), and each npm module that they bundle. The build refuses the import before it reads the target, also when the module is not installed, so this error comes before an error of the target's text. A value import counts also when its names are used only as types. A `require()` counts also in a `try` block: an npm module that does `try { require('react-dom') } catch {}` is refused. The message names the importer, the import, why the target is client code, and the import chain from the entry. | Move the code to `shared/`, or import it as a type (`import type`). `import type` and `export type … from` are always no import. `import { type X }` is also no import for a fixed client module, a relative path, or the npm name of a package of the app. `export { type X } from` is no import only for a fixed client module or a relative path. In all other cases, the build can refuse the form, so write `import type` or `export type`. Move code that needs a client module to the client. |
 | `server_import_outside_package` | A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports `ferrobase:server`. The module is the instance of one package. | Import `ferrobase:server` only from a file under `packages/<name>/`. |
 | `server_dir_removed` | The app has the directory `server/`. The server code of an app is in its packages. | Move the code to `packages/<name>/server/` and set `server` in the manifest of the package. |
 
@@ -820,6 +946,33 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 - One's client asks for small preload files under `/assets/` when a pointer moves towards a link. The server answers those requests itself, as One's own server does.
 
 Without `--prebuilt`, `serve` builds the web app and the server bundle at start into `<data>/build`, with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
+
+### A page in a frame of another site
+
+Each HTML answer has `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no other site can show the app in a frame. A package can let other sites frame some pages. Server code registers a page pattern and a function while the entry module loads:
+
+```ts
+import { kv, pages } from 'ferrobase:server'
+
+// The origins that may frame the form page of a token, else none.
+pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')
+```
+
+- **The pattern** is a page path in the grammar of `routes`, with literals and `:name` only. A `*name` is refused, so a sub-path never matches. A pattern whose first segment is `api`, `ws`, `ota`, `assets` or `_test` (any case) is refused. The pattern `/` is refused, because it is the app index. Two patterns of one shape, in one package or in two packages, refuse the load (`frame_conflict`).
+- **The match.** Only the app document of a page path asks the function: a path that is not a file of the build, that the request accepts as HTML (see above). An exact file, an asset, `/api` and `/ws` never ask it. A trailing `/` matches. A path with an encoded `/` (`/p/forms/a%2Fb`) is a 404, not a page. `HEAD` asks the function as `GET` does. A literal segment matches only its own bytes, as in the client router: `/p/%66orms/x` does not match `/p/forms/:token`, and keeps `'none'`. A `:name` matches its decoded value.
+- **One screen for each matched path.** The client router must show only the framable screen at each path that the pattern matches. Do not put other client screens of the same shape under the prefix of the pattern.
+- **The call** is `fn({ params, path }, ctx)`. `params` has the decoded value of each `:name`. `path` is the raw request path, with its percent forms and with no query. `ctx` is `{ params, admin: { db } }`, and the objects are frozen. The call has no user. `ctx.admin.db` has full authority, and the imported `db` throws `unavailable_here`. `kv` works, as in a route. The call takes a place of the routes. It waits at most 1 s for a place. It runs at most 2 s of CPU time, with a wall backstop of 6 s (or the route limits, when they are shorter). At most 4 frame calls run at one time in one instance. A page load past this cap calls no function.
+- **The answer** is `'any'` (each origin can frame the page: `frame-ancestors *`), `'none'`, or a list of at most 32 origins (`https://host[:port]` or `http://host[:port]`). The server writes each origin in lowercase, one time. An empty list is `'none'`. An `http` origin is accepted for local development; list `https` origins in production, because a network attacker can change a page of an `http` origin.
+- **The headers.** The server replaces only the `frame-ancestors` part of the policy. Each other byte of `Content-Security-Policy` stays the same. `X-Frame-Options` goes only when the answer lets an origin frame the page. With `'none'` it stays `DENY`.
+- **Fail closed.** A throw, a timeout, no place in time, a value of another shape, more than 32 origins, an answer of more than 16 KiB, one origin that is not valid, a page load past the cap of 4 calls, a refused class-R count and a request with no peer address each give `frame-ancestors 'none'` and `X-Frame-Options: DENY`. The page itself still loads. Each failure of the call logs one warn line `frame_ancestors_failed`.
+- **No cache.** The server calls the function at each load of a matched page. Each such load counts one request in class R (the limit of routes), by the client address of "Behind a reverse proxy" (the forwarded client only behind a trusted proxy). A page that no pattern matches is not counted. `index.html` has `Cache-Control: no-cache`, so a browser asks again, and a 304 carries the policy of now. A removed origin stops at the next load or revalidation.
+- **Signed out in the frame.** The refresh cookie is `SameSite=Strict` and the cookie of the provider flow is `SameSite=Lax`. A browser does not send them in a frame of another site, so the framed page has no session. Make the page work with no user (a public route for its data). An origin of the same site (another subdomain of the same registrable domain) gets the `SameSite=Strict` cookie, so list only origins of other sites, or expect a same-site host to frame a signed-in page.
+- **Only the document that the server sent.** The policy holds for that one document. The server cannot see a navigation of the client router inside the frame. So a page that allows a frame must not link into the rest of the app, and must not offer sign-in.
+- **Messages to the host.** Post a message to the origin of the host page, never to `'*'`: `location.ancestorOrigins[0]` (Chromium and WebKit), else the origin of `document.referrer`. Firefox has no `ancestorOrigins`, so a host page that sends no referrer gets no messages in Firefox. The host page checks `event.origin` and `event.source` of each message.
+- **Scripts and fetch from another site.** `serve` sends no `Cross-Origin-Resource-Policy` header, so a page of another site can load a file of `public/` (for example `/forms-embed.js`) with `<script>`. With a static file, `serve` sends no CORS header, so a `fetch` from another site cannot read the answer. A package route can set its own CORS headers, but routes have no `OPTIONS` method, so only a request that needs no preflight can read its answer.
+- **Development.** `ferrobase dev` calls no frame function, and its HTML has no policy. It refuses each request that a frame of another site sends (`Sec-Fetch-Site: cross-site` gets 403), and each dev answer has `Cross-Origin-Resource-Policy: same-origin`. Test a frame of another site against `ferrobase serve` or `ferrobase test-server`, with or without `--prebuilt`.
+
+The example app has a form at `/p/forms/:token` (`example/app/p/forms/[token].tsx`), the frame function in `example/packages/notes/server/index.ts`, the route `POST /api/notes/embeds` that stores the origins of a token, and the host script `example/public/forms-embed.js`. See also `client/README.md`, "Pages in a frame of another site".
 
 ## Build a native bundle
 
@@ -910,6 +1063,8 @@ Not read: a package's own `react-native.config.js` (it is JavaScript, and the bu
 
 A bare import is looked up in the `node_modules` directories from the importing file up, and then in the app's own `node_modules`, as Metro's `nodeModulesPaths` of a workspace. The second place changes only an import that the first does not find: that of a package that the app links from a directory out of the app (pnpm's `link:`), for example `react-native` in `@ferrobase/client/updates`.
 
+The `exports` conditions of a native build are Metro's: `react-native`, `default`, and `import` for an `import`, an `export … from` or an `import()`, or `require` for a `require()`. There is no `ios` or `android` condition (as Expo). When no key of a package's `exports` matches, the build fails with `unresolved_import`. Metro gives a warning and uses the main fields instead; Ferrobase does not do this yet. The web conditions are different: they have no `react-native`.
+
 One absorbs `react-native-safe-area-context`: it has its own copy of the package. When the `dependencies` and the `devDependencies` of the app's `package.json` do not list `react-native-safe-area-context`, the build resolves an import of that name to One's copy, as One does. The native build uses `one/dist/esm/safe-area-context/index.native.js`, and the web build uses `one/dist/esm/safe-area-context/index.mjs`. This applies to every importer, but only to the exact name: an import of a subpath of the package is not changed. `peerDependencies` does not count. An app that lists the package keeps its own copy, and it must autolink the native code of that copy. When `one` does not resolve from the app, or One has no such copy, the build does not change the import.
 
 With uniwind, `build-native` makes the CSS entry into uniwind's native style module. The module is byte-equal to the module of uniwind 1.14.0's Metro transformer, for iOS and for Android (`crates/ferrobase-build/tests/uniwind_native.rs`). `react-native` imports resolve to uniwind's components, as uniwind's Metro resolver does.
@@ -925,7 +1080,7 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 { "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] }, "reactCompiler": false, "iosBundleId": "org.example.fixture", "seed": { "clock": "today" } } }
 ```
 
-The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
+The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `optionalPackages` (see "The shell: `ferrobase.optionalPackages`"), `packageRoutes` (see "The mount"), `clientOnly` (see "The shell: `ferrobase.clientOnly`"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
 
 `reactCompiler` turns React Compiler on (`true`, the default) or off (`false`) for `build`, `build-native` and `serve`. Another value is the error `react_compiler_config`. See "React Compiler".
 
@@ -1190,6 +1345,18 @@ The server applies pending migrations at the next start. It refuses to start whe
 A `search` of a collection (see "Search") is part of the schema. The generator writes its objects: the system column `_doc`, the index and three triggers. A first `search`, a removed one, or a change of its fields, analyzer or prefix index rebuilds the table and the index, and keeps each `_doc`. The index is filled from the rows in the migration, and a fill reads every row of the table, so the generator prints one line for each fill, for example `note: the up step of packages/notes/migrations/0005_search.sql fills the search index of notes_notes: it reads every row of the table`. With `--json`, `fills` names the tables that the up step fills and `downFills` the tables that the down step fills.
 
 SQL in a migration (and any SQL of an app) writes a text value in single quotes: `'draft'`. Ferrobase turns SQLite's double-quoted text off on each connection, so `"draft"` is always a name. A name that does not exist is then an error (`no such column: "draft"`), not a text value. In SQLite's default, a migration that rebuilds a table and copies a column that the table lacks copies the column's name as text into each row, with no error. A migration that wrote a text value in double quotes must use single quotes.
+
+### Indexes
+
+A collection declares its indexes in `schema.ts`, for example `indexes: [{ fields: ['owner', 'at'] }, { fields: ['slug'], unique: true }]`. The schema check refuses an index when:
+
+- it has no field, or another index of the collection has the same fields;
+- a field does not exist, is a `json` field, or occurs more than once;
+- it is unique and holds a field with a read rule;
+- it names `id` first or in a unique index. In a plain index, `id` is allowed only right after `_seq`, or as the last field of an index with no `_seq` before it;
+- it names `_seq` first, names `_seq` in a unique index, or names `_seq` more than once.
+
+`_seq` is the sequence number of the commit. A plain index can end with `id` or with `_seq`: then the rows with equal values of the other fields read in that order. Fields can come after `_seq`. They are covering fields: they are never keys of the order, but a read takes their values from the index and does not read the row. `id` can come right after `_seq` (the full order), with covering fields after it. For example, the core collection `audit` has `(collection, at, _seq, id, op)`.
 
 ### Decisions
 
@@ -1528,6 +1695,8 @@ export default defineManifest({
 - `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `ferrobase`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
 - `version` is SemVer 2.0 with no build metadata. A range has the syntax of npm. A range that accepts each version is written `*` and nothing else: `>=0` and `>=0.0.0` are refused.
 - A relation or an `exists` rule can name a collection of a package that is a required peer, as `crm/contacts`. An optional peer is refused there.
+- `routeMemoryMb` (optional) is the memory limit, in MiB, of the runtime of each call of the routes and the `rpc.define` functions of the package (a function reads with `ctx.db.read` as a route does). It must be a whole number of at least 1 (else `manifest_field`). With no value, these calls have the memory of a call on a shared thread (16 MiB, `--shared-call-memory-mb`). A value below that memory is raised to it, so these calls never have less memory than another call. Jobs, `after` hooks, registry functions, listeners and function rules of channels keep the memory of a call. A raised call takes more places of its shared thread: `ceil(routeMemoryMb / call memory)` places, so 48 MiB takes 3 places of 16 MiB. The memory of the calls of a thread together never passes `--shared-thread-memory-mb`. Places go in arrival order: while a raised call waits for its places, the route and function calls that come after it wait behind it, and the calls that came before it do not. When the raised call gets its places, or its wait ends (`routes.waitMs`), the later calls go on. A raised call also has a larger `read.all` (see "Read SQL as a user"). The operator sets the maximum with `--call-memory-max-mb`. The default is 256 MiB, clamped to the memory of the whole places of a thread, `floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb` (96 MiB for a thread of 100 MiB and calls of 16 MiB). A package operation that asks for more is refused with `route_memory_above_maximum`. At the start, a stored package that asks for more gets the maximum, and the log has one `error` line, `route_memory_cut`.
+- `csp` adds to the Content Security Policy of the app HTML. `csp.connectSrc` is a list of at most 16 origins that join `connect-src`, after the sources of `http.csp`, in the order of the packages: `csp: { connectSrc: ['https://api.example.com', 'wss://push.example.com:8443'] }`. Each origin is `https`, `wss`, `http` or `ws`, a host and an optional port, with no path, no `*` and no user. Use `https` and `wss` in production. A bad entry, a duplicate or a 17th entry is the error `manifest_csp`. The server checks each origin again when it makes the policy: an entry that is not valid, or an entry past 16, is not in `connect-src`, and the server logs a warn line (`package_connect_src_dropped`, `package_connect_src_excess`).
 - Each error of a manifest has a code that starts with `manifest_` (for example `manifest_range`, `manifest_path`, `manifest_import`, `manifest_eval` and `manifest_bundle_failed`) and names the package, the file and the field.
 
 The migrations of the packages run in dependency order: a package runs after each peer that is installed, and packages with no order between them run in name order. A migration of a package must follow these rules:
@@ -1896,7 +2065,7 @@ export default defineSeed(async (ctx) => {
 
 In a seed call `fetch`, the timers, `mail.send` and `push.send` throw `unavailable_here`. A hook that a seed sets off, and a job, are normal calls with each primitive. A job that fetches is not the same at each run. Await each `ctx.put`: puts run one at a time.
 
-`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
+`ctx.users.create({ email, role, password, name?, username?, superuser?, id?, demo? })` makes an account. With `demo: true` the user gets the demo marker of the package of the seed (see "Sessions from a package route"), and `password` may be absent: such a user has no password and signs in only through the route of the package. A demo user cannot be a superuser, a manager or a user of `auth.firstRole` (`invalid_target`). A rerun without `demo` clears the marker of this package. A rerun with `demo: true` and no `password` does not remove a password: a password that an earlier run set stays. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It and the clean-up run the offboard of the packages in Keep mode before the purge (see "User delete and offboard"); a refusal of a package fails the seed step, and the user stays. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
 
 ### Environments
 
@@ -1908,7 +2077,7 @@ Core has no seed. The packages that have a seed run in dependency order: a packa
 
 ### The clock and the ids
 
-In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at 12:00:00.000 UTC of the UTC day of the run, so a seed can write dates relative to today. With a day, `seed.clock = 2026-03-15` (`YYYY-MM-DD`, from 1970-01-01 to 9999-12-31), the clock starts at 12:00:00.000 UTC of that day on each run, so a test of dates relative to "today" gets the same dates on each day. At UTC noon the local date is that day from UTC−11 to UTC+11. Another value stops the start with `invalid_config`, and the text names `seed.clock` and where it was set. The start of the clock is in the snapshot key, so each day gets a snapshot of its own. The ready line of `ferrobase test-server` of an app with a seed has `"seed": {"day": "2026-03-15", "startMs": 1773576000000, "utcOffsetMinutes": 0}`: the UTC day and the start of the seed clock (`2026-01-01` and its midnight for `fixed`), and the setting `seed.utcOffsetMinutes` (see "Seed dates"); `startServer` gives it as `server.seed`. Each start that seeds reads `seed.clock` the same way: `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`. When two inputs give it, the first of this list wins: `--set seed.clock=...` (`ferrobase dev` only), the process env `FERROBASE_SEED_CLOCK`, the `.env` file (`<data>/.env`, or `--env-file` of `dev`), the configuration file `[seed] clock` (`<data>/ferrobase.toml`; `ferrobase seed` only, as `dev` and `test-server` read no configuration file), then `ferrobase.seed.clock` in the app's `package.json`. `test-server` has a new data directory, so it reads the env and `package.json` only. A script of the app can give the local date of the developer, as `FERROBASE_SEED_CLOCK=$(date +%F)`: in the American evening, `today` is already the next UTC day. The time part of an id does not follow the clock: ids stay the same on each day.
+In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at 12:00:00.000 UTC of the UTC day of the run, so a seed can write dates relative to today. With a day, `seed.clock = 2026-03-15` (`YYYY-MM-DD`, from 1970-01-01 to 9999-12-31), the clock starts at 12:00:00.000 UTC of that day on each run, so a test of dates relative to "today" gets the same dates on each day. At UTC noon the local date is that day from UTC−11 to UTC+11. Another value stops the start with `invalid_config`, and the text names `seed.clock` and where it was set. The start of the clock is in the snapshot key, so each day gets a snapshot of its own. The ready line of `ferrobase test-server` of an app with a seed has `"seed": {"day": "2026-03-15", "startMs": 1773576000000, "utcOffsetMinutes": 0, "env": "test", "key": "<key>"}`: the UTC day and the start of the seed clock (`2026-01-01` and its midnight for `fixed`), the setting `seed.utcOffsetMinutes` (see "Seed dates"), the environment and the snapshot key; `startServer` gives it as `server.seed`, and `/_test/reset` answers the same `seed`. Each start that seeds reads `seed.clock` the same way: `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`. When two inputs give it, the first of this list wins: `--set seed.clock=...` (`ferrobase dev` and `ferrobase test-server`), the process env `FERROBASE_SEED_CLOCK`, the `.env` file (`<data>/.env`, or `--env-file` of `dev`), the configuration file `[seed] clock` (`<data>/ferrobase.toml`; `ferrobase seed` only, as `dev` and `test-server` read no configuration file), then `ferrobase.seed.clock` in the app's `package.json`. `test-server` has a new data directory, so it reads `--set`, the env and `package.json` only. A script of the app can give the local date of the developer, as `FERROBASE_SEED_CLOCK=$(date +%F)`: in the American evening, `today` is already the next UTC day. The time part of an id does not follow the clock: ids stay the same on each day.
 
 When a server holds the data directory, `ferrobase seed` sends the run to that server (`seed.run`, see "Commands"). The run then uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not those of the env of the command. With `seed.clock = today`, the day is the UTC day of the run. To seed with another clock or offset, stop the server, or restart it with the new settings.
 
@@ -1919,7 +2088,7 @@ When a server holds the data directory, `ferrobase seed` sends the run to that s
 Write most dates of a seed relative to one anchor day, so the data stays fresh: a task that is due tomorrow is due tomorrow on each day that you seed. A fixed date is also permitted.
 
 - **The anchor day** is the UTC day of the start of the seed clock: the day of `seed.clock = today` or `seed.clock = YYYY-MM-DD`, and `2026-01-01` for `fixed`. It is the same for each package of a run. It does not move when `Date` moves.
-- **Midnight** of the anchor day is UTC midnight minus `seed.utcOffsetMinutes`. The setting is a whole number of minutes from -840 to 840; the default is 0 (UTC). For UTC+1 set `60`, for UTC−5 set `-300`. It has the inputs of `seed.clock`, in the same order: `--set seed.utcOffsetMinutes=...` (`ferrobase dev` only), the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, the `.env` file, `[seed] utcOffsetMinutes` in `<data>/ferrobase.toml` (`ferrobase seed` only), then `ferrobase.seed.utcOffsetMinutes` in `package.json` (a number or a string). Another value stops the start with `invalid_config`, and the text names the key and where it was set. The offset is in the snapshot key.
+- **Midnight** of the anchor day is UTC midnight minus `seed.utcOffsetMinutes`. The setting is a whole number of minutes from -840 to 840; the default is 0 (UTC). For UTC+1 set `60`, for UTC−5 set `-300`. It has the inputs of `seed.clock`, in the same order: `--set seed.utcOffsetMinutes=...` (`ferrobase dev` and `ferrobase test-server`), the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, the `.env` file, `[seed] utcOffsetMinutes` in `<data>/ferrobase.toml` (`ferrobase seed` only), then `ferrobase.seed.utcOffsetMinutes` in `package.json` (a number or a string). Another value stops the start with `invalid_config`, and the text names the key and where it was set. The offset is in the snapshot key.
 - **A moment** is an interval from midnight: a sign, then `<n>d`, `<n>h`, `<n>m` in this order, each at most once, at least one of them, with at most 6 digits each. For example `-1d`, `+10m`, `+1d10m`, `+2h30m`. A day is 24 hours. Hours above 23 and minutes above 59 are permitted. The text has at most 32 characters and no space. `ctx.clock.at(interval)` gives the ms since the epoch, which is the value of a `date` field. The value is always a whole minute.
 - **A day** (`YYYY-MM-DD`, for a `text` field) comes from `ctx.clock.dayAt(spec)`. `spec` has one of three forms:
   - `{ days }`: the anchor day plus `days`.
@@ -1994,7 +2163,7 @@ A database is empty when one of these is true:
 
 A restore replaces the `files/` directory and the `secret.key` of the data directory with those of the snapshot. When the database is empty and the environment or the `.env` file gives the master key (`FERROBASE_SECRET_KEY`), `ferrobase dev --seed` and `ferrobase test-server` refuse to start (`seed_key_from_env`). The reason: the snapshot holds secrets that its own key wraps, and a start with another key cannot open them. Remove the variable for a start that seeds.
 
-The key is the SHA-256 of: the executable, the environment, the start of the clock, `seed.utcOffsetMinutes`, the migrations, the schemas, the name, kind and version of each package, the server bundle, and each file of each `seed-assets/`. A change of one of these makes a new snapshot. A change of a file that no seed reads does not. Of the settings, only `seed.clock` (as the start of the clock) and `seed.utcOffsetMinutes` are in the key. Other settings, secrets and the env of the process are not in the key: a seed that reads one of them can get an old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
+The key is the SHA-256 of: the executable, the environment, the start of the clock, `seed.utcOffsetMinutes`, the migrations, the schemas, the name, kind and version of each package, the server bundle, each file of each `seed-assets/`, and the package settings that the seed gets (`pkg.<package>.<key>`, such as the env `FERROBASE_PKG_<PACKAGE>_<KEY>`). A change of one of these makes a new snapshot. A change of a file that no seed reads does not. The package secrets, the auth settings (such as `auth.urls.*`), the other settings and the other env values are not in the key, so no value of a secret is in a cache path: a seed that reads a changed secret or auth setting reuses the old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
 
 ### Commands
 
@@ -2046,6 +2215,31 @@ export default defineSeed(async (ctx) => {
 A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000 rows match: it does not give a part of them. Set a `limit` (1 to 10,000) and read in pages, as the example above does. To port a seed that uses dates, set `seed.clock` to `today` (or to a day `YYYY-MM-DD` for the same dates on each run) and write them with `ctx.clock.at` and `ctx.clock.dayAt` (see "Seed dates"). To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
 
 The example app has a seed in `example/packages/notes/seed.ts`: the user `ann@example.test` and three notes, and ten more in the environment `dev`.
+
+## Web e2e: `ferrobase test e2e`
+
+```sh
+ferrobase test e2e --app . -- -c playwright.config.ts
+```
+
+The command builds the web app one time, then runs `<app>/node_modules/.bin/playwright test` with the arguments after `--`. Node and Playwright are tools of the app project: install `@playwright/test` (or `flashwright-test`) there. Without `node_modules/.bin/playwright` the command exits with code 2 and says so. `--app` is `.` when you leave it out. Playwright runs in the current directory, with the stdin, stdout and stderr of the command, and with these values in its env:
+
+- `FERROBASE_BIN`: the path of the `ferrobase` binary that runs the command.
+- `FERROBASE_APP`: the app directory.
+- `FERROBASE_PREBUILT`: the build.
+- `FERROBASE_PREBUILT_APP`: the realpath of `--app`, the app of the build.
+
+The command starts no server. The fixture of `@ferrobase/playwright` (see `playwright/README.md`) starts one `test-server` for each worker, with `--prebuilt` on that build. A fixture option `app` or `binary` wins over the env values. The build is always of `--app`. A fixture option `app` that names another app (another realpath than `FERROBASE_PREBUILT_APP`) makes the start of its server fail with an error: the fixture never serves the build of another app. The build is in a private temporary directory (mode 0700). The command removes it when Playwright has ended, also after a signal.
+
+The signals:
+
+- SIGTERM: the command sends SIGTERM to Playwright and waits for its end.
+- SIGINT: the command sends nothing and waits for Playwright. A Ctrl-C of a terminal goes to the whole process group, so Playwright gets it from the terminal and stops its run with its teardown. A second Ctrl-C stops Playwright at once, with no teardown. A SIGINT to the pid of `ferrobase` alone does not stop Playwright: send it to the process group (`kill -INT -<pgid>`), or send SIGTERM.
+- A signal during the build, or after the build and before Playwright starts, stops the run. No Playwright runs, and the exit code is 128 + the signal number.
+
+The exit code is the code of Playwright. When a signal ended Playwright, it is 128 + the signal number (143 for SIGTERM), as a shell gives it. A failed build exits with 1 and prints the errors as `ferrobase build` does.
+
+Playwright gets the environment of the caller of `ferrobase`, with its `TZ`. The engine of `ferrobase` runs on UTC: when `TZ` has another value, the binary starts itself again with `TZ=UTC`, and keeps the first value in the private variable `FERROBASE_CALLER_TZ`. The command gives Playwright that first value, or no `TZ` when the caller had none, and does not pass `FERROBASE_CALLER_TZ` on. So Playwright and its browsers run in the zone that they have under `playwright test` alone, and the test servers that they start run on UTC.
 
 ## Rust packages
 
@@ -2183,11 +2377,11 @@ fn functions(&self) -> Vec<RustFunction> {
 - **The same rules as JS.** These rules are the same for the two kinds of package:
   - the name rules: `rpc_name_taken`, `rpc_name_package`, and a bad name that stops the start
   - the `read` scope rule
-  - `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms` and `--call-limit-ms`
+  - `rpc.maxInFlight`, `--route-calls`, `--route-wait-ms` and `--call-wall-limit-ms` (a JS function also has the CPU limit `--call-limit-ms`)
   - the `seq` rule and the whitelist of error codes.
 
   A function of an inactive package is `unknown_function`.
-- **The call limit.** A Rust function runs as a tokio task under `--call-limit-ms`. At the limit the server drops the future at its next `.await`. The writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
+- **The call limit.** A Rust function runs as a tokio task. It has no CPU meter, so it runs under the wall backstop of the call limit, `--call-wall-limit-ms` (30 s by default), not under the CPU limit `--call-limit-ms`. At the limit the server drops the future at its next `.await`. The writes that committed stay, and the answer is `timeout` with their `seq`. A handler that blocks a thread without an `.await` is not stopped. Do blocking work in `tokio::task::spawn_blocking`. `AdminDb::write` and `AdminDb::read` already do.
 - **The types.** The TypeScript text is not checked against the Rust types: check both by hand. `ferrobase types` writes the functions of a required Rust peer into the `ferrobase-rpc.ts` of the packages that name it as a peer.
 
 **Channels.** A Rust package defines channels, as a JS package does with `channels.define` (see "Channels" in "Sync protocol"). The package returns them from `RustPackage::channels`. The default is no channel. A `RustChannel` has a short `name` (the full name is `<package>.<name>`), a `subscribe` rule, an optional `publish` rule (`None`: no client can publish), and optional `max_bytes` (1 to 65,536) and `publish_per_second` (1 to 50). `None` for a bound takes the setting.
@@ -2205,7 +2399,7 @@ fn channels(&self) -> Vec<RustChannel> {
 ```
 
 - **`RustChannelRule`** is `SignedIn`, `Row { collection, can }` (`RowCan::Read` or `RowCan::Update`) or `Function(handler)`. Each has the meaning and the checks of the JS rule. A row rule is checked again after commits, as in JS.
-- **A function rule** gets a `RustRuleCall`: `user()`, `key()`, `db()` (a `CallerDb` that acts for the user, as `RustCall::db()`) and `setting(key)`. It gets no `PackageContext` and no handle with full authority, as a JS rule has no `admin`. It runs as a tokio task under `--call-limit-ms`. `Ok(true)` passes. `Ok(false)`, an `Err`, a panic and a run past the limit refuse, with a log line. A rule whose `db()` check finds the user gone refuses. Do blocking work in `tokio::task::spawn_blocking`.
+- **A function rule** gets a `RustRuleCall`: `user()`, `key()`, `db()` (a `CallerDb` that acts for the user, as `RustCall::db()`) and `setting(key)`. It gets no `PackageContext` and no handle with full authority, as a JS rule has no `admin`. It runs as a tokio task under the wall backstop `--call-wall-limit-ms`, as a Rust function does. `Ok(true)` passes. `Ok(false)`, an `Err`, a panic and a run past the limit refuse, with a log line. A rule whose `db()` check finds the user gone refuses. Do blocking work in `tokio::task::spawn_blocking`.
 - **The start checks** are those of `channels.define`: `channel_name_taken`, `channel_name_package`, and `registration` for a bad name, a bad bound or a row collection that does not exist. A row collection of a package that is not a peer is `collection_not_a_peer`. A failed check stops the start of the package. A channel of an inactive package is `unknown_channel`.
 - **Publish.** `PackageContext::channels()` gives a `PackageChannels` handle (`None` when the binary gave no hub). `publish(channel, key, data)` takes the full name of a channel of the package and sends the message at once, with `from: null`. Its errors are those of `channels.publish` of JS: `unknown_channel`, `channel_name_package` (a channel of another package, whether it exists or not), `invalid_channel_key` and `message_too_large`. A Rust package has no transaction open across an `.await`, so it does not hold a message for a commit. To publish about a write, call `publish` after `PackageDb::write` returns: the write has committed then, and a subscriber gets the `commit` frame of the write before the message.
 
@@ -2222,6 +2416,13 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 **What a package can address.** A package addresses the core collections, its own, the collections of its required peers and the collections of its installed optional peers. It also addresses a collection that a peer package gave in a data registry that the declaration of the package has. The registry value holds the address as a text, at a depth of 32 or less, and the package that gave the value owns the collection. Any other collection is `collection_not_addressable`. The raw SQL handle does not get the registry rule.
 
 **Files.** `files()` gives `put`, `get`, `open`, `duplicate` and `duplicate_for`. `put` takes a `limit` and uses the smaller of it and `files.maxUploadMb`. A put to a full disk or quota (`StorageFull` or `QuotaExceeded`) is `no_space` (507). It leaves no temp file and no row. An S3 store never gives `no_space`. `duplicate` makes a new unattached file row of the same blob, with the owner of the source. `duplicate_for(record, owner)` does the same, but the new row is `owner`'s: a write as a user attaches only a file of that user, so a copy that a user makes needs it. Each reads the source row and makes the new row in one step, so a row names the blob at all times and a sweep cannot delete it. When the source row is gone, the result is `not_found` and no row is made.
+
+**Offboard.** A Rust package can hand over or clean up the rows of a deleted user (see "Auth", "User delete and offboard"). It implements `RustPackage::offboard_before` (before the core reassign) and `RustPackage::offboard` (after it). Each gets an `OffboardContext` and returns `Result<OffboardCounts, OffboardError>`; the default of each does nothing. The steps run in the delete transaction, in package-name order, with the JS hooks of the same phase. Only an active, started package has a step, so a seed delete runs no Rust step.
+
+- `OffboardContext` gives `user()`, `to()` (`None` in Keep mode), `actor()`, `options()`, `dry_run()`, `self_delete()`, `read(work)` (bound SQL under the layer of the package) and `write(ops)` (validated ops, only on collections that the package can address).
+- Use only the context for data. Each other handle (`PackageData`, `PackageDb`, `Database`, `PackageContext::system`) sends a command to the writer, which runs the step, so the call waits for itself and the writer stops forever.
+- Cause no effect outside the transaction (a mail, a request, a file): a dry run and a failed delete roll it back.
+- `OffboardError::Refused { code, message }` refuses the delete (`offboard_refused`). `OffboardError::Failed` and each refused read or write fail it (`offboard_failed`; the cause goes to the log only). Core checks the counts as for a JS hook (at most 32 keys). A Rust step has no time limit: it is trusted code.
 
 **Changes.** `changes()` gives the handle for sync tokens.
 
@@ -2285,7 +2486,7 @@ A data directory made before this version has a `_jobs` table with no package: d
 
 ## DAV
 
-The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. In this version `dav` serves files only. CalDAV and CardDAV come in later versions.
+The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way. In this version `dav` serves files (`dav.files`) and calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below). CardDAV and scheduling come in later versions.
 
 **Install.** A JS package that gives an entry to a `dav.*` registry names `dav` in `peerVersions`. The server then installs `dav` at start (see "Rust packages"). `dav` has no required key, so it is active when it is installed. With no entry, each home is empty. The example package `drive` (`example/packages/drive`) is the model:
 
@@ -2300,7 +2501,11 @@ peerVersions: { ferrobase: '>=0.0.1 <1', dav: '>=0.0.1 <1' },
 |---|---|
 | `/.well-known/caldav`, `/.well-known/carddav` | 301 to `/dav/`, with no sign-in |
 | `/dav/` | The context root. PROPFIND gives `current-user-principal` |
+| `/dav/principals/` | The principal collection. `Depth: 1` lists the principal of the signed-in user only |
 | `/dav/principals/<user id>/` | The principal of the user |
+| `/dav/cal/<user id>/` | The calendar home: each calendar that the user owns or is a member of, and `inbox/` and `outbox/` (empty in this version) |
+| `/dav/cal/<user id>/<entry>/<calendar>/` | One calendar. `<calendar>` is the row id, or the segment that the client gave at MKCALENDAR |
+| `/dav/cal/<user id>/<entry>/<calendar>/<name>` | One event or task. A row that the web app made has the name `<row id>.ics` |
 | `/dav/files/<user id>/` | The file home: one folder for each `dav.files` entry |
 | `/dav/files/<user id>/<entry>/<name>/<name>/…` | A folder or a file, by names |
 
@@ -2343,18 +2548,20 @@ registries.provide('dav.files', {
 - **The staging mark.** A COPY of a folder writes its rows with `deletedAt` = 1 ms after the epoch. It clears the mark when the copy is complete. An app must not show such a row in its trash. It must not let a user set or clear the mark. The `drive` example does this.
 - **Two rows of one name.** The web app can make two rows of one name in one folder. DAV shows the second and later rows (in id order) as `<stem> (<last 6 characters of the id>).<ext>`. A PUT, MKCOL, COPY or MOVE to such a name is 409 `dav_name_shown`.
 
-**Aliases.** An entry can have at most 4 aliases. An alias is `/` and one segment of 2 to 32 characters of `a-z`, `0-9` and `-`. It is another root of the whole DAV tree: `/drive/files/<user id>/…` is `/dav/files/<user id>/…`, and each href of the answer uses the root that the client used. An alias is a shared path (see "Shared paths"), so it is also the mount of the web routes of the package. A request goes to `dav` when its method is not `GET` or `HEAD`, or when it has `Authorization: Basic`. Each other request (a browser that opens the page) goes to the web shell. An alias cannot be `/dav`, a core path, a declared path or another claim (`path_claim_refused`).
+**Aliases.** An entry can have at most 4 aliases. An alias is `/` and one segment of 2 to 32 characters of `a-z`, `0-9` and `-`. It is another root of the whole DAV tree: `/drive/files/<user id>/…` is `/dav/files/<user id>/…`, and each href of the answer uses the root that the client used. An alias is a shared path (see "Shared paths"). A request goes to `dav` when its method is not `GET` or `HEAD`, or when it has `Authorization: Basic`. Each other request (a browser that opens the page) goes to the web shell. With no `ferrobase.packageRoutes.dir`, the alias `/drive` is also the mount of the web routes of the package `drive`. With a `dir`, the web routes of the package are below that directory (for example `/a/drive`), not at the alias. A browser that opens `/drive/…` then gets the shell's own page for that path, or none. DAV clients keep the alias. Make the links of a package to its own pages with `mount` or `publicMount` of `ferrobase:packages`, not with the alias. An alias cannot be `/dav`, a core path, a declared path or another claim (`path_claim_refused`).
 
 **The hooks `dav.hooks`.** A package can give one function entry, which `dav` calls before a write of an entry of that package. The call has a limit of 5 s.
 
 | `event` | When | Result |
 |---|---|---|
-| `beforeWrite` | Before a PUT, MKCOL, MOVE, COPY, or a PROPPATCH of `displayname` | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
+| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped calendar property | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
 | `beforeDelete` | Before a DELETE | `{ ok: true }` or a refusal |
+| `read` | Before `dav` answers a calendar text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
 
 - The input has `event`, `kind`, `entry`, `user` and `resource` (the parent id for a new row, else the row id). `kind` is the registry of the entry with no `dav.`: `calendars`, `addressbooks` or `files`.
-- For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes).
-- A `set` key must be a column of the collection that the entry does not map. A refusal has the status 403, 409 or 507 and gives that status, with the code `dav_hook_refused` and the reason in the body.
+- For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes, no raw text). For an event or a task, `index` holds the index values of the text.
+- A `set` key must be a column of the collection that the write changes, and the entry must not map it. A write of an event or a file row changes the object collection. A write of a calendar (MKCALENDAR, or a PROPPATCH of a mapped calendar property) changes the parent collection: then `index` is empty, and each `set` key must be an unmapped column of the parent collection. So a hook that adds a column of the events to each `beforeWrite` gives 500 at MKCALENDAR. A refusal has the status 403, 409 or 507 and gives that status, with the code `dav_hook_refused` and the reason in the body.
+- For `read` the input also has `row` (the row as the user reads it) and `index` (its index values). An `index` key of the result must be an index key of the entry kind, and its value must have the type of that key. Else the call is `dav_hook_failed`, and GET gives no text.
 - A hook that throws, times out or gives a wrong result: 500 with an `F:error-id` in the body, and an `error` line `dav_hook_failed` with the same id, the package and the event. Nothing is written.
 - The hook runs before the write, not in its transaction. The write checks the row version, so a change between the hook and the write gives 412 to a client that sent `If-Match`.
 
@@ -2370,7 +2577,7 @@ registries.provide('dav.hooks', async (input) => {
 })
 ```
 
-**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry.
+**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry and on each calendar. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
 
 - A PROPFIND with `Depth: infinity`, or with no `Depth` header, is 403 `DAV:propfind-finite-depth`.
 - The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
@@ -2380,18 +2587,116 @@ registries.provide('dav.hooks', async (input) => {
 - The `getctag` of a folder is `<database id>-<seq>`: the largest of the newest number of its rows and departures, the number of the folder row, and the horizon. A rise of the horizon thus changes the ctag, and the client syncs.
 - A MOVE or COPY to another entry is 502 `dav_cross_entry`, and to another host 502 `dav_cross_host`.
 
+**CalDAV.** The paragraphs from here to "Settings" are about calendars.
+
+**The entry `dav.calendars`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `calendar` (`example/packages/calendar`) is the model:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.calendars', {
+    name: 'calendar',
+    aliases: ['/calendar'],
+    schedulingDefault: true,
+    parent: {
+        collection: 'calendar/calendars',
+        owner: 'owner',
+        members: { collection: 'calendar/members', parent: 'calendar', user: 'user', color: 'color' },
+        name: 'name', description: 'description', color: 'color', timezone: 'timezone', order: 'sort',
+        deletedAt: 'deleted_at',
+    },
+    objects: {
+        collection: 'calendar/events',
+        parent: 'calendar',
+        raw: 'ics',
+        mark: 'ics_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at',
+        modified: 'updated',
+        index: {
+            uid: 'ical_uid', component: 'kind', summary: 'title', description: 'description', location: 'location',
+            start: 'start', end: 'ends', allDay: 'all_day', tz: 'timezone', rrule: 'recurrence',
+            recurrenceEnd: 'recurrence_end', status: 'status', due: 'due', transp: 'busy_status',
+            organizer: 'organizer_email',
+        },
+    },
+    components: ['VEVENT', 'VTODO'],
+})
+```
+
+- `parent` is the collection of the calendars. `parent.owner` is a relation to `users`. A row of `parent.members` puts the calendar in the home of its user; `members.user` is the first field of an index. `members.color` is the member's own color.
+- `objects` is the collection of the events and the tasks. `objects.parent` is the relation to the calendar and the first field of an index. `raw` (the `.ics` text), `mark` (the index mark) and `href` (the name that the client chose) are text fields. `objects.modified` is an optional date field: it gives the `DTSTAMP` of a text that `dav` builds.
+- `index` names the columns that `dav` fills from each text. `uid`, `component`, `start`, `end`, `allDay` and `recurrenceEnd` are required. `start`, `end`, `due` and `recurrenceEnd` are date fields, `allDay` is `bool`, `component` is `text` or an `enum` with `VEVENT` and `VTODO`. Each other key is `text`. A column cannot be named `end` (the schema refuses SQL keywords): the example uses `ends`.
+- The schema check also asks for a unique index on (`objects.parent`, `href`) and an index on (`objects.parent`, `uid`). An entry that fails is left out with `dav_mapping_invalid`, as for `dav.files`.
+
+**Homes and calendars.**
+
+- The calendar home lists each calendar that the user owns or that a member row names for the user, when the user can read the row and it is not soft-deleted. `schedule-default-calendar-URL` is the first owned calendar of an entry with `schedulingDefault`, else the first owned calendar.
+- A calendar is read-only for a user when the create rule refuses a probe row (a new object in that calendar with the mapped required columns only). Its `current-user-privilege-set` is then `read`, and a PUT or a DELETE is 403 `DAV:need-privileges`. A rule that reads an unmapped column sees its default value in the probe.
+- The properties of a calendar: `displayname`, `calendar-description`, `calendar-color` (the member's color for a member, when the members map has `color`), `calendar-order`, `calendar-timezone`, `supported-calendar-component-set`, `supported-calendar-data`, `max-resource-size`, `max-instances`, `min-date-time` (1900), `max-date-time` (2100), `schedule-calendar-transp`, `getctag` and `sync-token`.
+- A PROPPATCH of `displayname`, `calendar-description`, `calendar-color`, `calendar-order` or `calendar-timezone` writes the calendar row as the user. A member who is not the owner and sets `calendar-color` writes the member row, not the calendar row. Each other property is a dead property.
+- **MKCALENDAR** at `/dav/cal/<user id>/<entry>/<segment>/` makes a calendar row as the user, with `owner` = the user and the mapped properties of the body. The entry is the first `dav.calendars` entry whose parent collection the user may create in. Another entry name in the path is 403 `dav_mkcalendar_entry`. The row gets a new ULID. The segment of the client becomes a private property of the user, so the calendar is also found at that path. The insert, the segment and the dead properties are one transaction, so two requests for one segment make one calendar. A second MKCALENDAR at a path that exists is 405. A MKCALENDAR is 403 `dav_calendar_limit` when the user owns 1000 live calendars or more; the count includes the calendars that the web app made. The rules of the app decide a web insert. An extended MKCOL (RFC 5689) with `resourcetype` `calendar` at a calendar path is a MKCALENDAR; a plain MKCOL there is 403.
+- A DELETE of a calendar deletes (or, with `parent.deletedAt`, marks) the calendar row and its dead properties, after the `beforeDelete` hook.
+- `LOCK` and `UNLOCK` work on calendars and on events. A LOCK of a name with no event is 409 `dav_lock_no_object` and makes no row: an empty event is not a valid text. A PUT with the lock token keeps the lock on its row.
+
+**Events and tasks.**
+
+- **PUT** reads at most `maxObjectBytes` + 1 bytes, checks the structure of the text, then parses it with the vendored `calcard`. It stores the bytes of the client unchanged in `raw`, the name in `href`, the index columns and the mark, as the user, with the row version that it read. The `ETag` is the first 32 hex characters of the SHA-256 of the text. `If-Match` and `If-None-Match: *` are checked against the ETag that GET gives for the row. A refused PUT writes nothing. The preconditions:
+
+| Precondition | Status | When |
+|---|---|---|
+| `supported-calendar-data` | 415 | The `Content-Type` is not `text/calendar` |
+| `valid-calendar-data` | 400 | The text does not parse; a cut text; a BEGIN with no END of its name; an RRULE that does not parse or validate; a TZID with no VTIMEZONE that names no IANA zone. The structure limits: 8 levels, 10,000 components, 100,000 properties, 10,000 RDATE and EXDATE values, no RRULE number above 65,535 |
+| `valid-calendar-object-resource` | 400 | Two UIDs, a METHOD property, or components of two kinds |
+| `supported-calendar-component` | 403 | A component that the entry does not serve, or VJOURNAL (`dav_unsupported_component`) |
+| `no-uid-conflict` | 409 | Another event of the calendar that the user can read has the UID. The body names its href. A row that the user cannot read does not conflict |
+| `max-resource-size` | 413 | A body above `maxObjectBytes` |
+| `min-date-time`, `max-date-time` | 403 | A DTSTART before 1900 or after 2100 |
+| `max-instances` | 403 | A COUNT above `maxSeriesInstances` |
+
+- A DELETE deletes the row, or, with `objects.deletedAt`, sets that time and clears `href`. A PUT, a COPY or a MOVE to the name of a soft-deleted row clears the `href` of that row. A COPY writes the same text into another calendar of the same entry (a COPY into the same calendar is 409 `no-uid-conflict`). A MOVE changes the calendar of the row, with its row version, and computes the index again in the zone of the new calendar. A COPY or a MOVE to another entry is 502 `dav_cross_entry`.
+- **The index.** `dav` fills the index columns at each DAV write. `start` and `end` are those of the first instance, in ms UTC. An all-day event goes from 00:00 UTC of its first day to 00:00 UTC of the day after its last day. A DATE-TIME event with no DTEND and no DURATION has `end` = `start`. A task (VTODO) has `start` = DTSTART, else DUE, else CREATED, else 0, and `end` = DUE, else DTSTART plus DURATION, else `start`. `rrule` is the RRULE of the master. `recurrenceEnd` is the end of the last instance, or null for a series with no end. When the walk of a series with COUNT stops at `maxSeriesInstances`, `recurrenceEnd` is null and the `warn` line `dav_series_walk_cut` names the entry and the row id. `tz` is the TZID of DTSTART. A text value is cut at 4,000 characters.
+- **The mark and a web edit.** The mark is the first 32 hex characters of the SHA-256 of the index values of the last DAV write. The web app writes the index columns, not the text. At each read, `dav` computes the mark of the current columns. When it is the stored mark, GET gives the stored bytes. When it is not (or when the mark is empty), `dav` merges: it sets in the stored text only the properties whose column changed (SUMMARY, DESCRIPTION, LOCATION, DTSTART, DTEND or DUE, the all-day form, RRULE, STATUS, TRANSP, ORGANIZER) and keeps each other line: alarms, attendees, `X-` properties, EXDATE and overrides. An `rrule` set to empty also removes RDATE, EXDATE and the overrides. A changed `rrule` keeps each override that is still an instance. Two RRULE texts with the same meaning are equal (`dav` compares their parsed form). The merged text is not stored; its ETag is its own hash, so a client that holds the old ETag gets 412 on its next PUT with `If-Match`.
+- **GET** gives the stored text, the merged text, or, for a row with an empty `raw` (the web app made it), a text that `dav` builds from the index after the `read` hook. A built text has a fixed form: `PRODID:-//Ferrobase//DAV 1//EN`, a fixed order of properties, `DTSTAMP` from `objects.modified` (else `start`), and a VTIMEZONE for a known `tz`. It never reads the clock, so its ETag stays the same. A read writes nothing. Each web value is escaped in a built or merged text, and an `rrule`, `tz`, `status`, `transp` or `organizer` that does not parse is left out. A stored text that no longer parses: GET gives its bytes. GET has `Content-Type: text/calendar; charset=utf-8`, `nosniff` and the CSP of a file GET.
+
+**Time zones.** A TZID resolves in this order: an IANA zone of the same name, the zone that `X-LIC-LOCATION` names, then a fingerprint of the VTIMEZONE. The fingerprint is the UTC offset of the VTIMEZONE at 00:00 UTC of the 1st and the 15th of each month of two years (48 samples), from its STANDARD and DAYLIGHT observances. Of the IANA zones with the same offsets, `dav` takes a zone that the TZID or `X-LIC-LOCATION` names, then a canonical zone (not a link), then the first in the list of `chrono-tz`. The cost of one text has limits: at most 32 VTIMEZONEs get a fingerprint, at most 200 observances each, and at most 100,000 onsets in all. A VTIMEZONE with no match, with a rule that is not FREQ=YEARLY, or past a limit, has the fixed offset of its first STANDARD observance, and the PUT writes one `warn` line `dav_tz_unmatched` with the TZIDs (each at most 64 characters, with no control characters). A floating time (no TZID, no `Z`) is indexed in the `timezone` of its calendar, else in UTC; the text keeps it floating. A local time in a DST overlap is the first of the two instants; a local time in a DST gap uses the offset before the gap.
+
+**`calendar-query`.**
+
+- The candidates are the live rows of the calendar that the index can match, read as the user. A query of VTODO, or with no `time-range` on the component, reads each live row of the calendar.
+- Each candidate is tested on the text that GET gives (so a web edit is seen) with the full filter of RFC 4791 9.7: `comp-filter`, `prop-filter`, `param-filter`, `is-not-defined`, `time-range` on components and on properties, and `text-match` with `negate-condition` and the collations `i;ascii-casemap` (the default), `i;unicode-casemap` and `i;octet`. The match type is "contains" only.
+- A filter has at most 100 elements and a `text-match` at most 1 KiB. Above it, and for an unknown element or match type: 403 `supported-filter`. An unknown collation is 403 `supported-collation`. A bad filter is 400 `valid-filter`. An unknown report is 403 `supported-report`.
+- `Depth: 1` queries the events of the calendar. `Depth: 0`, or no `Depth`, queries the calendar itself: an empty 207.
+- A series is expanded in the window with its RRULE, RDATE, EXDATE and RECURRENCE-ID overrides, in its zones. An override is matched by its RECURRENCE-ID only. An instance matches when it overlaps the window, by the table of RFC 4791 9.9. An event of zero length (no DTEND and no DURATION, `DURATION:PT0S`, or DTEND = DTSTART) matches when the window start <= DTSTART < the window end. A task follows the VTODO table of RFC 4791 9.9, also its COMPLETED and CREATED rows.
+- A `time-range` on a VALARM uses the trigger of each instance. An alarm more than 366 days from its instance does not match, and the query writes one `warn` line `dav_alarm_reach_capped`; the row stays a candidate.
+- `calendar-data` can select components and properties, and can ask for `expand` (one component for each instance, in UTC) or `limit-recurrence-set`. The `getetag` is still the ETag of the GET text. In XML, a CR of the text is written as `&#13;`, so the client's copy is the same bytes as GET.
+- The limits of one REPORT: at most `maxExpandInstances` instances in all, at most 10 x `maxSeriesInstances` walk steps in all, and at most `maxAnswerBytes` of answer body. Above one of them: 507 `DAV:number-of-matches-within-limits`. The walk of one series with no end stops at the window end. A stored text that does not parse, or whose times cannot be read, is left out with one `warn` line (`dav_text_unreadable`, `dav_text_unexpandable`) with the row id only.
+
+**`calendar-multiget`.** At most `maxMultigetHrefs` hrefs (above: 403 `DAV:number-of-matches-within-limits`). An href that is missing, soft-deleted, unreadable, or of another calendar than the request (also a readable one) is a `response` with 404 and no data. A row that the user can read is never 404: when its text does not parse, `calendar-data` is the GET text with the GET ETag, or, with `expand` or `limit-recurrence-set`, a separate propstat with 500 while the other properties are 200. The answer body is at most `maxAnswerBytes` (above: 507).
+
+**The byte bound of a page.** `dav` reads rows of events with the core read `PackageData::find_within`: at most 50 rows and 64 MiB of stored bytes for one page, measured before the copy. A row whose stored bytes alone are above 64 MiB is left out of each list, with one `warn` line `dav_row_too_large` (the entry and the row id); a GET of its path is 507 `dav_row_too_large`. Only the web app can write such a row: a DAV PUT stops at `maxObjectBytes`.
+
+**Sync and the ctag of a calendar.** `REPORT sync-collection` works on each calendar, with the token form of a folder. One answer has at most 1000 changes. A first sync of a calendar with more than `maxTreeItems` events is 507 `dav_sync_too_large`, with no token. The `getetag` and `calendar-data` of a changed event are those of its GET. An event that the user can no longer read, or that left the calendar, is a 404 with the name that the user got before. When the answer body passes `maxAnswerBytes`, the answer ends at the end of the last whole commit, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. When no whole commit fits, the commit is answered whole, and each event past the bound has only its href, its `getetag` and a 404 `calendar-data`; the token covers the whole commit, and the client gets the texts with `calendar-multiget`. So a sync never gets 507 for its size, and each answer makes progress. The `getctag` of a calendar is `<database id>-<seq>`: the largest of the newest number of its events and departures, the number of the calendar row, and the horizon.
+
+**The reports of a principal.** They work on `/dav/principals/` and on the principal of the signed-in user. Each principal has `principal-collection-set`.
+
+- `expand-property` (RFC 3253 3.8) gives the requested properties of the principal, and the inner properties of each href value, as the user resolves them. An href that the user cannot resolve is a `response` with 404. At most 2 levels and 100 hrefs; more is 507 `DAV:number-of-matches-within-limits`.
+- `principal-property-search` (RFC 3744 9.4) reads the `users` rows that the user can read, through the rules, at most `maxTreeItems` rows. The searchable properties are `displayname`, `CS:first-name` and `CS:last-name` (the name), and `C:calendar-user-address-set` and `CS:email-address-set` (the email). The match types are `contains` (the default), `equals`, `starts-with` and `ends-with`, with `i;unicode-casemap`. `CS:first-name` and `CS:last-name` match each word of the name. A property whose column a field read rule hides from the user is not searchable: under `allof` a search on it is 403 `dav_search_not_supported`, and under `anyof` that clause matches no row. An unknown property matches no row. A `match` is at most 1 KiB (above: 403 `dav_search_too_large`). At most 100 results; past them the answer ends with a `response` 507 for the request URI. The href of a found user stays 404 for PROPFIND.
+- `principal-search-property-set` (RFC 3744 9.5) lists the searchable properties that the user can read.
+
 **Settings.** Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`). A change applies at a restart.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `realm` | string | `"Ferrobase"` | The realm of the Basic challenge |
-| `maxObjectBytes` | int | `10485760` | The most bytes of one calendar object or contact (CalDAV, CardDAV) |
+| `maxObjectBytes` | int | `10485760` | The most bytes of one calendar object or contact (CalDAV, CardDAV). A larger value is lowered to `33554432` |
 | `maxXmlBytes` | int | `1048576` | The most bytes of an XML request body |
 | `maxXmlDepth` | int | `64` | The deepest element nesting of an XML request |
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query expands (CalDAV) |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series (CalDAV) |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget (CalDAV, CardDAV) |
-| `maxTreeItems` | int | `10000` | The most rows of one folder list and of one first sync, and the most folders above a row in a walk up the tree |
+| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, the `sync-collection` of a calendar, the reports of a principal). A query or a multiget above it is 507; a calendar sync ends at a whole commit, with a token |
+| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder or a calendar) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
 | `syncRetention` | duration | `"30d"` | How long the departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout. A longer or `Infinite` timeout gets this value |
 | `maxLocks` | int | `10000` | The most locks at one time |
@@ -2414,6 +2719,15 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 | `dav_cross_entry`, `dav_cross_host` | 502 | A COPY or MOVE to another entry or another host |
 | `dav_walk_row_failed` | `warn` line | A row below a deleted folder that a rule or a hook refused. The row stays as it was |
 | `dav_list_cut` | `warn` line | A folder list cut at `maxTreeItems` |
+| `dav_calendar_limit` | 403 | A MKCALENDAR of a user who owns 1000 calendars |
+| `dav_mkcalendar_entry` | 403 | A MKCALENDAR whose entry segment is not the first entry that the user may create in |
+| `dav_lock_no_object` | 409 | A LOCK of a name with no event |
+| `dav_row_too_large` | 507, `warn` line | An event row whose stored bytes alone are above 64 MiB (only the web app can write one) |
+| `dav_tz_unmatched` | `warn` line | A VTIMEZONE that no IANA zone matches: it has a fixed offset |
+| `dav_series_walk_cut` | `warn` line | The walk of a series stopped at `maxSeriesInstances` |
+| `dav_alarm_reach_capped` | `warn` line | A VALARM more than 366 days from its instance, which a query did not match |
+| `dav_text_unreadable`, `dav_text_unexpandable` | `warn` line | A stored text that does not parse, or whose times cannot be read. GET gives its bytes; a query leaves it out |
+| `dav_merge_failed` | `warn` line | A web edit that does not merge into the stored text. GET gives the stored bytes with an ETag that changes with the web values |
 
 The specification has the full list (`docs/specs/2026-12-17-dav-package-design.md`, section 20.3).
 
@@ -2421,7 +2735,7 @@ The specification has the full list (`docs/specs/2026-12-17-dav-package-design.m
 
 ## The mail protocols package (mailproto)
 
-The Rust package `mailproto` (crate `ferrobase-pkg-mailproto`, Cargo feature `pkg-mailproto`) is the mail store of an app: domains, mailboxes, members, addresses, messages and their state, with search. In this version it stores and serves mail that its own code delivers, and it keeps the members and addresses up to date. SMTP, submission, IMAP and outbound delivery come in later versions. Its listeners close each connection with `421` or `* BYE` "not yet served" until then. The design is in `docs/specs/2026-12-17-mail-package-design.md`.
+The Rust package `mailproto` (crate `ferrobase-pkg-mailproto`, Cargo feature `pkg-mailproto`) is the mail store of an app: domains, mailboxes, members, addresses, messages and their state, with search. In this version it receives mail for its domains on port 25 (see "Inbound mail on port 25" below), stores and serves the mail, and keeps the members and addresses up to date. Submission, IMAP and outbound delivery come in later versions. Until then the listeners `submission`, `submissions` and `imaps` close each connection with `421` or `* BYE` "not yet served". The design is in `docs/specs/2026-12-17-mail-package-design.md`.
 
 The name is `mailproto`, not `mail`, so that an app can have its own JS package `mail`. These names keep `mail`: the app-password scope `mail`, the core settings `mail.*` (see "Email"), the error and log codes `mail_*`.
 
@@ -2452,6 +2766,8 @@ A bad value stops the start of the package with `mail_setting_invalid` and the m
 | `outbound` | enum `direct`, `relay`, `postmark` | required | How mail leaves |
 | `inbound` | enum `smtp`, `webhook` | `smtp` | How mail comes in |
 | `maxMessageBytes` | int | `26214400` | The most bytes of one message |
+| `spoolBudget` | int | `419430400` | The most bytes of all SMTP spool files at one time (at least `maxMessageBytes`) |
+| `spoolFreeMargin` | int | `1073741824` | The free disk bytes of the files root below which DATA and BDAT get `452 4.3.1` |
 | `maxRecipients` | int | `100` | The most recipients of one SMTP transaction |
 | `maxReceivedHeaders` | int | `100` | The most `Received` headers (a loop check) |
 | `maxIndexedParts` | int | `256` | The most parts of one message in its part list |
@@ -2524,8 +2840,18 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - A guest reads nothing of a mailbox, also with a `members` row, and writes nothing of it, also with an `owner` row.
 - An `owner` of a mailbox who is not a guest, or a manager, writes its `members` rows. An owner of a shared mailbox who is not a guest writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
 - **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id. A guest's owner row still counts for the last-owner guard, so a mailbox can have only guest owners. The reconciler then also writes `mail_shared_no_owner`, and a manager must act. A group's owner row counts as an owner.
-- A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
+- A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest and a deleted user read no `identities` (also not one that the server wrote for them), `domains`, `domain_groups` or `addresses`: the rules have the term `aMailUser` (not a guest, and a role that is not empty).
 - The `rule` addresses are the reconciler's: no client writes or deletes one.
+
+**A deleted user.** `Mail::offboard` runs in the transaction of a user delete (see "Auth", "User delete and offboard"; mail spec, section 11.3):
+
+- It deletes the leaver's identities, and each identity that sends from the leaver's personal mailbox or with one of its addresses.
+- It deletes the `rule` addresses of the leaver's personal mailbox.
+- With a new owner (`transferTo`), it moves each `manual` address of the leaver's personal mailbox to the new owner's personal mailbox, so new mail goes there. In Keep mode (also each self-delete), it deletes them, so inbound mail to them is refused as an unknown address.
+- With a new owner, it makes the new owner a direct `owner` of each shared mailbox whose only owner is the leaver. In Keep mode the reconciler then writes `mail_shared_no_owner`.
+- It refuses a guest as the new owner (`offboard_refused`, reason `mail_target_guest`) when the guest would get an address or a mailbox, and a new owner with no personal mailbox (`mail_target_no_mailbox`) when `manual` addresses must move. The whole delete then rolls back.
+- The old mail of the personal mailbox stays, and nobody gets access to it.
+- Its counts (only those that are not zero): `addressesMoved`, `addressesClosed`, `identitiesDeleted`, `mailboxesHandedOver`.
 
 **The store.** The package stores each message one time, as its raw bytes in the files store (see "Files"). Copies of one message in many mailboxes share the blob. The `messages` row of a copy is its index: the headers for a list, the thread, a snippet of 200 characters, the part list, the verdict and `delivered_to`.
 
@@ -2567,6 +2893,175 @@ The reconciler runs at start, each hour, after a change of domains, addresses or
 
 **Routing.** A recipient resolves by the exact address, then the address with no plus tag, then the catch-all `*` of the domain. `postmaster@` and `abuse@` with no row go to the personal mailbox of each manager. A group address goes to the personal mailbox of each member of the group.
 
+**Inbound mail on port 25.** The items below, from "Bind the listener" to "Push of new mail", tell how the package receives mail.
+
+**Bind the listener.** To receive mail, bind the listener `mailproto.smtp` and set the MX record of each domain to `hostname`:
+
+```toml
+[listeners]
+bind = ["mailproto.smtp"]
+```
+
+- The form `mailproto.smtp` binds each address of `tls.bind` on port 25, in the STARTTLS mode. This form needs TLS: with `tls.mode = "off"` the start fails with `listener_needs_tls`. See "Listeners" for the other forms.
+- Port 25 is below 1024. On Linux, a process that is not root needs `CAP_NET_BIND_SERVICE` (see "Ports below 1024").
+- An active package with no bind of `smtp` serves no port 25. An inactive package binds nothing: the start writes one `listener_not_bound` line.
+- `inbound = "webhook"` does not stop a bound `smtp`: the listener still serves.
+- The caps `listen.maxConnections` and `listen.maxPerAddress` apply to the listener. A connection over a cap closes with no byte.
+
+**The session.** `EHLO` lists `PIPELINING`, `SIZE <maxMessageBytes>`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, `CHUNKING` (BDAT) and, on a TLS bind, `STARTTLS`.
+
+- STARTTLS is offered, not required. A client that does not upgrade still delivers. The `Received` field of its message says `ESMTP`; after the upgrade it says `ESMTPS` and the TLS version (`TLSv1.3`).
+- After `HELO` (not `EHLO`), the session offers no extension. The `Received` field says `SMTP`. `BDAT` gets `503 5.5.1`, and a `MAIL` parameter (for example `SIZE`) gets `555 5.5.4`.
+- A bind in the `/plain` form offers no STARTTLS.
+- Port 25 has no `AUTH`: the reply is `502 5.5.1`.
+- A HELO or EHLO name is a domain name of 1 to 255 bytes (letters, digits, `-`, `.`) or an address literal. A name with `_` is refused with `501 5.5.4`.
+- A command line can have 4096 bytes with its CRLF. A longer line gets `500 5.5.2` and the connection closes.
+- The end of the data is CRLF-strict: only a line `.` CRLF after a CRLF ends it. `.` LF and LF `.` CRLF do not end it.
+- After `smtpIdle` with no command, the session sends `421 4.4.2` and closes.
+- At a stop, a session between commands gets `421 4.3.2`. A session in DATA completes its transaction first. The listeners stop before the tasks of the package, so a message in DATA completes while the after-commit work still runs. The grace is 5 s.
+- The grace of 5 s bounds the wait for a session in DATA. A delivery that is still running after it is cut. When the cut comes after the commit, the client gets no reply and sends the message again. A signed message is then a duplicate and is not stored again, but an unsigned message is stored two times.
+
+**The spool.** The session writes the data of a message to a spool file below the files root.
+
+- The bytes of all spool files at one time are at most `spoolBudget` (default 400 MiB, 16 messages of the default `maxMessageBytes`). A message that does not fit gets `452 4.3.1`, and the client sends it again later.
+- When the budget is used up, `DATA` and the first `BDAT` chunk of a message get `452 4.3.1` at once.
+- When the free space of the disk of the files root is below `spoolFreeMargin` (default 1 GiB), `DATA` and the first `BDAT` chunk get `452 4.3.1`. The margin keeps room for the database and its other writes.
+- The session removes each spool file at the end of its message, at a reset, at STARTTLS and at a close.
+
+**The replies.** Each reply of port 25 (spec 25.1):
+
+| Reply | When |
+|---|---|
+| `250 2.0.0 Ok <id>` | The message is stored, is a duplicate (see "Duplicates"), or a filter discarded it. `<id>` is the transaction id. The `Received` field and each log line of the transaction name it |
+| `421 4.3.2` | The package stops |
+| `421 4.4.2` | The idle limit |
+| `451 4.3.0` | A database or storage failure, or a failed lookup. Nothing is stored |
+| `451 4.7.1` | A filter `tempfail` |
+| `452 4.2.2` | A full mailbox at RCPT |
+| `452 4.5.3` | More than `maxRecipients` recipients |
+| `452 4.3.1` | The spool is full: `spoolBudget` is used up, or the free disk space is below `spoolFreeMargin` |
+| `500 5.5.2` | An unknown command, or a line that is too long |
+| `501 5.5.4` | A bad argument |
+| `502 5.5.1` | A command that port 25 does not serve (`AUTH`, `EXPN`) |
+| `503 5.5.1` | A bad command order, or `BDAT` after `HELO` |
+| `550 5.1.1` | An unknown recipient |
+| `550 5.7.1` | Relay access denied, a DNSBL listing, a DMARC reject, `From` fields of more than one domain, a filter `reject` |
+| `552 5.3.4` | Over `maxMessageBytes`, or a header section that is too large: over 256 KiB, or over 65,536 fields |
+| `554 5.4.6` | More than `maxReceivedHeaders` `Received` fields (a mail loop) |
+| `554 5.6.0` | An empty message |
+| `554 5.7.1` | A virus |
+| `555 5.5.4` | A MAIL or RCPT parameter that the server does not know or does not offer (RFC 5321 4.1.1.11), or any `MAIL` parameter after `HELO` |
+
+- Over `maxMessageBytes` in DATA, the session reads the rest of the data, drops it, and answers `552 5.3.4`.
+- A BDAT chunk that alone is over `maxMessageBytes` gets `552 5.3.4`, and the session closes. The session cannot skip the bytes of a chunk that it does not read.
+- A refused recipient does not stop the transaction: the message goes to the recipients that got `250`.
+
+**Recipients.** The checks at RCPT are, in this order: the recipient count; the DNSBL; the routing (see "Routing"); the quota of each target mailbox, with the `SIZE` of `MAIL` (0 with no `SIZE`). A group address is refused only when no member mailbox has room. At the end of the data, the package reads the room of each target mailbox again:
+
+- A mailbox at or above its quota is left out, with one `info` line `mail_copy_skipped_full`.
+- A mailbox below its quota takes the copy, also when the copy puts it above the quota (the grace of spec 10.7).
+- When no mailbox is left, the reply is the reply of the first recipient that was left out (for example `452 4.2.2`).
+
+**DNSBL.** Set the zones in `dnsbl.zones` (at most 16; a repeated zone counts one time). The list is empty by default: public resolvers are often refused by DNSBL operators, and some zones need an agreement (spec ruling 36). So a new server has no DNSBL until the operator sets one.
+
+- The lookups start at the first accepted `MAIL FROM` of a connection, all zones at once. The first RCPT reply waits for them, at most 10 s for all zones. The answer holds for the connection, also after STARTTLS.
+- An answer in `127.0.0.0/8` is "listed". An answer in `127.255.255.0/24` is a refused query (Spamhaus): it is "not listed", with at most one `warn` line `mail_dnsbl_refused` for each zone in 10 minutes. Each other answer, a failure and a time-out are "not listed" (one `debug` line `mail_dnsbl_failed`).
+- `dnsbl.action = reject` (the default) refuses each recipient with `550 5.7.1 Client address listed by <zone>`. `postmaster@`, `abuse@`, a sub-address of one, and the bare `<Postmaster>` still get the mail.
+- `dnsbl.action = score` adds `dnsbl.score` for each zone that lists the client, with the reason `dnsbl_<zone>`.
+
+**Auth results.** At the end of the data, the package checks SPF, DKIM, DMARC, ARC and iprev with `mail-auth`, through the DNS of the package (`dns.servers`). The results go into the `Authentication-Results` field of the trace block and into the `auth` field of the index row.
+
+- All checks of one message have one time limit of 30 s and at most 100 DNS lookups. A lookup after the limit fails, and that check gives `temperror`. The DMARC record of the `From` domain and its aligned SPF and DKIM lookups come first, so a slow lookup that the sender chooses cannot stop the DMARC action.
+- A failed lookup gives `temperror`, never `none`, `pass` or `fail`.
+- The PTR lookups of SPF (the `ptr` mechanism and the `%{p}` macro) have a budget of 5 s for each message. The budget also covers the A and AAAA lookups of the PTR names. After it, each PTR lookup is "no name", never `temperror`, and the other checks go on. A later term that is not PTR-based looks up the same name again, under the 30 s limit. So a slow PTR zone cannot stop the DMARC action of the `From` domain.
+- A message with no `From` field gives DMARC `permerror`.
+- The `From` domains are the domains of the parse of the package and of `mail-auth` together. A message whose two parsers see different `From` domains counts as `From` fields of more than one domain.
+- **Known limit:** the SPF void-lookup limit of RFC 7208 4.6.4 (more than 2 void lookups gives `permerror`, a SHOULD) is not applied. `mail-auth` 0.17.3 does not have it.
+- The ARC check looks up at most 10 key names. A valid chain that needs more gives ARC `permerror`, never `temperror`. Only the first 10 DKIM signatures of a message are checked; each later one is `neutral`.
+- A DMARC fail with `p=reject` gets `550 5.7.1 DMARC policy of <domain> rejects the message`; with `dmarcReject = junk`, or with `p=quarantine`, the message goes to `junk`. An ARC `pass` whose newest sealer is in `arcTrustedSealers` turns this action off.
+- A DMARC `temperror` with `p=reject` or `p=quarantine`, or with a policy that is not known (the `_dmarc` lookup failed), gets `451 4.7.1` on port 25 and goes to `junk` (reason `dmarc_temperror`) on the webhook path. A trusted ARC `pass` turns this action off. A `temperror` with `p=none` or no record has no action.
+- `From` fields of more than one domain always get `550 5.7.1 Multiple From domains`, with each policy.
+
+**The trace block.** The package puts these fields above the received bytes, in this order:
+
+```text
+Return-Path: <mail from>
+Received: from <helo> (<PTR name or "unknown"> [<ip>])
+	by <hostname> with <SMTP|ESMTP|ESMTPS> (<TLS version> <cipher>) id <transaction id>;
+	<date>
+Authentication-Results: <hostname>; <results>
+```
+
+- The TLS clause is only on a TLS session. Behind a front that ended the TLS, it is `(TLS terminated in front)`.
+- There is no `for <recipient>` clause and no `Delivered-To`: one blob serves each recipient of a transaction. The address of each copy is the index field `delivered_to`.
+- Before the store, the package removes each `Authentication-Results` field of the received bytes that has our `hostname` as its id. A sender cannot forge our results.
+
+**The filter chain.** The chain runs at the end of the data, after the auth checks. Its steps are, in this order:
+
+1. The built-in filter: the heuristics, the DNSBL score and the DMARC action.
+2. ClamAV, when `clamav.address` is set.
+3. rspamd, when `rspamd.url` is set.
+4. The registry `mailproto.filters` of the apps.
+
+The built-in heuristics and their scores:
+
+| Reason | Score | When |
+|---|---|---|
+| `no_date` | 1 | No `Date` field |
+| `no_message_id` | 1 | No `Message-ID` field |
+| `own_domain_dmarc_fail` | 5 | A `From` of one of our domains that fails DMARC |
+| `display_name_address` | 2 | The display name holds an address of another domain than the `From` address |
+| `executable_attachment` | 4 | An attachment name that ends in `.exe`, `.scr`, `.js`, `.vbs`, `.bat`, `.cmd`, `.com`, `.pif`, `.jar`, `.msi`, `.lnk` or `.iso` |
+| `many_recipients` | 2 | More than 50 addresses in `To` and `Cc` |
+| `ip_link_only` | 3 | The body text is only one `http(s)://` link to an IP address |
+
+- **Limits of the heuristics.** `ip_link_only` sees a dotted IPv4 address or an IPv6 literal only, not an address in integer or hex form. `executable_attachment` reads only the file name (`name` and `filename` of `Content-Type` and `Content-Disposition`), not the type or the bytes, and it does not open archives. "Our domains" are the exact domain names of `domains`: a subdomain does not count.
+- After the last step, a score above `rejectScore` (15) gives `reject`, and a score above `junkScore` (6) gives `junk`. The score never lowers the action of a step.
+- ClamAV: a virus gets `554 5.7.1 Virus found`, and no later step runs. A failure or a time-out (`clamav.timeout`) follows `clamav.onError` (default `tempfail`: `451 4.7.1`).
+- rspamd: its score replaces the score. `reject` gives `reject`, `soft reject` and `greylist` give `tempfail`, `add header` and `rewrite subject` give `junk`. Each action except `no action` adds the reason `rspamd_<action>`. A failure follows `rspamd.onError` (default `accept`).
+- A step failure with `accept` adds the reason `<step>_error`; with `tempfail` it adds `<step>_tempfail`.
+- A `discard` stores nothing and answers `250`, with one `info` line `mail_discarded`.
+
+**The registry `mailproto.filters`.** An app adds a filter with a function entry (5 s). The entries run in catalogue order.
+
+- The input is `MailprotoFilterInput` (see `mailproto-registries.d.ts`): `envelope` (`from`, `to`, `clientAddress`, `helo`, `tls`), `headers`, `auth`, `verdict`, `score`, `reasons`, `size`, `parts` (`type`, `name`, `size`) and `text` (the first 64 KiB of the body text).
+- `headers` is an object: each key is a field name in lower case, and each value is the list of the values of that name, in message order, unfolded. The fields go in until 64 KiB (names and values); the field that does not fit and each field after it are left out. The trace block is not in it.
+- `verdict` is the verdict before the thresholds `junkScore` and `rejectScore` apply: a high score alone still shows `accept`. `auth` is after the ARC override.
+- The result is `undefined`, or `{ verdict?, score?, reason?, smtpCode? }`. `verdict` is `accept`, `junk`, `reject`, `discard` or `tempfail`. `smtpCode` (for example `5.7.26`) goes only with `reject` (class 5) or `tempfail` (class 4), and it replaces the default `5.7.1` or `4.7.1` of the reply.
+- A filter never lowers an action or the score. A verdict sets the action only when it is stronger. `accept` cannot clear a `reject`, `junk`, `discard` or `tempfail`, and a virus stays a virus. A `score` applies only when it is higher.
+- `reason` is 1 to 64 characters of `[a-z0-9_]`. These codes are reserved for the steps of the chain, and the check refuses them: `virus`, `header_too_large`, `dmarc_quarantine`, `dmarc_reject`, the reasons of the built-in heuristics, and each code that starts with `clamav_`, `rspamd_`, `registry_` or `dnsbl_`.
+- An entry that throws, times out, has no place, or gives a result that the check refuses, follows `filterFailure` (`accept`: no change, reason `registry_error`; `tempfail`: `451 4.7.1`, reason `registry_tempfail`). The `error` line `mail_filter_failed` names the package and a fixed code only. It never holds the text of the throw.
+
+**Delivery.** The package stores one blob for each message (the trace block above the received bytes) and one copy for each target mailbox. All copies of one message are in one transaction. When a read or a write fails, no copy stays, and the answer is `451 4.3.0`. The retry of the sender then stores each copy one time. The blob of a failed try has no index row, and the files trim removes it.
+
+- A copy with the verdict `junk` goes to the `junk` folder, each other copy to the inbox. A `virus` copy goes to the inbox with its parts blocked.
+- `postmaster@` or `abuse@` with no row gets no copy when no manager has a personal mailbox at the end of the data. The package writes one `info` line `mail_copy_skipped_no_admin`. When no other copy is left, the reply is `550 5.1.1`.
+- **The quota race (accepted).** The room of each mailbox is read before the transaction, not in it. Deliveries that run at the same time can each see room. So a mailbox can go over its quota by at most 4 messages of port 25 (`MAX_PARALLEL_DATA`), plus the webhook calls in flight, each of up to `maxMessageBytes`.
+
+**Duplicates.** A copy is a duplicate (`250`, not stored) only when its mailbox has an inbound row of the last 7 days with the same `Message-ID` and the same signature key. The signature key comes from the first DKIM signature that passes, whose `d=` is the `From` domain or a subdomain of it, that has no `l=`, and whose `h=` covers `Message-ID` and `From`. The key is the base64 `b=` of that signature, then `:`, then the SHA-256 (hex) of the header block of the received bytes. A message with no such signature, or with no `Message-ID`, is always stored. A copy with an added field that the signature does not cover gets another key, so it is stored. Two copies of one signed message that arrive at the same time can both be stored: the check reads before the write, and a second stored copy is the safe failure. A retry whose copies are all duplicates stores no blob.
+
+**The webhook path.** The webhook inbound (`inbound = "webhook"`) comes in a later version; its route is not served now. It uses the same delivery. The provider accepted the message already, so a `reject` or a `tempfail` is stored as `junk`, and a header section over 256 KiB is stored as `junk` with the reason `header_too_large`. The size, empty and loop checks stay.
+
+**After the commit.** The work after the commit of a copy is durable. In the transaction of the copies, the package writes one row of the private table `_mailproto_after_commit` for each piece of work: one `delivered` row for each copy, and one `push` row for each user who gets a push. A task of the package runs the rows after the reply.
+
+- The work runs **at least once**. A crash after a call and before the delete of its row runs that call again at the next start. So a `mailproto.delivered` entry must accept a repeat of the same message.
+- A `Busy` or `Unavailable` answer, or no JS pool, keeps the row. It runs again after 1, 5, 15 and 30 minutes, then each hour. A row older than 24 h at a retry is deleted with one `warn` line `mail_after_commit_dropped`.
+- A failed call (a throw, an invalid answer) deletes the row with one `warn` line `mail_delivered_failed`. The line holds no text of the throw. The delivery stays.
+- A row whose message is gone is deleted with no call.
+
+**The registry `mailproto.delivered`.** An app learns of new mail with a function entry (5 s). The input is `{ message, mailbox, thread, users, verdict }`: the ids of the message, the mailbox and the thread, the member users of the mailbox (no guests), and the verdict. The input has no headers. The result is ignored.
+
+**Push of new mail.** Each member user of the mailbox whose `profiles.notify` is `all` gets new mail in a push batch. A `junk` copy gives no push. Each `notifyBatch` (default `2m`), the batch sends one push for each user (see "Push"):
+
+- An entry whose message is no longer in the inbox, is `seen`, or is gone, is dropped.
+- The drain reads the members of each mailbox again. An entry of a user who is no longer a member, is a guest or deleted now, or whose `profiles.notify` is no longer `all`, is dropped.
+- A stop ends a drain that runs. Its entries stay, and their rows go back into the batch at the next start.
+- One entry gives the title `New mail from <sender name, else address>` and the subject as the body. More entries give the title `<n> new messages` and no body.
+- The push has the collapse key `mail` and the data `{ mailbox, message }` of the newest entry.
+- At most 100 entries of a user keep the sender and the subject; more entries count only.
+- The batch is durable: at a start, the `push` rows go back into the batch. A crash between a push and the delete of its rows sends that push again.
+- A refused push gives one `warn` line `mail_push_failed`, and its rows are deleted.
+
 **The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one draft of the owner of `support`, shared by the members of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
 
 **Codes.**
@@ -2579,6 +3074,44 @@ The reconciler runs at start, each hour, after a change of domains, addresses or
 | `mailproto_not_served` | 404 | A top-level path of the package (`/.well-known/mta-sts.txt`, autoconfig, Autodiscover) that a later version serves |
 | `mail_shared_no_owner` | `warn` line | A shared mailbox with no owner, or with only guest owners |
 | `mail_extract_failed` | `debug` line | No text for one part |
+| `mail_listener_failed` | stops the start | The listener `smtp` cannot be served |
+| `mail_inbound_failed` | `warn` line | A read or a write of a delivery failed (`451 4.3.0`). It names a code and the transaction id |
+| `mail_filter_failed` | `error` line | A `mailproto.filters` entry or call failed. It names the package and a code, never the text of a throw |
+| `mail_delivered_failed` | `warn` line | A `mailproto.delivered` entry or call failed. Its row is deleted |
+| `mail_after_commit_dropped` | `warn` line | A row of after-commit work was older than 24 h at a retry |
+| `mail_push_failed` | `warn` line | The push service refused a push of new mail |
+| `mail_dnsbl_refused` | `warn` line | A DNSBL zone refused a query (at most one line for each zone in 10 minutes) |
+| `mail_dnsbl_failed` | `debug` line | A DNSBL lookup failed or timed out |
+| `mail_discarded` | `info` line | A filter discarded a message |
+| `mail_copy_skipped_full` | `info` line | A full mailbox was left out at the end of the data |
+| `mail_copy_skipped_no_admin` | `info` line | A role address had no manager with a personal mailbox at the end of the data |
+| `mail_virus_found` | `info` line | ClamAV found a virus. The line has no virus name |
+| `mail_after_commit_failed` | `warn` line | A row of after-commit work cannot read its message, or a push row was not parked |
+| `mail_hook_failed` | `warn` line | An after-commit hook failed, or its `wants` check panicked |
+| `mail_auth_failed` | `warn` line | The auth checks of a message did not run. It names the transaction id and a code |
+| `mail_dmarc_temperror` | `info` line | A DMARC `temperror` with a policy that applies, or with no known policy, gave `451 4.7.1` (or `junk` on the webhook path). It names the transaction id and the policy |
+| `mail_clamav_failed`, `mail_rspamd_failed` | `warn` line | A ClamAV scan or an rspamd check failed. It names a code and the transaction id |
+| `mail_store_stale`, `mail_delete_stale`, `mail_threads_stale`, `mail_extract_stale` | `warn` line | A write lost each retry to other writers |
+| `mail_smtp_spool_failed` | `warn` line | A write or a read of an SMTP spool file failed, or the free disk space cannot be read |
+| `mail_smtp_spool_full` | `debug` line | The data of a message did not fit in `spoolBudget` (`452 4.3.1`) |
+| `mail_smtp_data_refused`, `mail_smtp_rcpt_refused`, `mail_smtp_data_accepted` | `debug` line | A refused message (with the reply code), a refused recipient, an accepted message |
+| `mail_smtp_admins_failed`, `mail_smtp_quota_failed`, `mail_smtp_id_failed` | `warn` line | A read at RCPT, or the transaction id, failed (`451 4.3.0`) |
+| `mail_smtp_session`, `mail_smtp_session_end`, `mail_smtp_tls_failed`, `mail_smtp_starttls_idle`, `mail_smtp_write_idle` | `debug` line | A session started or ended, a STARTTLS handshake failed, or a write or STARTTLS took longer than the idle limit |
+| `mail_route_lookup_failed`, `mail_address_no_target`, `mail_member_role_unknown` | `warn` line | A read of the routing failed, an address has no mailbox and no group, or a member row has a role that is not known |
+| `mail_reconcile_failed`, `mail_reconcile_route_failed`, `mail_profile_failed`, `mail_specials_failed`, `mail_coverage_failed`, `mail_address_taken`, `mail_counters_failed`, `mail_email_name_invalid`, `mail_name_free_failed` | `warn` line | A step of the reconcile failed |
+| `mail_follow_failed`, `mail_follow_start_failed`, `mail_follow_step_failed`, `mail_follow_missing`, `mail_threads_failed` | `warn` line | A step of the follow of the data failed |
+| `mail_follow_lagged`, `mail_follow_resync` | `info` line | The follow fell behind and does a full pass, or starts again from the newest number |
+| `mail_pass_skipped` | `debug` line | A pass found no data handle |
+| `mail_extract_message_failed`, `mail_extract_scan_failed` | `warn` line | The text of a message, or the scan of the messages with no text, failed |
+| `mail_extract_registry_failed`, `mail_extract_no_queue`, `mail_extract_queue_full` | `debug` line | A `mailproto.extract` entry gave no text, or the extraction queue is taken or full (the start scan finds the message) |
+| `mail_delete_summary_failed` | `warn` line | The thread summary after a delete was not computed again |
+| `mail_html_cache_failed`, `mail_html_open_failed`, `mail_html_read_failed`, `mail_html_marker_left` | `warn` line | A step of the HTML view failed |
+| `mail_html_cache_stale` | `debug` line | The row changed; the next read makes the HTML cache |
+| `mail_message_read_failed`, `mail_raw_open_failed`, `mail_part_open_failed`, `mail_blob_read_failed` | `warn` line | A read of a message, its blob or a part failed |
+| `mail_push_skipped` | `debug` line | The context has no push service |
+| `mail_placeholder_closed`, `mail_router_no_instance` | `debug` line | A placeholder connection ended with an error, or the router made no instance |
+| `mail_state_mismatch` | `error` line | The start has another context than the router: it gets a new instance |
+| `mail_task_failed` | `warn` line | A task of the package ended with a panic |
 
 ## Packages: client code
 
@@ -2599,46 +3132,80 @@ client: {
     nav: { label: 'Notes', icon: 'notebook', order: 10 },
     settings: [{ id: 'general', label: 'General', component: 'settings/general' }],
     helpTokens: { 'notes-host': { setting: 'host' } },
+    only: ['client/'],
 },
 nativeModules: ['react-native-mmkv'],
 ```
 
 - `client.routes` is the directory of the routes. The default is `routes`, when that directory exists.
+- `client.publicRoutes` is the directory of the public routes: pages that open with no session, such as a share link. It has no default: a package must name it. It cannot be the directory of `client.routes`, and neither directory can be inside the other (`manifest_client`). The public routes mount below `ferrobase.packageRoutes.publicDir` of the app (see "The mount").
 - `client.help` is the directory of the help topics. The default is `help`, when that directory exists.
-- A path of `client` (`routes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
+- A path of `client` (`routes`, `publicRoutes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
+- `client.only` lists the folders of the package that hold client code only. Server code cannot import a file in these folders. The server build refuses such an import with `client_code_imported`, by each path to the file: a relative path, a tsconfig alias, the own npm name, a file of `shared/`, `export * from`, and an entry of the package that another package imports (also when its `exports` give the entry, and also with `?optional`). A type-only import (`import type`, `export type`) is no import. There is no default: no key gives no folder.
+- Each folder of `client.only` is relative to the package. One trailing `/` is allowed (`client/` is `client`). The list has at most 16 folders. No globs. A folder must exist and be a directory inside the package, else the error is `manifest_path`. A folder cannot be given two times, and cannot be inside another folder of the list. A part cannot start with `.` or be `node_modules`. A folder cannot be, hold or be inside `server/` or the `migrations` folder. A folder cannot hold the `server` entry, the `seed` or the `schema` file. A link is judged by its real directory. These errors are `manifest_client`. The field is `client.only` or `client.only[<i>]`.
+- The message of `client_code_imported` says `packages/<p>/<folder> is a client-only folder of the package <p> (client.only)`.
 - `client.slotTypes` declares the client slots of the package, and `client.slots` gives entries to slots. See "Client slots" below.
 - `ferrobase package check` does not run the client checks. Each client build runs them: an error in a help file shows at the first build.
 - A package from npm has client code too. The build reads an npm package of the base set through its link `node_modules/<npm>`, never through a store of the package manager. An operator package from npm is in the module tree of the data directory, usually outside the app: it is an operator package for these rules. Its bare imports resolve in the tree. `react` and the other one-copy packages (their scripts and their other files, such as CSS) resolve from the app, for the package and for each of its dependencies, also when the data directory is inside the app.
 
 ### The mount
 
-The routes of the package `p` mount at `/<p>/`. The file `packages/p/routes/about.tsx` is the page `/p/about`. The `_layout` of the package wraps its routes, and the root layout of the shell wraps the package. No file is written into `app/`.
+With no `ferrobase.packageRoutes.dir`, the routes of the package `p` mount at `/<p>/`. The file `packages/p/routes/about.tsx` is the page `/p/about`. The `_layout` of the package wraps its routes, and the root layout of the shell wraps the package. No file is written into `app/`.
 
-- A route of the shell whose first segment (after the groups) is the name of a package that mounts routes is the build error `route_conflict_package`. Examples: `app/notes.tsx`, `app/notes/x.tsx` and `app/(g)/notes/_layout.tsx` beside a package `notes` with routes. A package with no routes reserves no name.
-- A package that mounts routes cannot have the name `index`, `status`, `message`, `hot` or `symbolicate` (`route_conflict_package`, with a reason). The shell's home page or `dev` would hide that mount.
+The app can set the directories of the shell where the packages mount, with the key `packageRoutes` of `"ferrobase"` in its `package.json`:
+
+```json
+{ "ferrobase": { "packageRoutes": { "dir": "a/(app)", "publicDir": "p" } } }
+```
+
+- `dir` is a route directory of the shell for the routes of each package. With `"a/(app)"`, the file `packages/notes/routes/x.tsx` is the page `/a/notes/x`. Its route key is `app/a/(app)/notes/x.tsx`, so the layouts `app/_layout.tsx`, `app/a/_layout.tsx` and `app/a/(app)/_layout.tsx` wrap it, as they wrap a file `app/a/(app)/notes/x.tsx` of the shell. A group adds no segment to the URL. With no `dir`, the mount is `/<p>/`, as above.
+- `publicDir` is a route directory of the shell for the public routes of each package (`client.publicRoutes`). With `"p"`, the file `packages/drive/public-routes/share/[id].tsx` is the page `/p/drive/share/:id`. The layouts of `app/` down to `app/p/` wrap it, and no layout of `dir` wraps it. Put the session gate of the shell in a layout of `dir` (for example `app/a/(app)/_layout.tsx`), not in the root layout: a public page then opens with no session.
+- A package with `client.publicRoutes` in an app with no `publicDir` is the build error `route_public_dir_missing`. A public page never gets the layouts of `dir` by accident.
+- Each of `dir` and `publicDir` has 1 to 8 parts, divided by `/`. A part is a name of `a-z`, `0-9` and `-` (1 to 32 characters), or a group `(<name>)`. A dynamic part (`[x]`), `+`, a dot and a first `_` are not parts. `publicDir` must have a part that is not a group. The first segment of the URL path cannot be the first segment of a path of the core (`/api`, `/ws`, `/ota`, `/assets` and the others). It also cannot be `index`, `status`, `message`, `hot` or `symbolicate`. The URL paths of `dir` and `publicDir` must differ, and neither can be below the other. The URL path of each also cannot be, hold or be below a declared top-level path of an installed Rust package. Another value is the error `app_package_routes`. `null` is the same as no key. An unknown key in `packageRoutes` is also `app_package_routes`.
+- Build again after a change of `packageRoutes`. A prebuilt directory (`serve --prebuilt`) keeps the mounts of its build. `dev` starts a new build when the root `package.json` changes.
+- A route of the shell whose URL path (groups left out) is the mount of a package, or is below it, is the build error `route_conflict_package`. The mount of a package is `/<dir path>/<p>` (or `/<p>` with no `dir`) for its routes, and `/<publicDir path>/<p>` for its public routes. Examples with no `dir`: `app/notes.tsx`, `app/notes/x.tsx` and `app/(g)/notes/_layout.tsx` beside a package `notes` with routes. Examples with `dir` `a/(app)`: `app/a/(other)/notes.tsx` is at `/a/notes`, a conflict; `app/notes.tsx` is no conflict. A package with no routes reserves no name.
+- A mount of routes cannot hold a mount of public routes. With no `dir` and `publicDir` `p`, a package with the name `p` mounts at `/p`, which holds `/p/<package>`: `route_conflict_package`.
+- A package that mounts routes cannot mount at a first segment `index`, `status`, `message`, `hot` or `symbolicate` (`route_conflict_package`, with a reason). The shell's home page or `dev` would hide that mount.
+- A route file is in one route directory of its package. A file can be in `routes` and in `publicRoutes` as one real file. For example, a directory is a link to the other, a file is a hard link, or one directory has two names on a file system that ignores case. Such a file is the build error `invalid_route_file`.
+- The build checks the route files of each mount, not the imports of a route file. A public route can import a file of `routes` by a relative path, and the build does not refuse it. The page still opens below `publicDir`, with no layout of `dir`. Keep code that both use outside the two directories. The rules of each collection decide what a public page can read.
 - The walk of a routes directory ignores each hidden file or directory and each `node_modules`, with one warning `route_file_ignored` for each.
 - A dynamic segment cannot use a param name that React Navigation reserves: `screen`, `params`, `initial`, `state`, `path` and `pop`. Such a route file is the error `invalid_route_file`, in the shell and in a package.
 - Open the routes of a package through the router only. A route file that another file imports by a relative path can become two modules when the package is a link.
 
 ### The module `ferrobase:packages`
 
-The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, a navigation entry, a settings screen or a help topic. A package that has only slots or slot entries is not in it: read its slots with `slots` and `slot()` (see "Client slots"). A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
+The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, public routes, a navigation entry, a settings screen or a help topic. A package that has only slots or slot entries is not in it: read its slots with `slots` and `slot()` (see "Client slots"). A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
 
 ```ts
 {
     name: 'notes', version: '1.0.0',
     mount: '/notes',                       // null when the package mounts no routes
+    publicMount: null,                     // '/p/notes' with public routes and publicDir 'p'
     nav: { label: 'Notes', icon: 'notebook', order: 10 },   // or null
     settings: [{ id: 'general', label: 'General', load: () => import(...) }],
     help: [{ id: 'notes:sharing', topic: 'sharing', title, summary, tags, order, hiddenWhen, load: () => import(...) }],
 }
 ```
 
+- `mount` is the URL path of the routes of the package, with the groups of `ferrobase.packageRoutes.dir` left out: `/notes` with no `dir`, `/a/notes` with `dir` `a/(app)`. It is `null` when the package has no routes. The navigation entry of the shell links to `mount`.
+- `publicMount` is the URL path of the public routes of the package: `/p/notes` with `publicDir` `p`. It is `null` when the package has no public routes. A package with only public routes is in the list, with `mount: null`.
+
 - Each settings screen and each help topic is a lazy import. On the web, they are not in the first chunk.
 - The help topics of a package are in `order` (the topics with an order first, ascending), then in topic id order. The settings screens are in manifest order.
 - The import of a settings component and of a route of an operator package uses the name `ferrobase:packages/file/<package>/<path>`. It holds no path of this machine. In web, native and dev builds, this name gives the file of that package. A name that the route table does not mount is refused.
 - A settings `component` that does not resolve is `settings_component_missing`.
 - Server code that imports `ferrobase:packages` fails the server bundle.
+
+The export `build` is the build identity, the same value as `build` of `build.json` (see "What `build.json` holds"). Web, native and dev builds all export it. The object and each object in it are frozen. `packages` of `build` has every package of the built set, not only the packages of the list `packages`. It has no prototype: read it with `Object.hasOwn` or `?.`. The type is `BuildIdentity`, from `ferrobase:packages` or from `@ferrobase/client/build-identity`.
+
+```ts
+import { build } from 'ferrobase:packages'
+// { app: { commit: 'a1b2…' | null, builtAt: 1700000000000 | null },
+//   server: { version: '0.1.0' },
+//   packages: { notes: { version: '1.0.0', commit: null } } }
+```
+
+In dev, a full build reads the identity again. A new commit shows after the next load of the app, not at the commit.
 
 The type of a settings component is the app's. The app adds it to the interface `ClientTypes`:
 
@@ -2929,6 +3496,19 @@ The key is optional. Only a `?optional` import in the shell needs it, and no oth
 - An installed package with another npm name than the list gives is `package_npm_name_taken`. An item whose npm name another installed package has is `package_npm_name_taken` too.
 - A plain import in the shell of a package of the list is `package_import_optional`, installed or not.
 - The rules of "The optional import" apply.
+
+### The shell: `ferrobase.clientOnly`
+
+The key is optional. It names the folders of the app (outside `packages/`) that hold client code only. Server code reaches a file of the shell through a tsconfig alias or a relative path. A server file that imports a file in one of these folders fails the server build with `client_code_imported`, by each path to the file:
+
+```json
+{ "ferrobase": { "clientOnly": ["components", "app"] } }
+```
+
+- Each folder is relative to the app. One trailing `/` is allowed (`components/` is `components`). The list has at most 16 folders. No globs. `null` is the same as no key.
+- A folder must exist and be a directory. A folder cannot be given two times, and cannot be inside another folder of the list. A folder cannot be `.`, or be, hold or be inside `packages/`, `node_modules/` or `public/`. A part cannot start with `.`. A link is judged by its real directory. A bad value is `app_client_only`.
+- The message of `client_code_imported` says `<folder> is a client-only folder of the app (ferrobase.clientOnly)`.
+- A type-only import (`import type { X }`) is no import.
 
 ### Types and tools
 
@@ -3301,7 +3881,7 @@ When a manager removes the membership, the user gets a delete of the row in its 
 
 ## The audit log
 
-The audit log records who changed a record, what changed, and when. It is not the auth event log (`_auth_events`, R48, `ctx.auth.events`; see "Auth"). A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`.
+The audit log records who changed a record, what changed, and when. Server code can also write an event into it, for example "invoice sent" (see "Events"). It is not the auth event log (`_auth_events`, R48, `ctx.auth.events`; see "Auth"). A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`. Its section 12 has the read side: the readers, redact, events and the read API.
 
 ### Register a collection
 
@@ -3311,50 +3891,151 @@ A JS package gives one entry to the core registry `ferrobase.audit` for each col
 import { registries } from 'ferrobase:server'
 
 registries.provide('ferrobase.audit', { collection: 'notes', fields: ['title', 'done'], parent: 'project' })
+registries.provide('ferrobase.audit', { collection: 'keys', fields: ['name'], redact: ['secret'], readers: 'managers' })
 ```
 
-A Rust package gives the same data in its `PackageDecl`:
+A Rust package gives the same data in its `PackageDecl`, as `audit: AUDIT`:
 
 ```rust
-audit: &[AuditDecl { collection: "notes", fields: &["title", "done"], parent: Some("project") }],
+use ferrobase_packages::rust::{AuditDecl, AuditReaders};
+
+const AUDIT: &[AuditDecl] = &[
+    AuditDecl { collection: "notes", fields: &["title", "done"], redact: &[], parent: Some("project"), readers: AuditReaders::Rule },
+    AuditDecl { collection: "keys", fields: &["name"], redact: &["secret"], parent: None, readers: AuditReaders::Managers },
+];
 ```
 
 - `collection` is the short name of a collection of the same package. A core collection (such as `users`) cannot be registered.
-- `fields` names 1 to 64 fields. A system column (`id`, `_seq`, `_version`, `_doc`) and a field with a field read rule cannot be registered: one audit row has one read rule for all its values.
-- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see below).
+- `fields` names the fields to record, with their values.
+- `redact` names the fields to record with no value (see "Redacted fields"). In JS it is optional: with no `redact`, no field is redacted. `fields` and `redact` together name 1 to 64 fields. One of the two lists can be empty. A field cannot be in both lists.
+- A system column (`id`, `_seq`, `_version`, `_doc`) cannot be registered. A field of `fields` cannot have a field read rule: one audit row has one read rule for all its values. A field of `redact` can have a field read rule, because a row never holds its value.
+- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see "Read the rows"). Each reader of a row reads its `parent` column, so a `parent` that is in `redact`, or that has a field read rule, is refused.
+- `readers` is `rule` (the default) or `managers`. With `rule`, the readers of the record read its rows. With `managers`, each manager also reads each row of the collection (see "Who reads the rows").
 - Each collection has at most one registration. A bundle has at most 64 entries, for all its JS packages together. A Rust package has at most 64 declarations.
 
-A wrong entry refuses the JS bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with the same code.
+A JS entry of a wrong shape (an unknown member, a member of a wrong type, or a `readers` that is not `rule` or `managers`) refuses the bundle at load with `registry_value`. An entry that fails a check against the schema (each other rule above) refuses the bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with `audit_registration`.
 
 ### What a row holds
 
 | Field | Contents |
 |---|---|
 | `at` | The time of the commit, in ms |
-| `op` | `create`, `update` or `delete` |
-| `collection` | The address of the collection, `<package>/<short name>` |
-| `record` | The id of the record |
-| `parent` | The value of the `parent` field (for a delete: the last value), or null |
-| `actor_kind` | `user`, `system`, `cli` (the control socket) or `job` (a job or a cron run) |
+| `op` | `create`, `update`, `delete`, or `event` (an event of server code) |
+| `collection` | The address of the collection, `<package>/<short name>`. Null for an event with no collection |
+| `record` | The id of the record. Null for an event with no record |
+| `parent` | The value of the `parent` field (for a delete: the last value), or null. Always null for an event |
+| `actor_kind` | `user`, `system`, `cli` or `job` (see "Who made a change") |
 | `actor` | The user id when `actor_kind` is `user`, else null |
-| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value |
+| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value. Null for an event |
+| `kind` | The kind of an event, for example `invoice.sent`. Null for a record row |
+| `detail` | The JSON object of an event. Null for a record row |
+| `package` | The package of the server code that wrote an event. Null for a record row and for an event of the core |
 
 - A commit writes at most one row for each record. Two changes of one record in one transaction give one row, with the first old value and the last new value. A create and a delete in one transaction give no row.
 - An update that changes no registered field gives no row.
 - Raw SQL writes and the cascades of foreign keys give rows too.
 - A value of more than 1 KiB of JSON is stored as `{"_truncated": <bytes>}`.
-- A write of a client, RPC, a route or a channel records the caller as the actor. An impersonated write records the target user. To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
+- To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
 - Only the core writes `audit`. A client write, a full-authority record write, raw SQL and the SQL of a package that write `audit` fail with `audit_read_only`.
+
+The indexes of `audit` are `(collection, record, at)`, `(collection, parent, at)`, `(at, _seq, collection, op)`, `(collection, at, _seq, id, op)`, `(actor, at, _seq, collection)` and `(kind, at, _seq)`, and the system index on `_seq`. The fields after `_seq` are covering fields (see "Indexes").
+
+### Redacted fields
+
+A field of `redact` records that it changed, and when, but not its value.
+
+- The old and the new value of a redacted field are each the marker `{"_redacted": true}`. So its entry in `changes` is `[{"_redacted":true},{"_redacted":true}]`.
+- A create and a delete write the marker for each redacted field. An update writes it only for a redacted field that changed. So an update still shows that the field changed, and when.
+- The marker is the same for each value. A row does not show the value, its length, or whether it is null.
+
+### Who made a change
+
+`actor_kind` and `actor` come from the write:
+
+| Write | `actor_kind` | `actor` |
+|---|---|---|
+| A client write, an RPC, a route or a channel, with a signed-in caller | `user` | the caller |
+| A caller with an API token | `user` | the user of the token |
+| A caller with an app password | `user` | the user of the app password |
+| A caller with a session that a package made for a user | `user` | that user. The row has no mark of the package |
+| An impersonated write | `user` | the target user, as all other users see it |
+| Server code with `db.withActor(u)` or `PackageData::with_actor(u)` | `user` | `u` |
+| A job or a cron run, also through `db.as(u)` | `job` | null |
+| An `after` hook, a seed, and a full-authority `PackageData` with no `with_actor` | `system` | null |
+| The control socket (`ferrobase auth ...`) | `cli` | null |
+| An admin HTTP op of a superuser | `system` | null |
+
+`db.as(u)` in a job sets the rules of the write, not its actor: the job did the write. For a write that must name a user, use `db.withActor(u)`.
+
+### Events
+
+Server code writes an event of the audit log with `db.audit.event` (JS) or `PackageData::audit_event` (Rust):
+
+```ts
+await db.audit.event({ kind: 'invoice.sent', collection: 'invoices', record: invoice.id, detail: { to: invoice.email } })
+```
+
+- An event is one row with `op` `event`. It gets the time, the commit number and the actor of its commit, and the package of the code that wrote it. No client message can write an event or set `kind`, `detail`, `package` or `actor`.
+- `kind` matches `^[a-z][a-z0-9_.-]{0,63}$`.
+- `detail` is a JSON object of at most 1 KiB of JSON text.
+- `collection` is optional. It is the short name of a collection of the same package. The full address of an own collection (`<package>/<short name>`) is accepted too. A collection of another package is refused.
+- `record` is optional, 1 to 255 bytes, and needs `collection`.
+- An event never has a `parent`, and the readers of a record never read an event (see "Who reads the rows").
+- A commit holds at most 64 events.
+- Outside a transaction, an event is a commit of its own. In `db.transaction`, an event joins the commit of the transaction, and a rollback writes no row.
+- In a job run, an event outside a transaction takes the next write key of the run, as a record write does. So a run again of the job does not write the event two times.
+- An event with a record counts in the cap of that record (`audit.maxPerRecord`), with the record rows.
+- A bad event fails with `audit_event`, and nothing is written. An actor that is not an enabled user fails with `unknown_actor`.
+- JS: the module's `db`, `db.withActor(u)`, `ctx.admin.db` and the `tx` of their `db.transaction` have `audit.event`. `db.as(u)` and `ctx.db` of a route do not have it. A hook and a guard fail with `unavailable_here`: an event joins no savepoint.
+- Rust: `PackageData::audit_event(AuditEventInput { kind, collection, record, detail })` returns `()`. It is a commit of its own. Its actor is the user of `with_actor`, else the user of a user handle, else `system`.
 
 ### Read the rows
 
-Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API. `audit` has no relation field, so no `expand` reaches it.
+Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API (`db.get`, `db.find`) or with the pages of the audit log (see "Read the log in server code"). `audit` has no relation field, so no `expand` reaches it.
 
 - A `sub` or an aggregate on `audit` must have `collection` equal to one value in its `where`. Else it fails with `audit_collection_required`. Example: `collection` is `notes/notes`, `record` is in the ids that the screen shows, ordered by `at`.
-- **The read rule.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record, as it is now. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
-- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only a superuser reads them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
-- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
 - The rule reads other tables, so a subscription on `audit` is queried again after a commit that changes the record collection, its parent collection, a table of their rules or `users`. It holds at most 10 000 rows.
+
+### Who reads the rows
+
+The read rule of `audit` gives each row to these readers, as the rules and the roles are now:
+
+- **The readers of the record.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
+- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only the managers (with `readers: 'managers'`) and a superuser read them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
+- **A manager** is a user whose role is in `auth.managerRoles` and in `auth.roles` (the start refuses a manager role that is not in `auth.roles`). With `readers: 'managers'`, each manager reads each row of the collection, also when the record and its parent are gone. Each manager also reads the events with no collection, and the events of a `managers` collection. A role change closes the sync connection of the user (`session_changed`), and it counts at once for a page of the read API.
+- **An event** is never read through the rule of a record. A superuser reads each event. A manager reads an event with no collection or of a `managers` collection. An event of any other collection is read only by a superuser.
+- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
+- **An API token** never reads as a manager or as a superuser, on each read path: sync, `db.get`, `db.find`, `db.read` and the read API. A token of a manager or of a superuser reads only the rows of the records that the token can read, and the rows of a deleted record whose `parent` row the token can read. A sign-in session, an impersonation session and `db.as(user)` read as the user.
+
+### Read the log in server code
+
+`db.auditLog(query)` (JS) and `PackageData::audit_log(&AuditQuery)` (Rust) give one page of the audit log, newest first:
+
+```ts
+const page = await db.auditLog({ collections: ['notes/notes'], ops: ['delete'], limit: 50 })
+const next = page.next === null ? null : await db.auditLog({ collections: ['notes/notes'], ops: ['delete'], before: page.next })
+```
+
+- The order is `at DESC, _seq DESC, id DESC`. `next` is the cursor of the next page, or null after the last page. The cursor is opaque: give it back in `before` as it came.
+- All filters are optional, and a row must pass each filter that is given. An empty list is no filter.
+  - `actor`: a user id, 1 to 255 bytes.
+  - `collections`: at most 64 addresses.
+  - `record`: 1 to 255 bytes. It needs exactly one collection.
+  - `from` (included) and `to` (not included): times in ms. `from` must be less than `to`.
+  - `ops`: at most 4 of `create`, `update`, `delete` and `event`.
+  - `kinds`: at most 64 event kinds, each with the pattern of `kind`.
+  - `limit`: 1 to 200. The default is 50.
+- Who reads what:
+  - Full authority (the module's `db`, `ctx.admin.db`, a `system()` handle in Rust) reads all rows.
+  - `db.as(user)`, `ctx.db` of a route, and a user handle in Rust read as that user. The server reads the `users` row of the user again in the read transaction of each page. So a disable, a delete and a role change count at once.
+  - A superuser reads all rows.
+  - A manager reads the rows of each collection with `readers: 'managers'`, and the events with no collection. A collection of the query that the manager does not read gives no row, not an error.
+  - Each other user gets `forbidden`, also a disabled or a deleted user.
+- `ctx.db` of a route (and a Rust handle of a route caller) also refuses, with `forbidden`, a caller with an API token and a session that is not a sign-in or an impersonation session. `db.as(user)` names no session, so only the `users` row counts. The other read paths of `audit` (sync, `db.get`, `db.find`, `db.read`) use the same list of session kinds: an API token gets no row there as a manager or as a superuser (see "Who reads the rows").
+- In a route, `ctx.db.auditLog` and `ctx.admin.db.auditLog` read the caller again first: a caller whose session ended gets `session_ended`.
+- Other codes: `audit_query` (a bad query), `audit_cursor` (a `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a hook, a guard, a data step, or while a transaction of the call is open).
+
+The cost. On 1 000 000 rows, each form of query in the bench reads a page in 0.3 to 5.5 ms (mean). The worst form of the actor filter is an actor with many rows and few rows in the asked collections: the read goes through the index of the actor, to the end of that actor's rows in the time range, but it reads the collection from the index and no row. In the bench (an actor with about 6000 rows, 14 or 0 rows in the collection), a page took 1.4 to 2.2 ms. The bound grows with the rows of one actor in `audit.keepDays`. The design, section 12, has the full table.
 
 ### Retention
 
@@ -3362,8 +4043,8 @@ A core timer runs the trim every hour. Each step deletes at most 1000 rows in on
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes |
-| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record |
+| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes, also an event |
+| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record. The events of a record count with its rows. An event with no record has no cap |
 
 A value out of its range stops the start.
 
@@ -3373,10 +4054,14 @@ A user delete keeps the `users` row with `deleted` set to true, and with its nam
 
 ### Package removal and schema changes
 
-- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped.
+- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped, and each event that the package wrote (by `package`), also an event with no collection.
 - A package migration that drops a collection removes the audit rows of that collection, in the migration transaction. Thus a later collection with the same name never shows the old rows.
 - A migration that renames a collection removes the rows of the old name, as a drop does. The runner cannot tell a rename from a drop and an add. The renamed collection starts with no history.
 - When a removal deletes rows, a client cursor from before it gets a full read, so the client drops the rows.
+
+### A dev database from before the read side
+
+The read side changed the core migration `0008_audit.sql` in place: the new columns, the nullable columns, `op` `event`, and the new indexes. This migration is not released. A dev database that applied the old `0008` must be made again: delete its data directory, or use a new one. The start refuses the old database with `changed_checksum`. The reads of the audit log also name indexes that the old database does not have.
 
 ## Filters and rules as JSON
 
@@ -4484,6 +5169,7 @@ curl -X DELETE https://app.example/api/push/devices/$ID -H "Authorization: Beare
 - A user has at most 20 devices. The 21st registration deletes the device with the oldest `lastSeenAt`.
 - `DELETE` of the row of another user and of an unknown id both give 404 `not_found`.
 - An impersonation session may `GET` only. `POST` and `DELETE` give 403 `not_allowed`: the phone of the actor must never take the pushes of the user.
+- A package session (see "Sessions from a package route") gets 403 `not_allowed` on each route, `GET` too: many visitors can share one demo user.
 - A user who is disabled gets no push. The rows stay, and an enable brings the devices back.
 - A sign-out everywhere (`signOutAll`), the sign-out of a user by a manager, a password reset, an operator password set, an MFA reset and a forced provider change that ends a user's only sign-in method delete all the devices of the user, so a phone that an intruder registered gets no more pushes. The user registers its own phones again after the next sign-in. A password change by the user does not delete them.
 - Other errors: 400 `invalid_request` (a bad body), 401 `invalid_token`, 403 `insufficient_scope`.
@@ -5123,7 +5809,7 @@ A client calls a server function with a `call` frame. A function is a `rpc.defin
 - **Calls at the same time.** The calls of one connection run at the same time. The answers come in the order in which the calls end, not in the order of the frames.
 - **At most once.** A call has no key and the server does not store it. A client that loses the socket before the answer does not know if the function ran (`unknown_outcome`), and does not send the call again. A function that must be safe to repeat takes its own key in `args` and checks it, for example with `kv`.
 - **The id.** The id of a `call` has its own space: it does not meet the ids of `sub`, `agg` and `write`. An id of a call that has no answer yet cannot be used again (`id_in_use`, in a `callResult`). A call before `hello` gets an `error` frame `not_ready`.
-- **The same limits as a route.** A call runs on a place of the shared threads, as a route does. It shares `routes.calls` (`--route-calls`), `routes.waitMs` (`--route-wait-ms`) and `serverCode.callLimitMs` (`--call-limit-ms`) with the routes. A call takes one token of the message bucket, as each JSON frame does. The answer, as a frame, must fit in 1 MiB.
+- **The same limits as a route.** A call runs on a place of the shared threads, as a route does. It shares `routes.calls` (`--route-calls`), `routes.waitMs` (`--route-wait-ms`) and the call limits `serverCode.callLimitMs` (`--call-limit-ms`, CPU time) and `serverCode.callWallLimitMs` (`--call-wall-limit-ms`, wall time) with the routes. `ready.limits.callLimitMs` gives the wall backstop, the longest time that a call can take, so the client waits that long for an answer. A call takes one token of the message bucket, as each JSON frame does. The answer, as a frame, must fit in 1 MiB.
 - **The caller is checked again.** Before each write, `begin` and commit of a call, the server reads the session row (or the API token row) of the connection again. It does not check the access token of the `hello` again: the socket lives as long as the session, and the access token can expire first. Raw SQL is checked as a write, also a `SELECT`. The issue and the use of a code (`codes.issue`, `codes.redeem`) are checked as writes too. An ended session, a revoked API token, or a disabled or deleted user gives `session_ended`, and the write does not occur. A fault of this check (not a refusal) gives `server_busy` for that write. The socket stays open.
 - **The close with 4003.** When a check finds the caller gone, the answer of the call is `session_ended`, and the server closes the socket with 4003 after the answer. This occurs also when the function catches the refusal and returns a value. The server closes the socket for the check, not for the code: a function that throws `session_ended` itself does not close the socket.
 - **Known limit: registry functions.** A registry function that a function calls is its own top call, as it is from a route. Its writes are not in the `seq` of the call, and the server does not check them again as the caller.
@@ -5180,7 +5866,19 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 
 ### The exports of `ferrobase:server`
 
-`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. No other export works at load.
+`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. Of the other exports, only `build` works at load.
+
+`build` is a value, not a function: the identity of the build that holds the code (see "What build.json holds"). It has the same values as `build` of `ferrobase:packages` in the client of the same build: `app.commit`, `app.builtAt`, `server.version`, and `packages[<name>].version` and `.commit`. It is frozen at each level, and each package gets the same object. A write to it in a module throws a `TypeError`. No package can change the value that another package reads.
+
+```ts
+import { build, routes } from 'ferrobase:server'
+
+// `build` works at load: this read runs while the entry loads.
+const commit = build.app.commit
+
+// `public: true`: a client with no session can read the version too.
+routes.get('/version', () => Response.json({ commit, notes: build.packages['notes']?.version ?? null }), { public: true })
+```
 
 ```ts
 import { hooks, reject } from 'ferrobase:server'
@@ -5201,7 +5899,7 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
 })
 ```
 
-Each hook context has `user`, `authority` and `origin`. `user` is the user who caused the write, or null when no user did (a job, a seed, the writes of an `after` hook). `authority` is `user` when the rules of a user ran for the write, and `full` when no rule ran. `origin` is `client` for a client batch, `server` for a write of server code (also each write of an `after` hook, which is a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write. A `beforeCommit` and an `after` hook get the `authority` and the `origin` of the transaction, so their `origin` is never `hook`.
+Each hook context has `user`, `authority` and `origin`. `user` is the user who caused the write, or null when no user did (a job, a seed, the writes of an `after` hook, the CLI). Only a write of an admin route (R40-R47, `/api/auth/admin/users/...`) has the signed-in user: the manager or the superuser who called the route. `auth.admin.remove` and a self-delete (R57) publish with `user` null. `authority` is `user` when the rules of a user ran for the write, and `full` when no rule ran. `origin` is `client` for a client batch, `server` for a write of server code (also each write of an `after` hook, which is a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write. A `beforeCommit` and an `after` hook get the `authority` and the `origin` of the transaction, so their `origin` is never `hook`.
 
 `db` reads and writes records with full authority: `db.get`, `db.find`, `db.create`, `db.update`, `db.delete`, `db.batch`, `db.transaction` and `db.sql`. Build a filter with the functions of `@ferrobase/client/filter` and the field references of `ferrobase types`.
 
@@ -5236,10 +5934,11 @@ The imported `db` and `ctx.db` work in these places:
 | A function (`rpc.define`) | Throws `unavailable_here` | The rights of the caller. A read needs the `read` scope of an API token, and a write needs `write`. `ctx.admin.db` has full authority |
 | A function rule of a channel | Throws `unavailable_here` | The rights of the user. A rule has no `ctx.admin` |
 | A listener | Throws `unavailable_here` | The rights of the user of the connection. It throws `unavailable_here` until the call after a successful `ctx.authenticate`. `ctx.admin.db` has full authority |
+| A frame function (`pages.frameAncestors`) | Throws `unavailable_here` | No `ctx.db`: the call has no user. `ctx.admin.db` has full authority |
 
 While a `db.transaction` of the call is open, `db`, `ctx.db` and `ctx.admin.db` throw `unavailable_here`: use `tx`.
 
-A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back.
+A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back. The limit also stops a statement that runs: a find, an aggregate or a write that is not complete at the end fails with `hook_timeout`, and the transaction rolls back.
 
 ```ts
 import { db } from 'ferrobase:server'
@@ -5323,7 +6022,7 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 ```
 
 - **The name** is `<package>.<name>`. The package part must be the package of the module that calls `define`, or the load fails with `rpc_name_package`. The rest matches `^[a-z][a-zA-Z0-9]{0,63}$`. A second `define` of a name is the load error `rpc_name_taken`. Any other bad name or scope is a load error with the code `registration`. The functions of Rust packages follow the same name rules (see "Rust packages").
-- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id }, client, limit }`. `user` is `{ id, role }`. `client` and `limit` are those of a route (see `ctx.client` and `kv.limit` above). `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
+- **The context** is `{ user, session, db, admin: { db }, auth: { events }, call: { id }, client, limit }`. `user` is `{ id, role }`. `session` is `{ kind, package, reason }` (see "Sessions from a route"). `client` and `limit` are those of a route (see `ctx.client` and `kv.limit` above). `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
 - **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
 - **Errors.** `reject(code, message, { field })` gives the error `rejected`. Your `code` is the `reason` of the error. The server can refuse a write of the function (`rule_denied`, `invalid_row`). If the handler does not catch the refusal, the client gets that code. Any other throw gives `server_error` with a fixed message. The log has the stack.
 - **`scope`** is `'write'` by default. The answer of a call carries data, so each call with an API token needs the `read` scope, and a `write` function also needs the `write` scope. Else the call gets `insufficient_scope` and does not run. A token with no `read` scope gets `insufficient_scope` before the name is looked up, also for a name that does not exist. A function with `{ scope: 'read' }` can be called with a token that has only `read`. In the function, a read through `ctx.db` needs `read`, and a write through `ctx.db` needs `write`.
@@ -5354,6 +6053,46 @@ export const signIns = rpc.define('notes.signIns', async (args: { user: string }
 | `limit_exceeded` | The call has too many reads of the log and fetches in flight (past the cap of reads in flight in one call) |
 | `server_error` | A fault of the server; the log has the cause |
 
+`pages.frameAncestors(pattern, fn)` lets other sites frame the page documents whose path matches `pattern`. Like `routes`, it works only while the entry module loads. At each load of a matched page, `serve` calls `fn({ params, path }, { params, admin })` with no user, and the answer (`'any'`, `'none'` or a list of origins) becomes the `frame-ancestors` part of the policy of that page. Each failure gives `'none'`. The full rules are in "A page in a frame of another site".
+
+#### Sessions from a route
+
+A route of a package can sign a visitor in (see "Auth", "Sessions from a package route"). Any package may do it: no capability and no grant. Two routes do it: one mails a code, one takes the code back and starts the session.
+
+```ts
+import { codes, routes } from 'ferrobase:server'
+
+// The server mails the code: the answer is `{ id }` only.
+routes.post('/sign-in/code', async (request) => {
+    const { email } = (await request.json()) as { email: string }
+    const { id } = await codes.issue({
+        purpose: 'sign-in',
+        subject: email,
+        ttl: 600_000,
+        proof: 'email',
+        mail: { subject: 'Your sign-in code', text: 'Your code is {code}' },
+    })
+    return Response.json({ id })
+}, { public: true })
+
+// The redeem proves the email for this call only. Then the route finds or makes the user and starts its session.
+routes.post('/sign-in/verify', async (request, ctx) => {
+    const { id, code, email } = (await request.json()) as { id: string; code: string; email: string }
+    await codes.redeem({ id, code, purpose: 'sign-in' })
+    const { user } = await ctx.auth.users.ensure({ email, role: 'guest' })
+    const answer = await ctx.auth.sessions.start(user.id, { reason: 'sign-in with a mailed code', ttlMs: 86_400_000 })
+    return Response.json(answer)
+}, { public: true })
+```
+
+- **`codes.issue({ purpose, subject, ttl, digits?, proof: 'email', mail: { subject, text } })`.** `subject` is an email (`invalid_email`). `ttl` is at most 15 minutes. The mail is plain text only: an `html` is a `TypeError`. `mail.text` holds `{code}` one time, as a word of its own: the character before it and the character after it are each a space, a tab, a line end, or the start or end of the text. So `Code: {code}` is correct, and `https://example.com/?c={code}` or `x{code}.` is a `TypeError`. An HTML part or a link could send the code to a remote image load or a link scanner. The server puts the code there. A wrong option is a `TypeError`. It works only in a route call (`unavailable_here`). The limits of class K apply; over a limit, no mail goes (`rate_limited`).
+- **The proof** is for the route call of the redeem only. Another request, an `after` hook, a job and a retry of the call do not see it.
+- **`ctx.auth.users.ensure({ email, role, name? })`** gives `{ user: { id, role, name, email }, created }`. It needs a proof of exactly that email (`proof_required`). `role` must be in `auth.roles`, and must not be a manager role, `owner`, `admin` or `auth.firstRole` (`invalid_target`, also for a user that exists). Give a constant role, never a value from the request. A user that it finds comes back with no change. A new user gets `role`, a verified email and no password; `hooks.beforeSeat` sees the actor `{ kind: 'package', name }`.
+- **`ctx.auth.sessions.start(userId, { reason, ttlMs?, demo? })`** gives the session answer. `reason` is 1 to 200 bytes on one line. Without `demo`, it needs a proof of the user's email now. With `demo: true`, it needs no proof, but the demo marker of the user must be this package (`proof_required` for each). It refuses a superuser, a manager, a user of the first role and a role that is not in `auth.roles` (`invalid_target`), a user with a second factor (`mfa_enrolled`), and any user while `requireMfa` is on (`mfa_required`). One start for each call (`conflict`), only in a `POST`, `PUT`, `PATCH` or `DELETE` route (`invalid_request`), before the route answers.
+- **Await the start, and answer with a status below 500.** A throw, a status of 500 or more, or an answer before the start ends, ends the session (reason `route_failed`). The promise of a start that the route did not await never settles.
+- Both work only in a route call, outside `db.transaction`, a hook, a guard and `after` (`unavailable_here`). An RPC function, a job, cron, a listener and a seed cannot call them.
+- **`ctx.session`** of a route and of a function is `{ kind, package, reason }`, frozen. `kind` is `user`, `api_token`, `impersonation` or `package`. `package` and `reason` are null for each kind but `package`. In a public route with no caller, `ctx.session` is `null`. The caller of a hook has the same values in `ctx.user.session`, with `mfa`.
+
 `channels.define(name, options)` registers a channel (see "Channels" in "Sync protocol"). Like `rpc.define`, it works only while the entry module loads. `channels.publish(channel, data)` sends a message of server code to the subscribers of a channel of its own package.
 
 ```ts
@@ -5379,7 +6118,7 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 
 - **The name** follows the rules of `rpc.define`: `<package>.<name>`, with the package of the module that calls `define` (`channel_name_package`), and a second `define` of a name is `channel_name_taken`.
 - **The options.** `subscribe` is required. `publish` is optional: with no `publish`, no client can publish. `maxBytes` (1 to 65,536; default `channels.maxMessageBytes`) bounds the JSON text of one message, from a client and from server code. `publishPerSecond` (1 to 50; default `channels.publishPerSecond`) bounds the client publishes of one subscription, with a burst of two times it. A bad value, a missing `subscribe`, a bad rule, an option key that is not one of these four, and a row rule of a collection that the package cannot address (also one that does not exist) are load errors with the code `registration`.
-- **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under `--call-limit-ms`, as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
+- **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under the call limits (`--call-limit-ms` of CPU time and `--call-wall-limit-ms` of wall time), as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
 - **`channels.publish`** returns when the message is in the queues of the connections. `from` is `null`. It throws `unknown_channel`, `channel_name_package` (a channel of another package), `invalid_channel_key` (a key that a `chsub` cannot have; a channel with a row rule needs a row id) and `message_too_large` (over the `maxBytes` of the channel). It works in an `after` hook, a job, a route, a function and a channel rule. At the load, in a guard, in a `before` or a `beforeCommit` hook, in a data step and in a seed it throws `unavailable_here`: a guard, a `before` or a `beforeCommit` hook and a data step run inside a write that can roll back.
 - **In a transaction.** Inside `db.transaction`, a publish waits for the commit and is dropped on a rollback. This holds only for a publish that the callback awaits: a publish that runs after the callback ended (a promise that the callback did not await) goes out at once. One transaction holds at most `channels.queueMessages` publishes (256 by default). One more throws `rate_limited`; the publishes that the transaction holds still go out at its commit.
 
@@ -5390,9 +6129,56 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 | `guard` | Before the transaction of a write, with the values that the client sent | Refuse the write with `reject`. It has no write access to the transaction |
 | `before` | In the transaction, for each record, before the write | Change the record, refuse the write, write other records |
 | `beforeCommit` | In the transaction, once for the changes of one collection, after the `before` hooks | Refuse the write, write other records |
-| `after` | After the commit, outside the transaction | Do slow work, write, enqueue jobs. Its errors go to the log only |
+| `after` | After the commit, outside the transaction, from a run that the commit stored | Do slow work, write, enqueue jobs. A run that fails runs again (see "`after` hooks are durable"). Its errors do not change the write |
 
 The order is fixed: the guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
+
+### `after` hooks are durable
+
+The commit of a write stores one run for each `after` hook of each changed record, in the same transaction. Thus a write that commits has its runs (except as below), and a write that rolls back has none. This is true for a client batch, a server `db.transaction` and a system write (for example a user that the auth service makes). In a transaction that has raw SQL, the record writes get their runs. The changes of a raw SQL statement do not start `after` runs. There are two more exceptions, and in each the commit stays. A commit at the hook depth limit stores no run (`after_hook_depth`). A change whose row cannot be read stores no run (`after_hook_skipped`).
+
+A run that throws or passes its limit runs again later. The delays are 10 s, 20 s, 40 s and so on (`--job-retry-base-ms`, up to `--job-retry-max-ms`). A run that a stop of the server cut runs again at the next start, with no delay. The cut attempt counts. A run has at most `--job-attempts` attempts. After the last attempt the run is `failed`. It stays in `_jobs` (kind `after`) for `--failed-job-retention-days`. No run is lost when many runs wait: `--after-hook-backlog` is a warning level only.
+
+**Make each `after` hook safe to run again.** A run happens at least one time, and it can happen more than one time. Its writes through `db` have write keys, so a write that committed is not done again. For an effect outside the database (a mail, a `fetch`), use `run.id` of the context as the key. `run` is `{ id, attempt }`. `id` is the same at each attempt, and `attempt` is 1 for the first attempt. The runs have no order: a retry can come after a run of a later commit. `record` is the row at the commit, and `user` is the user at the commit. When the hook needs the current row, read it with `db.get`. Before the hook acts for a user, read the user again.
+
+```ts
+import { hooks } from 'ferrobase:server'
+
+// `fetch` is a web global of server code.
+hooks.after('notes/notes', 'create', async ({ record, run, db }) => {
+    const note = await db.get('notes/notes', record.id)
+    if (note === null) return
+    await fetch('https://mail.example.com/send', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': run.id },
+        body: JSON.stringify({ subject: note.title }),
+    })
+})
+```
+
+**A run finds its hook by a fingerprint.** The build records a fingerprint of each function that a `hooks.after` call gets. For an inline function and a function of the module, the fingerprint is a hash of the path of the module (in its package) and the source text of the function. Thus a move or a rename of the file ends the waiting runs of its hooks as gone. For an import of the app or of a package, the fingerprint is a hash of the source text of the function that the import names. For an import of npm, it is a hash of the import source, the export name and the version of the npm package. A run finds its hook among the `after` hooks of the same package, collection and operation by that fingerprint. Thus a run of a hook finds that hook also when a new build changes the order of the hooks. After a new build, a waiting run of a hook whose code changed, or that was removed, does not run. It ends with the `warn` event `after_hook_gone`. An update of an npm package to a new version also ends the waiting runs of its hooks as gone. A waiting run runs with the values that the current build captures. Thus a handler reads what it needs from the record and the context, not from captured values.
+
+- An argument of `hooks.after` must be an inline function, a name of a function of the module, or an import. The import can be of the app, of a package (its bare entry or a subpath), or of npm. Else the build stops with `after_hook_function`, with the file, the line and the column.
+- Call `hooks.after(...)` on the `hooks` import of `ferrobase:server`. The build does not find a call of another form, for example `const { after } = hooks`. Such a call has no fingerprint, and the load stops with `after_hook_fingerprint`.
+- Register a given function once for each collection and operation. A loop that registers one arrow for several operations is fine. A second registration of the same function on the same collection and operation stops the load with `after_hook_duplicate`. The load finds a duplicate by its fingerprint. Thus two inline functions with the same source text in one module, on the same collection and operation, are also refused. The same text in two modules is not a duplicate, so each module can have its own wrapper `(ctx) => handler(ctx)`. One imported function that two modules register is a duplicate.
+
+A run runs on the current build: a commit made just before a new build runs the hook of the new build. A run has full authority and no caller, as a job. A failed `after` run fails a fresh seed run, as a failed job does.
+
+The events of the runs:
+
+| Event | Level | When |
+|---|---|---|
+| `after_hook_attempt_failed` | `warn` | A run failed, and it runs again later |
+| `after_hook_failed` | `error` | The last run failed. The run is `failed` |
+| `after_hook_gone` | `warn` | The build has no hook with the fingerprint of the run. The run ends and does not run |
+| `after_hook_recovered` | `info` | At the start: the runs that a stop cut wait again, or are `failed` at the attempts limit (also an `after_hook_failed` for each) |
+| `after_hook_backlog` | `warn` | More runs wait than `--after-hook-backlog`. At most one time in 60 s, with the count |
+| `after_hook_depth` | `error` | A commit at the hook depth limit (`--hook-depth`) stored no run. The commit stays |
+| `after_hook_skipped` | `error` | The row of a change cannot be read (it does not convert, or the schema does not know its collection). Its runs are not stored. The commit stays |
+| `after_hook_end_lost` | `error` | The writer did not store the end of a run (a storage error). The run stays `running` until the next start. That start runs it again, unless the run used its last attempt: then the recovery ends it `failed` (`after_hook_failed`), also when the hook succeeded and only its end was lost. The test counts of `settled()` count it as a failed run |
+| `after_hook_invalid` | `error` | The runner cannot read a stored run (an unknown kind, authority or source, or a payload that is not JSON). The run is `failed` at once |
+
+In the tests of an app, `server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it. It gives `{ afterFailed, afterAttemptsFailed }`: the runs that are `failed` and the failed attempts since the start of the test server or its last reset. If the writer cannot store the end of a run (a storage error), the run stays `running` until the next start, and `settled()` still resolves. Such a run counts in `afterFailed`, with the `error` event `after_hook_end_lost`. When the after runner has stopped, `/_test/settled` answers 503 (`server_stopping`). See "Tests" in `client/README.md`.
 
 ### The seat rule
 
@@ -5422,9 +6208,33 @@ hooks.beforeSeat(({ kind, user, seats }) => {
 - A bundle with a seat rule gives a write runtime to each `db.transaction` and to each write of `users`, as a bundle with a `guard` or a `before` hook does.
 - A Rust package cannot register a seat rule yet (a later item). Its writes of `users` through the data layer are checked against the JS seat rule.
 
+### The offboard hooks
+
+`hooks.offboard(run)` and `hooks.offboard.before(run)` are not hooks of a collection. A user delete (R44, R57, the CLI, server code and seeds) calls them in its transaction (see "Auth", "User delete and offboard"). `offboard.before` runs before core writes the new owner into the reassign fields; `offboard` runs after it. Each phase runs the hooks of all packages in package-name order. A package has at most one hook of each phase: a second is the load error `offboard_twice`.
+
+```ts
+import { hooks, reject } from 'ferrobase:server'
+
+// The new owner gets a note that names the leaver. A guest cannot be the new owner.
+hooks.offboard(async (ctx) => {
+    if (ctx.to?.role === 'guest') throw reject('guest_heir', 'a guest cannot take the notes')
+    if (ctx.to === null) return
+    await ctx.db.create('notes/notes', { title: `The notes of ${ctx.user.name}`, private: true, owner: ctx.to.id })
+    return { notesMade: 1 }
+})
+```
+
+- `ctx` is `{ user, to, actor, options, dryRun, self, db }`. `user` is the leaver as the row was before the delete (`id`, `name`, `email`, `username`, `role`); the row is still live. `to` is the new owner (`id`, `name`, `role`), or `null` in Keep mode (always for a self-delete). `actor` is the `Caller` who deletes, or `null` for the CLI and a seed; for `auth.admin.remove` it is the user of the call with the session kind `server`. `options` is the frozen `options` of the request (`{}` when absent). `self` is true for a self-delete. `db` is the `Tx` of the delete transaction, with full authority, as a `before` hook gets. Both phases get the same values.
+- The hook returns nothing or a record of counts, such as `{ addressesMoved: 2 }`: at most 32 keys, each key matches `^[a-z][a-zA-Z0-9_]{0,31}$`, each value is a whole number from 0 to `Number.MAX_SAFE_INTEGER`. The answer of the delete and the event carry the counts of each package under `packages`.
+- `throw reject(code, message)` refuses the delete: the caller gets `offboard_refused` with `{ package, reason: code, message }`. A `reject` of a `before` hook of a write of `ctx.db` that the hook does not catch refuses in the same way. Each other throw, a timeout (`--transaction-hook-limit-ms`, `--hook-wall-limit-ms`), the memory limit and bad counts give `offboard_failed`; the cause goes to the log only. Nothing of the delete commits.
+- A write of `ctx.db` runs its guards and its `before` hooks. The delete runs no `beforeCommit` hook. Its `after` hooks run after the commit, with `user` = the signed-in caller of R44, and null for the CLI, a seed, `auth.admin.remove` and a self-delete. A package can also follow `users` (`deleted` true) for work after the commit. `ctx.db` cannot change the guarded `users` columns or read the private auth tables; such a write fails the delete, also when the hook catches the error.
+- `fetch`, `mail`, the timers and the other side requests throw `unavailable_here`. `jobs.enqueue` is held to the commit, so a dry run or a failed delete drops it.
+
+`auth.admin.remove(userId, { transferTo?, options?, dryRun? })` and `auth.removeSelf({ options?, dryRun? })` delete a user as the user of the call, in a route, a function of `rpc.define` and a listener call. The call needs a user of a sign-in session: no user, an API token and an impersonation session get `not_allowed`. `auth.admin.remove` needs a superuser, or a manager whose role is above the target's role (never the own row, never a superuser); it skips step-up, because the route owns the confirmation. `auth.removeSelf` needs the fresh step-up proof of the session of the call (`reauth_required`). In a guard, a hook, an offboard hook, a seat rule, a transaction, a job, `after`, cron and a seed, both throw `unavailable_here`. The answer is that of R44, and the event `user.deleted` has `via: <package>`.
+
 ### Limits and their flags
 
-Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows) are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
+Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows), and `--call-wall-limit-ms`, are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`, `FERROBASE_SERVER_CODE_CALL_WALL_LIMIT_MS` for `--call-wall-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
 
 | Limit | Default | Flag |
 |---|---|---|
@@ -5433,7 +6243,8 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Memory of one write runtime | 128 MiB | `--runtime-memory-mb` |
 | Memory of the runtime of one call on a shared thread | 16 MiB | `--shared-call-memory-mb` |
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
-| JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
+| Most memory that a package can give a call of one of its routes or `rpc.define` functions (`routeMemoryMb` of its manifest). A package operation that asks for more is refused. At the start, a stored package that asks for more gets this value, and the log has an `error` line | 256 MiB, or the nearest value from `--shared-call-memory-mb` to the whole places of a thread (`floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). A given value must be in that range | `--call-memory-max-mb` |
+| JS of one call with no `await`, on a shared thread: the CPU time of the turn. A turn also ends at a wall backstop of three times the limit, from the start of the turn | 1 s | `--shared-turn-limit-ms` |
 | Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
@@ -5443,18 +6254,20 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | CPU time of all hooks of one transaction, and of all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
 | Wall time of the outermost hook calls of one transaction, together, and of all guards of one batch: the backstop of the CPU limits, so that a hook that blocks or waits still ends | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
 | CPU time of the guards of one op | 100 ms | `--guard-limit-ms` |
-| An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
-| One `db.transaction` | 1 s | `--transaction-limit-ms` |
+| The CPU time of a route call (not a `stream` route), one run of an `after` hook, one run of a job, one call of a function (`rpc.define`) or one channel function rule. The time in which the call waits does not count | 10 s | `--call-limit-ms` |
+| Wall time of the same calls: the backstop of the call limit, so that a call that waits still ends. A Rust function and a Rust rule have no CPU meter: they end at this limit | Three times `--call-limit-ms` (30 s by default). A given value must not be below `--call-limit-ms` | `--call-wall-limit-ms` |
+| One `db.transaction`. The limit also stops a statement that runs | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
+| Longest hold of a read with SQL as a user (`db.read`, its `holdMs`): the time that it keeps its snapshot | 10 min | `--read-hold-max-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
 | Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |
 | Wait of a client write for a write runtime | 5 s | `--runtime-queue-wait-ms` |
-| `after` runs that wait | 10,000 | `--after-hook-backlog` |
+| `after` runs that wait, above which the log gets the `warn` event `after_hook_backlog` (at most one time in 60 s, with the count). It is a warning level only: no run is dropped | 10,000 | `--after-hook-backlog` |
 | Jobs at one time | 4 for each shared thread | `--job-concurrency` |
-| Runs of a job before it fails | 5 | `--job-attempts` |
-| Delay before the second run of a job | 10 s | `--job-retry-base-ms` |
-| Largest delay before a run of a job | 1 h | `--job-retry-max-ms` |
-| How long a failed job is kept | 7 days | `--failed-job-retention-days` |
+| Runs of a job, or of an `after` hook, before it fails | 5 | `--job-attempts` |
+| Delay before the second run of a job or of an `after` hook | 10 s | `--job-retry-base-ms` |
+| Largest delay before a run of a job or of an `after` hook | 1 h | `--job-retry-max-ms` |
+| How long a failed job or a failed `after` run is kept | 7 days | `--failed-job-retention-days` |
 | Route calls at one time | Half of the places of the shared threads. At most 1,000,000 | `--route-calls` |
 | Wait of a route call for a place | 5 s. At most 1 minute | `--route-wait-ms` |
 | Body of a route that is not a `stream` route | 1 MiB. At most 256 MiB | `--route-body-limit-mb` |
@@ -5464,11 +6277,15 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Fetches in flight for one call | 8. At most 1,000 | `--fetch-calls` |
 | Fetches in flight in the process (the idle connections of the pool are not counted) | 256. At most 100,000 | `--fetch-connections` |
 
-A call of a function (`rpc.define`, over the sync socket) takes a route place too: it counts in `--route-calls`, waits at most `--route-wait-ms` (then `server_busy`) and runs at most `--call-limit-ms` (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
+A call of a function (`rpc.define`, over the sync socket) takes a route place too. It counts in `--route-calls`, and it waits at most `--route-wait-ms` (then `server_busy`). It uses at most `--call-limit-ms` of CPU time and `--call-wall-limit-ms` of wall time (then `timeout`). The bound of one connection is `--rpc-max-in-flight` (see "Limits and flags").
+
+**The call limits count CPU time.** These calls can use 10 s of CPU time (`--call-limit-ms`): a route call, an `after` run, a job run, a function call (`rpc.define`) and a channel function rule. The time in which the call waits (for the database, a `fetch`, a place on the CPU) does not count. Many calls take turns on one shared thread, and each call counts only the CPU time of its own turns. A call that runs again on a new thread, after its thread ended, gets a new CPU budget. The wall backstop counts from its first start, so it still bounds the call. A new attempt of an `after` run or of a job is a new call, with a new CPU budget and a new wall backstop. A call also ends at 30 s of wall time (`--call-wall-limit-ms`, by default three times the call limit). Thus a call that waits for ever still ends. The span of a call that passed a limit names the limit in its field `reason`. The reason is `cpu` for the CPU limit, `call` for the wall backstop and `turn` for the turn limit. A listener call and a registry call use their own limits in the same way. They count CPU time, with a wall backstop of three times the limit. A Rust function and a Rust rule have no CPU meter: they end at the wall backstop. The limit of JS with no `await` on a shared thread is `--shared-turn-limit-ms` (1 s). It counts the CPU time of the turn too, with a wall backstop of three times the limit. If the CPU clock of a thread cannot be read, the limit counts wall time. A `stream` route keeps its wall limit (`--route-stream-limit-ms`). A seed call keeps its own limit (`seed.limitMs`).
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
-When a hook passes its limit, the client write gets `hook_timeout`. The hook limits count CPU time: the CPU time of the runtime thread while the hook runs, and of the writer thread while it serves the database calls of the hook. The time in which a thread waits for the OS scheduler does not count, so the wait for the scheduler does not use the CPU limits of a fast hook. Under very high load, a hook can still pass the wall limit for hooks (5 s by default). The wall limit for hooks (`--hook-wall-limit-ms`) still ends a hook that blocks or waits. The `error` event names the limit in its field `limit` (`record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or `hook_wall`). Server code that catches the error of a database call in a hook gets the same name in `reason`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
+When a hook passes its limit, the client write gets `hook_timeout`. The hook limits count CPU time: the CPU time of the runtime thread while the hook runs, and of the writer thread while it serves the database calls of the hook. The time in which a thread waits for the OS scheduler does not count, so the wait for the scheduler does not use the CPU limits of a fast hook. Under very high load, a hook can still pass the wall limit for hooks (5 s by default). The wall limit for hooks (`--hook-wall-limit-ms`) still ends a hook that blocks or waits. The `error` event names the limit in its field `limit` (`record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or `hook_wall`). Server code that catches the error of a database call in a hook gets the same name in `reason`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. A write runtime that is made again takes no write until its new load ends; the wait is in the queue, not in the hook limit. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
+
+Some ends of a call drop its runtime: a time limit, the memory limit, a cut, a call that cannot end, and a call that leaves work behind. A write runtime is then made again. A shared runtime is dropped. Before the drop, the engine drops each JS value that Rust holds of the runtime. When no job is pending and no job failed, the engine then reads the object count of the runtime. When the count is not 0, a JS value is still left, and a drop would stop the process. So the engine keeps the runtime aside and never drops it. The `error` event `runtime_kept` (with `kind` and `obj_count`) records this. Only a defect of the engine can keep a runtime. No client input and no server code can keep one. A hook timeout does not keep a runtime. This is true at each point of the hook: in JS, in a database call, in the copy of a large record, in a JSON conversion, or in a promise job. The bound `MAX_KEPT_RUNTIMES` (8) is the guard for a defect of the engine. Each kept runtime holds its memory for the life of the process, and the count does not go down. When a ninth runtime is kept, the engine writes the `error` event `kept_runtimes_full`. Then `serve` stops in order with exit code 1, and a supervisor can start it again. A shard has its own bound, `shard.maxKeptRuntimes` (see "Sizes of each org and the ceilings"). A `runtime_kept` event is a defect of Ferrobase: report it with the line of the event.
 
 The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended), `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams; or `files.put` finds no free upload slot), `too_large` (a body of `files.put` over `files.maxUploadMb`), `upload_cut` (a body of `files.put` that did not end) and `conflict` (`files.delete` of a file that a record holds). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
 
@@ -5496,6 +6313,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 - A job has a run at least one time for one enqueue. A failure, a stop of the server or the end of its thread can make it run again, so a job must be safe to run again. Each write of a run has a write key, so a run that starts again does not repeat a write that committed.
 - A run that fails goes back to waiting after 10 s, then 20 s, 40 s and so on, up to `--job-retry-max-ms`. After the last attempt the job is `failed`, with its error, and stays for `--failed-job-retention-days`.
 - A job has full authority and no caller. A job that acts for a user uses `db.as(user)`.
+- An `after` run is a row of `_jobs` too (kind `after`), with the same attempts, delays and retention (see "`after` hooks are durable"). The job runner and the after runner each run only the rows of their own kind.
 
 ### Registries
 
@@ -5581,7 +6399,7 @@ A frame reaches the function as a `Uint8Array`. A line longer than `maxLine`, or
 
 **The identity.** A connection has no user until `ctx.authenticate(token)` succeeds. Before that, `ctx.user` is `null` and `ctx.db` throws `unavailable_here`. `ctx.admin.db` has full authority, as in a route. `authenticate` takes an API token or an access token, as a route takes its bearer. A mail client signs in with an API token (an app password): an access token ends after 10 minutes, which is short for a long connection. A wrong token throws `invalid_token` and counts one failure in the throttle class T for the address of the peer. An address over the limit of class T gets no check of its token: the call throws `invalid_token`, and the refusal does not count again. The identity applies from the next call: in the call that authenticates, `ctx.user` and `ctx.db` do not change. Rust holds the identity, never the state. Before each call, and before each write, `begin` and commit of a call, Rust checks it again. An ended session, a disabled user, a revoked token or a role that changed drops the identity: the next call has `ctx.user` `null`, and a write of the call that is running fails with `session_ended`. An API token with only the scope `read` cannot write. A valid token with no `read` scope cannot sign in: `authenticate` throws `insufficient_scope`, the connection keeps the identity that it had, and the throttle counts no failure (the token is valid).
 
-**Output.** `ctx.write(data)` sends a text (UTF-8) or bytes to this connection only. It resolves when the server has the bytes in the output buffer of the connection (256 KiB). When the buffer or the total of `listeners.bufferMb` is full, `write` waits for the peer to read. A peer that reads nothing holds the call until the call limit, and then the connection closes. A write of more than 1 MiB at one time goes out in pieces. Await each `write`: a write that is not awaited when the call ends fails the call. The rest of the output after a call must go out in `listeners.frameMs`, or the connection is cut. In `db.transaction`, `write` and `authenticate` throw `unavailable_here`.
+**Output.** `ctx.write(data)` sends a text (UTF-8) or bytes to this connection only. It resolves when the server has the bytes in the output buffer of the connection (256 KiB). When the buffer or the total of `listeners.bufferMb` is full, `write` waits for the peer to read. A peer that reads nothing holds the call until the wall backstop of the call limit (three times `listeners.callLimitMs`), and then the connection closes. A write of more than 1 MiB at one time goes out in pieces. Await each `write`: a write that is not awaited when the call ends fails the call. The rest of the output after a call must go out in `listeners.frameMs`, or the connection is cut. In `db.transaction`, `write` and `authenticate` throw `unavailable_here`.
 
 **The binds.** A listener accepts nothing until the operator binds it with the key `listeners.bind` (flag `--listen`, which repeats; env `FERROBASE_LISTENERS_BIND`; the value forms are in "Rust packages", "Listeners"). For a JS listener only the form `<package>.<name>=<loopback address>:<port>/plain` exists, for example:
 
@@ -5593,7 +6411,7 @@ An other form is `listener_needs_tls`: a JS listener has no TLS until a later ve
 
 `ferrobase dev` and `ferrobase test-server` bind each JS listener that no `--listen` value names on `127.0.0.1` with a free port. A `--listen` value wins. `test-server` binds on `127.0.0.1` only: a `--listen` value with another address is refused. The line `listener_bound` has `source`: `value` for a `--listen` value and `default` for an automatic bind. In `@ferrobase/client/testing`, `server.listeners['notes.hello']` is `{ host, port }`, and a test connects with `node:net`. In `test-server`, the idle limit and the frame limit of a connection run on the clock of the harness, so `server.clock.advance(ms)` moves them. The call limit runs on the real timer. A port below 1024 needs the capability `CAP_NET_BIND_SERVICE` on Linux (see "Rust packages", "Ports below 1024"); the error is `listener_bind`.
 
-**The settings.** Each key is a flag of `serve`, `dev` and `test-server`, and a key of the env, the `.env` file and the configuration file.
+**The settings.** Each key is a flag of `serve`, `dev` and `test-server`, and a key of the env, the `.env` file and the configuration file. `test-server` has a new data directory, so it reads no `.env` file and no configuration file.
 
 | Key | Flag | Default | Largest | Meaning |
 |---|---|---|---|---|
@@ -5602,22 +6420,22 @@ An other form is `listener_needs_tls`: a JS listener has no TLS until a later ve
 | `listeners.maxConnectionsPerAddress` | `--listeners-max-connections-per-address` | 32 | 10,000 | Open connections of one peer address on all JS listeners together |
 | `listeners.calls` | `--listeners-calls` | a quarter of the places | the places | Listener calls at one time |
 | `listeners.waitMs` | `--listeners-wait-ms` | 5,000 | 60,000 | Wait of a call for a place. 0 refuses at once when no place is free |
-| `listeners.callLimitMs` | `--listeners-call-limit-ms` | 10,000 | 600,000 | Time limit of one call. At least 1 |
+| `listeners.callLimitMs` | `--listeners-call-limit-ms` | 10,000 | 600,000 | CPU time limit of one call. A call also ends at a wall backstop of three times this limit. At least 1 |
 | `listeners.frameMs` | `--listeners-frame-ms` | 60,000 | 600,000 | Time from the first byte of a frame to its end, and time to send the rest of the output. At least 1 |
 | `listeners.bufferMb` | `--listeners-buffer-mb` | 256 | 65,536 | Bytes of frames and of output buffers that Rust holds for all connections |
 
 A connection over a cap, or over the budget of the class L of the throttle (600 connections in 5 minutes for one address), closes with no byte, before any call runs. Listener calls hold at most `listeners.calls` places. Route calls, registry calls and listener calls together hold at most half of the places, so `after` runs keep the other half. A call that waits more than `listeners.waitMs` for a place sends the close reply and closes, with the `warn` line `listener_busy`. When an app has a package with the `listen` grant, the default of `--shared-idle-runtimes` is 1, not 0: with no idle runtime, one frame costs about 5 ms on a shared thread (measured on macOS, Apple Silicon), and with one it costs under 0.1 ms. A value that you give wins. A grant change or a package operation that gives the `listen` grant takes this default at the next start of the pool.
 
-**A swap and a stop.** A connection runs on the code that was current when it opened. At a swap, a connection with no call running gets the close reply and closes at once. A connection with a call running closes when the call ends, at most `listeners.callLimitMs` later. A restart of `ferrobase dev` is a swap, and it waits at most 15 s for the calls that run. A listener that the new code does not define keeps its socket: each new connection on it closes with no byte, and the log gets one `warn` line `listener_not_defined`. A listener that the new code adds is not bound until a restart: one `warn` line `listener_not_bound` in `serve`. A swap is never refused because of listeners. At the stop of `serve`, each listener stops accepting, each connection gets the close reply, and the calls that run are cut after a short grace (5 s). The log gets one `info` line `listeners_stopped` with the count of closed connections.
+**A swap and a stop.** A connection runs on the code that was current when it opened. At a swap, a connection with no call running gets the close reply and closes at once. A connection with a call running closes when the call ends. In `serve`, that is at most the wall backstop later: three times `listeners.callLimitMs` (30 s by default), because a call that waits uses no CPU time. A restart of `ferrobase dev` is a swap. It waits for the calls that run for the smaller of `listeners.callLimitMs` and 15 s, and then it cuts them. A listener that the new code does not define keeps its socket: each new connection on it closes with no byte, and the log gets one `warn` line `listener_not_defined`. A listener that the new code adds is not bound until a restart: one `warn` line `listener_not_bound` in `serve`. A swap is never refused because of listeners. At the stop of `serve`, each listener stops accepting, each connection gets the close reply, and the calls that run are cut after a short grace (5 s). The log gets one `info` line `listeners_stopped` with the count of closed connections.
 
 **The log.** No line holds a frame byte, an output byte, the state or a token. The peer address is in `debug` lines only. `debug` lines give each open and each close, with the reason: `peer`, `close`, `idle`, `frame_slow`, `frame_too_large`, `cap`, `address_cap`, `throttle`, `swap`, `stop`, `call_failed`, `session_ended`, `busy` or `not_defined`. The `warn` lines are `listener_busy`, `listener_result_invalid`, `listener_not_defined` and `listener_not_bound`. An `error` of a call (a throw) goes to Sentry with the call site only, with no frame and no state. The message of a thrown error goes to the local log, so do not put frame text or a token in it. The span of a call is `ferrobase.listener`, with `listener`, `connection` and `call` (`connect` or `frame`).
 
 **Risks to know.**
 
 - A plain loopback listener behind a local TLS proxy sees each client as a loopback peer. The caps per address, the class L and the class T then count all clients as one address.
-- `listeners.bufferMb` is one total for frames and output of all connections. A few connections that read slowly can fill it, and then the frames of other connections wait. The call limit frees the total in 10 s at most, but under such a load each connection is slow.
+- `listeners.bufferMb` is one total for frames and output of all connections. A few connections that read slowly can fill it, and then the frames of other connections wait. A slow reader uses no CPU time, so the wall backstop of the call (three times `listeners.callLimitMs`, 30 s by default) frees the total. Under such a load each connection is slow.
 - An IPv6 address counts by its /64 in the caps and in the throttle. A provider that gives one /64 to many users makes them share the caps.
-- A slow reader holds a place of the listener class until the call limit (10 s by default). Many slow readers can take all the listener places, and then new calls get `listener_busy`.
+- A slow reader uses no CPU time. Thus it holds a place of the listener class until the wall backstop of the call: three times `listeners.callLimitMs`, 30 s by default. Many slow readers can take all the listener places, and then new calls get `listener_busy`.
 
 The spec is `docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, section 8, and section 18 for what the build changed.
 
@@ -5634,8 +6452,112 @@ The spec is `docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, sectio
 ### Authority and raw SQL
 
 - `db` has full authority: no row rule and no field rule applies. `db.as(user)` has the authority of that user.
-- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`.
+- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`. For SQL as a user, use `db.read` (see "Read SQL as a user").
 - Server code is trusted. It is not a sandbox against the author of the app.
+
+### Read SQL as a user
+
+`db.read(fn)` runs read-only SQL with the rules of a user: joins, groups and reports across the collections that the package can address. The spec is section 6.5a of `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+```ts
+import { routes } from 'ferrobase:server'
+
+routes.get('/notes/titles', async (request, ctx) => {
+    const rows = await ctx.db.read(async (read) => {
+        const n = read.alias('n')
+        const a = read.alias('a')
+        const title = read.field('notes/notes', 'title')
+        const q = read.sql`
+            SELECT ${n}.${title} AS title, ${a}.name AS author
+            FROM ${read.table('notes/notes')} AS ${n} LEFT JOIN ${read.table('notes/authors')} AS ${a} ON ${a}.id = ${n}.author
+            WHERE ${n}.owner = ${ctx.user.id} AND ${n}.private = ${false}
+            ORDER BY natural(${n}.${title})`
+        return read.all<{ title: string; author: string | null }>(q, { timeoutMs: 5000, signal: request.signal })
+    })
+    return Response.json(rows)
+})
+```
+
+- **Where.** `read` is on `ctx.db` of a route with a caller, of a function (`rpc.define`) and of a function rule of a channel. It is on `db.as(user)` (a job, an `after` hook, a registry function) and on `ctx.admin.db.as(user)`. In a listener, `ctx.db.read` works from the call after `ctx.authenticate`, while `ctx.user` is not null. In the call that authenticates, `ctx.db` has no user yet, and `read` throws `unavailable_here`.
+- **Where not.** Full authority has no `read`: `db.read` and `ctx.admin.db.read` throw `unavailable_here`. Full authority has `db.sql`. A guard, a `before` or `beforeCommit` hook, a data step and an open transaction throw `unavailable_here` too: `tx` has no `read`. While a transaction of the call is open, each request of an open read throws `unavailable_here`. The end of the read and the close of a stream still work.
+- **One snapshot.** `db.read` opens one snapshot on a reader of its own, calls `fn(read)`, and ends the snapshot when the promise of `fn` settles, also on a throw. A use of `read` after that is `invalid_request`.
+- **The pieces.** `read.table('pkg/name')` is the rows of the collection that the user may read; a field that a field rule hides is null. Its columns are `id` and the fields, with no `_version`. `read.field(collection, field)` is a checked, quoted column name; `read.alias(name)` is a checked, quoted alias (`[A-Za-z_][A-Za-z0-9_]{0,63}`, not a table name, not with `_`, `sqlite_` or `pragma_` first). `read.join(fragments, separator)` joins fragments; the separator is a fragment or SQL text. In `` read.sql`…` `` a fragment is joined and each other `${value}` is a bound value, as in `db.sql`. An unknown collection, field or alias throws `invalid_request` at once, and a collection of a package that is no peer throws `collection_not_a_peer`.
+- **Hidden rows.** A row that the read rule hides is never a row of the result. A collection whose read rule keeps a correlated `_exists` (for example, one with two row fields) has a barrier. Then an expression of the statement does not run on a hidden row, and a filter of the statement on it does not use an index of its table. Other rules (a grant rule with one row field, a rule with no `_exists`) have no barrier and keep the index plans. This is a known limit: when the statement reads the table through an index on a column that the rule does not read, an expression can run on a hidden row. Its error (for example an integer overflow) can then tell that the row exists. Server code has full authority, so this limit gives it no more access than `db` gives.
+- **Bind literal values.** A statement reads a table only through `read.table`. The server scans the text parts, and it refuses these with `invalid_request`:
+  - a word, a quoted name or a whole string that is the name of a table, a view or a virtual table module;
+  - a word or a quoted name that starts with `_`, `sqlite_` or `pragma_`;
+  - a string that starts with `sqlite_` or `pragma_`;
+  - a parameter mark (`?`, `:x`, `@x`, `$x`, `#x`).
+
+  The message names the word, the piece and the byte position. So write `${'notes_notes'}`, not `'notes_notes'`. A CTE, an alias or a column with such a name is refused too. A CTE with another name works, also `SELECT count(*) FROM c`.
+- **Read only.** A write word outside strings and comments is `forbidden_sql` with reason `read_only`. The write words are `INSERT`, `UPDATE`, `DELETE`, `REPLACE` (but not `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`, `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`. Write a column with such a name with `read.field`. The authorizer allows only `SELECT`, a read of a table that a fragment holds, a CTE of the statement, `json_each` and `json_tree` (over a bound value, and also over a column of a fragment, such as a `json` field), and the functions of the allow-list. Each other action is `forbidden_sql`. The statement must be one read-only statement.
+- **One space between pieces.** The server puts one space between each two pieces, so a piece never joins a word, a string or a name of the next piece.
+- **`read.all(q, { timeoutMs, signal })`** gives all rows, with no fixed row count. The JSON of the answer is bounded by the memory of the call: 16 MiB (`--shared-call-memory-mb`), or the `routeMemoryMb` of the package in a route call or an `rpc.define` call of a package that sets it (see "Packages"). SQLite's `SQLITE_LIMIT_LENGTH` of the read has the same bound. The server counts the bytes of the JSON text, with each escape (a `"` counts 2 bytes), not the size of the rows in the JS heap, which can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that alone is larger than this bound is `too_many_rows` too. A large result streams, or its package raises `routeMemoryMb`.
+- **`read.stream(q, { timeoutMs, signal, batch })`**, also `` read.stream`…` ``, gives batches of rows of one statement on one cursor. A batch has at most `batch` rows (1 to 1,000, default 500) and at most 1 MiB (one row alone can pass it). A `break` or a throw in the loop closes the statement. One stream at a time is open in a read; a second one is `invalid_request`.
+- **A large route body streams too.** A route body that is larger than the memory of the call must be a `ReadableStream`. Each pull of the stream reads one batch, and the read stays open until the last batch. Do not join the batches into one body: that body can pass the memory of the call, and the route then answers `server_error`. The `fn` of `db.read` stays pending while the stream pulls, and it ends after the last batch (or at `cancel`):
+
+  ```ts
+  import { routes } from 'ferrobase:server'
+
+  routes.get('/notes/export', async (request, ctx) => {
+      let rows: AsyncIterator<{ title: string }[]> | null = null
+      let opened = (): void => {}
+      const isOpen = new Promise<void>((resolve) => { opened = resolve })
+      let finish = (): void => {}
+      const finished = new Promise<void>((resolve) => { finish = resolve })
+      let failure: unknown = null
+      const reading = ctx.db.read(async (read) => {
+          rows = read.stream<{ title: string }>`SELECT title FROM ${read.table('notes/notes')}`[Symbol.asyncIterator]()
+          opened()
+          await finished
+      }).catch((error) => { failure = error; opened() })
+      const encoder = new TextEncoder()
+      const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+              await isOpen
+              if (failure !== null || rows === null) throw failure
+              let step: IteratorResult<{ title: string }[]>
+              try {
+                  step = await rows.next()
+              } catch (error) {
+                  // The fn of db.read must end, or the read stays open until the end of the call.
+                  finish()
+                  throw error
+              }
+              if (step.done) {
+                  finish()
+                  await reading
+                  controller.close()
+                  return
+              }
+              controller.enqueue(encoder.encode(step.value.map((row) => `${row.title}\n`).join('')))
+          },
+          cancel() { finish() },
+      })
+      return new Response(body, { headers: { 'content-type': 'text/plain' } })
+  })
+  ```
+- **`read.explain(q)`** gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`); the statement does not run. The plan shows the tables, the indexes and the subqueries of the fragments, never a row value. An error of SQLite holds its message only, never the made text. An `EXPLAIN` statement in `read.all` gives the program of the made statement, and so shows the SQL of the fragments (the rules), never a bound value. This is accepted: server code is trusted, and it has full authority (`db.sql`).
+- **`read.collections()`** gives the collections that the statements that ran read so far, through `read.table` and through their rules, sorted.
+- **Time.** `timeoutMs` (1 to 30,000 ms, default 30,000) is the work of one statement, the prepare and the steps, not the wait between batches. Past it: `hook_timeout`, reason `read_statement`. An abort of `signal` stops the statement, and the promise rejects with `signal.reason`. `holdMs` of `db.read(fn, { holdMs })` (1 to `--read-hold-max-ms`, default 120,000 ms, or `--read-hold-max-ms` when it is lower) is the longest time that the read holds its snapshot; past it the next request gets `read_expired`.
+- **Stop rounds.** A read holds the WAL while it is open. A stop round of the WAL ceiling (`--wal-ceiling-mb`) ends each read at once, also between two statements, and its next request gets `server_busy`. Start the read again.
+- **Counts and sizes.** A call has at most 4 open reads (a fifth is `invalid_request`), and the end of the call ends them. A dropped read cancels its statement. One statement has at most 512 KiB of text pieces, 65,536 pieces, 2 MiB of made text, and 32,766 bound values (with the values of the fragments). A `LIKE` or `GLOB` pattern is at most 1,000 bytes. A long list is one bound value: `IN (SELECT value FROM json_each(${ids}))`.
+- **`fold` and `natural`.** Each connection has the SQL functions `fold(text)` (full Unicode case folding, no locale) and `natural(text)` (the fold, with each run of digits as a two-digit count and the digits without leading zeros, so `A-2` sorts before `A-10`). `db.sql` has them too. NULL gives NULL. A real number fails the statement: write `natural(CAST(x AS TEXT))`. `@ferrobase/client/text` exports the same `fold` and `natural` for JS; compare two keys by their UTF-8 bytes.
+- **Statistics.** The server runs `PRAGMA optimize` after the migrations at each open and once a day before a write, and the readers then plan with the new statistics. A read that is open keeps the statistics of its start for its life. The log event is `sql_optimize`.
+
+```ts
+import { db, type User } from 'ferrobase:server'
+
+export async function longTitles(user: User): Promise<number> {
+    return db.as(user).read(async (read) => {
+        let count = 0
+        for await (const batch of read.stream<{ title: string }>`SELECT title FROM ${read.table('notes/notes')}`) {
+            for (const row of batch) if (row.title.length > 80) count += 1
+        }
+        return count
+    })
+}
+```
 
 ### What server code does not have
 
@@ -5742,7 +6664,7 @@ Flags of `serve`:
 - `--wal-ceiling-mb <n>` (256 by default, at least 1): the ceiling of the WAL file of the database. When a long read keeps the WAL file growing above it, the server stops the reads that run, with `server_busy` (the client sends them again), and SQLite cuts the file back to the ceiling.
 
 - `--channels-max-subscriptions <n>`, `--channels-max-message-bytes <bytes>`, `--channels-publish-per-second <n>` and `--channels-queue-messages <n>`: the channel limits above. Each is also a deployment key (`channels.maxSubscriptions`, `channels.maxMessageBytes`, `channels.publishPerSecond`, `channels.queueMessages`) of the env, the flag or the file. The server tells the first two in `ready.limits.maxChannels` and `ready.limits.maxChannelBytes`. A channel can set its own `maxBytes` (up to 65,536) and `publishPerSecond` (up to 50).
-- `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the call limit in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limit of the routes: `--route-calls`, `--route-wait-ms` and `--call-limit-ms` (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes the call limit is `timeout`, with the `seq` of the writes that already committed.
+- `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the wall backstop of the call limit (`--call-wall-limit-ms`) in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limits of the routes: `--route-calls`, `--route-wait-ms`, `--call-limit-ms` (CPU time) and `--call-wall-limit-ms` (wall time) (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes a call limit is `timeout`, with the `seq` of the writes that already committed.
 - `--convert-workers <n>`, `--convert-wait-ms <ms>`, `--convert-memory-mb <mb>`, `--convert-cpu-ms <ms>`, `--convert-timeout-ms <ms>` and `--convert-background-workers <n>` (1 by default, 1 to 64): the convert limits above. Each is also the key `convert.<name>` of the configuration (a deployment value), and the flag wins.
 - `--convert-require-landlock <true|false>` (`convert.requireLandlock`, true by default): on Linux, refuse to convert on a kernel with no Landlock, the read limit of a worker. With false, a worker there runs with no read limit, and the server writes a WARN line. It has no effect on macOS (see "Convert").
 
@@ -6168,7 +7090,7 @@ The router writes the `set` of each org into `orgs/<slug>/runtime/set.json`. It 
 - the plan's `set`;
 - `http.publicUrl` = `<publicScheme>://<slug>.<baseDomain>[:<publicPort>]`;
 - `backup.s3.prefix` = `<plan prefix>/<org id>`, or `<org id>` when the plan has no prefix, when the plan's `set` or the env sources of the org set `backup.target` to `s3` or give a `backup.s3.*` key. `files.s3.prefix` has the same rule with `files.store` and the `files.s3.*` keys. Only these sources can hold the operator's S3 keys, so those keys never reach the objects of another org. An org with a local store gets no prefix, and its open logs no `files_s3_keys_unused` or `backup_s3_keys_unused`.
-- each process ceiling that is a key of the org (for example `sync.maxConnections`, `files.maxUploadMb`, `routes.calls`, `serverCode.jobConcurrency`, `serverCode.sharedIdleRuntimes`): the plan's value, else the default of the core. Thus a file of the org cannot raise it. The list is `CEILINGS` in `crates/ferrobase-router/src/org_files.rs`.
+- each process ceiling that is a key of the org (for example `sync.maxConnections`, `files.maxUploadMb`, `routes.calls`, `serverCode.jobConcurrency`, `serverCode.sharedIdleRuntimes`): the plan's value, else the default of the core. Thus a file of the org cannot raise it. The list is `CEILINGS` in `crates/ferrobase-router/src/org_files.rs`. Two ceilings are wall backstops: `serverCode.callWallLimitMs` and `serverCode.hookWallLimitMs`. When the plan does not give a backstop, the router calculates it from the plan's limit with the rule of the core. `serverCode.callWallLimitMs` is 3 × `serverCode.callLimitMs`. `serverCode.hookWallLimitMs` is `serverCode.transactionHookLimitMs`. Thus a plan that raises a limit does not get a backstop below that limit, which the core refuses.
 
 The `operator.env` of the org is the reset link line (see `[apps]`), then `<root>/operator.env`, then `control/orgs/<slug>.env` (it wins). Only `FERROBASE_*` lines are kept. At least one of the two sources must exist, and each must be a regular file of the router's uid with the mode 0600 or 0400. Else the org does not open. `FERROBASE_SECRET_KEY` is refused in both: each org makes its own `secret.key`. Both files are written through a temp file, an fsync and a rename. A shard never owns `control/`, so a shard cannot change its own env source.
 
@@ -6460,7 +7382,7 @@ A `call()` of the client rejects with a `FerrobaseError`. The code is one of the
 | `too_many_calls` | `callResult` | The connection already has `rpc.maxInFlight` calls with no answer |
 | `result_too_large` | `callResult`, with `seq` when a write stayed | The answer does not fit in one frame. The writes of the call stay committed |
 | `id_in_use` | `callResult` | A call with this id has no answer yet |
-| `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms`. The writes that committed stay |
+| `timeout` | `callResult`, with `seq` when a write stayed | The call passed `--call-limit-ms` (CPU time) or `--call-wall-limit-ms` (wall time). The writes that committed stay |
 | `server_busy` | `callResult` | No place in `--route-wait-ms`; or a fault of the check of the caller before a write |
 | `invalid_request` | `callResult` | The arguments do not fit the type of a Rust function. The handler did not run |
 | `session_ended` | `callResult` | The check before a write found the caller gone. The server closes the socket with 4003. A function that throws this code itself does not close the socket |

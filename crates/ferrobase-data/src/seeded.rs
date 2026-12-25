@@ -10,7 +10,7 @@ use crate::{
     names::{CollectionName, RowId},
 };
 
-/// The DDL of `_seeded` and `_seed_runs` (ruling 25), run by `Database::open` as `PACKAGES_DDL` is. **[hard]**
+/// The DDL of `_seeded` and `_seed_runs` (ruling 25), run by `Database::open` as `PACKAGES_DDL` is. **\[hard\]**
 pub const SEEDED_DDL: &str = "CREATE TABLE IF NOT EXISTS _seeded (
     package TEXT NOT NULL,
     env TEXT NOT NULL,

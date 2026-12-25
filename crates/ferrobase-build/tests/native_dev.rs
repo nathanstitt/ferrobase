@@ -254,6 +254,7 @@ async fn a_companion_keeps_its_fields_in_dev_with_maps() {
         companion: Some("@acme/fields-client".into()),
         companion_missing: None,
         routes: None,
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: None,

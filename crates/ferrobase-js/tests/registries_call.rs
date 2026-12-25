@@ -76,12 +76,7 @@ fn server_from(bundle: Bundle, settings: PoolSettings) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -174,6 +169,22 @@ fn the_context_has_db_with_full_authority_and_as_with_the_rules_of_the_caller() 
     let alice = alice();
     assert_eq!(server.greet(input.clone(), Some(&alice)), [answered(&format!("{}/member all:1 mine:0", test_id("alice")))]);
     assert_eq!(server.greet(input, None), [answered("nobody all:2 mine:none")]);
+}
+
+/// `ctx.as.read` of a function entry (plan user-sql-read): a read with SQL as the caller, with the read rule of the
+/// caller. The twin: `ctx.db` (full authority) sees both notes.
+#[test]
+fn ctx_as_reads_with_sql_as_the_caller() {
+    let server = server(
+        "registries.provide('test.greeters', async (input, ctx) => {
+    await ctx.db.create('notes/notes', { title: 'mine', owner: ctx.user.id })
+    await ctx.db.create('notes/notes', { title: 'theirs', owner: input.owner })
+    const own = await ctx.as.read(async (read) => read.all(read.sql`SELECT title FROM ${read.table('notes/notes')} ORDER BY title`))
+    return { greeting: own.map((row) => row.title).join(',') + ' all:' + (await ctx.db.find('notes/notes')).length }
+})",
+    );
+    let input = json!({ "name": "x", "owner": test_id("bob") });
+    assert_eq!(server.greet(input, Some(&alice())), [answered("mine all:2")]);
 }
 
 /// P2 (spec 6.6, test 5).
@@ -485,6 +496,7 @@ fn a_registry_call_whose_target_is_not_a_function_entry_of_the_table_fails_close
                 input: json!({ "input": { "name": "x" }, "registry": "test.greeters", "entry": 0, "user": null }).to_string(),
                 origin,
                 limit: Duration::from_secs(3600),
+                wall_limit: ferrobase_js::call_backstop(Duration::from_secs(3600)),
                 job: None,
                 route: None,
                 seq: None,

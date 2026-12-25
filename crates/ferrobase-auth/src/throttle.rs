@@ -51,6 +51,11 @@ pub enum LimitClass {
     R,
     /// Each accepted connection of a package listener (mail-1a, spec ruling 34), by address.
     L,
+    /// Package sessions (G10, R18 and T5): each proof-code mail, `ensure` and `start`, by client address
+    /// (`auth.throttle.packageSessions` in 15 minutes); each proof-code mail by the normal-form email
+    /// (`auth.throttle.packageCodesPerEmail` in `auth.throttle.windowMinutes`); each email-proof start by the target
+    /// user ([`crate::package_sessions::PACKAGE_STARTS_PER_TARGET`] in 15 minutes, counted just before the insert).
+    K,
 }
 
 /// What a counter counts.
@@ -68,6 +73,8 @@ pub enum ThrottleKey {
     /// The id of a user: the server call `ctx.auth.events` counts in class G by the caller's user id, because server code
     /// may not have the client address.
     User(String),
+    /// A key of [`Throttle::check_ceiling`], whose limit and window the caller gives at each call.
+    Ceiling(String),
 }
 
 impl std::fmt::Debug for ThrottleKey {
@@ -79,6 +86,7 @@ impl std::fmt::Debug for ThrottleKey {
             ThrottleKey::UnknownName(_) => f.write_str("UnknownName(..)"),
             ThrottleKey::Pending(_) => f.write_str("Pending(..)"),
             ThrottleKey::User(_) => f.write_str("User(..)"),
+            ThrottleKey::Ceiling(_) => f.write_str("Ceiling(..)"),
         }
     }
 }
@@ -91,6 +99,7 @@ enum KeyKind {
     UnknownName,
     Pending,
     User,
+    Ceiling,
 }
 
 impl ThrottleKey {
@@ -101,6 +110,7 @@ impl ThrottleKey {
             ThrottleKey::UnknownName(_) => KeyKind::UnknownName,
             ThrottleKey::Pending(_) => KeyKind::Pending,
             ThrottleKey::User(_) => KeyKind::User,
+            ThrottleKey::Ceiling(_) => KeyKind::Ceiling,
         }
     }
 }
@@ -198,11 +208,30 @@ impl Map {
     }
 }
 
+/// Whether the auth service counts the limits of spec 14.2 ([`Throttles::Counted`], each server) or holds them
+/// ([`Throttles::Held`], only a start of `ferrobase test-server` by default, plan test-e2e Task 5c): one Playwright worker
+/// is one client address, and a long suite of it passes the limits of one address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Throttles {
+    /// Each class counts.
+    #[default]
+    Counted,
+    /// Each class of auth allows each request and counts nothing: A, M, T, P, S, G, R and K, and the ceilings of
+    /// [`Throttle::check_ceiling`] (the demo ceiling of a package). Class L (the connections of the
+    /// package listeners) is no limit of auth and still counts. The limits that the database holds (the wrong codes of a
+    /// second factor, `auth.mfa.*`) are not in the throttle and still apply.
+    Held,
+}
+
 /// The counters of the limits of spec 14.2.
 pub struct Throttle {
     timer: Arc<dyn Timer>,
     rules: HashMap<(LimitClass, KeyKind), Rule>,
     maps: HashMap<(LimitClass, KeyKind), Mutex<Map>>,
+    /// The counters of [`Throttle::check_ceiling`].
+    ceilings: Mutex<Map>,
+    /// [`Throttles::Held`]: each class but L, and each ceiling, allows each request and counts nothing.
+    held: bool,
 }
 
 impl Throttle {
@@ -229,11 +258,42 @@ impl Throttle {
             ((LimitClass::G, KeyKind::User), requests(600, minutes(5))),
             ((LimitClass::L, KeyKind::Address), requests(600, minutes(5))),
             ((LimitClass::R, KeyKind::Address), requests(3000, minutes(5))),
+            ((LimitClass::K, KeyKind::Address), requests(settings.throttle_package_sessions, minutes(15))),
+            ((LimitClass::K, KeyKind::Name), requests(settings.throttle_package_codes_per_email, window)),
+            // The email-proof starts of one target user (decision D3). A check does not count: the start counts with
+            // `fail` in its write just before the insert, so a refused start uses none of the target's budget.
+            ((LimitClass::K, KeyKind::User), failures(crate::package_sessions::PACKAGE_STARTS_PER_TARGET, minutes(15))),
         ]
         .into_iter()
         .collect();
         let maps = rules.keys().map(|key| (*key, Mutex::new(Map::default()))).collect();
-        Throttle { timer, rules, maps }
+        Throttle { timer, rules, maps, ceilings: Mutex::new(Map::default()), held: false }
+    }
+
+    /// [`Throttle::new`] that counts as `throttles` says.
+    #[must_use]
+    pub fn with_throttles(settings: &AuthSettings, timer: Arc<dyn Timer>, throttles: Throttles) -> Throttle {
+        Throttle { held: throttles == Throttles::Held, ..Throttle::new(settings, timer) }
+    }
+
+    /// True when the throttle holds `class`: [`Throttles::Held`], and a class of auth (not L).
+    fn holds(&self, class: LimitClass) -> bool {
+        self.held && class != LimitClass::L
+    }
+
+    /// As [`Throttle::check`] for a rule that the caller gives at each call (each request counts): the demo ceiling of
+    /// a package (`DEMO_STARTS_PER_HOUR`). One key is used with one limit and one window; the counters of all such keys are
+    /// in one map, bounded at [`MAX_KEYS`]. [`Throttles::Held`] holds it as it holds a class of auth.
+    ///
+    /// # Errors
+    ///
+    /// `rate_limited` (429) with `retry_after`.
+    pub fn check_ceiling(&self, key: &ThrottleKey, limit: u32, window: Duration) -> AuthResult<()> {
+        if self.held {
+            return Ok(());
+        }
+        let rule = Rule { limit, window, each_request: true, lock: None };
+        check_rule(rule, &self.ceilings, key, self.timer.now_ms())
     }
 
     /// The same counters with the limit `limit` for each rule of `class` (feature `test-support`): a test of a server
@@ -256,26 +316,11 @@ impl Throttle {
     ///
     /// `rate_limited` (429) with `retry_after`: the seconds until the count falls below the limit (or the lock ends).
     pub fn check(&self, class: LimitClass, key: &ThrottleKey) -> AuthResult<()> {
+        if self.holds(class) {
+            return Ok(());
+        }
         let Some((rule, map)) = self.lookup(class, key) else { return Ok(()) };
-        let now = self.timer.now_ms();
-        let length = bucket_length(rule);
-        let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(counter) = map.counters.get_mut(key) {
-            let current = counter.advance(now.div_euclid(length));
-            if let Some(until) = counter.locked_until {
-                if now < until {
-                    return Err(limited(until - now));
-                }
-                counter.locked_until = None;
-            }
-            if counter.total() >= u64::from(rule.limit) {
-                return Err(limited(until_below(counter, rule, current, length) - now));
-            }
-        }
-        if rule.each_request {
-            count(&mut map, key, now, length, rule);
-        }
-        Ok(())
+        check_rule(rule, map, key, self.timer.now_ms())
     }
 
     /// Counts a failure of `key` in `class`. For class S the count that reaches the limit starts the lock.
@@ -286,6 +331,9 @@ impl Throttle {
     /// As [`Throttle::fail`], and true when this failure started the lock of `key` (class S). Under the map's mutex, so
     /// of two failures at once only one starts the lock: the caller writes one event for it.
     pub fn fail_locks(&self, class: LimitClass, key: &ThrottleKey) -> bool {
+        if self.holds(class) {
+            return false;
+        }
         let Some((rule, map)) = self.lookup(class, key) else { return false };
         let now = self.timer.now_ms();
         let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
@@ -322,13 +370,35 @@ impl Throttle {
     /// True when no map holds a key.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.maps.values().all(|map| map.lock().unwrap_or_else(PoisonError::into_inner).counters.is_empty())
+        self.maps.values().chain([&self.ceilings]).all(|map| map.lock().unwrap_or_else(PoisonError::into_inner).counters.is_empty())
     }
 
     fn lookup(&self, class: LimitClass, key: &ThrottleKey) -> Option<(Rule, &Mutex<Map>)> {
         let at = (class, key.kind());
         Some((*self.rules.get(&at)?, self.maps.get(&at)?))
     }
+}
+
+/// The check of [`Throttle::check`] of `key` on `map` with `rule` at the time `now`.
+fn check_rule(rule: Rule, map: &Mutex<Map>, key: &ThrottleKey, now: i64) -> AuthResult<()> {
+    let length = bucket_length(rule);
+    let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(counter) = map.counters.get_mut(key) {
+        let current = counter.advance(now.div_euclid(length));
+        if let Some(until) = counter.locked_until {
+            if now < until {
+                return Err(limited(until - now));
+            }
+            counter.locked_until = None;
+        }
+        if counter.total() >= u64::from(rule.limit) {
+            return Err(limited(until_below(counter, rule, current, length) - now));
+        }
+    }
+    if rule.each_request {
+        count(&mut map, key, now, length, rule);
+    }
+    Ok(())
 }
 
 /// The length of one bucket in milliseconds, at least 1.

@@ -1,0 +1,17 @@
+{
+    "uid": "w07@example.test",
+    "component": "VEVENT",
+    "summary": "One\r\nX-INJECTED-SUMMARY:1\rtwo\nthree; four, five \\ six",
+    "description": null,
+    "location": "Room\r\nX-INJECTED-LOCATION:1",
+    "start": 1784116800000,
+    "end": 1784122200000,
+    "allDay": false,
+    "tz": "Europe/Berlin\r\nX-INJECTED-TZ:1",
+    "rrule": "FREQ=DAILY\r\nX-INJECTED-RRULE:1",
+    "recurrenceEnd": null,
+    "status": "CONFIRMED\r\nX-INJECTED-STATUS:1",
+    "due": null,
+    "transp": "OPAQUE;X=1",
+    "organizer": "ann@example.test\r\nATTENDEE:mailto:x@example.test"
+}
