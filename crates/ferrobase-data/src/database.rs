@@ -29,6 +29,7 @@ use crate::{
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
+    connection::MAX_STORED_VALUE_BYTES,
     departures::{DEPARTURES_DDL, HORIZONS_DDL, ScopeChanges, Watch, WatchError, WatchSet},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
@@ -41,7 +42,7 @@ use crate::{
     packages::PackageAccess,
     raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, TriggerMap, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
-    scalar::{Row, Scalar, User, Value, value_problem},
+    scalar::{Row, Scalar, User, Value, text_bytes, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
     seed::SeedSource,
     server_read::{ByteStop, RowsWithin},
@@ -1629,7 +1630,20 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
     if complete && let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
         return Err(invalid(field, format!("field \"{field}\" is missing")));
     }
-    Ok(())
+    check_sizes(name, row)
+}
+
+/// Refuses a value above [`MAX_STORED_VALUE_BYTES`] and names its field. It runs before a rule or a statement binds
+/// the value too: SQLite refuses it there with no field name.
+fn check_sizes(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
+    match row.iter().find(|(_, value)| text_bytes(value) > MAX_STORED_VALUE_BYTES) {
+        Some((field, _)) => Err(WriteError::InvalidRow {
+            collection: name.clone(),
+            message: format!("field \"{field}\" is larger than the store limit of {MAX_STORED_VALUE_BYTES} bytes"),
+            field: Some(field.clone()),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Refuses a new row whose id is no ULID. Only an insert is checked: the merged row of an update keeps
@@ -1790,6 +1804,12 @@ fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, st
             collection: name.clone(),
             message: format!("row \"{id}\": {}", detail()),
             field: check_trigger_field(message.as_deref()).map(str::to_string),
+        },
+        // Each value fits its field (`check_sizes`), so the whole row is what does not fit.
+        rusqlite::ffi::SQLITE_TOOBIG => WriteError::InvalidRow {
+            collection: name.clone(),
+            message: format!("row \"{id}\": the row is larger than the store limit of {MAX_STORED_VALUE_BYTES} bytes"),
+            field: None,
         },
         rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL | rusqlite::ffi::SQLITE_CONSTRAINT_CHECK | rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE => {
             WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()), field: None }
@@ -2392,6 +2412,7 @@ pub(crate) fn apply(
     match op {
         Op::Insert { collection, row } => {
             let spec = unknown(w.schema, &collection)?;
+            check_sizes(&collection, &row)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
                 run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
             }
@@ -2426,6 +2447,7 @@ pub(crate) fn apply(
         }
         Op::Update { collection, id, set } => {
             let spec = unknown(w.schema, &collection)?;
+            check_sizes(&collection, &set)?;
             // A row that the user cannot read is no row, for the guards and for the answer (`visible_to`).
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
@@ -4485,6 +4507,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
     let mut conn = crate::connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
+    crate::connection::limit_stored_values(&conn).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // Before any statement: the insert trigger of `users` that the auth crate makes calls it (spec 5.5).
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The last-owner triggers of the auth crate call it (plan mail-1b, ruling R19).

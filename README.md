@@ -3395,6 +3395,8 @@ notes.insert({ id: newId(), title: 'Milk', private: false, owner: '0616C69636500
 
 A hook of the server code gets its row type from `ferrobase types`: see "Server code".
 
+**The store limit of one value.** A value can be at most 16 MiB (16,777,216 bytes): a `text` value as UTF-8, a `json` value as its JSON text. A larger value rejects the write with `invalid_row`, which names the field. A whole row has the same limit; its refusal names no field. A write whose audit entry, or whose stored answer of a job write key, is above the limit fails with `server_error`. The limit does not change with the memory limit of a call. It does not apply to the bytes of a `file` field, which are not in the database.
+
 A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. In a `json` value, the hook gets back normalized number text (`1.50` becomes `1.5`), and object keys that look like integers move first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
 
 ## Ids

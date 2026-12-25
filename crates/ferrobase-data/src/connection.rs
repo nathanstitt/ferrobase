@@ -15,7 +15,24 @@
 use std::path::Path;
 
 use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags};
+
+/// The most bytes of one value that the store holds, and of one row (SQLite's `SQLITE_LIMIT_LENGTH` bounds both).
+/// Each connection that writes values of a row has this limit ([`limit_stored_values`]), and a read's limit is never
+/// below it, so a read never raises on a stored value: an error would tell that a row which the read rule hides exists.
+/// It does not follow the memory limit of a call. The bytes of a file are not in SQLite.
+pub const MAX_STORED_VALUE_BYTES: usize = 16 * 1_048_576;
+
+/// Sets [`MAX_STORED_VALUE_BYTES`] on a connection that writes values of a row.
+///
+/// # Errors
+///
+/// SQLite refuses the limit (it does not for a valid category).
+pub fn limit_stored_values(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, i32::try_from(MAX_STORED_VALUE_BYTES).unwrap_or(i32::MAX))?;
+    Ok(())
+}
 
 /// Opens or makes the database file at `path` for reads and writes (rusqlite's default flags).
 ///

@@ -781,8 +781,10 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
 /// The connection of `down`. No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure,
 /// which turns recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
 fn open_for_down(file: &Path) -> anyhow::Result<Connection> {
-    connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .with_context(|| format!("cannot open {}", file.display()))
+    let conn = connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("cannot open {}", file.display()))?;
+    connection::limit_stored_values(&conn).with_context(|| format!("cannot set the limits of {}", file.display()))?;
+    Ok(conn)
 }
 
 /// `migrate down --package app`: reverses the app's files (`<app>/migrations`). An app file has no data step (the runner

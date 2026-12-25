@@ -70,6 +70,7 @@ pub use audit::{
 pub use audit_read::{AuditCursor, AuditLogError, AuditOp, AuditPage, AuditQuery, AuditReader, AuditReaderCheck, AuditRow};
 pub use authority::{Authority, CheckOperation};
 pub use build_identity::{AppBuild, BuildIdentity, PackageBuild, ServerBuild};
+pub use connection::MAX_STORED_VALUE_BYTES;
 pub use cron::CronRow;
 pub use database::{
     AuditInstall, BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION,

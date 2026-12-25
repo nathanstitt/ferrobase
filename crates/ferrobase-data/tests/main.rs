@@ -122,6 +122,7 @@ mod seeded;
 mod seq;
 mod server_read;
 mod sqlite_facts;
+mod store_limit;
 mod strict_quotes;
 mod system_write;
 mod test_id_literals;

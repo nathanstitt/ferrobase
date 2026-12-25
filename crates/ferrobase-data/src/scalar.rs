@@ -406,6 +406,30 @@ impl rusqlite::ToSql for Value {
     }
 }
 
+/// The bytes of a value as a text column stores it; 0 for a value that is no text. A `json` value that cannot be
+/// written is as large as can be, so that a size check refuses it.
+pub(crate) fn text_bytes(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    match value {
+        Value::Text(text) => text.len(),
+        Value::Json(json) => {
+            let mut count = Count(0);
+            serde_json::to_writer(&mut count, json).map_or(usize::MAX, |()| count.0)
+        }
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::types::ValueRef;
