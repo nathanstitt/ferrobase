@@ -468,3 +468,7 @@ G47 (nb-g47): main fields are now Metro's `react-native`, `browser`, `main`; a t
 ## Note: NB-1
 
 NB-1 (nb-nb1): the conditions are now `["react-native"]`; Rolldown adds `import` or `require` by the kind of import, so an `import` no longer has `require` on, as Metro. The web conditions do not change (another lane owns them). A condition miss is still an error: Metro's fall back to the main fields is NB-5.
+
+## Note: NB-5
+
+NB-5 (nb-nb5): on native, an `exports` miss of a bare import falls back to the main fields with the warning `exports_fallback`, as Metro (`native/exports_fallback.rs`).

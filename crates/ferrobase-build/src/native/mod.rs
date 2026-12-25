@@ -62,6 +62,7 @@ pub(crate) mod assets;
 pub mod dev;
 pub(crate) mod dev_stubs;
 pub(crate) mod entry;
+pub(crate) mod exports_fallback;
 pub(crate) mod hermes;
 pub(crate) mod link_set;
 pub(crate) mod maps;
@@ -281,9 +282,27 @@ struct Findings {
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
     /// The one-copy backstop of the plugin (a clone shares its maps): `take_error` judges its files.
     one_copy: crate::sources::OneCopyRoots,
+    /// The bare imports that resolved by Metro's fallback with no `exports` and that Metro warns for
+    /// (`exports_fallback`): `(importer as the app shows it, import as written)`.
+    fallbacks: Arc<Mutex<BTreeSet<(String, String)>>>,
 }
 
 impl Findings {
+    /// One `exports_fallback` warning for each import of [`Findings::fallbacks`], sorted; the set is taken. The text
+    /// has no path of the machine (oxc's error text has absolute paths, so it is not used).
+    fn fallback_warnings(&self) -> Vec<Diagnostic> {
+        take(&self.fallbacks)
+            .into_iter()
+            .map(|(importer, specifier)| {
+                let package = crate::sources::package_name(&specifier).unwrap_or(&specifier);
+                let message = format!(
+                    "the `exports` of `{package}` give no file for `{specifier}`; the build resolved it without `exports` (the main fields), as Metro does"
+                );
+                Diagnostic::new("exports_fallback", message).in_file(importer)
+            })
+            .collect()
+    }
+
     /// The first error that the plugin found, each list taken, in the order of a bundle run: a refused import of server
     /// code, then the first error of a hook, then the env rule, then the imports of app code that did not resolve.
     fn take_error(&self) -> Option<BuildError> {
@@ -352,6 +371,10 @@ struct NativePlugin {
     judged: Arc<duplicates::Judged>,
     /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
     alias_entries: Option<crate::resolve::AliasEntries>,
+    /// Metro's fallback of a bare import whose package's `exports` give no file (plan nb-nb5).
+    exports_fallback: exports_fallback::ExportsFallback,
+    /// The imports that took the fallback with a warning of Metro's ([`Findings::fallbacks`]).
+    fallbacks: Arc<Mutex<BTreeSet<(String, String)>>>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
     errors: Arc<Mutex<Vec<(String, BuildError)>>>,
     /// The imports of server code that were refused ([`Findings::refused`]).
@@ -424,6 +447,39 @@ impl NativePlugin {
             paths.extend(assets::scale_candidates(&base));
         }
         self.missing.lock().unwrap_or_else(PoisonError::into_inner).insert(importer, specifier, paths, roots);
+    }
+
+    /// The importer as the app shows it in a diagnostic, never absolute: `packages/<name>/…` for a file of a package
+    /// outside the app, else as `sources::display` names a path (a library outside the app, as in a workspace whose
+    /// `node_modules` is above the app, gets `node_modules/…` or a path from the app).
+    fn shown_importer(&self, importer: &str) -> String {
+        let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
+        named.unwrap_or_else(|| display(&self.app, Path::new(importer)))
+    }
+
+    /// Metro's fallback (plan nb-nb5, R2-R5): the file of the bare import `specifier` of `importer`, resolved from
+    /// `origin` with no `exports` (or, for a missing subpath file, from a farther copy of the package), when the
+    /// resolution from `origin` failed with `error`, an `exports` error of the package
+    /// (`exports_fallback::ExportsFallback::resolve`). A specifier that a tsconfig alias matches keeps the
+    /// alias's own rule (G47). The import gets an `exports_fallback` warning where Metro gives one. The caller judges the
+    /// file as any result.
+    fn exports_fallback_of(
+        &self,
+        importer: &str,
+        origin: &str,
+        specifier: &str,
+        kind: rolldown_common::ImportKind,
+        error: &rolldown_resolver::ResolveError,
+    ) -> Option<ResolvedId> {
+        if self.tsconfig.as_ref().is_some_and(|tsconfig| tsconfig.has_alias(specifier)) {
+            return None;
+        }
+        let exports_fallback::Fallback { found, warns } = self.exports_fallback.resolve(Path::new(origin), specifier, kind, error)?;
+        if warns {
+            let shown = self.shown_importer(importer);
+            self.fallbacks.lock().unwrap_or_else(PoisonError::into_inner).insert((shown, specifier.to_string()));
+        }
+        Some(ResolvedId::from(found))
     }
 
     /// In dev mode, records what the `ferrobase:packages/file/…` id `specifier` of `importer` would read in the package
@@ -774,7 +830,12 @@ impl NativePlugin {
         // The target is a `uniwind` request: it resolves from the app (metro.ts 57-62).
         let origin = Uniwind::request_origin(&self.app).display().to_string();
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        match ctx.resolve(&target, Some(&origin), Some(options)).await? {
+        // Metro's uniwind wrapper calls Metro's resolver, which falls back on an `exports` miss (R5c of plan nb-nb5).
+        let redirected = match ctx.resolve(&target, Some(&origin), Some(options)).await? {
+            Err(error) => self.exports_fallback_of(importer, &origin, &target, args.kind, &error).ok_or(error),
+            resolved => resolved,
+        };
+        match redirected {
             Ok(redirected) => {
                 self.check_target(&origin, &target, redirected.id.as_str())?;
                 self.resolutions.lock().unwrap_or_else(PoisonError::into_inner).redirected.insert(line(redirected.id.as_str()));
@@ -839,6 +900,7 @@ impl Plugin for NativePlugin {
         if let Some(entries) = &self.alias_entries {
             entries.clear_cache();
         }
+        self.exports_fallback.clear_cache();
         self.one_copy.clear_files();
         Ok(())
     }
@@ -848,6 +910,7 @@ impl Plugin for NativePlugin {
         if let Some(entries) = &self.alias_entries {
             entries.clear_cache();
         }
+        self.exports_fallback.clear_cache();
         Ok(())
     }
 
@@ -939,17 +1002,46 @@ impl Plugin for NativePlugin {
         // bare imports resolve from the app, as they do for a file of the app. The plugin then gives the result itself,
         // because Rolldown would resolve the import from the importer again and fail.
         let mut from_app = false;
+        let app_origin = self.app.join("package.json").display().to_string();
+        // The first attempt's error, when the retry from the app failed too: the fallback below judges both.
+        let mut first_error = None;
         let resolution = match resolution {
-            Err(_)
+            Err(error)
                 if self.is_client_code(importer)
                     && !Path::new(importer).starts_with(&self.app)
                     && crate::sources::package_name(args.specifier).is_some() =>
             {
-                let origin = self.app.join("package.json").display().to_string();
                 let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-                let retried = ctx.resolve(args.specifier, Some(&origin), Some(options)).await?;
+                let retried = ctx.resolve(args.specifier, Some(&app_origin), Some(options)).await?;
                 from_app = retried.is_ok();
+                if retried.is_err() {
+                    first_error = Some(error);
+                }
                 retried
+            }
+            resolution => resolution,
+        };
+        // Metro's fallback (plan nb-nb5, R2): only on the final error, so that each import that resolves today keeps its
+        // file. The first attempt's origin and error first, then the retry's. The plugin gives the result itself, because
+        // Rolldown would resolve the request again with `exports` and fail.
+        let mut fell_back = false;
+        let resolution = match resolution {
+            Err(error) => {
+                let attempts = match &first_error {
+                    Some(first) => vec![(origin, first, false), (app_origin.as_str(), &error, true)],
+                    None => vec![(origin, &error, false)],
+                };
+                let found = attempts.into_iter().find_map(|(from, error, by_app)| {
+                    self.exports_fallback_of(importer, from, args.specifier, args.kind, error).map(|found| (found, by_app))
+                });
+                match found {
+                    Some((found, by_app)) => {
+                        fell_back = true;
+                        from_app = by_app;
+                        Ok(found)
+                    }
+                    None => Err(error),
+                }
             }
             resolution => resolution,
         };
@@ -965,7 +1057,6 @@ impl Plugin for NativePlugin {
             Ok(resolved) => {
                 // An import that One's member rewrite wrote is the build's, not the app's.
                 let rewrite = self.link_scan.as_ref().is_some_and(|scan| scan.is_rewrite_import(args.specifier));
-                let app_origin = self.app.join("package.json").display().to_string();
                 let copy_origin = if from_app { app_origin.as_str() } else { origin };
                 // G47: an alias to a package directory takes the package's `exports` file, which the steps below judge as
                 // the alias's result (the read rule with the alias as written, the backstop by the bare specifier).
@@ -990,8 +1081,9 @@ impl Plugin for NativePlugin {
                     return Ok(Some(redirected));
                 }
                 self.record(importer, args.specifier, resolved.id.as_str());
-                // Rolldown would resolve the request again from the importer, not from the app (nor the alias's entry).
-                Ok((pinned || from_app || own_entry).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
+                // Rolldown would resolve the request again from the importer, not from the app (nor the alias's entry, nor
+                // with no `exports`).
+                Ok((pinned || from_app || own_entry || fell_back).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
             Err(error) if uniwind_pinned && !self.is_client_code(importer) => Err(self.fail(
                 format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
@@ -1006,10 +1098,12 @@ impl Plugin for NativePlugin {
             // A library's own unresolved import stays Rolldown's to report.
             Err(_) if !self.is_client_code(importer) => Ok(None),
             Err(_) => {
+                // When the `exports` fallback failed too, this records only the reads of the resolver with `exports`
+                // (R5d of plan nb-nb5): oxc gives no list of the fallback's reads, so a main file of the package that
+                // appears later starts no rebuild. A restart of the dev session takes it.
                 self.record_failure(ctx, importer, args.specifier);
                 let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
-                let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
-                let file = named.unwrap_or_else(|| crate::resolve::relative(&self.app, Path::new(importer)));
+                let file = self.shown_importer(importer);
                 let mut found = Diagnostic::new("unresolved_import", message.clone()).in_file(file.clone());
                 if let Some((line, column)) =
                     std::fs::read_to_string(importer).ok().and_then(|source| locate_specifier(&source, args.specifier))
@@ -1361,6 +1455,8 @@ fn plugin(
                 resolve::native_resolve_options(inputs.options.platform, app),
             )
         }),
+        exports_fallback: exports_fallback::ExportsFallback::new(app, inputs.options.platform),
+        fallbacks: findings.fallbacks.clone(),
         errors: findings.errors.clone(),
         refused: findings.refused.clone(),
         unresolved: findings.unresolved.clone(),
@@ -1881,6 +1977,8 @@ fn production_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
 struct Bundled {
     output: rolldown::BundleOutput,
     env_warnings: Vec<Diagnostic>,
+    /// The `exports_fallback` warnings of the run (plan nb-nb5).
+    fallback_warnings: Vec<Diagnostic>,
     assets: Vec<NativeAsset>,
     /// What React Compiler did in this run (its warnings are in `Collected::pending`).
     react_compiler: ReactCompilerReport,
@@ -1923,10 +2021,12 @@ async fn run(
     }
     let env_report = take(&findings.env_report);
     let assets = findings.take_assets();
+    let fallback_warnings = findings.fallback_warnings();
     Ok(match result {
         Ok(output) => Ok(Bundled {
             output,
             env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)),
+            fallback_warnings,
             assets,
             react_compiler: report,
             link_scan,
@@ -2037,6 +2137,7 @@ pub(crate) async fn bundle_native(
         return Err(failure(&fatal, app));
     }
     collected.warnings.extend(bundled.env_warnings);
+    collected.warnings.extend(bundled.fallback_warnings);
     collected.keep_pending();
     // uniwind's CSS entry, by the rule of the web build.
     let entries: Vec<PathBuf> = take(&css_entries).into_iter().collect();
