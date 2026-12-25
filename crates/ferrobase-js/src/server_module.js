@@ -933,12 +933,12 @@ async function enqueue(P, name, payload, options) {
         view: openTransactions > 0 ? 'tx' : 'ctx',
         as: null,
         job: name,
-        payload: json,
         key,
         delay: delay - (delay % 1),
         package: target,
     }
-    return (await askIn(P, message)).enqueued
+    // The payload goes beside the request, so it is not escaped in the request JSON and Rust does not unescape it (G115a).
+    return (await askWithBytes(P, message, native.utf8Encode(json))).enqueued
 }
 
 // `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set,
@@ -1913,10 +1913,20 @@ function opValue(name, item) {
  * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
  */
 async function askVia(send, message) {
-    // The request and each value nested in it are copied into objects and arrays with no prototype, so that a `toJSON` that
-    // the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
-    const request = safeCopy(message, 0, null)
-    const answer = JSONParse(await send(JSONStringify(request)))
+    return answerOf(await send(requestText(message)))
+}
+
+/**
+ * The JSON text of one request. The request and each value nested in it are copied into objects and arrays with no
+ * prototype, so that a `toJSON` that the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
+ */
+function requestText(message) {
+    return JSONStringify(safeCopy(message, 0, null))
+}
+
+/** The answer object of the answer text `text`, as `askVia` gives it. */
+function answerOf(text) {
+    const answer = JSONParse(text)
     if (answer.diverged === true) jobRunId = null
     if (answer.error !== undefined) {
         const error = answer.error
@@ -1939,6 +1949,11 @@ function ask(message) {
 /** `askVia` with the native of the package `P`: Rust knows the package of the request, and the JS does not say it. */
 function askIn(P, message) {
     return askVia(P.request, message)
+}
+
+/** `askIn` with the bytes of `buffer` beside the request. Such a request has no bytes in its answer. */
+async function askWithBytes(P, message, buffer) {
+    return answerOf((await P.requestBytes(requestText(message), buffer))[0])
 }
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
@@ -3254,10 +3269,12 @@ if (native.test !== undefined) {
         async outgoing() {
             return outgoingSink((await ask(sideRequest('test.outgoing', newSideHandle()))).stream)
         },
-        // request(text): the database request `text`, as it is, with no check of the JS half; a promise of the JSON text of
-        // the answer (a refusal is in the text as `{ error }`, not thrown).
-        request(text) {
-            return test.request(StringConstructor(text))
+        // request(text, payload): the database request `text`, as it is, with no check of the JS half; a promise of the
+        // JSON text of the answer (a refusal is in the text as `{ error }`, not thrown). `payload` is a text that goes as
+        // bytes beside the request, as the payload of an `enqueue` does.
+        request(text, payload) {
+            const raw = StringConstructor(text)
+            return payload === undefined ? test.request(raw) : test.request(raw, StringConstructor(payload))
         },
         // sharedRequest(text) and sharedRequestBytes(text, view): the text through the shared natives that a global uses, so
         // that a test shows that Rust refuses the request of a primitive that comes through them.

@@ -1476,3 +1476,58 @@ fn a_bad_concurrency_refuses_the_load() {
         }
     }
 }
+
+/// G115a: the text of the request of `jobs.enqueue` has no payload (it goes as bytes beside it), and the job gets the
+/// same payload. A hook enqueues through its lease, which gets the same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_payload_of_enqueue_is_not_in_the_request_json() {
+    const CODE: &str = "import { hooks } from 'ferrobase:server'
+const text = 'quote \" back \\\\ line \\u2028 é'
+jobs.define('keep', async ({ payload }) => { await db.create('notes/results', { name: payload.from, text: payload.text }) })
+jobs.define('add', async () => { await jobs.enqueue('keep', { from: 'job', text }) })
+hooks.before('notes/other', 'create', async () => { await jobs.enqueue('keep', { from: 'hook', text }) })
+";
+    let server = server_with_jobs(SCHEMA, CODE);
+    server.enqueue("add", "{}");
+    server.idle().await;
+    let other = CollectionName::parse("notes/other").unwrap();
+    let row = [("id".to_string(), Value::Text(test_id("o1"))), ("name".to_string(), Value::Text("x".to_string()))].into();
+    // A write with hooks takes the session of the pool.
+    let ops = vec![ferrobase_data::Op::Insert { collection: other, row }];
+    let session = ferrobase_data::ServerCode::session(server.pool.as_ref(), &ops).unwrap();
+    server.db.write_keyed_with(&Authority::Full, Origin::new("jobs-test".to_string(), None), None, ops, session).unwrap();
+    server.idle().await;
+    let mut results: Vec<(String, Option<String>)> = server.results().into_iter().map(|(name, _, text)| (name, text)).collect();
+    results.sort();
+    let text = Some("quote \" back \\ line \u{2028} é".to_string());
+    assert_eq!(results, [("hook".to_string(), text.clone()), ("job".to_string(), text)]);
+    let requests: Vec<serde_json::Value> = server
+        .pool
+        .requests_for_tests()
+        .iter()
+        .filter_map(|seen| seen.strip_prefix("enqueue_request:"))
+        .map(|request| serde_json::from_str(request).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].get("payload").is_none(), "{requests:?}");
+}
+
+/// The size limit of a payload holds when the payload goes as bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payload_over_the_limit_is_still_invalid_row() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('keep', () => {})
+jobs.define('add', async () => {
+    let code = 'ok'
+    try { await jobs.enqueue('keep', 'x'.repeat(256 * 1024)) } catch (error) { code = error.code }
+    await db.create('notes/results', { name: code })
+})
+",
+    );
+    server.enqueue("add", "{}");
+    server.idle().await;
+    let names: Vec<String> = server.results().into_iter().map(|(name, ..)| name).collect();
+    assert_eq!(names, ["invalid_row"]);
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}

@@ -2406,13 +2406,18 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
             gate.recv().map_err(|_| native_error("block", "the gate was dropped"))
         })?,
     )?;
-    // A raw request (a database request as it is, or `wait:<name>`) that no check of a package applies to.
+    // A raw request (a database request as it is, or `wait:<name>`) that no check of a package applies to. `payload` is
+    // the bytes beside the request, as an `enqueue` has them.
     let raw = state.clone();
     test.set(
         "request",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
-            raw.request(&ctx, text, Asker::Test)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, text: String, payload: rquickjs::function::Opt<String>| -> rquickjs::Result<Promise<'js>> {
+                let kind = raw.check_request("request", &text, &Asker::Test)?;
+                raw.send_request(&ctx, "request", (text, payload.0.map(::bytes::Bytes::from), kind), (false, Asker::Test, false))
+            },
+        )?,
     )?;
     let loads = state.clone();
     test.set("loads", Function::new(ctx.clone(), move || loads.control.loads.load(Ordering::SeqCst))?)?;

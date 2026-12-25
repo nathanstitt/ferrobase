@@ -601,8 +601,14 @@ fn read_kind_of(message: &Map<String, Value>, name: &str) -> Result<ReadKind, Db
     })
 }
 
-/// Parses one request of the package `package`, which can address what `access` says.
-fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Arc<PackageAccess>) -> Result<Parsed, DbError> {
+/// Parses one request of the package `package`, which can address what `access` says. `payload` is the bytes beside the
+/// request: the payload of an `enqueue` (G115a).
+fn parse(
+    (text, payload): (&str, Option<&[u8]>),
+    schema: Option<&Schema>,
+    package: &PackageName,
+    access: &Arc<PackageAccess>,
+) -> Result<Parsed, DbError> {
     let mut message: Map<String, Value> =
         serde_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
     let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
@@ -722,10 +728,16 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
                 return Err(error("invalid_request", format!("{name}: the key must have no NUL")));
             }
             let key = key.map(|key| if target == *package { key } else { format!("{}\0{key}", package.as_str()) });
+            if message.contains_key("payload") {
+                return Err(invalid(&name, "the payload goes beside the request, not in it"));
+            }
+            let payload = payload
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .ok_or_else(|| invalid(&name, "the payload of a job is UTF-8 text beside the request"))?;
             Request::Data(TxRequest::Enqueue(NewJob {
                 package: target.as_str().to_string(),
                 name: text_of(&message, "job", &name)?.to_string(),
-                payload: text_of(&message, "payload", &name)?.to_string(),
+                payload: payload.to_string(),
                 key,
                 delay_ms,
             }))
@@ -1396,7 +1408,7 @@ pub(crate) fn secret_in_lease(
     if !text.contains("\"token.") && !text.contains("\"code.") {
         return None;
     }
-    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None, who.0, who.1).ok()? else { return None };
+    let Parsed { name, request: Request::Secret(secret), .. } = parse((text, None), None, who.0, who.1).ok()? else { return None };
     let answer = match (scope, &secret) {
         (CallScope::Hook, Secret::Sign { .. } | Secret::Verify { .. }) => token_value(pool, who.0, &name, &secret),
         (CallScope::Hook, _) => Err(unavailable(&name, CODES_NOT_HERE)),
@@ -1415,7 +1427,7 @@ pub(crate) fn secret_in_lease(
 /// global `db`, a `tx` request and the begin or end of a transaction are refused.
 pub(crate) fn hook_request(
     scope: &CallScope,
-    request: &str,
+    request: (&str, Option<&[u8]>),
     schema: Option<&Schema>,
     who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
 ) -> Result<TxRequest, String> {
@@ -1507,13 +1519,21 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// The answer is the JSON text for the JS half.
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
-pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserReads), outside: &Outside, request: &str) -> String {
+pub(crate) async fn serve_outside(
+    (scope, reads): (&mut CallScope, &mut UserReads),
+    outside: &Outside,
+    (request, payload): (&str, Option<&[u8]>),
+) -> String {
     #[cfg(feature = "test-support")]
     if let Some(answer) = test_memory(outside, request) {
         return answer;
     }
+    #[cfg(feature = "test-support")]
+    if request.contains(r#""op":"enqueue""#) {
+        outside.pool.note_for_tests(&format!("enqueue_request:{request}"));
+    }
     let schema = outside.database.schema();
-    let ruled = match parse(request, Some(&schema), &outside.package, &outside.access) {
+    let ruled = match parse((request, payload), Some(&schema), &outside.package, &outside.access) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
             Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref())
                 .and_then(|()| refuse_ungranted_sql(&parsed.request, &parsed.name, &outside.package, &outside.grants))
@@ -2376,8 +2396,21 @@ mod tests {
         let access = Arc::new(PackageAccess::new(Default::default()));
         let grants = PackageGrants::default();
         let request = json!({ "view": view, "op": "sql", "text": "SELECT 1", "name": "db.sql" }).to_string();
-        let refusal = hook_request(&CallScope::Hook, &request, None, (&package, &access, &grants)).unwrap_err();
+        let refusal = hook_request(&CallScope::Hook, (&request, None), None, (&package, &access, &grants)).unwrap_err();
         serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"].as_str().unwrap().to_string()
+    }
+
+    /// G115a: the payload of an enqueue is the bytes beside the request, so a `payload` in its JSON is not a request.
+    #[test]
+    fn an_enqueue_request_with_a_payload_key_is_invalid() {
+        let package = PackageName::parse("crm").unwrap();
+        let access = Arc::new(PackageAccess::new(Default::default()));
+        let grants = PackageGrants::default();
+        let request =
+            json!({ "view": "ctx", "op": "enqueue", "name": "jobs.enqueue", "job": "j", "delay": 0, "payload": "{}" }).to_string();
+        let refusal = hook_request(&CallScope::Hook, (&request, Some(b"{}")), None, (&package, &access, &grants)).map(drop).unwrap_err();
+        assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "server_error", "{refusal}");
+        assert!(refusal.contains("beside the request"), "{refusal}");
     }
 
     /// M5 of the final review: in a hook the view match comes before the grant check, so a request of a view that a hook
@@ -2402,16 +2435,16 @@ mod tests {
                 .to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
         for scope in &[CallScope::Hook, guard, CallScope::DataStep] {
-            let Err(refusal) = hook_request(scope, &publish, None, (&package, &access, &grants)) else {
+            let Err(refusal) = hook_request(scope, (&publish, None), None, (&package, &access, &grants)) else {
                 panic!("a publish in a lease must be refused")
             };
             assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "unavailable_here", "{refusal}");
             assert!(refusal.contains("beforeCommit"), "{refusal}");
         }
         let read = json!({ "view": "ctx", "op": "kv", "name": "kv.get", "as": null, "kind": "get", "key": "a" }).to_string();
-        assert!(hook_request(&CallScope::Hook, &read, None, (&package, &access, &grants)).is_ok());
+        assert!(hook_request(&CallScope::Hook, (&read, None), None, (&package, &access, &grants)).is_ok());
         let get = json!({ "view": "ctx", "op": "get", "name": "db.get", "as": null, "collection": "notes/notes", "id": "a" }).to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
-        assert!(hook_request(&guard, &get, None, (&package, &access, &grants)).is_ok());
+        assert!(hook_request(&guard, (&get, None), None, (&package, &access, &grants)).is_ok());
     }
 }

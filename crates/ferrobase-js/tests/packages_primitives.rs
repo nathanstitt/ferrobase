@@ -541,8 +541,8 @@ async fn rust_refuses_the_enqueue_of_a_job_the_package_does_not_define() {
     let notes = format!(
         "{PRELUDE}jobs.define('only-notes', async () => {{}})
 jobs.define('raw', async ({{ payload }}) => {{
-    const text = JSON.stringify({{ op: 'enqueue', name: 'jobs.enqueue', view: 'ctx', as: null, job: payload.job, payload: '{{}}', delay: 0, key: null }})
-    return JSON.parse(await __test.request(text))
+    const text = JSON.stringify({{ op: 'enqueue', name: 'jobs.enqueue', view: 'ctx', as: null, job: payload.job, delay: 0, key: null }})
+    return JSON.parse(await __test.request(text, '{{}}'))
 }})
 "
     );
@@ -739,8 +739,8 @@ jobs.define('nul', async () => {
     const out = []
     for (const target of [undefined, 'crm']) {
         try { await jobs.enqueue('work', {}, { package: target, key: 'notes\\0k' }); out.push('enqueued') } catch (error) { out.push(error.name) }
-        const text = JSON.stringify({ op: 'enqueue', name: 'jobs.enqueue', view: 'ctx', as: null, job: 'work', payload: '{}', delay: 0, key: 'notes\\0k', package: target })
-        out.push(JSON.parse(await __test.request(text)).error?.code ?? 'enqueued')
+        const text = JSON.stringify({ op: 'enqueue', name: 'jobs.enqueue', view: 'ctx', as: null, job: 'work', delay: 0, key: 'notes\\0k', package: target })
+        out.push(JSON.parse(await __test.request(text, '{}')).error?.code ?? 'enqueued')
     }
     return out
 })

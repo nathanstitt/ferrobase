@@ -1738,7 +1738,7 @@ impl Place {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Some(CallEvent::Request { request, text, package, .. }) if is_database(&text) => {
+                Some(CallEvent::Request { request, text, bytes: payload, package }) if is_database(&text) => {
                     let package = package.unwrap_or_else(|| call_package.clone());
                     // The limit of the call also ends a request that waits (for a write runtime, the writer or a
                     // read). A record write that the writer has begun is the exception: no write commits after the
@@ -1751,7 +1751,7 @@ impl Place {
                         (&mut scope, &mut reads),
                         call,
                         deadline,
-                        &text,
+                        (&text, payload.as_deref()),
                         (claim.clone(), job.clone(), proof.clone()),
                         package,
                     );
@@ -1986,7 +1986,7 @@ impl Place {
         (scope, reads): (&mut CallScope, &mut crate::user_reads::UserReads),
         call: &TopCall,
         ends: Instant,
-        text: &str,
+        request: (&str, Option<&[u8]>),
         (claim, job, proof): (Arc<WriteClaim>, Option<JobRun>, Arc<crate::package_sessions::ProofSlot>),
         package: PackageName,
     ) -> String {
@@ -2029,7 +2029,7 @@ impl Place {
             seq,
             memory_bytes,
         };
-        let answer = serve_outside((scope, reads), &outside, text).await;
+        let answer = serve_outside((scope, reads), &outside, request).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
         let Outside { pool, .. } = outside;

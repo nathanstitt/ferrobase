@@ -93,8 +93,15 @@ impl Lease {
     }
 
     /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text. What the request may do
-    /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6).
-    fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope, (package, request_id): (&PackageName, &str)) -> String {
+    /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6). `payload` is the bytes beside
+    /// the request.
+    fn serve(
+        &mut self,
+        (text, payload): (&str, Option<&[u8]>),
+        tx: &mut dyn TxServer,
+        scope: &CallScope,
+        (package, request_id): (&PackageName, &str),
+    ) -> String {
         // A hook holds a write runtime: no side request (fetch, a timer, a body stream) works in it.
         if side_kind(text).is_some() {
             return refused_in_hook();
@@ -110,7 +117,7 @@ impl Lease {
         let request = if is_primitive(text) {
             // The schema plans an `expand`. The pool is attached to the database before any call.
             let schema = self.shared.pool.get().and_then(Weak::upgrade).and_then(|pool| pool.database()).map(|database| database.schema());
-            hook_request(scope, text, schema.as_deref(), who)
+            hook_request(scope, (text, payload), schema.as_deref(), who)
         } else {
             // A request of `__test` (feature `test-support`): a gate of the test, or a `Sql` request with the text
             // (`wait:<name>`, `mark:<name>`), which the transaction server of a test reads. With no test functions,
@@ -155,7 +162,7 @@ impl Lease {
     /// counts the wall time of the serve (fail closed).
     fn serve_charged(
         &mut self,
-        text: &str,
+        request: (&str, Option<&[u8]>),
         tx: &mut dyn TxServer,
         scope: &CallScope,
         of: (&PackageName, &str),
@@ -163,7 +170,7 @@ impl Lease {
         let timer = self.shared.timer.clone();
         let (wall, cpu) = (timer.now(), timer.thread_cpu());
         self.charges.push(Duration::ZERO);
-        let reply = self.serve(text, tx, scope, of);
+        let reply = self.serve(request, tx, scope, of);
         let nested = self.charges.pop().unwrap_or_default();
         let total = cpu
             .and_then(|start| timer.thread_cpu().map(|end| end.saturating_sub(start)))
@@ -212,9 +219,9 @@ impl Lease {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Ok(CallEvent::Request { request, text, package, .. }) => {
+                Ok(CallEvent::Request { request, text, bytes, package }) => {
                     let of = (package.as_ref().unwrap_or(call_package), request_id);
-                    let (reply, charge, nested) = self.serve_charged(&text, tx, scope, of);
+                    let (reply, charge, nested) = self.serve_charged((&text, bytes.as_deref()), tx, scope, of);
                     sent = sent.saturating_add(charge).saturating_add(nested);
                     // A thread that ended disconnects the events too: the next wait sees it.
                     let _ = self.on_thread(|thread| thread.answer_with_charge(id, request, reply, charge));
