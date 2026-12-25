@@ -715,6 +715,56 @@ fn pipe_to_propagates_errors_and_an_abort_signal() {
     );
 }
 
+/// A pipe into a destination that a writer holds changes nothing: the source has no reader after the refusal.
+#[test]
+fn a_refused_pipe_into_a_locked_destination_leaves_the_source_unlocked() {
+    let got = run(
+        "jobs.define('locked', () => attempt(async () => {
+    const source = new ReadableStream({ start(c) { c.enqueue(1); c.close() } })
+    const transform = new TransformStream()
+    transform.writable.getWriter()
+    const piped = await failure(() => source.pipeTo(transform.writable))
+    const afterPipeTo = source.locked
+    const through = await failure(async () => source.pipeThrough(transform))
+    return { piped: piped.name, afterPipeTo, through: through.name, afterPipeThrough: source.locked, chunks: await drain(source) }
+}))
+",
+        "locked",
+    );
+    assert_eq!(
+        got,
+        ok(
+            serde_json::json!({ "piped": "TypeError", "afterPipeTo": false, "through": "TypeError", "afterPipeThrough": false, "chunks": [1] })
+        )
+    );
+}
+
+/// The end of a source with no chunk left needs no room in the destination: a destination with a high-water mark of 0,
+/// which is never ready, closes, when the source is closed already and when it closes later.
+#[test]
+fn an_empty_closed_source_closes_a_destination_that_is_never_ready() {
+    let got = run(
+        &format!(
+            "{SETTLE}jobs.define('empty', () => attempt(async () => {{
+    let closed = 0
+    const sink = () => new WritableStream({{ close() {{ closed += 1 }} }}, {{ highWaterMark: 0 }})
+    await new ReadableStream({{ start(c) {{ c.close() }} }}, {{ highWaterMark: 0 }}).pipeTo(sink())
+    const atOnce = closed
+    let controller
+    const later = new ReadableStream({{ start(c) {{ controller = c }} }}, {{ highWaterMark: 0 }}).pipeTo(sink())
+    await settle()
+    const before = closed
+    controller.close()
+    await later
+    return [atOnce, before, closed]
+}}))
+"
+        ),
+        "empty",
+    );
+    assert_eq!(got, ok(serde_json::json!([1, 1, 2])));
+}
+
 /// The functions of the tests of `CompressionStream`: `compressed(format, chunks)` gives the base64 of the output.
 const COMPRESS: &str = "const compressed = async (format, chunks) => {
     const source = new ReadableStream({ start(c) { for (const chunk of chunks) c.enqueue(chunk); c.close() } })
@@ -836,6 +886,24 @@ fn the_compressors_of_a_call_are_freed_at_its_end() {
     server.pool.open_for_tests("held");
     assert_eq!(result(&job, "held"), ok(serde_json::json!("TypeError")));
     assert_eq!(server.pool.compressors_for_tests().0, 0);
+}
+
+/// The output of a compressor is memory of the call. Noise does not compress, so 512 chunks of 64 KiB that the job
+/// keeps are more than `CALL_MEMORY`.
+#[test]
+fn kept_compression_output_counts_in_the_memory_of_the_call() {
+    let server = server(
+        "jobs.define('keep', async () => {
+    const noise = crypto.getRandomValues(new Uint8Array(65536))
+    let left = 512
+    const source = new ReadableStream({ pull(c) { if (left-- > 0) c.enqueue(noise); else c.close() } })
+    const kept = await drain(source.pipeThrough(new CompressionStream('deflate-raw')))
+    return kept.length
+})
+",
+    );
+    let runtime = tokio_runtime();
+    assert_eq!(within_guard(&server.job(&runtime, "keep"), "keep"), Err(CallError::OutOfMemory));
 }
 
 /// B5: `Headers` is case insensitive, joins repeated values with a comma and a space, keeps `set-cookie` apart, iterates

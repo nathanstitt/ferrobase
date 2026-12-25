@@ -676,7 +676,7 @@ fn a_route_body_from_pipe_through_streams_out() {
 
 /// G65: a gzip body streams out while the request body streams in, and the head comes before the last chunk is fed.
 #[test]
-fn a_route_streams_a_gzip_body_with_back_pressure() {
+fn a_route_streams_a_gzip_body() {
     let server = server(
         "routes.post('/gzip', async (request) => new Response(request.body.pipeThrough(new CompressionStream('gzip'))), { stream: true })",
     );

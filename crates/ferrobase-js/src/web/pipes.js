@@ -1,6 +1,7 @@
 // `WritableStream`, `TransformStream` and the pipe between streams of server code (G65): the default (not byte) forms of
 // the standard. A queue counts chunks. No limit of its own is needed: a stream holds only memory of JS, which the
-// memory limit of the call counts, and the high-water marks hold the source back.
+// memory limit of the call counts, and the high-water marks hold the source back. The output of a compressor is a copy
+// in that memory; the state of the compressor is in Rust, and has a count of its own (below).
 
 const writableStates = new WeakMapConstructor()
 const writerStates = new WeakMapConstructor()
@@ -394,6 +395,8 @@ function pipeOptions(options, name) {
 /** `pipeTo` of the standard: the stream of state `source` into the writable stream of state `destination`. */
 function pipeToWritable(source, destination, options) {
     const { preventClose, preventAbort, preventCancel, signal } = options
+    // Before the source is locked: a refusal here changes nothing.
+    if (destination.writer !== null) throw new TypeErrorConstructor('ReadableStream.pipeTo: the destination is locked to a writer')
     const reader = acquireReader(source, 'ReadableStream.pipeTo')
     const writer = acquireWriter(destination, 'ReadableStream.pipeTo')
     source.disturbed = true
@@ -437,11 +440,21 @@ function pipeToWritable(source, destination, options) {
         }
         shutdown(preventClose ? undefined : close, false, undefined)
     }
+    // Ends the wait of the pump for room, when the source closes in it.
+    let stopWaiting = doNothing
+    /** Waits for room in the destination. The end of a source needs none: a destination can be never ready. */
+    const roomOrEnd = () => {
+        const wait = deferred()
+        stopWaiting = wait.resolve
+        if (source.state === 'closed') wait.resolve(undefined)
+        else PromiseThenIntrinsic(writer.ready.promise, wait.resolve, wait.reject)
+        return wait.promise
+    }
     const pump = async () => {
         for (;;) {
             let step
             try {
-                await writer.ready.promise
+                await roomOrEnd()
                 if (shuttingDown) return
                 step = await readFrom(reader)
             } catch {
@@ -475,7 +488,8 @@ function pipeToWritable(source, destination, options) {
         }
         addListener(signal, 'abort', onAbort, false, false, undefined)
     }
-    PromiseThenIntrinsic(reader.closed.promise, undefined, sourceFailed)
+    // The end goes to the pump, which closes the destination after its last write.
+    PromiseThenIntrinsic(reader.closed.promise, () => stopWaiting(undefined), sourceFailed)
     PromiseThenIntrinsic(writer.closed.promise, undefined, destinationFailed)
     if (source.state !== 'errored' && (destination.state === 'closed' || destination.closeRequest !== undefined)) {
         destinationFailed(new TypeErrorConstructor('ReadableStream.pipeTo: the destination is closing or closed'))

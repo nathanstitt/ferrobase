@@ -1835,7 +1835,9 @@ impl State {
             self.control.took_answer(call, crate::compress::COMPRESSOR_BYTES);
         }
         match output {
-            Ok(Some(output)) => Ok(ArrayBuffer::new(ctx.clone(), output)?.into_value()),
+            // A copy, as in `answer_pair`: a buffer that Rust holds is not in the memory limit of the call, and it keeps
+            // the room that the output had. The copy counts, and Rust frees its own here.
+            Ok(Some(output)) => Ok(ArrayBuffer::new_copy(ctx.clone(), &output)?.into_value()),
             Ok(None) => Ok(Value::new_undefined(ctx.clone())),
             Err(refusal) => refuse(refusal.code()),
         }
