@@ -338,9 +338,10 @@ fn test_server_takes_the_defaults_of_serve_for_idle_runtimes_and_after_runs() {
 fn the_live_idle_runtimes_are_the_effective_count() {
     let harness = harness();
     let given = [("RUST_LOG", "info"), ("FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES", "3")];
-    let cases: [(&[&str], &[(&str, &str)], &str); 3] =
-        [(&["--always-reuse-runtimes"], &given, "always"), (&[], &[("RUST_LOG", "info")], "default"), (&[], &given, "given")];
-    for (more, env, case) in cases {
+    let plain = [("RUST_LOG", "info")];
+    for (more, env, case) in
+        [(&["--always-reuse-runtimes"][..], &given[..], "always"), (&[][..], &plain[..], "default"), (&[][..], &given[..], "given")]
+    {
         let tmp = ferrobase_testlog::private_tempdir();
         let log = tmp.path().join("stderr.log");
         let stderr = Stdio::from(std::fs::File::create(&log).unwrap());

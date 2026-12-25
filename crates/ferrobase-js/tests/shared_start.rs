@@ -110,7 +110,7 @@ fn start_and_bound_at_once() -> Result<String, CallError> {
     let j = spawn_job(&runtime, &pool, "block-j", Duration::from_secs(10));
     let waiter = pool.clone();
     runtime
-        .block_on(runtime.spawn_blocking(move || {
+        .block_on(ferrobase_log::spawn_blocking_on(runtime.handle(), move || {
             seen(&waiter, "block:a");
             wait_for_shared(&waiter, |counts| counts.begun_calls == 2 && counts.started_limits == 2);
         }))
@@ -129,8 +129,9 @@ fn start_and_bound_at_once() -> Result<String, CallError> {
         let _context = runtime.enter();
         pool.wake_limits_for_tests();
     }
-    let result = runtime.block_on(runtime.spawn_blocking(move || job_result(&j, "J"))).unwrap();
-    assert_eq!(runtime.block_on(runtime.spawn_blocking(move || job_result(&a, "A"))).unwrap(), Ok("1".to_string()));
+    let result = runtime.block_on(ferrobase_log::spawn_blocking_on(runtime.handle(), move || job_result(&j, "J"))).unwrap();
+    let a_result = runtime.block_on(ferrobase_log::spawn_blocking_on(runtime.handle(), move || job_result(&a, "A"))).unwrap();
+    assert_eq!(a_result, Ok("1".to_string()));
     result
 }
 

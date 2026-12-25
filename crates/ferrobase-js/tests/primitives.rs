@@ -1002,7 +1002,8 @@ const HOLD_BOUND: Duration = Duration::from_secs(1);
 fn hold_server(body: &str) -> Server {
     let settings = PoolSettings { guard_limits: HookLimits { db_transaction: HOLD_BOUND, ..HookLimits::default() }, ..settings() };
     let hour = support::HOUR;
-    let hook_limits = HookLimits { record: hour, commit: hour, transaction: hour, wall: hour, db_transaction: hour, ..HookLimits::default() };
+    let hook_limits =
+        HookLimits { record: hour, commit: hour, transaction: hour, wall: hour, db_transaction: hour, ..HookLimits::default() };
     let options = Options { hook_limits, ..options() };
     server_with(body, settings, options)
 }

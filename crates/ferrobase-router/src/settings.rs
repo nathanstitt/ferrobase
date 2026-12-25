@@ -372,7 +372,9 @@ pub enum SettingsError {
         org_memory_mb: u64,
     },
     /// An org of a plan needs more memory than `shard.memoryMb`: no shard could ever open it.
-    #[error("plans.{plan}: an org of the plan counts {org_memory_mb} MiB, above shard.memoryMb {shard_memory_mb} MiB, so no shard can open it")]
+    #[error(
+        "plans.{plan}: an org of the plan counts {org_memory_mb} MiB, above shard.memoryMb {shard_memory_mb} MiB, so no shard can open it"
+    )]
     PlanAboveShardMemory {
         /// The plan.
         plan: String,
