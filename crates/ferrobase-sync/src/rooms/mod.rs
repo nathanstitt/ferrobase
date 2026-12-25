@@ -221,6 +221,8 @@ struct Hooks {
     trigger_read_fault: Mutex<Option<bool>>,
     /// The gate that the next trigger pass waits at, after its read and before its enqueue (`hold_next_trigger_enqueue`).
     held_trigger_enqueue: Mutex<Option<LoadGate>>,
+    /// The gate that the next trigger pass waits at, before its read (`hold_next_trigger_read`).
+    held_trigger_read: Mutex<Option<LoadGate>>,
     /// The batches of server code that rooms took into their queues.
     server_batches: std::sync::atomic::AtomicUsize,
     /// The next row write of a text pass is busy (`fail_next_text_write`).
@@ -1011,6 +1013,19 @@ impl Rooms {
     /// The gate of `hold_next_trigger_enqueue`, once.
     pub(crate) fn take_held_trigger_enqueue(&self) -> Option<LoadGate> {
         locked(&self.hooks.held_trigger_enqueue).take()
+    }
+
+    /// The next trigger pass waits at the gate that this gives, on its blocking thread, before it reads the store (a test
+    /// hook).
+    pub fn hold_next_trigger_read(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_trigger_read) = Some(gate.clone());
+        gate
+    }
+
+    /// The gate of `hold_next_trigger_read`, once.
+    pub(crate) fn take_held_trigger_read(&self) -> Option<LoadGate> {
+        locked(&self.hooks.held_trigger_read).take()
     }
 
     /// The next client apply waits at the gate that this gives, with its weight taken and the work lock of its room held,

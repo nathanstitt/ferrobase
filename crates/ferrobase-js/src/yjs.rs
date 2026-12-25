@@ -155,8 +155,11 @@ pub trait AppYjs: Send + Sync {
     fn trigger_ran(&self, document: DocumentId);
     /// The sequence that the runs of the job of the trigger of `document` saw or made in this process; 0 with no run.
     fn trigger_tried(&self, document: &DocumentId) -> u64;
-    /// Sets that sequence after a run. Call it before the end of the job row.
-    fn set_trigger_tried(&self, document: &DocumentId, seq: u64);
+    /// The number of the server code now; a run reads it at its start.
+    fn trigger_epoch(&self) -> u64;
+    /// Sets that sequence after a run that started at `epoch`; a later epoch drops it. Call it before the end of the job
+    /// row.
+    fn set_trigger_tried(&self, document: &DocumentId, seq: u64, epoch: u64);
     /// Writes a version of the committed state; the answer is its id and its sequence.
     fn create_version(&self, caller: YjsCaller, target: DocTarget, label: Option<String>, kind: VersionKind) -> YjsFuture<(String, u64)>;
     /// The versions of the document.

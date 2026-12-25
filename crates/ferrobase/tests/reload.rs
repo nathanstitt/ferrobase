@@ -470,15 +470,20 @@ fn append_by_route(server: &Server) {
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
 }
 
-/// Waits for the line of the run of [`TRIGGER`]. `HANG_GUARD` is a failure path only.
-fn trigger_ran(lines: &Receiver<Value>) {
+/// Waits for a line that holds `text`. `HANG_GUARD` is a failure path only.
+fn wait_line(lines: &Receiver<Value>, text: &str) {
     loop {
         match lines.recv_timeout(HANG_GUARD) {
-            Ok(line) if line.to_string().contains("the trigger ran") => return,
+            Ok(line) if line.to_string().contains(text) => return,
             Ok(_) => {}
-            Err(error) => panic!("the trigger did not run in {HANG_GUARD:?}: {error}"),
+            Err(error) => panic!("no line with `{text}` in {HANG_GUARD:?}: {error}"),
         }
     }
+}
+
+/// Waits for the line of the run of [`TRIGGER`].
+fn trigger_ran(lines: &Receiver<Value>) {
+    wait_line(lines, "the trigger ran");
 }
 
 /// Spec 15.3: each start enqueues the job of each document that is not notified (`finish_backend`).
@@ -505,6 +510,28 @@ async fn a_reload_that_adds_a_trigger_runs_it() {
     sighup(&server);
     let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed"]);
     assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+    trigger_ran(&lines);
+}
+
+/// A trigger of the field whose run fails.
+const FAILING_TRIGGER: &str = "
+yjs.onAppend('notes/docs.body', async () => {
+    throw new Error('the trigger fails')
+})
+";
+
+/// Ruling 72: a reload runs a document whose trigger failed for good again, with the new handler.
+#[tokio::test]
+async fn a_reload_runs_a_failed_document_again() {
+    let app = appending_app();
+    let data = ferrobase_testlog::private_tempdir();
+    let (server, lines, _) = serve(app.path(), data.path(), &["--job-attempts", "1"]);
+    append_by_route(&server);
+    set_server_code(app.path(), &format!("{}{FAILING_TRIGGER}", appending()));
+    sighup(&server);
+    wait_line(&lines, "job_failed");
+    set_server_code(app.path(), &format!("{}{TRIGGER}", appending()));
+    sighup(&server);
     trigger_ran(&lines);
 }
 

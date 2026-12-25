@@ -639,6 +639,8 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     let trigger = trigger_of(&place.registrations(), &job);
     // An earlier attempt of the job covered its own appends: this one goes on from there.
     let tried_of = job.key.as_deref().filter(|_| trigger.is_some()).map(DocumentId::from);
+    // Read at the start: a swap of the server code during the run drops what this run tried.
+    let epoch = tried_of.as_ref().and_then(|_| inner.pool().yjs()).map_or(0, |service| service.trigger_epoch());
     if let Some(run) = &trigger
         && let (Some(document), Some(service)) = (&tried_of, inner.pool().yjs())
     {
@@ -650,7 +652,7 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     if let Some(run) = &trigger
         && let (Some(document), Some(service)) = (&tried_of, inner.pool().yjs())
     {
-        service.set_trigger_tried(document, run.covered());
+        service.set_trigger_tried(document, run.covered(), epoch);
     }
     // The mark comes before the end of the row, so a stop between them runs the job again (at least once, spec 15.3).
     if let Some(run) = &trigger

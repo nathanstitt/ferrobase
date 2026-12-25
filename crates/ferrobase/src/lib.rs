@@ -2019,6 +2019,8 @@ async fn start(
     drop(ferrobase_spawn::spawn(async move {
         while replaced.changed().await.is_ok() {
             let Some(hub) = triggered.upgrade() else { break };
+            // A fixed handler runs a document that failed before.
+            hub.forget_trigger_runs();
             hub.enqueue_pending_triggers();
         }
     }));

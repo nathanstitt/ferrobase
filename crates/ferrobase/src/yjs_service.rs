@@ -282,8 +282,12 @@ impl AppYjs for HubYjs {
         self.service.rooms.trigger_tried(document)
     }
 
-    fn set_trigger_tried(&self, document: &DocumentId, seq: u64) {
-        self.service.rooms.set_trigger_tried(document, seq);
+    fn trigger_epoch(&self) -> u64 {
+        self.service.rooms.trigger_epoch()
+    }
+
+    fn set_trigger_tried(&self, document: &DocumentId, seq: u64, epoch: u64) {
+        self.service.rooms.set_trigger_tried(document, seq, epoch);
     }
 
     fn create_version(&self, caller: YjsCaller, target: DocTarget, label: Option<String>, kind: VersionKind) -> YjsFuture<(String, u64)> {

@@ -35,9 +35,16 @@ pub(crate) struct Triggers {
     deferred: Mutex<HashSet<DocumentId>>,
     /// Set by `queue_pending_triggers_at_start`; the writer takes it.
     scan: AtomicBool,
-    /// For each document whose job ran in this process: the sequence that its runs saw or made. A document with no
-    /// sequence above it gets no job, so a handler that appends and then fails for good makes no loop.
-    tried: Mutex<HashMap<DocumentId, u64>>,
+    tried: Mutex<Tried>,
+}
+
+/// For each document whose job ran with the server code of now: the sequence that its runs saw or made. A document with
+/// no sequence above it gets no job, so a handler that appends and then fails for good makes no loop.
+#[derive(Default)]
+struct Tried {
+    /// The number of the server code: each swap makes the next one.
+    epoch: u64,
+    seqs: HashMap<DocumentId, u64>,
 }
 
 /// What a pass did.
@@ -62,9 +69,14 @@ enum Prepared {
 
 /// The read of a pass: the job of `document`, when it has appends that are not notified and above `tried`.
 ///
-/// The check for an active job comes before the read of the marks. A job sets its mark before its row ends, and only
-/// this task enqueues these jobs: so with no active job, the mark of the last job is in the read.
-fn prepare(database: &Database, triggers: &[YjsTrigger], document: &DocumentId, tried: u64) -> Result<Prepared, StoreError> {
+/// The check for an active job comes before the read of the marks and of `tried`. A job sets both before its row ends,
+/// and only this task enqueues these jobs: so with no active job, the values of the last job are in the read.
+fn prepare(
+    database: &Database,
+    triggers: &[YjsTrigger],
+    document: &DocumentId,
+    tried: impl FnOnce() -> u64,
+) -> Result<Prepared, StoreError> {
     let target = database.yjs_text_state(document)?.target;
     let Some(trigger) = trigger_of(triggers, &target) else { return Ok(Prepared::Nothing) };
     let package = trigger.collection.package().map_or_else(String::new, |package| package.as_str().to_string());
@@ -73,7 +85,7 @@ fn prepare(database: &Database, triggers: &[YjsTrigger], document: &DocumentId, 
         return Ok(Prepared::Held);
     }
     let state = database.yjs_text_state(document)?;
-    if state.seq <= state.notified_seq.max(tried) {
+    if state.seq <= state.notified_seq.max(tried()) {
         return Ok(Prepared::Nothing);
     }
     let payload = json!({
@@ -167,15 +179,32 @@ impl Rooms {
         self.count_trigger_pass();
     }
 
-    /// The sequence that the runs of the job of `document` saw or made in this process; 0 with no run.
+    /// The sequence that the runs of the job of `document` saw or made with the server code of now; 0 with no run.
     pub fn trigger_tried(&self, document: &DocumentId) -> u64 {
-        locked(&self.triggers.tried).get(document).copied().unwrap_or(0)
+        locked(&self.triggers.tried).seqs.get(document).copied().unwrap_or(0)
     }
 
-    /// A run of the job of `document` saw or made the sequences up to `seq`. Call it before the end of the job row.
-    pub fn set_trigger_tried(&self, document: &DocumentId, seq: u64) {
+    /// The number of the server code of the runs: [`Rooms::forget_trigger_tried`] makes the next one.
+    #[must_use]
+    pub fn trigger_epoch(&self) -> u64 {
+        locked(&self.triggers.tried).epoch
+    }
+
+    /// Forgets the tried sequences: new server code runs a failed document again.
+    pub(crate) fn forget_trigger_tried(&self) {
         let mut tried = locked(&self.triggers.tried);
-        let held = tried.entry(document.clone()).or_insert(seq);
+        tried.epoch += 1;
+        tried.seqs.clear();
+    }
+
+    /// A run of the job of `document` that started at `epoch` saw or made the sequences up to `seq`. Call it before the
+    /// end of the job row. A run of an earlier server code records nothing.
+    pub fn set_trigger_tried(&self, document: &DocumentId, seq: u64, epoch: u64) {
+        let mut tried = locked(&self.triggers.tried);
+        if tried.epoch != epoch {
+            return;
+        }
+        let held = tried.seqs.entry(document.clone()).or_insert(seq);
         *held = (*held).max(seq);
     }
 
@@ -215,8 +244,18 @@ impl Rooms {
         // Before the enqueue: a job that ends during it finds the document.
         locked(&self.triggers.deferred).insert(document.clone());
         let id = document.clone();
-        let (reader, tried) = (database.clone(), self.trigger_tried(&document));
-        let prepared = blocking(move || prepare(&reader, &triggers, &id, tried)).await;
+        let (reader, rooms, of) = (database.clone(), self.this(), document.clone());
+        let tried = move || rooms.upgrade().map_or(0, |rooms| rooms.trigger_tried(&of));
+        #[cfg(feature = "test-support")]
+        let held = self.take_held_trigger_read();
+        let prepared = blocking(move || {
+            #[cfg(feature = "test-support")]
+            if let Some(gate) = held {
+                tokio::runtime::Handle::current().block_on(gate.wait());
+            }
+            prepare(&reader, &triggers, &id, tried)
+        })
+        .await;
         #[cfg(feature = "test-support")]
         if let Some(gate) = self.take_held_trigger_enqueue() {
             gate.wait().await;

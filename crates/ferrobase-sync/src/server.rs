@@ -1420,6 +1420,12 @@ impl Hub {
         self.rooms.queue_pending_triggers_at_start();
     }
 
+    /// The server code changed (a reload, or a live swap): a document whose trigger failed can run again. Call it before
+    /// [`Hub::enqueue_pending_triggers`].
+    pub fn forget_trigger_runs(&self) {
+        self.rooms.forget_trigger_tried();
+    }
+
     /// The schema version that `ready` reports now, or `None` before `attach`.
     #[must_use]
     pub fn schema_version(&self) -> Option<String> {

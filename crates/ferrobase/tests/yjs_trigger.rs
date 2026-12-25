@@ -363,6 +363,42 @@ async fn a_job_that_ends_during_a_pass_is_not_enqueued_two_times() {
     assert_eq!(scene.runs(), vec![(1, 0), (2, 1)]);
 }
 
+/// Ruling 72 (N1): a job that fails for good while a pass reads gets no second job.
+#[tokio::test]
+async fn a_job_that_fails_during_the_read_of_a_pass_is_not_enqueued_again() {
+    let scene = scene_of(str::to_string, "fail", |jobs| JobSettings { attempts: 1, ..jobs }).await;
+    let rooms = scene.built.server.hub.rooms();
+    scene.built.jobs.hold_claims_for_tests();
+    scene.append(7).await;
+    scene.due(1).await;
+    guard("the claim", scene.built.jobs.held_claims_for_tests(1)).await;
+    let gate = rooms.hold_next_trigger_read();
+    scene.built.server.hub.enqueue_pending_triggers();
+    gate.reached().await;
+    scene.built.jobs.release_claims_for_tests();
+    scene.ended(1).await;
+    gate.release();
+    // The enqueue, the held pass and the pass after the end of the job.
+    scene.passes(3).await;
+    assert_eq!(scene.jobs(), vec!["failed"]);
+}
+
+/// Ruling 72: a swap of the server code forgets the tried sequences, and a run that started before it records nothing.
+#[tokio::test]
+async fn a_run_from_before_a_swap_records_nothing() {
+    let scene = scene("").await;
+    let rooms = scene.built.server.hub.rooms();
+    let before = rooms.trigger_epoch();
+    rooms.set_trigger_tried(&document("d1"), 3, before);
+    assert_eq!(rooms.trigger_tried(&document("d1")), 3);
+    scene.built.server.hub.forget_trigger_runs();
+    assert_eq!(rooms.trigger_tried(&document("d1")), 0);
+    rooms.set_trigger_tried(&document("d1"), 3, before);
+    assert_eq!(rooms.trigger_tried(&document("d1")), 0);
+    rooms.set_trigger_tried(&document("d1"), 4, rooms.trigger_epoch());
+    assert_eq!(rooms.trigger_tried(&document("d1")), 4);
+}
+
 /// A busy read of a row transaction's append starts the delay: the pass reads again.
 #[tokio::test]
 async fn a_busy_read_of_an_append_starts_the_delay() {
