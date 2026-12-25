@@ -359,7 +359,10 @@ async fn a_starttls_reply_that_the_client_does_not_read_ends_at_the_limit() {
     let (sender, mut seen) = events();
     let (listener, address, _stop) =
         serve(TlsMode::StartTls, Some(tls.clone()), limits(1, Duration::ZERO), Arc::new(BigReply { events: sender }));
-    let _silent = connect(address).await;
+    // A small receive buffer, set before the connect: the reply does not fit, whatever the defaults of the host are.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let _silent = within(socket.connect(address)).await.unwrap().unwrap();
     assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
     assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::Handshake));
     assert_eq!(listener.counts().closed_handshake, 1);
@@ -371,6 +374,20 @@ async fn a_starttls_reply_that_the_client_does_not_read_ends_at_the_limit() {
     let mut tcp = connect(address).await;
     assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
     assert_eq!(read_some(&mut tcp, BIG_REPLY).await.len(), BIG_REPLY);
+    let _stream = tls_client(&client, tcp).await;
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(listener.counts().closed_handshake, 0);
+}
+
+#[tokio::test]
+async fn a_starttls_with_the_longest_limit_passes() {
+    // A package can give `Duration::MAX` as "no limit": the deadline of the reply and the place must not overflow.
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(1, Duration::MAX), Arc::new(Probe { events: sender }));
+    let mut tcp = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(read_some(&mut tcp, GO.len()).await, GO);
     let _stream = tls_client(&client, tcp).await;
     assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
     assert_eq!(listener.counts().closed_handshake, 0);
