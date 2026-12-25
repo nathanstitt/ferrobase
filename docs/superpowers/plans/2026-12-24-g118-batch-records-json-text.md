@@ -440,6 +440,7 @@ Starts only after the rawvalue-guard PR merges into main. `raw_value` stays on i
 - [ ] **Step 1:** merge origin/main into the branch (one merge commit, both sides kept).
 - [ ] **Step 2: Write the tests (red first):** one per stored-json read path that the scan serves (`Value::from_stored` for a `json` field; the capture conversion `capture::convert_row`; `read_row` of the write path): a stored object whose first key is `$serde_json::private::Number` or `$serde_json::private::RawValue` gives the storage error of the untrusted_json refusal (from_stored `Err(StoredValueError::Json(_))`-equivalent; `read_row` a `storage` WriteError; `to_changes` an unreadable row).
 - [ ] **Step 3:** move the `Checked` scan and the R15/R25 fallbacks to the untrusted_json API (the token keys are refused there, so the fallbacks go). Keep the no-value scan and B2.
+- [ ] **Step 3b (RV12):** the guard crate is `ferrobase-json` (from_str/from_slice/from_reader/from_value, check_text/check_value). Move database.rs `job_answers_hold` onto it, with a red test, and remove its allowlist entry in tools/check-json-boundary.sh; that script must pass.
 - [ ] **Step 4:** run the new tests, `reassign_memory`, scalar/field_write tests, fmt, workspace clippy. Commit.
 
 ---
@@ -749,3 +750,30 @@ text; `jsonBytes`; the cost rule (a read costs one parse and one write-back chec
 | R38 | Hook CPU tests at 20 ms are only for cases where no json value is parsed (margin of 10x or more on CI); cases that read are tested by what they store and by identity. | A slow regression of the read path is not caught by time. |
 | R39 | An unread json field keeps its stored text exactly through a `before` hook (whitespace, number text, integers above 2^53); a read field whose JS text differs from its stored text is stored as JS wrote it (today's behavior). | A raw-SQL text with whitespace keeps it (as R2). |
 | R40 | The `after` hook rows are in scope (same builder). If the 512 KB `after` test is green before the change, it stays as a guard test and the controller is told. | One more test file area; none in production. |
+
+---
+
+# Part G134 (folded in by the coordinator, 2026-12-24)
+
+Measured before G118 (pin 6fcd7676): ONE job transaction that deletes 20 records, each with a 1 MiB json field of small objects, took 1.5 s and 865 MiB of process memory (about 40x the stored bytes). 3 records took 0.18-0.29 s.
+
+Code reading on this branch (to be confirmed by the test):
+- The capture holds the old rows as `Stored` (SQLite text, 1x). `to_changes` -> `convert_row` -> `Value::from_stored` now gives `StoredJson` (text, a scan, no value). Before Task 1 this was a full parse of each 1 MiB field: the likely source of the 40x.
+- Audit: `recorded` truncates a StoredJson by its text length, with no parse (R3).
+- A delete op returns no row (`Ok(None)`).
+- Still a parse: hook rows (a `before` hook of a delete gets `old`; `after` / `beforeCommit` get the changes) are built as JS values; Task 7 makes them text. A serialize of a StoredJson (R14) is a transient parse of one field at a time (the wire to realtime clients, the change log, a job answer).
+- Bounds today: the route body limit (`routes.bodyLimitMb`, default 1 MiB, max 256) and the sync message size bound what a client sends; the JS runtime memory (16 MiB call, 128 MiB hook/job) bounds the op list that server JS builds. Nothing bounds the op count of one batch from server JS, the rows that a cascade deletes, or the bytes that the capture holds for one transaction.
+
+### Task 9: a delete of 20 x 1 MiB json rows, and a cascade of 20 such children, stays near the stored bytes (G134)
+
+**Files:** new test binary `crates/ferrobase-js/tests/delete_memory.rs`: its own `[[test]]` with the `peak_alloc` dev-dependency and one binary-wide counting allocator (as R4); its tests run one at a time.
+
+- [ ] **Step 1: Write the tests (red first):**
+  - (a) One job `db.transaction` deletes 20 records, each with a 1 MiB json field of small objects (`{"a":1}` repeated). An `after` hook is registered on the collection, and if the harness has one, one realtime subscriber of the collection.
+  - (b) One job delete of a parent row with 20 children (`onDelete: "cascade"`), each child with the same 1 MiB json field, with the same hooks.
+  - Bar: added peak Rust heap < 5x the stored json bytes (100 MiB for 20 MiB). On Linux also print VmHWM before and after (for information, as B2). The measured window includes the commit and the change-log and realtime work of the commit (wait for the change at the subscriber by an event, not a sleep).
+  - Run them on this branch. If they are green, run the same file on the base 02320e188 (a scratch worktree, removed after) to show the red and record the before numbers. A test with no red on any base is not accepted.
+- [ ] **Step 2:** If a test is red on this branch, find each copy of the old rows held as a parsed value and fix it at the source. A copy in hook rows belongs to Task 7: then Task 9 says so, and Task 7 turns the test green in its own run.
+- [ ] **Step 3:** Run the new tests, `reassign_memory`, fmt and workspace clippy. Commit.
+
+Task 3 adds a README section "What bounds the memory of one write": request size, batch op count, cascade size and capture bytes, with the facts above. A cascade bound is an open item for the coordinator (proposal P1 in the ledger); no fix without a ruling.
