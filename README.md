@@ -5801,7 +5801,14 @@ routes.post('/contact', async (request, ctx) => {
 To limit bytes, count a cost for each hit. `max` is at most 1,000,000, so count in KiB:
 
 ```ts
-const hit = await ctx.limit({ key: `upload:${ctx.client.network}`, max: 102_400, windowMs: 3_600_000, cost: Math.ceil(bytes / 1024) })
+import { routes } from 'ferrobase:server'
+
+routes.post('/upload', async (request, ctx) => {
+    if (ctx.client === null) return new Response(null, { status: 400 })
+    const bytes = (await request.arrayBuffer()).byteLength
+    const hit = await ctx.limit({ key: `upload:${ctx.client.network}`, max: 102_400, windowMs: 3_600_000, cost: Math.ceil(bytes / 1024) })
+    return Response.json(hit, { status: hit.allowed ? 200 : 429 })
+}, { public: true })
 ```
 
 - **The window.** The first counted hit starts a window of `windowMs`. A hit in the window counts only when the count of the window plus `cost` is at most `max`. A refused hit counts nothing, so a sender that goes on does not make its wait longer. After the end of the window, the next hit starts a new window with a count of `cost`. A `cost` of 0 is a probe: it writes nothing and starts no window. A probe gives `allowed: false` only when the count is above `max` (after a lower `max`). `remaining: 0` shows a full window, so test `remaining` and not `allowed`.
