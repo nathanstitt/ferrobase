@@ -182,7 +182,9 @@ fn a_guest_whose_large_json_writes_end_in_hook_timeout_twenty_times_keeps_no_run
 /// TinyCld's measured case: an empty `before` hook, and a row with a large `json` of `{}`. The copy of the row into the
 /// hook (its JSON text, the parse and the freeze of the context) can use up the record limit on its own, so the
 /// interrupt comes inside the copy. This test runs on the real clocks: a write ends `ok` or in `hook_timeout`, as the
-/// speed of the machine gives; in each case no runtime is kept.
+/// speed of the machine gives; in each case no runtime is kept. It is a check of the whole path only: the strict case
+/// (a budget that each copy passes) is `an_empty_before_hook_that_ends_inside_the_copy_of_a_large_record_keeps_no_runtime`
+/// in `crates/ferrobase-js/tests/kept_timeouts.rs`.
 #[test]
 fn a_member_whose_large_json_writes_meet_an_empty_before_hook_keeps_no_runtime() {
     run(|log| async move {

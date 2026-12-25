@@ -284,8 +284,8 @@ enum Action {
     Resolve { request: u64, text: String, bytes: Option<::bytes::Bytes> },
 }
 
-/// A `Persistent` is not `Send` (no `parallel` feature of `rquickjs`), so this fails to compile when an `Action` holds
-/// a JS value.
+/// A `Persistent` is not `Send` (no `parallel` feature of `rquickjs`, workspace Cargo.toml), so this fails to compile
+/// when an `Action` holds a JS value. With the `parallel` feature this guard checks nothing.
 const _: () = holds_no_js_value::<Action>();
 
 const fn holds_no_js_value<T: Send>() {}
@@ -610,7 +610,8 @@ impl Unit {
                 }
                 Action::Resolve { request, text, bytes } => {
                     // The engine takes the request out only here: until this turn runs, an end of the call drops it with the
-                    // other open requests of the call.
+                    // other open requests of the call. `answer` checked that it is open, with no await before this turn,
+                    // so the `None` arm is never taken.
                     let Open { resolve, reject, pair, .. } = self.state.take_request(call, request)?;
                     drop(reject);
                     let called = resolve.restore(&ctx).and_then(|resolve| {
@@ -755,8 +756,9 @@ impl Unit {
 ///
 /// The invariant: the engine leaves no Rust-held JS value in a runtime at its drop. Each one is in the `State` of the
 /// runtime (the open requests, the promise of each call, the entry function, the getters of `DataView`), and step 1
-/// removes each of them; no frame of the engine holds one across an end of a call (`Action` and `Ran` hold none). A value that is left beside a pending or
-/// a failed job is not seen, and the drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
+/// removes each of them; no frame of the engine holds one across an end of a call (`Action` and `Ran` hold none). A
+/// value that is left beside a pending or a failed job is not seen, and the drop aborts the process
+/// (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
     let Unit { runtime, context, state, ends: _, job_failed, memory: _, places } = unit;
     state.clear_values();

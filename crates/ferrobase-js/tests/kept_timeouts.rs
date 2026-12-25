@@ -232,13 +232,14 @@ fn a_late_answer_of_a_cut_call_keeps_no_runtime() {
     assert_eq!(counts.kept(), 0);
 }
 
-/// The stop of a thread while a call waits for an answer drops its runtime through the rule of the drop.
+/// The stop of a thread while a call waits for an answer drops its runtime through the rule of the drop. The drop of
+/// the thread waits for its end; a thread that did not end in the grace is abandoned, and then the stop did not run.
 #[test]
 fn the_stop_of_a_thread_while_a_call_waits_for_an_answer_keeps_no_runtime() {
     let counts = EngineCounts::new();
     let (thread, _driver, _) = waiting_call(BEFORE_COMMIT, &batch_input(BATCH), &counts);
     drop(thread);
-    assert_eq!(counts.kept(), 0);
+    assert_eq!((counts.abandoned(), counts.kept()), (0, 0), "(abandoned, kept)");
 }
 
 /// A call that leaves a request open (`Floating`), a call that can never end (`NeverEnds`) and a call that fills its

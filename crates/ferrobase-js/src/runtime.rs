@@ -1319,8 +1319,9 @@ type Requests = BTreeMap<(u64, u64), Open>;
 /// `DataView`. These are a cycle that the GC of QuickJS cannot see. The engine removes each of them before the drop of
 /// the context (`clear_values`), so the drop of the runtime finds none.
 ///
-/// This is the one owner of the JS values that Rust holds of a runtime: no other value of the engine (a call, an
-/// action of a turn, a local of a frame) holds one past the `with` of the context that made it. So an end of a call at
+/// This is the one owner of the JS values that Rust holds of a runtime across an end of a call or a drop: no other
+/// value of the engine (a call, an action of a turn, a local of a frame) holds one then. (A load keeps its module
+/// promises in its own frame, which returns before any drop.) So an end of a call at
 /// any point (a limit at the start of a turn, a cut, the memory limit) leaves no value outside this state, and the
 /// drop that follows finds none (G132).
 pub(crate) struct State {
