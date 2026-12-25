@@ -6069,7 +6069,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 })
 ```
 
-- `jobs.enqueue(name, payload, { delay, key, package })` returns the id of the job. In a transaction (a `before` hook, a `beforeCommit` hook, `db.transaction`) the job exists only when the transaction commits. A second enqueue with the same package, name and key, while the first waits, does nothing and returns the id of the first.
+- `jobs.enqueue(name, payload, { delay, key, package })` returns the id of the job. In a transaction (a `before` hook, a `beforeCommit` hook, `db.transaction`) the job exists only when the transaction commits. A second enqueue with the same package, name and key, while the first waits, does nothing and returns the id of the first. A key is 1 to 255 bytes, with no NUL.
 - `package` is the name of another installed package (the first part of its collection addresses). The job runs as a job of that package: its code, its grants and its attempts. No declaration is needed. An unknown package or job gives `unknown_job`. A text that is not a package name gives `invalid_request`. The server logs `job_enqueued_cross`.
 - With `package` for another package, the `key` is also a key of the sender: it removes a duplicate only of an enqueue of the same sender. A sender cannot take a key that the owner of the job uses.
 - Any installed package can enqueue any job of your package with any payload. A job must check its payload as it checks the input of a route.

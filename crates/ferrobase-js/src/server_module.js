@@ -912,8 +912,9 @@ async function enqueue(P, name, payload, options) {
         throw typeError('jobs.enqueue', `the delay must be a number of milliseconds from 0 to ${MAX_JOB_DELAY} (30 days)`)
     }
     const key = options === undefined || options.key === undefined ? null : options.key
-    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_JOB_KEY_BYTES))) {
-        throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes`)
+    // A NUL separates the sender from the key of an enqueue for another package.
+    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_JOB_KEY_BYTES) || StringIndexOf(key, '\0') !== -1)) {
+        throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes, with no NUL`)
     }
     let json
     try {

@@ -759,6 +759,7 @@ declare module 'ferrobase:server' {
             payload: unknown,
             options?: {
                 readonly delay?: number
+                /** A key is 1 to 255 bytes, with no NUL. */
                 readonly key?: string
                 /**
                  * `package` is the name of another installed package (the first part of its collection addresses). The job

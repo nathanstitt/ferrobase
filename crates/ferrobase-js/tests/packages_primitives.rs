@@ -725,6 +725,27 @@ jobs.define('send-own', async () => await jobs.enqueue('work', {}, { delay: 6000
     assert_eq!(server.pairs("SELECT package, key FROM _jobs ORDER BY key"), [pair("crm", &key), pair("crm", &format!("notes\0{key}"))]);
 }
 
+/// J4e. A key has no NUL, which separates the sender from the key of a cross enqueue: the JS half and Rust both refuse
+/// it, so the owner cannot make the stored key of a sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_with_nul_is_refused() {
+    let notes = "import { jobs } from 'ferrobase:server'
+jobs.define('work', async () => {})
+jobs.define('nul', async () => {
+    const out = []
+    for (const target of [undefined, 'crm']) {
+        try { await jobs.enqueue('work', {}, { package: target, key: 'notes\\0k' }); out.push('enqueued') } catch (error) { out.push(error.name) }
+        const text = JSON.stringify({ op: 'enqueue', name: 'jobs.enqueue', view: 'ctx', as: null, job: 'work', payload: '{}', delay: 0, key: 'notes\\0k', package: target })
+        out.push(JSON.parse(await __test.request(text)).error?.code ?? 'enqueued')
+    }
+    return out
+})
+";
+    let server = stack(notes, CROSS_TARGET);
+    assert_eq!(server.run("notes", "nul", "{}").await, serde_json::json!(["TypeError", "invalid_request", "TypeError", "invalid_request"]));
+    assert_eq!(server.pairs("SELECT package, name FROM _jobs"), Vec::<(String, String)>::new());
+}
+
 /// J5. Each enqueue for another package writes one `job_enqueued_cross` line; an enqueue for the own package writes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cross_package_enqueue_is_logged() {

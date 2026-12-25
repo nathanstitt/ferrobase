@@ -708,7 +708,11 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
                 Some(_) => return Err(invalid(&name, "a package is text")),
             };
             // The key of an enqueue for another package is one of its sender: the sender cannot take a key that the
-            // owner uses, and so hold back a job of the owner. No package name has a NUL, so two senders never share one.
+            // owner uses, and so hold back a job of the owner. No package name has a NUL, so two senders never share one,
+            // and no key has a NUL, so no own key has the form of a cross key.
+            if key.as_ref().is_some_and(|key| key.contains('\0')) {
+                return Err(error("invalid_request", format!("{name}: the key must have no NUL")));
+            }
             let key = key.map(|key| if target == *package { key } else { format!("{}\0{key}", package.as_str()) });
             Request::Data(TxRequest::Enqueue(NewJob {
                 package: target.as_str().to_string(),
