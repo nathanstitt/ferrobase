@@ -674,7 +674,7 @@ Each command that loads the app (`build`, `build-native`, `serve`, `dev`, `types
 
 `serve --prebuilt` gives server code the `build` of `build.json`, not a value of its own process. Thus the server code always has the identity of the client that the server serves. The native bundles that `serve --prebuilt --native` builds get the same value. The stored module of a data step (its `down`) gets the `build` of the server that runs it. It does not get the `build` of the older build that stored it. `ferrobase dev` reads the identity again at each load of the app (the start, and each change of a manifest or a package), not at each commit: a new commit shows after the next load.
 
-The build reads no clock. To get `builtAt`, set `SOURCE_DATE_EPOCH` in CI, for example `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`. A new commit gives a new `buildId`.
+The build reads no clock. To get `builtAt`, set `SOURCE_DATE_EPOCH` in CI, for example `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`. A new commit gives a new `buildId`. A new `buildId` also runs each build hook again (see "The build hook").
 
 ### Env values
 
@@ -1828,6 +1828,8 @@ A flag with nothing to do gives one `allow_flag_unused` line. `dev` and `test-se
 A start marks an operation that a crash left `planned` or `running`: `done_with_errors` (`interrupted_after_commit`) when its step was `committed`, else `interrupted`. A start also removes the leftover directories of `packages/ops/`.
 
 `kill -HUP` runs a changed base set as a `base_set` operation (actor `sighup`). It never changes an operator package. A `SIGHUP` that changes only a setting, or nothing, takes no backup and closes only the stale sockets: a socket whose web build, native update or schema version is not the current one. A change of the rules changes the schema version, so a socket that sent its `schemaVersion` still gets 4005. A change of one setting closes no socket. An operation that changes data and the schema version or the client build closes every socket. An operation of server code only (the schema version and the client build stay) closes only the stale sockets and those that sent neither field.
+
+A start, a `SIGHUP` reload and an operation on a running server also run the build hooks of a new build (see "The build hook").
 
 ### Clients and protocol 7
 
@@ -6036,7 +6038,7 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 
 ### The exports of `ferrobase:server`
 
-`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. Of the other exports, only `build`, `publicUrl`, `isSameSite` and `isAllowedFrameOrigin` work at load.
+`hooks` and `jobs` register code while the entry loads. `hooks.build` registers work for a new build (see "The build hook"). A later call throws `unavailable_here`. Of the other exports, only `build`, `publicUrl`, `isSameSite` and `isAllowedFrameOrigin` work at load.
 
 `publicUrl()` gives `http.publicUrl` with its trailing `/`, for example `https://app.example.com/`: use it to make a link in the mail of a job or a hook. It gives `null` in a check of the server code and in a command with no server, so do not rely on it at load; read it in a call. `isSameSite(origin)` is true when the web origin `origin` has the same scheme and the same site as the public URL. `isAllowedFrameOrigin(origin)` is true when `pages.frameAncestors` accepts `origin` in its list (see "A page in a frame of another site"). Both are false for a text that is not a web origin and when there is no public URL, and both throw a `TypeError` for a value that is not a string.
 
@@ -6323,7 +6325,9 @@ hooks.build(async ({ db, buildId, previousBuildId, package: name }) => {
 The server runs the hook of each package, in the load order of the packages, when the done-mark of the package is not the `buildId` of the build that runs (see "What `build.json` holds"). A new package, a restore of an older database and a change to an older build run it too. `ferrobase dev` has the `buildId` `dev` for every change of the code. Thus `dev` runs a hook one time for each data directory.
 
 - **When.** At a start, the hooks run before the server binds its socket and before jobs and cron start. A `SIGHUP` reload and a package operation on a running server run them right after the new build takes over. A request of the new build can come before a hook ends. A route that needs the work of the hook must check for it.
-- **The transaction.** `db` is one transaction with full authority and no user. The writes of the hook and the done-mark commit together. A write runs its hooks, and a `jobs.enqueue` waits for the commit.
+- **The transaction.** `db` is one transaction with full authority and no user. The writes of the hook and the done-mark commit together. A write runs its hooks, and a `jobs.enqueue` waits for the commit. Await each write: a write that the handler does not await can come after the commit. That write is lost, but the done-mark is set.
+- **A stop.** A stop of the server during an operation cuts the hook: its writes roll back and it has no done-mark. A stop during a start or a `SIGHUP` reload waits for the hooks. The longest delay is the number of packages with a hook times the wall limit of a call, plus the waits for a free place to run.
+- **Seed runs.** A seed run on a new database runs the hooks on the empty database, before the seeds. The seed snapshot holds the done-mark. Thus `ferrobase test-server` does not run a hook on the seeded rows.
 - **The limits.** The call has the limits of a job run (`--call-limit-ms`, `--call-wall-limit-ms`) and its transaction has `--transaction-limit-ms`. The hook runs inside a transaction, so `fetch`, `mail` and the other calls that wait on a peer throw. Enqueue a job for slow work.
 - **A failure.** A throw, a limit or a stop of the server leaves no write and no done-mark. The server logs the `error` event `build_hook_failed` and serves. The hook runs again at the next start, reload or operation. The result of an operation does not change. Each run has the span `ferrobase.build_hook` with `package`, `build_id`, `previous_build_id`, `duration_us`, `outcome` and `reason`.
 
