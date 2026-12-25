@@ -1,0 +1,19 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Ferrobase//DAV 1//EN
+CALSCALE:GREGORIAN
+BEGIN:VEVENT
+UID:b01-timed@example.test
+DTSTAMP:20260101T000000Z
+DTSTART:20260715T120000Z
+DTEND:20260715T133000Z
+SUMMARY:Planning\, with notes
+DESCRIPTION:A long description of the plan of the quarter\, with commas\; o
+ ne back\\slash and then the letter üüüüüüüüüüüüüüüüüüü
+ üüüüüüü at the end
+LOCATION:Room 7
+STATUS:CONFIRMED
+TRANSP:OPAQUE
+ORGANIZER:mailto:ann@example.test
+END:VEVENT
+END:VCALENDAR

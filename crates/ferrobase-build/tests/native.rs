@@ -650,7 +650,7 @@ async fn native_bundle_refuses_server_code() {
         let Err(error) = bundle(&app, &options(Platform::Ios)).await else { panic!("{import}: the native bundle built") };
         assert_eq!(error.code(), "server_code_imported", "{import}: {error}");
         assert!(
-            matches!(&error, BuildError::ServerCodeImported { importer, import: i } if importer == "app/srv.tsx" && i == import),
+            matches!(&error, BuildError::ServerCodeImported { importer, import: i, .. } if importer == "app/srv.tsx" && i == import),
             "{import}: {error}"
         );
     }
@@ -746,6 +746,145 @@ async fn web_only_condition_is_not_used() {
     let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     assert!(code.contains("MARKER_COND_NATIVE"));
     assert!(!code.contains("MARKER_COND_WEB"));
+}
+
+/// `exports` that list `require` before `import`, with a `default`.
+const REQUIRE_FIRST: &str = r#"{".":{"require":"./req.cjs","import":"./imp.js","default":"./def.js"}}"#;
+/// `exports` that list `import` before `require`.
+const IMPORT_FIRST: &str = r#"{".":{"import":"./imp.js","require":"./req.cjs"}}"#;
+/// `exports` that list `react-native` before `require` and `import`.
+const RN_FIRST: &str = r#"{".":{"react-native":"./rn.js","require":"./req.cjs","import":"./imp.js"}}"#;
+
+/// The marker tag of the package `name`: upper case, with no `-`.
+fn tag(name: &str) -> String {
+    name.replace('-', "").to_uppercase()
+}
+
+/// A package `name` with `exports` whose files `imp.js`, `req.cjs`, `def.js` and `rn.js` each hold the marker
+/// `MARKER_<tag>_<IMP|REQ|DEF|RN>`.
+fn add_kind_package(app: &Path, name: &str, exports: &str) {
+    let tag = tag(name);
+    add_package(
+        app,
+        name,
+        &[
+            ("package.json", &format!("{{\"name\":\"{name}\",\"exports\":{exports}}}")),
+            ("imp.js", &format!("export const m = 'MARKER_{tag}_IMP'\n")),
+            ("req.cjs", &format!("exports.m = 'MARKER_{tag}_REQ'\n")),
+            ("def.js", &format!("export const m = 'MARKER_{tag}_DEF'\n")),
+            ("rn.js", &format!("export const m = 'MARKER_{tag}_RN'\n")),
+        ],
+    );
+}
+
+/// The markers of the package `name` that `code` holds, by file: of `IMP`, `REQ`, `DEF` and `RN`.
+fn kind_markers(code: &str, name: &str) -> Vec<&'static str> {
+    let tag = tag(name);
+    ["IMP", "REQ", "DEF", "RN"].into_iter().filter(|file| code.contains(&format!("MARKER_{tag}_{file}"))).collect()
+}
+
+/// As Metro on iOS and Android: an `import`, an `import()` and an `export … from` turn on `import` and not
+/// `require`; a `require()` (also in an ES module) turns on `require` and not `import`; `react-native` is on for
+/// both.
+#[tokio::test]
+async fn the_export_conditions_of_native_follow_the_kind_of_import() {
+    let (_work, app) = app();
+    let import =
+        |name: &str, component: &str| format!("import {{ m }} from '{name}'\nexport default function {component}() {{ return m }}\n");
+    let require =
+        |name: &str, component: &str| format!("const {{ m }} = require('{name}')\nexport default function {component}() {{ return m }}\n");
+    let cases: [(&str, &str, &str, String, &str); 8] = [
+        ("fx-k-imp", REQUIRE_FIRST, "app/kimp.tsx", import("fx-k-imp", "KImp"), "IMP"),
+        (
+            "fx-k-dyn",
+            REQUIRE_FIRST,
+            "app/kdyn.tsx",
+            "export default function KDyn() { void import('fx-k-dyn'); return null }\n".to_string(),
+            "IMP",
+        ),
+        (
+            "fx-k-exp",
+            REQUIRE_FIRST,
+            "app/kexp.tsx",
+            "import { m } from '../lib/kexp'\nexport default function KExp() { return m }\n".to_string(),
+            "IMP",
+        ),
+        ("fx-k-req", REQUIRE_FIRST, "app/kreq.tsx", require("fx-k-req", "KReq"), "REQ"),
+        ("fx-k-imp2", IMPORT_FIRST, "app/kimp2.tsx", import("fx-k-imp2", "KImp2"), "IMP"),
+        ("fx-k-req2", IMPORT_FIRST, "app/kreq2.tsx", require("fx-k-req2", "KReq2"), "REQ"),
+        ("fx-k-rn-imp", RN_FIRST, "app/krnimp.tsx", import("fx-k-rn-imp", "KRnImp"), "RN"),
+        ("fx-k-rn-req", RN_FIRST, "app/krnreq.tsx", require("fx-k-rn-req", "KRnReq"), "RN"),
+    ];
+    std::fs::create_dir_all(app.join("lib")).unwrap();
+    std::fs::write(app.join("lib/kexp.ts"), "export * from 'fx-k-exp'\n").unwrap();
+    for (name, exports, file, text, _) in &cases {
+        add_kind_package(&app, name, exports);
+        std::fs::write(app.join(file), text).unwrap();
+    }
+    let mut failing = Vec::new();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap_or_else(|e| panic!("{platform:?}: {e}"));
+        for (name, _, _, _, want) in &cases {
+            let found = kind_markers(&code, name);
+            if found != [*want] {
+                failing.push((platform, *name, found));
+            }
+        }
+    }
+    assert!(failing.is_empty(), "(platform, package, markers found) that are not the wanted one: {failing:?}");
+}
+
+/// The cost of Metro's conditions with no fall back to the main fields: an `import` of a package whose `exports`
+/// match only `require` stops the build, where a `require()` of it builds.
+#[tokio::test]
+async fn an_import_of_a_require_only_export_fails_on_native() {
+    let (_work, app) = app();
+    add_kind_package(&app, "fx-k-cjs", r#"{".":{"require":"./req.cjs"}}"#);
+    std::fs::write(app.join("app/kcjs.tsx"), "import { m } from 'fx-k-cjs'\nexport default function KCjs() { return m }\n").unwrap();
+    let Err(error) = bundle(&app, &options(Platform::Ios)).await else { panic!("the import of a require-only export built") };
+    let diagnostics = error.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "unresolved_import" && d.file.as_deref() == Some("app/kcjs.tsx") && d.message.contains("fx-k-cjs")),
+        "{diagnostics:?}"
+    );
+
+    std::fs::write(app.join("app/kcjs.tsx"), "const { m } = require('fx-k-cjs')\nexport default function KCjs() { return m }\n").unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap_or_else(|e| panic!("the twin must build: {e}"));
+    assert!(code.contains("MARKER_FXKCJS_REQ"));
+}
+
+/// `one` 2.24.0 imports `nanoid/non-secure` (nanoid 3.3.20, whose `exports` list `require` before `import`). Its
+/// `import` file is an ES module; its `require` file, `non-secure/index.cjs`, is CommonJS and sits in a
+/// `__commonJSMin(` wrapper of the bundle. This app is the one of `native_hermes::the_order_change_keeps_the_bundle_id`
+/// (the same `Spec` and the same `example/node_modules`), so this file of nanoid is the input that changes
+/// `fixture-native-bundle-ids.txt` with NB-1. The native bundle has no `//#region` lines, so the test finds, for each
+/// copy of nanoid's alphabet, the nearest module wrapper before it, which must be nanoid's own ES wrapper.
+#[tokio::test]
+async fn the_generated_app_takes_the_import_file_of_nanoid() {
+    const ALPHABET: &str = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
+    let (_work, app) = app();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    let copies: Vec<usize> = code.match_indices(ALPHABET).map(|(at, _)| at).collect();
+    assert!(!copies.is_empty(), "the bundle has no copy of nanoid");
+    // Each copy's nearest wrapper must be nanoid's own (`init_non_secure` or `require_non_secure`) and an ES one.
+    let wrong: Vec<String> = copies
+        .iter()
+        .filter_map(|&at| {
+            let before = &code[..at];
+            let common = before.rfind("__commonJSMin(");
+            let esm = before.rfind("__esmMin(");
+            let Some(wrapper) = common.max(esm) else { return Some("a copy with no module wrapper before it".to_string()) };
+            let line_start = before[..wrapper].rfind('\n').map_or(0, |n| n + 1);
+            let is_common_js = common == Some(wrapper);
+            let name = if is_common_js { "__commonJSMin(" } else { "__esmMin(" };
+            let line = &code[line_start..wrapper + name.len()];
+            (is_common_js || !line.contains("non_secure")).then(|| line.to_string())
+        })
+        .collect();
+    assert!(wrong.is_empty(), "copies of nanoid in a CommonJS wrapper or in a wrapper of another module: {wrong:?}");
+    assert!(!code.contains("require_non_secure"), "the bundle has the CommonJS wrapper of nanoid/non-secure");
 }
 
 /// A test package of plan nb-nb5 (the shape of the unit test of `native::exports_fallback`): `fields` in its

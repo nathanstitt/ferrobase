@@ -294,7 +294,7 @@ impl Pool {
 
     /// Runs the function rule of `rule` of the channel `name` on a place of the class `Route` (ruling 12) with `ctx = {
     /// user, key, db }`, where `ctx.db` acts for `identity`. It waits at most `limits.wait` for a place, then runs with
-    /// the limit `limits.call` on the generation whose table gave the rule. The drop of this future cuts the run.
+    /// the CPU limit `limits.call` and the wall backstop `limits.call_wall` on the generation whose table gave the rule. The drop of this future cuts the run.
     ///
     /// A throw, a result that is not a boolean, a timeout and a user whom a recheck of `ctx.db` found gone are `Ok(false)`,
     /// with the log line `channel_rule_failed`.
@@ -324,7 +324,9 @@ impl Pool {
         if self.is_retired() {
             return Err(thrown("pool_retired", "this generation of the server code has ended; send the request again"));
         }
-        let Some(place) = self.route_place(limits.wait, generation, false).await else {
+        // `routeMemoryMb` is of the routes and the `rpc.define` functions of a package only: a channel function rule has
+        // the memory of a place.
+        let Some(place) = self.route_place(limits.wait, generation, false, None).await else {
             return Err(thrown("server_busy", "the server is busy; send the request again"));
         };
         // The place keeps the thread of the generation from here on.
@@ -340,6 +342,7 @@ impl Pool {
             input: input.to_string(),
             origin: Origin { mark, ..Origin::new(request_id, Some(user)) },
             limit: limits.call,
+            wall_limit: limits.call_wall,
             job: None,
             // The caller of `ctx.db`, with the recheck of a route call; no body, no head and no view `admin`.
             route: Some(Arc::new(RouteChannels::for_rule(identity))),

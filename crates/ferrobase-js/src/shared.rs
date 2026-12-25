@@ -4,7 +4,7 @@
 //! A shared thread has `places` places: one call runtime each. The free places of a thread are its places less its
 //! calls and less the runtimes that the engine kept aside on it. A call takes the thread with the fewest calls that has
 //! a free place; a call that finds none waits on a `Notify` of the pool (an event, not a poll).
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 #[cfg(feature = "test-support")]
 use std::sync::mpsc::Sender;
@@ -64,11 +64,16 @@ impl Class {
 /// The function of a top-level call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TopTarget {
-    /// An `after` hook, by its index in the table of the generation of the place: an `after` run never leaves the
-    /// generation of its commit, so the index stays valid for each attempt.
+    /// An `after` hook, by the reference that its stored run holds (ruling 2 of g88): each attempt finds the hook in the
+    /// table of the generation of its own place (`Registrations::after_of`), or fails with `CallError::UnknownJob`. It
+    /// never runs a hook of another package, of another collection or operation, or of another kind.
     After {
-        /// The index of the registration.
-        index: usize,
+        /// The package, the ordinal and the fingerprint of the hook.
+        hook: ferrobase_data::HookRef,
+        /// The collection of the change.
+        collection: ferrobase_data::CollectionName,
+        /// The operation of the change.
+        operation: ferrobase_data::Operation,
     },
     /// A job function, by its package and its name: each attempt finds it in the table of the generation of its own place,
     /// so a job that a thread end moved to a new generation runs its own function there, or fails with
@@ -90,6 +95,13 @@ pub enum TopTarget {
     Rpc {
         /// The entry of the function.
         entry: crate::rpc::FunctionEntry,
+    },
+    /// The function of `pages.frameAncestors`: the entry of the table of page patterns that the page path matched. The
+    /// attempt compares it with the entry at its index in the table of the generation of its place, and fails closed on
+    /// any difference.
+    FrameAncestors {
+        /// The entry of the match: the page pattern and the index of the registration.
+        entry: crate::RouteEntry,
     },
     /// The function of a rule of `channels.define`: the index of its registration, and the channel and the use that the
     /// lookup found it for. The attempt compares them with the registration at that index in the table of the generation
@@ -138,9 +150,19 @@ pub struct TopCall {
     pub input: String,
     /// Where the call comes from.
     pub origin: Origin,
-    /// The limit of the call, from its first attempt (when it first has a place). It covers each later attempt of the
-    /// call and each wait for a new place when a thread ended before it started the call.
+    /// The CPU limit of the call: the CPU time of its own turns on the shared thread (ruling 14 of g88). The load of
+    /// the call's new runtime is not in a turn, so this limit does not count it: the load limit (CPU, with its wall
+    /// backstop) and `wall_limit` bound it. A `stream` route and a seed count no CPU time (ruling 15): their limit is
+    /// `wall_limit` alone, and a constructor gives the two the same value. Each attempt of the call (`Place::attempt`)
+    /// gets the whole of this budget again: a call that moves to a new thread after its thread ended runs again from
+    /// its start, so the CPU time of the earlier attempt does not count. The wall backstop (`wall_limit`, from the first
+    /// attempt) still bounds the call, so the attempts together cannot run past it.
     pub limit: Duration,
+    /// The wall backstop of the call, from its first attempt (when it first has a place): `--call-wall-limit-ms` for a
+    /// call that uses `--call-limit-ms` (ruling 16 of g88), else [`call_backstop`] of `limit` (a listener call, a
+    /// registry call). It covers each later attempt of the call and each wait for a new place when a thread ended before it
+    /// started the call.
+    pub wall_limit: Duration,
     /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
     /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
     pub job: Option<String>,
@@ -152,6 +174,22 @@ pub struct TopCall {
     /// The connection of a listener call: its output, its identity and its frame (`listener.write`,
     /// `listener.authenticate`, `listener.frame`). `None` for each other call: then those requests are refused.
     pub listener: Option<Arc<crate::listener_call::ListenerCallSide>>,
+}
+
+/// The wall backstop of the call limit `limit` (`TopCall::wall_limit`): three limits. The one rule is in
+/// `ferrobase-data`, which the router reads too.
+pub use ferrobase_data::call_backstop;
+
+impl TopCall {
+    /// The CPU budget of an attempt of the call (`CallStart::cpu`): `limit`, except for a `stream` route and a seed,
+    /// which count wall time only (ruling 15 of g88).
+    fn cpu_limit(&self) -> Option<Duration> {
+        match &self.target {
+            TopTarget::Seed { .. } => None,
+            TopTarget::Route { entry } if entry.stream => None,
+            _ => Some(self.limit),
+        }
+    }
 }
 
 /// Why a top-level call failed.
@@ -299,6 +337,8 @@ struct AttachedServices {
     push: Option<Arc<dyn crate::push::AppPush>>,
     convert: Option<Arc<dyn crate::convert::AppConvert>>,
     auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
+    sessions: Option<Arc<dyn crate::package_sessions::AppSessions>>,
+    auth_delete: Option<Arc<dyn crate::auth_delete::AppAuthDelete>>,
     seed: Option<Arc<dyn crate::seed::SeedServices>>,
 }
 
@@ -306,8 +346,11 @@ struct AttachedServices {
 struct Slot {
     /// The thread; `None` when it ended and its restart did not succeed yet.
     thread: Option<Arc<SharedThread>>,
-    /// The places of the slot that calls hold (also a call that did not start).
+    /// The calls of the slot that hold a place (also a call that did not start).
     calls: usize,
+    /// The places that those calls hold: each call holds the places of its memory (`call::places_of`, ruling 16 of
+    /// user-sql-read).
+    places: usize,
     /// True while a new thread starts in the slot.
     restarting: bool,
     /// The generation of the slot: a new thread of the slot loads its bundle.
@@ -319,7 +362,14 @@ struct Slot {
 
 impl Slot {
     fn new(thread: RuntimeThread, generation: &Arc<Generation>) -> Slot {
-        Slot { thread: Some(Arc::new(SharedThread::new(thread))), calls: 0, restarting: false, generation: generation.clone(), old: false }
+        Slot {
+            thread: Some(Arc::new(SharedThread::new(thread))),
+            calls: 0,
+            places: 0,
+            restarting: false,
+            generation: generation.clone(),
+            old: false,
+        }
     }
 
     /// True while the generation of the slot has a hold (`Generation::holds`): an old thread of it stays for the `after`
@@ -416,6 +466,13 @@ struct State {
     route_stream: usize,
     /// The id of the next place.
     next_place: u64,
+    /// The number of the next caller of `place`: callers of a class get their places in this order when a raised call
+    /// waits (`held`).
+    next_arrival: u64,
+    /// The arrival numbers of the raised calls (more than one place) of each class that wait because their places are
+    /// not free. A later caller of that class waits behind the first of them, so lighter calls cannot take its places
+    /// one at a time for ever; an earlier caller does not wait for it.
+    held: [BTreeSet<u64>; 6],
     /// The places whose call has not started (no `Started` event seen yet): their slot and class.
     unstarted: HashMap<u64, (usize, Class)>,
     /// The places that the end of their thread counted at the head of their class (`thread_ended`): the call takes the
@@ -530,6 +587,8 @@ pub(crate) struct Threads {
     limits: tokio::sync::Notify,
     /// The places of one thread.
     places: usize,
+    /// The memory of one place: the memory limit of a call runtime of the thread (`RuntimeKind::Shared`).
+    call_memory: usize,
     /// The places that `after` runs take at most.
     after_calls: usize,
     /// The places that route calls take at most.
@@ -569,6 +628,10 @@ impl Threads {
         for thread in threads {
             slots.push(Slot::new(thread, generation));
         }
+        let call_memory = match start.kind {
+            RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
+            RuntimeKind::Write => start.settings.memory_bytes,
+        };
         Threads {
             state: Mutex::new(State {
                 slots,
@@ -580,6 +643,8 @@ impl Threads {
                 listener: 0,
                 route_stream: 0,
                 next_place: 0,
+                next_arrival: 0,
+                held: Default::default(),
                 unstarted: HashMap::new(),
                 reserved: HashSet::new(),
                 closed: false,
@@ -593,6 +658,7 @@ impl Threads {
             #[cfg(feature = "test-support")]
             limits: tokio::sync::Notify::new(),
             places,
+            call_memory,
             after_calls,
             route_calls,
             stream_calls,
@@ -676,9 +742,12 @@ impl Threads {
         self.state().slots.iter().filter_map(|(slot, entry)| entry.thread.clone().map(|thread| (slot, thread))).collect()
     }
 
-    /// Counts a thread that the watchdog abandoned (a write runtime or a shared thread).
-    pub(crate) fn count_abandoned(&self) {
+    /// Counts a thread that the watchdog abandoned (a write runtime or a shared thread), then wakes each wait for the
+    /// counts through `changes`. The count is a change of the pool of its own: a wait that woke at the take-out of the
+    /// thread and read the count before it would wait for one more change, which may never come.
+    pub(crate) fn count_abandoned(&self, changes: &crate::queue::Changes) {
         self.state().abandoned += 1;
+        changes.bump();
     }
 
     /// Closes the shared threads at the drop of the pool: each wait for a place ends, and each thread is given back for
@@ -694,35 +763,45 @@ impl Threads {
         threads.iter().filter_map(|thread| thread.take()).collect()
     }
 
-    /// The slot with a free place and the fewest calls, when the class is under its cap: a slot of the generation
-    /// `only` (old or not), or with `None` a slot of the current generation.
     /// True for the threads of a serial pool (`PoolSettings::serial`).
     pub(crate) fn is_serial(&self) -> bool {
         self.serial
     }
 
-    fn choose(&self, state: &State, class: Class, only: Option<u64>) -> Option<usize> {
+    /// The places of a call of `memory` bytes (`None`: the memory of a place) on a thread: `call::places_of`, the same
+    /// function that the engine of the thread counts with. The pool cuts a route memory to the whole places of a thread
+    /// (`pool::route_memory_ceiling`), so a call never needs more places than a thread has.
+    fn weight(&self, memory: Option<usize>) -> usize {
+        crate::call::places_of(memory.unwrap_or(self.call_memory), self.call_memory)
+    }
+
+    /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the
+    /// generation `only` (old or not), or with `None` a slot of the current generation. Each cap counts places.
+    fn choose(&self, state: &State, class: Class, only: Option<u64>, weight: usize) -> Option<usize> {
         // A serial pool (a fresh seed run) runs one call at a time, of any class: the seed gives the same rows only if no
         // two calls draw ids or time in an order that the scheduler picks (ruling 32).
         if self.serial && state.slots.iter().any(|(_, slot)| slot.calls > 0) {
             return None;
         }
-        if class == Class::After && state.after >= self.after_calls {
+        // A cap of `cap` places takes `weight` more places when they fit, or when the class holds none: a call that is
+        // larger than the cap runs alone in it, and never waits for ever.
+        let fits = |taken: usize, cap: usize| taken.saturating_add(weight) <= cap || (taken == 0 && cap > 0);
+        if class == Class::After && !fits(state.after, self.after_calls) {
             return None;
         }
         // Route calls, registry calls and listener calls share one half of the places, so `after` runs keep the other
         // (ruling 5 of 3c-1, ruling 11 of 3c-2).
-        let half_taken = state.route + state.registry + state.listener >= self.route_calls;
-        if class.is_route() && half_taken {
+        let half_free = fits(state.route + state.registry + state.listener, self.route_calls);
+        if class.is_route() && !half_free {
             return None;
         }
-        if class == Class::StreamRoute && state.route_stream >= self.stream_calls {
+        if class == Class::StreamRoute && !fits(state.route_stream, self.stream_calls) {
             return None;
         }
-        if class == Class::Registry && (half_taken || state.registry >= self.registry_calls) {
+        if class == Class::Registry && (!half_free || !fits(state.registry, self.registry_calls)) {
             return None;
         }
-        if class == Class::Listener && (half_taken || state.listener >= self.listener_calls) {
+        if class == Class::Listener && (!half_free || !fits(state.listener, self.listener_calls)) {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
@@ -735,12 +814,14 @@ impl Threads {
                 continue;
             }
             let Some(thread) = &slot.thread else { continue };
-            let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept);
-            if slot.calls.saturating_add(kept) >= self.places {
+            // The kept places of a thread only grow: a kept runtime is never dropped, so its places come free only with
+            // a new thread in the slot, and each path that ends or adds a thread wakes the waiters.
+            let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept_places);
+            if slot.places.saturating_add(kept).saturating_add(weight) > self.places {
                 continue;
             }
-            if best.is_none_or(|(_, calls)| slot.calls < calls) {
-                best = Some((index, slot.calls));
+            if best.is_none_or(|(_, places)| slot.places < places) {
+                best = Some((index, slot.places));
             }
         }
         best.map(|(index, _)| index)
@@ -757,6 +838,10 @@ pub struct Place {
     thread: Arc<SharedThread>,
     /// The generation of the thread: its table, its source map and its build id.
     generation: Arc<Generation>,
+    /// The memory limit of the runtime of the call (`CallStart::memory_bytes`); `None`: the one of the thread.
+    memory: Option<usize>,
+    /// The places of the thread that the call holds (`Threads::weight` of `memory`).
+    weight: usize,
 }
 
 impl Place {
@@ -791,8 +876,10 @@ impl Drop for Place {
             let mut state = threads.state();
             // The last call of an old thread ends the thread (spec 7.6).
             let mut ended = None;
+            let weight = self.weight;
             if let Some(slot) = state.slots.get_mut(self.slot) {
                 slot.calls = slot.calls.saturating_sub(1);
+                slot.places = slot.places.saturating_sub(weight);
                 // An old thread whose generation has a hold stays for the `after` runs of that generation; the last
                 // hold ends it (`Threads::end_idle`).
                 if slot.old && slot.calls == 0 && !slot.held() {
@@ -801,19 +888,19 @@ impl Drop for Place {
             }
             state.slots.forget_done();
             if self.class == Class::After {
-                state.after = state.after.saturating_sub(1);
+                state.after = state.after.saturating_sub(weight);
             }
             if self.class.is_route() {
-                state.route = state.route.saturating_sub(1);
+                state.route = state.route.saturating_sub(weight);
             }
             if self.class == Class::StreamRoute {
-                state.route_stream = state.route_stream.saturating_sub(1);
+                state.route_stream = state.route_stream.saturating_sub(weight);
             }
             if self.class == Class::Registry {
-                state.registry = state.registry.saturating_sub(1);
+                state.registry = state.registry.saturating_sub(weight);
             }
             if self.class == Class::Listener {
-                state.listener = state.listener.saturating_sub(1);
+                state.listener = state.listener.saturating_sub(weight);
             }
             state.unstarted.remove(&self.id);
             // A count at the head that no wait took over (the future of the call was dropped) is given back.
@@ -837,6 +924,8 @@ struct Waiting<'a> {
     shared: &'a Shared,
     class: Class,
     head: bool,
+    /// The arrival number of a raised call that holds its class (`State::held`); the drop gives it back.
+    held: Option<u64>,
 }
 
 impl<'a> Waiting<'a> {
@@ -847,7 +936,15 @@ impl<'a> Waiting<'a> {
         } else {
             state.waiting += 1;
         }
-        Waiting { shared, class, head }
+        Waiting { shared, class, head, held: None }
+    }
+
+    /// Holds the class for the raised caller of arrival number `arrival`: later callers of the class wait behind it.
+    fn hold(&mut self, state: &mut State, arrival: u64) {
+        if self.held.is_none() {
+            state.held[self.class.index()].insert(arrival);
+            self.held = Some(arrival);
+        }
     }
 }
 
@@ -860,6 +957,11 @@ impl Drop for Waiting<'_> {
                 *head = head.saturating_sub(1);
             } else {
                 state.waiting = state.waiting.saturating_sub(1);
+            }
+            // A raised caller that took its place, or whose wait ended (its limit, a cancel, the end of the pool),
+            // lets the later callers of its class go; the notify below wakes them.
+            if let Some(arrival) = self.held {
+                state.held[self.class.index()].remove(&arrival);
             }
         }
         // A call at the head that took its place lets the others try again.
@@ -921,7 +1023,7 @@ enum Attempt {
 
 /// Waits for a place of `class`. `None` when the pool ends.
 pub(crate) async fn place(shared: &Arc<Shared>, class: Class) -> Option<Place> {
-    match wait_for_place(shared, class, None, None).await {
+    match wait_for_place(shared, class, None, None, None).await {
         PlaceWait::Place(place) => Some(place),
         PlaceWait::Closed | PlaceWait::Gone => None,
     }
@@ -941,16 +1043,32 @@ pub(crate) enum PlaceWait {
 /// Waits for a place of `class` on a thread of the generation `generation`, old or current: the place of an `after`
 /// run, which keeps the generation of its commit (the ruling after review 6 of 3a).
 pub(crate) async fn place_of(shared: &Arc<Shared>, class: Class, generation: u64) -> PlaceWait {
-    wait_for_place(shared, class, None, Some(generation)).await
+    wait_for_place(shared, class, None, Some(generation), None).await
+}
+
+/// As [`place_of`], for a call whose runtime has the memory limit `memory` (`None`: the one of the thread): the place
+/// holds the places of that memory (ruling 16 of user-sql-read).
+pub(crate) async fn place_of_memory(shared: &Arc<Shared>, class: Class, generation: u64, memory: Option<usize>) -> PlaceWait {
+    wait_for_place(shared, class, None, Some(generation), memory).await
 }
 
 /// Waits for a place of `class` for the caller `waiting`, when it is counted already. A caller at the head of its
 /// class (a call whose thread ended before it started) goes before each other caller of that class; a caller of the
-/// other class does not wait for it. The caller starts a new thread in each slot whose thread ended and whose restart
+/// other class does not wait for it. A raised caller (more than one place) whose places are not free holds its class:
+/// each caller of that class that came after it waits until it has its places or leaves its wait; a caller that came
+/// before it does not wait for it. The caller starts a new thread in each slot whose thread ended and whose restart
 /// helper does not run; while callers wait, that helper itself tries again (`restart`).
-async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: Option<Waiting<'a>>, only: Option<u64>) -> PlaceWait {
+async fn wait_for_place<'a>(
+    shared: &'a Arc<Shared>,
+    class: Class,
+    mut waiting: Option<Waiting<'a>>,
+    only: Option<u64>,
+    memory: Option<usize>,
+) -> PlaceWait {
     let threads = &shared.threads;
     let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
+    let weight = threads.weight(memory);
+    let mut arrival: Option<u64> = None;
     loop {
         let notified = threads.changed.notified();
         let mut notified = std::pin::pin!(notified);
@@ -960,25 +1078,38 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
             if state.closed {
                 return PlaceWait::Closed;
             }
-            if (head || state.head[class.index()] == 0)
-                && let Some(slot) = threads.choose(&state, class, only)
+            let arrival = match arrival {
+                Some(arrival) => arrival,
+                None => {
+                    let next = state.next_arrival;
+                    state.next_arrival += 1;
+                    *arrival.insert(next)
+                }
+            };
+            // Arrival order in a class: a caller waits behind the calls at the head of its class and behind a raised
+            // call of its class that came first and waits for its places (`State::held`).
+            let in_order =
+                head || (state.head[class.index()] == 0 && state.held[class.index()].first().is_none_or(|first| *first >= arrival));
+            if in_order
+                && let Some(slot) = threads.choose(&state, class, only, weight)
                 && let Some(thread) = state.slots[slot].thread.clone()
             {
                 state.slots[slot].calls += 1;
+                state.slots[slot].places += weight;
                 if class == Class::After {
-                    state.after += 1;
+                    state.after += weight;
                 }
                 if class.is_route() {
-                    state.route += 1;
+                    state.route += weight;
                 }
                 if class == Class::StreamRoute {
-                    state.route_stream += 1;
+                    state.route_stream += weight;
                 }
                 if class == Class::Registry {
-                    state.registry += 1;
+                    state.registry += weight;
                 }
                 if class == Class::Listener {
-                    state.listener += 1;
+                    state.listener += weight;
                 }
                 let id = state.next_place;
                 state.next_place += 1;
@@ -991,10 +1122,14 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 drop(state);
                 drop(waiting);
                 shared.changes.bump();
-                return PlaceWait::Place(Place { shared: shared.clone(), id, slot, class, thread, generation });
+                return PlaceWait::Place(Place { shared: shared.clone(), id, slot, class, thread, generation, memory, weight });
             }
-            if waiting.is_none() {
-                waiting = Some(Waiting::count(shared, &mut state, class, false));
+            let waiter = waiting.get_or_insert_with(|| Waiting::count(shared, &mut state, class, false));
+            // A raised caller (more than one place) holds its class while it waits: else lighter callers that come
+            // later take each place that frees, and it never gets its places together. A caller at the head goes
+            // first anyway.
+            if weight > 1 && !head {
+                waiter.hold(&mut state, arrival);
             }
             let empty: Vec<usize> = state
                 .slots
@@ -1074,7 +1209,7 @@ pub(crate) fn thread_ended(shared: &Arc<Shared>, slot: usize, thread: &Arc<Share
 /// The watchdog found the shared thread of `slot` stuck in a turn of the call `running`.
 pub(crate) fn abandon(shared: &Arc<Shared>, slot: usize, thread: &Arc<SharedThread>, running: u64) {
     *thread.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(ThreadEnd::Abandoned { running });
-    shared.threads.count_abandoned();
+    shared.threads.count_abandoned(&shared.changes);
     thread_ended(shared, slot, thread, "thread_abandoned");
 }
 
@@ -1286,6 +1421,12 @@ fn never_after(from: Instant) -> Instant {
     from
 }
 
+/// The note of the requests of the calls (`Pool::wait_for_requests_for_tests`) that a held limit of a call records when a
+/// wake of the test (`wake_limits`) found it not past its end: a test waits for it to know that the wake did not end the
+/// call.
+#[cfg(feature = "test-support")]
+pub const LIMIT_HELD_AFTER_WAKE: &str = "limit_held_after_wake";
+
 /// Ends when the limit `limit` of a call has passed: wall time from the first poll, which `Place::run` makes at its
 /// first attempt. In a test that holds the limits, it ends at the next `end_limits` of the test, or at a wake of the
 /// test (`wake_limits`) when the pool's timer is past `end`.
@@ -1306,6 +1447,7 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
         if let Some(start) = start {
             // The event that the test waits for before it moves the timer: the end of this limit is set.
             shared.changes.bump();
+            let mut woken = false;
             loop {
                 let notified = threads.limits.notified();
                 let mut notified = std::pin::pin!(notified);
@@ -1313,7 +1455,12 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
                 if threads.state().tests.limits_ended > start || shared.timer.now() >= end {
                     return;
                 }
+                if woken {
+                    // The event that a test waits for to know that a wake did not end this limit.
+                    threads.note_for_tests(LIMIT_HELD_AFTER_WAKE, &shared.changes);
+                }
                 notified.await;
+                woken = true;
             }
         }
     }
@@ -1326,9 +1473,10 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
 impl Place {
     /// Runs one call and gives its result as JSON text. A call that left work behind gives its own result. At the limit
     /// of the call, or when this future is dropped before the end, the call is cut (also while it waits and runs no JS).
-    /// The limit runs from the first attempt (the start of `run`, on the clock of the pool's timer): it covers each
-    /// later attempt of the call and each wait for a new place after a thread that ended before it started the call.
-    /// The wait for the first place is not in the limit.
+    /// The CPU limit (`TopCall::limit`) counts in the engine. The wall backstop (`TopCall::wall_limit`) runs from the
+    /// first attempt (the start of `run`, on the clock of the pool's timer): it covers each later attempt of the call and
+    /// each wait for a new place after a thread that ended before it started the call. The wait for the first place is
+    /// not in the limit.
     ///
     /// # Errors
     ///
@@ -1339,8 +1487,8 @@ impl Place {
         let first = shared.timer.now();
         // A limit too long for an `Instant` is a limit that never comes. The one limit of the call runs from here; a
         // new place after a thread end does not start it again.
-        let deadline = first.checked_add(call.limit).unwrap_or_else(|| never_after(first));
-        let limit = call_limit(shared.clone(), call.limit, deadline);
+        let deadline = first.checked_add(call.wall_limit).unwrap_or_else(|| never_after(first));
+        let limit = call_limit(shared.clone(), call.wall_limit, deadline);
         let mut limit = std::pin::pin!(limit);
         loop {
             match self.attempt(&call, deadline, limit.as_mut()).await {
@@ -1353,22 +1501,22 @@ impl Place {
                     let waiting = {
                         let mut state = shared.threads.state();
                         if state.reserved.remove(&self.id) {
-                            Waiting { shared: &shared, class, head: true }
+                            Waiting { shared: &shared, class, head: true, held: None }
                         } else {
                             Waiting::count(&shared, &mut state, class, true)
                         }
                     };
-                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a), and a route
-                    // call on the generation whose table it matched (ruling 31), a registry entry on the generation of its
-                    // consumer call (ruling 7), and a listener call on the generation of its connection (spec 8.9); a job
-                    // goes to the current generation.
-                    let only = (class == Class::After || class.is_route() || class == Class::Registry || class == Class::Listener)
-                        .then_some(self.generation.number);
+                    // A route call stays on the generation whose table it matched (ruling 31), a registry entry on the
+                    // generation of its consumer call (ruling 7), and a listener call on the generation of its connection
+                    // (spec 8.9); a job and an `after` run go to the current generation (ruling 3 of g88).
+                    let only = (class.is_route() || class == Class::Registry || class == Class::Listener).then_some(self.generation.number);
+                    // The new place holds the places of the same memory.
+                    let memory = self.memory;
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]
                         shared.threads.hold_requeue(&shared.changes).await;
-                        wait_for_place(&shared, class, Some(waiting), only).await
+                        wait_for_place(&shared, class, Some(waiting), only, memory).await
                     };
                     tokio::select! {
                         next = next => match next {
@@ -1387,7 +1535,16 @@ impl Place {
     async fn attempt(&self, call: &TopCall, deadline: Instant, mut limit: Pin<&mut impl Future<Output = ()>>) -> Attempt {
         let shared = &self.shared;
         let target = match &call.target {
-            TopTarget::After { index } => CallTarget::After { index: *index },
+            // The table of this place's generation: the hook of the reference there, or the call fails closed.
+            TopTarget::After { hook, collection, operation } => {
+                match self.generation.registrations.after_of(&hook.package, collection, *operation, hook.ordinal, &hook.fingerprint) {
+                    Some(index) => CallTarget::After { index },
+                    None => {
+                        let name = format!("after {collection}:{}:{}", operation.as_str(), hook.ordinal);
+                        return Attempt::Ended(Err(CallError::UnknownJob(name)));
+                    }
+                }
+            }
             // The table of this place's generation, not the one of the first place of the call.
             TopTarget::Job { package, name } => match self.generation.registrations.job_of(package, name) {
                 Some(index) => CallTarget::Job { index },
@@ -1410,6 +1567,14 @@ impl Place {
                     return Attempt::Ended(Err(CallError::UnknownJob(format!("rpc {}", entry.full_name()))));
                 }
                 CallTarget::Rpc { index: entry.index }
+            }
+            // The same rule: the registration at the index has the page pattern that the page path matched.
+            TopTarget::FrameAncestors { entry } => {
+                let held = self.generation.registrations.all.get(entry.index).and_then(|registration| registration.frame.as_ref());
+                if held != Some(entry) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("frame ancestors {}", entry.pattern.text()))));
+                }
+                CallTarget::FrameAncestors { index: entry.index }
             }
             // The same rule: the registration at the index is the function of this rule of this channel.
             TopTarget::ChannelRule { index, of } => {
@@ -1464,8 +1629,8 @@ impl Place {
             input: call.input.clone(),
             origin: call.origin.clone(),
             deadline,
-            // A call of a shared thread has no CPU budget: its limits are wall time (the call limit and the turn limit).
-            cpu: None,
+            // The CPU time of the call's own turns (ruling 14 of g88); the deadline is the wall backstop.
+            cpu: call.cpu_limit(),
             events: EventSink::Tokio(sender),
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
@@ -1474,6 +1639,8 @@ impl Place {
             permits: Some(Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call()))),
             // Only a seed call has a turn limit of its own (ruling 46).
             turn_limit: if matches!(call.target, TopTarget::Seed { .. }) { self.shared.seed_turn_limit } else { None },
+            // The memory for which the place was given.
+            memory_bytes: self.memory,
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1496,7 +1663,14 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(services, call, &call_package);
+        // The email proof of this attempt (R7): the side requests and each database request of the attempt share it, and
+        // no other attempt, call or `after()` run sees it.
+        let proof = Arc::new(crate::package_sessions::ProofSlot::default());
+        let cancels = crate::user_reads::ReadCancels::default();
+        let context = self.side_context(services, call, &call_package, (&proof, cancels.clone()));
+        // The reads as a user of this call (`ctx.db.read`, ruling 3 of plan user-sql-read), beside its writer scope. Their
+        // drop at the end of the attempt ends each read: it rolls back and gives its reader back to the pool.
+        let mut reads = crate::user_reads::UserReads::new(cancels);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1572,7 +1746,14 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()), package);
+                    let primitive = self.primitive(
+                        (&mut scope, &mut reads),
+                        call,
+                        deadline,
+                        &text,
+                        (claim.clone(), job.clone(), proof.clone()),
+                        package,
+                    );
                     let mut primitive = std::pin::pin!(primitive);
                     let mut closed = false;
                     let answer = loop {
@@ -1581,8 +1762,9 @@ impl Place {
                             // A side request (and a note of a test, which is no request) is served now: a database request
                             // that waits holds none of them. The other events wait their turn, in order.
                             event = events.recv(), if !closed => match event {
-                                Some(CallEvent::Request { request, text, bytes, .. }) if is_at_once(&text) => {
-                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                                Some(CallEvent::Request { request, text, bytes, package: asker }) if is_at_once(&text) => {
+                                    let asker = asker.unwrap_or_else(|| call_package.clone());
+                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &asker));
                                 }
                                 Some(event) => later.push_back(event),
                                 None => closed = true,
@@ -1608,9 +1790,10 @@ impl Place {
                         let _ = runtime.answer(id, request, answer);
                     }
                 }
-                Some(CallEvent::Request { request, text, bytes, .. }) => {
+                Some(CallEvent::Request { request, text, bytes, package }) => {
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                    let package = package.unwrap_or_else(|| call_package.clone());
+                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &package));
                 }
                 // Only a call with a CPU budget sends it, and this call has none.
                 Some(CallEvent::Used { .. }) => {}
@@ -1662,7 +1845,7 @@ impl Place {
         side: &mut Side,
         context: &SideContext,
         in_transaction: bool,
-        (request, text, bytes): (u64, String, Option<bytes::Bytes>),
+        (request, text, bytes, package): (u64, String, Option<bytes::Bytes>, &PackageName),
     ) {
         // The test server records each side request (a `test.echo` is recorded by `serve`), but for the op of an
         // `authenticate`: its text holds a token, which no list of the server keeps.
@@ -1700,6 +1883,8 @@ impl Place {
                 side.answer_now(request, crate::seed::refused_in_a_seed(kind));
             }
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
+            // The package of the request, which the loop knows and the text does not say, must be the package of the read.
+            Some(SideKind::ReadCancel) => side.answer_now(request, crate::side::serve_read_cancel(&text, package, context)),
             Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }
@@ -1708,7 +1893,13 @@ impl Place {
     /// What the side requests of an attempt of this place use. The seed requests have the package and the run of the
     /// call, only when the call is a seed (plan 4d, Task 4). The listener requests have the connection of the call, only
     /// when the call is a listener call (plan 3c-2, ruling 16): never a connection that a request names.
-    fn side_context(&self, services: AttachedServices, call: &TopCall, package: &PackageName) -> SideContext {
+    fn side_context(
+        &self,
+        services: AttachedServices,
+        call: &TopCall,
+        package: &PackageName,
+        (proof, reads): (&Arc<crate::package_sessions::ProofSlot>, crate::user_reads::ReadCancels),
+    ) -> SideContext {
         let seed = match &call.target {
             TopTarget::Seed { package, run } => {
                 Some(crate::seed::SeedAttempt { package: package.clone(), run: run.clone(), services: services.seed.clone() })
@@ -1719,9 +1910,11 @@ impl Place {
             seed,
             listener: call.listener.clone(),
             // The caller of `ctx.auth.events` comes from the call, never from the text of a request.
-            route: call.route.as_ref().map(|route| route.scope()),
+            route: call.route.as_ref().map(|route| route.scope(proof.clone())),
             seq: call.seq.clone(),
             auth_events: services.auth_events,
+            sessions: services.sessions,
+            auth_delete: services.auth_delete,
             clock: services.clock,
             files: services.files,
             mail: services.mail,
@@ -1735,6 +1928,7 @@ impl Place {
                 package: Some(package.clone()),
                 grants: self.generation.grants.of(package).cloned().unwrap_or_default(),
             }),
+            reads,
         }
     }
 
@@ -1751,6 +1945,8 @@ impl Place {
             push: pool.push(),
             convert: pool.convert(),
             auth_events: pool.auth_events(),
+            sessions: pool.sessions(),
+            auth_delete: pool.auth_delete(),
             seed: pool.seed_services(),
         };
         if Arc::strong_count(&pool) == 1 {
@@ -1782,11 +1978,11 @@ impl Place {
     /// with the claim of the request and the job run of the attempt.
     async fn primitive(
         &self,
-        scope: &mut CallScope,
+        (scope, reads): (&mut CallScope, &mut crate::user_reads::UserReads),
         call: &TopCall,
         ends: Instant,
         text: &str,
-        (claim, job): (Arc<WriteClaim>, Option<JobRun>),
+        (claim, job, proof): (Arc<WriteClaim>, Option<JobRun>, Arc<crate::package_sessions::ProofSlot>),
         package: PackageName,
     ) -> String {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
@@ -1801,7 +1997,7 @@ impl Place {
             Ok(database) => database,
             Err(answer) => return answer,
         };
-        let route = call.route.as_ref().map(|route| route.scope());
+        let route = call.route.as_ref().map(|route| route.scope(proof));
         let access = self.generation.access.clone();
         let grants = self.generation.grants.clone();
         let registrations = self.generation.registrations.clone();
@@ -1810,6 +2006,8 @@ impl Place {
             _ => None,
         };
         let seq = call.seq.clone();
+        // The memory for which the place was given: the one of the runtime of the call.
+        let memory_bytes = self.memory.unwrap_or_else(|| pool.call_memory_bytes());
         let outside = Outside {
             database,
             pool,
@@ -1824,8 +2022,9 @@ impl Place {
             registrations,
             seed,
             seq,
+            memory_bytes,
         };
-        let answer = serve_outside(scope, &outside, text).await;
+        let answer = serve_outside((scope, reads), &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
         let Outside { pool, .. } = outside;
@@ -2144,9 +2343,15 @@ impl Threads {
         format!(r#"{{"stream":{id}}}"#)
     }
 
-    /// The places that calls hold on each thread.
+    /// The calls that hold a place on each thread.
     pub(crate) fn calls(&self) -> Vec<usize> {
         self.state().slots.values().map(|slot| slot.calls).collect()
+    }
+
+    /// The memory peak of the runtimes of each thread that runs (`RuntimeThread::memory_peak`).
+    pub(crate) fn memory_peaks(&self) -> Vec<usize> {
+        let threads: Vec<Arc<SharedThread>> = self.state().slots.values().filter_map(|slot| slot.thread.clone()).collect();
+        threads.iter().filter_map(|thread| thread.runtime().as_ref().map(RuntimeThread::memory_peak)).collect()
     }
 
     /// The gate `name` of `__test.block(name)` on the thread of the slot `slot`.

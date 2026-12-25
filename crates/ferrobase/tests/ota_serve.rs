@@ -394,6 +394,34 @@ fn a_prebuilt_directory_is_released_and_nothing_is_built_for_its_platform() {
     assert_eq!(manifest(&server, "production", "ios", &ios)["id"], built["updateId"]);
 }
 
+/// Plan G85, ruling 11: with `serve --prebuilt <dir> --native android`, the native bundle that the start builds has the
+/// build identity of `<dir>/build.json` (the one that server code gets), not one of the serve process, whose env has
+/// no identity value.
+#[test]
+fn a_native_bundle_of_a_prebuilt_start_has_the_identity_of_build_json() {
+    const COMMIT: &str = "3333333333333333333333333333333333333333";
+    let work = ferrobase_testlog::private_tempdir();
+    let app = app(work.path());
+    std::fs::write(
+        app.join("app/identity.tsx"),
+        "import { build } from 'ferrobase:packages'\nexport default function Identity() {\n    return build.app.commit\n}\n",
+    )
+    .unwrap();
+    let web = work.path().join("web");
+    let output =
+        ferrobase(&["build", "--app", text(&app), "--out", text(&web)]).env(ferrobase_build::BUILD_COMMIT_ENV, COMMIT).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let data = work.path().join("data");
+    let log = work.path().join("log");
+    let (server, _) = start(&app, &data, &["--prebuilt", text(&web), "--native", "android"], &log).ready(&log);
+    let fingerprint = binary_fingerprint(&app, "android");
+    let manifest = manifest(&server, "production", "android", &fingerprint);
+    let launch = manifest["launchAsset"]["url"].as_str().unwrap();
+    let answer = get(&server, &format!("{}/{launch}", line_path("production", "android", &fingerprint)));
+    assert_eq!(answer.status, 200, "{launch}");
+    assert!(answer.body.windows(COMMIT.len()).any(|window| window == COMMIT.as_bytes()), "the launch file has no commit {COMMIT}");
+}
+
 #[test]
 fn two_prebuilt_directories_of_one_platform_stop_the_start() {
     let work = ferrobase_testlog::private_tempdir();

@@ -48,6 +48,9 @@ platform_tools() {
 adb_any() { "$ADB" "$@" 8>&-; }
 adb_device() { adb_any -s "$DEVICE" "$@"; }
 
+# The window list of the device, for the system dialog check of lib/device-gate.sh (system_dialog_parse reads it).
+system_dialog_windows() { adb_device shell dumpsys window windows; }
+
 # The binary's runtime version (the string resource one_updates_runtime_version), or nothing when it is missing.
 binary_runtime_version() {
     [ -f "$BINARY" ] || return 0
@@ -212,9 +215,19 @@ log_wait_attached() {
         2> "$1.wait-err")
 }
 
-# app_launch: starts the app with no link and does not wait (its URL file stays).
+# app_launch: starts the app with no link and does not wait (its URL file stays). It starts the launcher activity by its
+# component, as run-dev.sh and trust-check.sh do, and not with monkey: on an AVD with hw.keyboard=no, monkey exits -5
+# ("SYS_KEYS has no physical keys") and starts nothing. am can print `Error: ...` (or an exception) and exit 0, so
+# its output is read too; a failed start returns 1, with the output on stderr.
 app_launch() {
-    adb_device shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1
+    local out code=0
+    out=$(adb_device shell am start -n "$APP_ID/.MainActivity" 2>&1) || code=$?
+    out=$(tr -d '\r' <<< "$out")
+    # `[Ee]xception` with no left boundary: also `java.lang.SecurityException` and older am's `Security exception:`.
+    if [ "$code" != 0 ] || grep -qE '(^|[^A-Za-z])Error|[Ee]xception' <<< "$out"; then
+        echo "app_launch: am start -n $APP_ID/.MainActivity failed (exit $code): $(tr '\n' ' ' <<< "$out" | head -c 400)" >&2
+        return 1
+    fi
 }
 
 # Android reads the whole buffer each time; no start time.

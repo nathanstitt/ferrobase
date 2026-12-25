@@ -218,6 +218,40 @@ async fn a_server_file_that_throws_then_its_fix() {
     assert_eq!(clear["kind"], "backend", "{clear}");
 }
 
+/// Item 6 of fix round 3 of Task 3 of g88: a server file that registers one `after` function two times on one collection
+/// and operation does not start, and the message of the failed backend names `after_hook_duplicate`.
+#[tokio::test]
+async fn a_duplicate_after_registration_fails_the_backend_start() {
+    let mut h = start().await;
+    let original = h.read(SERVER);
+    let twice = "const twice = async () => {}\nhooks.after('notes/notes', 'update', twice)\nhooks.after('notes/notes', 'update', twice)\n";
+    h.send_one(h.write(SERVER, &format!("{original}{twice}")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed);
+    assert!(message.as_deref().is_some_and(|m| m.contains("after_hook_duplicate")), "{message:?}");
+}
+
+/// Plan wrong-side-imports, ruling 18: server code that imports a file of a `client.only` folder fails the backend with
+/// `client_code_imported` and the chain; the fix runs it again.
+#[tokio::test]
+async fn a_client_only_import_fails_the_backend_then_its_fix() {
+    let manifest = std::fs::read_to_string(example().join("packages/notes/manifest.ts")).unwrap();
+    assert!(manifest.contains("client: {"), "{manifest}");
+    let manifest = manifest.replacen("client: {", "client: {\n        only: ['client'],", 1);
+    let files = [("packages/notes/manifest.ts", manifest.as_str()), ("packages/notes/client/x.ts", "export const x = 'client'\n")];
+    let mut h = Harness::start(&example(), &files, |_| {}).await;
+    let original = h.read(SERVER);
+    h.send_one(h.write(SERVER, &format!("import {{ x }} from '../client/x'\n{original}\nlog.info(x)\n")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let message = message.unwrap_or_default();
+    // The event carries the message of the error, not its code.
+    assert!(message.contains("client code cannot be imported by server code"), "{message}");
+    assert!(message.contains("import chain: packages/notes/server/index.ts > packages/notes/client/x.ts"), "{message}");
+    h.send_one(h.write(SERVER, &original.replace(HOOK_RETURN, HOOK_NEW)));
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+}
+
 #[tokio::test]
 async fn a_rule_change_gives_a_new_schema_version_and_reload() {
     let mut h = start().await;
@@ -1259,4 +1293,131 @@ async fn a_bundle_path_below_a_claim_is_the_native_clients() {
     assert_ne!(status, 503, "{body}");
     assert_ne!(body["error"]["code"].as_str(), Some("package_inactive"), "the package got a bundle path: {body}");
     h.stop().await;
+}
+
+/// The module of the start of the resolution tests (Task 10a of plan package-imports): the `index` file of a directory.
+const FROM_DIRECTORY: &str = "export const resolutionValue = 'FROM_DIRECTORY'\n";
+
+/// Server code that answers the public route `path` with the value of the module `import`.
+fn resolution_route(import: &str, path: &str) -> String {
+    format!(
+        "import {{ resolutionValue }} from '{import}'\nimport {{ routes as resolutionRoutes }} from 'ferrobase:server'\nresolutionRoutes.get('{path}', async () => new Response(resolutionValue), {{ public: true }})\n"
+    )
+}
+
+/// The text of the file `relative` of the example app with `tail` after it.
+fn example_with(relative: &str, tail: &str) -> String {
+    format!("{}\n{tail}", std::fs::read_to_string(example().join(relative)).unwrap())
+}
+
+/// Task 10a of plan package-imports: a session on the example app with `added`, whose route `route` answers with the
+/// module of a directory. A Create of `created`, a file that the resolver finds before that `index` file, is a Server
+/// path while the last load passed: the backend starts again and the route answers with the new module. Each path of
+/// `controls` is a Create that changes no resolution of the server build, and so no Server path.
+async fn a_create_that_changes_a_server_resolution(added: &[(&str, &str)], route: &str, created: &str, controls: &[&str]) {
+    let mut h = Harness::start(&example(), added, |_| {}).await;
+    assert_eq!(h.get(route).await, (200, "FROM_DIRECTORY".to_string()));
+    let layout = h.hooks.layout();
+    assert!(!layout.backend_failed, "the start loaded");
+    for control in controls {
+        let change = FileChange { path: h.path(control), kind: ChangeKind::Create };
+        assert!(!classify(&layout, &change).server, "the Create of {control} is a Server path");
+    }
+    let create = h.write(created, "export const resolutionValue = 'FROM_FILE'\n");
+    assert!(classify(&layout, &create).server, "the Create of {created} is no Server path: {:#?}", layout.server_read);
+    h.send_one(create);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_eq!(h.get(route).await, (200, "FROM_FILE".to_string()));
+    h.stop().await;
+}
+
+/// A file of the package's own: `lib/norm.ts` beside `lib/norm/index.ts`, which the server code imports as
+/// `../lib/norm`. The controls: a Markdown file beside it, another file in the imported directory, and a file in a
+/// directory that nothing imports.
+#[tokio::test]
+async fn a_new_file_beside_an_imported_directory_restarts_the_backend() {
+    let server = example_with(SERVER, &resolution_route("../lib/norm", "/resolution"));
+    let added = [("packages/notes/lib/norm/index.ts", FROM_DIRECTORY), (SERVER, server.as_str())];
+    let controls = ["packages/notes/lib/norm.md", "packages/notes/lib/norm/other.ts", "packages/notes/docs/x.ts"];
+    a_create_that_changes_a_server_resolution(&added, "/api/notes/resolution", "packages/notes/lib/norm.ts", &controls).await;
+}
+
+/// A pure module of a peer with client parts, which the server code of `drive` imports by npm name through a target with
+/// no extension (`./shared/*`): `shared/x.ts` comes beside `shared/x/index.ts`.
+#[tokio::test]
+async fn a_new_file_of_a_peer_export_restarts_the_backend() {
+    let mut package: Value =
+        serde_json::from_str(&std::fs::read_to_string(example().join("packages/notes/package.json")).unwrap()).unwrap();
+    package["exports"]["./shared/*"] = json!("./shared/*");
+    let package = package.to_string();
+    let server = example_with("packages/drive/server/index.ts", &resolution_route("@ferrobase-example/notes/shared/x", "/resolution"));
+    let added = [
+        ("packages/notes/package.json", package.as_str()),
+        ("packages/notes/shared/x/index.ts", FROM_DIRECTORY),
+        ("packages/drive/server/index.ts", server.as_str()),
+    ];
+    a_create_that_changes_a_server_resolution(&added, "/api/drive/resolution", "packages/notes/shared/x.ts", &[]).await;
+}
+
+/// The same for a peer with no client part (a server and `exports` only): the session knows no export target of it.
+#[tokio::test]
+async fn a_new_file_of_the_export_of_a_peer_with_no_client_part_restarts_the_backend() {
+    let pure_server =
+        "import { routes } from 'ferrobase:server'\nroutes.get('/ping', async () => new Response('pong'), { public: true })\n";
+    let uses_server = resolution_route("@t/pure/shared/y", "/resolution");
+    let added = [
+        (
+            "packages/pure/manifest.ts",
+            "export default { name: 'pure', version: '1.0.0', description: 'Test package pure', peerVersions: { ferrobase: '*' } }\n",
+        ),
+        ("packages/pure/package.json", r#"{"name": "@t/pure", "exports": {"./shared/*": "./shared/*"}}"#),
+        ("packages/pure/server/index.ts", pure_server),
+        ("packages/pure/shared/y/index.ts", FROM_DIRECTORY),
+        (
+            "packages/uses/manifest.ts",
+            "export default { name: 'uses', version: '1.0.0', description: 'Test package uses', peerVersions: { ferrobase: '*', pure: '*' } }\n",
+        ),
+        ("packages/uses/server/index.ts", uses_server.as_str()),
+    ];
+    a_create_that_changes_a_server_resolution(&added, "/api/uses/resolution", "packages/pure/shared/y.ts", &[]).await;
+}
+
+/// Final review M1: an `exports` array whose first target is absent (`["./shared/a.ts", "./shared/b.ts"]`, only `b.ts`
+/// exists). A Create of `a.ts` changes the file of the import, as the build tries each target in turn. The control: a new
+/// file in the same directory that no target names.
+#[tokio::test]
+async fn a_new_first_target_of_an_exports_array_restarts_the_backend() {
+    let pure_server =
+        "import { routes } from 'ferrobase:server'\nroutes.get('/ping', async () => new Response('pong'), { public: true })\n";
+    let uses_server = resolution_route("@t/pure/shared/y", "/resolution");
+    let added = [
+        (
+            "packages/pure/manifest.ts",
+            "export default { name: 'pure', version: '1.0.0', description: 'Test package pure', peerVersions: { ferrobase: '*' } }\n",
+        ),
+        ("packages/pure/package.json", r#"{"name": "@t/pure", "exports": {"./shared/y": ["./shared/a.ts", "./shared/b.ts"]}}"#),
+        ("packages/pure/server/index.ts", pure_server),
+        ("packages/pure/shared/b.ts", FROM_DIRECTORY),
+        (
+            "packages/uses/manifest.ts",
+            "export default { name: 'uses', version: '1.0.0', description: 'Test package uses', peerVersions: { ferrobase: '*', pure: '*' } }\n",
+        ),
+        ("packages/uses/server/index.ts", uses_server.as_str()),
+    ];
+    let controls = ["packages/pure/shared/c.ts"];
+    a_create_that_changes_a_server_resolution(&added, "/api/uses/resolution", "packages/pure/shared/a.ts", &controls).await;
+}
+
+/// The same for a tsconfig `paths` array of the app whose first target is absent.
+#[tokio::test]
+async fn a_new_first_target_of_a_tsconfig_paths_array_restarts_the_backend() {
+    let tsconfig = std::fs::read_to_string(example().join("tsconfig.json")).unwrap().replace(
+        "\"~/*\": [\"./*\"],",
+        "\"~/*\": [\"./*\"], \"@res\": [\"./packages/notes/lib/res-a.ts\", \"./packages/notes/lib/res-b.ts\"],",
+    );
+    let server = example_with(SERVER, &resolution_route("@res", "/resolution"));
+    let added = [("tsconfig.json", tsconfig.as_str()), ("packages/notes/lib/res-b.ts", FROM_DIRECTORY), (SERVER, server.as_str())];
+    let controls = ["packages/notes/lib/res-c.ts"];
+    a_create_that_changes_a_server_resolution(&added, "/api/notes/resolution", "packages/notes/lib/res-a.ts", &controls).await;
 }

@@ -70,11 +70,22 @@
       ],
       "rules": {
         "read": {
-          "_user": {
-            "role": {
-              "_neq": "guest"
+          "_and": [
+            {
+              "_user": {
+                "role": {
+                  "_neq": "guest"
+                }
+              }
+            },
+            {
+              "_user": {
+                "role": {
+                  "_neq": ""
+                }
+              }
             }
-          }
+          ]
         },
         "create": {
           "_user": {
@@ -137,11 +148,22 @@
       ],
       "rules": {
         "read": {
-          "_user": {
-            "role": {
-              "_neq": "guest"
+          "_and": [
+            {
+              "_user": {
+                "role": {
+                  "_neq": "guest"
+                }
+              }
+            },
+            {
+              "_user": {
+                "role": {
+                  "_neq": ""
+                }
+              }
             }
-          }
+          ]
         },
         "create": {
           "_user": {
@@ -864,11 +886,22 @@
       ],
       "rules": {
         "read": {
-          "_user": {
-            "role": {
-              "_neq": "guest"
+          "_and": [
+            {
+              "_user": {
+                "role": {
+                  "_neq": "guest"
+                }
+              }
+            },
+            {
+              "_user": {
+                "role": {
+                  "_neq": ""
+                }
+              }
             }
-          }
+          ]
         },
         "create": {
           "_and": [
@@ -1462,11 +1495,33 @@
       ],
       "rules": {
         "read": {
-          "user": {
-            "_eq": {
-              "_user": "id"
+          "_and": [
+            {
+              "user": {
+                "_eq": {
+                  "_user": "id"
+                }
+              }
+            },
+            {
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
+                }
+              ]
             }
-          }
+          ]
         },
         "create": {
           "_and": [
@@ -1729,11 +1784,33 @@
           ]
         },
         "delete": {
-          "user": {
-            "_eq": {
-              "_user": "id"
+          "_and": [
+            {
+              "user": {
+                "_eq": {
+                  "_user": "id"
+                }
+              }
+            },
+            {
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
+                }
+              ]
             }
-          }
+          ]
         }
       }
     },
@@ -2449,6 +2526,10 @@
           "required": false
         },
         "envelope_from": {
+          "type": "text",
+          "required": false
+        },
+        "dkim_b": {
           "type": "text",
           "required": false
         },

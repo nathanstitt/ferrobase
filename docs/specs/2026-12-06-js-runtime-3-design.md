@@ -247,6 +247,186 @@ const totals = await db.sql<{ account: string; total: number }>`
 - Each connection has one authorizer, a chain of layers (`ferrobase_data::authorizer`): the layers of the connection (the guard of the auth tables of part 1c is one) and, while a raw statement runs, its raw layer. An action is allowed only when each layer allows it. A raw statement pushes its layer and takes off only that layer, so the layers of the connection stay. The first refusal is kept on the thread (`take_last_refusal`), for the message of the error.
 - A raw statement inside the writer is stopped at the transaction's limit by SQLite's progress handler.
 
+### 6.5a Read SQL as a user
+
+Plan `user-sql-read` added this section. The design is `docs/specs/2026-12-22-user-sql-read-design.md` (its section 2a
+replaces older text of that file).
+
+```ts
+const rows = await ctx.db.read(async (read) => {
+    const l = read.alias('l')
+    const amount = read.field('books/lines', 'amount')
+    const q = read.sql`
+        SELECT a.code, sum(${l}.${amount}) AS total
+        FROM ${read.table('books/lines')} AS ${l} JOIN ${read.table('books/accounts')} AS a ON a.id = ${l}.account
+        WHERE ${l}.date <= ${asOf}
+        GROUP BY a.code ORDER BY natural(a.code)`
+    return read.all(q, { timeoutMs: 5000, signal })
+})
+```
+
+**Where.** `read` is on each view that acts for a user outside a transaction:
+
+- `ctx.db` of a route with a caller, of a function of `rpc.define` and of a function rule of a channel;
+- `ctx.db` of a listener, from the call after `ctx.authenticate`, while `ctx.user` is not null (in the call that
+  authenticates, `ctx.db` has no user yet, and `read` throws `unavailable_here`);
+- `db.as(user)` (in a job, an `after` hook, a registry function as `ctx.as`) and `ctx.admin.db.as(user)`.
+
+These places throw `unavailable_here`: full authority (`db.read`, `ctx.admin.db.read`; full authority has `db.sql`), a
+guard, a `before` or `beforeCommit` hook, a data step, and a call with an open transaction (`tx.read` and
+`tx.as(user).read` do not exist). While a transaction of the call is open, each request of an open read throws
+`unavailable_here` too. The end of the read and the close of a stream still work.
+
+**Types** (`client/src/server.d.ts`). `UserReadDb extends UserDb` has `read<T>(fn: (read: Read) => Promise<T>, options?:
+{ holdMs?: number }): Promise<T>`. `Db.as(user)` gives `UserReadDb`; `Tx.as(user)` stays `UserDb`. `CallerDb extends
+UserReadDb` adds `transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>`: its `tx` acts
+for the caller. The `db` of `RouteContext`, `ListenerContext`, `RpcContext` and `ChannelRuleContext` is
+`CallerDb & ReadDb`: at run time each is the route view of the caller. `RegistryContext.as` is `UserReadDb | null`.
+`Db`, `Tx` and the contexts of a guard and a hook have no `read`. The
+other types are `Read`, `Fragment` (a brand: only the functions of `read` make one), `ReadAllOptions`,
+`ReadStreamOptions` and `QueryPlanRow`.
+
+**The session.**
+
+- `db.read(fn, { holdMs })` opens one read snapshot on a reader connection of its own, calls `fn(read)`, and ends the
+  snapshot when the promise of `fn` settles, also on a throw. The result of `fn` is the result of `db.read`.
+- `holdMs` is the longest time that the read holds its snapshot: 1 to the operator setting `--read-hold-max-ms`
+  (`serverCode.readHoldMaxMs`, default 600,000 ms); the default is 120,000 ms, or the maximum when it is lower. Past it the read ends, and its next
+  request gets `read_expired`.
+- A call has at most 4 open reads. A fifth `db.read` is `invalid_request`. The end of the call ends each read of the
+  call.
+- A WAL-ceiling stop round (section 8.10) ends each read at once, also a read between two statements. Its next request
+  gets `server_busy`. Server code starts the read again.
+- A use of `read` after `fn` settled is `invalid_request`.
+
+**Fragments.**
+
+- `read.sql` is a tagged template. A text part is SQL text. A `${fragment}` is joined into the text. Each other
+  `${value}` is a bound value, as in `db.sql` (null, a boolean, a number, a string; an array or a plain object binds as
+  its JSON text).
+- `read.table('pkg/name')` is the rows of the collection that the read rule of the user allows. A field that a field
+  rule hides from the user is null (also `email` of `users` for a user who is not a manager). Its columns are `id` and
+  the fields of the collection; it has no `_version`. Only a collection that the package can address is accepted
+  (`collection_not_a_peer`). A row that the rule hides is never a row of the result. A fragment whose rule keeps a
+  correlated `exists` after the fold ends with `LIMIT -1`. Then an expression of the statement does not run on a hidden
+  row, and an outer filter on it does not use an index of its table. The other fragments (the column form, the
+  `json_each` form, a pure rule) have no barrier, and keep their index plans. This is a known limit: when the statement
+  reads the table through an index on a column that the rule does not read, an expression can run on a hidden row, and
+  its error (for example an integer overflow) can tell that the row exists. Server code has full authority, so this
+  limit does not give it more access than `db` gives.
+- `read.field('pkg/name', 'field')` is the quoted column name of a field of the collection. `read.alias(name)` is a quoted
+  alias: `name` matches `[A-Za-z_][A-Za-z0-9_]{0,63}`, is not the name of a table, and does not start with `_`, `sqlite_`
+  or `pragma_`.
+- `read.join(fragments, separator)` gives the fragments with the separator between each two. The separator is a
+  fragment or SQL text.
+- An unknown collection, field or alias throws `invalid_request` at once in JS. Rust checks each name and each peer
+  again.
+- A fragment is a frozen object with no prototype, no property and no `then`. A hand-made object is not a fragment
+  (`TypeError`).
+
+**Statements.**
+
+- `read.all(fragment, { timeoutMs, signal })` runs the statement and gives the rows (objects keyed by column name, with the
+  values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call
+  (`Outside::memory_bytes`): 16 MiB by default (`--shared-call-memory-mb`), or the `routeMemoryMb` of the package in a
+  route call or an `rpc.define` call (see "The memory of a route call" below). Rust counts the bytes of the JSON text, with its escapes, before
+  it copies a value; the size of the rows in the JS heap is not counted and can be larger. `SQLITE_LIMIT_LENGTH` of the
+  read has the same bound. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that
+  alone is larger than this bound is `too_many_rows` too.
+- `read.stream(fragment, { timeoutMs, signal, batch })`, and also `` read.stream`…` ``, is an async iterator of row
+  batches of one statement on one cursor, in the snapshot of the read. A batch has at most `batch` rows (1 to 1,000,
+  default 500) and at most 1 MiB; one row alone can pass 1 MiB. A stop of the loop (`break`, `return()`, a throw) closes
+  the statement. One stream at a time is open in a read: a second `open` is `invalid_request`.
+- `read.explain(fragment)` gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`). The statement does not run.
+- `read.collections()` gives the collections that the statements of the read that ran (`all`, a stream) read so far:
+  each `read.table` collection, and each collection that their rules read. It is sorted, with no duplicates. `explain`
+  adds nothing.
+- `timeoutMs` is the work time of one statement: the prepare and the steps of all its batches, not the wait between
+  batches. It is 1 to 30,000 ms, default 30,000 ms (`HookLimits::read_statement`). Past it the statement stops with
+  `hook_timeout`, reason `read_statement`.
+- An abort of `signal` interrupts the statement (the side request `read.cancel`, which Rust serves at once and checks
+  against the package and the user of the read). The promise rejects with `signal.reason`, as `fetch` does. A read that
+  is dropped while its statement runs cancels the statement.
+- A range error of an option (`timeoutMs`, `batch`, `holdMs`) is `invalid_request` before any request.
+
+**The memory of a route call** (ruling 16 of plan `user-sql-read`, Option A).
+
+- The manifest field `routeMemoryMb` (a whole number of MiB, at least 1) is the memory limit of the runtime of each
+  call of the routes and the `rpc.define` functions of the package (a function reads with `ctx.db.read` as a route
+  does). Jobs, `after` hooks, registry functions, listeners and function rules of channels keep the memory of a call
+  (`--shared-call-memory-mb`). A value below the memory of a call is raised to it, so these calls never have less
+  memory than another call.
+- The operator sets the maximum with `--call-memory-max-mb` (`serverCode.callMemoryMaxMb`, a shard setting). The default
+  is 256 MiB, clamped to the range from `--shared-call-memory-mb` to the memory of the whole places of a thread,
+  `floor(thread memory / call memory) * call memory` (96 MiB for a thread of 100 MiB and a call of 16 MiB). A given
+  value out of that range stops the start, with a message that names `--call-memory-max-mb` and
+  `--shared-thread-memory-mb`. A package operation that asks for more than the maximum is refused with
+  `route_memory_above_maximum`. The pool cuts each value of a bundle to the maximum at each load and swap, with one
+  `error` line `route_memory_cut` for each package that it cuts. The cut also uses the whole places of a thread, so a
+  call never needs more places than a thread has.
+- A call of `m` bytes takes `ceil(m / call memory)` places of its shared thread. The pool and the engine of the thread
+  count places with the same function (`call::places_of`). The slot choice needs that many free places, and each class
+  cap counts places. So the memory limits of the calls of a thread together never pass the memory of the thread. A
+  class that holds no place takes a call larger than its cap alone, so such a call never waits for ever.
+- Places go in arrival order in a class. A raised call (more than one place) whose places are not free holds its
+  class: each call of that class that comes after it waits until the raised call has its places or leaves its wait (its
+  `wait` limit, a cancel, the end of the pool). A call that came before it does not wait for it. A call at the head of
+  its class (its thread ended before it started) still goes first. So normal calls cannot take each free place one at
+  a time, and a raised call does not wait for ever behind them. The wait of a call keeps its limit.
+- The runtime of the call has the memory limit `m`, and the bytes that Rust holds for the call (the answers in the
+  mailbox and the requests not answered) have the same limit. An idle runtime serves only a call of its own memory
+  limit. A kept runtime holds the places of its memory.
+
+**How Rust makes a statement.** JS sends pieces and values, never one text. Rust scans each text piece, puts a fragment
+in place of each `read.table`, a quoted name in place of each `read.field` and `read.alias`, and a numbered parameter in
+place of each value. It puts one space between each two pieces, so no word, string, quoted name or comment spans two
+pieces: a fragment is never part of a longer token.
+
+- The scan (`crates/ferrobase-data/src/read_scan.rs`) is not a SQL parser. It knows strings, quoted names, blobs and
+  comments, and it skips comment content. A piece must end in plain text. It refuses, in this order:
+  - A write word outside strings, quoted names and comments, in any ASCII case: `INSERT`, `UPDATE`, `DELETE`, `REPLACE`
+    (not the function `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`,
+    `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`. The error is `forbidden_sql` with reason
+    `read_only`. A column with such a bare name is written with `read.field`.
+  - A NUL byte, a parameter mark outside a string (`?`, `:x`, `@x`, `$x`, `#x`), a word, a quoted name or a whole string
+    that equals, in ASCII case, the name of a table, a view or a virtual table module (`PRAGMA module_list`, except
+    `json_each` and `json_tree`), a word or a quoted name that starts with `_`, `sqlite_` or `pragma_`, and a string that
+    starts with `sqlite_` or `pragma_`. The error is `invalid_request`; its message names the word, the index of the piece
+    and the byte position. A CTE, an alias or a column with such a name is refused too.
+- So bind each literal value. A literal in the text can be a word that the scan refuses.
+- The read layer of the authorizer allows `SELECT`, `RECURSIVE`, a `READ` of a table that a fragment of the statement
+  holds, a `READ` of `json_each` and `json_tree` (over one bound JSON value, which can hold a long list, and also over a
+  column of a fragment), a `READ` with no column of
+  a name that is no table or view (a CTE of the statement: `SELECT count(*) FROM c`), and a function on the allow-list (`fold` and
+  `natural` are on it). It refuses each other action: a write (`forbidden_sql`, reason `read_only`), each `PRAGMA` (also
+  `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema change, the statements of a transaction and a savepoint, and
+  each other function (`forbidden_sql`). After the prepare the statement must be read-only (`sqlite3_stmt_readonly`) and
+  exactly one statement. A write is refused three times: by the scan, by the read layer and by the read-only check.
+- Sizes of one statement: the text pieces together at most 512 KiB, at most 65,536 pieces, the made statement at most
+  2 MiB, at most 32,766 bound values (the values of the fragments too), and a `LIKE` or `GLOB` pattern at most 1,000
+  bytes.
+- An error of SQLite holds the message of SQLite only, never the made text, so server code can forward an error.
+  `EXPLAIN` and `read.explain` show the structure of the fragments (tables, indexes, subqueries), never a row value.
+  An `EXPLAIN` statement in `read.all` gives the program of the made statement, so it shows the SQL of the rules, never a
+  bound value. This is accepted: server code is trusted and has full authority (`db.sql`).
+- A streamed route body: the `fn` of `db.read` stays pending while a `ReadableStream` pulls the batches of `read.stream`,
+  one batch for each pull, and it ends after the last batch or at the `cancel` of the stream (README, "Read SQL as a
+  user"; test `user_read_api::a_route_streams_its_body_from_read_stream`).
+
+**`fold` and `natural`.** Each connection has these SQL functions (`db.sql` too): `fold(text)` is the full Unicode case
+folding (statuses C and F, no locale; `ß` gives `ss`). `natural(text)` is `fold`, then each run of ASCII digits without
+its leading zeros, written as a two-digit count and the digits (a run of more than 99 digits keeps its first 99; a run of
+only zeros is `00`). So `A-2` gives `a-012` and `A-10` gives `a-0210`, and `ORDER BY natural(x)` puts `A-2` before
+`A-10`. NULL gives NULL, an integer is read as its decimal text, and a blob as UTF-8 text. A real number fails the
+statement, because Rust, SQLite and JS write a real as different text: `CAST` it to text first. The client exports the
+same two functions from `@ferrobase/client/text`; compare two keys by their UTF-8 bytes.
+
+**Statistics.** The server runs `PRAGMA optimize` (mask `0x10002`, `analysis_limit = 1000`) on the writer after the
+migrations at each open, and once a day before a write batch. A day with no write runs none. The run writes only
+`sqlite_stat1` (no change row, no commit) and logs `sql_optimize`. When the run analyzed a table, each reader takes the
+new statistics before its next plan. A read as a user that is open keeps the statistics of its start for its life: its
+reader goes back to the pool only at its end, and a pooled reader of older statistics is then closed.
+
 ### 6.6 Authority checks
 
 ```ts
@@ -335,10 +515,14 @@ interface Db extends Tx {
 }
 
 // The contexts of an 'update'. A 'create' has no `old`; a 'delete' has a read-only `record` and no `values`.
-interface GuardContext<A>        { user: User; values: Readonly<Partial<New<A>>>; old: Readonly<Rec<A>> | null; db: ReadDb }
-interface BeforeContext<A>       { record: Rec<A>; old: Readonly<Rec<A>>; user: User | null; db: Tx }
-interface BeforeCommitContext<A> { changes: Change<A>[]; user: User | null; db: Tx }
-interface AfterContext<A>        { record: Readonly<Rec<A>>; old: Readonly<Rec<A>>; user: User | null; seq: number; db: Db }
+// `user` is the user who caused the write; `authority` says how it ran (section 9, ruling 40 of section 22.1); `origin`
+// says where it came from (section 9, ruling 41 of section 22.1).
+type HookAuthority = 'user' | 'full'
+type HookOrigin = 'client' | 'server' | 'hook'
+interface GuardContext<A>        { user: User; authority: 'user'; origin: HookOrigin; values: Readonly<Partial<New<A>>>; old: Readonly<Rec<A>> | null; db: ReadDb }
+interface BeforeContext<A>       { record: Rec<A>; old: Readonly<Rec<A>>; user: User | null; authority: HookAuthority; origin: HookOrigin; db: Tx }
+interface BeforeCommitContext<A> { changes: Change<A>[]; user: User | null; authority: HookAuthority; origin: Exclude<HookOrigin, 'hook'>; db: Tx }
+interface AfterContext<A>        { record: Readonly<Rec<A>>; old: Readonly<Rec<A>>; user: User | null; authority: HookAuthority; origin: Exclude<HookOrigin, 'hook'>; seq: number; db: Db }
 interface JobContext<P>          { payload: P; job: { id: string; name: string; attempt: number }; db: Db }
 interface Change<A>              { operation: Operation; id: string; record: Readonly<Rec<A>> | null; old: Readonly<Rec<A>> | null }
 ```
@@ -445,6 +629,15 @@ The pool is in `crates/ferrobase-js`. `HookRuntime` is removed; `evaluate_pure` 
 
 ### 7.4 Limits and recreation
 
+> **Note (2026-12-24):** the plan `docs/plans/2026-12-23-g88-durable-after-hooks.md` supersedes the time limits of this
+> section. The limit of a route call, an `after` run, a job run, a function call and a channel function rule is the CPU
+> time of the call (`--call-limit-ms`, 10 s), with a wall backstop (`--call-wall-limit-ms`, by default three times the
+> limit). Listener and registry calls use their own limits in the same way. The turn limit of a shared thread
+> (`--shared-turn-limit-ms`) is CPU time of the turn, with a wall backstop of three times the limit. The bullet "What
+> starts a shared thread again" is superseded too: an `after` run whose thread ends is not lost (`after_hook_lost` is
+> gone). It is a failed attempt, and it runs again (see the note at 9.4). Where this section and the plan differ, the
+> plan applies.
+
 - **Time, JS that runs.** Each call has a deadline. Each runtime has its own QuickJS interrupt handler, and the handler reads one end. On a write runtime that is the earliest deadline of the active (nested) calls. On a shared thread it is the end of the one call of the runtime: the earlier of the call's deadline and the start of the turn plus the turn limit (1 s, a setting). The engine polls only the handler of the runtime that runs, so a call whose deadline passes while another call runs does not stop that call. A turn that reaches the turn limit fails its call with the outcome `timeout` and the reason `turn`. The turn limit stays with a runtime for each call: the calls of a shared thread share the thread, and a loop holds the others. The engine reads its own flag to know that the handler fired: server code can throw an `InternalError` that it cannot catch (facts file, section 13.1, J8).
 - **Time, a call that waits.** The caller's side ends a call that waits at its deadline. The JS of that call never runs again.
 - **Memory.** Each runtime has `set_memory_limit`: 128 MiB for a write runtime, and 16 MiB for the runtime of a call on a shared thread (two settings). The limit of a call runtime is the limit of one call: an allocation beyond it throws QuickJS's out-of-memory error in that call, and no other runtime of the thread is touched. The limit is never passed (the allocation that fails leaves the heap some tens of KiB below it). The limit counts the live bytes that QuickJS asked for, so it is the same on every OS: QuickJS allocates through the Rust allocator (the `rust-alloc` feature of `rquickjs`), whose usable size of a block is the size asked for. With the allocator functions of QuickJS, the count is the usable size of the C allocator (`malloc_size` on macOS), and on macOS a large block that the process freed and that the allocator gave again for a smaller request counted megabytes that the runtime never asked for (the ruling after review 6 of 3a). The thrown value has two forms (facts file, section 13.5). `InternalError: out of memory` cannot be caught by server code. `null` (QuickJS throws it when no memory is left for the error object) is an ordinary value: a `catch` of server code, or a promise of the engine (`Promise.all`, a `then` reaction), can catch it. Which form comes depends on the heap at the failure, on Linux and on macOS. The engine reads each form that reaches it as out of memory, and a call that throws `null` itself ends as out of memory too. A call that catches the `null` form goes on, under the same limit, and can end with its own result; the limit, the deadline and the turn limit still bound it, and its runtime is dropped at its end as for each call (the owner, 2026-12-09). The JS stack limit (1 MiB) is the same on the two kinds: one call runs at a time on a thread.
@@ -458,7 +651,7 @@ The pool is in `crates/ferrobase-js`. `HookRuntime` is removed; `evaluate_pure` 
 - **A thread that does not come back.** A native loop of the engine does not poll the interrupt handler (the known open class; an engine patch can close it, and the owner holds that patch back, so this spec does not depend on it). A watchdog of the pool sees a turn that runs past its end plus a grace (2 s). For a load, the end is the wall backstop of the load limit (section 7.2), so a load in a native loop that never polls is abandoned at two times the load limit plus the grace, counted from the start of its entry module. The thread is abandoned: it is not joined, it is counted, and the log gets the `error` event `runtime_thread_abandoned`. The call that ran gets the outcome `abandoned`. On a shared thread each call runtime lives on its thread, so each one is lost with the thread: the other started calls end with the outcome `recreated` and the reason `thread_abandoned`. A new thread starts in the slot. An abandoned thread holds one core and the heaps of its runtimes (on a shared thread, up to its total) until the process ends; part 3a has no cap on their number.
   - **Known limit: a legal native call that is long.** The watchdog cannot tell a native loop that never ends from a bounded native call that is only long: a large sort, a regular expression or JSON work on a heap of 16 MiB can run past the turn end plus the grace (1 s plus 2 s with the defaults). The watchdog then abandons the whole shared thread, though the call would end, and each other started call of the thread (up to 128 with the defaults) ends with `recreated` and the reason `thread_abandoned`. Such a thread ends later by itself and frees its runtimes. Only a patch of the engine (an interrupt poll in its native loops) or a runtime in a separate process closes this; the owner decides. `EngineCounts::abandoned()` and `PoolCounts::abandoned` count each thread that was ever abandoned (since the start of the server, and of the pool); a thread that ends later by itself stays counted. They do not say how many abandoned threads still run.
 - A call that ends with a throw or a rejection recreates nothing.
-- When a recreation fails to load the bundle, the slot is empty and the next call for that slot tries again. With no live write runtime, a write session gets `server_busy`. With no live shared thread, a job stays in its table and an `after` run stays in the backlog. A shared slot has at most one load at a time. While calls wait for a place, the pool itself loads the empty slot again one load limit (5 s) after each failed load, so that the calls that wait never wait for ever; each failed load is one `error` event `runtime_start_failed`, not one for each call that waits. With no call that waits, the slot stays empty until the next call.
+- When a recreation fails to load the bundle, the slot is empty and the next call for that slot tries again. On a write runtime, the next session that takes the slot loads it again before it gets its lease, so the load is not in the writer and not in a hook limit (G92). With no live write runtime, a write session gets `server_busy`. With no live shared thread, a job stays in its table and an `after` run stays in the backlog. A shared slot has at most one load at a time. While calls wait for a place, the pool itself loads the empty slot again one load limit (5 s) after each failed load, so that the calls that wait never wait for ever; each failed load is one `error` event `runtime_start_failed`, not one for each call that waits. With no call that waits, the slot stays empty until the next call.
 - **The log budget** (1 MiB of log text) is for each top-level call, on the two kinds. A nested hook call uses the budget of its top-level call. The event `log_budget_spent` comes one time for each call.
 
 ### 7.5 The queues and back-pressure
@@ -467,6 +660,7 @@ The pool is in `crates/ferrobase-js`. `HookRuntime` is removed; `evaluate_pure` 
   - Client sessions: at most 1,000 wait, each for 5 s at most (two settings). Beyond either limit the write fails with `server_busy`. The refusal is not stored with the write key, so a retry runs.
   - Server sessions: at most half of the write runtimes (at least 1, and always below the write runtimes, so 0 for 1 write runtime; a setting, section 13) are held by server sessions at one time. 0 server sessions is allowed only for a bundle with no job and no `after` hook: the start, and a reload, refuse such a bundle with 0 server sessions (review 8 of 3a, item 3). A server session beyond that number waits, and it joins the arrival order when one of its kind ends. A server session waits until the earlier of 5 s and the end of its call; then its database call throws `server_busy` in JS. Waiting server sessions do not count in the 1,000: the places of the shared threads bound their number.
   - **The 5 s is wall time.** It counts all that holds the write runtimes: the hooks, and the time that the sessions before it wait for the writer and for the disk (section 8.10). A `server_busy` is not proof that a hook is slow or that the pool is too small.
+  - **A slot takes a new session only when its runtime is loaded** (G92). A runtime that is made again (section 7.4) loads after the end of its call, and its slot takes no session until that load ends. A lease that ends at its wall end frees its slot while the engine still runs the cut call; the slot takes no session until the engine ends that call. The wait is in this queue, before the writer, and not in a hook limit. A free slot that is not settled yet counts as room: a client session waits for it also when the queue limit is reached. The queue gives the lowest slot whose runtime is ready, then a dead slot (a new thread), then a slot whose new load failed (the take loads it again first).
 - **The shared threads** have places: the total of a thread divided by the memory limit of a call (128 with the defaults; section 7.4), times the number of shared threads. A place is one call runtime. A runtime that is kept aside (section 7.4) holds a place for good. An idle runtime that is kept for the next call (section 7.3) is inside the places of its thread, and it is dropped when a new call needs its place. A call takes a place on the thread with the fewest calls. A call that finds no free place waits for one: a job as a row of its table, an `after` run in its backlog, and a route of part 3b up to a wait limit that the 3b spec sets, after which it gets `server_busy`. Part 3a has no call that gets `server_busy` for a place. There is no order between the classes. A call whose thread ended before it started its JS goes back to the head of its own class: it is counted at the head before its place on the ended thread is freed, so no other call of its class takes a place before it; a call of the other class does not wait for it. The limit of a call (section 7.4) starts when the call first has a place, at its first attempt; the wait for that first place is not in the limit. From then on the limit covers each later attempt and each wait for a new place: a thread that ends before it starts the call does not give the call more time. A call waits for a place on an event of the pool, and needs no OS thread of its own while it waits or runs. Each class has its own largest number of calls at one time: `after` runs, half of the places (a setting); jobs, the job concurrency (section 11.3).
   - **`after` hooks.** Their backlog holds at most 10,000 runs (a setting). A run beyond it is dropped: the log gets an `error` event `after_hook_dropped` with the collection, the operation and the commit number. The write that caused it is not slowed and not failed.
   - **Jobs.** The job runner takes a place before it claims a job (section 11.3). A job that waits is a row in the table, not an entry in memory.
@@ -656,6 +850,7 @@ The hooks of one transaction have three limits of CPU time and one limit of wall
 - The deadline of a hook call has two ends, and the call ends at the first. The CPU budget is the smallest rest of its CPU limits: the record limit (less the CPU time of the earlier hooks and guards of the op) or the commit limit, and the transaction limit for hooks. The wall end is the earliest of the rest of the wall limit for hooks and the end of `db.transaction` when there is one. The wall end of an op is set at the first hook call of the op.
 - **How the engine checks the CPU budget.** The engine holds, for the outermost call of the chain, an end on the thread CPU clock of the runtime thread, less each charge of a serve. CPU time cannot pass wall time on one thread, so the interrupt handler reads the CPU clock only when the wall time since its last read reaches the rest of the budget. A short hook reads the CPU clock only at the edges of its turns. The engine checks the two ends at the start of each turn (before any JS) and at the end of each turn (before it sends the requests of the turn).
 - **A reload of a write runtime** that a call needs (the runtime was recreated) runs before the call, and the engine reads the start CPU of the call after it. So a reload does not use the CPU budget of the hook. The reload is inside the wall time of the call: a load time-out inside a hook call ends it with the limit `hook_wall`.
+- **A statement that runs past its end** (G93, 2026-12-23). The end of `db.transaction` and the wall end of a hook stop a statement that runs, not only the next request: a find, an aggregate, a check, and the SQL of a record write (also a cascade). Each request of server code that the writer serves runs under SQLite's progress handler of its end. The ends nest (a request of a hook inside a request of a transaction, a raw statement inside a request): the writer keeps a stack of the active ends, and the drop of an inner end puts back the handler of the end below it. A request whose handler stopped a statement is the fatal `hook_timeout` with the limit of its end, whatever error the statement gave, and the transaction rolls back. So a statement near its end can fail where it passed before. The op SQL of a client batch with no hook, a system write, the DDL of a migration and the commit have no such end, so they run with no handler.
 - **Raw SQL in a hook.** The progress handler stops a statement at the wall end of the hook scope, not at the CPU budget. The CPU time of the writer for the statement is charged when the serve answers, so the next turn ends the hook. One long statement can run past the CPU budget, inside the wall end.
 - **Fail closed.** A thread CPU clock that cannot be read counts the wall time of that call against its CPU budget, as before this change. A zero budget, or a wall end that is past, refuses the call before it starts. A wall end too far for an `Instant` becomes a far time; a CPU budget that was given never becomes "no limit".
 - **A held clock.** A test clock whose limits are held (`FrozenTimer`, `--test-held-limits`) gives a constant CPU time, so no CPU limit ends, and no wall limit ends by real time.
@@ -727,7 +922,7 @@ The owner decided this section on 2026-12-07. The measurement is in the facts fi
 ### 9.1 `guard`
 
 - **When.** Before the transaction of the write starts, for each op of the batch whose collection and operation have a guard. For a client batch and for a write through `db.as(user)` outside a transaction.
-- **Context.** `user` (never null), `values` (for `create`: the record as sent; for `update`: the fields to set; for `delete`: absent), `old` (for `update` and `delete`: the stored record; null when the record does not exist yet or is made by an earlier op of the same batch), and `db` (the caller's view: `get` and `find` of `db.as(user)`; it has no write).
+- **Context.** `user` (never null), `authority` (always `user`: a guard runs only for a user's op), `origin` (that of the write of the op: `client` for a client batch, `server` for a `db.as(user)` write of server code, `hook` for a `tx.as(user)` op that a hook makes; ruling 41 of section 22.1), `values` (for `create`: the record as sent; for `update`: the fields to set; for `delete`: absent), `old` (for `update` and `delete`: the stored record; null when the record does not exist yet or is made by an earlier op of the same batch), and `db` (the caller's view: `get` and `find` of `db.as(user)`; it has no write).
 - **Result.** It returns nothing to allow. It throws `reject(…)` to reject. Any other return value and any other throw fail the batch as a server error: a guard fails closed.
 - **It cannot change the write.** `values` and `old` are frozen.
 - `old` is read on a reader connection before the transaction (`Database::stored_rows(user, ids)`). The read rule of the caller decides whether there is an `old`: for a record that the caller cannot read, `old` is null, as for a record that does not exist. A record that the caller can read is given with every field (full authority: no field read rule applies). The record can change before the transaction reads it again. So a guard is a check of the request against the caller (reject a forged sender); a rule of the data (the last owner) belongs in a `before` hook.
@@ -740,7 +935,7 @@ The owner decided this section on 2026-12-07. The measurement is in the facts fi
 ### 9.2 `before`
 
 - **When.** Inside the transaction, after the rules and the type check of the op, before its statement (section 8.4, step 5). For client writes, `db.as(user)` writes and full-authority record writes. Not for raw SQL, and not for a row that a foreign-key action deletes or sets to null (SQLite does those inside one statement).
-- **Context.** `record`, `old`, `user` (the caller, or null for a full-authority write of server code), and `db` (the transaction, full authority).
+- **Context.** `record`, `old`, `user`, `authority`, `origin`, and `db` (the transaction, full authority). `origin` is that of the write of the op: `client` for a client batch, `server` for a write of server code at depth 0 and for a write of an `after` run, `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction, whatever the outer write was (ruling 41 of section 22.1). `user` is the user who caused the write: the caller of a client write, and the caller of a route or a function of `rpc.define` also for a write of `ctx.admin.db` and for the writes of the hooks of such a write. It is null only for a write that no user caused: a job, a cron run, the CLI, a seed, a migration, a public route with no caller, and the writes of an `after` hook. `authority` is how the op runs: `user` when the rules of a user ran for it (a client write, `ctx.db`, `db.as(user)`, `tx.as(user)`), `full` when no rule ran (a full-authority `db`, `ctx.admin.db`, and a write of a hook's own `db`, whose hooks keep the caller as `user`). For an op of `as(user)`, `user` stays the caller of the write, not the user of `as` (ruling 40 of section 22.1). So an op of `db.as(u)` in a job or an `after` hook has the authority `user` and `user` null: a hook must not assume that `user` is set when `authority` is `user`.
 - **Result.** A `create` or `update` hook changes `record` in place. It returns nothing. Any return value other than `undefined` is a server error, so that `return { ...record }` is found at the first run and not lost. A `delete` hook can only reject.
 - A change of `id` is refused, as today. The changed record passes the type check again. The field write rules do not apply to a hook's changes: a hook is full-trust code.
 - **Restrictions.** The writer scope (section 8.6).
@@ -762,7 +957,7 @@ hooks.before('boards/members', 'delete', async ({ record, db }) => {
 ### 9.3 `beforeCommit`
 
 - **When.** One time for each transaction, in `finish_batch`, after the last op and before `stamp`.
-- **Context.** `changes`: one entry for each record of the collection that the transaction changed: `{ operation, id, record, old }` (`record` is null for a delete, `old` is null for a create). The list is the capture's view (`to_changes`): one entry for each record, with the record before the transaction and after it. It includes rows that a foreign-key action changed. It does not include a row that only raw SQL changed. Also `user` and `db` (the transaction).
+- **Context.** `changes`: one entry for each record of the collection that the transaction changed: `{ operation, id, record, old }` (`record` is null for a delete, `old` is null for a create). The list is the capture's view (`to_changes`): one entry for each record, with the record before the transaction and after it. It includes rows that a foreign-key action changed. It does not include a row that only raw SQL changed. Also `user` (as for a `before` hook), `authority` and `db` (the transaction). `authority` is the authority of the transaction (of its depth-0 write), not of each record: the write or the `db.transaction` at depth 0 that began the transaction gives one value for the transaction, not one for each change. A record that a hook wrote with full authority in a client transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is `full`, also when its writes use `tx.as(user)`. `origin` is that of the depth-0 write too, one value for the transaction, so it is `client` or `server` and never `hook`.
 - **Result.** It can write through `db`. It can throw `reject(…)`: the whole transaction rolls back.
 - **Order.** The server walks the `beforeCommit` hooks one time, in registration order. At a hook's turn, the hook runs when its collection has changes so far, with all of them. A hook never runs twice in one transaction.
 - **Late changes.** When a hook changes a collection whose own `beforeCommit` hook had its turn already, that hook would miss the change. The transaction then fails with a server error that names both hooks ("register the hook of books/entries after the hook of books/lines"). A hook's writes to its own collection during its own run are not late. When a collection has two `beforeCommit` hooks, a write of the second hook to that collection is late: the first hook had its turn and would miss the change. The error is the same late-change error; the remedy is to register the hook that writes first, or to merge the two hooks.
@@ -782,9 +977,16 @@ hooks.beforeCommit('books/lines', async ({ changes, db }) => {
 
 ### 9.4 `after`
 
+> **Note (2026-12-24):** the plan `docs/plans/2026-12-23-g88-durable-after-hooks.md` supersedes this section. The
+> commit stores one row of `_jobs` (kind `after`) for each run, in its own transaction, and an after runner runs the rows
+> with the attempts, the delays and the retention of jobs. A run happens at least one time; a run that fails runs again,
+> and after the last attempt it stays `failed`. There is no in-memory backlog, and no run is dropped:
+> `--after-hook-backlog` is a warning level only. A run finds its hook by a fingerprint of its function, and runs on the
+> current generation. Where this section and the plan differ, the plan applies.
+
 - **When.** After the commit. The writer calls `on_commit`; a second listener beside the sync hub's puts one run in the pool's backlog for each change of the commit whose collection and operation have an `after` hook. The listener never waits (the rule of `Options::on_commit`). The client's `writeResult` does not wait for the runs.
 - The runs start at once, each one a top-level call on a shared thread with the 10 s limit. Runs can run at the same time, on one thread or on more. There is no order between the runs of one commit, and none between the runs of different commits; `seq` in the context tells the commit.
-- **Context.** `record` (for a delete: the deleted record), `old` (for an update), `user`, `seq` (the commit's number) and `db` (full authority, outside any transaction).
+- **Context.** `record` (for a delete: the deleted record), `old` (for an update), `user` and `authority` (those of the commit, as for `beforeCommit`: the authority of the transaction (of its depth-0 write), not of each record, so a record that a hook wrote with full authority in a client transaction still shows `user`), `origin` (that of the commit's depth-0 write: `client` or `server`, never `hook`), `seq` (the commit's number) and `db` (full authority, outside any transaction). The writes of an `after` run have no caller: their hooks get `user` null and, for a write of its `db`, `authority` `full`. An `after` run is a new transaction of server code: the hooks of its writes get `origin` `server`, also though the depth of the run is greater than 0.
 - A throw, a time-out, the memory limit of its runtime, or the end of its thread: the write stays, the error is logged with the hook's span (for a thread that started again and for an abandoned thread: the `error` event `after_hook_lost`, with the collection, the operation, `seq` and the reason), and there is no retry.
 - A record write of an `after` hook that has hooks takes a server session (section 8.4), and `db.transaction` works there (section 8.5).
 - The runs are in memory only. A run that the server did not start before it stops is lost. Work that must survive is a job, enqueued in a `before` or `beforeCommit` hook, so that the job exists exactly when the write commits.
@@ -1389,7 +1591,7 @@ Date: 2026-12-13. Plan: `docs/plans/2026-12-12-js-runtime-3b.md` (Tasks 1 to 10b
 20. **Ruling (3b plan, changed on the pre-flight S6): KV is the table `_kv (package, key, value, expires_at, updated_at)`.** A value is JSON of at most 64 KiB; a key is 1 to 512 bytes of UTF-8. The functions are `kv.get`, `kv.set(key, value, { ttl, ifAbsent })`, `kv.delete` and `kv.list({ prefix, after, limit })` (at most 1,000). Inside a transaction a KV call joins it (`TxRequest::Kv`); outside it is its own small transaction with no sequence number and no `Commit`. A guard gets `unavailable_here`. An expired row is not read, and the trim of the writer deletes it. This answers the question of section 19: a KV write joins a transaction, so a value that changes with a record commits with it. Section 6.4 lists `kv` among the calls that work while a transaction is open. *Built as:* `kv.list` stops adding rows when its answer reaches 4 MiB of keys and values (at least one row) and returns `{ rows, more }` with the last key as the cursor `after`, so the app pages.
 21. **Ruling (3b plan): KV and the codes belong to one package.** Each row has the column `package` (`app` until sub-project 4), and server code reaches only the rows of its own package. No client and no raw SQL reads them.
 22. **Ruling (3b plan, changed on the pre-flight N5): cron is `cron.schedule(name, spec, job, { payload })` at load.** `spec` has five fields (minute, hour, day of the month, month, day of the week) with `*`, lists, ranges and steps, in UTC only. The table `_cron (package, name, spec, job, payload, next_at, updated_at)` holds the next run. A schedule enqueues its job with the key `cron:<name>:<next_at>`. After a stop, a run that was missed is enqueued one time, and the next run is planned from the current time. A schedule that the bundle no longer has is deleted at the start and at a swap. A run is a job of 3a, so it is at-least-once. The option `timeZone` is an addition later. *Built as:* the search for the next run covers 400 years (so 29 February of 2096 to 2103 works); a schedule that never matches loads with a warning and is planned again at each start.
-23. **Ruling (3b plan): the helpers of public routes are `tokens.sign({ purpose, subject, data, ttl })` and `tokens.verify(text, { purpose })`** (HMAC-SHA-256, stateless, `ttl` at most 30 days), and **`codes.issue({ purpose, subject, ttl, digits })` and `codes.redeem({ id, code, purpose })`** (a stored keyed hash, one use, at most 5 wrong tries, `ttl` at most 1 h, 6 to 10 digits, the table `_route_codes`). A token cannot be revoked before its end: a use that must be revocable is a code. *Built as:* an input that is not a text gets `invalid_token` or `invalid_code`, not a `TypeError`; `tokens.sign` refuses a token over 4,096 bytes (what `verify` accepts); each compare of a MAC goes through one function, `mac_eq` (ruling 37).
+23. **Ruling (3b plan): the helpers of public routes are `tokens.sign({ purpose, subject, data, ttl })` and `tokens.verify(text, { purpose })`** (HMAC-SHA-256, stateless, `ttl` at most 30 days), and **`codes.issue({ purpose, subject, ttl, digits })` and `codes.redeem({ id, code, purpose })`** (a stored keyed hash, one use, at most 5 wrong tries, `ttl` at most 1 h, 6 to 10 digits, the table `_route_codes`). A token cannot be revoked before its end: a use that must be revocable is a code. *Built as:* an input that is not a text gets `invalid_token` or `invalid_code`, not a `TypeError`; `tokens.sign` refuses a token over 4,096 bytes (what `verify` accepts); each compare of a MAC goes through one function, `mac_eq` (ruling 37). *Extended (package-sessions plan, 2026-12-23; 1c spec, section 22b):* `codes.issue({ purpose, subject, ttl, digits?, proof: 'email', mail: { subject, text } })` makes an email-proof code. `subject` must be an email (`invalid_email`), and the server stores its normal form. `ttl` is at most 15 minutes. The mail is plain text only (an `html` is refused). `mail.text` holds `{code}` one time, as a word of its own (a space, a tab, a line feed, a carriage return, or the start or end of the text on each side), so no URL holds the code; `mail.subject` is one line of 1 to 512 bytes; else `TypeError` (Rust checks again: `invalid_request`). Rust makes the code, stores it with `proof = 'email'` (the column `proof` of `_route_codes`), and mails it through the app mail. The answer is `{ id }` only: server code never sees the code, and no log line or event holds it. It works only in a route call (`unavailable_here` in RPC, a job, a hook, a transaction, or with no server). It counts in class K (5 for one email in the window, 30 for one client address in 15 minutes); over a limit it is `rate_limited` and no mail goes. A `codes.redeem` of such a code in a route call puts `(package, email)` in the proof slot of that attempt: another request, an `after()` task, a job, a hook and a retry attempt each have an empty slot. In a route call each `codes.redeem` checks class T by the client address first, and a wrong code of an email-proof code counts there. The proof is for **`ctx.auth.users.ensure({ email, role, name? })`** (a user for the proved email, with the role `role`; `{ user: { id, role, name, email }, created }`) and **`ctx.auth.sessions.start(userId, { reason, ttlMs?, demo? })`** (a session of the kind `package`; with `demo: true` no proof, for a user with the demo marker of the package; the session answer for the body of the route; Rust sets the refresh cookie of a browser start). Any package may call them, with no capability. Both work only in a route call outside a transaction, a hook, a guard and `after()`, and are refused in RPC, jobs, cron, listeners and seeds (`unavailable_here`). `start` also needs a `POST`, `PUT`, `PATCH` or `DELETE` request and comes one time for each call (`conflict`). **`ctx.session`** of a route call and of a function of `rpc.define` is `{ kind, package, reason }` (frozen; `package` and `reason` null for a kind that is not `package`), or `null` in a public route with no caller. `ctx.user.session` of a hook caller has `package` and `reason` too.
 24. **Ruling (3b plan): the crypto and HTTP crates are at the versions of 1c:** `hmac` 0.13, `sha1` 0.11, `sha2` 0.11, `ed25519-dalek` 3.0.0, `reqwest` =0.13.5.
 25. **Ruling (3b plan, changed on the pre-flight S18 and N1): the test harness starts the server as a child process of the test,** one for each test file: `ferrobase test-server --app <dir> [--prebuilt <dir>]`, with no data-directory option. The command prints one JSON line with its URL. `@ferrobase/client/testing` starts it and gives `server.jobs.idle()`, `server.hooks.settled()`, `server.clock.advance(ms)`, `server.fetch(path, init)`, `server.signIn({ role })` and `server.stop()`. The server is a Rust binary, and no Node add-on is allowed, so "in-process" is not possible. *Built as:* the temporary data directory has mode 0700 and its files 0600; the client sends `SIGTERM` at exit, and the server removes its directory.
 26. **Ruling (3b plan, extended on the pre-flight S17): the control routes of the harness** (`/_test/settled`, `/_test/jobs-idle`, `/_test/clock`, and later `/_test/user`) exist only in `test-server`. They answer only a peer on a loopback address, with a `Host` of `127.0.0.1:<port>` or `localhost:<port>` and `Content-Type: application/json`. Otherwise the answer is 403. `serve` and `dev` have no control route.
@@ -1406,6 +1608,8 @@ Date: 2026-12-13. Plan: `docs/plans/2026-12-12-js-runtime-3b.md` (Tasks 1 to 10b
 37. **Ruling (3b plan, new on the pre-flight S20): each compare of a MAC goes through one function, `mac_eq`** (`subtle::ConstantTimeEq`, in `ferrobase-data`). No test can see a timing difference, so no test claims to. The security review of Task 14 checked with `rg` that no other compare of a MAC exists.
 38. **Ruling (owner, 2026-12-12, fact F48): the workspace has exactly one `unsafe`:** the function `js_bytes_to_vec` in `crates/ferrobase-js/src/bytes.rs`, with `#[allow(unsafe_code)]`. The lint `unsafe_code` is `deny` in `ferrobase-js` and `forbid` in the rest of the workspace. rquickjs 0.15 has no safe path to read the bytes of an `ArrayBuffer` or of a view. Any other `unsafe` needs a new approval of the owner. `tools/check-lint-table.sh` (a CI step) checks that the copy of `[workspace.lints]` in `crates/ferrobase-js/Cargo.toml` differs from the workspace table in this one lint only.
 39. **Ruling (owner, 2026-12-22, lane js-utc): server JS local time is UTC on every host** (section 6.7). Cause: in a zone with an offset, QuickJS (rquickjs-sys 0.15.0) gives wrong instants. `set_date_fields` in `quickjs.c` does `tv += getTimezoneOffset(ti) * 60000`, where `ti` is the local time taken as UTC, so it reads the offset at a time that is wrong by the offset itself. The `Date` constructor with fields, the parse of text with no zone and the local setters all use it; the local getters and `getTimezoneOffset()` of a known instant are right. Under Auckland, `new Date(2027, 8, 26, 0, 0)`, `setHours(0)` and `new Date('2027-09-26T00:00:00')` gave `2027-09-25T11:00:00.000Z`. *Built as:* `ferrobase::utc_zone::exec_on_utc`, called in both mains directly after the convert-worker check, before any thread starts and before any descriptor is opened. When `TZ` is not exactly `UTC`, it execs the running binary (`/proc/self/exe` on Linux, `current_exe()` elsewhere) with the same arguments (`arg0` kept), the inherited environment plus `TZ=UTC` and the inherited descriptors; the pid stays, so a `LISTEN_PID` check still names the process. An exec error (for example when `/proc` is not mounted) ends the process with code 1, with a message that says to set `TZ=UTC` in the environment to skip the step. On Linux the exec of `/proc/self/exe` names the process `exe`, so the new image sets its name again to the file name of its binary (`prctl(PR_SET_NAME)` through `nix`, cut to 15 bytes; a failure is ignored), and `ps`, `pgrep ferrobase` and the journal keep the name `ferrobase`. On a system other than unix there is no exec in place, so the binary does not start unless `TZ=UTC` is set. The convert worker runs no JS and keeps its empty environment, so it is not started again. No `unsafe` (`setenv`, `tzset`). Rejected: a JS override of `Date` (it cannot make `Date.parse` of local forms or `toString` exact). In-process tests run QuickJS with no exec, so `.cargo/config.toml` sets `TZ=UTC` for cargo. Cost: one exec at each start where `TZ` is not `UTC`.
+40. **Ruling (owner, 2026-12-23): a hook context carries `user`, the calling user, and `authority`, `'user' | 'full'`, which says how the write ran** (sections 6.9 and 9.1 to 9.4). Cause: the declarations said that `user` is null for a full-authority write, but a write of `ctx.admin.db` in a route or a function of `rpc.define` gave its hooks the caller as `user`, so a hook could not tell a write of the caller's rules from one of full authority. `user` is null only in a job, a cron run, the CLI, a seed, a migration and a public route with no caller, and for the writes of an `after` run. A guard has the authority `user` always. A `before` hook has the authority of its op. A `beforeCommit` and an `after` hook have the authority of the transaction (of its depth-0 write), not of each record: that of the write or the explicit transaction at depth 0 that began the transaction (`Commit::authority`), one value for each transaction. A record that a hook wrote with full authority in a client transaction still shows `user`. An op of `tx.as(user)` or `db.as(user)` is `user`, and `user` stays the caller of its origin. So an op of `db.as(u)` in a job or an `after` hook has the authority `user` and `user` null: a hook must not assume that `user` is set when `authority` is `user`. The seat context does not change. The JS runtime refuses a call whose authority it does not know (fail closed). The Rust packages have no hook with a user context, so the rule has no Rust side.
+41. **Ruling (owner, 2026-12-23): a hook context carries `origin`, `'client' | 'server' | 'hook'`, which says where the write came from** (sections 6.9 and 9.1 to 9.4). Cause: a package that computes a field (an invoice total) wants its hooks to know whether a client, server code or another hook made the write. `client` is a client batch at depth 0 (the sync write path, and `records/write` of the HTTP data API with its dry run, which a remote CLI `record write` uses). `server` is a write of server code at depth 0 (a route's `ctx.db` and `ctx.admin.db`, an RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and each write of an `after` run, which is a new transaction. `hook` is a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction (a nested write), whatever the outer write was. A guard and a `before` hook have the origin of the write of their op. A `beforeCommit` and an `after` hook have one value for each transaction, that of its depth-0 write (`Commit::origin`), so never `hook`. The origin of a write carries the value (`Origin::source`, the enum `WriteSource`); each place that makes an origin sets it, and it is not read from the depth, since an `after` run has a depth greater than 0 and is `server`. `client` is set only by the write path of a client batch (`Origin::client`). It changes no rule check and no audit row: a field that clients must not write stays protected by `fieldRules`, which do not check a hook's change to `record`, a write of full authority, or the writes of a hook's `db`. The JS runtime refuses a call whose origin it does not know (fail closed). The seat context does not change.
 
 ### 22.2 Rules that the build added for all code of the part
 
@@ -1427,7 +1631,7 @@ Not proved: a real public network for `fetch` (CI uses local servers); TLS of `f
 - **`server.d.ts` does not declare `Request` and `Response`.** The TypeScript library of the app must have them (`"lib": ["DOM"]`), or the app declares them. The classes that are deferred (ruling 15) compile with the DOM library and throw at run time.
 - **Each route request, public or private, counts in the throttle class R** (3,000 requests in 5 minutes for one client address). Class G of 1c (600 in 5 minutes) stays for sign-in and refresh only.
 - **A public route refuses each `Authorization` header that is not a `Bearer`** (401, before the JS runs): a sender with HTTP Basic cannot call it.
-- **A `codes.issue` has no cap for one `subject`.** An app that issues codes on request limits that itself, for example with a counter in `kv`.
+- **A `codes.issue` with no `proof` has no cap for one `subject`.** An app that issues codes on request limits that itself, for example with a counter in `kv`. An email-proof code (`proof: 'email'`, ruling 23) has the caps of class K: 5 for one email in `auth.throttle.windowMinutes`, and 30 for one client address in 15 minutes.
 - **A master key rotation makes each token and each code invalid** (`invalid_token`, `invalid_code`).
 
 ## 23. The client address and the limit helper (TinyCld G19, 2026-12-23)

@@ -94,7 +94,7 @@ fn access() -> ferrobase_data::PackageAccess {
 }
 
 fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
+    crate::support::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
 }
 
 fn start_with(code: &str, settings: &RuntimeSettings) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -320,6 +320,19 @@ fn memory_growth_at_load_gives_the_memory_error() {
         assert!(matches!(error, LoadError::MemoryLimit { bytes } if bytes == 32 * 1024 * 1024), "{code}: {error:?}");
         assert_eq!(error.code(), "out_of_memory");
     }
+}
+
+/// A promise job that QuickJS drops at the memory limit leaves the top-level await of the entry module pending with no
+/// job left. The load reached the memory limit, so it fails with the memory error, not as a module that never loads.
+/// The control case fills the memory the same way and resolves nothing: it never loads, so the memory error comes
+/// from the dropped job.
+#[test]
+fn a_promise_job_dropped_at_the_memory_limit_fails_the_load_with_the_memory_error() {
+    let settings = RuntimeSettings { memory_bytes: 16 * 1024 * 1024, ..untimed() };
+    let pending = load_error_with(&crate::support::dropped_job(false), &settings);
+    assert!(matches!(&pending, LoadError::Bundle(message) if message.contains("nothing resolves")), "{pending:?}");
+    let error = load_error_with(&crate::support::dropped_job(true), &settings);
+    assert!(matches!(error, LoadError::MemoryLimit { bytes } if bytes == 16 * 1024 * 1024), "{error:?}");
 }
 
 /// Runs `name` of this test binary in a child process with `FERROBASE_CHILD` set, and returns its output.
@@ -558,6 +571,34 @@ fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     for name in hidden {
         assert!(exported.split(',').any(|exported| exported == name), "{name} is not exported: {exported}");
     }
+}
+
+/// The export `build` is the identity of the bundle (G85, ruling 10): the same JSON value, frozen at each level, with a
+/// `packages` that has no prototype, so no code can change it.
+#[test]
+fn the_server_module_exports_the_frozen_identity_of_the_bundle() {
+    const A: &str = "0123456789abcdef0123456789abcdef01234567";
+    const CODE: &str = "import { build } from 'ferrobase:server'\nglobalThis.b = build\n";
+    let identity = ferrobase_data::BuildIdentity {
+        app: ferrobase_data::AppBuild { built_at: Some(1_797_465_600_000), commit: Some(A.to_string()) },
+        packages: [("notes".to_string(), ferrobase_data::PackageBuild { commit: None, version: "1.2.3".to_string() })].into(),
+        server: ferrobase_data::ServerBuild { version: "9.9.9".to_string() },
+    };
+    let bundle = Bundle { build: identity.clone(), ..bundle(CODE) };
+    let (rt, _raw) = RuntimeThread::start(&bundle, &untimed()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&eval(&rt, "JSON.stringify(globalThis.b)")).unwrap(),
+        serde_json::to_value(&identity).unwrap()
+    );
+    assert_eq!(
+        eval(
+            &rt,
+            "[Object.isFrozen(b), Object.isFrozen(b.app), Object.isFrozen(b.server), Object.isFrozen(b.packages), \
+             Object.isFrozen(b.packages.notes), Object.getPrototypeOf(b.packages) === null].join()"
+        ),
+        "true,true,true,true,true,true"
+    );
+    assert_eq!(eval(&rt, "(() => { 'use strict'; try { b.app.commit = 'x'; return 'changed' } catch { return b.app.commit } })()"), A);
 }
 
 /// The names of `globalThis` after the load, sorted. A binding upgrade that adds a global fails here. The tests build

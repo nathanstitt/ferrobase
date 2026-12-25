@@ -5,7 +5,7 @@
 // the status, the headers, and the body (none, bytes, or a stream that this half then writes with `body.write`).
 
 /** The functions of the `db` of the context, which a call with no caller cannot use. */
-const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction'])
+const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'read', 'as', 'transaction'])
 
 const NO_CALLER_DB = 'a public route with no caller has no ctx.db; check the token or the code, then use ctx.admin.db'
 
@@ -84,6 +84,16 @@ function callerContext(P, inputUser) {
 }
 
 /**
+ * `ctx.session` of a route or an RPC function (the package-sessions design, R4): the kind of the caller's session, and
+ * the package and the reason of a session of kind `package` (null for each other kind). Frozen; `null` with no caller.
+ */
+function sessionOf(input) {
+    const session = input.session
+    if (session === undefined || session === null) return null
+    return ObjectFreeze({ __proto__: null, kind: session.kind, package: session.package, reason: session.reason })
+}
+
+/**
  * `ctx.client` of a route and of an RPC function: the client address that the server computed by its rule (with its
  * trusted proxies), frozen, so the code cannot change it; `null` when the call has no peer address.
  */
@@ -98,8 +108,16 @@ function clientOf(input) {
  */
 async function runRpc(entry, input) {
     const base = callerContext(entry.P, input.user)
-    const call = ObjectFreeze({ id: input.call.id })
-    const ctx = { user: base.user, db: base.db, admin: base.admin, auth: authOf(entry.P), call, client: clientOf(input), limit: entry.P.kv.limit }
+    const ctx = {
+        user: base.user,
+        session: sessionOf(input),
+        db: base.db,
+        admin: base.admin,
+        auth: authOf(entry.P),
+        call: ObjectFreeze({ id: input.call.id }),
+        client: clientOf(input),
+        limit: entry.P.kv.limit,
+    }
     const value = await entry.run(input.args, ctx)
     const result = JSONStringify(value === undefined ? null : value)
     return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
@@ -118,15 +136,30 @@ async function runChannelRule(entry, input) {
     return { __proto__: null, result: value ? 'true' : 'false', record: null }
 }
 
+/**
+ * The call of a function of `pages.frameAncestors` (F2): `fn({ params, path }, { params, admin })`. The visitor of the page
+ * has no session, so the call has no user and no `ctx.db`; `ctx.admin.db` has full authority, as in a route. The answer
+ * goes to Rust as JSON text (`undefined` is `null`), and Rust checks it.
+ */
+async function runFrameAncestors(entry, input) {
+    // Frozen, so that one call cannot leave state on the objects it gets.
+    const params = ObjectFreeze(input.params)
+    const ctx = ObjectFreeze({ params, admin: ObjectFreeze({ db: entry.P.adminDb }) })
+    const value = await entry.run(ObjectFreeze({ __proto__: null, params, path: input.path }), ctx)
+    const result = JSONStringify(value === undefined ? null : value)
+    return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
+}
+
 /** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */
 async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
     // The client address that the server computed by its rule; the route cannot change it.
     const client = clientOf(input)
-    // `ctx.auth.events` reads the audit log for the caller; Rust refuses it in a public route with no caller.
+    // `ctx.auth.events` reads the auth event log for the caller; Rust refuses it in a public route with no caller.
     // `ctx.limit` is `kv.limit` of the package (the same function object, ruling 6).
     const ctx = {
         user: base.user,
+        session: sessionOf(input),
         params: input.params,
         route: input.route,
         db: base.db,

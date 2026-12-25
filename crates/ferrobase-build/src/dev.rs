@@ -76,6 +76,15 @@ pub struct FileChange {
     pub kind: ChangeKind,
 }
 
+/// Removes from `resolved` the imports of each deleted file of `changes` (its module id is its path). A deleted module is
+/// never transformed again, so nothing else removes them.
+pub(crate) fn forget_deleted_edges(resolved: &Mutex<Resolutions>, changes: &[FileChange]) {
+    let mut resolved = lock(resolved);
+    for change in changes.iter().filter(|change| change.kind == ChangeKind::Delete) {
+        resolved.remove(change.path.to_string_lossy().as_ref());
+    }
+}
+
 /// The options of the dev build.
 #[derive(Debug, Clone, Default)]
 pub struct DevOptions {
@@ -694,6 +703,7 @@ impl Core {
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
         let client = options.watch.client_packages();
+        let build = options.watch.build_identity();
         check_client_packages(&app, &client)?;
         let scan = if plain.is_some() { RouteScan::default() } else { scan_routes_with(&app, ClientTarget::Web, &client)? };
         let tsconfig = Tsconfig::load(&app)?;
@@ -711,6 +721,7 @@ impl Core {
             source_maps: &SourceMaps::Served,
             scan: &scan,
             client: &client,
+            build: &build,
             tsconfig: tsconfig.as_ref(),
             public: &public,
             uniwind: uniwind.as_ref(),
@@ -722,7 +733,7 @@ impl Core {
             refresh_runtime: runtime.as_deref(),
         };
         let step = react_compiler_step(&inputs)?;
-        let routes = RouteState::of(&app, &scan, &client)?;
+        let routes = RouteState::of(&app, &scan, &client, &build, options.watch.package_imports())?;
         let help_warnings = routes.help_warnings.clone();
         let state = PluginState::new(AssetSink::memory(), routes);
         let plugin = web::plugin(&inputs, &state, step.as_ref().ok().cloned())?;
@@ -791,6 +802,9 @@ impl Core {
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
+        // A deleted module is never transformed again, so its old imports would stay in the map and the import chain of a
+        // later refusal could start at it.
+        forget_deleted_edges(&self.state.resolved, changes);
         self.clear_resolver_cache_if_dropped().await;
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle(None).await;
@@ -914,9 +928,10 @@ impl Core {
     /// The body of [`DevWeb::full_build`].
     async fn full_build(&self) -> Result<Task, BuildError> {
         let client = self.watch.client_packages();
+        let build = self.watch.build_identity();
         check_client_packages(&self.app, &client)?;
         let scan = scan_routes_with(&self.app, ClientTarget::Web, &client)?;
-        let state = RouteState::of(&self.app, &scan, &client)?;
+        let state = RouteState::of(&self.app, &scan, &client, &build, self.watch.package_imports())?;
         let help_warnings = state.help_warnings.clone();
         let _turn = self.turn.lock().await;
         self.begin().await;
@@ -1287,8 +1302,11 @@ impl Core {
                     })
                     .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
                     .collect();
-                let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
+                let app_fails = !explained.unexplained.is_empty()
+                    || !explained.peer_missing.is_empty()
+                    || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
                 if app_fails {
+                    errors.extend(explained.peer_missing);
                     errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
                     errors.extend(explained.unexplained);
                     errors.extend(library_shims);
@@ -1353,7 +1371,7 @@ impl Core {
             return exports::Explained::default();
         }
         let graph = EngineGraph { engine: &self.engine, resolved: &self.state.resolved };
-        exports::explain(&shims, &graph, &self.app, owners, &mut lock(&self.exports))
+        exports::explain(&shims, &graph, &self.app, owners, owners.imports(), &mut lock(&self.exports))
     }
 
     /// The files of `assets` and of the asset sink, by `assets/<name>`. The sink first drops the assets of the modules

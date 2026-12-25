@@ -7,22 +7,36 @@
 //! place (`Place::run`); its end deletes the row, sets it back to `waiting` at its retry time, or sets it to `failed`.
 //!
 //! The lock order is the one of the pool: the place, then a write runtime (inside the call), then the writer.
+//!
+//! A second instance of the runner, of the kind `After` (plan g88, ruling 8), runs the `after` rows that the commits
+//! store: it claims only rows of its own kind, takes places of the class `After`, wakes on `Database::after_wake`, and
+//! runs the hook that the row names in the table of its place's generation (`after.rs`).
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, Origin, PackageName, WriteError};
+use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, JobKind, Origin, PackageName, WriteError};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
+use crate::after::AfterRun;
 use crate::trace::{Outcome, record_end};
 use crate::{CallError, Class, Place, Pool, PoolKey, PoolSettings, Registrations, TopCall, TopTarget};
 
+/// The kind of the rows that a runner claims: jobs, or the runs of `after` hooks (plan g88, ruling 8).
+pub type RunnerKind = JobKind;
+
 /// The job permits of each shared thread by default (spec 11.3).
 const PERMITS_PER_THREAD: usize = 4;
+
+/// The shortest time between two `after_hook_backlog` warnings, in ms of the runner's clock (ruling 10 of g88).
+const BACKLOG_WARN_PERIOD_MS: i64 = 60_000;
+
+/// The most row ids that the line of the recovery of the after runner names (the count gives all of them).
+const RECOVERED_IDS_SHOWN: usize = 100;
 
 /// The wait of the runner after the first failed claim; each next failure doubles it, up to `CLAIM_BACKOFF_MAX`.
 const CLAIM_BACKOFF_FIRST: Duration = Duration::from_secs(1);
@@ -33,6 +47,8 @@ const CLAIM_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// The settings of the job runner.
 #[derive(Debug, Clone, Copy)]
 pub struct JobSettings {
+    /// The kind of the rows that the runner claims: `Job` in `for_pool`, `After` in `for_after`.
+    pub kind: RunnerKind,
     /// The most jobs that run at one time; at least 1.
     pub concurrency: usize,
     /// The runs of a job before it fails, when `jobs.define` gives no `attempts`.
@@ -43,9 +59,13 @@ pub struct JobSettings {
     pub retry_max: Duration,
     /// How long the trim keeps a `failed` job (`Options::failed_job_retention`).
     pub failed_retention: Duration,
-    /// True for the runner of a fresh seed run (plan 4d, ruling 7): before each claim it waits until no `after` run is
-    /// queued or running, so a job starts only when no hook runs. `false` in `for_pool`.
+    /// True for the job runner of a fresh seed run (plan 4d, ruling 7): before each claim it waits until the after
+    /// runner of `Jobs::start_pair` has no `after` row that runs or is due, so a job starts only when no hook runs.
+    /// `false` in `for_pool`; an after runner does not read it.
     pub wait_for_after: bool,
+    /// The `waiting` after rows above which an after runner logs `after_hook_backlog` (ruling 10 of g88): the setting
+    /// `--after-hook-backlog`. No run is dropped. A job runner does not read it.
+    pub backlog_level: usize,
 }
 
 impl JobSettings {
@@ -54,13 +74,31 @@ impl JobSettings {
     #[must_use]
     pub fn for_pool(pool: &PoolSettings) -> JobSettings {
         JobSettings {
+            kind: RunnerKind::Job,
             concurrency: pool.shared_threads.saturating_mul(PERMITS_PER_THREAD).max(1),
             attempts: 5,
             retry_base: Duration::from_secs(10),
             retry_max: Duration::from_secs(3600),
             failed_retention: ferrobase_data::DEFAULT_FAILED_JOB_RETENTION,
             wait_for_after: false,
+            backlog_level: pool.after_backlog,
         }
+    }
+
+    /// The defaults of an after runner for a pool (ruling 8 of g88): the kind `After`, `concurrency` is the `after`
+    /// runs at one time of `pool` (`PoolSettings::after_calls`, at least 1), and the backlog level is its
+    /// `after_backlog`; the attempts and the delays are those of `for_pool`.
+    #[must_use]
+    pub fn for_after(pool: &PoolSettings) -> JobSettings {
+        JobSettings { kind: RunnerKind::After, concurrency: pool.after_calls.max(1), ..JobSettings::for_pool(pool) }
+    }
+
+    /// These settings for the after runner of `pool`: the kind `After`, the concurrency and the backlog level of
+    /// `for_after`, and the attempts, the delays and the retention of `self` (the job settings of the server).
+    #[must_use]
+    pub fn for_after_of(self, pool: &PoolSettings) -> JobSettings {
+        let after = JobSettings::for_after(pool);
+        JobSettings { kind: after.kind, concurrency: after.concurrency, backlog_level: after.backlog_level, wait_for_after: false, ..self }
     }
 
     /// The delay after the failed attempt `attempts` (1 for the first run): `retry_base × 2^(attempts − 1)`, at most
@@ -100,9 +138,11 @@ struct Inner {
     clock: Arc<dyn Clock>,
     settings: JobSettings,
     permits: Arc<Semaphore>,
-    /// The runs that hold a claim: counted from before the claim to after the end of the row, so that a `running` row
-    /// is always counted.
-    running: AtomicUsize,
+    /// The claims of the runner: counted from before the claim to after the end of the row, so that a `running` row
+    /// is always counted (`idle` reads it). A claim that finds no due job is counted too, while it is in flight.
+    in_claim: AtomicUsize,
+    /// The runs of claimed jobs: counted from the claim that got a job to after the end of its row (`Jobs::running`).
+    runs: AtomicUsize,
     /// The runs that ended (their row was changed after the run).
     ended: AtomicU64,
     /// The claims that failed.
@@ -111,6 +151,14 @@ struct Inner {
     waits_for_after: AtomicU64,
     /// The waits of the runner for the end of the read-only mode, before a claim.
     read_only_waits: AtomicU64,
+    /// The after runner that a job runner with `JobSettings::wait_for_after` waits for (`Jobs::start_pair`).
+    after: Option<Arc<Inner>>,
+    /// The rows of an after runner that ended `failed` (ruling 18 of g88).
+    after_failed: AtomicU64,
+    /// The failed attempts of the rows of an after runner, the last one of a `failed` row too (ruling 18 of g88).
+    after_attempts_failed: AtomicU64,
+    /// The clock time of the last `after_hook_backlog` warning (ruling 10 of g88).
+    backlog_warned_at: std::sync::Mutex<Option<i64>>,
     /// Goes up at each change that `idle` checks again for: a claim and the end of a run.
     state: watch::Sender<u64>,
     /// Goes up at the end of each run: the runner checks the next due time again (a retry changes it).
@@ -128,6 +176,10 @@ struct Inner {
     /// The hold of the runner after it got a place, before the check for `after` runs (feature `test-support`).
     #[cfg(feature = "test-support")]
     places: ClaimHold,
+    /// The hold of the runner with its place, after the check for `after` runs and before its claim (feature
+    /// `test-support`).
+    #[cfg(feature = "test-support")]
+    before_claims: ClaimHold,
 }
 
 /// A hold of the runner at one step (after each claim, `Jobs::hold_claims_for_tests`; before the end of the row of each
@@ -159,13 +211,66 @@ impl Jobs {
     ///
     /// As [`Jobs::start`].
     pub fn start_with_source(source: JobsPoolSource, database: Arc<Database>, settings: JobSettings) -> Result<Arc<Jobs>, WriteError> {
+        Jobs::start_waiting_for(source, database, settings, None)
+    }
+
+    /// The after runner and the job runner of one database (ruling 8 of g88): first the after runner, with `after`
+    /// (`JobSettings::for_after_of`), then the job runner, with `jobs`. With `jobs.wait_for_after` the job runner waits
+    /// for this after runner before each claim. Each recovers only the `running` rows of its own kind.
+    ///
+    /// # Errors
+    ///
+    /// As [`Jobs::start`], for either runner.
+    pub fn start_pair(
+        source: JobsPoolSource,
+        database: Arc<Database>,
+        jobs: JobSettings,
+        after: JobSettings,
+    ) -> Result<(Arc<Jobs>, Arc<Jobs>), WriteError> {
+        let after = Jobs::start_waiting_for(source.clone(), database.clone(), JobSettings { kind: RunnerKind::After, ..after }, None)?;
+        let waits = jobs.wait_for_after.then(|| after.inner.clone());
+        let jobs = Jobs::start_waiting_for(source, database, JobSettings { kind: RunnerKind::Job, ..jobs }, waits)?;
+        Ok((jobs, after))
+    }
+
+    fn start_waiting_for(
+        source: JobsPoolSource,
+        database: Arc<Database>,
+        settings: JobSettings,
+        after: Option<Arc<Inner>>,
+    ) -> Result<Arc<Jobs>, WriteError> {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|error| WriteError::ServerError(format!("the job runner needs a tokio runtime: {error}")))?;
         let registrations = source().registrations();
-        let recovered = database.recover_jobs(&|package, name| attempts_limit(&registrations, &settings, package, name))?;
+        let (recovered, failed) =
+            database.recover_jobs(settings.kind, &|package, name| attempts_limit(&registrations, &settings, package, name))?;
         if recovered > 0 {
-            tracing::info!(recovered, "the runs that a stop cut go back to waiting");
+            match settings.kind {
+                RunnerKind::Job => tracing::info!(recovered, "the runs that a stop cut go back to waiting"),
+                RunnerKind::After => {
+                    // The line names the rows, at most `RECOVERED_IDS_SHOWN` of them; the count gives the rest.
+                    let shown: Vec<&str> = failed.iter().take(RECOVERED_IDS_SHOWN).map(String::as_str).collect();
+                    tracing::info!(
+                        recovered,
+                        failed = failed.len(),
+                        failed_ids = %shown.join(","),
+                        "after_hook_recovered: the after runs that a stop cut run again, or are failed at the attempts limit"
+                    );
+                    // A row that the recovery failed is a failed run, as a run that fails at its last attempt.
+                    for id in &failed {
+                        tracing::error!(
+                            run_id = %id,
+                            "after_hook_failed: a stop cut the last attempt of the after run; the run is failed"
+                        );
+                    }
+                }
+            }
         }
+        // The cut last attempt is a failed attempt, and its run a failed run (`after_failures`).
+        let failed_at_recovery = match settings.kind {
+            RunnerKind::After => u64::try_from(failed.len()).unwrap_or(u64::MAX),
+            RunnerKind::Job => 0,
+        };
         let inner = Arc::new(Inner {
             clock: database.clock(),
             source,
@@ -173,11 +278,16 @@ impl Jobs {
             database,
             settings,
             permits: Arc::new(Semaphore::new(settings.concurrency.max(1))),
-            running: AtomicUsize::new(0),
+            in_claim: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
             ended: AtomicU64::new(0),
             claims_failed: AtomicU64::new(0),
             waits_for_after: AtomicU64::new(0),
             read_only_waits: AtomicU64::new(0),
+            after,
+            after_failed: AtomicU64::new(failed_at_recovery),
+            after_attempts_failed: AtomicU64::new(failed_at_recovery),
+            backlog_warned_at: std::sync::Mutex::new(None),
             state: watch::Sender::new(0),
             run_ends: watch::Sender::new(0),
             trace: crate::TraceContext::capture(),
@@ -187,6 +297,8 @@ impl Jobs {
             ends: ClaimHold::default(),
             #[cfg(feature = "test-support")]
             places: ClaimHold::default(),
+            #[cfg(feature = "test-support")]
+            before_claims: ClaimHold::default(),
         });
         // The path form: `tracing::Instrument` is in scope and implemented for every type, so `inner.trace.instrument(..)`
         // would be its by-value method on the context, not the method of `TraceContext`.
@@ -195,10 +307,10 @@ impl Jobs {
         Ok(Arc::new(Jobs { inner, runner }))
     }
 
-    /// The runs that hold a claim now.
+    /// The runs of claimed jobs now. A claim in flight that finds no due job is no run.
     #[must_use]
     pub fn running(&self) -> usize {
-        self.inner.running.load(Ordering::SeqCst)
+        self.inner.runs.load(Ordering::SeqCst)
     }
 
     /// The runs that hold a claim and run on `pool` (the drain of an old pool waits until it is 0).
@@ -221,35 +333,19 @@ impl Jobs {
         }
     }
 
-    /// Resolves when no job runs and no waiting job is due at the clock's time. It checks again after each claim, each
-    /// end of a run and each wake of the runner.
+    /// Resolves when no row of the runner's kind runs and no waiting row of it is due at the clock's time: for an after
+    /// runner, `server.hooks.settled()` (ruling 11 of g88; a row that waits for a later retry, and a `failed` row, do
+    /// not hold it). It checks again after each claim, each end of a run and each wake of the runner.
     pub fn idle(&self) -> impl Future<Output = ()> + Send + 'static {
-        let inner = self.inner.clone();
-        async move {
-            let mut state = inner.state.subscribe();
-            loop {
-                state.borrow_and_update();
-                // The due time first, then the count: a row is `running` only while the count holds it, so a claim
-                // between the two reads is seen in the count.
-                let next = blocking({
-                    let database = inner.database.clone();
-                    move || database.next_job_at().map_err(|error| error.to_string())
-                })
-                .await;
-                let quiet = inner.running.load(Ordering::SeqCst) == 0;
-                match next {
-                    Ok(next) if quiet && next.is_none_or(|at| at > inner.clock.now_ms()) => return,
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::error!(error = %error, "the next due job could not be read; idle ends");
-                        return;
-                    }
-                }
-                if state.changed().await.is_err() {
-                    return;
-                }
-            }
-        }
+        Inner::idle(self.inner.clone())
+    }
+
+    /// The rows of an after runner that ended `failed`, and the failed attempts of its rows (the last one of a `failed`
+    /// row too), since the start of the runner (ruling 18 of g88). Both are 0 for a job runner. A run whose end the
+    /// writer did not store counts as a failed run too (`after_hook_end_lost`, item m7 of the branch review).
+    #[must_use]
+    pub fn after_failures(&self) -> (u64, u64) {
+        (self.inner.after_failed.load(Ordering::SeqCst), self.inner.after_attempts_failed.load(Ordering::SeqCst))
     }
 
     /// The count of the runs that ended since the runner started (a retry counts again).
@@ -320,6 +416,26 @@ impl Jobs {
         self.inner.places.released.send_modify(|count| *count += 1);
     }
 
+    /// Makes the runner stop each time it has its place and passed the check for `after` runs, before its claim, until
+    /// `release_before_claims_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_before_claims_for_tests(&self) {
+        self.inner.before_claims.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when at least `count` turns stopped at the hold of `hold_before_claims_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn held_before_claims_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.before_claims.held)
+    }
+
+    /// Ends the hold before the claims: each held turn goes on, and so does each later one.
+    #[cfg(feature = "test-support")]
+    pub fn release_before_claims_for_tests(&self) {
+        self.inner.before_claims.on.store(false, Ordering::SeqCst);
+        self.inner.before_claims.released.send_modify(|count| *count += 1);
+    }
+
     /// Makes each run stop after its call ended and its place was given back, before the end of its row, until
     /// `release_ends_for_tests`.
     #[cfg(feature = "test-support")]
@@ -365,6 +481,10 @@ impl Drop for Jobs {
 /// The runs of a job before it fails: the `attempts` of its `jobs.define` in its package, else the setting. A package that
 /// is not a package name has no job.
 fn attempts_limit(registrations: &Registrations, settings: &JobSettings, package: &str, name: &str) -> u32 {
+    // An `after` hook has no `attempts` of its own: each run has the setting (ruling 8 of g88).
+    if settings.kind == RunnerKind::After {
+        return settings.attempts;
+    }
     PackageName::parse(package)
         .ok()
         .and_then(|package| registrations.job_of(&package, name))
@@ -386,13 +506,22 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + 
 /// The loop of the runner (spec 11.3).
 async fn run_loop(inner: Arc<Inner>) {
     let mut runs = JoinSet::new();
-    let mut wake = inner.database.job_wake();
+    let mut wake = match inner.settings.kind {
+        RunnerKind::Job => inner.database.job_wake(),
+        RunnerKind::After => inner.database.after_wake(),
+    };
     let mut ends = inner.run_ends.subscribe();
     // The wait after the last failed claim; `None` after a claim that did not fail.
     let mut backoff: Option<Duration> = None;
     let read_only = inner.database.read_only();
+    // True when a commit stored rows since the last check of the backlog level: once for each wake, not for each claim.
+    let mut check_backlog = true;
     loop {
         while runs.try_join_next().is_some() {}
+        if check_backlog || wake.has_changed().unwrap_or(false) {
+            check_backlog = false;
+            inner.check_backlog().await;
+        }
         // No run starts in read-only mode (plan 9-1, ruling 14): the claim waits until the mode ends.
         if read_only.is_held() {
             inner.read_only_waits.fetch_add(1, Ordering::SeqCst);
@@ -400,23 +529,39 @@ async fn run_loop(inner: Arc<Inner>) {
             read_only.off().await;
         }
         let Ok(permit) = inner.permits.clone().acquire_owned().await else { return };
-        // A wake or an end from here on ends the wait below: none is lost between the claim and the wait.
+        // A wake or an end from here on ends the wait below: none is lost between the claim and the wait. A wake that came
+        // while the runner waited for its permit still counts for the check of the backlog level.
+        if wake.has_changed().unwrap_or(false) {
+            check_backlog = true;
+        }
         wake.borrow_and_update();
         ends.borrow_and_update();
         // Before the place: a runner that holds the only place of a serial pool would keep the `after` runs from theirs.
         inner.wait_for_after().await;
+        // An after runner takes a place only when a row is due. Its places are on the shared threads of the jobs: a turn
+        // that holds a place while its claim waits for the writer would keep a waiting job from the place.
+        if inner.settings.kind == RunnerKind::After && !inner.due_now().await {
+            drop(permit);
+            match wait_for_next(&inner, &mut wake, &mut ends).await {
+                Some(woken) => check_backlog |= woken,
+                None => return,
+            }
+            continue;
+        }
         let Some((place, key)) = place_of(&inner).await else { return };
         #[cfg(feature = "test-support")]
         inner.hold_at(&inner.places).await;
-        // A commit can queue an `after` run between the check above and this place: the run goes first (ruling 32), so the
+        // A commit can store an `after` row between the check above and this place: the run goes first (ruling 32), so the
         // place goes back, and the next turn of the loop waits for the runs.
-        if inner.settings.wait_for_after && inner.pool().after_open() {
+        if inner.after_open().await {
             continue;
         }
+        #[cfg(feature = "test-support")]
+        inner.hold_at(&inner.before_claims).await;
         let mut claim = Claim::new(&inner);
         let claimed = blocking({
-            let database = inner.database.clone();
-            move || Ok(database.claim_job())
+            let (database, kind) = (inner.database.clone(), inner.settings.kind);
+            move || Ok(database.claim_job(kind))
         })
         .await;
         // A claim that the writer refuses as busy met a writer that has stopped (the stop of the server): it is no fault
@@ -435,6 +580,7 @@ async fn run_loop(inner: Arc<Inner>) {
         match claimed {
             Ok(Some(job)) => {
                 backoff = None;
+                claim.got_job();
                 inner.bump_state();
                 #[cfg(feature = "test-support")]
                 inner.hold_claim().await;
@@ -483,42 +629,54 @@ async fn run_loop(inner: Arc<Inner>) {
             }
         }
         drop((place, permit, claim));
-        let next = blocking({
-            let database = inner.database.clone();
-            move || database.next_job_at().map_err(|error| error.to_string())
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::error!(error = %error, "the next due job could not be read; the runner waits for the next event");
-            None
-        });
-        let due = async {
-            match next {
-                Some(at) => inner.clock.sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            woken = wake.changed() => {
-                if woken.is_err() {
-                    // The database is gone: no job can come.
-                    return;
-                }
-            }
-            _ = ends.changed() => {}
-            () = due => {}
+        match wait_for_next(&inner, &mut wake, &mut ends).await {
+            Some(woken) => check_backlog |= woken,
+            None => return,
         }
     }
 }
 
-/// A place of a job of the pool that the source gives, and the key of that pool. When the pool ends before it gives a
-/// place (an old pool that a drain retired), the source is read again; `None` when the pool of the source itself ended
-/// (the stop of the server).
+/// Waits for the first of: a wake (true), the end of a run, or the due time of the next row of the runner's kind
+/// (false). `None` when the database is gone: no row can come.
+async fn wait_for_next(
+    inner: &Inner,
+    wake: &mut tokio::sync::watch::Receiver<u64>,
+    ends: &mut tokio::sync::watch::Receiver<u64>,
+) -> Option<bool> {
+    let next = blocking({
+        let (database, kind) = (inner.database.clone(), inner.settings.kind);
+        move || database.next_job_at(kind).map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(error = %error, "the next due job could not be read; the runner waits for the next event");
+        None
+    });
+    let due = async {
+        match next {
+            Some(at) => inner.clock.sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        woken = wake.changed() => woken.is_ok().then_some(true),
+        _ = ends.changed() => Some(false),
+        () = due => Some(false),
+    }
+}
+
+/// A place of the class of the runner's kind (`Job`, or `After` for an after runner) of the pool that the source gives,
+/// and the key of that pool. When the pool ends before it gives a place (an old pool that a drain retired), the source
+/// is read again; `None` when the pool of the source itself ended (the stop of the server).
 async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
+    let class = match inner.settings.kind {
+        RunnerKind::Job => Class::Job,
+        RunnerKind::After => Class::After,
+    };
     loop {
         let pool = inner.pool();
         let key = pool.key();
-        if let Some(place) = pool.place(Class::Job).await {
+        if let Some(place) = pool.place(class).await {
             return Some((place, key));
         }
         if Arc::ptr_eq(&inner.pool(), &pool) {
@@ -527,17 +685,27 @@ async fn place_of(inner: &Inner) -> Option<(Place, PoolKey)> {
     }
 }
 
-/// A claim of the runner: counted as running from before the claim; its drop counts the end. After `on_pool`, the run is
-/// counted in `Inner::on_pools` too, from before the run to after the end of its row.
+/// A claim of the runner: counted in `Inner::in_claim` from before the claim; its drop counts the end. After `got_job`, it
+/// is counted in `Inner::runs` too; after `on_pool`, in `Inner::on_pools` too, from before the run to after the end of
+/// its row.
 struct Claim {
     inner: Arc<Inner>,
     pool: Option<PoolKey>,
+    run: bool,
 }
 
 impl Claim {
     fn new(inner: &Arc<Inner>) -> Claim {
-        inner.running.fetch_add(1, Ordering::SeqCst);
-        Claim { inner: inner.clone(), pool: None }
+        inner.in_claim.fetch_add(1, Ordering::SeqCst);
+        Claim { inner: inner.clone(), pool: None, run: false }
+    }
+
+    /// Counts the claim as a run: the claim got a job.
+    fn got_job(&mut self) {
+        if !self.run {
+            self.inner.runs.fetch_add(1, Ordering::SeqCst);
+            self.run = true;
+        }
     }
 
     /// Counts the run on the pool of the key `key`.
@@ -554,7 +722,8 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        // The count of the pool goes first: `idle` sees `running` at 0 only after the count of each pool is 0 too.
+        // The count of the pool and the run go first: `idle` sees `in_claim` at 0 only after the count of each pool and the
+        // runs are 0 too.
         if let Some(key) = self.pool {
             let mut on_pools = self.inner.on_pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(index) = on_pools.iter().position(|(address, _)| *address == key) {
@@ -564,7 +733,10 @@ impl Drop for Claim {
                 }
             }
         }
-        self.inner.running.fetch_sub(1, Ordering::SeqCst);
+        if self.run {
+            self.inner.runs.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.inner.in_claim.fetch_sub(1, Ordering::SeqCst);
         self.inner.bump_state();
     }
 }
@@ -585,19 +757,113 @@ impl Inner {
         on_pools.iter().find(|(address, _)| *address == key).map_or(0, |(_, count)| *count)
     }
 
-    /// With `JobSettings::wait_for_after`: waits until no `after` run is queued or running, and logs one `debug` event
-    /// for a wait that has to wait (plan 4d, ruling 7).
+    /// True when no row of this runner's kind runs and no waiting row of it is due at the clock's time. The due time is
+    /// read first, then the count: a row is `running` only while the count holds it, so a claim between the two reads
+    /// is seen in the count.
+    async fn quiet_now(&self) -> Result<bool, String> {
+        let next = blocking({
+            let (database, kind) = (self.database.clone(), self.settings.kind);
+            move || database.next_job_at(kind).map_err(|error| error.to_string())
+        })
+        .await?;
+        let quiet = self.in_claim.load(Ordering::SeqCst) == 0;
+        Ok(quiet && next.is_none_or(|at| at > self.clock.now_ms()))
+    }
+
+    /// True when a row of the runner's kind is due now. A failed read counts as due: the claim then reads again, and its
+    /// failure takes the backoff of a failed claim.
+    async fn due_now(&self) -> bool {
+        let next = blocking({
+            let (database, kind) = (self.database.clone(), self.settings.kind);
+            move || database.next_job_at(kind).map_err(|error| error.to_string())
+        })
+        .await;
+        match next {
+            Ok(next) => next.is_some_and(|at| at <= self.clock.now_ms()),
+            Err(_) => true,
+        }
+    }
+
+    /// Resolves when `quiet_now` is true; it checks again after each change of the state of the runner.
+    async fn idle(inner: Arc<Inner>) {
+        let mut state = inner.state.subscribe();
+        loop {
+            state.borrow_and_update();
+            match inner.quiet_now().await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(error = %error, "the next due job could not be read; idle ends");
+                    return;
+                }
+            }
+            if state.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// True when the runner waits for an after runner (`JobSettings::wait_for_after`, `Jobs::start_pair`) and that
+    /// runner has a row that runs or is due. A failed read counts as open: the job waits (fail closed).
+    async fn after_open(&self) -> bool {
+        match &self.after {
+            Some(after) if self.settings.wait_for_after => !after.quiet_now().await.unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// With `JobSettings::wait_for_after`: waits until the after runner has no row that runs or is due, and logs one
+    /// `debug` event for a wait that has to wait (plan 4d, ruling 7).
     async fn wait_for_after(&self) {
-        let pool = self.pool();
-        if !self.settings.wait_for_after || !pool.after_open() {
+        let Some(after) = &self.after else { return };
+        if !self.after_open().await {
             return;
         }
         tracing::debug!("job_claim_waits_for_after: an after run is open; the runner waits before it takes a place");
         self.waits_for_after.fetch_add(1, Ordering::SeqCst);
         self.bump_state();
-        let settled = pool.settled();
-        drop(pool);
-        settled.await;
+        Inner::idle(after.clone()).await;
+    }
+
+    /// For an after runner: when the `waiting` rows are above `JobSettings::backlog_level`, logs `after_hook_backlog`
+    /// (`warn`, with the count), at most once in `BACKLOG_WARN_PERIOD_MS` of the clock (ruling 10 of g88). No run is
+    /// dropped. The read of the level stops at the level, so that a long queue costs no more than the level.
+    async fn check_backlog(&self) {
+        if self.settings.kind != RunnerKind::After {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let last = *self.backlog_warned_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|last| now.saturating_sub(last) < BACKLOG_WARN_PERIOD_MS) {
+            return;
+        }
+        let level = self.settings.backlog_level;
+        let counted = blocking({
+            let database = self.database.clone();
+            move || database.waiting_after_rows(level.saturating_add(1)).map_err(|error| error.to_string())
+        })
+        .await;
+        match counted {
+            Ok(count) if count > level => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::error!(error = %error, "the waiting after runs could not be counted");
+                return;
+            }
+        }
+        // Above the level: one read of the whole count, at most once in the period.
+        let waiting = blocking({
+            let database = self.database.clone();
+            move || database.waiting_after_rows(usize::MAX).map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or(level.saturating_add(1));
+        *self.backlog_warned_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+        tracing::warn!(
+            waiting,
+            level,
+            "after_hook_backlog: more after runs wait than the level of --after-hook-backlog; each one still runs"
+        );
     }
 
     /// The hold of `Jobs::hold_claims_for_tests` after a claim.
@@ -626,15 +892,41 @@ impl Inner {
     }
 }
 
-/// One run of a claimed job on `place`, then the end of its row. The permit and the claim (with the count of its pool) go
+/// One run of a claimed row on `place`, then the end of its row. The permit and the claim (with the count of its pool) go
 /// at the end.
 async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
-    let request_id = request_id(inner.clock.now_ms());
-    // The generation of the place runs the job (spec 11.5): its build id, and its table below.
-    let span = span_of(&job, &request_id, place.build_id(), claim.pool);
     let started = Instant::now();
-    let (end, outcome) = run_on_place(&inner, &job, place, request_id).instrument(span.clone()).await;
-    record_end(&span, started, outcome);
+    let (end, span) = if job.kind == inner.settings.kind {
+        match inner.settings.kind {
+            RunnerKind::Job => {
+                let request_id = request_id(inner.clock.now_ms());
+                // The generation of the place runs the job (spec 11.5): its build id, and its table below.
+                let span = span_of(&job, &request_id, place.build_id(), claim.pool);
+                let (end, outcome) = run_on_place(&inner, &job, place, request_id).instrument(span.clone()).await;
+                record_end(&span, started, outcome);
+                (end, span)
+            }
+            RunnerKind::After => run_after(&inner, &job, place, claim.pool, started).await,
+        }
+    } else {
+        // The claim reads rows of the runner's kind only; a row of another kind never runs here (C4 of g88).
+        drop(place);
+        let span = tracing::Span::current();
+        tracing::error!(job_id = %job.id, kind = job.kind.as_str(), "job_kind_wrong: a claim gave a row of another kind; it fails");
+        (JobEnd::Failed { error: format!("a runner of the kind {} claimed it", inner.settings.kind.as_str()) }, span)
+    };
+    if inner.settings.kind == RunnerKind::After {
+        match &end {
+            JobEnd::Retry { .. } => {
+                inner.after_attempts_failed.fetch_add(1, Ordering::SeqCst);
+            }
+            JobEnd::Failed { .. } => {
+                inner.after_attempts_failed.fetch_add(1, Ordering::SeqCst);
+                inner.after_failed.fetch_add(1, Ordering::SeqCst);
+            }
+            JobEnd::Done | JobEnd::Again { .. } => {}
+        }
+    }
     #[cfg(feature = "test-support")]
     inner.hold_end().await;
     // An end in read-only mode is refused (plan 9-1, ruling 14): the row stays `running`, and holds its claim, until the
@@ -653,6 +945,25 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
             job_id = %job.id, by = %twin, package = %job.package, name = %job.name,
             "job_replaced: a waiting job of the package {} with the same name and key runs in the place of this job", job.package
         ),
+        Err(error) if inner.settings.kind == RunnerKind::After => {
+            // Item m7 of the branch review: the row stays `running` until the next start, and the end of the claim lets
+            // `settled` resolve. So the run counts as a failed run, and `settled` reports it. A `Failed` end is counted
+            // already; a `Retry` end counted its failed attempt, and the run counts as failed now.
+            match &end {
+                JobEnd::Failed { .. } => {}
+                JobEnd::Retry { .. } => {
+                    inner.after_failed.fetch_add(1, Ordering::SeqCst);
+                }
+                JobEnd::Done | JobEnd::Again { .. } => {
+                    inner.after_attempts_failed.fetch_add(1, Ordering::SeqCst);
+                    inner.after_failed.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            tracing::error!(
+                run_id = %job.id, package = %job.package, name = %job.name, error = %error,
+                "after_hook_end_lost: the end of an after run was not stored; the row stays running until the next start, and the run counts as failed"
+            );
+        }
         Err(error) => tracing::error!(
             job_id = %job.id, name = %job.name, error = %error,
             "the end of a job run was not stored; the row stays running until the next start"
@@ -714,6 +1025,7 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         // A job run acts for no user: its writes are `job` in the audit log.
         origin: Origin { mark: job.mark.clone(), kind: ferrobase_data::ActorKind::Job, ..Origin::new(request_id, None) },
         limit: inner.pool().call_limit(),
+        wall_limit: inner.pool().call_wall_limit(),
         job: Some(job.id.clone()),
         route: None,
         seq: None,
@@ -730,14 +1042,86 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
             tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the bundle defines no job of this name; the job fails");
             (JobEnd::Failed { error: "unknown_job".to_string() }, outcome)
         }
-        Err(failure) => (failed_attempt(inner, &registrations, (job, entries), &failure), outcome),
+        Err(failure) => {
+            let limit = attempts_limit(&registrations, &inner.settings, &job.package, &job.name);
+            (failed_attempt(inner, limit, (job, entries), &failure, None), outcome)
+        }
     }
 }
 
-/// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the limit,
-/// `failed` and the `error` event `job_failed`. `entries` is the count of the enters of the read-only mode at the start
-/// of the run.
-fn failed_attempt(inner: &Inner, registrations: &Registrations, (job, entries): (&ClaimedJob, u64), failure: &CallError) -> JobEnd {
+/// One run of a claimed `after` row on `place` (rulings 2, 7 and 8 of g88): its end, and its span, whose end is recorded.
+/// A row that the runner cannot read back fails at once, with the `error` event `after_hook_invalid` (C8 of g88).
+async fn run_after(inner: &Inner, job: &ClaimedJob, place: Place, pool: Option<PoolKey>, started: Instant) -> (JobEnd, tracing::Span) {
+    let run = match AfterRun::of_row(job) {
+        Ok(run) => run,
+        Err(error) => {
+            drop(place);
+            let span = tracing::debug_span!(
+                "ferrobase.after",
+                package = job.package.as_str(),
+                kind = "after",
+                run.id = job.id.as_str(),
+                attempt = job.attempts,
+                duration_us = tracing::field::Empty,
+                outcome = tracing::field::Empty,
+                reason = tracing::field::Empty,
+            );
+            span.in_scope(|| {
+                tracing::error!(
+                    run_id = %job.id, package = %job.package, name = %job.name, error = %error,
+                    "after_hook_invalid: the stored after run is not one that the runner knows; it fails"
+                );
+            });
+            record_end(&span, started, Outcome::ERROR);
+            return (JobEnd::Failed { error }, span);
+        }
+    };
+    let span = crate::after::span_of(&run, job, place.build_id(), pool);
+    let (end, outcome) = after_on_place(inner, job, &run, place).instrument(span.clone()).await;
+    record_end(&span, started, outcome);
+    (end, span)
+}
+
+/// The call of the hook of the `after` run `run` on its place: how its row ends, and the outcome of its span. A hook
+/// that the table of the place's generation does not have ends the row `Done`, with the `warn` event `after_hook_gone`
+/// (ruling 2 of g88): another hook never runs in its place.
+async fn after_on_place(inner: &Inner, job: &ClaimedJob, run: &AfterRun, place: Place) -> (JobEnd, Outcome) {
+    let call = TopCall {
+        target: TopTarget::After { hook: run.hook.clone(), collection: run.collection.clone(), operation: run.operation },
+        input: run.input_text(&job.id, job.attempts, job.created_at_ms),
+        origin: run.origin.clone(),
+        limit: inner.pool().call_limit(),
+        wall_limit: inner.pool().call_wall_limit(),
+        // The writes of the run have keys, as those of a job (ruling 7 of g88): a run again does not repeat a write that
+        // committed.
+        job: Some(job.id.clone()),
+        route: None,
+        seq: None,
+        listener: None,
+    };
+    let entries = inner.database.read_only().entries();
+    let result = place.run(call).await;
+    let outcome = Outcome::of_result(&result);
+    match result {
+        Ok(_) => (JobEnd::Done, outcome),
+        Err(CallError::UnknownJob(_)) => {
+            // `warn` (a controller ruling of g88): a write whose after run never ran is a change that an operator must see.
+            tracing::warn!(
+                package = %run.hook.package, collection = %run.collection, operation = run.operation.as_str(),
+                ordinal = run.hook.ordinal, run_id = %job.id,
+                "after_hook_gone: the server code has no after hook of this reference; the run ends and does not run again"
+            );
+            (JobEnd::Done, outcome)
+        }
+        Err(failure) => (failed_attempt(inner, inner.settings.attempts, (job, entries), &failure, Some(run)), outcome),
+    }
+}
+
+/// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the attempts
+/// `limit`, `failed` and the `error` event `job_failed`; for the `after` run `after`, the events `after_hook_attempt_failed`
+/// and `after_hook_failed` (ruling 8 of g88). `entries` is the count of the enters of the read-only mode at the start of
+/// the run.
+fn failed_attempt(inner: &Inner, limit: u32, (job, entries): (&ClaimedJob, u64), failure: &CallError, after: Option<&AfterRun>) -> JobEnd {
     // The events have the stack (mapped, spec 12.3) in the field `stack`; the stored error has it after the message.
     let (text, stack) = (error_text(failure), stack_of(failure));
     let read_only = inner.database.read_only();
@@ -751,21 +1135,39 @@ fn failed_attempt(inner: &Inner, registrations: &Registrations, (job, entries): 
     }
     let error = if stack.is_empty() { text.clone() } else { format!("{text}\n{stack}") };
     let (outcome, attempt) = (failure.outcome(), job.attempts);
-    match failure.reason() {
-        Some(reason) => tracing::warn!(
-            name = %job.name, job_id = %job.id, attempt, outcome, reason, error = %text, stack,
-            "job_attempt_failed: a run of a job failed"
-        ),
-        None => {
-            tracing::warn!(name = %job.name, job_id = %job.id, attempt, outcome, error = %text, stack, "job_attempt_failed: a run of a job failed");
+    let last = attempt >= limit;
+    if let Some(run) = after {
+        let (reason, detail) = (failure.reason().unwrap_or_default(), crate::after::detail(failure));
+        let (collection, operation, seq) = (run.collection.to_string(), run.operation.as_str(), run.seq);
+        if last {
+            tracing::error!(
+                package = %run.hook.package, collection, operation, seq, run_id = %job.id, attempts = attempt, outcome, reason,
+                detail = %detail, stack, "after_hook_failed: an after hook failed at each of its attempts; the row stays failed and the write stays"
+            );
+        } else {
+            tracing::warn!(
+                package = %run.hook.package, collection, operation, seq, run_id = %job.id, attempt, outcome, reason,
+                detail = %detail, stack, "after_hook_attempt_failed: a run of an after hook failed; it runs again"
+            );
+        }
+    } else {
+        match failure.reason() {
+            Some(reason) => tracing::warn!(
+                name = %job.name, job_id = %job.id, attempt, outcome, reason, error = %text, stack,
+                "job_attempt_failed: a run of a job failed"
+            ),
+            None => {
+                tracing::warn!(name = %job.name, job_id = %job.id, attempt, outcome, error = %text, stack, "job_attempt_failed: a run of a job failed");
+            }
         }
     }
-    let limit = attempts_limit(registrations, &inner.settings, &job.package, &job.name);
-    if attempt < limit {
+    if !last {
         let delay = i64::try_from(inner.settings.retry_delay(attempt).as_millis()).unwrap_or(i64::MAX);
         return JobEnd::Retry { run_at_ms: inner.clock.now_ms().saturating_add(delay), error };
     }
-    tracing::error!(name = %job.name, job_id = %job.id, attempts = attempt, error = %text, stack, "job_failed: a job failed at each of its attempts");
+    if after.is_none() {
+        tracing::error!(name = %job.name, job_id = %job.id, attempts = attempt, error = %text, stack, "job_failed: a job failed at each of its attempts");
+    }
     JobEnd::Failed { error }
 }
 

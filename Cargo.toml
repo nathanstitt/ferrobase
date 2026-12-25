@@ -66,6 +66,12 @@ serde-content = "=0.1.2"
 thiserror = "2"
 # The XML reader and writer of the DAV package (a vendored copy, no features: no `encoding`, no `serialize`).
 quick-xml = { path = "vendor/quick-xml", default-features = false }
+# The iCalendar reader and writer of the DAV package (a vendored copy). Only the feature `jmap` (it turns on `serde` too; no `rkyv`):
+# with `jmap` off, the crate gives two `dead_code` warnings (`common::IdReference`), and CI denies warnings.
+calcard = { path = "vendor/calcard", default-features = false, features = ["jmap"] }
+# The local times and the zones of the CalDAV index (dav-3 Task 4), at the versions that `calcard` resolves (ruling P11).
+chrono = "0.4.46"
+chrono-tz = "0.10.4"
 # Versions and ranges of npm's syntax, for the packages (part 4a-1).
 nodejs-semver = "=8.0.1"
 serde = { version = "1", features = ["derive"] }
@@ -75,6 +81,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 # The path of the field that a type error of a manifest names (spec 5.3). In Cargo.lock already.
 serde_path_to_error = "0.1.20"
+# The Unicode default case fold of the SQL function `fold` (`ferrobase-data` `text_keys`). In Cargo.lock already.
+caseless = "=0.2.2"
 proptest = "1"
 axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"
@@ -84,6 +92,17 @@ hickory-resolver = { version = "=0.26.4", default-features = false, features = [
 # The MIME parser of the mailproto package (spec 10.2, owner decision 9). `full_encoding` decodes the legacy charsets
 # (Shift_JIS, ISO-2022-JP, …) that the default leaves out.
 mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
+# SPF, DKIM, DMARC, ARC and iprev of the mailproto package (mail-3 rulings 2, 3). 0.17.3, not 0.17.2: from 0.14 the crate has
+# no `ring` feature; its crypto is `aws-lc-rs` (refused) or `rust-crypto`, and 0.17.3 is the first whose `rust-crypto` uses
+# the workspace's `rsa 0.10` (0.17.2 asks `rsa ^0.9.8`). No default features, so no `aws-lc-rs`. `dns-hickory` is necessary:
+# the crate does not compile with no DNS backend (`compile_error!` in its `lib.rs`), and its `MessageAuthenticator` holds a
+# `hickory-resolver` resolver (the workspace's `=0.26.4`, no second version). The package builds that resolver with no
+# name server and fills the caches of the crate from `Dns` (mail-3 Task 1, B1). `arc` turns on the ARC check. Apache-2.0
+# OR MIT.
+mail-auth = { version = "=0.17.3", default-features = false, features = ["rust-crypto", "dns-hickory", "arc"] }
+# The SMTP command parser and the reply writer of the mailproto session (mail-3 ruling 4). No default features: no `serde`
+# and no `rkyv`. Its one dependency is `memchr`. Apache-2.0 OR MIT.
+smtp-proto = { version = "=0.2.5", default-features = false }
 # The HTML sanitizer of the mailproto package (spec 10.5, ruling 18). It brings `cssparser` (MPL-2.0, owner-approved
 # 2026-12-21, used unchanged from crates.io).
 ammonia = "=4.2.6"

@@ -2,8 +2,9 @@
 //! server code. Each refusal has a twin that passes. No test waits on time: a test waits on a frame or on a gate.
 use std::sync::Arc;
 
+use ferrobase_data::UserId;
 use ferrobase_sync::{
-    auth::SessionKind,
+    auth::{CLOSE_SESSION_ENDED, SessionKind, Sockets},
     calls::{CallAnswer, FunctionScope},
     protocol::ErrorBody,
     test_support::{Client, FakeCalls, HANG_GUARD, TestAuthenticator, TestServer, start_with_calls, test_id},
@@ -49,6 +50,26 @@ fn passed(answer: &Value, id: &str) {
         (Some("callResult"), Some(id), Some(true)),
         "{answer}"
     );
+}
+
+/// A call in flight when its user ends does not run on after the connection releases what it holds: the release aborts
+/// it, before the close frame. Held step: the task waits after its close frame, so the end of the task (whose drop also
+/// aborts the calls) has not come yet.
+#[tokio::test]
+async fn a_call_in_flight_is_aborted_when_a_revoke_ends_the_connection() {
+    let calls = FakeCalls::new();
+    calls.answer("notes.add", FunctionScope::Write, ok(json!(null), None));
+    let gate = calls.gate("notes.add");
+    let server = serve(&calls).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1", "notes.add")).await;
+    gate.wait_reached(1).await;
+    let closes = server.hub.hold_closes().await;
+    Sockets::end_user(server.hub.as_ref(), &UserId::from(test_id("alice")));
+    server.hub.until("the task sent its close frame", |hub| hub.held_closes() == 1).await;
+    gate.wait_dropped(1).await;
+    drop(closes);
+    assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
 }
 
 #[tokio::test]

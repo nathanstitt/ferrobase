@@ -24,7 +24,8 @@ use crate::{
 /// The `formatVersion` of the compiled schema that this crate reads. Format 5 holds the additions of two
 /// parts; no release reads 5 yet, so neither changes the number: the `search` of a collection (1d), and a rule's
 /// `_in` whose left side is a user value, as the core's manager roles use it (1c, ruling R-a), and the session values
-/// `{"_session": "mfa"}` and `{"_session": "kind"}` of a rule (1c spec section 22a). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
+/// `{"_session": "mfa"}`, `{"_session": "kind"}`, `{"_session": "package"}` and `{"_session": "reason"}` of a rule (1c
+/// spec section 22a; the last two from the package-sessions plan). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
 /// `thumbs` (part 1e-2).
 pub const FORMAT_VERSION: u64 = 6;
@@ -635,6 +636,9 @@ pub struct Schema {
     /// The extra fields of `users` that the app's `users.ts` declares (empty with no `users.ts`); the fields of `users`
     /// that are not built-in.
     app_user_fields: BTreeSet<String>,
+    /// The fields with `offboard: 'reassign'`: a user delete with a transfer writes the new user into them. It is kept
+    /// apart from `Field`, so that the option is not a field attribute that the migration generator compares.
+    offboard: BTreeSet<(CollectionName, String)>,
     /// The collections that the audit log records (empty: none). The loader of the app sets it after the merge.
     audit: AuditSet,
 }
@@ -710,15 +714,28 @@ pub enum SchemaError {
         /// The package of that collection.
         owner: String,
     },
+    /// `offboard_field_invalid`: a field has the key `offboard` with a value other than `reassign`, or is not a relation
+    /// to the core collection `users`.
+    #[error("offboard_field_invalid: collection \"{collection}\", field \"{field}\": {message}")]
+    OffboardField {
+        /// The collection's address.
+        collection: String,
+        /// The field that has the key.
+        field: String,
+        /// What is wrong.
+        message: String,
+    },
 }
 
 impl SchemaError {
-    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, else `schema_invalid`.
+    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, `offboard_field_invalid`, else
+    /// `schema_invalid`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             SchemaError::ForeignCollection { .. } => "schema_foreign_collection",
             SchemaError::OptionalPeerReference { .. } => "optional_peer_reference",
+            SchemaError::OffboardField { .. } => "offboard_field_invalid",
             _ => "schema_invalid",
         }
     }
@@ -857,6 +874,8 @@ struct CompiledField {
     thumbs: Option<Vec<String>>,
     read: Option<Json>,
     write: Option<Json>,
+    /// Not a part of the `Field`: `from_compiled_with_peers` takes it out before `compile_field`.
+    offboard: Option<String>,
 }
 
 /// A key that is present is `Some`, also with the value `null`, so that `"default": null` is refused.
@@ -1045,8 +1064,21 @@ fn compile_field(
     name: &str,
     compiled: CompiledField,
 ) -> Result<Field, String> {
-    let CompiledField { field_type, required, default, values, target, on_delete, public, max_bytes, types, thumbs, read, write } =
-        compiled;
+    let CompiledField {
+        field_type,
+        required,
+        default,
+        values,
+        target,
+        on_delete,
+        public,
+        max_bytes,
+        types,
+        thumbs,
+        read,
+        write,
+        offboard: _,
+    } = compiled;
     let field_rule = |kind: &str, json: Option<Json>| {
         json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
     };
@@ -1114,6 +1146,20 @@ fn compile_field(
     };
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
     Ok(Field { field_type, required, default, read, write })
+}
+
+/// Refuses an `offboard` value other than `reassign`, and the option on a field that is not a relation to the core
+/// collection `users`: a transfer writes a user id into the field, so another target would get a wrong row.
+fn check_offboard(field: &Field, option: &str) -> Result<(), String> {
+    const ONLY: &str = "offboard \"reassign\" is only for a relation to the core collection users";
+    if option != "reassign" {
+        return Err(format!("unknown offboard {}; use reassign", shown_key(option)));
+    }
+    match &field.field_type {
+        FieldType::Relation { target, .. } if target.package().is_none() && target.short() == "users" => Ok(()),
+        FieldType::Relation { target, .. } => Err(format!("{ONLY}; this field is a relation to \"{target}\"")),
+        _ => Err(format!("{ONLY}; this field is not a relation")),
+    }
 }
 
 /// The implicit `id` field of every collection. It has no field rules.
@@ -1197,18 +1243,45 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             return Err(invalid(None, "an index needs at least one field".into()));
         }
         let mut seen = BTreeSet::new();
+        let mut after_seq = false;
         for (place, field_name) in index.fields.iter().enumerate() {
             // The unique index of `id` serves a read by `id`, and a unique index that holds `id` is always unique. A
             // plain index can end with `id`: a read with equalities on its other fields then reads in `id` order from
             // the index, with no sort and no read of the rows before a cursor (a read in pages by `id`).
             if field_name == "id" {
-                if place == 0 || place + 1 != index.fields.len() || index.unique {
+                // Right after `_seq`, `id` ends the keys of the full order, and covering fields can follow it.
+                let after_seq_now = place > 0 && index.fields.get(place - 1).is_some_and(|before| before == "_seq");
+                let last = place + 1 == index.fields.len();
+                if place == 0 || index.unique || !(after_seq_now || (last && !after_seq)) {
                     return Err(invalid(
                         Some(field_name),
-                        "an index names id only as the last field of a plain index of two or more fields: the primary key indexes it already"
+                        "an index names id only as the last field of a plain index of two or more fields, or right after _seq: the primary key indexes it already"
                             .into(),
                     ));
                 }
+                continue;
+            }
+            // `_seq` is the sequence number of the commit, a column but not a field: rows with equal values of the fields
+            // before it (the rows of one ms) then read in commit order from the index. Two rows of one commit share it,
+            // so a read that needs a full order ends with `id`. The rule of its place protects three things:
+            // - It is not the first field: the system index `ix_<table>:_seq` already reads by `_seq` alone.
+            // - The index is not unique: the rows of one commit share `_seq`, so a unique index would refuse the writes
+            //   of one commit, and a `conflict` on a column that no client reads would tell something about other rows.
+            // - No second `_seq`, and `id` only right after it: (`_seq`, `id`) ends the full order of the rows, and an
+            //   `id` after a covering field would not be a key of that order.
+            // Fields after `_seq` are allowed. `_seq` has a new value at each commit, so a field after it is never a key
+            // of a read or of the order: it only covers a term, which a read then takes from the index with no read of
+            // the row (`audit`: the collection of the rows of one actor). Such a field changes none of the three: the
+            // index stays plain (no `conflict`, so nothing to learn), and each field after `_seq` has the checks of each
+            // field of an index below.
+            if field_name == "_seq" {
+                if place == 0 || index.unique || after_seq {
+                    return Err(invalid(
+                        Some(field_name),
+                        "an index names _seq once, after another field, in a plain index; only id and fields can come after it".into(),
+                    ));
+                }
+                after_seq = true;
                 continue;
             }
             match collection.fields.get(field_name) {
@@ -1334,6 +1407,7 @@ impl Schema {
             named.map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
+        let mut offboard = BTreeSet::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules, search }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
                 collection: if package.is_builtin() { short.clone() } else { format!("{package}/{short}") },
@@ -1347,12 +1421,22 @@ impl Schema {
                 message,
             })?;
             let mut fields = BTreeMap::new();
-            for (field_name, field) in compiled_fields {
+            for (field_name, mut field) in compiled_fields {
                 if field_name == "id" {
                     return Err(invalid(&field_name, "id is implicit: every collection has it, and a schema cannot declare it".into()));
                 }
+                let option = field.offboard.take();
                 let field = compile_field(package, &references, &local, &field_name, field)
                     .map_err(|message| references.error(&name, || invalid(&field_name, message)))?;
+                // After `compile_field`: only the resolved target tells a core `users` from a local collection of that name.
+                if let Some(option) = option {
+                    check_offboard(&field, &option).map_err(|message| SchemaError::OffboardField {
+                        collection: name.to_string(),
+                        field: field_name.clone(),
+                        message,
+                    })?;
+                    offboard.insert((name.clone(), field_name.clone()));
+                }
                 fields.insert(field_name, field);
             }
             fields.insert("id".into(), id_field());
@@ -1396,8 +1480,14 @@ impl Schema {
             collections,
             peers: BTreeMap::from([(package.clone(), peers.clone())]),
             app_user_fields: BTreeSet::new(),
+            offboard,
             audit: AuditSet::default(),
         })
+    }
+
+    /// The fields with `offboard: 'reassign'`, in package, table, field order (the built-in package first).
+    pub fn offboard_fields(&self) -> impl Iterator<Item = (&CollectionName, &str)> {
+        self.offboard.iter().map(|(collection, field)| (collection, field.as_str()))
     }
 
     /// The extra fields of `users` that the app's `users.ts` declares; empty when the app has none.
@@ -1605,6 +1695,7 @@ impl Schema {
         }
         self.collections.extend(other.collections);
         self.peers.extend(other.peers);
+        self.offboard.extend(other.offboard);
         Ok(())
     }
 }

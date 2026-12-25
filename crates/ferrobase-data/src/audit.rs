@@ -3,7 +3,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
-use std::sync::atomic::AtomicU64;
 
 use rusqlite::{
     Connection,
@@ -11,13 +10,12 @@ use rusqlite::{
 };
 
 use crate::{
-    database::{Feed, WriteError, write_storage},
+    database::{CommitTools, Feed, WriteError, write_storage},
     expr::Expr,
     names::{CollectionName, PackageName},
     rule::RowRule,
     scalar::{Row, Value},
-    schema::{Field, FieldType, Schema},
-    seed::SeedSource,
+    schema::{Collection, Field, FieldType, Schema},
     session::{Operation, Origin, RecordChange},
 };
 
@@ -40,8 +38,36 @@ pub struct AuditRegistration {
     pub collection: String,
     /// The fields to record, in order.
     pub fields: Vec<String>,
+    /// The fields whose change is recorded with no value: the old and the new value of each one is the marker
+    /// `{"_redacted": true}`.
+    pub redact: Vec<String>,
     /// A required relation field of the collection, or `None`.
     pub parent: Option<String>,
+    /// Who reads the rows besides the readers of the record and a superuser.
+    pub readers: AuditReaders,
+}
+
+/// Who reads the audit rows of a registered collection, besides a superuser.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AuditReaders {
+    /// Each user who reads the record (or, after its delete, the parent row). The default.
+    #[default]
+    Rule,
+    /// As `Rule`, and also each manager (a role that `auth.managerRoles` and `auth.roles` both have,
+    /// [`AuditSet::managers`]), for each row of the collection, also when the record and its parent are gone.
+    Managers,
+}
+
+impl AuditReaders {
+    /// The value of a JS entry: `rule` or `managers`; `None` for each other text.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<AuditReaders> {
+        match text {
+            "rule" => Some(AuditReaders::Rule),
+            "managers" => Some(AuditReaders::Managers),
+            _ => None,
+        }
+    }
 }
 
 /// A refused registration of the audit log (`audit_registration`), with the reason. A name that server code gave is in
@@ -136,10 +162,150 @@ pub(crate) fn check_actor(conn: &Connection, actor: &AuditActor) -> Result<(), W
 /// The short name of the built-in collection of the audit log.
 pub const AUDIT_COLLECTION: &str = "audit";
 
+/// The `op` of an event row of a package (the other ops are those of a record row: `create`, `update`, `delete`).
+pub const AUDIT_EVENT_OP: &str = "event";
+
+/// True when `text` is a kind of an event: `^[a-z][a-z0-9_.-]{0,63}$`.
+#[must_use]
+pub fn is_event_kind(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    matches!(bytes.first(), Some(b'a'..=b'z'))
+        && bytes.len() <= 64
+        && bytes.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
 /// True when `name` is the built-in collection `audit`.
 #[must_use]
 pub fn is_audit(name: &CollectionName) -> bool {
     name.package().is_none() && name.short() == AUDIT_COLLECTION
+}
+
+/// The code of a refused event of a package (`audit_event`): a bad kind, detail, collection or record, or too many events
+/// in one commit.
+pub const AUDIT_EVENT: &str = "audit_event";
+
+/// The most events in one commit.
+pub const MAX_AUDIT_EVENTS: usize = 64;
+
+/// The most bytes of the JSON text of the detail of an event.
+pub const MAX_EVENT_DETAIL_BYTES: usize = 1024;
+
+/// The most bytes of the record id of an event.
+pub const MAX_EVENT_RECORD_BYTES: usize = 255;
+
+/// One event of a package for the audit log: a row with `op = 'event'` that the commit of its write writes, with the
+/// `_seq`, the time and the actor of that commit, `changes` and `parent` null. Only server code makes one
+/// ([`AuditEvent::new`]): `db.audit.event` of JS, `PackageData::audit_event` of Rust. No client message reaches it.
+///
+/// The fields are private: each value passed the checks of [`AuditEvent::new`], and the writer checks the collection
+/// against its own schema when the event joins a commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEvent {
+    kind: String,
+    collection: Option<CollectionName>,
+    record: Option<String>,
+    detail: serde_json::Value,
+    package: PackageName,
+}
+
+impl AuditEvent {
+    /// The event `kind` of the package `package` (the package of the calling server code, never a value of the caller),
+    /// with `detail`, and with the collection and the record that it is about.
+    ///
+    /// - `kind` matches `^[a-z][a-z0-9_.-]{0,63}$`.
+    /// - `detail` is a JSON object whose text is at most [`MAX_EVENT_DETAIL_BYTES`] bytes.
+    /// - `collection` is the short name of a collection of `package` (or its full address `<package>/<short>`); it is
+    ///   stored as its address. An address of another package, and a collection of a built-in package, are refused.
+    /// - `record` is 1 to [`MAX_EVENT_RECORD_BYTES`] bytes, and needs `collection`.
+    ///
+    /// # Errors
+    ///
+    /// `audit_event` ([`WriteError::AuditEvent`]) for the first check that fails.
+    pub fn new(
+        package: &PackageName,
+        kind: &str,
+        collection: Option<&str>,
+        record: Option<&str>,
+        detail: serde_json::Value,
+    ) -> Result<AuditEvent, WriteError> {
+        let refuse = |reason: String| Err(WriteError::AuditEvent(reason));
+        if !is_event_kind(kind) {
+            return refuse(format!("the kind {kind:?} of an event does not match ^[a-z][a-z0-9_.-]{{0,63}}$"));
+        }
+        if !detail.is_object() {
+            return refuse("the detail of an event is a JSON object".to_string());
+        }
+        let bytes = detail.to_string().len();
+        if bytes > MAX_EVENT_DETAIL_BYTES {
+            return refuse(format!("the detail of an event is {bytes} bytes of JSON; the most is {MAX_EVENT_DETAIL_BYTES}"));
+        }
+        let collection = collection.map(|text| event_collection(package, text)).transpose()?;
+        if let Some(record) = record {
+            if record.is_empty() || record.len() > MAX_EVENT_RECORD_BYTES {
+                return refuse(format!("the record of an event is 1 to {MAX_EVENT_RECORD_BYTES} bytes"));
+            }
+            if collection.is_none() {
+                return refuse("the record of an event needs its collection".to_string());
+            }
+        }
+        Ok(AuditEvent { kind: kind.to_string(), collection, record: record.map(str::to_string), detail, package: package.clone() })
+    }
+
+    /// The kind.
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// The collection that the event is about, as its address.
+    #[must_use]
+    pub fn collection(&self) -> Option<&CollectionName> {
+        self.collection.as_ref()
+    }
+
+    /// The record that the event is about.
+    #[must_use]
+    pub fn record(&self) -> Option<&str> {
+        self.record.as_deref()
+    }
+
+    /// The detail: a JSON object.
+    #[must_use]
+    pub fn detail(&self) -> &serde_json::Value {
+        &self.detail
+    }
+
+    /// The package of the server code that made the event.
+    #[must_use]
+    pub fn package(&self) -> &PackageName {
+        &self.package
+    }
+
+    /// The check of the writer, against its own schema: the collection of the event is a collection of the schema.
+    pub(crate) fn check_in(&self, schema: &Schema) -> Result<(), WriteError> {
+        match &self.collection {
+            Some(collection) if !schema.collections.contains_key(collection) => {
+                Err(WriteError::AuditEvent(format!("the package {} has no collection {collection}", self.package)))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The collection of an event of `package` from the text that server code gave: a short name of `package`, or its full
+/// address. The address of a collection of another package is refused, and so is each collection of a built-in package:
+/// an event names only its own package's collections.
+fn event_collection(package: &PackageName, text: &str) -> Result<CollectionName, WriteError> {
+    let refuse = |reason: String| WriteError::AuditEvent(reason);
+    if package.is_builtin() {
+        return Err(refuse(format!("an event of the built-in package names no collection; it named {text:?}")));
+    }
+    let parsed = if text.contains('/') { CollectionName::parse(text) } else { CollectionName::new(package, text) };
+    let collection = parsed.map_err(|_| refuse(format!("{text:?} is not the name of a collection of the package {package}")))?;
+    if collection.package() != Some(package) {
+        return Err(refuse(format!("an event of the package {package} cannot name {collection}, a collection of another package")));
+    }
+    Ok(collection)
 }
 
 /// The code of a refused write of `audit` (design 4.4): only the core writes the audit log. The whole write rolls back.
@@ -244,24 +410,29 @@ pub(crate) fn read_only_layer() -> crate::authorizer::Layer {
 }
 
 /// The statement of one step of the age cut of the retention trim (design 6): at most `?2` rows older than `?1` (ms),
-/// oldest first, found through the index on `at`. The table is a constant.
+/// oldest first, found through the index on (`at`, `_seq`), which gives that order with no sort. An event row (no
+/// record) goes by age as a record row does. The table is a constant.
 const TRIM_AGE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
-    SELECT \"id\" FROM \"audit\" WHERE \"at\" < ?1 ORDER BY \"at\" LIMIT ?2
+    SELECT \"id\" FROM \"audit\" WHERE \"at\" < ?1 ORDER BY \"at\", \"_seq\" LIMIT ?2
 )";
 
 /// The page of the per-record cap (design 6): at most `?3` rows after the watermark (`?1`, `?2`), in the order of
-/// (`_seq`, rowid), through the index on `_seq`. Only the (collection, record) of a row is read. The table is a constant.
+/// (`_seq`, rowid), through the index on `_seq`. Only the (collection, record) of a row is read; an event row can have
+/// null in either, and the cap skips it (it is not a row of a record). An event that names a record has both, and it
+/// counts in the one cap of that record with its record rows (controller ruling): many events of one record push out the
+/// oldest rows of its history. The table is a constant.
 const CAP_PAGE: &str = "SELECT \"_seq\", rowid, \"collection\", \"record\" FROM \"audit\"
     WHERE \"_seq\" > ?1 OR (\"_seq\" = ?1 AND rowid > ?2) ORDER BY \"_seq\", rowid LIMIT ?3";
 
 /// The rows of one record, through the index range on (collection, record, at). The table is a constant.
 const CAP_COUNT: &str = "SELECT count(*) FROM \"audit\" WHERE \"collection\" = ?1 AND \"record\" = ?2";
 
-/// At most `?3` rows of one record past its newest `?4`, newest by `at` and then `id`, newest of them first. The table is
-/// a constant.
+/// At most `?3` rows of one record past its newest `?4`, newest by `at` and then by commit order (`_seq`, rowid), newest
+/// of them first. The id does not break a tie of `at`: its random part puts two rows of one millisecond in either order,
+/// and the cap could then keep the older row. The table is a constant.
 const CAP_DELETE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
     SELECT \"id\" FROM \"audit\" WHERE \"collection\" = ?1 AND \"record\" = ?2
-    ORDER BY \"at\" DESC, \"id\" DESC LIMIT ?3 OFFSET ?4
+    ORDER BY \"at\" DESC, \"_seq\" DESC, rowid DESC LIMIT ?3 OFFSET ?4
 )";
 
 /// The place in the order of (`_seq`, rowid) of `audit` up to which the per-record cap has checked each record. The
@@ -283,7 +454,7 @@ pub enum TrimCut {
         before: i64,
     },
     /// The records of the rows after `after` (one page of at most `limit` rows): the rows of each past its newest `keep`,
-    /// newest by `at` and then `id`. A record gets more rows only by an insert, which has a new `_seq`, so a record with
+    /// newest by `at` and then by commit order (`_seq`, rowid). A record gets more rows only by an insert, which has a new `_seq`, so a record with
     /// no row after the watermark is not over the cap of a run before.
     Cap {
         /// The watermark of the run before.
@@ -311,7 +482,7 @@ pub struct TrimStep {
 /// 6): it deletes at most `limit` rows of `cut`. The cap reads at most `limit` rows of its page and counts each record
 /// of them once, so the work of a step is bounded by `limit`, not by the table. The deletes are captured, so each
 /// subscriber drops the rows and each row leaves a tombstone. It is the one way for code outside the data layer to remove
-/// audit rows: fixed statements, the deletes under an [`AuditPass`], with their values bound.
+/// audit rows: fixed statements, the deletes under an `AuditPass`, with their values bound.
 ///
 /// # Errors
 ///
@@ -334,7 +505,7 @@ fn cap_step(tx: &rusqlite::Transaction<'_>, after: Watermark, keep: u32, limit: 
     let mut page = tx.prepare(CAP_PAGE)?;
     let rows = page
         .query_map(rusqlite::params![after.seq, after.rowid, limit], |row| {
-            Ok((Watermark { seq: row.get(0)?, rowid: row.get(1)? }, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            Ok((Watermark { seq: row.get(0)?, rowid: row.get(1)? }, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(page);
@@ -343,6 +514,9 @@ fn cap_step(tx: &rusqlite::Transaction<'_>, after: Watermark, keep: u32, limit: 
     let mut seen = BTreeSet::new();
     let mut count = tx.prepare(CAP_COUNT)?;
     for (_, collection, record) in &rows {
+        // An event row with no collection or no record is not a row of a record: no cap counts it. It still moves the
+        // watermark (the page is read in full), and the age cut removes it.
+        let (Some(collection), Some(record)) = (collection, record) else { continue };
         if !seen.insert((collection.as_str(), record.as_str())) {
             continue;
         }
@@ -384,13 +558,24 @@ const INSERT: &str = "INSERT INTO \"audit\" (\"id\", \"at\", \"op\", \"collectio
                       \"changes\", \"_seq\", \"_version\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
                       coalesce((SELECT \"version\" FROM \"_tombstones\" WHERE \"collection\" = ?11 AND \"id\" = ?1), 0) + 1)";
 
+/// The statement that writes one event row, as [`INSERT`] writes a record row: `op` is `?3` (`event`, bound), `parent`
+/// and `changes` stay null, and `kind`, `detail` and `package` are the values of the event. The tables are constants.
+const INSERT_EVENT: &str = "INSERT INTO \"audit\" (\"id\", \"at\", \"op\", \"collection\", \"record\", \"actor_kind\", \"actor\", \
+                            \"kind\", \"detail\", \"package\", \"_seq\", \"_version\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
+                            ?10, ?11, coalesce((SELECT \"version\" FROM \"_tombstones\" WHERE \"collection\" = ?12 AND \"id\" = ?1), 0) \
+                            + 1)";
+
 /// What the audit log records of one registered collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     /// The fields to record, in the order of the registration.
     pub fields: Vec<String>,
+    /// The fields whose change is recorded with the marker `{"_redacted": true}` in the place of each value.
+    pub redact: Vec<String>,
     /// The relation field whose value each row keeps in `parent`; `None`: no parent.
     pub parent: Option<String>,
+    /// Who reads the rows besides the readers of the record and a superuser.
+    pub readers: AuditReaders,
 }
 
 /// The collections that the audit log records, by collection address. A plain value: the loader of the app builds it
@@ -399,11 +584,16 @@ pub struct AuditEntry {
 /// It has two parts: the declared entries (the `AuditDecl`s of the Rust packages, which the loader of the app gives) and
 /// the provided entries (the JS entries of the registry `ferrobase.audit` of the current server code). A swap of the
 /// server code replaces the provided part only ([`Schema::audit_with`]).
+///
+/// The set also holds the manager roles ([`AuditSet::managers`]): the loader of the app gives them from the start-time
+/// auth settings, and each part keeps them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditSet {
     entries: BTreeMap<CollectionName, AuditEntry>,
     /// The collections of `entries` that a JS entry registered.
     provided: BTreeSet<CollectionName>,
+    /// The roles of a manager, for the entries with [`AuditReaders::Managers`]. Empty: no user is a manager.
+    managers: Vec<String>,
     /// The number of the live generation whose server code gave the provided part (0: the first generation). The writer
     /// refuses to replace the set with a provided part of an older generation ([`Database::install_audit`]).
     ///
@@ -416,7 +606,20 @@ impl AuditSet {
     /// ([`AuditSet::checked`]) refuse two entries of one collection.
     #[must_use]
     pub fn new(entries: impl IntoIterator<Item = (CollectionName, AuditEntry)>) -> AuditSet {
-        AuditSet { entries: entries.into_iter().collect(), provided: BTreeSet::new(), stamp: 0 }
+        AuditSet { entries: entries.into_iter().collect(), provided: BTreeSet::new(), managers: Vec::new(), stamp: 0 }
+    }
+
+    /// The set with `managers` as the roles of a manager. The loader of the app gives the roles that `is_manager` of
+    /// auth accepts (`ferrobase_auth::manage::manager_roles`), so the read rule has the one definition of a manager.
+    #[must_use]
+    pub fn with_managers(self, managers: Vec<String>) -> AuditSet {
+        AuditSet { managers, ..self }
+    }
+
+    /// The roles of a manager. A user with one of them reads each row of an entry with [`AuditReaders::Managers`].
+    #[must_use]
+    pub fn managers(&self) -> &[String] {
+        &self.managers
     }
 
     /// The number of the live generation whose server code gave the provided part (0 for a set with no install).
@@ -444,10 +647,12 @@ impl AuditSet {
     ///
     /// `audit_registration` when the collection is not a collection of the package (no built-in collection), it is in
     /// the set already, a field is not a field of the collection, is a system column, has a field read rule or is given
-    /// two times, the count of the fields is not 1 to 64, or `parent` is not a required relation field into a collection
-    /// of the package or a built-in one. A `parent` is refused too when each signed-in user reads its target (the read
-    /// rule `{}`) and the collection has a narrower read rule: after a delete, each user would read the history of a
-    /// record that the user could not read.
+    /// two times, a redacted field is not a field of the collection, is a system column, is also in `fields` or is given
+    /// two times, the count of the recorded and the redacted fields together is not 1 to 64, or `parent` is not a
+    /// required relation field into a collection of the package or a built-in one, is redacted or has a field read
+    /// rule. A redacted field may have a field read rule: its rows hold no value of it. A `parent` is refused too when
+    /// each signed-in user reads its target (the read rule `{}`) and the collection has a narrower read rule: after a
+    /// delete, each user would read the history of a record that the user could not read.
     pub fn add(&mut self, schema: &Schema, registration: &AuditRegistration, provided: bool) -> Result<(), AuditRegistrationError> {
         let (collection, entry) = check_registration(schema, registration)?;
         if self.entries.contains_key(&collection) {
@@ -460,11 +665,16 @@ impl AuditSet {
         Ok(())
     }
 
-    /// The declared part: the set with no provided entry.
+    /// The declared part: the set with no provided entry. It keeps the manager roles.
     #[must_use]
     pub fn declared(&self) -> AuditSet {
         let entries = self.entries.iter().filter(|(name, _)| !self.provided.contains(*name));
-        AuditSet { entries: entries.map(|(name, entry)| (name.clone(), entry.clone())).collect(), provided: BTreeSet::new(), stamp: 0 }
+        AuditSet {
+            entries: entries.map(|(name, entry)| (name.clone(), entry.clone())).collect(),
+            provided: BTreeSet::new(),
+            managers: self.managers.clone(),
+            stamp: 0,
+        }
     }
 
     /// The entry of `collection`, when the audit log records it.
@@ -473,11 +683,11 @@ impl AuditSet {
         self.entries.get(collection)
     }
 
-    /// True when both sets record the same collections with the same entries (the stamp and the parts do not count): the
-    /// read rule of `audit` allows the same rows under both.
+    /// True when both sets record the same collections with the same entries and have the same manager roles (the stamp
+    /// and the parts do not count): the read rule of `audit` allows the same rows under both.
     #[must_use]
     pub fn same_entries(&self, other: &AuditSet) -> bool {
-        self.entries == other.entries
+        self.entries == other.entries && self.managers == other.managers
     }
 
     /// True when the audit log records no collection.
@@ -513,24 +723,20 @@ impl Schema {
 /// target that `schema` does not have is a built-in collection only when the schema is the schema of one package alone
 /// (`compile_rust`); its read rule is then checked at the start, with the merged schema.
 fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Result<(CollectionName, AuditEntry), AuditRegistrationError> {
-    let AuditRegistration { package, collection: short, fields, parent } = registration;
+    let AuditRegistration { package, collection: short, fields, redact, parent, readers } = registration;
     let refuse = |reason: String| AuditRegistrationError { reason };
     // A built-in package registers nothing: `CollectionName::new` would give a built-in collection.
     let owned = CollectionName::new(package, short).ok().filter(|_| !package.is_builtin());
     let Some((collection, audited)) = owned.and_then(|name| schema.collections.get(&name).map(|found| (name, found))) else {
         return Err(refuse(format!("the collection {short:?} is not a collection of the package {package}")));
     };
-    if fields.is_empty() || fields.len() > MAX_AUDIT_FIELDS {
-        return Err(refuse(format!("the registration of {collection} names {} fields; it names 1 to {MAX_AUDIT_FIELDS}", fields.len())));
+    let count = fields.len() + redact.len();
+    if count == 0 || count > MAX_AUDIT_FIELDS {
+        return Err(refuse(format!("the registration of {collection} names {count} fields; it names 1 to {MAX_AUDIT_FIELDS}")));
     }
     let mut seen = BTreeSet::new();
     for field in fields {
-        if SYSTEM_COLUMNS.contains(&field.as_str()) {
-            return Err(refuse(format!("the field {field:?} of {collection} is a system column")));
-        }
-        let Some(found) = audited.fields.get(field) else {
-            return Err(refuse(format!("the collection {collection} has no field {field:?}")));
-        };
+        let found = recordable(audited, &collection, field)?;
         if found.read.is_some() {
             return Err(refuse(format!(
                 "the field {field:?} of {collection} has a read rule: an audit row has one read rule for all its values"
@@ -540,10 +746,29 @@ fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Resu
             return Err(refuse(format!("the field {field:?} of {collection} is given two times")));
         }
     }
+    let mut hidden = BTreeSet::new();
+    for field in redact {
+        // A read rule is allowed: a row holds only the marker of a redacted field, never its value.
+        recordable(audited, &collection, field)?;
+        if seen.contains(field) {
+            return Err(refuse(format!("the field {field:?} of {collection} is both recorded and redacted")));
+        }
+        if !hidden.insert(field) {
+            return Err(refuse(format!("the field {field:?} of {collection} is given two times")));
+        }
+    }
     if let Some(parent) = parent {
-        let Some(Field { field_type: FieldType::Relation { target, .. }, required: true, .. }) = audited.fields.get(parent) else {
+        let Some(Field { field_type: FieldType::Relation { target, .. }, required: true, read, .. }) = audited.fields.get(parent) else {
             return Err(refuse(format!("the parent {parent:?} of {collection} is not a required relation field")));
         };
+        // Each row keeps the raw value of its parent in the column `parent`, and each reader of the row reads it: a
+        // redacted parent or one with a field read rule would show a value that the reader must not see.
+        if redact.contains(parent) {
+            return Err(refuse(format!("the parent {parent:?} of {collection} is redacted: each reader of a row reads its parent")));
+        }
+        if read.is_some() {
+            return Err(refuse(format!("the parent {parent:?} of {collection} has a read rule: each reader of a row reads its parent")));
+        }
         if target.package().is_some_and(|owner| owner != package) {
             return Err(refuse(format!(
                 "the parent {parent:?} of {collection} points to {target} of another package; a parent points to its own package or the core"
@@ -559,7 +784,19 @@ fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Resu
             )));
         }
     }
-    Ok((collection, AuditEntry { fields: fields.clone(), parent: parent.clone() }))
+    Ok((collection, AuditEntry { fields: fields.clone(), redact: redact.clone(), parent: parent.clone(), readers: *readers }))
+}
+
+/// The field `field` of `audited` (the collection `collection`), when a registration can name it: a field of the
+/// collection that is not a system column.
+fn recordable<'a>(audited: &'a Collection, collection: &CollectionName, field: &str) -> Result<&'a Field, AuditRegistrationError> {
+    if SYSTEM_COLUMNS.contains(&field) {
+        return Err(AuditRegistrationError { reason: format!("the field {field:?} of {collection} is a system column") });
+    }
+    audited
+        .fields
+        .get(field)
+        .ok_or_else(|| AuditRegistrationError { reason: format!("the collection {collection} has no field {field:?}") })
 }
 
 /// True when a read rule lets each signed-in user read each row: `{}`, or an `_and` of such rules.
@@ -568,18 +805,6 @@ fn each_user_reads(rule: Option<&RowRule>) -> bool {
         matches!(expr, Expr::And(items) if items.iter().all(always))
     }
     matches!(rule, Some(RowRule::Pure(expr)) if always(expr))
-}
-
-/// What a commit needs to write its audit rows beside the capture: the schema (the field types of a captured row), the
-/// actor of the commit, and the source of the row ids (as for a job id: a seed run makes the same ids at each run).
-#[derive(Clone, Copy)]
-pub(crate) struct AuditCommit<'a> {
-    /// Read for the field types only. The registered collections come from `Feed::audit`, which is the `Schema::audit` of
-    /// this same schema: one source.
-    pub(crate) schema: &'a Schema,
-    pub(crate) actor: &'a AuditActor,
-    pub(crate) seed: Option<&'a SeedSource>,
-    pub(crate) next_id: &'a AtomicU64,
 }
 
 /// One audit row before its insert.
@@ -592,18 +817,15 @@ struct AuditRow {
 }
 
 /// Writes the audit rows of the commit at the time `at` in the open transaction on `conn`: one row for each record
-/// of a registered collection that the transaction left changed in a registered field, with the `_seq` of the commit
-/// `seq`. The inserts run under the raw mark of the capture, so no hook sees them as record changes; they reach the
-/// subscribers with the commit.
+/// of a registered collection that the transaction left changed in a registered field, and one row for each event of the
+/// commit (`CommitTools::events`), with the `_seq` of the commit `seq`. The inserts run under the raw mark of the
+/// capture, so no hook sees them as record changes; they reach the subscribers with the commit.
 ///
 /// # Errors
 ///
 /// `storage` when an insert fails or a value does not convert to JSON text; `storage` with `audit_unrecordable` when a
 /// changed row of a registered collection cannot be read (`capture::audit_changes`).
-pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
-    if feed.audit.is_empty() {
-        return Ok(());
-    }
+pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: CommitTools<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
     let mut rows = Vec::new();
     for (collection, entry) in feed.audit.iter() {
         for change in crate::capture::audit_changes(feed, commit.schema, collection)? {
@@ -612,22 +834,59 @@ pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit
             }
         }
     }
-    if rows.is_empty() {
+    if rows.is_empty() && commit.events.is_empty() {
         return Ok(());
     }
     let _raw = feed.capture.raw_mark();
-    // Only this fixed insert runs while the pass lives. It is prepared once for the rows of the commit and never cached:
-    // a cached statement keeps the pass that it was prepared with, and later code that prepares the same text would find
-    // it and pass the authorizer.
+    // Only these two fixed inserts run while the pass lives. Each is prepared once for the rows of the commit and never
+    // cached: a cached statement keeps the pass that it was prepared with, and later code that prepares the same text
+    // would find it and pass the authorizer.
     let _pass = AuditPass::enter();
-    let mut insert = conn.prepare(INSERT).map_err(|e| write_storage(format!("the audit insert cannot be prepared: {e}")))?;
     let (kind, actor) = (commit.actor.kind.as_str(), commit.actor.user.as_deref());
-    for row in rows {
+    if !rows.is_empty() {
+        let mut insert = conn.prepare(INSERT).map_err(|e| write_storage(format!("the audit insert cannot be prepared: {e}")))?;
+        for row in rows {
+            let id = crate::jobs::new_job_id(at, commit.seed, commit.next_id);
+            let changes = serde_json::to_string(&row.changes).map_err(|e| write_storage(format!("the changes of an audit row: {e}")))?;
+            let params = rusqlite::params![
+                id,
+                at,
+                row.op.as_str(),
+                row.collection,
+                row.record,
+                row.parent,
+                kind,
+                actor,
+                changes,
+                seq,
+                AUDIT_COLLECTION
+            ];
+            insert.execute(params).map_err(|e| write_storage(format!("the audit row of {} {}: {e}", row.collection, row.record)))?;
+        }
+    }
+    if commit.events.is_empty() {
+        return Ok(());
+    }
+    let mut insert = conn.prepare(INSERT_EVENT).map_err(|e| write_storage(format!("the audit event insert cannot be prepared: {e}")))?;
+    for event in commit.events {
         let id = crate::jobs::new_job_id(at, commit.seed, commit.next_id);
-        let changes = serde_json::to_string(&row.changes).map_err(|e| write_storage(format!("the changes of an audit row: {e}")))?;
-        let params =
-            rusqlite::params![id, at, row.op.as_str(), row.collection, row.record, row.parent, kind, actor, changes, seq, AUDIT_COLLECTION];
-        insert.execute(params).map_err(|e| write_storage(format!("the audit row of {} {}: {e}", row.collection, row.record)))?;
+        let collection = event.collection.as_ref().map(ToString::to_string);
+        let detail = event.detail.to_string();
+        let params = rusqlite::params![
+            id,
+            at,
+            AUDIT_EVENT_OP,
+            collection,
+            event.record,
+            kind,
+            actor,
+            event.kind,
+            detail,
+            event.package.as_str(),
+            seq,
+            AUDIT_COLLECTION
+        ];
+        insert.execute(params).map_err(|e| write_storage(format!("the audit event {} of {}: {e}", event.kind, event.package)))?;
     }
     Ok(())
 }
@@ -644,6 +903,15 @@ fn row_of(collection: &CollectionName, entry: &AuditEntry, change: RecordChange)
             changes.insert(field.clone(), serde_json::Value::Array(vec![recorded(&before)?, recorded(&after)?]));
         }
     }
+    for field in &entry.redact {
+        // Ruling R4: a create and a delete write the marker for each redacted field, so a row does not show whether its
+        // value is null. An update writes it only for a change. The compare is the one of the recorded fields, so a change
+        // of a real from 0.0 to -0.0 counts as no change: this is accepted, as it shows nothing of the value.
+        let changed = operation != Operation::Update || value_of(old.as_ref(), field) != value_of(record.as_ref(), field);
+        if changed {
+            changes.insert(field.clone(), redacted());
+        }
+    }
     if changes.is_empty() {
         return Ok(None);
     }
@@ -654,6 +922,12 @@ fn row_of(collection: &CollectionName, entry: &AuditEntry, change: RecordChange)
     });
     let record = id.as_str().to_string();
     Ok(Some(AuditRow { op: operation, collection: collection.to_string(), record, parent, changes: changes.into() }))
+}
+
+/// The `changes` entry of a redacted field: the marker `{"_redacted": true}` as its old and its new value. It holds no
+/// value, no nullness and no length of the field.
+fn redacted() -> serde_json::Value {
+    serde_json::json!([{ "_redacted": true }, { "_redacted": true }])
 }
 
 /// The value of `field` in `row`: null when there is no row or no such field.
@@ -672,3 +946,7 @@ fn recorded(value: &Value) -> Result<serde_json::Value, WriteError> {
     let bytes = json.to_string().len();
     Ok(if bytes > MAX_VALUE_BYTES { serde_json::json!({ "_truncated": bytes }) } else { json })
 }
+
+#[cfg(test)]
+#[path = "audit_tests.rs"]
+mod tests;

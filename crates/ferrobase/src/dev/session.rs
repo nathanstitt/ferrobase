@@ -176,7 +176,7 @@ impl Default for ThreadHooks {
 
 impl BackendThreads {
     /// Waits for each thread of the backend that a stop cancelled, with no time limit; a start that gave a backend stops
-    /// it as the final stop, within [`STOP_LIMIT`]. The lock of the data directory is free after it (when the session
+    /// it as the final stop, within `STOP_LIMIT`. The lock of the data directory is free after it (when the session
     /// holds it no more).
     ///
     /// # Errors
@@ -1264,6 +1264,7 @@ async fn start_rust(
         throttle,
         functions: backend.rust_functions.clone(),
         channels: backend.rust_channels.clone(),
+        started: backend.started_packages.clone(),
         publisher: backend.channels.clone(),
         convert: backend.convert.clone(),
         convert_background: backend.convert_background.clone(),
@@ -1416,27 +1417,66 @@ fn log_warnings(warnings: &[Diagnostic]) {
 
 /// The layout of `app` for the classes: its linked packages, the client directories of `client`, and the files of the last
 /// loads.
-fn layout_of(app: &Path, client: &ferrobase_build::ClientPackages) -> anyhow::Result<Layout> {
+fn layout_of(app: &Path, client: &ferrobase_build::ClientPackages, imports: &ferrobase_build::PackageImports) -> anyhow::Result<Layout> {
     let mut layout = Layout { app: app.to_path_buf(), ..Layout::default() };
     layout.set_links(app)?;
-    layout.client = client_dirs_of(client);
+    layout.client = client_dirs_of(client, imports);
     layout.companions = companion_roots(app, client);
+    layout.fallback_targets = fallback_targets_of(app, imports);
     Ok(layout)
 }
 
-/// The client directories of each package of `client` (ruling 16).
-fn client_dirs_of(client: &ferrobase_build::ClientPackages) -> Vec<ClientDirs> {
+/// The targets of each key with more than one target (`Layout::fallback_targets`): of the `exports` of each package of
+/// `imports`, relative to its directory, and of the tsconfig `paths` of `app` (canonical), relative to the app.
+fn fallback_targets_of(app: &Path, imports: &ferrobase_build::PackageImports) -> Vec<(PathBuf, String)> {
+    let mut targets: Vec<(PathBuf, String)> = imports
+        .packages()
+        .iter()
+        .flat_map(|package| {
+            let several = package.exports.entries.iter().filter(|(_, targets)| targets.len() > 1);
+            several.flat_map(move |(_, targets)| targets.iter().map(move |target| (package.dir.clone(), target.clone())))
+        })
+        .collect();
+    let paths = match ferrobase_build::app_tsconfig_paths(app) {
+        Ok(paths) => paths,
+        Err(error) => {
+            // The builds read the same tsconfig and report the error; a tsconfig change is a Server and a Config path.
+            tracing::debug!(error = %printable(&error.to_string()), "the tsconfig paths are not read for the classes");
+            Vec::new()
+        }
+    };
+    for (_, several) in paths.into_iter().filter(|(_, targets)| targets.len() > 1) {
+        for target in several {
+            // A target outside the app is refused at the load of the tsconfig.
+            if let Ok(relative) = target.strip_prefix(app) {
+                targets.push((app.to_path_buf(), relative.to_string_lossy().replace('\\', "/")));
+            }
+        }
+    }
+    targets
+}
+
+/// The client directories of each package of `client` (ruling 16), with the targets of its `exports` in `imports`
+/// (spec 14.4.7).
+fn client_dirs_of(client: &ferrobase_build::ClientPackages, imports: &ferrobase_build::PackageImports) -> Vec<ClientDirs> {
     client
         .iter()
         .map(|package| ClientDirs {
             package: package.name.clone(),
             routes: package.routes.clone(),
+            public_routes: package.public_routes.clone(),
             help: package.help.clone(),
             components: package
                 .settings
                 .iter()
                 .map(|screen| screen.component.clone())
                 .chain(package.slots.iter().map(|entry| entry.module.clone()))
+                .collect(),
+            exports: imports
+                .packages()
+                .iter()
+                .filter(|known| known.name == package.name)
+                .flat_map(|known| known.exports.entries.iter().flat_map(|(_, targets)| targets.iter().cloned()))
                 .collect(),
         })
         .collect()
@@ -1520,8 +1560,15 @@ impl DevSession {
         // holds the lock of the directory).
         crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&data, &app))?;
         let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&data))?;
-        let mut loaded =
-            BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator, Some(&data)).await?;
+        let mut loaded = BackendInputs::load(
+            &app,
+            &crate::core_package::ManagerRoles::of(&auth_inputs.settings),
+            rust,
+            Arc::default(),
+            &operator,
+            Some(&data),
+        )
+        .await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
         // The limits of the JS listeners, from the layers as for `serve` (plan 3c-2, ruling 4): the pool takes
@@ -1546,7 +1593,7 @@ impl DevSession {
         // (review 30).
         let session = session_id()?;
         let secret = SessionSecret::new().context("cannot make the session secret")?;
-        let mut layout = layout_of(&app, &inputs.app.client_packages())?;
+        let mut layout = layout_of(&app, &inputs.app.client_packages(), &inputs.app.package_imports())?;
         layout.server_read.clone_from(&inputs.read);
         let held = layout.linked.iter().map(|(dir, _)| dir.clone()).collect();
         let lists = Lists::loopback(port, platforms.iter().any(|(platform, _)| *platform == ClientPlatform::Android));
@@ -1572,7 +1619,10 @@ impl DevSession {
         // start (plan 4d, ruling 21).
         let counts = ferrobase_js::EngineCounts::new();
         let in_place_env = match &seed_on {
-            Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts).await?,
+            Some(on) => {
+                let timer = crate::hook_timer(&settings);
+                crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts, &timer).await?.in_place
+            }
             None => None,
         };
         // One convert service for the whole session: a reload of the backend keeps its places. `dev` reads no `convert.*`
@@ -1601,7 +1651,7 @@ impl DevSession {
                 env,
                 start_ms: on.start_ms,
                 utc_offset_minutes: on.utc_offset_minutes,
-                limit: on.limit,
+                limit: crate::seed_run::SeedLimit::timer(on.limit),
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
             };
@@ -1909,7 +1959,12 @@ impl DevSession {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(shared.plain_http.clone())
-            .with_rust(shared.rust_source()),
+            .with_rust(shared.rust_source())
+            // A browser start of a route needs an origin of this listener, the list that its guard applies.
+            .with_origins({
+                let lists = lists.clone();
+                Box::new(move |origin| lists.origin(origin))
+            }),
         ));
         // The one value of the session: the listeners share its claim cache.
         let top_level = shared.top_level.clone();
@@ -2607,7 +2662,7 @@ impl DevSession {
         if let Err(error) = self.layout.set_links(&self.app) {
             failure.get_or_insert_with(|| format!("{error:#}"));
         }
-        self.layout.client = client_dirs_of(&client);
+        self.layout.client = client_dirs_of(&client, &self.watch.package_imports());
         self.layout.companions = companion_roots(&self.layout.app, &client);
         if !removed.is_empty() || !watching.is_empty() {
             let shown = |dirs: &[PathBuf]| dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join(", ");
@@ -2664,7 +2719,7 @@ impl DevSession {
                 BackendInputs::load_reading(
                     &self.app,
                     &mut read,
-                    &self.auth.settings.manager_roles,
+                    &crate::core_package::ManagerRoles::of(&self.auth.settings),
                     rust,
                     config,
                     &operator,
@@ -2693,6 +2748,7 @@ impl DevSession {
         };
         self.layout.server_read.clone_from(&new.read);
         self.layout.backend_failed = false;
+        self.layout.fallback_targets = fallback_targets_of(&self.layout.app, &new.app.package_imports());
         let entries = crate::backend::server_entries_of(&new.app);
         if entries != self.watch.server_entries() {
             self.watch.set_server_entries(entries);
@@ -2701,10 +2757,27 @@ impl DevSession {
         // A change of the client packages is a Routes batch: the full build reads the new set (its route table, its
         // owners and `ferrobase:packages` are made again from the watch). The backend procedure runs before the web task of
         // the batch, so that build is the one of this batch (B5).
+        // Spec 14.4.7: a change of the map (a `name` or the `exports` of a `package.json`, or the package set) is a Routes
+        // batch too: the full build reads the new map from the watch, and the classes the new targets.
         let client_packages = new.app.client_packages();
-        if client_packages != self.watch.client_packages() {
-            self.layout.client = client_dirs_of(&client_packages);
+        let package_imports = new.app.package_imports();
+        let client_changed = client_packages != self.watch.client_packages();
+        let imports_changed = package_imports != self.watch.package_imports();
+        if client_changed || imports_changed {
+            self.layout.client = client_dirs_of(&client_packages, &package_imports);
+            self.client_moved = true;
+        }
+        if client_changed {
             self.watch.set_client_packages(client_packages);
+        }
+        if imports_changed {
+            self.watch.set_package_imports(package_imports);
+        }
+        // A new build identity (a new commit or package version at this load, ruling 13 of plan G85) is a Routes batch
+        // too: `ferrobase:packages` holds it, and the full build reads it from the watch.
+        let build_identity = new.app.build_identity();
+        if build_identity != self.watch.build_identity() {
+            self.watch.set_build_identity(build_identity);
             self.client_moved = true;
         }
         let new = Arc::new(new);
@@ -2974,12 +3047,12 @@ impl DevSession {
     }
 
     /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
-    /// [`BackendHooks::fire_stop_limit`]).
+    /// `BackendHooks::fire_stop_limit`).
     fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
         backend.stop_with_cut(stop, self.limit(), self.stop_limit.listener_cut())
     }
 
-    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// The end of [`STOP_LIMIT`] from now, or the test hook `BackendHooks::fire_stop_limit`. The future holds no
     /// borrow of the session (see `start_with`).
     fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
         self.stop_limit.start()
@@ -3606,6 +3679,7 @@ mod client_dirs_tests {
             companion: None,
             companion_missing: None,
             routes: None,
+            public_routes: None,
             nav: None,
             settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
             help: None,
@@ -3627,7 +3701,7 @@ mod client_dirs_tests {
     fn a_slot_entry_that_comes_or_goes_is_a_routes_change() {
         let layout = Layout {
             app: PathBuf::from("/w/app"),
-            client: client_dirs_of(&vec![shelf()]),
+            client: client_dirs_of(&vec![shelf()], &ferrobase_build::PackageImports::default()),
             scan_dirs: [PathBuf::from("/w/app/packages")].into(),
             ..Layout::default()
         };

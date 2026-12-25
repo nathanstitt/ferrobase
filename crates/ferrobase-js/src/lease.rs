@@ -9,13 +9,23 @@ use std::time::{Duration, Instant};
 use ferrobase_data::DbError;
 
 /// The hang guard of a held wait of a lease (tests only, `HookTimer::held`): a failure path, which no passing test
-/// reaches. The wait then ends as at its deadline, so the test fails at its assertion and does not hang.
+/// reaches. The wait then cuts the call and ends with a failure of its own (`HANG_GUARD_FAILURE`), so the test fails at
+/// its assertion and does not hang.
 const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The failure of a held wait of a lease that reached `HELD_HANG_GUARD`.
+const HANG_GUARD_FAILURE: &str = "the held wait of the lease reached its hang guard (a test failure)";
+
+/// The request of `__test.mark('lease-wall-end')` (feature `test-support`): on a held timer, the lease ends its wait at
+/// it as at its wall end on the real clock, while the engine still runs the call. A test reaches the wall end of a lease
+/// with it and with no real time.
+#[cfg(feature = "test-support")]
+const HELD_WALL_END: &str = "mark:lease-wall-end";
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation, PackageName, Row,
-    SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue,
+    HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, OffboardInput,
+    Operation, PackageName, Row, SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue, WriteSource,
 };
 use serde_json::{Map, Value, json};
 
@@ -60,6 +70,13 @@ impl Lease {
         generation: Arc<Generation>,
     ) -> Lease {
         Lease { shared, slot, kind, thread, generation, active: Vec::new(), gone: false, charges: Vec::new() }
+    }
+
+    /// The number of the slot of the lease.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn slot_for_tests(&self) -> usize {
+        self.slot
     }
 
     /// Runs `work` on the thread of the slot. `ThreadGone` when the thread ended or the pool dropped it.
@@ -179,6 +196,8 @@ impl Lease {
                 events.recv_timeout(rest)
             };
             match event {
+                #[cfg(feature = "test-support")]
+                Ok(CallEvent::Request { text, .. }) if held && text == HELD_WALL_END => return Waited::Deadline,
                 Ok(CallEvent::Started) => {}
                 Ok(CallEvent::Request { text, .. }) if is_primitive(&text) && self.over(id) => {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
@@ -192,6 +211,7 @@ impl Lease {
                 }
                 Ok(CallEvent::Used { cpu }) => used = Some(cpu),
                 Ok(CallEvent::Ended(end)) => return Waited::Ended(end, used.map(|ran| ran.saturating_add(sent))),
+                Err(RecvTimeoutError::Timeout) if held => return Waited::HangGuard,
                 Err(RecvTimeoutError::Timeout) => return Waited::Deadline,
                 Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
             }
@@ -205,6 +225,8 @@ enum Waited {
     Ended(CallEnd, Option<Duration>),
     Deadline,
     Gone,
+    /// A held wait reached `HELD_HANG_GUARD` (tests only): a failure that no test accepts.
+    HangGuard,
 }
 
 impl HookSession for Lease {
@@ -229,10 +251,6 @@ impl HookSession for Lease {
         record_end(&span, started, outcome);
         let cpu = used.unwrap_or_else(|| self.shared.timer.now().saturating_duration_since(timer_started));
         HookOutcome { reply, cpu }
-    }
-
-    fn generation(&self) -> Option<u64> {
-        Some(self.generation.number)
     }
 }
 
@@ -270,6 +288,7 @@ impl Lease {
             HookKind::Guard => hook_span!("ferrobase.guard", "guard"),
             HookKind::Before => hook_span!("ferrobase.before", "before"),
             HookKind::BeforeCommit => hook_span!("ferrobase.before_commit", "before_commit"),
+            HookKind::Offboard => hook_span!("ferrobase.offboard", "offboard"),
             HookKind::Seat => hook_span!("ferrobase.seat", "seat"),
         }
     }
@@ -341,11 +360,8 @@ impl Lease {
     ) -> Drove {
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         let now = if held { self.shared.timer.now() } else { Instant::now() };
-        if cpu.is_some_and(|cpu| cpu.is_zero()) {
-            return Drove::refused(HookError::Timeout(TimeoutKind::Cpu), None);
-        }
-        if now >= deadline {
-            return Drove::refused(HookError::Timeout(TimeoutKind::Wall), None);
+        if let Some(kind) = past_at_start(cpu, deadline, now) {
+            return Drove::refused(HookError::Timeout(kind), None);
         }
         // The package of the call is the package of the registration of its target (ruling 5 of plan 4a-2): a request of a
         // global (the shared natives) has no package of its own, and is served for this one.
@@ -370,6 +386,7 @@ impl Lease {
             clock: None,
             permits: None,
             turn_limit: None,
+            memory_bytes: None,
         };
         let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
         if self.on_thread(|thread| thread.begin(start)).is_err() {
@@ -407,6 +424,10 @@ impl Lease {
                 let _ = self.on_thread(|thread| thread.cut(id));
                 Drove::refused(HookError::Timeout(TimeoutKind::Wall), None)
             }
+            Waited::HangGuard => {
+                let _ = self.on_thread(|thread| thread.cut(id));
+                Drove::refused(HookError::Failed(HANG_GUARD_FAILURE.to_string()), None)
+            }
             Waited::Gone => {
                 self.gone = true;
                 Drove::refused(HookError::Failed("the runtime thread of the session ended".to_string()), thread_ended)
@@ -428,6 +449,15 @@ impl Drove {
     fn refused(error: HookError, outcome: Option<Outcome>) -> Drove {
         Drove { ended: Err(error), outcome, used: None }
     }
+}
+
+/// The end of a call that is past at its start, at `now`: a past wall end `deadline`, else a zero CPU budget `cpu`. A
+/// call past the two ends names the wall end, as at a turn edge (`engine::past_end`), so the two places give one reason.
+fn past_at_start(cpu: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutKind> {
+    if now >= deadline {
+        return Some(TimeoutKind::Wall);
+    }
+    cpu.is_some_and(|cpu| cpu.is_zero()).then_some(TimeoutKind::Cpu)
 }
 
 impl Lease {
@@ -548,6 +578,7 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
                 Some(text) => parse_row(&text).map(HookReply::Record).map_err(HookError::Failed),
                 None => Err(HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
             },
+            HookKind::Offboard => offboard_reply(&result),
             HookKind::Guard | HookKind::Before | HookKind::BeforeCommit | HookKind::Seat => Ok(HookReply::Done),
         },
         CallEnd::Thrown { code, reason, field, message, stack } => match (code.as_deref(), reason) {
@@ -567,6 +598,18 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
     }
 }
 
+/// The reply of an offboard hook that returned the JSON text `result` (ruling C2): nothing, or a flat object whose each value
+/// is a whole number of 0 or more. The data layer checks the keys and the limits of the counts.
+fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
+    if result == "null" {
+        return Ok(HookReply::Done);
+    }
+    let bad = || HookError::Failed("an offboard hook returns nothing or a flat object of whole counts of 0 or more".to_string());
+    let fields: Map<String, Value> = serde_json::from_str(result).map_err(|_| bad())?;
+    let counts = fields.into_iter().map(|(key, value)| value.as_u64().map(|count| (key, count)).ok_or_else(bad));
+    Ok(HookReply::Counts(counts.collect::<Result<_, _>>()?))
+}
+
 /// A row from the JSON text of a record. Each value is read as `Value::from_json` reads it; the write path then checks
 /// it against its field.
 fn parse_row(text: &str) -> Result<Row, String> {
@@ -575,13 +618,15 @@ fn parse_row(text: &str) -> Result<Row, String> {
     Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
 }
 
-/// A user as server code sees it (`ctx.user`): the id, the role, and the session values that a rule reads
-/// (`session.kind`, `session.mfa`; 1c spec section 22a). Never a credential, a token or a secret of the session.
+/// A user as server code sees it (`ctx.user`): the id, the role, and the session values (`session.kind`,
+/// `session.mfa`; 1c spec section 22a), with the package and the reason of a session of kind `package` (null for each
+/// other kind; the package-sessions design, R4). Never a credential, a token or a secret of the session.
 pub(crate) fn user_value(user: &User) -> Value {
+    let session = &user.session;
     json!({
         "id": user.id.as_str(),
         "role": user.role,
-        "session": { "kind": user.session.kind.as_str(), "mfa": user.session.mfa },
+        "session": { "kind": session.kind.as_str(), "mfa": session.mfa, "package": session.package, "reason": session.reason },
     })
 }
 
@@ -590,10 +635,16 @@ fn row_value(row: Option<&Row>) -> Result<Value, serde_json::Error> {
 }
 
 /// The context object of a hook call as JSON text (spec sections 9.1 to 9.3; `client/src/server.d.ts`). `db` is added
-/// in the runtime.
+/// in the runtime. `user` is the caller of the write (null only for a write that no user caused), `authority` says
+/// how the write ran, and `origin` where it came from (the source of the origin of the call).
 fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
+    if let HookInput::Seat(input) = &call.input {
+        return seat_text(input);
+    }
     let caller = call.origin.caller.as_ref().map_or(Value::Null, user_value);
     let mut context = Map::new();
+    context.insert("authority".to_string(), Value::String(authority_text(call.authority)?.to_string()));
+    context.insert("origin".to_string(), Value::String(source_text(call.origin.source)?.to_string()));
     match &call.input {
         HookInput::Guard { user, values, old } => {
             context.insert("user".to_string(), user_value(user));
@@ -626,9 +677,48 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
             context.insert("changes".to_string(), Value::Array(changes));
             context.insert("user".to_string(), caller);
         }
-        HookInput::Seat(input) => return seat_text(input),
+        HookInput::Offboard { input, .. } => return offboard_text(input),
+        HookInput::Seat(_) => {}
     }
     serde_json::to_string(&Value::Object(context))
+}
+
+/// The context of an offboard hook as JSON text (`client/src/server.d.ts`, `OffboardContext`): the leaver as the row was
+/// before the delete (its email goes to package server code, which is trusted), the new owner, the actor, the options and
+/// the marks. The runtime adds `db` and freezes `options`.
+fn offboard_text(input: &OffboardInput) -> Result<String, serde_json::Error> {
+    let user = &input.user;
+    let to = input.to.as_ref().map_or(Value::Null, |to| json!({ "id": to.id.as_str(), "name": to.name, "role": to.role }));
+    let context = json!({
+        "user": { "id": user.id.as_str(), "name": user.name, "email": user.email, "username": user.username, "role": user.role },
+        "to": to,
+        "actor": input.actor.as_ref().map_or(Value::Null, user_value),
+        "options": input.options,
+        "dryRun": input.dry_run,
+        "self": input.self_delete,
+    });
+    serde_json::to_string(&context)
+}
+
+/// The `authority` of a hook context: `user` or `full`. An authority that this runtime does not know fails the call, and
+/// the write is refused (fail closed): a hook never gets a wrong claim of how its write ran.
+pub(crate) fn authority_text(authority: HookAuthority) -> Result<&'static str, serde_json::Error> {
+    match authority {
+        HookAuthority::User => Ok("user"),
+        HookAuthority::Full => Ok("full"),
+        _ => Err(serde::ser::Error::custom("the authority of the hook call has a kind that the runtime does not know")),
+    }
+}
+
+/// The `origin` of a hook context: `client`, `server` or `hook`. A source that this runtime does not know fails the
+/// call, and the write is refused (fail closed): a hook never gets a wrong claim of where its write came from.
+pub(crate) fn source_text(source: WriteSource) -> Result<&'static str, serde_json::Error> {
+    match source {
+        WriteSource::Client => Ok("client"),
+        WriteSource::Server => Ok("server"),
+        WriteSource::Hook => Ok("hook"),
+        _ => Err(serde::ser::Error::custom("the origin of the hook call has a source that the runtime does not know")),
+    }
 }
 
 /// The context of a seat rule as JSON text (`client/src/server.d.ts`, `SeatContext`): `kind`, `user`, `old`, `actor` and
@@ -664,4 +754,45 @@ fn seat_user(user: &SeatUser) -> Value {
         "username": user.username,
         "name": user.name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use ferrobase_data::TimeoutKind;
+
+    use super::past_at_start;
+    use crate::call::TimeoutOf;
+    use crate::engine::past_end;
+
+    /// The reason of an end at the start of a call on a write runtime is the reason at a turn edge (`past_end`): a call
+    /// past its CPU budget and its wall end names the wall end (the call limit), a call past one end names that end.
+    /// Mutation: the CPU check first → a call past both ends names the CPU limit at its start and the call limit at a
+    /// turn edge.
+    #[test]
+    fn a_call_past_both_ends_at_its_start_names_the_wall_end_as_at_a_turn_edge() {
+        let now = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let later = now + hour;
+        let wall_of = |of: Option<TimeoutOf>| {
+            of.map(|of| match of {
+                TimeoutOf::Call => TimeoutKind::Wall,
+                TimeoutOf::Cpu => TimeoutKind::Cpu,
+                other => panic!("no end at a turn edge is {other:?}"),
+            })
+        };
+        let cases = [
+            (Some(Duration::ZERO), now, Some(TimeoutKind::Wall)),
+            (Some(Duration::ZERO), later, Some(TimeoutKind::Cpu)),
+            (Some(hour), now, Some(TimeoutKind::Wall)),
+            (None, now, Some(TimeoutKind::Wall)),
+            (Some(hour), later, None),
+            (None, later, None),
+        ];
+        for (cpu, deadline, want) in cases {
+            assert_eq!(past_at_start(cpu, deadline, now), want, "{cpu:?} {deadline:?}");
+            assert_eq!(wall_of(past_end(cpu, deadline, now)), want, "the turn edge: {cpu:?} {deadline:?}");
+        }
+    }
 }

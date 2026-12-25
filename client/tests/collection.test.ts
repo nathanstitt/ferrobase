@@ -883,6 +883,7 @@ describe('ferrobaseCollection', () => {
             disabled?: boolean
             superuser?: boolean
             deleted: boolean
+            demo_package?: string | null
             readonly _version: number
         }>()
         const view = createLiveQueryCollection((q) => q.from({ user: users }))
@@ -902,6 +903,7 @@ describe('ferrobaseCollection', () => {
             disabled: false,
             superuser: false,
             deleted: false,
+            demo_package: null,
             _version: 1,
         })
         // The example app has no manager roles: another user's private fields are not sent; `deleted` is public.

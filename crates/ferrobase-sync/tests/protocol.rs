@@ -917,11 +917,13 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
     assert_eq!(with_role, vec![&json!(test_id("alice"))], "{snapshot}");
 }
 
-/// The whole `users` row of `id` with `role`, as its own user reads it: the defaults of part 1c.
+/// The whole `users` row of `id` with `role`, as its own user reads it: the defaults of part 1c and the demo marker
+/// `demo_package` of section 22b (null: not a demo user).
 fn own_users_row(id: &str, role: &str) -> Value {
     json!({
         "id": id, "name": "", "role": role, "email": null, "username": null,
-        "email_verified": false, "disabled": false, "superuser": false, "deleted": false, "_version": 1
+        "email_verified": false, "disabled": false, "superuser": false, "deleted": false, "demo_package": null,
+        "_version": 1
     })
 }
 
@@ -1022,7 +1024,13 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
     let on_commit = server.hub.on_commit();
     // Above the number of the snapshot: the raw SQL of the start moved it with no commit.
     let base = base(&server);
-    on_commit(Arc::new(Commit { seq: base + 1, changes: vec![change(&test_id("bob"))], origin: origin(), generation: None }));
+    let commit = |seq, name: &str| Commit {
+        seq,
+        changes: vec![change(&test_id(name))],
+        origin: origin(),
+        authority: ferrobase_data::HookAuthority::Full,
+    };
+    on_commit(Arc::new(commit(base + 1, "bob")));
     let other = alice.next().await;
     assert_eq!(
         (other["t"].as_str(), &other["row"]),
@@ -1030,7 +1038,7 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
         "{other}"
     );
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": base + 1}));
-    on_commit(Arc::new(Commit { seq: base + 2, changes: vec![change(&test_id("alice"))], origin: origin(), generation: None }));
+    on_commit(Arc::new(commit(base + 2, "alice")));
     let own = alice.next().await;
     assert_eq!(
         (own["t"].as_str(), own["row"]["id"].as_str(), own["row"]["role"].as_str()),

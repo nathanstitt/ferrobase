@@ -3,8 +3,8 @@
 //! runtime.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The pool and the writer
-//! share a held timer, and the jobs have a `TestClock`: no limit comes by real time. A test waits on `Pool::settled()`,
-//! on `Jobs::idle()`, on a request that the pool recorded, or on a gate that it opens. `HANG_GUARD` is a failure path
+//! share a held timer, and the jobs have a `TestClock`: no limit comes by real time. A test waits on `Jobs::idle()` of
+//! the job runner or of the after runner, on a request that the pool recorded, or on a gate that it opens. `HANG_GUARD` is a failure path
 //! only.
 use crate::data_support;
 use crate::support;
@@ -84,14 +84,15 @@ fn settings() -> PoolSettings {
     }
 }
 
-/// The server of a test: a database whose commits go to the `after` listener of the pool, the pool attached to it, and
-/// the job runner (concurrency 2). The capture of the log starts before the pool, so each thread of the pool sends its
-/// events to it.
+/// The server of a test: a database whose commits store the `after` runs of the pool, the pool attached to it, the job
+/// runner (concurrency 2) and the after runner. The capture of the log starts before the pool, so each thread of the
+/// pool sends its events to it.
 struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    after: Arc<Jobs>,
     clock: TestClock,
     timer: Arc<TestTimer>,
     logs: Capturing,
@@ -106,13 +107,7 @@ fn server(code: &str) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(clock.clone()), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -120,7 +115,8 @@ fn server(code: &str) -> Server {
     pool.attach(db.clone());
     let job_settings = JobSettings { concurrency: 2, ..JobSettings::for_pool(&settings()) };
     let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
-    Server { _dir: dir, db, pool, jobs, clock, timer, logs }
+    let after = support::after_runner(&pool, &db);
+    Server { _dir: dir, db, pool, jobs, after, clock, timer, logs }
 }
 
 /// A client write of alice with the request id `request_id`, as the sync server makes it: the session, the guards,
@@ -128,11 +124,11 @@ fn server(code: &str) -> Server {
 fn write(pool: &Arc<Pool>, db: &Database, request_id: &str, ops: Vec<Op>) -> Result<Written, WriteError> {
     let user = alice();
     let mut session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
+    let origin = Origin::client(request_id.to_string(), user.clone());
     if let Some(session) = session.as_mut() {
         let old = vec![None; ops.len()];
-        pool.guard(session.as_mut(), &user, request_id, &ops, &old)?;
+        pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
     }
-    let origin = Origin::new(request_id.to_string(), Some(user.clone()));
     db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
 }
 
@@ -154,7 +150,7 @@ impl Server {
     }
 
     async fn settle(&self) {
-        if tokio::time::timeout(HANG_GUARD, self.pool.settled()).await.is_err() {
+        if tokio::time::timeout(HANG_GUARD, self.after.idle()).await.is_err() {
             panic!("the after runs did not settle in {HANG_GUARD:?}; counts {:?}", self.pool.counts());
         }
     }

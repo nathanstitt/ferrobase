@@ -30,6 +30,7 @@ test-support = [
     "ferrobase-config/test-support",
     "ferrobase-packages/test-support",
     "ferrobase-pkg-dav?/test-support",
+    "ferrobase-pkg-fbtest?/test-support",
     "ferrobase-pkg-mailproto?/test-support",
     # The test operations of the hidden `convert-worker` command.
     "ferrobase-convert/test-support",
@@ -157,9 +158,10 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only. `fs` and `user`: the umask and the owner of the data
 # directory (review 11, item 2); `user` is also the owner of the directory of the development CA. `process`: the
-# safe `prctl(PR_SET_NAME)` of `utc_zone`, which names the process after its binary again after the exec.
+# safe `prctl(PR_SET_NAME)` of `utc_zone`, which names the process after its binary again after the exec. `signal`: the
+# safe `kill` with which `ferrobase test e2e` sends a SIGTERM on to Playwright.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user", "process"] }
+nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user", "process", "signal"] }
 
 [dev-dependencies]
 rquickjs.workspace = true
@@ -176,6 +178,8 @@ rolldown.workspace = true
 # which the build of Rolldown's resolver depends on: then a test build and a release build of `ferrobase` share no
 # compiled Rolldown, and CI's release job, which uses the cache of the test build, would build it again on each run.
 ureq = { version = "2", default-features = false }
+# `tests/dav_cal_query.rs`: an XML reader of a multistatus, as a client reads it (CRLF in a text becomes LF; S12).
+quick-xml.workspace = true
 # `tests/facts_3b.rs` and `tests/routes_http.rs`: a streamed body in and out of an axum handler, read by a client that
 # gives the frames.
 reqwest.workspace = true
@@ -224,6 +228,9 @@ rustls-webpki.workspace = true
 # in `src/routes_http.rs` (no wait on real time).
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
+# `tests/dav_cal_example.rs` (E5): the parse of each seeded `.ics` text, whose index `dav` computes with `index_of`.
+calcard.workspace = true
+chrono-tz.workspace = true
 
 # `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`); a listener test reads `IPV6_V6ONLY` (`net`).
 [target.'cfg(unix)'.dev-dependencies]

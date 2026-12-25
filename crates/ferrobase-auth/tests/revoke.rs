@@ -6,12 +6,13 @@
 use std::time::Duration;
 
 use ferrobase_auth::{
-    Actor,
+    Actor, Caller,
+    ops::{self, DeleteRequest},
     sessions::Which,
     test_support::{Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
-use ferrobase_data::{Clock as _, CollectionName, Op, Row, Value as DataValue, WriteError};
-use ferrobase_sync::{protocol::PROTOCOL_VERSION, test_support::Client};
+use ferrobase_data::{Clock as _, CollectionName, Op, Row, UserId, Value as DataValue, WriteError};
+use ferrobase_sync::{auth::SessionKind, protocol::PROTOCOL_VERSION, test_support::Client};
 use serde_json::json;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -218,6 +219,60 @@ async fn revoke_delete() {
         })
         .expect("the row stays");
     assert_eq!(state, (true, true));
+}
+
+/// The sign-in session `signed` of `user` as the caller of a route of server code.
+fn caller(user: &TestUser, signed: &Signed) -> Caller {
+    Caller { user: UserId::from(user.id.clone()), session: signed.session.clone(), kind: SessionKind::User, scopes: None }
+}
+
+/// Spec 29a, a self-delete (R57): A deletes the own account from session a1, which has a fresh proof. Each socket of A
+/// closes with 4003, also that of the calling session, and B's socket stays open.
+#[tokio::test]
+async fn revoke_self_delete() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let out = scene
+        .auth
+        .http()
+        .with_bearer(&scene.a1.signed.access_token)
+        .send("DELETE", "/api/auth/me", Some("application/json"), Vec::new())
+        .await;
+    assert_eq!(out.status, 200, "{out:?}");
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, b).await;
+}
+
+/// Spec 29a, a delete of server code (`auth.admin.remove`): a superuser deletes A as the user of a route. Each socket
+/// of A closes with 4003, and B's socket stays open.
+#[tokio::test]
+async fn revoke_server_delete() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let root = scene.auth.make_superuser().await;
+    let signed = scene.auth.sign_in(&root).await;
+    let (service, id, caller) = (scene.auth.auth().clone(), scene.a.id.clone(), caller(&root, &signed));
+    ferrobase_spawn::spawn_blocking(move || ops::user_delete_as_server(&service, Some(&caller), "fbtest", &id, &DeleteRequest::default()))
+        .await
+        .expect("the delete ends")
+        .expect("a superuser can delete a member");
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, b).await;
+}
+
+/// Spec 29a, a self-delete of server code (`auth.removeSelf`): A deletes the own account as the user of a route, from
+/// session a2. Each socket of A closes with 4003, and B's socket stays open.
+#[tokio::test]
+async fn revoke_server_self_delete() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let (service, caller) = (scene.auth.auth().clone(), caller(&scene.a, &scene.a2.signed));
+    ferrobase_spawn::spawn_blocking(move || ops::account_delete_as_server(&service, Some(&caller), "fbtest", &DeleteRequest::default()))
+        .await
+        .expect("the delete ends")
+        .expect("a fresh proof");
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, b).await;
 }
 
 /// Spec 29a, the idle limit: the trim after 30 idle days ends A's sessions and closes their sockets with 4003. B
@@ -563,7 +618,8 @@ async fn hello_races_revoke() {
         assert_eq!(ended.expect("the task ends").expect("the end"), 1);
         assert_eq!(auth.hub().session_connections(&session), 0, "a connection of the ended session: {first:?}");
         match first {
-            // The end came after the join: `ready` may go out before the close.
+            // The `hello` turn passed its close check before the end: `ready` goes out, then the close (an end after the
+            // join but before the check drops `ready`: `a_revoke_after_the_join_before_the_turn_check_sends_no_ready`).
             Ok(ready) if ready["t"] == "ready" => {
                 readies += 1;
                 assert_eq!(client.close_before_pong().await, Some(4003));
@@ -667,6 +723,34 @@ async fn a_revoke_between_the_read_and_the_join_refuses_the_hello() {
     assert_eq!(auth.hub().session_connections(&signed.session), 0);
 }
 
+/// The other side of the join: the `hello` joined the index, then an end comes before the turn checks for a hub close.
+/// The turn installs the hub-close receiver before that check, so it sees the end: no `ready`, only the close.
+#[tokio::test]
+async fn a_revoke_after_the_join_before_the_turn_check_sends_no_ready() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let join = auth.hub().hold_hello_joins().await;
+    let mut client = Client::connect_raw(auth.port()).await;
+    client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": signed.access_token})).await;
+    auth.hub().until("a hello at the join", |hub| hub.hellos_at_join() == 1).await;
+    let turn = auth.hub().hold_turn_sends().await;
+    drop(join);
+    auth.hub().until("the hello turn at the gate", |hub| hub.turns_at_send() == 1).await;
+    assert_eq!(auth.hub().session_connections(&signed.session), 1);
+    let service = auth.auth().clone();
+    let session = signed.session.clone();
+    let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
+        .await
+        .expect("the task ends")
+        .expect("the end");
+    assert_eq!(ended, 1);
+    drop(turn);
+    let first = client.next_or_close().await;
+    assert_eq!(first, Err(Some(4003)), "{first:?}");
+    assert_eq!(auth.hub().session_connections(&signed.session), 0);
+}
+
 /// Spec 6a, [`hello_races_a_user_delete`] made sure with a gate: the `hello` read the live session, then the delete of
 /// its user commits before the `hello` joins the index. The `hello` is refused and closes with 4003; the hub holds no
 /// connection of the session. The user's open socket of before closes with 4003 too.
@@ -716,6 +800,31 @@ async fn a_role_change_between_the_read_and_the_join_gives_the_new_role() {
     let ready = client.next().await;
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(ready["user"]["role"], "admin", "{ready}");
+}
+
+/// The gap that [`hello_races_revoke`] rarely hits after its `ready` (CI run 50972754949), made sure with a gate: the
+/// task polled the close of the hub before the end, then read a client frame that came after the end. The task does
+/// not handle that frame: it closes with 4003, and the `ping` gets no `pong`.
+#[tokio::test]
+async fn a_revoke_between_a_frame_read_and_its_handling_closes_first() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let (mut client, ready) = auth.socket(&signed.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let gate = auth.hub().hold_frame_handles().await;
+    client.send(json!({"t": "ping"})).await;
+    auth.hub().until("a frame at the gate", |hub| hub.frames_at_handle() == 1).await;
+    let service = auth.auth().clone();
+    let session = signed.session.clone();
+    let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
+        .await
+        .expect("the task ends")
+        .expect("the end");
+    assert_eq!(ended, 1);
+    drop(gate);
+    assert_eq!(client.close_before_pong().await, Some(4003));
+    assert_eq!(auth.hub().session_connections(&signed.session), 0);
 }
 
 /// The positive control of [`hello_races_revoke`]: a `hello` with no end counts one connection of its session.

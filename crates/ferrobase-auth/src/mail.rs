@@ -1,6 +1,6 @@
 //! The mailer (spec 15.1, decision P9): the trait [`Mailer`] and its one implementation in part 1c, the
 //! [`CaptureMailer`], which sends nothing. It adds each mail as one JSON line to `<data>/captured-mail.jsonl` (mode
-//! 0600), for the e2e tests and for an operator. With the feature `test-support` it also keeps the last [`KEPT`] mails
+//! 0600), for the e2e tests and for an operator. With the feature `test-support` it also keeps the last `KEPT` mails
 //! in memory, for the tests in the process; a server keeps none.
 //! A mail holds a live link or token, so its text and its link never go to a log line.
 #[cfg(feature = "test-support")]
@@ -279,6 +279,46 @@ pub trait Mailer: Send + Sync {
     fn transport(&self) -> &'static str {
         "capture"
     }
+
+    /// Notes a mail that auth did not send and that no error reports (plan test-e2e, Task 5c), for each
+    /// [`DropReason`]: a throttle stopped it, no user can take it, the mail queue was full, R22 got no task, the
+    /// templates did not render it, or the lookup after the answer failed. It runs on the thread of the flow, before or
+    /// after its answer, and never changes that answer. Only the mail service of `ferrobase test-server` keeps a record;
+    /// each other mailer ignores it.
+    fn dropped(&self, _mail: DroppedMail) {}
+}
+
+/// A mail that auth did not send, and no error reports it ([`Mailer::dropped`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DroppedMail {
+    /// The address that the mail would have gone to, in its normal form; `None` when the request named no valid one, or
+    /// the user has no address.
+    pub to: Option<String>,
+    /// What the mail was for.
+    pub kind: MailKind,
+    /// Why it did not go.
+    pub reason: DropReason,
+}
+
+/// Why auth did not send a mail ([`DroppedMail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropReason {
+    /// A limit of class M (spec 14.2): the client address, or the target address in the last hour.
+    Throttled,
+    /// No user can take the mail at this address (none has it, or the user is disabled or has no way to sign in): R13 and
+    /// R22 then send none, and their answer does not show it (spec 14.1). Also a request that named no valid address,
+    /// and an R15, or an R41 or R45 with `sendMail` and no `sendTo`, of a user with no address (`to` is `None`).
+    UnknownTarget,
+    /// The mail queue was full ([`MAIL_QUEUE`]): the job was not queued.
+    QueueFull,
+    /// R22 got no task: the bound of the lookups ([`OTP_LOOKUPS`], [`OTP_LOOKUPS_PER_CLIENT`]) was reached.
+    LookupBound,
+    /// The templates did not render the mail.
+    RenderFailed,
+    /// The lookup of R13 or R22, after the answer, failed (a storage error or a failure of the random source): no mail
+    /// went.
+    Failed,
 }
 
 /// The mailer of part 1c: it captures each mail and sends none.

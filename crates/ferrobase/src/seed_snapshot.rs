@@ -3,9 +3,9 @@
 //! A start that seeds (`ferrobase dev --seed`, and `test-server` in a later task) finds one of two databases. An empty one
 //! gets the snapshot of its environment: made one time by a fresh seed run under a lock, kept in `<cache>/seed/<key>/`, and
 //! copied into the data directory with a new database id. A database that holds data gets an in-place run on the first
-//! backend: the caller runs it with the environment that [`seed_at_start`] gives back.
+//! backend: the caller runs it with the environment that `seed_at_start` gives back.
 //!
-//! The cache is a value of the start ([`SeedCache`]); no state is global. The lock `<cache>/seed/lock` is a file lock, so
+//! The cache is a value of the start (`SeedCache`); no state is global. The lock `<cache>/seed/lock` is a file lock, so
 //! two processes of one app share one make: the second waits, then reuses the snapshot.
 use std::{
     future::Future,
@@ -21,6 +21,7 @@ use anyhow::{Context as _, anyhow, bail};
 use ferrobase_auth::secrets::{EnvValues, SECRET_KEY_ENV};
 use ferrobase_backup::copy::{SystemPacer, copy_database, open_source};
 use ferrobase_config::{Layers, Registry};
+use ferrobase_data::HookTimer;
 use ferrobase_js::seed::SeedEnv;
 use ferrobase_log::spawn::FileLock;
 use rusqlite::OptionalExtension as _;
@@ -36,7 +37,7 @@ use crate::{
 
 /// What a start seeds (rulings 20, 21): the environment, the cache directory (`<app>/.ferrobase/cache`), the first day of
 /// the seed clock, and the call limit of a seed. The caller resolves each one from its flag and its settings
-/// ([`on_start_of`]).
+/// (`on_start_of`).
 #[derive(Debug, Clone)]
 pub struct SeedOnStart {
     /// The environment.
@@ -49,6 +50,67 @@ pub struct SeedOnStart {
     pub utc_offset_minutes: i16,
     /// The call limit and the turn limit of a seed (ruling 46).
     pub limit: Duration,
+    /// The hash of the running executable for the snapshot key, computed at most one time for this value and its clones.
+    pub binary: BinaryId,
+}
+
+/// The hex SHA-256 of the running executable (a part of the snapshot key), computed on first use and then kept (ruling
+/// 41; plan test-e2e, ruling 26). The clones of one value share the result: `test-server` opens each reset with a clone of
+/// the settings of its start, so the start and its resets compute it one time. It is a value of the start, not a static.
+/// `dev --seed` and the hidden `seed-snapshot` command seed one time for each process, so they need no more than this.
+#[derive(Debug, Clone, Default)]
+pub struct BinaryId(Arc<tokio::sync::OnceCell<String>>);
+
+impl BinaryId {
+    /// The hash: the kept one, or a new one on the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// The executable cannot be found or read.
+    pub(crate) async fn get(&self) -> anyhow::Result<String> {
+        let id = self
+            .0
+            .get_or_try_init(|| async { ferrobase_log::spawn_blocking(binary_id).await.context("the hash of the executable did not end")? })
+            .await?;
+        Ok(id.clone())
+    }
+}
+
+/// The seed of a start that seeded, for the `seed` of its ready line (plan test-e2e, ruling 4): the environment, the start
+/// of the seed clock, `seed.utcOffsetMinutes`, and the key of the snapshot that the start restored. The key holds no
+/// secret: it is a hash of the inputs of [`snapshot_key`], which leaves the secrets out.
+#[derive(Debug, Clone)]
+pub(crate) struct SeedReady {
+    pub(crate) env: SeedEnv,
+    pub(crate) start_ms: i64,
+    pub(crate) utc_offset_minutes: i16,
+    pub(crate) key: String,
+}
+
+impl SeedReady {
+    /// The seed of a start that seeded on `on`. A start of the harness has a new data directory, so it always restores a
+    /// snapshot; a start that ran in place (no key) is refused, as `@ferrobase/client/testing` refuses a seed with no key.
+    ///
+    /// # Errors
+    ///
+    /// The start restored no snapshot.
+    pub(crate) fn of_start(on: &SeedOnStart, started: Started) -> anyhow::Result<SeedReady> {
+        let Some(key) = started.key else {
+            bail!("the seed of the test server ran in place: its data directory was not empty, so no snapshot was restored");
+        };
+        Ok(SeedReady { env: on.env.clone(), start_ms: on.start_ms, utc_offset_minutes: on.utc_offset_minutes, key })
+    }
+
+    /// `{"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes, "env": name, "key": key}`.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "day": ferrobase_data::seed::day_text(self.start_ms),
+            "startMs": self.start_ms,
+            "utcOffsetMinutes": self.utc_offset_minutes,
+            "env": self.env.as_str(),
+            "key": self.key,
+        })
+    }
 }
 
 /// The seed of a start as its flag and its settings give it: `flag` is the name after `--env` (or none), `default` the
@@ -68,7 +130,7 @@ pub(crate) fn on_start_of(
     let limit = crate::seed_settings::seed_limit_of(None, layers, registry)?;
     let start_ms = crate::seed_settings::seed_start_of(layers, registry)?.start_ms(now_ms());
     let utc_offset_minutes = crate::seed_settings::seed_utc_offset_of(layers, registry)?;
-    Ok(SeedOnStart { env, cache: app.join(".ferrobase").join("cache"), start_ms, utc_offset_minutes, limit })
+    Ok(SeedOnStart { env, cache: app.join(".ferrobase").join("cache"), start_ms, utc_offset_minutes, limit, binary: BinaryId::default() })
 }
 
 /// The system time in ms.
@@ -80,7 +142,7 @@ fn now_ms() -> i64 {
 const KEEP: usize = 5;
 
 /// The format text in the key.
-const KEY_FORMAT: &str = "ferrobase-seed/1";
+const KEY_FORMAT: &str = "ferrobase-seed/3";
 
 /// A future that a make gives. It borrows the inputs of the start, so it is not `'static`.
 pub(crate) type MakeFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
@@ -171,13 +233,16 @@ fn hash_file(path: &Path) -> anyhow::Result<String> {
     Ok(data_encoding::HEXLOWER.encode(&hasher.finalize()))
 }
 
-/// The hex SHA-256 of the running executable, computed one time by a start (ruling 41).
+/// The hex SHA-256 of the running executable (ruling 41). A start calls it through [`BinaryId`], which computes it one
+/// time for the start and its resets. Each call logs `binary_id_computed` (`info`), which the tests count.
 ///
 /// # Errors
 ///
 /// The executable cannot be found or read.
-pub(crate) fn binary_id() -> anyhow::Result<String> {
-    hash_file(&std::env::current_exe().context("cannot find the running executable")?)
+fn binary_id() -> anyhow::Result<String> {
+    let id = hash_file(&std::env::current_exe().context("cannot find the running executable")?)?;
+    tracing::info!(event = "binary_id_computed", "binary_id_computed: the hash of the running executable for the snapshot key");
+    Ok(id)
 }
 
 /// The package, the path and the SHA-256 of each file of each `seed-assets` directory, sorted.
@@ -230,6 +295,8 @@ struct KeyText<'a> {
     packages: Vec<(&'a str, &'static str, &'a str)>,
     bundle: String,
     assets: Vec<(String, String, String)>,
+    /// The hex SHA-256 of the canonical JSON of the package settings that the seed run gets (plan test-e2e, ruling 9).
+    settings: String,
 }
 
 /// The kind of a package as the key names it.
@@ -241,8 +308,10 @@ fn kind_name(kind: ferrobase_packages::manifest::PackageKind) -> &'static str {
 }
 
 /// The key of a snapshot: the hex SHA-256 of the JSON text of everything that a seed run reads from the app (ruling 14,
-/// with the executable of ruling 41). Of the settings, it holds only the start of the clock (`seed.clock`) and
-/// `seed.utcOffsetMinutes`. Other settings, secrets and the environment of the process are not in it.
+/// with the executable of ruling 41), of the start of the clock (`seed.clock`), of `seed.utcOffsetMinutes`, and of the
+/// package settings that the run gets (plan test-e2e, ruling 9). The secrets of the packages, the auth settings, other
+/// settings and the env values are not in it: a seed that reads a changed secret or auth setting reuses an old snapshot.
+/// No value derived from a secret is in a cache path.
 ///
 /// # Errors
 ///
@@ -284,6 +353,8 @@ pub(crate) fn snapshot_key(
             .collect(),
         bundle: data_encoding::HEXLOWER.encode(&bundle.finalize()),
         assets: seed_assets(&inputs.app)?,
+        settings: data_encoding::HEXLOWER
+            .encode(&Sha256::digest(inputs.package_config.canonical_json().context("cannot write the package settings of the key")?)),
     };
     let json = serde_json::to_vec(&text).context("cannot write the key text")?;
     Ok(data_encoding::HEXLOWER.encode(&Sha256::digest(json)))
@@ -581,8 +652,8 @@ pub(crate) fn refuse_key_from_env(env: &EnvValues) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The start path (rulings 16, 17, 21): an empty database gets the snapshot of the environment and gives `None`; a
-/// database with data gives `Some(env)`, and the caller runs an in-place run on its first backend.
+/// The start path (rulings 16, 17, 21): an empty database gets the snapshot of the environment (`key` is the key of the
+/// snapshot); a database with data gives `in_place`, and the caller runs an in-place run on its first backend.
 ///
 /// # Errors
 ///
@@ -594,16 +665,19 @@ pub(crate) async fn seed_at_start(
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
-) -> anyhow::Result<Option<SeedEnv>> {
-    let started = start_seed(inputs, data, on, auth, server_code, counts, &Seams::default()).await?;
+    timer: &Arc<dyn HookTimer>,
+) -> anyhow::Result<Started> {
+    let started = start_seed(inputs, data, on, auth, server_code, counts, timer, &Seams::default()).await?;
     if let Some(key) = &started.key {
         tracing::info!(event = "seed_snapshot_restored", key = %key, made = started.made, "seed_snapshot_restored: {key}");
     }
-    Ok(started.in_place)
+    Ok(started)
 }
 
 /// [`seed_at_start`] with its result and its seams, for the hidden command of the tests. `server_code` is the operator's
-/// setting of the server code, and `counts` the engine counts of the start: the seed pool of the make takes both.
+/// setting of the server code, `counts` the engine counts of the start and `timer` the timer of its hook limits: the seed
+/// pool of the make takes all three.
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the start; a struct would only rename them")]
 pub(crate) async fn start_seed(
     inputs: &BackendInputs,
     data: &Path,
@@ -611,6 +685,7 @@ pub(crate) async fn start_seed(
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
+    timer: &Arc<dyn HookTimer>,
     seams: &Seams,
 ) -> anyhow::Result<Started> {
     let owned = data.to_path_buf();
@@ -619,11 +694,11 @@ pub(crate) async fn start_seed(
         return Ok(Started { key: None, made: false, in_place: Some(on.env.clone()) });
     }
     refuse_key_from_env(auth.env())?;
-    let binary = ferrobase_log::spawn_blocking(binary_id).await.context("the hash of the executable did not end")??;
+    let binary = on.binary.get().await?;
     let key = snapshot_key(inputs, &on.env, on.start_ms, on.utc_offset_minutes, &binary)?;
     let cache = SeedCache::new(&on.cache);
     // The lock stays until the copy ends: a prune of another start cannot remove the snapshot before.
-    let held = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, counts, path, seams))).await?;
+    let held = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, counts, timer, path, seams))).await?;
     let (snapshot, made) = (held.path.clone(), held.made);
     #[cfg(feature = "test-support")]
     if seams.hold_restore {
@@ -649,12 +724,14 @@ pub(crate) async fn hold_line(event: &'static str) -> anyhow::Result<()> {
 }
 
 /// The fresh run and the copy of its result to `path` (ruling 15).
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the make; a struct would only rename them")]
 async fn make_snapshot(
     inputs: &BackendInputs,
     on: &SeedOnStart,
     auth: &AuthInputs,
     server_code: &ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
+    timer: &Arc<dyn HookTimer>,
     path: PathBuf,
     seams: &Seams,
 ) -> anyhow::Result<()> {
@@ -677,6 +754,7 @@ async fn make_snapshot(
         files: defaults.files,
         mail: defaults.mail,
         push: defaults.push,
+        timer: timer.clone(),
     }));
     let done = run_seeds(SeedRun {
         inputs,
@@ -684,7 +762,7 @@ async fn make_snapshot(
         env: on.env.clone(),
         start_ms: on.start_ms,
         utc_offset_minutes: on.utc_offset_minutes,
-        limit: on.limit,
+        limit: crate::seed_run::SeedLimit::timer(on.limit),
         server_code: server_code.clone(),
         counts: counts.clone(),
     })
@@ -781,15 +859,18 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     // the lock, made again first (this command holds the lock of the directory).
     crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&data, &app))?;
     let operator = crate::operation::record::operator_rows(&data)?;
-    let loaded = App::load_in(&app, &data, &auth_settings.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth_settings);
+    let loaded = App::load_in(&app, &data, &roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
-    let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator, Some(&data)).await?;
+    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&data)).await?;
     let auth = crate::seed_run::auth_inputs_of(&data, auth_settings, env_values, secret_keys)?;
     let on = on_start_of(env.as_deref(), &app, &layers, &registry, "test")?;
     // The hidden command of the tests is one start of its own.
     let counts = ferrobase_js::EngineCounts::new();
-    let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &counts, &Seams { hold_make, hold_restore }).await?;
+    let timer = crate::hook_timer(&settings);
+    let seams = Seams { hold_make, hold_restore };
+    let started = start_seed(&inputs, &data, &on, &auth, &settings.server_code, &counts, &timer, &seams).await?;
     Ok(serde_json::json!({ "key": started.key, "made": started.made, "inPlace": started.in_place.is_some() }).to_string())
 }
 
@@ -798,6 +879,8 @@ mod tests {
     use std::sync::Arc;
 
     use ferrobase_packages::rust_package::RustPackages;
+
+    use crate::core_package::ManagerRoles;
 
     /// The operator rows of these tests: they load an app with no data directory, so there are none.
     const NO_DATA: &[ferrobase_data::PackageRow] = &[];
@@ -835,7 +918,7 @@ mod tests {
 
     /// As [`key_of`], with the offset `offset` of `seed.utcOffsetMinutes`.
     async fn key_at(dir: &Path, env: &str, start: i64, offset: i16, binary: &str) -> String {
-        let inputs = BackendInputs::load(dir, &[], RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
+        let inputs = BackendInputs::load(dir, &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
         snapshot_key(&inputs, &SeedEnv::parse(env).unwrap(), start, offset, binary).unwrap()
     }
 
@@ -907,6 +990,33 @@ mod tests {
 
         std::fs::write(base_app.path().join("packages/demo/README.md"), "A text that no seed reads.\n").unwrap();
         assert_eq!(key_of(base_app.path(), "test", 1000, "binary-a").await, base, "a file that no seed reads is not in the key");
+    }
+
+    /// The seed of the ready line always has a key (`@ferrobase/client/testing` refuses a seed with none): a start that
+    /// restored a snapshot gives it; a start that ran in place is refused.
+    #[test]
+    fn the_seed_of_the_ready_line_always_has_a_key() {
+        let on = SeedOnStart {
+            env: SeedEnv::parse("test").unwrap(),
+            cache: PathBuf::from("/nowhere"),
+            start_ms: 1_773_576_000_000,
+            utc_offset_minutes: -300,
+            limit: Duration::from_secs(1),
+            binary: BinaryId::default(),
+        };
+        let restored = Started { key: Some("k".repeat(64)), made: true, in_place: None };
+        let ready = SeedReady::of_start(&on, restored).unwrap();
+        let want = serde_json::json!({
+            "day": "2026-03-15",
+            "startMs": 1_773_576_000_000_i64,
+            "utcOffsetMinutes": -300,
+            "env": "test",
+            "key": "k".repeat(64),
+        });
+        assert_eq!(ready.to_json(), want);
+        let in_place = Started { key: None, made: false, in_place: Some(on.env.clone()) };
+        let error = SeedReady::of_start(&on, in_place).map(|ready| ready.to_json()).map_err(|error| error.to_string());
+        assert!(error.as_ref().is_err_and(|text| text.contains("ran in place")), "{error:?}");
     }
 
     /// N2b: the day of `seed.clock` is in the key: two days give two keys, one day the same key at each start.
@@ -1022,14 +1132,16 @@ mod tests {
         let cycle = app();
         let assets = cycle.path().join("packages/demo/seed-assets");
         std::os::unix::fs::symlink(&assets, assets.join("again")).unwrap();
-        let inputs = BackendInputs::load(cycle.path(), &[], RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
+        let inputs =
+            BackendInputs::load(cycle.path(), &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
         assert!(snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, 0, "b").is_ok(), "a cycle is no error");
 
         let out = app();
         let outside = ferrobase_testlog::private_tempdir();
         std::fs::write(outside.path().join("secret.txt"), b"x").unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), out.path().join("packages/demo/seed-assets/leak.txt")).unwrap();
-        let inputs = BackendInputs::load(out.path(), &[], RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
+        let inputs =
+            BackendInputs::load(out.path(), &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
         let error = snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, 0, "b").unwrap_err();
         assert!(error.to_string().contains("leak.txt"), "{error:#}");
     }
@@ -1106,7 +1218,7 @@ mod tests {
     async fn inputs_with(dir: &Path, rust: Vec<Arc<dyn ferrobase_packages::rust_package::RustPackage>>) -> BackendInputs {
         let names: Vec<&str> = rust.iter().map(|package| package.decl().name).collect();
         std::fs::write(dir.join("package.json"), serde_json::json!({"ferrobase": {"packages": names}}).to_string()).unwrap();
-        BackendInputs::load(dir, &[], RustPackages::new(rust).unwrap(), Arc::default(), NO_DATA, None).await.unwrap()
+        BackendInputs::load(dir, &ManagerRoles::NONE, RustPackages::new(rust).unwrap(), Arc::default(), NO_DATA, None).await.unwrap()
     }
 
     /// U3: the key covers a Rust package and its version, and an installed Rust package whose decl says `has_seed` is a seed.

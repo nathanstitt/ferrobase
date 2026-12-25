@@ -112,6 +112,78 @@ async fn backend_state(h: &mut Harness) -> BackendState {
     }
 }
 
+/// The package `notes` of the fixture with server code (any package may start sessions: no capability).
+const SESSIONS_MANIFEST: &str = "export default { name: 'notes', version: '1.0.0', description: 'Test package notes', peerVersions: { ferrobase: '*' }, server: 'server/index.ts' }\n";
+
+/// The routes of the sessions test of `dev`: `/issue` makes an email-proof code; `/start` redeems it and starts a
+/// session of `user` (a throw answers its code).
+const SESSIONS_SERVER: &str = "import { codes, routes } from 'ferrobase:server'
+routes.post('/issue', async (request) => {
+    const { email } = await request.json()
+    const mail = { subject: 'Your code', text: 'Code: {code}' }
+    return Response.json(await codes.issue({ purpose: 'signin', subject: email, ttl: 600000, digits: 10, proof: 'email', mail }))
+}, { public: true })
+routes.post('/start', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    await codes.redeem({ id, code, purpose: 'signin' })
+    return Response.json(await ctx.auth.sessions.start(user, { reason: 'r' }))
+}, { public: true })
+";
+
+/// A POST of `body` to `path` with the `Origin` of the listener; the status, the `Set-Cookie` values and the JSON body.
+async fn post_with_origin(h: &Harness, path: &str, body: &Value) -> (u16, Vec<String>, Value) {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("origin", format!("http://127.0.0.1:{}", h.port))
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = h.request(request).await;
+    let status = response.status().as_u16();
+    let cookies = response.headers().get_all("set-cookie").iter().map(|value| value.to_str().unwrap().to_string()).collect();
+    let text = dev::body(response).await;
+    (status, cookies, serde_json::from_str(&text).unwrap_or_else(|error| panic!("{text:?}: {error}")))
+}
+
+/// Checklist 7 in `dev`: a browser start of a route with the `Origin` of the listener (`http://127.0.0.1:<port>`) starts
+/// the session, and the refresh token is only in the cookie that Rust sets.
+#[tokio::test]
+async fn a_dev_browser_start_with_the_app_origin_starts() {
+    let added: Vec<(&str, &str)> = ADDED
+        .iter()
+        .copied()
+        .chain([("packages/notes/manifest.ts", SESSIONS_MANIFEST), ("packages/notes/server/index.ts", SESSIONS_SERVER)])
+        .collect();
+    let h = Harness::start(&fixture(), &added, |options| {
+        for (key, value) in [("auth.roles", "admin,member,guest"), ("auth.managerRoles", "admin"), ("auth.firstRole", "admin")] {
+            options.settings.auth.set.push((key.to_string(), value.to_string()));
+        }
+    })
+    .await;
+    let (data, id) = (h.data.clone(), ferrobase_data::test_id("gina"));
+    let made = ferrobase_log::spawn_blocking(move || {
+        let args = ["create-user", "--id", &id, "--email", "gina@example.test", "--role", "guest", "--password-stdin"];
+        common::auth_json(&data, &args, "a long password of a test user\n")
+    })
+    .await
+    .unwrap();
+    assert_eq!(made["ok"], true, "{made}");
+    let (status, _, issued) = post_with_origin(&h, "/api/notes/issue", &json!({ "email": "gina@example.test" })).await;
+    assert_eq!(status, 200, "{issued}");
+    h.hooks.mails_settled().await;
+    let captured = std::fs::read_to_string(h.data.join("captured-mail.jsonl")).expect("the capture file");
+    let last: Value = serde_json::from_str(captured.lines().last().expect("a mail")).unwrap();
+    let code: String = last["text"].as_str().unwrap().chars().filter(char::is_ascii_digit).collect();
+    let body = json!({ "id": issued["id"], "code": code, "user": ferrobase_data::test_id("gina") });
+    let (status, cookies, answer) = post_with_origin(&h, "/api/notes/start", &body).await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer.get("refreshToken").is_none(), "{answer}");
+    let refresh: Vec<&String> = cookies.iter().filter(|cookie| cookie.starts_with("__Host-fb_refresh=fb_rt_")).collect();
+    assert_eq!(refresh.len(), 1, "{cookies:?}");
+    h.stop().await;
+}
+
 /// H11: the route router of the session reads the backend that runs now: a change of `server/index.ts` changes the
 /// answer of a route when the backend has restarted, and no route is lost or kept from the old backend.
 #[tokio::test]
@@ -1596,6 +1668,54 @@ async fn a_new_package_route_reloads_and_the_entry_has_it() {
     h.stop().await;
 }
 
+/// Plan package-mounts: an edit of `ferrobase.packageRoutes` in the root `package.json` is the `config` class (a new
+/// engine), and its full build has the route keys at the new mount.
+#[tokio::test]
+async fn a_change_of_package_routes_is_a_new_engine() {
+    let mut h = start_with_client().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/shelf/index.tsx\""), "{entry}");
+    let mut socket = page_on_home(&mut h).await;
+    let package = h
+        .read("package.json")
+        .replace("\"type\": \"module\"", "\"type\": \"module\", \"ferrobase\": { \"packageRoutes\": { \"dir\": \"a/(app)\" } }");
+    h.send_one(h.write("package.json", &package));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    assert_eq!(socket.next().await["reason"], "config, routes or public");
+    socket.close().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/a/(app)/shelf/index.tsx\"") && !entry.contains("\"/app/shelf/index.tsx\""), "{entry}");
+    // The new engine has the number 2: its patches are under its own path.
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_MOUNTS_TWO:")));
+    assert_eq!(next_action(&mut h).await, Action::Refresh);
+    let frame = socket.next().await;
+    assert!(frame["js"]["url"].as_str().is_some_and(|url| url.starts_with("/__ferrobase/dev/payload/2/")), "{frame}");
+    h.stop().await;
+}
+
+/// Spec 14.4.7: a change of the `exports` or of the `name` of a package's `package.json` is a full build (the files of
+/// the imports by npm name can change); a change of another field is not.
+#[tokio::test]
+async fn a_change_of_exports_is_a_full_build() {
+    let mut added = client_added();
+    added.push(("packages/shelf/package.json", "{\"name\": \"@t/shelf\"}\n"));
+    let mut h = web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await);
+    h.send_one(h.write("packages/shelf/package.json", "{\"name\": \"@t/shelf\", \"version\": \"1.0.0\"}\n"));
+    assert_ne!(next_action(&mut h).await, Action::Reload, "a field that is not in the map");
+    h.send_one(h.write(
+        "packages/shelf/package.json",
+        "{\"name\": \"@t/shelf\", \"version\": \"1.0.0\", \"exports\": {\"./ui/*\": \"./ui/*.tsx\"}}\n",
+    ));
+    assert_eq!(next_action(&mut h).await, Action::Reload, "a new exports key");
+    h.send_one(h.write(
+        "packages/shelf/package.json",
+        "{\"name\": \"@t/shelf-two\", \"version\": \"1.0.0\", \"exports\": {\"./ui/*\": \"./ui/*.tsx\"}}\n",
+    ));
+    assert_eq!(next_action(&mut h).await, Action::Reload, "a new name");
+    h.stop().await;
+}
+
 /// Q5 (B5): a manifest change that adds `client.nav` is one batch: the backend procedure reads the manifest before the
 /// web task, so the full build of the same batch has the label in `ferrobase:packages`.
 #[tokio::test]
@@ -1607,6 +1727,29 @@ async fn a_changed_nav_reaches_the_packages_module_in_one_batch() {
     assert_eq!(next_action(&mut h).await, Action::Reload);
     let after = packages_text(&mut h).await;
     assert!(after.contains("MARKER_NAV_LABEL"), "{after}");
+    h.stop().await;
+}
+
+/// A shell page that reads `build` of `ferrobase:packages` as well as the packages.
+const BUILD_PAGE: &str = "import { build, packages } from 'ferrobase:packages'\nexport default function Packages() {\n    return [build.app.commit, packages.map((p) => [p.name, p.settings.map((s) => s.load()), p.help.map((h) => h.load())])]\n}\n";
+
+/// Plan G85, ruling 13: a load of the app that reads a new commit (here a new HEAD, and the same manifest written again
+/// to start the load) is a Routes batch, and the new identity reaches `ferrobase:packages`.
+#[tokio::test]
+async fn a_new_commit_at_a_load_reaches_the_packages_module() {
+    const OLD: &str = "1111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+    let old_ref = format!("{OLD}\n");
+    let mut added = client_added();
+    added.extend([("app/packages.tsx", BUILD_PAGE), (".git/HEAD", "ref: refs/heads/main\n"), (".git/refs/heads/main", old_ref.as_str())]);
+    let mut h = web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await);
+    let before = packages_text(&mut h).await;
+    assert!(before.contains(OLD) && !before.contains(NEW), "{before}");
+    std::fs::write(h.path(".git/refs/heads/main"), format!("{NEW}\n")).unwrap();
+    h.send_one(h.write("packages/shelf/manifest.ts", NOTES_MANIFEST));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let after = packages_text(&mut h).await;
+    assert!(after.contains(NEW) && !after.contains(OLD), "{after}");
     h.stop().await;
 }
 
@@ -1940,14 +2083,38 @@ async fn a_linked_companion_is_picked_up() {
     h.stop().await;
 }
 
-/// Task 8, fix round 1, item 9: `dev` has none of the test control routes. `/_test/session` mints a session for any email,
-/// so it must not be there; the answer is the one of `serve` for a route that does not exist (405 and `Allow: GET, HEAD`).
+/// Task 8, fix round 1, item 9, and item C of the Task 5 review of plan test-e2e: `dev` has none of the control routes of
+/// test-server (product build: `control_paths` and `RESET_PATH`; `/_test/session` mints a session for any email). For each
+/// of them, a `GET` and a `POST` with the headers of a control call get the status of a path that does not exist, never 401
+/// or 403, and no answer has the error code `forbidden` of the control guard. The baseline is an unknown path below
+/// `/_test/`, and it must get the status of an unknown path outside `/_test/` too, so a router that caught all of `/_test/`
+/// could not set the baseline. The routes of the feature `test-support` (`/_test/convert*`, `/_test/log/*`, `/_test/live`)
+/// are not control routes and are left out.
 #[tokio::test]
 async fn dev_has_no_test_session_route() {
     let h = start().await;
-    let head = format!("POST /_test/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 0", h.port);
-    let (status, headers) = h.raw(&head).await;
-    assert!(matches!(status, 404 | 405), "{status} {headers:?}");
+    let head = |method: &str, path: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
+             x-ferrobase-control: fbc_probe\r\nContent-Length: 0",
+            h.port
+        )
+    };
+    let unknown = "/_test/no-such-route-7f3a";
+    let outside = "/no-such-route-7f3a";
+    for method in ["GET", "POST"] {
+        let (wanted, unknown_text) = h.raw_text(&head(method, unknown)).await;
+        assert!(!matches!(wanted, 401 | 403), "{method} {unknown}: {unknown_text}");
+        let (plain, outside_text) = h.raw_text(&head(method, outside)).await;
+        assert_eq!(wanted, plain, "{method}: {unknown} answers as {outside}: {unknown_text}\n{outside_text}");
+        let paths = ferrobase::test_server::control_paths().into_iter().chain([ferrobase::test_server::RESET_PATH]);
+        for path in paths {
+            let (status, text) = h.raw_text(&head(method, path)).await;
+            assert_eq!(status, wanted, "{method} {path}: {text}");
+            assert!(!matches!(status, 401 | 403), "{method} {path}: {text}");
+            assert!(!text.contains("forbidden"), "{method} {path}: {text}");
+        }
+    }
     h.stop().await;
 }
 

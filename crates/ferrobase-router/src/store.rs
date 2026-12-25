@@ -255,6 +255,16 @@ pub enum StoreError {
     /// The path of the store is a link or not a regular file.
     #[error("the control store {0} is not a regular file")]
     NotAFile(PathBuf),
+    /// A directory above the store file is a symbolic link.
+    #[error(
+        "the control store {path} is below the symbolic link {link}; the router refuses a symbolic link in the path of its store: give the path with no link"
+    )]
+    LinkAbove {
+        /// The store file.
+        path: PathBuf,
+        /// The first directory above the file that is a link.
+        link: PathBuf,
+    },
     /// A row holds a value that the store does not write.
     #[error("a row of the control store holds the unknown value {0}")]
     BadRow(String),
@@ -284,7 +294,8 @@ impl StoreError {
             StoreError::UnknownOperation => "unknown_operation",
             StoreError::UnknownVersion { .. } => "unknown_version",
             StoreError::Foreign => "foreign_store",
-            StoreError::NotAFile(_) => "not_a_file",
+            // A link above the file is the same refusal as a link at the file: no new code.
+            StoreError::NotAFile(_) | StoreError::LinkAbove { .. } => "not_a_file",
             StoreError::BadRow(_) => "bad_row",
             StoreError::Io(_) | StoreError::Sqlite(_) | StoreError::Closed | StoreError::Random => "store_failed",
         }
@@ -346,14 +357,20 @@ impl Store {
         Store::open_file(&root.path().join(STORE_FILE))
     }
 
-    /// Opens or makes the store file `path`. A new file is 0600; a link at `path` is refused. When the writer thread
-    /// ends by a panic, it writes one `error` line ([`WriterEnd`]); each later write gives [`StoreError::Closed`].
+    /// Opens or makes the store file `path`. A new file is 0600; a link at `path` or above it is refused. When the
+    /// writer thread ends by a panic, it writes one `error` line (`WriterEnd`); each later write gives
+    /// [`StoreError::Closed`].
     ///
     /// # Errors
     ///
-    /// The path is a link or not a regular file, the file is not a database, it has a schema version that this router
-    /// does not know or tables of another program, or the writer thread does not start.
+    /// The path is a link, is below a link or is not a regular file, the file is not a database, it has a schema
+    /// version that this router does not know or tables of another program, or the writer thread does not start.
     pub fn open_file(path: &Path) -> Result<Store, StoreError> {
+        // SQLite (`SQLITE_OPEN_NOFOLLOW`) refuses a link in any part of the path with only `CANTOPEN`; this names the
+        // link, and `make_file` makes no file through it.
+        if let Some(link) = crate::root::link_above(path)? {
+            return Err(StoreError::LinkAbove { path: path.to_owned(), link });
+        }
         make_file(path)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let mut writer = ferrobase_data::connection::open_with_flags(path, flags)?;

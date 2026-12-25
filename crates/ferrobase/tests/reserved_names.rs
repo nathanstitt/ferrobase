@@ -166,6 +166,16 @@ fn each_core_path_word_that_a_package_can_take_is_a_reserved_mount() {
     }
 }
 
+/// Ruling 4 of plan package-mounts: the build crate's copy of the first segments of the core paths, which a `dir` or a
+/// `publicDir` of `ferrobase.packageRoutes` cannot start with, is the list of the first segments of `CORE_PATH_PREFIXES`.
+#[test]
+fn the_core_first_segments_agree() {
+    let core: std::collections::BTreeSet<&str> =
+        CORE_PATH_PREFIXES.iter().map(|prefix| prefix.trim_start_matches('/').split('/').next().unwrap_or_default()).collect();
+    let copy: std::collections::BTreeSet<&str> = ferrobase_build::CORE_PATH_FIRST_SEGMENTS.iter().copied().collect();
+    assert_eq!(copy, core);
+}
+
 /// R5 (plan core-groups): the table `group_members` would belong to a package `group`, and `user_groups` to a package
 /// `user`, so a package of either name could drop or collide with a core table. `groups` is reserved for the
 /// collection name that a package would take. The twin: a name that no core table uses passes.

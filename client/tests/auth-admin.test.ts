@@ -3,6 +3,8 @@
 // so the step-up routes pass), and `forbidden` for a member. Each wait is on an event.
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { adminHelpers } from '../src/auth/admin.ts'
+import { answerOf, type RouteRequest } from '../src/auth/http.ts'
 import { type Auth, createAuth } from '../src/auth/index.ts'
 import { FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, startAuthServer } from './auth-server.ts'
@@ -93,13 +95,73 @@ describe('auth.admin', () => {
     it('remove: the user goes; a superuser lists it with deleted', async () => {
         const id = await target('dora')
         expect(await codeOf(member.admin.remove(id))).toBe('forbidden')
-        await root.admin.remove(id)
+        const heir = await target('hal')
+        expect(await root.admin.remove(id, { transferTo: heir, dryRun: true })).toEqual({ reassigned: {}, packages: {}, dryRun: true })
+        expect((await root.admin.users({ limit: 100 })).users.map((user) => user.id)).toContain(id)
+        expect(await root.admin.remove(id, { transferTo: heir, options: { note: 'left' } })).toEqual({ reassigned: {}, packages: {}, dryRun: false })
         const page = await root.admin.users({ limit: 100 })
         expect(page.users.map((user) => user.id)).not.toContain(id)
         const deleted = await root.admin.users({ limit: 100, deleted: true })
         expect(deleted.users.every((user) => user.state === 'deleted')).toBe(true)
         expect(deleted.users.find((user) => user.id === id)?.state).toBe('deleted')
         expect(deleted.users.map((user) => user.id)).not.toContain(memberId)
+    })
+
+    it('remove: a bad target is refused, and the error detail reaches the caller', async () => {
+        const id = await target('ike')
+        expect(await codeOf(root.admin.remove(id, { transferTo: id }))).toBe('transfer_target_invalid')
+        // An options value over 4096 bytes is refused before the delete.
+        expect(await codeOf(root.admin.remove(id, { options: { a: 'x'.repeat(5000) } }))).toBe('invalid_request')
+        expect((await root.admin.users({ limit: 100 })).users.map((user) => user.id)).toContain(id)
+    })
+
+    it('deleteAccount: a dry run, then the account goes and the auth object is signed out', async () => {
+        await target('sam')
+        const sam = await signedIn('sam')
+        expect(await sam.deleteAccount({ dryRun: true })).toEqual({ reassigned: {}, packages: {}, dryRun: true })
+        expect(sam.state).toBe('signedIn')
+        expect(await sam.deleteAccount({ options: { why: 'moving on' } })).toEqual({ reassigned: {}, packages: {}, dryRun: false })
+        expect(sam.state).toBe('signedOut')
+        expect(await codeOf(signedIn('sam'))).toBe('invalid_credentials')
+    })
+})
+
+describe('auth.admin.remove requests (plan offboard, D4)', () => {
+    const answer = { reassigned: {}, packages: {}, dryRun: false }
+
+    /** The helpers over a fake bearer call that keeps each request. */
+    function recorded(): { helpers: ReturnType<typeof adminHelpers>; requests: RouteRequest[] } {
+        const requests: RouteRequest[] = []
+        const helpers = adminHelpers(async (request) => {
+            requests.push(request)
+            return answer
+        })
+        return { helpers, requests }
+    }
+
+    it('remove sends transferTo as a query', async () => {
+        const { helpers, requests } = recorded()
+        await helpers.remove('u 1', { transferTo: 'u2', dryRun: true, options: { keep: true } })
+        expect(requests).toEqual([{ method: 'DELETE', path: '/admin/users/u%201?transferTo=u2&dryRun=true', body: { options: { keep: true } } }])
+    })
+
+    it('remove without options sends no query', async () => {
+        const { helpers, requests } = recorded()
+        expect(await helpers.remove('u1')).toEqual(answer)
+        expect(requests).toEqual([{ method: 'DELETE', path: '/admin/users/u1', body: undefined }])
+    })
+
+    it('the error detail reaches the caller', async () => {
+        const detail = { package: 'mail', reason: 'mail_target_guest', message: 'the heir is a guest' }
+        const body = JSON.stringify({ error: { code: 'offboard_refused', message: 'refused', detail } })
+        const error = await answerOf(new Response(body, { status: 409 })).catch((caught: unknown) => caught)
+        expect(error).toBeInstanceOf(FerrobaseError)
+        expect((error as FerrobaseError).code).toBe('offboard_refused')
+        expect((error as FerrobaseError).detail).toEqual(detail)
+        const plain = await answerOf(new Response(JSON.stringify({ error: { code: 'conflict', message: 'no' } }), { status: 409 })).catch(
+            (caught: unknown) => caught
+        )
+        expect((plain as FerrobaseError).detail).toBeUndefined()
     })
 
     it('passwordResetLink: a reset token', async () => {

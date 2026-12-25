@@ -35,7 +35,7 @@ use super::steps::{
 use crate::{
     backend::{self, Services},
     grants_command::{GrantChange, change as grants_change},
-    live::{CommitCell, Generation, Live},
+    live::{Generation, Live},
     mail_service::MailService,
     push_service::PushService,
     rust_runtime::DeclaredPath,
@@ -64,9 +64,10 @@ pub(crate) struct OperationsParts {
     pub(crate) push: Weak<PushService>,
     pub(crate) convert: Weak<ferrobase_convert::service::Convert>,
     pub(crate) jobs: Weak<Jobs>,
+    /// The after runner: the drain of an old pool waits for its runs on that pool.
+    pub(crate) after: Weak<Jobs>,
     pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) rust: Weak<RustRunning>,
-    pub(crate) commit: Arc<CommitCell>,
     /// The delivery of a server publish to the hub (it holds the hub weakly): step 4 gives it to the pool of the new set.
     pub(crate) channels: Arc<dyn ferrobase_js::channels::AppChannels>,
     /// The settings of the start: the layers, the registry before the keys of the packages, auth, server code, files.
@@ -111,6 +112,7 @@ struct Context {
     push: Arc<PushService>,
     convert: Arc<ferrobase_convert::service::Convert>,
     jobs: Arc<Jobs>,
+    after: Arc<Jobs>,
     cron: Option<Arc<Cron>>,
     rust: Arc<RustRunning>,
     channels: Arc<dyn ferrobase_js::channels::AppChannels>,
@@ -638,6 +640,7 @@ impl Operations {
             push: parts.push.upgrade()?,
             convert: parts.convert.upgrade()?,
             jobs: parts.jobs.upgrade()?,
+            after: parts.after.upgrade()?,
             cron: match &parts.cron {
                 Some(cron) => Some(cron.upgrade()?),
                 None => None,
@@ -806,9 +809,15 @@ impl Operations {
         let mut dir = self.dir();
         let (app_dir, data) = (self.parts.app_dir.clone(), self.parts.data.clone());
         let operator = context.live.current().operator.clone();
-        let app = crate::app::App::load_in(&app_dir, &data, &dir.auth.manager_roles, self.parts.rust_packages.clone(), &operator)
-            .await
-            .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
+        let app = crate::app::App::load_in(
+            &app_dir,
+            &data,
+            &crate::core_package::ManagerRoles::of(&dir.auth),
+            self.parts.rust_packages.clone(),
+            &operator,
+        )
+        .await
+        .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
         crate::rust_runtime::check_paths(&app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
         let settings = crate::package_settings::resolve_package_settings(&app, &dir.layers, &mut dir.registry)
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
@@ -1133,6 +1142,9 @@ impl Operations {
                 channels: context.channels.clone(),
                 convert: context.convert.clone(),
             };
+            // The commits store the `after` runs of the served pool until the swap (ruling 4 of g88): the new pool
+            // publishes its hooks only in the swap.
+            pool.defer_after_hooks();
             backend::attach_services(&pool, &services, app);
             // `secret set` and `secrets.get` of the new set know its secret keys (ruling 41).
             context.auth.add_secret_keys(&planned.secret_keys);
@@ -1179,6 +1191,8 @@ impl Operations {
                 Ok(())
             }
         };
+        // R19: after the commit, only the JS packages of the new set keep their package sessions.
+        let installed = planned.new_app.js_package_names();
         let Planned { new_app, new_rows, operator, package_config, data_change, .. } = planned;
         let set = NewSet {
             app: new_app,
@@ -1215,7 +1229,7 @@ impl Operations {
         // current: it must not close it (I1 of the final review).
         let keeps_clients = next_generation.schema_version == old.schema_version && next_generation.client_build_id == old.client_build_id;
         let swap = {
-            let (commit, site, live, hub) = (self.parts.commit.clone(), context.site.clone(), context.live.clone(), context.hub.clone());
+            let (site, live, hub) = (context.site.clone(), context.live.clone(), context.hub.clone());
             let (new_pool, new_site, version, client_build) =
                 (pool.clone(), loaded.site.clone(), next_generation.schema_version.clone(), next_generation.client_build_id.clone());
             let (id, releases, swapped) = (id.to_string(), releases.clone(), swapped.clone());
@@ -1224,8 +1238,10 @@ impl Operations {
                 if fault::is(OpFault::SwapPanicEarly) {
                     std::panic::panic_any("the swap panicked before its first replacement (test fault)");
                 }
-                // Pointer replacements only (ruling 17): no lock that a writer command can wait for.
-                commit.set(&new_pool);
+                // Pointer replacements only (ruling 17): no lock that a writer command can wait for. The publish of the
+                // `after` hooks of the new pool sends a writer command and does not wait for it: the writer reads the new
+                // set before the next write that it takes after the hold.
+                new_pool.publish_after_hooks();
                 site.replace(new_site);
                 live.replace(next_generation);
                 swapped.store(true, Ordering::SeqCst);
@@ -1286,10 +1302,11 @@ impl Operations {
                 }
                 if !swap_ran {
                     // The commit stands and the old generation still serves (M1 of the final review): its pool must not
-                    // drain. The new pool goes, the pool of the `after` hooks is the served one again, and the site owns
-                    // the build output (it serves from it when its replacement ran). Only a restart serves the new set.
+                    // drain. The new pool goes, the `after` hooks of the served pool are those of the commits again, and the
+                    // site owns the build output (it serves from it when its replacement ran). Only a restart serves the
+                    // new set.
                     tracing::error!(operation = %id, error = %error, "operation_swap_failed: the change is in the database and the old generation serves; restart serve");
-                    self.parts.commit.set(&old.pool);
+                    old.pool.publish_after_hooks();
                     self.after_failure(context, &pool, &stopped).await;
                     loaded.site.own_dir(ops_dir.to_path_buf());
                     let message = format!(
@@ -1299,6 +1316,22 @@ impl Operations {
                 }
                 // The change is in the database and the swap ran: the operation is done with errors (ruling 28).
                 Some(step_error("writer", "migrate", &error.to_string()))
+            }
+        };
+        // R19: the commit stands, so the JS packages of the new set become the set of the auth service, and an
+        // uninstalled package ends its live sessions. The hold has no `Auth`, so this comes as soon as the hold ends; a
+        // start of the old pool between the swap and here is ended by it, and one after it is refused in its write. A
+        // failure leaves the sessions for the sweep of the next start, and the operation is done with errors.
+        let committed = {
+            let auth = context.auth.clone();
+            match blocking(move || auth.set_installed_packages(&installed)).await {
+                Ok(Ok(_)) => committed,
+                Ok(Err(error)) | Err(error) => {
+                    tracing::error!(operation = %id, error = %error.message, "package_sessions_not_ended: the change is in force; the next start ends the sessions");
+                    let message =
+                        format!("the change is in force, and the sessions of its removed packages did not end: {}", error.message);
+                    committed.or_else(|| Some(step_error("sessions_not_ended", "swap", &message)))
+                }
             }
         };
         loaded.site.own_dir(ops_dir.to_path_buf());
@@ -1332,10 +1365,14 @@ impl Operations {
         let app = &planned.new_app;
         let server_entries = backend::server_entries_of(app);
         let client_packages = app.client_packages();
+        let package_imports = app.package_imports();
+        let build_identity = app.build_identity();
         let inputs = crate::ota::NativeBuildInputs {
             data: &self.parts.data,
             server_entries: &server_entries,
             client_packages: &client_packages,
+            package_imports: &package_imports,
+            build_identity: &build_identity,
             schema_version: &native.schema_version,
         };
         crate::ota::build_native_for(&app.dir, &native.build, &ops_dir.join("native"), inputs).await.map_err(|error| format!("{error:#}"))
@@ -1606,10 +1643,10 @@ impl Operations {
         // `cancel` ends it at the stop or at the limit.
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let quiet = {
-            let (settled, jobs) = (old_pool.settled(), context.jobs.ended_on(&old_pool));
+            let (after, jobs) = (context.after.ended_on(&old_pool), context.jobs.ended_on(&old_pool));
             let (pool, cancel) = (old_pool.clone(), cancel.clone());
             async move {
-                settled.await;
+                after.await;
                 jobs.await;
                 let rest = limit.saturating_sub(started.elapsed());
                 ferrobase_log::spawn_blocking(move || pool.wait_idle(rest, &cancel)).await.unwrap_or(false)

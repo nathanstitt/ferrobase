@@ -1,4 +1,4 @@
-//! The settings of server code of `serve` (spec section 13): 26 flags, one for each line of the table, the 8
+//! The settings of server code of `serve` (spec section 13): 29 flags, one for each line of the table, the 8
 //! flags of routes and of `fetch` (`RouteFlags`, which `dev` and `test-server` have too), and the defaults that follow
 //! the flags that a command line gives. Each flag is a key too (`serverCode.*`, `routes.*`, `fetch.*`).
 //!
@@ -22,6 +22,8 @@ use crate::{
 /// One MiB.
 const MIB: usize = 1024 * 1024;
 
+/// The default of `--call-memory-max-mb` (design section 7 of user-sql-read).
+pub const DEFAULT_CALL_MEMORY_MAX_MB: usize = 256;
 /// The largest `--write-runtimes`: each one is an OS thread with a heap of up to its memory.
 pub const MAX_WRITE_RUNTIMES: usize = 1024;
 /// The largest `--shared-threads`.
@@ -68,12 +70,15 @@ pub struct ServerCodeSettings {
     pub shared_call_memory_mb: usize,
     /// `--shared-thread-memory-mb`: the memory of the call runtimes of one shared thread, 2,048 (128 places).
     pub shared_thread_memory_mb: usize,
+    /// `--call-memory-max-mb`: the most memory that a package can give a route call or an `rpc.define` call (`routeMemoryMb`),
+    /// 256; at least `--shared-call-memory-mb`, at most the whole places of a thread (`floor(thread / call) * call`).
+    pub call_memory_max_mb: usize,
     /// `--shared-turn-limit-ms`: the JS of one call with no wait on a shared thread, 1 s.
     pub shared_turn_limit: Duration,
     /// `--shared-idle-runtimes`: the idle runtimes kept on one shared thread, 0.
     pub shared_idle_runtimes: usize,
     /// True when a flag, the env, the `.env` file or the configuration file gave `shared_idle_runtimes`. A given value
-    /// always wins over [`IDLE_RUNTIMES_WITH_LISTENERS`] (plan 3c-2, ruling 20).
+    /// always wins over `IDLE_RUNTIMES_WITH_LISTENERS` (plan 3c-2, ruling 20).
     pub shared_idle_runtimes_given: bool,
     /// `--server-sessions`: the write runtimes that server sessions hold at one time, half of the write runtimes, at
     /// least 1.
@@ -93,12 +98,18 @@ pub struct ServerCodeSettings {
     pub hook_wall_limit: Duration,
     /// `--guard-limit-ms`: the guards of one op, 100 ms.
     pub guard_limit: Duration,
-    /// `--call-limit-ms`: an `after` hook and a job step, 10 s.
+    /// `--call-limit-ms`: the CPU limit of a route call (not `stream`), a function, a function rule of a channel, an
+    /// `after` hook and a job step, 10 s.
     pub call_limit: Duration,
+    /// `--call-wall-limit-ms`: the wall backstop of the calls of `--call-limit-ms`, and the limit of a Rust function and
+    /// a Rust rule; three call limits when it is not given, never below the call limit (ruling 16 of g88).
+    pub call_wall_limit: Duration,
     /// `--transaction-limit-ms`: `db.transaction`, 1 s.
     pub transaction_limit: Duration,
     /// `--migration-step-limit-ms`: one call of the data step of a migration, `up` or `down`, 10 min.
     pub migration_step_limit: Duration,
+    /// `--read-hold-max-ms`: the longest hold (`holdMs`) of a read with SQL as a user (`db.read`), 10 min.
+    pub read_hold_max: Duration,
     /// `--hook-depth`: the deepest hook chain, 8.
     pub hook_depth: u8,
     /// `--runtime-queue-limit`: the write sessions that can wait, 1,000.
@@ -168,16 +179,23 @@ const fn size_key(key: &'static str) -> KeySpec {
     KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
 }
 
+/// The memory of the whole places of a thread of `thread` MiB in places of `call` MiB: `floor(thread / call) * call`.
+fn whole_places(thread: usize, call: usize) -> usize {
+    thread.checked_div(call).unwrap_or(0).saturating_mul(call)
+}
+
 impl ServerCodeSettings {
-    /// The 27 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
-    /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value. The five sizes of the pool are keys
-    /// of the shard.
+    /// The 30 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// (`routes.*`, `fetch.*`, named in `ROUTE_FLAGS`), each a deployment value. The five sizes of the pool and the
+    /// largest memory of a call are keys of the shard.
     pub const KEYS: &'static [KeySpec] = &[
         size_key("serverCode.writeRuntimes"),
         size_key("serverCode.sharedThreads"),
         size_key("serverCode.runtimeMemoryMb"),
         size_key("serverCode.sharedCallMemoryMb"),
         size_key("serverCode.sharedThreadMemoryMb"),
+        // A size of the shard too: an org cannot give its own routes more memory than the shard allows.
+        size_key("serverCode.callMemoryMaxMb"),
         code_key("serverCode.sharedTurnLimitMs"),
         code_key("serverCode.sharedIdleRuntimes"),
         code_key("serverCode.serverSessions"),
@@ -189,8 +207,10 @@ impl ServerCodeSettings {
         code_key("serverCode.hookWallLimitMs"),
         code_key("serverCode.guardLimitMs"),
         code_key("serverCode.callLimitMs"),
+        code_key("serverCode.callWallLimitMs"),
         code_key("serverCode.transactionLimitMs"),
         code_key("serverCode.migrationStepLimitMs"),
+        code_key("serverCode.readHoldMaxMs"),
         code_key("serverCode.hookDepth"),
         code_key("serverCode.runtimeQueueLimit"),
         code_key("serverCode.runtimeQueueWaitMs"),
@@ -213,7 +233,7 @@ impl ServerCodeSettings {
     ];
 
     /// The flag of each key, by key: for `serverCode.*` the kebab-case of the last part (`serverCode.jobRetryBaseMs` is
-    /// `--job-retry-base-ms`), for the others the line of [`ROUTE_FLAGS`].
+    /// `--job-retry-base-ms`), for the others the line of `ROUTE_FLAGS`.
     #[must_use]
     pub fn flag_names() -> BTreeMap<String, String> {
         Self::KEYS
@@ -228,6 +248,13 @@ impl ServerCodeSettings {
                 Some((spec.key.to_string(), format!("--{kebab}")))
             })
             .collect()
+    }
+
+    /// The memory of the whole places of a shared thread, in MiB: `floor(thread / call) * call`. A call takes whole
+    /// places, so no call can have more memory than this (ruling 16 of plan user-sql-read).
+    #[must_use]
+    pub fn whole_places_mb(&self) -> usize {
+        whole_places(self.shared_thread_memory_mb, self.shared_call_memory_mb)
     }
 
     /// The settings of the pool of `app`. Each pool of an app gets its settings here or from [`ServerCodeSettings::pool_of`],
@@ -255,6 +282,7 @@ impl ServerCodeSettings {
             runtime: RuntimeSettings { memory_bytes: self.runtime_memory_mb.saturating_mul(MIB), load_limit: self.runtime_load_limit },
             shared_call_memory_bytes: self.shared_call_memory_mb.saturating_mul(MIB),
             shared_thread_memory_bytes: self.shared_thread_memory_mb.saturating_mul(MIB),
+            call_memory_max_bytes: self.call_memory_max_mb.saturating_mul(MIB),
             turn_limit: self.shared_turn_limit,
             idle_runtimes: if listeners && !self.shared_idle_runtimes_given {
                 IDLE_RUNTIMES_WITH_LISTENERS
@@ -262,6 +290,7 @@ impl ServerCodeSettings {
                 self.shared_idle_runtimes
             },
             call_limit: self.call_limit,
+            call_wall_limit: Some(self.call_wall_limit),
             queue_limit: self.runtime_queue_limit,
             queue_wait: self.runtime_queue_wait,
             server_sessions: self.server_sessions,
@@ -307,6 +336,7 @@ impl ServerCodeSettings {
     pub fn routes(&self) -> RouteSettings {
         let bytes = |mb: usize| u64::try_from(mb.saturating_mul(MIB)).unwrap_or(u64::MAX);
         let mut routes = RouteSettings::standard(self.call_limit);
+        routes.limits.call_wall = self.call_wall_limit;
         routes.body_limit = bytes(self.route_body_limit_mb);
         routes.stream_limit = bytes(self.route_stream_limit_mb);
         routes.limits.stream_call = self.route_stream_limit;
@@ -349,6 +379,9 @@ impl ServerCodeSettings {
             db_transaction: self.transaction_limit,
             guard: self.guard_limit,
             depth: self.hook_depth,
+            // The default `timeoutMs` of a statement of `db.read` (design section 7); server code gives 1 to 30,000 ms.
+            read_statement: ferrobase_data::MAX_READ_TIMEOUT,
+            read_hold_max: self.read_hold_max,
         }
     }
 
@@ -356,6 +389,8 @@ impl ServerCodeSettings {
     #[must_use]
     pub fn jobs(&self) -> JobSettings {
         JobSettings {
+            kind: ferrobase_js::RunnerKind::Job,
+            backlog_level: self.after_hook_backlog,
             concurrency: self.job_concurrency,
             attempts: self.job_attempts,
             retry_base: self.job_retry_base,
@@ -388,6 +423,12 @@ pub struct ServerCodeFlags {
     /// --shared-call-memory-mb, it gives the calls at one time on a thread; it cannot be below it.
     #[arg(long, value_name = "MB", value_parser = count())]
     pub shared_thread_memory_mb: Option<usize>,
+    /// The most memory that a package can give the call of one of its routes or `rpc.define` functions (`routeMemoryMb`
+    /// of its manifest), in MiB (default 256, or the nearest value from --shared-call-memory-mb to the whole places of a
+    /// thread, floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb). A package
+    /// operation that asks for more is refused; at start, a stored package that asks for more gets this value.
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub call_memory_max_mb: Option<usize>,
     /// The longest time that the JS of one call on a shared thread runs with no wait, in ms (default 1000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub shared_turn_limit_ms: Option<u64>,
@@ -420,9 +461,15 @@ pub struct ServerCodeFlags {
     /// The guards of one op, together, in ms (default 100).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub guard_limit_ms: Option<u64>,
-    /// An `after` hook and a job step, in ms (default 10000).
+    /// The CPU time of one call of a route (not a `stream` route), a function, a function rule of a channel, an `after`
+    /// hook and a job step, in ms (default 10000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub call_limit_ms: Option<u64>,
+    /// The wall time of one of those calls, in ms: a backstop beside --call-limit-ms, which counts CPU time. It is also
+    /// the limit of a function and a function rule of a Rust package (default: three times --call-limit-ms; it cannot be
+    /// below it).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub call_wall_limit_ms: Option<u64>,
     /// A `db.transaction` of server code, in ms (default 1000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub transaction_limit_ms: Option<u64>,
@@ -430,6 +477,10 @@ pub struct ServerCodeFlags {
     /// the start, and its migration rolls back.
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub migration_step_limit_ms: Option<u64>,
+    /// The longest hold of a read with SQL as a user (`db.read`, its `holdMs`): the time that it keeps its snapshot, in
+    /// ms (default 600000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub read_hold_max_ms: Option<u64>,
     /// The deepest chain of hooks that write (default 8).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..))]
     pub hook_depth: Option<u8>,
@@ -506,15 +557,6 @@ macro_rules! fill {
 }
 
 impl RouteFlags {
-    /// The settings of a command (`dev`, `test-server`) that has these flags and no others of server code.
-    ///
-    /// # Errors
-    ///
-    /// A given value above its largest value.
-    pub fn settings(self) -> anyhow::Result<ServerCodeSettings> {
-        ServerCodeFlags { routes: self, ..ServerCodeFlags::default() }.settings()
-    }
-
     /// Whether a flag gave the value of each key of routes and of `fetch`.
     fn given_keys(&self) -> [(bool, &'static str); 8] {
         [
@@ -644,6 +686,7 @@ impl ServerCodeFlags {
             1,
             size
         );
+        fill!(this, layers, registry, filled, call_memory_max_mb, "serverCode.callMemoryMaxMb", "--call-memory-max-mb", 1, size);
         fill!(this, layers, registry, filled, shared_turn_limit_ms, "serverCode.sharedTurnLimitMs", "--shared-turn-limit-ms", 1, size);
         fill!(this, layers, registry, filled, shared_idle_runtimes, "serverCode.sharedIdleRuntimes", "--shared-idle-runtimes", 0, size);
         fill!(this, layers, registry, filled, server_sessions, "serverCode.serverSessions", "--server-sessions", 1, size);
@@ -685,6 +728,7 @@ impl ServerCodeFlags {
         fill!(this, layers, registry, filled, hook_wall_limit_ms, "serverCode.hookWallLimitMs", "--hook-wall-limit-ms", 1, size);
         fill!(this, layers, registry, filled, guard_limit_ms, "serverCode.guardLimitMs", "--guard-limit-ms", 1, size);
         fill!(this, layers, registry, filled, call_limit_ms, "serverCode.callLimitMs", "--call-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, call_wall_limit_ms, "serverCode.callWallLimitMs", "--call-wall-limit-ms", 1, size);
         fill!(this, layers, registry, filled, transaction_limit_ms, "serverCode.transactionLimitMs", "--transaction-limit-ms", 1, size);
         fill!(
             this,
@@ -697,6 +741,7 @@ impl ServerCodeFlags {
             1,
             size
         );
+        fill!(this, layers, registry, filled, read_hold_max_ms, "serverCode.readHoldMaxMs", "--read-hold-max-ms", 1, size);
         fill!(this, layers, registry, filled, hook_depth, "serverCode.hookDepth", "--hook-depth", 1, u64::from(u8::MAX));
         fill!(this, layers, registry, filled, runtime_queue_limit, "serverCode.runtimeQueueLimit", "--runtime-queue-limit", 1, size);
         fill!(this, layers, registry, filled, runtime_queue_wait_ms, "serverCode.runtimeQueueWaitMs", "--runtime-queue-wait-ms", 1, size);
@@ -739,6 +784,7 @@ impl ServerCodeFlags {
             (self.runtime_memory_mb.is_some(), "serverCode.runtimeMemoryMb"),
             (self.shared_call_memory_mb.is_some(), "serverCode.sharedCallMemoryMb"),
             (self.shared_thread_memory_mb.is_some(), "serverCode.sharedThreadMemoryMb"),
+            (self.call_memory_max_mb.is_some(), "serverCode.callMemoryMaxMb"),
             (self.shared_turn_limit_ms.is_some(), "serverCode.sharedTurnLimitMs"),
             (self.shared_idle_runtimes.is_some(), "serverCode.sharedIdleRuntimes"),
             (self.server_sessions.is_some(), "serverCode.serverSessions"),
@@ -750,8 +796,10 @@ impl ServerCodeFlags {
             (self.hook_wall_limit_ms.is_some(), "serverCode.hookWallLimitMs"),
             (self.guard_limit_ms.is_some(), "serverCode.guardLimitMs"),
             (self.call_limit_ms.is_some(), "serverCode.callLimitMs"),
+            (self.call_wall_limit_ms.is_some(), "serverCode.callWallLimitMs"),
             (self.transaction_limit_ms.is_some(), "serverCode.transactionLimitMs"),
             (self.migration_step_limit_ms.is_some(), "serverCode.migrationStepLimitMs"),
+            (self.read_hold_max_ms.is_some(), "serverCode.readHoldMaxMs"),
             (self.hook_depth.is_some(), "serverCode.hookDepth"),
             (self.runtime_queue_limit.is_some(), "serverCode.runtimeQueueLimit"),
             (self.runtime_queue_wait_ms.is_some(), "serverCode.runtimeQueueWaitMs"),
@@ -790,6 +838,33 @@ impl ServerCodeFlags {
         if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
             bail!(
                 "{} ({}) is below {} ({}): a shared thread would have no place for a call",
+                filled.named("--shared-thread-memory-mb"),
+                settings.shared_thread_memory_mb,
+                filled.named("--shared-call-memory-mb"),
+                settings.shared_call_memory_mb
+            );
+        }
+        // A raised call takes places of its thread by its memory (ruling 16 of user-sql-read): below the memory of one
+        // call the maximum means nothing, and above the memory of the whole places of a thread no thread could run the
+        // call (the check below).
+        if settings.call_memory_max_mb < settings.shared_call_memory_mb {
+            bail!(
+                "{} ({}) is below {} ({}): the most memory of a call cannot be below the memory of a call",
+                filled.named("--call-memory-max-mb"),
+                settings.call_memory_max_mb,
+                filled.named("--shared-call-memory-mb"),
+                settings.shared_call_memory_mb
+            );
+        }
+        // A call takes whole places: above the memory of the whole places of a thread, the call would need one place
+        // more than the thread has.
+        let whole_places_mb = settings.whole_places_mb();
+        if settings.call_memory_max_mb > whole_places_mb {
+            bail!(
+                "{} ({}) is above the {} MiB of the whole places of {} ({}) in places of {} ({}): a shared thread would have no place for a call with that memory",
+                filled.named("--call-memory-max-mb"),
+                settings.call_memory_max_mb,
+                whole_places_mb,
                 filled.named("--shared-thread-memory-mb"),
                 settings.shared_thread_memory_mb,
                 filled.named("--shared-call-memory-mb"),
@@ -851,6 +926,17 @@ impl ServerCodeFlags {
                 settings.transaction_hook_limit.as_millis()
             );
         }
+        // The wall backstop of the call limit is beside the CPU limit: below it, it would end a call before the CPU
+        // budget does (ruling 16 of g88). The default is three call limits.
+        if settings.call_wall_limit < settings.call_limit {
+            bail!(
+                "{} ({}) is below {} ({}): the wall limit of a call cannot be below the call limit",
+                filled.named("--call-wall-limit-ms"),
+                settings.call_wall_limit.as_millis(),
+                filled.named("--call-limit-ms"),
+                settings.call_limit.as_millis()
+            );
+        }
         // One write runtime always stays free of server sessions, for the sessions of client batches (review 6 of 3a,
         // item 4). The default is below `--write-runtimes` (0 for one write runtime); only a given value can be at or
         // above it (the ruling of review 7 of 3a, item 6).
@@ -882,6 +968,11 @@ impl ServerCodeFlags {
             runtime_memory_mb: self.runtime_memory_mb.unwrap_or(128),
             shared_call_memory_mb,
             shared_thread_memory_mb,
+            // The default stays between the memory of a call and of the whole places of a thread; only a given value can
+            // be outside.
+            call_memory_max_mb: self.call_memory_max_mb.unwrap_or_else(|| {
+                DEFAULT_CALL_MEMORY_MAX_MB.min(whole_places(shared_thread_memory_mb, shared_call_memory_mb)).max(shared_call_memory_mb)
+            }),
             shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
             shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(0),
             shared_idle_runtimes_given: self.shared_idle_runtimes.is_some(),
@@ -895,11 +986,18 @@ impl ServerCodeFlags {
             transaction_hook_limit: ms(self.transaction_hook_limit_ms, 5000),
             // Ruling 5 of lane hook-limit-cpu: the default follows the transaction limit for hooks, so that the worst hold
             // of the writer does not grow.
-            hook_wall_limit: ms(self.hook_wall_limit_ms.or(self.transaction_hook_limit_ms), 5000),
+            hook_wall_limit: self
+                .hook_wall_limit_ms
+                .map_or_else(|| ferrobase_data::hook_wall_default(ms(self.transaction_hook_limit_ms, 5000)), Duration::from_millis),
             guard_limit: ms(self.guard_limit_ms, 100),
             call_limit: ms(self.call_limit_ms, 10_000),
+            // Ruling 16 of g88: the default is three call limits (saturating), as the wall backstop of the load limit.
+            call_wall_limit: self
+                .call_wall_limit_ms
+                .map_or_else(|| ferrobase_data::call_backstop(ms(self.call_limit_ms, 10_000)), Duration::from_millis),
             transaction_limit: ms(self.transaction_limit_ms, 1000),
             migration_step_limit: ms(self.migration_step_limit_ms, 600_000),
+            read_hold_max: ms(self.read_hold_max_ms, 600_000),
             hook_depth: self.hook_depth.unwrap_or(8),
             runtime_queue_limit: self.runtime_queue_limit.unwrap_or(1000),
             runtime_queue_wait: ms(self.runtime_queue_wait_ms, 5000),

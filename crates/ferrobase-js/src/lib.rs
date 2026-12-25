@@ -26,6 +26,8 @@
 
 mod after;
 pub mod audit;
+mod audit_log;
+pub mod auth_delete;
 pub mod auth_events;
 mod bundle;
 mod bytes;
@@ -45,6 +47,8 @@ pub mod listeners;
 pub mod mail;
 mod migration_step;
 mod package_config;
+pub mod package_sessions;
+pub mod pages;
 mod pool;
 mod primitives;
 mod pure;
@@ -64,6 +68,7 @@ mod stack;
 mod table;
 mod tokens;
 mod trace;
+mod user_reads;
 mod watchdog;
 mod web;
 mod web_crypto;
@@ -74,10 +79,11 @@ pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use cron::Cron;
 pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
+pub use engine::load_backstop;
 pub use error::{LoadError, RegistryRefusal};
 // The schedule is in `ferrobase-config`, so that the router of plan 9-2 has it with no JS engine (prep R-6).
 pub use ferrobase_config::{CronError, CronSpec};
-pub use jobs::{JobSettings, Jobs, JobsPoolSource};
+pub use jobs::{JobSettings, Jobs, JobsPoolSource, RunnerKind};
 pub use lease::Lease;
 pub use listener_call::{
     ConnIdentity, ListenerAnswer, ListenerAuth, ListenerAuthError, ListenerCallFailure, ListenerCallInput, ListenerOutput, ListenerSlot,
@@ -86,6 +92,7 @@ pub use listener_call::{
 pub use listeners::{ListenerEntry, ListenerOptions};
 pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
+pub use pages::FrameAncestors;
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{
@@ -104,16 +111,21 @@ pub use route_call::{
 pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
 pub use runtime::{EngineCounts, LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE};
 #[cfg(feature = "test-support")]
+pub use shared::LIMIT_HELD_AFTER_WAKE;
+#[cfg(feature = "test-support")]
 pub use shared::SharedTestCounts;
-pub use shared::{CallError, Class, Place, TopCall, TopTarget};
+pub use shared::{CallError, Class, Place, TopCall, TopTarget, call_backstop};
 pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES,
-    MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
+    MAX_REGISTRATIONS, RESERVED_PAGE_SEGMENTS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
+    after_fingerprint,
 };
 pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;
+#[cfg(feature = "test-support")]
+pub use watchdog::WatchdogPauses;
 
 use std::time::Duration;
 

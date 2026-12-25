@@ -1,9 +1,10 @@
 //! The requests of server code on an open transaction (spec sections 6.4, 8.5 and 8.8): [`TxScope`] serves them on
-//! the writer's connection, for a hook while its call runs and for an explicit transaction ([`Database::transaction`]).
+//! the writer's connection, for a hook while its call runs and for an explicit transaction ([`Database::transaction_for`]).
 //! The explicit transaction holds the single writer from "begun" to its end. It ends with a commit, a rollback,
 //! a dropped [`TxHandle`] (also when its owner panics), the limit of `db.transaction`, or a fatal error. Each end
 //! that is not a commit rolls back on the writer thread, and the writer then serves the next command.
 use std::{
+    rc::Rc,
     sync::{
         Arc, OnceLock,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -25,7 +26,7 @@ use crate::{
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{expanded_on, find_on, get_on},
-    session::{DbError, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
+    session::{DbError, HookAuthority, HookSession, Limit, Origin, TxReply, TxRequest, TxServer, WriteSource},
 };
 
 /// The name of the savepoint of a record write of server code. SQLite nests savepoints of one name.
@@ -59,7 +60,7 @@ fn unavailable(message: &str) -> TxReply {
 
 impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     /// The scope of a hook call: its writes are one level deeper than the hook and share its deadline. `guard` is
-    /// the user of a guard call.
+    /// the user of a guard call. Its writes have the source `Hook`, whatever the source of the write of the hook.
     pub(crate) fn for_hook(
         w: &'s mut Writing<'a, 'f>,
         hook: &Origin,
@@ -67,7 +68,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         chain: Vec<CollectionName>,
         guard: Option<User>,
     ) -> Self {
-        TxScope { w, origin: Origin { depth: hook.depth.saturating_add(1), ..hook.clone() }, outer: Some(deadline), chain, guard }
+        let origin = Origin { depth: hook.depth.saturating_add(1), source: WriteSource::Hook, ..hook.clone() };
+        TxScope { w, origin, outer: Some(deadline), chain, guard }
     }
 
     /// The scope of an explicit transaction: its writes have the depth of its origin.
@@ -86,6 +88,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
             TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
+            TxRequest::AuditEvent(_) => Some(unavailable("a guard cannot write an event of the audit log")),
             TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
                 Some(unavailable("a guard cannot read or change the record of seeding"))
             }
@@ -151,6 +154,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Kv(op) => self.kv(&op),
             TxRequest::SeedOwned { package, env, collection, id } => self.seed_owned(&package, &env, &collection, &id),
             TxRequest::SeedMark { package, env, collection, id, run } => self.seed_mark(&package, &env, &collection, &id, run),
+            TxRequest::AuditEvent(event) => self.event(event),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
         }
@@ -224,7 +228,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     fn raw(&mut self, text: &str, params: &[SqlValue], scope: Option<&SqlScope>) -> TxReply {
         let end = self.end().unwrap_or_else(|| Deadline::after(self.w.timer.as_ref(), self.w.limits.db_transaction, Limit::DbTransaction));
         let start = self.w.feed.capture.recorded();
-        match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, (text, params, scope), end, self.w.timer) {
+        match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, (text, params, scope), end, self.w.timer, &self.w.ends) {
             Ok(rows) => TxReply::SqlRows(rows),
             Err(RawFailure::Refused(error)) => {
                 // The savepoint undid the statement's changes, and the capture forgot them.
@@ -232,6 +236,19 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 TxReply::Failed(error)
             }
             Err(RawFailure::Fatal(error)) => self.fail(error),
+        }
+    }
+
+    /// `tx.audit.event` on an explicit transaction: the event joins its commit (`Batch::add_event`). A hook has none: an
+    /// event joins no savepoint, so a hook's event would stay after the rollback of the write that ran the hook. A refusal
+    /// leaves the transaction usable.
+    fn event(&mut self, event: crate::audit::AuditEvent) -> TxReply {
+        if self.outer.is_some() {
+            return unavailable("a hook cannot write an event of the audit log: use db.audit.event or the handle of a transaction");
+        }
+        match self.w.batch.add_event(self.w.schema, event) {
+            Ok(()) => TxReply::Done,
+            Err(error) => TxReply::Failed(DbError::from(&error)),
         }
     }
 
@@ -324,6 +341,32 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         Some(WriteError::HookTimeout { limit: end.limit })
     }
 
+    /// `dispatch` under the progress handler of the end of this scope (G93): the end stops a statement that runs (a find,
+    /// an aggregate, the SQL of a record write), not only the next request. The handler of an end of a nested request or
+    /// of a raw statement goes on top while it runs, and this handler is back after it (`crate::progress`). A request
+    /// whose handler stopped a statement is the fatal `hook_timeout` of the end, whatever error the statement gave: the
+    /// stop is its cause.
+    fn dispatch_in_time(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
+        let Some(end) = self.end() else { return self.dispatch(request, session) };
+        let ends = Rc::clone(&self.w.ends);
+        let stop = ends.push(self.w.conn, (end.at, end.limit), self.w.timer);
+        let reply = self.dispatch(request, session);
+        if !stop.fired() {
+            return reply;
+        }
+        // An earlier stop of a nested end keeps its limit, and its event is logged already; any other error is the
+        // effect of this stop.
+        let timeout = match self.w.batch.fatal.take() {
+            Some(nested @ WriteError::HookTimeout { .. }) => nested,
+            _ => {
+                let limit = stop.limit().unwrap_or(end.limit);
+                tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = limit.as_str(), "a statement of server code ran past the end of its time; it is stopped and its transaction fails");
+                WriteError::HookTimeout { limit }
+            }
+        };
+        self.fail(timeout)
+    }
+
     /// A failure that the transaction cannot survive: it is kept in `Batch::fatal` and goes to the caller. The first
     /// one wins, also in the reply: a transaction that SQLite ended because a raw statement was stopped answers with
     /// the limit, not with the end of the transaction.
@@ -336,7 +379,8 @@ impl TxServer for TxScope<'_, '_, '_> {
     /// Serves one request, with three guards of atomicity: a request after a fatal error runs no SQL and gets
     /// that error; a storage error of any request is fatal; and when the transaction is gone after the request
     /// (SQLite rolled it back by itself), that is fatal too, whatever the request answered. A request that comes
-    /// after the end of the scope's time (`past_end`) runs nothing and is fatal.
+    /// after the end of the scope's time (`past_end`) runs nothing and is fatal, and a statement that runs at the end
+    /// is stopped (`dispatch_in_time`).
     fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
         if let Some(fatal) = &self.w.batch.fatal {
             return TxReply::Failed(DbError::from(fatal));
@@ -350,7 +394,7 @@ impl TxServer for TxScope<'_, '_, '_> {
         let injected = self.w.fault.and_then(|fault| fault(self.w.conn, &request));
         let reply = match injected {
             Some(error) => self.failure(error),
-            None => self.dispatch(request, session),
+            None => self.dispatch_in_time(request, session),
         };
         match transaction_gone(self.w.conn) {
             Some(gone) => self.fail(gone),
@@ -362,6 +406,8 @@ impl TxServer for TxScope<'_, '_, '_> {
 /// An explicit transaction for the writer thread.
 pub(crate) struct TransactionCommand {
     pub(crate) origin: Origin,
+    /// How the transaction runs: the `authority` of its `beforeCommit` and `after` hooks.
+    pub(crate) authority: HookAuthority,
     /// Runs the hooks of the record writes of the transaction. It ends with the transaction.
     pub(crate) session: Box<dyn HookSession>,
     pub(crate) requests: Receiver<Envelope>,
@@ -376,6 +422,7 @@ pub(crate) struct TransactionCommand {
 /// The parts of a [`TransactionCommand`] that `serve_transaction` uses, and the time of its tombstones.
 pub(crate) struct Open<'o> {
     pub(crate) origin: &'o Origin,
+    pub(crate) authority: HookAuthority,
     pub(crate) session: &'o mut dyn HookSession,
     pub(crate) requests: Receiver<Envelope>,
     pub(crate) begun: Sender<Result<(), WriteError>>,
@@ -428,7 +475,7 @@ pub(crate) fn serve_transaction(
     tools: Tools<'_>,
     open: Open<'_>,
 ) -> Ended {
-    let Open { origin, session, requests, begun, ended, at } = open;
+    let Open { origin, authority, session, requests, begun, ended, at } = open;
     let limits = tools.limits;
     let (tx, seq) = match begin_batch(conn, None) {
         Ok(Begun::Open(tx, seq)) => (tx, seq),
@@ -528,7 +575,7 @@ pub(crate) fn serve_transaction(
     // out are none); their time counts in `hooks_slow`.
     let refused = match &stop {
         Stop::Commit(..) if has_net_change(feed) => {
-            run_before_commit(&mut w, Some(&mut *session), origin).err().or_else(|| w.batch.fatal.clone())
+            run_before_commit(&mut w, Some(&mut *session), origin, authority).err().or_else(|| w.batch.fatal.clone())
         }
         Stop::Commit(..) | Stop::Rollback(_) => None,
     };
@@ -599,12 +646,9 @@ pub(crate) fn serve_transaction(
             // A transaction stores its callback's result, and no creates: its result is not an answer of creates.
             let stored = crate::database::StoredAnswer { answer: result.as_deref(), created: None };
             let actor = crate::audit::AuditActor::of(origin);
-            let audit = tools.audit(schema, &actor);
-            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit) {
-                Ok(seq) => {
-                    tools.wake_jobs(batch.jobs_added);
-                    Ended::Committed { seq, reply }
-                }
+            let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added).with_events(&batch.events);
+            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit, origin, authority) {
+                Ok(seq) => Ended::Committed { seq, reply },
                 Err(error) => {
                     // `finish_batch` dropped the transaction, which rolled it back.
                     let _ = ended.set(error.code());
@@ -673,15 +717,20 @@ impl Database {
     /// until it commits. `session` runs the hooks of its record writes; their hook deadlines end no later than
     /// the limit of `db.transaction` (`HookLimits::db_transaction`, from "begun").
     ///
+    /// `authority` is how the transaction runs: `User` for one that is bound to its caller (`ctx.db.transaction` of a
+    /// route), whose every write has the rules of the caller; else `Full`. Its `beforeCommit` and `after` hooks get
+    /// `authority`. It changes no rule check: each request carries its own authority. The caller names it each time, so
+    /// that no transaction gets `Full` by default.
+    ///
     /// # Errors
     ///
     /// `server_busy` when the writer thread has stopped (part 1 fixes, M4); `storage` when the transaction cannot begin.
-    pub fn transaction(&self, origin: Origin, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError> {
+    pub fn transaction_for(&self, origin: Origin, authority: HookAuthority, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError> {
         let (requests, inbox) = mpsc::channel();
         let (begun, started) = mpsc::channel();
         let ended = Arc::new(OnceLock::new());
-        let command =
-            TransactionCommand { origin, session, requests: inbox, begun, ended: ended.clone(), span: crate::TraceContext::capture() };
+        let span = crate::TraceContext::capture();
+        let command = TransactionCommand { origin, authority, session, requests: inbox, begun, ended: ended.clone(), span };
         self.writer.send(WriterCommand::Transaction(Box::new(command))).map_err(|_| WriteError::Busy)?;
         started.recv().map_err(|_| WriteError::Busy)??;
         Ok(TxHandle { requests, ended })
@@ -762,7 +811,7 @@ mod tests {
     }
 
     fn begin(db: &Database) -> TxHandle {
-        db.transaction(origin(), Box::new(EmptySession(HookTable::default()))).unwrap()
+        db.transaction_for(origin(), HookAuthority::Full, Box::new(EmptySession(HookTable::default()))).unwrap()
     }
 
     fn queued(db: &Database, id: &str) -> Receiver<Result<Written, WriteError>> {

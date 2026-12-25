@@ -2,7 +2,7 @@
 //! (the own profile), R9 and R10 (the own sessions), R11 (the own events); and the mail flows of spec 15 (plan Task
 //! 22): R12 (the password change), R13 and R14 (the reset), R45 (a manager's reset link), R15 and R16 (the
 //! verification), R17 and R18 (the email change). A mail goes after the commit, in a task of its own
-//! ([`Auth::send_mail`]).
+//! (`Auth::send_mail`).
 use ferrobase_data::{CollectionName, Op, Row, UserId, Value as DataValue, WriteError};
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
@@ -80,7 +80,7 @@ pub struct SessionItem {
     pub id: String,
     /// True for the caller's session.
     pub current: bool,
-    /// `user` or `impersonation`.
+    /// `user`, `impersonation` or `package`.
     pub kind: String,
     /// How the session started.
     pub method: String,
@@ -94,6 +94,10 @@ pub struct SessionItem {
     pub ip: String,
     /// True when it used a second factor.
     pub mfa: bool,
+    /// The package that started a session of kind `package`; null for each other kind (ruling R4).
+    pub package: Option<String>,
+    /// The reason that the package gave at the start; null for each other kind (ruling R4).
+    pub reason: Option<String>,
 }
 
 /// One event in R11.
@@ -171,18 +175,21 @@ impl Auth {
                 let Some((user_view, _)) = user_row(conn, &user)? else { return Ok(None) };
                 // An API token has no session row: its kind is `api_token`, with no second factor and no proof (spec 22).
                 let row = if by_token {
-                    Some((SessionKind::ApiToken.as_str().to_string(), false, 0))
+                    Some((SessionKind::ApiToken.as_str().to_string(), false, 0, None, None))
                 } else {
                     conn.query_row(
-                        "SELECT kind, mfa_at IS NOT NULL, proved_at FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
+                        "SELECT kind, mfa_at IS NOT NULL, proved_at, package, reason FROM _sessions \
+                         WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
                         params![session, user],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)),
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?, row.get(3)?, row.get(4)?)),
                     )
                     .optional()?
                 };
-                let Some((kind, mfa, proved_at)) = row else {
+                let Some((kind, mfa, proved_at, package, reason)) = row else {
                     return Ok(None);
                 };
+                // An unknown kind text is `session_ended` (fail closed): it is never a session of kind `user`.
+                let Some(kind) = SessionKind::parse(&kind) else { return Ok(None) };
                 let enrolled: bool =
                     conn.query_row("SELECT EXISTS (SELECT 1 FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL)", [&user], |row| {
                         row.get(0)
@@ -210,13 +217,9 @@ impl Auth {
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let kind = [SessionKind::Impersonation, SessionKind::ApiToken]
-                    .into_iter()
-                    .find(|each| each.as_str() == kind)
-                    .unwrap_or(SessionKind::User);
                 Ok(Some(MeView {
                     user: user_view,
-                    session: SessionView { id: session, kind: kind.as_str(), mfa, proved_at },
+                    session: SessionView { id: session, kind: kind.as_str(), mfa, proved_at, package, reason },
                     mfa: MfaView { enrolled, required, recovery_codes_left: left },
                     has_password,
                     identities,
@@ -277,8 +280,8 @@ impl Auth {
             .db
             .auth_read(move |conn| {
                 conn.prepare(
-                    "SELECT id, kind, method, created_at, last_used_at, user_agent, ip, mfa_at IS NOT NULL, expires_at FROM _sessions \
-                     WHERE user = ?1 AND ended_at IS NULL ORDER BY created_at DESC, id",
+                    "SELECT id, kind, method, created_at, last_used_at, user_agent, ip, mfa_at IS NOT NULL, expires_at, package, reason \
+                     FROM _sessions WHERE user = ?1 AND ended_at IS NULL ORDER BY created_at DESC, id",
                 )?
                 .query_map([&user], |row| {
                     let id: String = row.get(0)?;
@@ -293,6 +296,8 @@ impl Auth {
                             user_agent: row.get(5)?,
                             ip: row.get(6)?,
                             mfa: row.get(7)?,
+                            package: row.get(9)?,
+                            reason: row.get(10)?,
                         },
                         row.get(8)?,
                     ))
@@ -300,8 +305,12 @@ impl Auth {
                 .collect()
             })
             .map_err(storage)?;
-        // An impersonation session sees only its own row (spec 21; review 10, item 6).
-        let own_only = caller.kind == SessionKind::Impersonation;
+        // An impersonation session and a package session see only their own row (spec 21; review 10, item 6; the
+        // package-sessions design). Each kind has its arm, so that a new kind is a decision here.
+        let own_only = match caller.kind {
+            SessionKind::Impersonation | SessionKind::Package => true,
+            SessionKind::User | SessionKind::ApiToken => false,
+        };
         Ok(rows
             .into_iter()
             .filter(|(item, _)| !own_only || item.current)
@@ -412,7 +421,8 @@ impl Auth {
                 if api_tokens {
                     let tokens: Vec<(String, String, String)> = tx
                         .prepare(
-                            "SELECT id, name, scopes FROM _api_tokens WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL ORDER BY id",
+                            "SELECT id, name, scopes FROM _api_tokens \
+                             WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL ORDER BY id",
                         )?
                         .query_map([user.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                         .collect::<rusqlite::Result<_>>()?;
@@ -594,11 +604,14 @@ impl Auth {
     /// R13 (spec 14.1, 15.4): a reset token for the user of `email`, by mail. The answer does not wait: this function
     /// returns before the lookup, which runs in a task after it, with the row write and the mail. The receiver fires
     /// when that task ends. Class M counts the request by the client address and by the address first; past a limit no
-    /// task runs and no mail goes (the answer stays the same), and the receiver fires at once. A token is made only for a user who exists, is not disabled and
-    /// has accepted the invite. Any spelling of the address with the same normal form finds the user.
+    /// task runs and no mail goes (the answer stays the same), and the receiver fires at once. A token is made only for a
+    /// user who exists, is not disabled and has accepted the invite. Any spelling of the address with the same normal form finds the user.
     pub fn password_reset_request(&self, email: &str, request: &Request<'_>) -> oneshot::Receiver<()> {
         let normal = names::email(email).ok();
-        let allowed = self.mail_limit(request.ip, normal.as_deref()).is_ok();
+        let allowed = self.mail_limit(request.ip, normal.as_deref(), MailKind::Reset).is_ok();
+        if allowed && normal.is_none() {
+            self.drop_mail(None, MailKind::Reset, crate::mail::DropReason::UnknownTarget);
+        }
         // A request that class M stops, or an address that is not valid, puts no job in the mail queue, so a flood
         // takes no place there (review 23, item 2). The answer does not wait in either case.
         let Some(email) = normal.filter(|_| allowed) else {
@@ -607,16 +620,19 @@ impl Auth {
             return receiver;
         };
         let source = source_of(request);
-        self.after_commit(MailKind::Reset, move |auth| {
+        let to = email.clone();
+        self.after_commit(MailKind::Reset, Some(&to), move |auth| {
             auth.reset_lookup_step();
             if let Err(error) = auth.reset_for_address(&email, &source) {
                 tracing::warn!(code = error.code, "a reset request failed");
+                auth.drop_mail(Some(email), MailKind::Reset, crate::mail::DropReason::Failed);
             }
         })
     }
 
     /// The lookup, the token and the mail of R13 for the normal form `email`.
     fn reset_for_address(&self, email: &str, source: &Source) -> AuthResult<()> {
+        let target = email.to_string();
         let (now, settings, email, source) = (self.timer.now_ms(), self.settings.clone(), email.to_string(), source.clone());
         let (_, found) = self
             .db
@@ -647,11 +663,15 @@ impl Auth {
                 Ok(Some((user, to, issued)))
             })
             .map_err(storage)?;
-        if let Some((user, to, issued)) = found {
-            let name = self.name_of(&user);
-            if let Some(mail) = self.render_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued)) {
-                self.deliver(mail);
+        match found {
+            Some((user, to, issued)) => {
+                let name = self.name_of(&user);
+                if let Some(mail) = self.render_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued)) {
+                    self.deliver(mail);
+                }
             }
+            // After the answer, so the note cannot change it (plan test-e2e, Task 5c).
+            None => self.drop_mail(Some(target), MailKind::Reset, crate::mail::DropReason::UnknownTarget),
         }
         Ok(())
     }
@@ -664,7 +684,8 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `address_taken` (409), `busy`,
+    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `address_taken` (409),
+    /// `demo_user_password` (409: the user has the demo marker, whatever made the token; the token stays), `busy`,
     /// `storage`.
     pub async fn password_reset_confirm(&self, token: &str, password: &str) -> AuthResult<()> {
         self.password_reset_confirm_from(token, password, &Source::default()).await
@@ -697,6 +718,9 @@ impl Auth {
                         if used.user != user || (by_request && email.as_deref() != Some(used.sent_to.as_str())) {
                             return Err(kept.refuse(invalid_token()));
                         }
+                        // The password of a demo user changes only through its seed (ruling of fix round 2): each token is
+                        // refused, a link of R45 made before the marker was set and the user's own R13 request too.
+                        crate::package_sessions::demo_password_check_in(tx, &user).map_err(|error| kept.refuse(error))?;
                         set_password_in(tx, &kept, &user, &phc, now)?;
                         mail_tokens::revoke_all(tx, &user)?;
                         // As in R5: a phone that a thief registered must not outlive the take-back of the account.
@@ -732,18 +756,26 @@ impl Auth {
     /// superuser target needs a superuser actor. The route requires step-up. With `send.send_mail` the mail goes to
     /// `send.send_to`, else to the user's address. The event `password.reset_link` records the actor and `sendTo`. The
     /// checks of the actor and the target run again inside the write (review 20, item 1). An invited user is refused
-    /// there too: only R20 makes an invited user active (the ruling after Task 22).
+    /// there too: only R20 makes an invited user active (the ruling after Task 22). A demo user is refused there too (R10).
     ///
     /// # Errors
     ///
-    /// `not_found`, `forbidden`, `conflict` (the user is invited), `invalid_email`, `session_ended`, `user_disabled`,
+    /// `not_found`, `forbidden`, `conflict` (the user is invited), `demo_user_password` (409), `invalid_email`, `session_ended`, `user_disabled`,
     /// `storage`.
     pub fn password_reset_link(&self, actor: &Actor, user: &str, send: SendMail) -> AuthResult<IssuedToken> {
-        self.password_reset_link_from(actor, user, send, &Source::default())
+        self.password_reset_link_from(actor, None, user, send, &Source::default())
     }
 
-    /// [`Auth::password_reset_link`] with the source of the request in the event.
-    pub(crate) fn password_reset_link_from(&self, actor: &Actor, user: &str, send: SendMail, source: &Source) -> AuthResult<IssuedToken> {
+    /// [`Auth::password_reset_link`] with the source of the request in the event, and `by`, the signed-in user who
+    /// causes the write (R45, [`Auth::admin_writer`]).
+    pub(crate) fn password_reset_link_from(
+        &self,
+        actor: &Actor,
+        by: Option<ferrobase_data::User>,
+        user: &str,
+        send: SendMail,
+        source: &Source,
+    ) -> AuthResult<IssuedToken> {
         let send_to = send.send_to.as_deref().map(names::email).transpose()?;
         self.permit(actor, user, Act::ResetPassword)?;
         let view = self.user_view(user)?;
@@ -770,7 +802,7 @@ impl Auth {
         self.admin_write_step();
         let (_, issued) = self
             .db
-            .system_write_checked(first, Vec::new(), move |tx| {
+            .system_write_checked_by(ferrobase_data::ActorKind::System, by, first, Vec::new(), move |tx| {
                 // A reset by a manager is an admin act for a user who may have lost the account, so it changes the
                 // trust in the account: each other open mail token goes (review 22, item 1; review 23, item 0), so
                 // that an email change of a thief does not outlive it.
@@ -782,9 +814,13 @@ impl Auth {
                 Ok(issued)
             })
             .map_err(|error| refusal.or(error, storage))?;
-        if let Some(to) = to {
-            let name = self.name_of(user);
-            self.send_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued));
+        match to {
+            Some(to) => {
+                let name = self.name_of(user);
+                self.send_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued));
+            }
+            None if send.send_mail => self.drop_mail(None, MailKind::Reset, crate::mail::DropReason::UnknownTarget),
+            None => {}
         }
         Ok(issued)
     }
@@ -797,7 +833,10 @@ impl Auth {
     /// `session_ended`, `storage`.
     pub fn email_verify_request(&self, caller: &Caller) -> AuthResult<()> {
         let view = self.user_view(caller.user.as_str()).map_err(|_| session_ended())?;
-        let Some(to) = view.email else { return Ok(()) };
+        let Some(to) = view.email else {
+            self.drop_mail(None, MailKind::Verify, crate::mail::DropReason::UnknownTarget);
+            return Ok(());
+        };
         let actor = self.actor_of(&caller.session)?.ok_or_else(session_ended)?;
         let (now, settings, id, sent_to) = (self.timer.now_ms(), self.settings.clone(), caller.user.to_string(), to.clone());
         let (_, issued) = self

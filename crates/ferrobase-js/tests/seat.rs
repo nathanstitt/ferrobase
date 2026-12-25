@@ -156,7 +156,9 @@ fn bundle(hooked: bool) -> Bundle {
         access: access(),
         grants: Default::default(),
         build_id: "seat".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 
@@ -213,13 +215,8 @@ fn server_with(rows: Vec<Op>, hooked: bool, sizes: PoolSettings) -> Server {
     let pool = Pool::start_with_timer(bundle(hooked), Arc::new(schema()), settings, timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        packages: Some(Arc::new(access())),
-        ..Options::default()
-    };
+    let options =
+        Options { durability: Durability::Off, hook_timer: timer.clone(), packages: Some(Arc::new(access())), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -522,7 +519,7 @@ fn a_session_with_no_runtime_keeps_the_seat_rules_and_fails_closed() {
     let session = server.pool.no_hooks_session();
     assert!(!session.table().seat.is_empty(), "the session keeps the seat rules");
     let origin = Origin::new("swap-race".to_string(), None);
-    let tx = server.db.transaction(origin, session).unwrap();
+    let tx = server.db.transaction_for(origin, ferrobase_data::HookAuthority::Full, session).unwrap();
     let set: Row = [("role".to_string(), text("member"))].into_iter().collect();
     let grant = Op::Update { collection: users(), id: ferrobase_data::RowId::from(test_id("g1")), set };
     match tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![grant] }) {

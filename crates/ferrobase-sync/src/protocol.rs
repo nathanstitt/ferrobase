@@ -671,12 +671,16 @@ pub struct ReadyUser {
 /// The `auth` of `ready`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadyAuth {
-    /// `user`, `api_token` or `impersonation`.
+    /// `user`, `api_token`, `impersonation` or `package`.
     pub kind: &'static str,
     /// True when the session used a second factor.
     pub mfa: bool,
     /// The scopes of an API token (`read`, `write`, `admin`); null for a session.
     pub scopes: Option<Vec<&'static str>>,
+    /// The package that started a session of kind `package`; null for each other kind (the package-sessions design, R4).
+    pub package: Option<String>,
+    /// The reason that the package gave at the start; null for each other kind.
+    pub reason: Option<String>,
 }
 
 /// A frame from the server.
@@ -967,7 +971,8 @@ pub struct WireLimits {
     pub key_set_bytes: usize,
     /// The most key values of all key subscriptions of one connection.
     pub connection_key_values: usize,
-    /// The longest time that a server function runs, in milliseconds (`serverCode.callLimitMs`).
+    /// The longest time that a server function runs, in milliseconds: the wall backstop of the call limit
+    /// (`serverCode.callWallLimitMs`; ruling 16 of g88).
     pub call_limit_ms: u64,
     /// The most calls of one connection that have no answer yet.
     pub max_calls_in_flight: usize,

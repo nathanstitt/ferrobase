@@ -291,7 +291,13 @@ fn guards_on_thread(pool: &Arc<Pool>) -> Receiver<Result<(), WriteError>> {
     let (guards, session) = (pool.clone(), lease(pool));
     on_thread(move || {
         let mut session = session;
-        guards.guard(&mut session, &alice(), "hook-cpu-test", &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None])
+        guards.guard(
+            &mut session,
+            &alice(),
+            &support::client_origin("hook-cpu-test", &alice()),
+            &[Op::Insert { collection: notes(), row: note("n", "x") }],
+            &[None],
+        )
     })
 }
 
@@ -356,7 +362,8 @@ hooks.guard('notes/notes', 'create', async () => { await __test.wait('second') }
             .spawn(move || {
                 let mut session = session;
                 let op = Op::Insert { collection: notes(), row: note("n", "x") };
-                let _ = sender.send(guards.guard(&mut session, &alice(), "hook-cpu-test", &[op], &[None]));
+                let _ =
+                    sender.send(guards.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &[op], &[None]));
             })
             .unwrap();
         receiver
@@ -400,7 +407,7 @@ fn a_guard_after_its_op_used_the_guard_limit_is_refused_before_its_call() {
     );
     let mut session = Spender { inner: lease(&pool), cpu: SHORT, calls: 0 };
     let op = Op::Insert { collection: notes(), row: note("n", "x") };
-    let result = pool.guard(&mut session, &alice(), "hook-cpu-test", &[op], &[None]);
+    let result = pool.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &[op], &[None]);
     assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard }));
     assert_eq!(session.calls, 1, "the second guard of the op was called");
 }
@@ -414,7 +421,7 @@ fn a_guard_call_gets_a_cpu_budget_and_a_wall_end() {
     let mut session = Recorder { inner: lease(&pool), deadlines: Vec::new() };
     let before = pool.hook_timer().now();
     let op = Op::Insert { collection: notes(), row: note("n", "x") };
-    assert_eq!(pool.guard(&mut session, &alice(), "hook-cpu-test", &[op], &[None]), Ok(()));
+    assert_eq!(pool.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &[op], &[None]), Ok(()));
     let [deadline] = session.deadlines.as_slice() else { panic!("expected one guard call, got {:?}", session.deadlines) };
     assert_eq!(deadline.cpu, Some(SHORT));
     assert_eq!(deadline.wall, before + Duration::from_secs(2));
@@ -462,7 +469,7 @@ fn two_ops_serving(pool: &Arc<Pool>, until: Option<std::time::Instant>) -> Recei
             ];
             let result = match until {
                 Some(until) => guards.guard_until_for_tests(&mut session, &alice(), &ops, &[None, None], until),
-                None => guards.guard(&mut session, &alice(), "hook-cpu-test", &ops, &[None, None]),
+                None => guards.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &ops, &[None, None]),
             };
             let _ = sender.send(result);
         })

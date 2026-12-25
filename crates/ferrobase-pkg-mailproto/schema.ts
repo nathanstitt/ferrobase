@@ -36,8 +36,9 @@ import {
 //   empty setting, no user is a manager.
 // - A field that only the server writes has the write rule `or()`, which no user passes. A collection with no write
 //   rule refuses each client write (only `system()` writes it).
-// - A user who is not signed in reads nothing. A guest reads no row of the shared lists (domains, addresses), and no row
-//   of a mailbox, also with a `members` row (spec 11.3).
+// - A user who is not signed in reads nothing. A guest or a deleted user reads no row of the shared lists (domains,
+//   domain groups, addresses), and no row of a mailbox, also with a `members` row (spec 11.3). A deleted user also
+//   reads and deletes no identity of its own.
 // - Each mailbox has shared state: one `states` row for each message, one `thread_states` row for each thread, and one
 //   set of folders. A `reader` member reads them and writes none of them (spec 9.1). A draft is shared in the same way:
 //   each member reads it and each writer changes its state row (`messages.sent_by` keeps who wrote it). The draft marker
@@ -126,7 +127,7 @@ const domains = collection({
         outbound: bool({ required: true, default: true }),
     },
     rules: {
-        read: notAGuest,
+        read: aMailUser,
         create: manager,
         update: manager,
         delete: manager,
@@ -148,7 +149,7 @@ const domain_groups = collection({
     },
     indexes: [{ fields: ['domain', 'group_id'], unique: true }, { fields: ['group_id'] }],
     rules: {
-        read: notAGuest,
+        read: aMailUser,
         create: manager,
         update: manager,
         delete: manager,
@@ -228,7 +229,7 @@ const addresses = collection({
     },
     indexes: [{ fields: ['local_part', 'domain'], unique: true }, { fields: ['mailbox'] }, { fields: ['group_id'] }],
     rules: {
-        read: notAGuest,
+        read: aMailUser,
         // An owner who is not a manager cannot take the catch-all, a role name or the email name of a user: those
         // addresses get the mail of the domain or of another user.
         create: (row) => and(managerOrSharedOwnerWrites(row), exactlyOne(row.mailbox, row.group_id)),
@@ -286,10 +287,13 @@ const identities = collection({
     },
     indexes: [{ fields: ['user', 'address'], unique: true }],
     rules: {
-        read: (row) => eq(row.user, user.id),
+        // A deleted user keeps its row until the purge: `aMailUser` refuses its handle also if a session survives.
+        read: (row) => and(eq(row.user, user.id), aMailUser()),
         create: ownIdentity,
         update: ownIdentity,
-        delete: (row) => eq(row.user, user.id),
+        // Defense in depth: the read term already hides the row from a user who is no user of mail, so a delete finds
+        // no row. This term holds if the read rule changes.
+        delete: (row) => and(eq(row.user, user.id), aMailUser()),
     },
 })
 
@@ -376,6 +380,10 @@ const messages = collection({
         // The reason codes of the filters (spec 14): at most 16 codes of [a-z0-9_] (1 to 64 characters), one space between.
         reasons: text(),
         envelope_from: text(),
+        // The signature key of an inbound copy: the `b=` value (base64) of the verified DKIM signature aligned with the
+        // From domain, then `:`, then the SHA-256 (lower-case hex) of the header block. With `message_id` it is the
+        // dedupe key of the inbound path (R-MAIL-2). Null when the copy has no such signature.
+        dkim_b: text(),
         delivered_to: relation('addresses', { onDelete: 'setNull' }),
         sent_by: relation('users', { onDelete: 'setNull' }),
         html: file(),

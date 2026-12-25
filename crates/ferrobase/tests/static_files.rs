@@ -5,12 +5,13 @@ use crate::common;
 use crate::server_code::package_server;
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::Stdio,
     sync::OnceLock,
 };
 
+use common::raw_http::{Reply, request, request_with_body};
 use common::{EXAMPLE, Server, connect_as, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -27,6 +28,7 @@ const PUBLIC: &[(&str, &[u8], &str)] = &[
     ("data.json", b"{}", "application/json; charset=utf-8"),
     ("clip.mp4", b"\0\0\0\x18ftypmp42", "video/mp4"),
     ("blob.unknown", b"abc", "application/octet-stream"),
+    ("embed.js", b"globalThis.embedded = true\n", "text/javascript; charset=utf-8"),
 ];
 
 /// The server code of the prebuilt app: its marker must never reach a client.
@@ -95,59 +97,15 @@ fn start_prebuilt(dir: &Path) -> Started {
     start_prebuilt_with(Path::new(EXAMPLE), dir)
 }
 
-struct Reply {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Reply {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
-    }
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-}
-
-/// A raw HTTP request, because a client library cleans up `..` before it sends the path.
-fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
-    request_with_body(server, method, path, headers, b"")
-}
-
-/// [`request`] with a body; a body that is not empty gets its `Content-Length`.
-fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
-    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (name, value) in headers {
-        text.push_str(&format!("{name}: {value}\r\n"));
-    }
-    if !body.is_empty() {
-        text.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    text.push_str("\r\n");
-    let mut bytes = text.into_bytes();
-    bytes.extend_from_slice(body);
-    stream.write_all(&bytes).unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head");
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
-    let headers = lines.filter_map(|l| l.split_once(": ")).map(|(n, v)| (n.to_ascii_lowercase(), v.to_string())).collect();
-    Reply { status, headers, body: raw[split + 4..].to_vec() }
-}
-
-fn get(server: &Server, path: &str) -> Reply {
+pub(crate) fn get(server: &Server, path: &str) -> Reply {
     request(server, "GET", path, &[])
 }
 
-fn navigate(server: &Server, path: &str) -> Reply {
+pub(crate) fn navigate(server: &Server, path: &str) -> Reply {
     request(server, "GET", path, &[("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")])
 }
 
-fn manifest_of(dir: &Path) -> ferrobase_build::BuildManifest {
+pub(crate) fn manifest_of(dir: &Path) -> ferrobase_build::BuildManifest {
     ferrobase_build::read_manifest(dir).unwrap()
 }
 
@@ -317,6 +275,17 @@ fn content_types_follow_the_table() {
     if let Some(style) = style {
         assert_eq!(get(&started.server, &format!("/{style}")).header("content-type"), Some("text/css; charset=utf-8"));
     }
+}
+
+/// F7: `serve` sends no `Cross-Origin-Resource-Policy` and no CORS header with a static file, so a page of another site
+/// can load a public script with `<script src>`; a `fetch` in CORS mode gets no `Access-Control-Allow-Origin`.
+#[test]
+fn a_public_script_has_no_corp_and_no_cors_header() {
+    let started = start_prebuilt(prebuilt());
+    let reply = request(&started.server, "GET", "/embed.js", &[("Origin", "https://other.example"), ("Sec-Fetch-Site", "cross-site")]);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("cross-origin-resource-policy"), None);
+    assert_eq!(reply.header("access-control-allow-origin"), None);
 }
 
 #[test]
@@ -534,7 +503,7 @@ fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_
     let empty = ferrobase_testlog::private_tempdir();
     refused(empty.path(), &[&name(&empty), "build.json"]);
 
-    for value in [5, 1] {
+    for value in [6, 1] {
         let version = prebuilt_copy();
         rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(value));
         refused(version.path(), &[&name(&version), "formatVersion"]);
@@ -670,7 +639,7 @@ fn csp_hash(script: &str) -> String {
 }
 
 /// The sources of `directive` in a policy.
-fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
+pub(crate) fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
     policy
         .split(';')
         .map(str::trim)
@@ -774,6 +743,47 @@ fn html_headers() {
     assert!(!directive(&new_policy, "script-src").contains(&csp_hash(&scripts[1]).as_str()), "the old hash is gone");
 }
 
+/// G73 (F8): the origins of `csp.connectSrc` of each installed package join `connect-src`, after `http.csp`, each once.
+#[test]
+fn the_connect_src_of_the_app_html_has_the_origins_of_the_packages() {
+    let app = example_copy();
+    let manifest = app.path().join("packages/notes/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let with_csp = text.replacen(
+        "capabilities: {",
+        "csp: { connectSrc: ['https://api.a.example', 'https://x.example', 'wss://push.a.example:8443'] },\n    capabilities: {",
+        1,
+    );
+    assert_ne!(with_csp, text);
+    std::fs::write(&manifest, with_csp).unwrap();
+    let data = ferrobase_testlog::private_tempdir();
+    let server = common::start_app_with(app.path(), data.path(), &["--set", r#"http.csp={"connect-src":["https://x.example"]}"#]);
+    let policy = navigate(&server, "/notes").header("content-security-policy").unwrap().to_string();
+    assert_eq!(
+        directive(&policy, "connect-src"),
+        ["'self'", "ws://localhost", "https://x.example", "https://api.a.example", "wss://push.a.example:8443"]
+    );
+    assert_eq!(directive(&policy, "frame-ancestors"), ["'none'"]);
+    // Only `connect-src` grows: the other directives keep their names, their order and their sources.
+    let names: Vec<&str> = policy.split("; ").filter_map(|part| part.split(' ').next()).collect();
+    assert_eq!(
+        names,
+        [
+            "default-src",
+            "script-src",
+            "style-src",
+            "img-src",
+            "font-src",
+            "connect-src",
+            "object-src",
+            "base-uri",
+            "form-action",
+            "frame-ancestors"
+        ]
+    );
+    assert_eq!(directive(&policy, "default-src"), ["'self'"]);
+}
+
 /// Spec 11: each path below `/api/` that no route takes is 404 JSON, not the page fallback; `/api/auth` comes before
 /// the static site.
 #[test]
@@ -843,9 +853,9 @@ fn example_with_a_second_server_package() -> tempfile::TempDir {
     app
 }
 
-/// Plan 4a-2, B6: `build` of an app with two packages that have server code writes format 4 with one entry module for
-/// each package (in the list `server.packages`), and `serve --prebuilt` of that output loads both: the hook of each package
-/// runs on its own collection.
+/// Plan 4a-2, B6: `build` of an app with two packages that have server code writes the current format with one entry
+/// module for each package (in the list `server.packages`), and `serve --prebuilt` of that output loads both: the hook of
+/// each package runs on its own collection.
 #[tokio::test]
 async fn a_prebuilt_output_of_two_packages_loads_both() {
     let app = example_with_a_second_server_package();
@@ -854,10 +864,13 @@ async fn a_prebuilt_output_of_two_packages_loads_both() {
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
     let manifest = manifest_of(&target);
-    assert_eq!(manifest.format_version, 4);
+    assert_eq!(manifest.format_version, ferrobase_build::FORMAT_VERSION);
     let packages: Vec<(&str, &str)> = manifest.server.packages.iter().map(|p| (p.name.as_str(), p.entry.as_str())).collect();
-    // The example's `drive` has server code too, and comes after its peer `notes`.
-    assert_eq!(packages, [("crm", "server/crm.js"), ("notes", "server/notes.js"), ("drive", "server/drive.js")]);
+    // The example's `calendar` and `drive` have server code too; `drive` comes after its peer `notes`.
+    assert_eq!(
+        packages,
+        [("crm", "server/crm.js"), ("calendar", "server/calendar.js"), ("notes", "server/notes.js"), ("drive", "server/drive.js")]
+    );
     for (_, entry) in &packages {
         assert!(manifest.server.files.contains_key(*entry) && !manifest.files.contains_key(*entry), "{entry}");
     }
@@ -920,7 +933,7 @@ async fn a_chunk_of_the_files_of_one_package_gets_the_instance_of_its_package() 
 }
 
 /// Plan 4a-2, ruling 14: a prebuilt output is refused when its packages are not the packages of the app that have server
-/// code, in the same order. The output of the example has `notes` and `drive`; the app has `crm` too.
+/// code, in the same order. The output of the example has `calendar`, `notes` and `drive`; the app has `crm` too.
 #[test]
 fn a_prebuilt_output_whose_packages_differ_from_the_apps_is_refused() {
     let app = example_with_a_second_server_package();
@@ -929,7 +942,7 @@ fn a_prebuilt_output_whose_packages_differ_from_the_apps_is_refused() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
-    assert!(stderr.contains("[notes@1.0.0, drive@1.0.0]") && stderr.contains("[crm@"), "{stderr}");
+    assert!(stderr.contains("[calendar@1.0.0, notes@1.0.0, drive@1.0.0]") && stderr.contains("[crm@"), "{stderr}");
 }
 
 /// `build` of the app with two server packages, and the directory of its output (kept by the returned handles).
@@ -952,6 +965,7 @@ fn a_prebuilt_output_with_the_packages_of_the_app_in_another_order_is_refused() 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    // The reversed list of the build starts with `drive`; the list of the app with `crm`.
     assert!(stderr.contains("[drive@") && stderr.contains("[crm@") && stderr.contains("build the app again"), "{stderr}");
 }
 
@@ -960,7 +974,11 @@ fn a_prebuilt_output_with_the_packages_of_the_app_in_another_order_is_refused() 
 #[test]
 fn a_prebuilt_output_of_another_version_of_a_package_is_refused() {
     let (app, _out, target) = built_with_a_second_package();
-    rewrite_manifest(&target, |m| m["server"]["packages"][0]["version"] = serde_json::json!("9.9.9"));
+    rewrite_manifest(&target, |m| {
+        let packages = m["server"]["packages"].as_array_mut().unwrap();
+        let crm = packages.iter_mut().find(|package| package["name"] == "crm").unwrap();
+        crm["version"] = serde_json::json!("9.9.9");
+    });
     let data = ferrobase_testlog::private_tempdir();
     let output = exit_output(&mut serve_prebuilt_command(app.path(), &target, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);

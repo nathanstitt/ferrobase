@@ -123,10 +123,13 @@ export default defineManifest({
 | `config` | no | Settings of the package: a key name, `type` (`string`, `int`, `bool`, `duration`), `default`, `description`. Each one becomes the key `pkg.<name>.<key>` (section 7.3) |
 | `secrets` | no | Secret settings: a key name and `description`. Each one becomes the secret key `pkg.<name>.<key>` |
 | `capabilities` | no | `fetch` (host patterns), `sql` (true), `listen` (listener names). Section 16 |
-| `client.routes` | no | The directory of client routes, mounted at `/<name>/` (section 14) |
+| `csp` | no | `connectSrc`: at most 16 origins that join `connect-src` of the app HTML (plan G73). Each origin is `https`, `wss`, `http` or `ws`, a host and an optional port, with no path, no `*` and no user. A bad entry, a duplicate or a 17th entry is the error `manifest_csp` |
+| `client.routes` | no | The directory of client routes, mounted at `/<name>/`, or below the app's `ferrobase.packageRoutes.dir` (section 14.1) |
+| `client.publicRoutes` | no | The directory of the public routes, mounted below the app's `ferrobase.packageRoutes.publicDir` (section 14.1). No default |
 | `client.nav` | no | `label`, `icon`, `order`: one entry in the app's navigation |
 | `client.settings` | no | Settings screens: `id`, `label`, `component` (a module path in the package) |
 | `client.help` | no | The directory of help topics (`<id>.md` with front matter) |
+| `client.only` | no | At most 16 folders of the package that hold client code only (one trailing `/` is allowed). Server code that imports a file in one, by any path, fails the server build with `client_code_imported` (section 14.4.10). A folder must not be, hold or be inside `server/` or the migrations folder, and must not hold the server entry, the seed or the schema file (`manifest_client`). No default |
 | `nativeModules` | no | The npm names of the native modules that the client code needs (section 14.3) |
 
 - An unknown field is an error (`manifest_field`). A typo must not turn a feature off with no message.
@@ -529,12 +532,13 @@ The master spec says that after an upgrade the server refuses an old client. Par
 ### 14.1 Routes
 
 - The build makes the route tree from the shell's `app/` directory and from the `client.routes` directory of each package, mounted at `/<package>/`. The rules of One's file routes (5a) apply in each directory.
-- A route of the shell under `app/<name>/` where `<name>` is a package name is a build error (`route_conflict_package`). So a package mount never hides a route of the shell.
-- A route file of a package can import files of its package, `@ferrobase/client`, npm modules and the published schema of its peers. It cannot import a file of another package (`client_cross_package_import`).
+- The app can set the mount directories with `ferrobase.packageRoutes` `{ "dir", "publicDir" }` of its `package.json` (plan 2026-12-22 package-mounts). With `dir` `a/(app)`, the route key of `packages/<p>/routes/x.tsx` is `app/a/(app)/<p>/x.tsx`: the page is `/a/<p>/x`, and the layouts of `app/` down to `app/a/(app)/` wrap it, as they wrap a shell file with that key. With `publicDir` `p`, the route key of `packages/<p>/<publicRoutes>/y.tsx` is `app/p/<p>/y.tsx`: the page is `/p/<p>/y`, with the layouts of `app/` down to `app/p/` and no layout of `dir`. A package with public routes in an app with no `publicDir` is a build error (`route_public_dir_missing`).
+- A route of the shell whose URL path (groups left out) is the mount path of a package (`/<dir path>/<package>`, `/<publicDir path>/<package>`, or `/<package>` with no `dir`) or is below it is a build error (`route_conflict_package`). So a package mount never hides a route of the shell.
+- A route file of a package can import files of its package, `@ferrobase/client`, npm modules, the published schema of its peers, and the entries of its peers by npm name (section 14.4). It cannot import a file of another package by a relative path, by a link, or by a bare name that resolves through `node_modules` (`client_cross_package_import`).
 
 ### 14.2 The package registry of the client
 
-- The build gives the virtual module `ferrobase:packages`. It exports the list of installed packages that have client parts: name, version, `nav`, `settings` (each component as a lazy import), and help topics (the front matter, and the text as a lazy import).
+- The build gives the virtual module `ferrobase:packages`. It exports the list of installed packages that have client parts: name, version, `mount` (the URL path of the routes, or `null`), `publicMount` (the URL path of the public routes, or `null`), `nav`, `settings` (each component as a lazy import), and help topics (the front matter, and the text as a lazy import).
 - The client shell reads it to make the navigation, the settings screens and the help hub. The shell of Ferrobase does not name a package.
 
 ### 14.3 Native modules
@@ -544,6 +548,104 @@ The master spec says that after an upgrade the server refuses an old client. Par
 - The plan of an operator operation compares the native modules of the new set with the list of the current release. A new module is refused (`native_modules_changed`) unless the operator gives `--new-store-binary`. Then each phone with the old binary gets "update the app" (426, 5c).
 - An operation changes the bundle id and the update id of each platform. The OTA release of step 7 makes the new bundle the one that the server names.
 
+### 14.4 Imports between packages (plan 2026-12-22 package-imports)
+
+Ruling 17 is reversed (owner, 2026-12-21). A package can import the published modules of a peer, on the client and on the server. Research: `prep/package-imports.md` of the control folder. Spike: section 14.4.9.
+
+**14.4.1 Publish.** The `exports` field of the package's `package.json` is the one map of public entries (TinyCld review 2026-12-22: one source of truth for Ferrobase, TypeScript and the other tools). The manifest has no `exports` key.
+
+```json
+{ "name": "@acme/notes", "exports": { "./lib/*": "./lib/*.ts", "./ui/*": "./ui/*.tsx", "./forms": "./forms/index.ts" } }
+```
+
+- One map serves the client build and the server build, so a module that both need has one home.
+- A key is `.` or starts with `./`; a target starts with `./`. A key and its target can each have one `*`, which matches any text, `/` included (the rule of Node). An exact key wins over a pattern; of two patterns, the longer text before `*` wins.
+- A target is a string, an array of strings (Ferrobase tries each in turn, as `tsc` does), or a conditions object. Of a conditions object Ferrobase reads `import`, then `default`, and ignores `types`, `require` and `node`. Any other condition is `package_exports`.
+- A `null` target keeps a path private (the rule of Node): `"./client/internal/*": null` beside `"./client/*"`. The key is matched as any other key (an exact key first, then the longer text before `*`), and an import that it matches is `package_export_missing`, with the text of a path that the map does not export. A key whose conditions give no target acts the same. In an array, a `null` is skipped; in a conditions object, a `null` gives no target for that condition, and Ferrobase reads the next condition. A self-import (14.4.2) reads no `exports`, so it still reads such a file. `ferrobase types` (14.4.6) gives a key with a `types` target and no other target that `types` target in `paths`: a type-only import is erased before the build (14.4.4), so it still type-checks. It gives a key with no target of any kind (a `null`) a `paths` entry to `__ferrobase_not_exported__.ts` in the package directory, a file that no package has: TypeScript takes the `paths` pattern with the longest prefix, so `tsc` reports "Cannot find module" for the private path, as the build refuses it.
+- A target with a source extension (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`) names that file. On the client a platform file of the same stem wins (`card.web.tsx` over `card.tsx` on web), as for any app file. A target with no extension resolves to the file with the platform and source extensions, then to `index` in a directory of that name. The file wins over the directory.
+- Only entries are public. An entry can import private files of its own package. A package with no `exports` field publishes nothing to its peers.
+- The `schema` of a package stays an implicit client entry, as today.
+- A target outside the package, a key or target with more than one `*`, or a bad shape is `package_exports`, at the load of the package set. A pattern that matches no file is no error; a missing target is an error at the import (`package_export_missing`).
+- Ferrobase reads `package.json` at each load of the package set (start, operation, and a change in `dev`). For an npm package it is the file of the tarball in the store.
+
+**14.4.2 The name.** An import names the peer by its npm name: `<npm name>/<entry>`.
+
+- The npm name of an installed package: the npm source of an npm package, or the `name` of the `package.json` of a local package. A local package that is imported by name needs a `package.json` with a `name`.
+- The npm name of an absent optional peer: `peerSources` of the importer. A `?optional` import of a peer with no `peerSources` entry is `package_import_unknown`, also when the peer is installed.
+- Two installed packages with one npm name are `package_npm_name_taken`.
+- The build resolves the name by this map, never by `node_modules`. So an operator package, which has no link in `node_modules`, resolves too.
+- A package that imports itself by its own npm name reads any of its own files (no `exports` needed).
+
+**14.4.3 Who can import what.** In a client file and in a server file (seed and data steps too) of package B:
+
+| Import | Legal when | Else |
+|---|---|---|
+| `<A>/<entry>` | A is a required peer of B (a key of `peerVersions`, not in `optionalPeers`) | `package_not_a_peer`, or `package_import_optional` when A is optional |
+| `<C>/<entry>?optional` | C is in `optionalPeers` of B | `package_import_unknown` |
+| a relative path or a link into another package | never | `client_cross_package_import`, `server_cross_package_import` (as today) |
+
+- An entry that the map of the peer does not give is `package_export_missing`.
+- **Server: pure modules only.** The check is made for each import in a server file, not for the map: a wildcard can cover client-only files, and only a server import of one of them is an error. The import closure of the entry that a server file imports must not reach `ferrobase:server`. Else the build fails with `package_import_not_pure`, which names the path from the entry to the module that imports `ferrobase:server`. So code of A never runs with the instance of A for a call of B, and a server export gives no rights of A to B.
+- A pure module of A that more than one package reaches is in a chunk `chunk-<hash>.js`, which has no package instance. A chunk `<package>_<hash>.js` still holds only modules that one package reaches.
+- The shell (app files outside `packages/`) imports installed packages as today: no map judges its plain imports. For `?optional` it uses section 14.4.5. A plain import in the shell of a package that `ferrobase.optionalPackages` names is `package_import_optional`, also when the package is installed: the shell imports such a package only with `?optional`.
+
+**14.4.4 The optional import.**
+
+```ts
+import calendar from '@acme/calendar/api?optional'
+const useEvents = calendar ? calendar.useEvents : () => []
+```
+
+- Types only: `import type { X } from '@acme/calendar/api'`, or an import whose names are all `type`, needs no `?optional`. The build drops it before the import rule, so it needs no installed peer at run time.
+- Only a default import. The value is the namespace of the entry, or `undefined` when C is not installed. A named import, `import * as`, a re-export, or `import()` with `?optional` is `package_import_optional_form`.
+- Presence comes only from the set of installed packages. A C that is only in `node_modules` (a dev dependency) is absent.
+- C installed: the build makes the import `import * as calendar from '<file of C>'`, and replaces each presence test of the binding with `true`, so tree shaking keeps only the members in use (spike: a presence test on a namespace keeps all its exports).
+- C absent: the binding is `undefined`. Nothing of C is in the output.
+- Permitted uses of the binding: a member with a fixed name (`calendar.x`, `calendar?.x`, and in JSX `<calendar.Picker />`), and a presence test (`calendar ? … : …`, `if (calendar)`, `!calendar`, `calendar && …`, a comparison with `undefined` or `null`). `calendar || …` and `calendar ?? …` are not permitted: their value can be the namespace itself, so the build cannot replace them with `true` and cannot see the members (write `calendar ? calendar.x : fallback`). Any other use (`const { x } = calendar`, `calendar[name]`, an argument, a re-export, an assignment) is `package_import_optional_use`. The member names are then always known to the build.
+- **The member check.** For each member of an optional import, and of an `import * as` of a peer entry, a name that the entry does not export is `package_export_missing`, on web, native, dev and server. The build checks it itself, from the export list of the entry, because Rolldown gives only a warning and the second run with shims loses it (spike). An entry with CommonJS exports, or `export *` from CommonJS, is not checked.
+- Install or uninstall of C builds the client and server again (section 13.2). The value is constant for one bundle.
+
+**14.4.5 The shell.** The key below is optional. Only a `?optional` import in the shell needs it; no other part of the build reads it, and the shell never has to name a package. The app declares the packages that the shell imports with `?optional` in its `package.json`:
+
+```json
+{ "ferrobase": { "optionalPackages": { "calendar": "@acme/calendar" } } }
+```
+
+- The key is the package name; the value is its npm name. A `?optional` import in the shell of an npm name that the list does not name is `package_import_unknown`, also when the package is installed. An installed package with another npm name than the list gives is `package_npm_name_taken`.
+- The rules of 14.4.4 apply.
+
+**14.4.6 Types and tools.** `ferrobase types` writes, for each package with an `exports` peer or a `?optional` import, and for the shell:
+
+- `tsconfig.ferrobase.json` with `paths` for each peer entry, with explicit extensions (`"@acme/notes/ui/*": ["<dir>/ui/*.tsx", "<dir>/ui/*/index.tsx", …]`). The package's `tsconfig.json` loads it with `extends`. tsc, the editor, eslint `import-x` and vitest (`resolve.tsconfigPaths`) then find a peer with no link in `node_modules`.
+- For each `?optional` import of an installed C: `declare module '<import>' { const m: typeof import('<npm name>/<entry>') | undefined; export default m }`. For an absent C it writes no `typeof import` (with `skipLibCheck` a failed one becomes `any` in silence); B gives its own declaration, else a catch-all `declare module '*?optional'` with the type `unknown` makes each use an error.
+- `@ferrobase/client/vite` exports a vite plugin for unit tests that gives the same value as the build for `?optional` imports, from the installed set that `ferrobase types` writes.
+- Tools that need set-up: eslint-plugin-import needs `ignore: ['\\?optional$']`; biome `noUnresolvedImports` (off by default) reads `paths` only from `tsconfig.json` itself.
+
+**14.4.7 Dev.** A change of a package's `package.json` (`name` or `exports`), or of the package set, is a full build. A change of a file of A updates the screens of B by Fast Refresh, as for any app file.
+
+**14.4.8 Versions.** A peer upgrade that removes an entry, a named export, or a member that a peer uses fails at the build of the operation, before the migration. Only the outputs that the operation builds are checked. An operation with no running server builds only the server bundle at step 3, so a removed client-only export shows at the next client build (the next start). Without `--native`, an export that only native files use is not checked until the next native build.
+
+**14.4.9 Spike (2026-12-22).** Tools: TypeScript 5.9 and 7.1, vite 8.4, vitest 5.1, biome 2.6, eslint 10 with import-x 4.20. Rolldown 1.3.2.
+
+- tsc follows each entry of an array target in `package.json` `exports`; vite, Node and import-x take only the first. So a map that other tools read too gives one target with an extension for each key (`"./ui/*": "./ui/*.tsx"`), and the generated `paths` carry explicit extensions.
+- vite drops an unknown `?optional` query and gives the default export (`undefined`) of the file: silently wrong without the plugin.
+- `typeof import` of an absent module is `any` with no error under `skipLibCheck`.
+- Rolldown reports `IMPORT_IS_UNDEFINED` (a warning) for `ns.gone`, `ns?.gone`, `ns.gone()` and `ns?.gone?.()`; with shims it reports `SHIMMED_EXPORT`, which the build drops.
+- A presence test on a namespace keeps all exports of the module; a constant test keeps only the used ones.
+- Rolldown puts modules with the same set of reaching entries in one chunk, and does not merge a common chunk of two package entries into one of them. A pure module of A that only B reaches is inlined into `B.js`.
+
+**14.4.10 The border between server code and client code (plan 2026-12-23 wrong-side-imports, G77).** The border holds in both directions. Each refusal names the importer and the whole import chain from the start.
+
+- **Client to server: `server_code_imported`** (web and native builds). Server code is each file under the `server/` of a package, and each file of the package that its server entry, its seed or a data step imports by a relative path, at any depth. `import type` and `export type … from` are no import for this walk. The walk does not go into a `client.only` folder. An inline type import (`import { type X } from`, `export { type X } from`) is followed: the server build keeps it as a bare import, so the file runs on the server. When a file is server code only through such an import, the error has a hint: write `import type` (or `export type`). A relative value import of a `shared/` file from server code makes that file server code (Q14; a later key for shared folders can change this). An import of `shared/` by the npm name of the package is not followed.
+- **Server to client: `client_code_imported`** (server build: entry, seed, data steps and stored step modules). Client code is:
+  - the modules `react-native`, `one`, `ferrobase:packages` and `react-dom`, each with its submodules (ruling 1). `react-dom/server`, `react-dom/static` and their `server.*` and `static.*` forms stay allowed (Q13), and so do `react` and its submodules. A file of the npm package `react-dom` is not judged (ruling 3a): its `server` files `require("react-dom")`.
+  - each file in a `client.only` folder of a package (section 5.2), of the own package or of a peer, by each path: relative, a tsconfig alias, the own npm name, through `shared/`, `export * from`, and a peer entry by npm name (also when its `exports` give it, and with `?optional`). The rule judges the canonical file, so a link cannot hide a client file (ruling 4).
+  - each file in a folder of the app's `ferrobase.clientOnly` (Q11).
+- The build judges each import at resolve time, before the target loads (G4). So `client_code_imported` comes before a parse error of the target ("Flow is not supported"), before `server_node_builtin`, and before `unresolved_import` for a module that is not installed.
+- Each importer of the server graph is judged, an npm module too (ruling 3). A `require()` in a `try` block counts: an npm module that does `try { require('react-dom') } catch {}` is refused.
+- `import type` and `export type … from` are always no import for this rule (ruling 8). `import { type X }` is also no import for a fixed client module, a relative path, or the npm name of a package of the app: the build blanks it. `export { type X } from` is no import only for a fixed client module or a relative path. In all other cases, the build can refuse the form (fail closed), so write `import type` or `export type`. A value import whose names are used only as types is a value import (ruling 9).
+- Other view libraries (`react-native-web`, `expo-*`, `lucide-react-native`) are not in the list: they fail as before or build (ruling 19).
+
 ### 14.5 Client slots (plan 2026-12-22 client-slots, G32)
 
 - **Declare.** `client.slotTypes: { '<name>': '<path>#<Type>' }` declares the slot `<package>.<name>`. `<name>` matches `^[a-z][a-zA-Z0-9]{0,63}$` (the name rule of RPC names and registries). `<path>` is a file of the package (the rule of a settings `component`, no hidden part and no empty part: `a//b` and `a/` are refused). `<Type>` is an exported type of that file, `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`. At most 64 slots. Only packages declare slots: the app has no slot.
@@ -551,7 +653,7 @@ The master spec says that after an upgrade the server refuses an old client. Par
 - **Who may give.** `<definer>` is the package itself, a required peer or an optional peer. Else `slot_not_a_peer`. An installed definer that does not declare `<name>` is `slot_unknown`, also one with no client part (a Rust package with no companion: `ClientPackage.absent_optional_peers` holds only the optional peers that are not installed); a required definer that is not installed is `slot_unknown` too. An optional definer that is not installed: the entries of that key are left out, and none of their files is in the build. The definer has no allow list: a package is trusted code (owner, S1). Each client build runs these checks over the set, in `PackagesModules::of`, and stops at the first entry in package name order.
 - **Read.** `ferrobase:packages` exports `slots` (one key for each slot of an installed definer, an empty list when no entry) and `slot(name)` (the list, or an empty list for a name that no installed package declares, `__proto__` included). `slots` is a frozen null-prototype object; each list and each entry is frozen too. An entry is `{ slot, package, order, load }`; `load()` gives the module (`{ default }`), as a settings screen does. Order: `order`, then package name, then the place in the manifest. A package with only slot types or slot entries is not in `packages`.
 - **Lazy.** Each entry is a lazy import of `ferrobase:packages/file/<package>/<path>`, with the purpose `Slot`: on web its own chunk, out of the first chunk; native and dev as a settings screen. An entry whose path does not resolve is `slot_entry_missing`, which names the file that declares the entry. A target in another package is `client_cross_package_import`; a target that is no script, outside its package or hidden is `file_refused`, as for a settings screen. A path that is both a settings component and a slot entry of one package gives `settings_component_missing`. In `dev`, a Create or a Delete of an entry file is a full build of the routes; an edit is a Fast Refresh.
-- **Types.** `ferrobase types` writes `ferrobase-slots.ts` at the root of each package that declares a slot or gives an entry to an installed definer, and at the app root when an installed package declares a slot. A package file augments `interface SlotTypes` of `ferrobase:packages` with each slot of the package, of its required peers and of its installed optional peers, and checks each own entry of those slots with `<default export> satisfies <Type>`. The app file augments each slot and checks nothing. A type file resolves as `<path>`, `.ts`, `.tsx`, `.d.ts`, `/index.ts`, `/index.tsx`; the import carries the resolved extension. An entry file resolves as `<path>`, `.ts`, `.tsx`, `.js`, `.jsx`, then `/index` with each of these; with none, the generated file imports and checks the first of `.web.tsx` and `.web.ts` and the first of `.native.tsx` and `.native.ts`, each that exists. A type file that does not exist is `slot_type_missing`, and the command then writes no file. An npm package gets no file. A file that is no longer due and has the generated first line is removed. `slot('x.y')` is typed by `SlotTypes` (`unknown` for a slot that no file declares). The file is a source file: commit it. `serve` without `--prebuilt` writes the files at start and only warns when it cannot. `build` does not check them (no build reads them).
+- **Types.** `ferrobase types` writes `ferrobase-slots.ts` at the root of each package that declares a slot or gives an entry to an installed definer, and at the app root when an installed package declares a slot. A package file augments `interface SlotTypes` of `ferrobase:packages` with each slot of the package, of its required peers and of its installed optional peers, and checks each own entry of those slots with `<default export> satisfies <Type>`. The app file augments each slot and checks nothing. Each file loads the declarations of `ferrobase:packages` itself (`/// <reference types="@ferrobase/client/packages" />`), so a package that is a tsconfig project of its own (14.4.6) checks it too. A type file resolves as `<path>`, `.ts`, `.tsx`, `.d.ts`, `/index.ts`, `/index.tsx`; the import carries the resolved extension. An entry file resolves as `<path>`, `.ts`, `.tsx`, `.js`, `.jsx`, then `/index` with each of these; with none, the generated file imports and checks the first of `.web.tsx` and `.web.ts` and the first of `.native.tsx` and `.native.ts`, each that exists. A type file that does not exist is `slot_type_missing`, and the command then writes no file. An npm package gets no file. A file that is no longer due and has the generated first line is removed. `slot('x.y')` is typed by `SlotTypes` (`unknown` for a slot that no file declares). The file is a source file: commit it. `serve` without `--prebuilt` writes the files at start and only warns when it cannot. `build` does not check them (no build reads them).
 - **Collections by name.** The virtual module `ferrobase:packages/schemas` exports `schemas` (also the default), a frozen null-prototype object. It holds, by package name, the default export of the `schema` module of each JS package with a schema and a client part. A client part is routes, nav, settings, help, slot types or slots. A server-only package has no `collectionByName` address (owner, S2). A `schema` file that does not resolve is `file_refused`. `createFerrobaseContext(connection, userId, { schemas, builtins })` gives `collectionByName(address)`. The address is `<package>/<collection>`, or `<collection>` for a built-in. `builtins` is a record of handles, default `ferrobaseSchema.collections`. An app with `users.ts` gives `{ ...ferrobaseSchema.collections, users: appUsers.users }`. A collection is read from `schemas[<package>].collections` with `Object.hasOwn`, never from the schema object itself: a `Schema` also has the keys `compiled` and `collections`. The result is the same collection object that `collection({ package, collection: handle })` gives, or `undefined` for an unknown address (also `ferrobase/<x>`, an address with more than one `/`, `__proto__` and `constructor`). `useCollectionByName(address)` is the hook. Access does not change: the rules of the collection decide.
 - **Server.** Slots and `ferrobase:packages/schemas` are client only; server code that imports them fails the server bundle, as for `ferrobase:packages`. The server counterpart is G5 (registries); a slot name and a registry name have the same grammar and separate name spaces.
 
@@ -611,12 +713,12 @@ export default defineSeed(async (ctx) => {
 A seed writes most dates relative to one anchor day, so the data stays fresh. A fixed date stays allowed.
 
 - **The anchor** is the UTC day of the start of the seed clock (`seed.clock`): `2026-01-01` for `fixed`, the day for `today` and for `YYYY-MM-DD`. It is the same for each package of a run; it does not move with the ticks of the clock.
-- **Midnight** is UTC midnight of the anchor day minus `seed.utcOffsetMinutes` (an optional sign and digits, from -840 to 840, default 0; the same input paths as `seed.clock`: `--set` of `dev`, the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, `.env`, `[seed] utcOffsetMinutes` for `ferrobase seed`, and `ferrobase.seed.utcOffsetMinutes` in `package.json` as a number or a string). Another value stops the start with `invalid_config`, which names the key and its source. The offset is an input of the snapshot key.
+- **Midnight** is UTC midnight of the anchor day minus `seed.utcOffsetMinutes` (an optional sign and digits, from -840 to 840, default 0; the same input paths as `seed.clock`: `--set` of `dev` and of `test-server`, the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, `.env`, `[seed] utcOffsetMinutes` for `ferrobase seed`, and `ferrobase.seed.utcOffsetMinutes` in `package.json` as a number or a string). Another value stops the start with `invalid_config`, which names the key and its source. The offset is an input of the snapshot key.
 - **A moment** is an interval from midnight: a sign, then `<n>d`, `<n>h`, `<n>m` in this order, each at most once, at least one, at most 6 digits each, at most 32 characters (`-1d`, `+10m`, `+1d10m`, `+2h30m`). Hours above 23 and minutes above 59 are permitted. A day is 24 hours. The value is the ms of a `date` field, always a whole minute. Any other text is an error.
 - **A day** (`YYYY-MM-DD`, for a `text` field) is `{ days }` (|days| ≤ 3,660,000), `{ months, day? }` (|months| ≤ 120,000) or `{ years, month?, day? }` (|years| ≤ 10,000) from the anchor. `day` is 1 to 31 or `'end'`, by default the anchor's day; `month` is 1 to 12, by default the anchor's month. A day after the end of its month becomes the last day (29 February becomes 28 February in a common year). A field of another form, a value that is not an integer or is out of range, and a result year outside 1 to 9999 are errors.
 - **The anchor argument** is `{ day, utcOffsetMinutes }` (`SeedAnchor`). Each call checks it: `day` a real `YYYY-MM-DD` from 1970-01-01 to 9999-12-31, the offset an integer from -840 to 840.
 - **In a seed:** `ctx.clock` is a frozen object, built for each seed call from the `clock` of `SeedRunInfo`: `day`, `utcOffsetMinutes`, `at(interval, day?)` (`day` replaces the anchor day; the offset stays) and `dayAt(spec)`. A `RangeError` or `TypeError` of the shared module becomes the error `invalid_seed_date`. A Rust package reads `SeedContext::clock_day()` and `SeedContext::utc_offset_minutes()`; it has no `at` or `dayAt`.
-- **In a test:** `at(interval, anchor)` and `dayAt(spec, anchor)` of `@ferrobase/client/seed` (with the types `SeedAnchor`, `SeedInterval`, `DaySpec`), for example with the `seed` of the ready line of the test server (`{"day","startMs","utcOffsetMinutes"}`; `server.seed` of `startServer`). They throw `RangeError` for a bad value and `TypeError` for a wrong type. The file is `client/src/seed-clock.js`. The engine embeds the same file as the module `ferrobase:seed-clock`, which only the runtime module can import, so the two cannot disagree when the app's `@ferrobase/client` has the version of the binary. No code of it reads a local time, a global or a prototype method when a function runs.
+- **In a test:** `at(interval, anchor)` and `dayAt(spec, anchor)` of `@ferrobase/client/seed` (with the types `SeedAnchor`, `SeedInterval`, `DaySpec`), for example with the `seed` of the ready line of the test server (`{"day","startMs","utcOffsetMinutes","env","key"}`; `server.seed` of `startServer`). They throw `RangeError` for a bad value and `TypeError` for a wrong type. The file is `client/src/seed-clock.js`. The engine embeds the same file as the module `ferrobase:seed-clock`, which only the runtime module can import, so the two cannot disagree when the app's `@ferrobase/client` has the version of the binary. No code of it reads a local time, a global or a prototype method when a function runs.
 - **A later run** with a later clock gives new values, and `ctx.put` rewrites the dated rows that the seed owns. A run with the same clock and offset changes nothing.
 - **Through a running server:** `ferrobase seed` on a directory that a server holds sends the op `seed.run`, which uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command.
 
@@ -636,6 +738,7 @@ Part 3a says that package code is trusted with the data and bounded in resources
 | Server code cannot read a private table of a Rust package or the tables `_packages`, `_package_ops`, `_package_lock` | The authorizer |
 | A route of package A cannot answer at a path of package B | The router dispatches by the first segment |
 | A JS package cannot declare a top-level path, a registry or a private table | The validator of the manifest and the catalogue |
+| A package imports another package only through an entry of its `exports`, by npm name, and only from a peer (14.4.3); on the server only a pure entry, so code of A never runs with the instance of A for a call of B | The resolve step of each build (`package_not_a_peer`, `package_import_optional`, `package_import_unknown`, `package_export_missing`), the old rules for a relative path or a link (`client_cross_package_import`, `server_cross_package_import`), and the purity check of the server bundle (`package_import_not_pure`) |
 
 - The authorizer of raw SQL knows the package of each statement, because the side request carries the package of its module. A raw statement of package A that names a table of a package that is not its peer fails with `sql_not_a_peer`.
 - Client access is unchanged: the rules of each collection decide, as in 1b.
@@ -787,7 +890,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 14. Ruling: versions are SemVer 2.0 with no build metadata; ranges have npm's syntax and npm's pre-release rule, through `nodejs-semver` **[hard]** — packages come from npm, and developers know that syntax — the rules of a range are a public semantics.
 15. Ruling: settings and secrets of a package are `pkg.<package>.<key>` (env `FERROBASE_PKG_<PACKAGE>_<KEY>`); `app.*` of 1e-1 is released **[hard]** — one form for both kinds; core sections such as `mail` stay apart from the keys of a package (`pkg.mailproto.*`) — operators write these names in files and env.
 16. Ruling: one Rolldown build of server code for the set, one module for each package, shared chunks for npm modules, and `ferrobase:server/<package>` by a resolve hook — the package of each call comes from the module, never from JS text; shared npm code is loaded once — a bug in the resolve hook would give a call the wrong package; tests cover each primitive.
-17. Ruling: a package file cannot import a file of another package, on the server and on the client — packages meet through collections, registries and RPC; an import would make a peer a build dependency — a shared helper must go in an npm module.
+17. Ruling (reversed by the owner 2026-12-21; see section 14.4): a package file can import a published entry of a peer by the peer's npm name, on the client and on the server (pure modules only on the server); any other file of another package stays refused — a shared module needs one home, and an npm module is no editable clone — a peer is a build dependency, so an upgrade of A can be refused until B changes.
 18. Ruling: hooks of one kind on one collection run in package order: owner first, then dependency order, then name order — deterministic and predictable — a dependant cannot run before the owner.
 19. Ruling: only Rust declares registries in sub-project 4; a Rust package's registry names start with `<package>.` — 3c ruling 3; a typo is a load error — JS packages cannot make extension points for each other yet.
 20. Ruling: `One` stays "one entry for each package" — 3c defined it so — a consumer that needs one in all needs a new cardinality.
@@ -885,7 +988,7 @@ Sub-part 4a-1 (the model and the data layer) made these decisions. Where one dif
 - `@ferrobase/client/manifest` is part of the binary. The server never reads it from `node_modules`, and a bare import of another name is refused (`manifest_import`).
 - The schema builder is resolved from `node_modules` of the app root, which is code that the operator trusts, never from a package.
 - A type error of the manifest names its field. A map is read in name order. A message is cut at 120 characters.
-- The codes `manifest_peers`, `manifest_key`, `manifest_capability`, `manifest_client`, `manifest_description`, `manifest_native_module` and `manifest_bundle_failed` are public codes.
+- The codes `manifest_peers`, `manifest_key`, `manifest_capability`, `manifest_csp`, `manifest_client`, `manifest_description`, `manifest_native_module` and `manifest_bundle_failed` are public codes.
 - A package directory whose name starts with `.` is skipped. A dangling link is reported with a fixed code. Failures are listed in name order. A name in `ferrobase.packages` stops the load (`package_source_later`; in 4g an npm name is an npm package and loads: see the block of 4g below).
 
 **Migrations**
@@ -962,7 +1065,7 @@ Sub-part 4d (seed data) made these decisions. Where one differs from the text ab
 
 **Clock, ids and random source**
 
-- The seed clock (ruling 4): one counter `ticks`. A read of `Date.now()`, `new Date()` or `newId()` by a seed call adds 1 ms. `seed.clock` is `fixed` (the default: the start is `2026-01-01T00:00:00.000Z`), `today` (the start is 12:00:00.000 UTC of the UTC day of the run) or a day `YYYY-MM-DD` from 1970-01-01 to 9999-12-31 (the start is 12:00:00.000 UTC of that day; plan 2026-12-22 seed-clock-day). Noon and not midnight: the local date is the same day from UTC−11 to UTC+11. Another value is `invalid_config` at the start, with the key and its source. The ready line of `test-server` of an app with a seed has `"seed": {"day", "startMs"}` (`TestServer.seed` of `@ferrobase/client/testing`). The time part of an id does not follow the clock, so ids are the same on each day. A read by the writer or the job runner adds nothing.
+- The seed clock (ruling 4): one counter `ticks`. A read of `Date.now()`, `new Date()` or `newId()` by a seed call adds 1 ms. `seed.clock` is `fixed` (the default: the start is `2026-01-01T00:00:00.000Z`), `today` (the start is 12:00:00.000 UTC of the UTC day of the run) or a day `YYYY-MM-DD` from 1970-01-01 to 9999-12-31 (the start is 12:00:00.000 UTC of that day; plan 2026-12-22 seed-clock-day). Noon and not midnight: the local date is the same day from UTC−11 to UTC+11. Another value is `invalid_config` at the start, with the key and its source. The ready line of `test-server` of an app with a seed has `"seed": {"day", "startMs", "utcOffsetMinutes", "env", "key"}` (`TestServer.seed` of `@ferrobase/client/testing`). The time part of an id does not follow the clock, so ids are the same on each day. A read by the writer or the job runner adds nothing.
 - Ids (ruling 5): `newId()` has the time `2026-01-01T00:00:00.000Z` plus the tick and 10 bytes of the random stream. The id of a user from `ctx.users.create` without `id` comes from the email address only.
 - The random stream (rulings 3 and 34): one ChaCha20 generator for each environment and package, from the SHA-256 of `ferrobase-seed/1/<env>/<package>`. A value at the load of a module is not from the seed source. Codes, tokens and the keys that the server makes stay random from the OS.
 - `ctx.id(key)` (ruling 31) is a stable id from the package, the environment and a key of the seed. The order of the code does not change it.
@@ -1243,3 +1346,60 @@ The plan of client slots (G32) made these decisions. Where one differs from the 
 - Ruling 25: the unit test of `client_dirs_of` (session.rs) guards the dev rule above; the dev test of a Create checks the result that the user sees.
 - The example (Task 7): the slot `notes.cards` with an entry of `drive`, so `drive` requires `notes`.
 - Ruling 26: a test runs the generated `ferrobase:packages` module in QuickJS to check `slot()`, because a built chunk cannot run alone. One e2e test in `e2e/packages.spec.ts` opens the cards page.
+
+The plan of imports between packages (G25, G50) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-22-package-imports.md`; "ruling n" is a ruling of that plan or of its ledger. Section 14.4 has the rules; the README section "Imports between packages" has the guide.
+
+**The map (14.4.1, 14.4.2)**
+
+- Ruling 1: the map is `exports` of the package's `package.json`. The manifest, the compiled manifest and the stored row do not change. The binary reads the file at each load of a package set: `<dir>/package.json` of a local package, and the file of the canonical directory of an npm package (`node_modules/<npm>` of the base set, or the module tree of an operator package). A bad map stops the load with the `ManifestError` `package_exports`, with the file and the field `exports` or `exports["<key>"]`.
+- Ruling 2: the shape. A string, an array or a conditions object at the top stands for `{".": value}`; a mix of `./` keys and other keys is refused. An array has at most 16 items; a target has at most 4 levels of objects and arrays; a map has at most 256 keys. Of a conditions object, `import` then `default` give targets in that order; `types`, `require` and `node` are ignored; each other condition is refused. At most one `*` in a key and in each target. A `*` target under a key with no `*` is refused, and a key that ends in `/` is refused. A key and the static text of a target have 1 to 255 bytes, no `\`, `?` or `#`, and no empty, `.`, `..`, dot-first or `node_modules` part. A key whose value gives no target (a `null`, or only ignored conditions) publishes nothing, and hides the paths that it matches from a shorter pattern (TinyCld request B, Task 8b).
+- Ruling 3: the match and the file. An exact key first; else the pattern with the longest prefix, then the longest key, then byte order (Node). The substituted path is checked part by part again (at most 1024 bytes), and the canonical file must be inside the canonical package directory; else `package_export_missing`. The first target that resolves wins.
+- Ruling 16: one npm name for two installed packages is the code `package_npm_name_taken` (a `BuildError`, from `PackageImports::new`), not the solver's `package_name_taken`, so no code has two meanings. A shell entry whose package is installed with another npm name, or whose npm name another installed package has, is the same code. `app_optional_packages` and `package_exports` are `ManifestError`s of the binary.
+
+**The shell (14.4.3, 14.4.5)**
+
+- Ruling 9: the shell keeps its plain imports as before (no map). Only its `?optional` imports use the map, through `ferrobase.optionalPackages` (`AppKey::OptionalPackages`). A bad value stops the load with `app_optional_packages`.
+- Ruling 20: `ferrobase.optionalPackages` is optional. No key is an empty map. No build step reads it except the judge of the shell's imports.
+- Review of Task 4 (I2): a plain import of an optional peer, installed or not, is `package_import_optional`, so an absent peer never resolves to a dev dependency of its npm name. In the shell this is true for each package of `optionalPackages` (14.4.3, last bullet).
+- Review of Task 4 (I3): `calendar || …` and `calendar ?? …` are not permitted uses of an optional binding (14.4.4).
+
+**The optional import and the member check (14.4.4)**
+
+- Ruling 11: the member check reads the export list of the entry with the build's own Oxc parse: declarations, `export { … }`, `export { … } from`, `export default`, `export * as n from`, and `export * from '<relative>'` followed inside the package (at most 64 files, cycle-safe). An `export *` from an npm module or another package, CommonJS exports, or a file that does not parse makes the list unknown: not checked.
+- Ruling 18: type-only imports. The client builds drop `import type …` and an import whose names are all `type` in Oxc, before `resolve_id`. The server build keeps `import { type X } from '<s>'` as `import '<s>'`, so the `?optional` step of each build blanks each type-only import of an npm name of the map before the rule. The line count stays. An import with one value name is not type-only.
+
+**The server (14.4.3)**
+
+- Ruling 13: the server `Owners` also holds each map package that is not an input (`input: false`). Only input owners make roots and entries; ownership covers all. A server chunk is `<p>_[hash].js` when it holds a file of `p` and only `p` reaches it; else `chunk-[hash].js`, which has no package instance.
+- Ruling 19: purity is judged for each import in a server file, not for the map. A wildcard can cover a file that imports `ferrobase:server`; only a server file's import of an entry whose closure reaches it is `package_import_not_pure`. A client file's import of such an entry is the client guard's `server_code_imported`.
+- Task 8b (coordinator): each `server_code_imported` refusal names the importing file and the import chain from the start of the graph (`a > b > c`).
+
+**Types and tools (14.4.6)**
+
+- Ruling 14: `ferrobase types` writes `tsconfig.ferrobase.json` and `ferrobase-optional.d.ts` in each local package directory that needs them and at the app root for the shell, and `<app>/ferrobase-installed.json`. Paths are relative to the file. TypeScript replaces `paths` on `extends`, so the file holds the app's own `paths` (rebased), then the peer entries (a peer key replaces an app alias of the same key), then the package's own npm name. A key with only a `types` target gets that target; a key with no target gets a path to `./__ferrobase_not_exported__.ts` (Task 8b). The command reads only the packages of the app; `serve` does not write these files. The app's own `paths` come from the `extends` chain of the app's `tsconfig.json` with each generated `tsconfig.ferrobase.json` left out (the name and the note "Generated by ferrobase types."; a file of the user with that name stays), so a root that loads the generated file for the shell never gets the peer entries back as app paths (review of Task 9).
+- Review of Task 6 (I1): `ferrobase-installed.json` is scoped by importer: one scope for each package directory and `.` for the shell, each with the npm names that its files may import with `?optional` and their presence. The vite plugin judges an importer by the deepest scope that holds it, as the build judges it by its own manifest.
+- Ruling 15: `@ferrobase/client/vite` exports `ferrobaseOptional(options?: { app?: string })`. `app` defaults to the vite `root`. The plugin reads `ferrobase-installed.json` and fails with "run ferrobase types" without it.
+- Task 8: a package with its own `tsconfig.json` gets a generated `server/tsconfig.json` that extends it, so `tsc -p` of the server code reads the peer entries. An app with one root project must add a package `tsconfig.json` to use peer imports in that package; the example's root project leaves out `packages/drive`. Task 8c: the generated server `tsconfig.json` leaves out `**/*.test.*` and `**/*.spec.*`.
+- Known limits of `tsc` (review of Task 6): `tsc` accepts a plain import of an installed optional peer and a server import of `<npm>/schema`, which the build refuses; the build decides. Under TypeScript 6 and older, a `baseUrl` in the `extends` chain rebases the generated paths.
+
+**Codes**
+
+- Ruling 17: `npm_dependency_is_package` stays; its text names the fix: `<name> is a Ferrobase package; name it in peerDependencies and in peerVersions, and import its exports by its npm name`.
+
+The plan of package mounts (G33) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-22-package-mounts.md`; "ruling n" is a ruling of that plan. Section 14.1 has the rules; the README section "The mount" has the guide.
+
+**The keys**
+
+- Ruling 1: the app key is `ferrobase.packageRoutes`, an object `{ "dir", "publicDir" }`, both optional (`AppKey::PackageRoutes`). `null` is the same as no key. Another value, and an unknown key inside it, is `app_package_routes`.
+- Ruling 2: the manifest key is `client.publicRoutes`, a directory of the package with no default. It is the last key of the compiled `client` object. The Rust `ClientDecl` has `public_routes`. `client.routes` and `client.publicRoutes` that are the same directory, or one inside the other, are `manifest_client`.
+- Ruling 4: `dir` and `publicDir` have 1 to 8 parts: a name of `[a-z0-9-]` (1 to 32 characters) or a group `(<name>)`. The URL path of `publicDir` is not empty. Its first segment is not a name of `RESERVED_MOUNTS` and not the first segment of a core path. The two URL paths differ, and neither is below the other. At load, a URL path that is, holds or is below a declared top-level path of an installed Rust package is also `app_package_routes`. The code is a `ManifestError` at load and a `BuildError` in the build, from one check function.
+
+**The mounts**
+
+- Ruling 3: no `dir` keeps the mount `/<package>`. Public routes in an app with no `publicDir` are `route_public_dir_missing`: a public page never gets the session layouts by accident.
+- Ruling 5: the route key of a package file is `app/<dir>/<package>/<rel>`, or `app/<publicDir>/<package>/<rel>`. The layout chain of a package page is the chain of a shell file with that key. The conflict check compares URL paths with the groups left out. A mount of routes that is, holds or is below a mount of public routes is `route_conflict_package` (review of Task 1, M1).
+- Ruling 8: each route directory of a package is its own mount. A file is checked against the directory of its own mount. A file in two mounts as one real file (the same device and inode on unix) is `invalid_route_file` (reviews of Tasks 1 and 2).
+- Ruling 6: `ferrobase:packages` gives `mount` (the URL path, groups left out, or `null`) and `publicMount` (or `null`). A package with only public routes is in the list. The nav entry links to `mount`.
+- Ruling 7: a DAV alias keeps its requests for DAV clients. Only a `GET` or `HEAD` with no `Authorization: Basic` (a browser) goes to the web shell. With a `dir`, the web routes of the package are not at the alias.
+- Conflict C1: one build reads `package.json` for the mounts once. `RouteScan` carries the mounts to the module `ferrobase:packages` and to the entry check.
+- A prebuilt directory records no input of the app's `package.json`: build again after a change of `packageRoutes`. `dev` makes a new engine when the root `package.json` changes.

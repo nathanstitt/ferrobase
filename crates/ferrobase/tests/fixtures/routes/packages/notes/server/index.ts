@@ -2,6 +2,12 @@
 // name the path.
 import { kv, routes } from 'ferrobase:server'
 
+// The object of the test build of the engine: `wait(name)` holds a call until the test opens the gate `name`. This file
+// is built, not type-checked: the fixture has no `package.json`.
+declare const __test: {
+    wait(name: string): Promise<void>
+}
+
 const bytesOf = (text: string): Uint8Array => new TextEncoder().encode(text)
 
 // A private route: the caller and nothing else.
@@ -19,6 +25,11 @@ routes.get(
     },
     { public: true }
 )
+
+// The value of the request header `x-test`, sent back in the answer header `x-echo`.
+routes.get('/echo', async (request) => new Response('echo', { headers: { 'x-echo': request.headers.get('x-test') ?? '' } }), {
+    public: true,
+})
 
 routes.get('/plain', async () => new Response('plain'), { public: true })
 
@@ -117,6 +128,25 @@ routes.get(
         return new Response(stream)
     },
     { public: true }
+)
+
+// Routes that wait off the CPU at the gate `name` (as for the answer of a slow `fetch`), then answer 200
+// (`tests/routes_under_load.rs`): the CPU limit does not count the wait, and the wall backstop ends it.
+routes.get(
+    '/slow/:name',
+    async (_request, ctx) => {
+        await __test.wait(ctx.params.name)
+        return new Response('slow')
+    },
+    { public: true }
+)
+routes.get(
+    '/slow-stream/:name',
+    async (_request, ctx) => {
+        await __test.wait(ctx.params.name)
+        return new Response('slow-stream')
+    },
+    { public: true, stream: true }
 )
 
 // A route of another method on one path, for the 405 answer.
