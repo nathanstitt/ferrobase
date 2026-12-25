@@ -316,7 +316,9 @@ fn ota_patch_keeps_the_apps_own_hunks() {
     std::fs::create_dir_all(app.join("patches")).unwrap();
     let file = app.join(PATCH_FILE);
     let (esm, cjs) = (app_section("dist/esm/router/foo.mjs"), app_section("dist/cjs/router/foo.cjs"));
-    std::fs::write(&file, format!("{}{esm}{cjs}", old_owned_section(ANDROID_LAUNCHER))).unwrap();
+    // The last section of the old file (the one that sorts first) has no final line end: the new file gives it one.
+    let cjs_bare = cjs.strip_suffix('\n').unwrap();
+    std::fs::write(&file, format!("{}{esm}{cjs_bare}", old_owned_section(ANDROID_LAUNCHER))).unwrap();
     let output = run(&["ota", "patch", "--app", text(&app)]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{PATCH}{cjs}{esm}"), "the embedded patch, then the app's sections");
@@ -374,6 +376,13 @@ fn ota_patch_refuses_an_unreadable_patch_file() {
         assert!(std::fs::read(&file).unwrap() == bytes, "a refused file was changed");
         assert_eq!(std::fs::read_dir(app.join("patches")).unwrap().count(), 1, "no temporary file is left");
     }
+    // A file with CRLF line ends names that cause.
+    let crlf = router.replace('\n', "\r\n").into_bytes();
+    std::fs::write(&file, &crlf).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+    assert_eq!(error_code(&output), "patch_unreadable");
+    assert!(stderr(&output).contains("the file has CRLF line ends"), "{}", stderr(&output));
+    assert!(std::fs::read(&file).unwrap() == crlf, "a refused file was changed");
 }
 
 /// Task 26: the mail header of `git format-patch` before the first section is a header, not an unreadable file.
@@ -672,6 +681,26 @@ fn a_failed_write_leaves_no_temporary_file() {
         .unwrap();
     assert_eq!(error_code(&output), "io_error");
     assert_eq!(std::fs::read_dir(app.join("patches")).unwrap().count(), 0, "a temporary file is left");
+}
+
+/// Task 26 review, M1: the warning `replaced <path>` comes before the write, so a write that fails (here: a file size
+/// limit of 0 bytes) still gives it.
+#[test]
+fn the_replaced_warning_comes_before_the_write() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    std::fs::create_dir_all(app.join("patches")).unwrap();
+    let old = old_owned_section(ANDROID_LAUNCHER);
+    std::fs::write(app.join(PATCH_FILE), &old).unwrap();
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" ota patch --app \"$1\" --json", env!("CARGO_BIN_EXE_ferrobase"), text(&app)])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(error_code(&output), "io_error");
+    assert_eq!(replaced_paths(&output), std::collections::BTreeSet::from([ANDROID_LAUNCHER.to_string()]), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(app.join(PATCH_FILE)).unwrap(), old, "a failed write changed the file");
 }
 
 #[test]

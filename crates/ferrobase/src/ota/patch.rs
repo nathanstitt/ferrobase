@@ -169,6 +169,9 @@ fn sections(text: &str) -> Result<Vec<Section<'_>>, String> {
     for (number, line) in text.split_inclusive('\n').enumerate() {
         let bare = line.strip_suffix('\n').unwrap_or(line);
         if bare.starts_with("diff --git ") {
+            if bare.ends_with('\r') {
+                return Err(format!("line {}: the file has CRLF line ends", number + 1));
+            }
             let path = section_path(bare)
                 .ok_or_else(|| format!("line {} does not name one path as `diff --git a/<path> b/<path>`", number + 1))?;
             if let Some((from, before)) = start.replace((at, path)) {
@@ -347,8 +350,10 @@ fn check_no_other_patch(root: &Path, entry: &str, ours: &Path) -> Result<(), Pat
 /// [`PatchError::Io`] (also for a read-only patch file of other bytes). Nothing is written on an error.
 ///
 /// The app's own sections of an old patch file (of files that the embedded patch does not change) are kept, after the
-/// embedded patch. A section of a file of the embedded patch is replaced: an older ferrobase wrote it.
-pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
+/// embedded patch. A section of a file of the embedded patch is replaced: an older ferrobase wrote it. `before_write`
+/// gets the paths of the replaced sections (in path order) before the file is written, so that a write that fails or
+/// stops does not lose the warning; it is not called when nothing is replaced.
+pub fn write_patch(app: &Path, before_write: &mut dyn FnMut(&[String])) -> Result<Written, PatchError> {
     let one = installed_one(app)?.ok_or_else(|| PatchError::NotInstalled { app: app.to_path_buf() })?;
     if one.version != ONE_VERSION {
         return Err(PatchError::UnsupportedVersion { found: one.version });
@@ -392,6 +397,9 @@ pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
             (text, kept, replaced)
         }
     };
+    if !replaced.is_empty() {
+        before_write(&replaced);
+    }
     // A temporary file and a rename: a stopped write leaves the old file or the new one, never a part.
     let tmp = dir.join(format!(".one@{ONE_VERSION}.patch.tmp-{}", std::process::id()));
     std::fs::write(&tmp, &text).map_err(|source| {
@@ -406,7 +414,8 @@ pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
 }
 
 /// Ok when One is not installed in the app (an app with no One has no launcher), or when each file of the embedded
-/// patch has the patched SHA-256 of the lock and each launcher file has the marker line.
+/// patch has a line in the lock, each file of the lock has its patched SHA-256 and each launcher file has the marker
+/// line.
 ///
 /// # Errors
 ///
@@ -427,8 +436,8 @@ pub fn check_installed(app: &Path) -> Result<(), PatchError> {
             ),
         });
     }
-    // The files are the files of the embedded patch, not the lines of the lock: a file that the patch changes and the
-    // lock does not name is refused, never passed. They are checked in the order of the lock (the launchers first).
+    // Each file of the embedded patch must have a line of the lock: a file that the patch changes and the lock does not
+    // name is refused, never passed. Then each line of the lock is checked, in its order (the launchers first).
     let embedded = embedded_sections()?;
     if let Some(section) = embedded.iter().find(|section| !lock_entries().any(|(locked, _, _)| locked == section.path)) {
         return Err(PatchError::Missing {
@@ -438,7 +447,7 @@ pub fn check_installed(app: &Path) -> Result<(), PatchError> {
             ),
         });
     }
-    for (path, _, patched) in lock_entries().filter(|(locked, _, _)| embedded.iter().any(|section| section.path == *locked)) {
+    for (path, _, patched) in lock_entries() {
         let file = one.root.join(path);
         let bytes = match std::fs::read(&file) {
             Ok(bytes) => bytes,
