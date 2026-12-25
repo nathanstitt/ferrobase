@@ -26,10 +26,12 @@
 //!   `exists` with no row operand by one `SELECT EXISTS(…)`. The part becomes `(1)`, `(0)` or `(NULL)`, and `AND`,
 //!   `OR` and `NOT` are simplified by SQLite's three-valued rules only (ruling 23): unknown is never folded to false,
 //!   which `NOT` would turn into true.
-//! - (ii) An `exists` whose pairs hold exactly one row field, against a field of the same storage class (text or
-//!   integer), becomes one filter on that column: the grant is read one time (`SELECT DISTINCT o0."g" COLLATE BINARY
-//!   …`) and the part is `(+r."f" COLLATE BINARY IN (?N, …))`. The unary `+` keeps the term out of the choice of the
-//!   index; `COLLATE BINARY` compares by bytes, as the pairs of the rule path do.
+//! - (ii) An `exists` whose row operands are all fields, each against a field of the same storage class (text or
+//!   integer), becomes one filter on those columns: the distinct grant tuples are read one time (`SELECT DISTINCT
+//!   o0."g" COLLATE BINARY …`). For one field the part is `(+r."f" COLLATE BINARY IN (?N, …))`. For two or more it is
+//!   an `OR` of `+r."f" COLLATE BINARY IS ?N` terms joined by `AND`, one for each tuple; above
+//!   [`MAX_LISTED_VALUES`] tuples it is a row value `IN` of the tuples of one JSON value. The unary `+` keeps each
+//!   term out of the choice of the index; `COLLATE BINARY` compares by bytes, as the pairs of the rule path do.
 //!
 //! The text holds only validated schema names (quoted) and numbered parameters `?N`; every value is bound.
 use std::{
@@ -63,7 +65,8 @@ use crate::{
 /// expression can run on a hidden row (see the module text).
 const BARRIER: &str = " LIMIT -1";
 
-/// The most grant values that the column form lists as parameters; above it, one JSON value read with `json_each`.
+/// The most grant tuples (for one row field, values) that the tuple form lists as parameters; above it, one JSON value
+/// read with `json_each`.
 pub(crate) const MAX_LISTED_VALUES: usize = 64;
 
 /// A bound value as a key: two values with one key bind the same SQLite value (a bool binds as the integer 0 or 1).
@@ -148,7 +151,7 @@ pub(crate) type ExistsKey = ReadKey;
 #[derive(Debug, Default)]
 pub(crate) struct FragmentCache {
     by_collection: BTreeMap<CollectionName, Fragment>,
-    grants: BTreeMap<GrantKey, Vec<Scalar>>,
+    grants: BTreeMap<GrantKey, Vec<Vec<Scalar>>>,
     folded_exists: BTreeMap<ExistsKey, bool>,
     /// The statements that the fragments ran on the reader (grant reads and folded `exists`).
     pub(crate) reads: usize,
@@ -429,17 +432,22 @@ impl Fold<'_, '_> {
         if row_operands == 0 {
             return self.folded_exists(exists);
         }
-        let row_pair = exists.pairs.iter().enumerate().find_map(|(index, (other, operand))| match operand {
-            Operand::Field(own) => Some((index, other.as_str(), own.as_str())),
-            Operand::User(_) | Operand::Value(_) => None,
-        });
-        if let (1, Some((index, other, own))) = (row_operands, row_pair) {
+        let row: Vec<(usize, &str, &str)> = exists
+            .pairs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (other, operand))| match operand {
+                Operand::Field(own) => Some((index, other.as_str(), own.as_str())),
+                Operand::User(_) | Operand::Value(_) => None,
+            })
+            .collect();
+        let one_class = row.iter().all(|(_, other, own)| {
             let own_class = class_of(self.context.schema, self.context.own_name, own);
-            if own_class == class_of(self.context.schema, &exists.collection, other)
-                && matches!(own_class, Some(Class::Text | Class::Integer))
-            {
-                return self.column_form(exists, index, other, own);
-            }
+            own_class == class_of(self.context.schema, &exists.collection, other) && matches!(own_class, Some(Class::Text | Class::Integer))
+        });
+        // A row operand of a join step is not in `row`: it keeps the correlated form.
+        if row.len() == row_operands && one_class {
+            return self.tuple_form(exists, &row);
         }
         let sql = exists_sql(exists, &self.context, &mut self.next);
         self.tables.insert(exists.collection.table());
@@ -468,16 +476,35 @@ impl Fold<'_, '_> {
         Ok(Part::Known(if found { Truth::True } else { Truth::False }))
     }
 
-    /// The column form of an `exists` whose one row operand is the pair `index` (`other` of the `exists` collection
-    /// against the row field `own`, one storage class): the distinct values of `other` among the rows that match the
-    /// other pairs, read one time, as a filter on `r."own"`. The pairs are null-safe, so a null in the set matches a
-    /// null field; the part is never unknown, as an `exists` is never unknown.
-    fn column_form(&mut self, exists: &Exists, index: usize, other: &str, own: &str) -> Result<Part, QueryError> {
-        let values = self.grant(exists, index, other)?;
+    /// The tuple form of an `exists` whose row operands are the pairs `row` (the index of the pair, the field `other`
+    /// of the `exists` collection and the row field `own`, one storage class): the distinct tuples of the `other`
+    /// fields among the rows that match the other pairs, read one time, as a filter on the `own` columns. The pairs
+    /// are null-safe, so a null in a tuple matches a null field; the part is never unknown, as an `exists` is never
+    /// unknown.
+    fn tuple_form(&mut self, exists: &Exists, row: &[(usize, &str, &str)]) -> Result<Part, QueryError> {
+        let tuples = self.grant(exists, row)?;
+        if tuples.is_empty() {
+            return Ok(Part::Known(Truth::False));
+        }
+        // Validated schema names: safe as quoted identifiers.
+        let columns: Vec<(String, &str)> = row.iter().map(|&(_, _, own)| (format!("{ROW_ALIAS}.\"{own}\""), own)).collect();
+        match columns.as_slice() {
+            [(column, own)] => Ok(self.column_part(column, own, tuples.into_iter().flatten().collect())),
+            _ if tuples.len() <= MAX_LISTED_VALUES => {
+                // `IS` is null-safe: a null tuple needs no term of its own, and no term is unknown.
+                let pairs: Vec<String> = columns.iter().map(|(column, _)| format!("+{column} COLLATE BINARY IS ?")).collect();
+                let term = format!("({})", pairs.join(" AND "));
+                let text = vec![term; tuples.len()].join(" OR ");
+                Ok(Part::Sql(Sql::new(format!("({text})"), tuples.into_iter().flatten().collect())))
+            }
+            _ => Ok(Part::Sql(self.row_lists(&columns, tuples))),
+        }
+    }
+
+    /// The part of the one row column `column` (the field `own`) against the grant `values`.
+    fn column_part(&self, column: &str, own: &str, values: Vec<Scalar>) -> Part {
         let has_null = values.iter().any(|value| matches!(value, Scalar::Null));
         let listed: Vec<Scalar> = values.into_iter().filter(|value| !matches!(value, Scalar::Null)).collect();
-        // A validated schema name: safe as a quoted identifier.
-        let column = format!("{ROW_ALIAS}.\"{own}\"");
         // `COLLATE BINARY`, as the pair of the rule path: a column declared with another collation still compares by
         // bytes.
         let list = match listed.len() {
@@ -491,7 +518,7 @@ impl Fold<'_, '_> {
                 Some(Sql::new(format!("+{column} COLLATE BINARY IN (SELECT value FROM json_each(?))"), vec![list]))
             }
         };
-        Ok(match (list, has_null) {
+        match (list, has_null) {
             (None, false) => Part::Known(Truth::False),
             (None, true) => Part::Sql(Sql::new(format!("({column} IS NULL)"), vec![])),
             (Some(list), true) => Part::Sql(Sql::new(format!("({} OR {column} IS NULL)", list.text), list.params)),
@@ -501,16 +528,69 @@ impl Fold<'_, '_> {
             // A null field is not in the set: `IN` would be unknown, and `NOT` of it would not pass the row as the
             // correlated form does.
             (Some(list), false) => Part::Sql(Sql::new(format!("(({}) IS 1)", list.text), list.params)),
-        })
+        }
     }
 
-    /// The distinct values of `other` of the `exists` collection among the rows that match the pairs other than
-    /// `index` (and the join step), read on the reader one time for the read; sorted.
-    fn grant(&mut self, exists: &Exists, index: usize, other: &str) -> Result<Vec<Scalar>, QueryError> {
-        let parts = exists_parts(exists, &self.context, &mut 0, Some(index));
-        // A validated schema name: safe as a quoted identifier. `COLLATE BINARY`: `DISTINCT` keeps each value that
+    /// The tuple form of two or more columns above [`MAX_LISTED_VALUES`] tuples: the tuples of one null pattern give
+    /// one term, `IS NULL` for their null fields and one JSON list for the others.
+    fn row_lists(&self, columns: &[(String, &str)], tuples: Vec<Vec<Scalar>>) -> Sql {
+        let mut groups: BTreeMap<Vec<bool>, Vec<Vec<Scalar>>> = BTreeMap::new();
+        for tuple in tuples {
+            let nulls = tuple.iter().map(|value| matches!(value, Scalar::Null)).collect();
+            groups.entry(nulls).or_default().push(tuple);
+        }
+        let mut terms = Vec::with_capacity(groups.len());
+        let mut params = Vec::new();
+        for (nulls, group) in groups {
+            let mut parts: Vec<String> = Vec::new();
+            let mut listed = Vec::new();
+            for ((column, own), null) in columns.iter().zip(&nulls) {
+                if *null {
+                    parts.push(format!("{column} IS NULL"));
+                } else {
+                    listed.push((column, *own));
+                }
+            }
+            if !listed.is_empty() {
+                // A list of one column is a list of values, not of rows.
+                let rows: Vec<serde_json::Value> = group
+                    .into_iter()
+                    .map(|tuple| {
+                        let mut values: Vec<serde_json::Value> =
+                            tuple.into_iter().filter(|value| !matches!(value, Scalar::Null)).map(json_of).collect();
+                        match values.len() {
+                            1 => values.remove(0),
+                            _ => serde_json::Value::Array(values),
+                        }
+                    })
+                    .collect();
+                params.push(Scalar::Text(serde_json::Value::Array(rows).to_string()));
+                let term = match listed.as_slice() {
+                    [(column, _)] => format!("+{column} COLLATE BINARY IN (SELECT value FROM json_each(?))"),
+                    _ => {
+                        let left: Vec<String> = listed.iter().map(|(column, _)| format!("+{column} COLLATE BINARY")).collect();
+                        let right: Vec<String> = (0..listed.len()).map(|at| format!("value ->> {at}")).collect();
+                        format!("({}) IN (SELECT {} FROM json_each(?))", left.join(", "), right.join(", "))
+                    }
+                };
+                // A null field is not in a list: see `column_part`.
+                let not_null = listed.iter().all(|(_, own)| cannot_be_null(&self.context.own.fields, own));
+                parts.push(if not_null { term } else { format!("(({term}) IS 1)") });
+            }
+            terms.push(format!("({})", parts.join(" AND ")));
+        }
+        Sql::new(format!("({})", terms.join(" OR ")), params)
+    }
+
+    /// The distinct tuples of the `other` fields of `row` of the `exists` collection among the rows that match the
+    /// other pairs (and the join step), read on the reader one time for the read; sorted.
+    fn grant(&mut self, exists: &Exists, row: &[(usize, &str, &str)]) -> Result<Vec<Vec<Scalar>>, QueryError> {
+        let skip: Vec<usize> = row.iter().map(|&(index, _, _)| index).collect();
+        let parts = exists_parts(exists, &self.context, &mut 0, &skip);
+        // Validated schema names: safe as quoted identifiers. `COLLATE BINARY`: `DISTINCT` keeps each value that
         // differs by bytes, as the pairs compare.
-        let mut text = format!("SELECT DISTINCT {}.\"{other}\" COLLATE BINARY FROM {}", parts.alias, parts.from.text);
+        let list: Vec<String> = row.iter().map(|(_, other, _)| format!("{}.\"{other}\" COLLATE BINARY", parts.alias)).collect();
+        let mut text = format!("SELECT DISTINCT {} FROM {}", list.join(", "), parts.from.text);
         if !parts.condition.text.is_empty() {
             let _ = write!(text, " WHERE {}", parts.condition.text);
         }
@@ -520,20 +600,26 @@ impl Fold<'_, '_> {
             return Ok(found.clone());
         }
         let mut statement = self.conn.prepare(&key.0).map_err(storage)?;
-        let rows = statement.query_map(params_from_iter(values.iter()), |row| row.get::<_, SqliteValue>(0)).map_err(storage)?;
+        let mut rows = statement.query(params_from_iter(values.iter())).map_err(storage)?;
         let mut found = Vec::new();
-        for row in rows {
-            found.push(match row.map_err(storage)? {
-                SqliteValue::Null => Scalar::Null,
-                SqliteValue::Integer(int) => Scalar::Int(int),
-                SqliteValue::Real(real) => Scalar::Real(real),
-                SqliteValue::Text(text) => Scalar::Text(text),
-                SqliteValue::Blob(_) => return Err(QueryError::Internal("a grant read gave a blob".into())),
-            });
+        while let Some(read) = rows.next().map_err(storage)? {
+            let mut tuple = Vec::with_capacity(row.len());
+            for at in 0..row.len() {
+                tuple.push(match read.get::<_, SqliteValue>(at).map_err(storage)? {
+                    SqliteValue::Null => Scalar::Null,
+                    SqliteValue::Integer(int) => Scalar::Int(int),
+                    SqliteValue::Real(real) => Scalar::Real(real),
+                    SqliteValue::Text(text) => Scalar::Text(text),
+                    SqliteValue::Blob(_) => return Err(QueryError::Internal("a grant read gave a blob".into())),
+                });
+            }
+            found.push(tuple);
         }
+        drop(rows);
         drop(statement);
-        found.sort_by_key(ValueKey::of_scalar);
-        found.dedup_by_key(|value| ValueKey::of_scalar(value));
+        let key_of = |tuple: &Vec<Scalar>| tuple.iter().map(ValueKey::of_scalar).collect::<Vec<_>>();
+        found.sort_by_cached_key(key_of);
+        found.dedup_by_key(|tuple| key_of(tuple));
         self.cache.reads += 1;
         self.cache.grants.insert(key, found.clone());
         Ok(found)
@@ -709,6 +795,8 @@ mod tests {
             exists(vec![("k", Operand::Field("g".into())), ("owner", me())]),
             exists(vec![("h", Operand::Field("g".into()))]),
             exists(vec![("h", Operand::Field("f".into())), ("k", Operand::Field("g".into()))]),
+            exists(vec![("h", Operand::Field("f".into())), ("k", Operand::Field("g".into())), ("owner", me())]),
+            exists(vec![("h", Operand::Field("f".into())), ("k", Operand::Field("g".into())), ("owner", Operand::Field("g".into()))]),
         ]
     }
 
@@ -909,20 +997,24 @@ mod tests {
     const NOCASE_DDL: &str = r#"
         CREATE TABLE "t_items" ("id" TEXT PRIMARY KEY NOT NULL, "f" INTEGER, "g" TEXT COLLATE NOCASE) STRICT;
         CREATE TABLE "t_extras" ("id" TEXT PRIMARY KEY NOT NULL, "h" INTEGER, "owner" TEXT, "k" TEXT COLLATE NOCASE) STRICT;
-        INSERT INTO "t_items" VALUES ('i0', NULL, 'abc'), ('i1', NULL, 'ABC'), ('i2', NULL, 'Abc'), ('i3', NULL, NULL);
+        INSERT INTO "t_items" VALUES ('i0', 1, 'abc'), ('i1', 1, 'ABC'), ('i2', 1, 'Abc'), ('i3', 1, NULL);
     "#;
 
     /// The ids of the rows of `items` that the fragment gives, and those that `to_sql` gives, for grant values `abc`,
-    /// `ABC` and `extra` more distinct values (to reach the `json_each` form).
-    fn nocase_rows(extra: usize) -> (BTreeSet<String>, BTreeSet<String>, String) {
+    /// `ABC` and `extra` more distinct values (to reach the `json_each` form). With `two`, the rule has two row fields.
+    fn nocase_rows(extra: usize, two: bool) -> (BTreeSet<String>, BTreeSet<String>, String) {
         let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch(NOCASE_DDL).unwrap();
         let mut grants: Vec<String> = vec!["abc".into(), "ABC".into()];
         grants.extend((0..extra).map(|n| format!("v{n}")));
         for (n, k) in grants.iter().enumerate() {
-            conn.execute(r#"INSERT INTO "t_extras" VALUES (?1, NULL, ?2, ?3)"#, rusqlite::params![format!("e{n}"), ME, k]).unwrap();
+            conn.execute(r#"INSERT INTO "t_extras" VALUES (?1, 1, ?2, ?3)"#, rusqlite::params![format!("e{n}"), ME, k]).unwrap();
         }
-        let rule = RowRule::new(exists(vec![("k", Operand::Field("g".into())), ("owner", Operand::User(crate::rule::UserValue::Id))]));
+        let mut pairs = vec![("k", Operand::Field("g".into())), ("owner", Operand::User(crate::rule::UserValue::Id))];
+        if two {
+            pairs.push(("h", Operand::Field("f".into())));
+        }
+        let rule = RowRule::new(exists(pairs));
         let mut schema = schema();
         if let Some(own) = schema.collections.get_mut(&items()) {
             own.rules.read = Some(rule.clone());
@@ -943,10 +1035,11 @@ mod tests {
 
     #[test]
     fn the_column_form_compares_by_bytes_on_a_nocase_column() {
-        for extra in [0, MAX_LISTED_VALUES] {
-            let (folded, expected, sql) = nocase_rows(extra);
+        for (extra, two) in [(0, false), (MAX_LISTED_VALUES, false), (0, true), (MAX_LISTED_VALUES, true)] {
+            let (folded, expected, sql) = nocase_rows(extra, two);
             assert_eq!(expected, BTreeSet::from(["i0".to_string(), "i1".to_string()]));
-            assert_eq!(folded, expected, "{extra} more grant values: {sql}");
+            assert_eq!(folded, expected, "{extra} more grant values, two fields {two}: {sql}");
+            assert!(!sql.contains("(EXISTS ("), "{sql}");
         }
     }
 }
