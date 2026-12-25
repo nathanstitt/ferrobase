@@ -1,4 +1,5 @@
 //! The native bundle of the generated proof app, for iOS and Android, built in process.
+use crate::flow_package::TYPED_INDEX;
 use crate::generate_app;
 
 use std::path::{Path, PathBuf};
@@ -269,23 +270,73 @@ async fn native_bundle_is_the_same_twice_and_in_another_directory() {
     }
 }
 
+/// Metro's Babel strips Flow types from every file of `node_modules`, with or without a `@flow` comment, so the build
+/// does too. This reverses the 5b rule (docs/plans/2026-12-05-build-5b-native-bundles.md:40) that such a file fails
+/// with its name: real packages (`react-native-blob-util` 0.25.1) ship Flow with no comment and build with Metro.
 #[tokio::test]
-async fn flow_file_outside_react_native_without_flow_comment_fails_with_its_name() {
+async fn flow_file_outside_react_native_without_flow_comment_builds() {
     let (_work, app) = app();
     add_package(
         &app,
         "typed",
         &[
             ("package.json", "{\"name\": \"typed\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
-            ("index.js", "export const a: number = 1\n"),
+            ("index.js", TYPED_INDEX),
+            ("t.js", "export type T = string\n"),
         ],
     );
-    std::fs::write(app.join("app/typed.tsx"), "import { a } from 'typed'\n\nexport default function Typed() { return String(a) }\n")
+    std::fs::write(
+        app.join("app/typed.tsx"),
+        "import { addCode, MARKER_TYPED } from 'typed'\n\nexport default function Typed() { return String(addCode(MARKER_TYPED, new Error())) }\n",
+    )
+    .unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await;
+        let code = code.unwrap_or_else(|error| panic!("{platform}: {error:?}"));
+        assert!(code.contains("MARKER_TYPED"), "{platform}");
+        assert!(code.contains("function addCode(code, error)"), "{platform}");
+    }
+}
+
+/// A script of `node_modules` that is neither JavaScript nor Flow fails the build with its name.
+#[tokio::test]
+async fn a_broken_script_in_node_modules_still_fails_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "broken",
+        &[("package.json", "{\"name\": \"broken\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"), ("index.js", "export const a = ;\n")],
+    );
+    std::fs::write(app.join("app/broken.tsx"), "import { a } from 'broken'\n\nexport default function Broken() { return String(a) }\n")
         .unwrap();
     let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
     let text = error.to_string();
-    assert!(text.contains("node_modules/typed/index.js"), "{text}");
+    assert!(text.contains("node_modules/broken/index.js"), "{text}");
     assert_eq!(error.code(), "native_build_failed", "{error:?}");
+}
+
+/// Type arguments of a `new` in a Flow file with no `@flow` comment: Metro's Babel refuses the file, SWC's strip gives a
+/// call, so the build fails with the file's name.
+#[tokio::test]
+async fn a_flow_package_with_type_arguments_fails_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "typed-args",
+        &[
+            ("package.json", "{\"name\": \"typed-args\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export const n: number = 1\nexport const m = new Map<string, number>()\n"),
+        ],
+    );
+    std::fs::write(
+        app.join("app/typed.tsx"),
+        "import { n, m } from 'typed-args'\n\nexport default function Typed() { return String(n) + String(m) }\n",
+    )
+    .unwrap();
+    let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
+    let text = error.to_string();
+    assert_eq!(error.code(), "native_transform", "{error:?}");
+    assert!(text.contains("node_modules/typed-args/index.js"), "{text}");
 }
 
 #[tokio::test]
@@ -416,6 +467,33 @@ async fn a_package_worklet_on_a_gesture_chain_gets_the_pass() {
     let pan = code.find("MARKER_PAN").and_then(|at| code.get(at.saturating_sub(400)..(at + 400).min(code.len()))).unwrap_or("");
     assert_eq!(code.matches("__workletHash").count(), without.matches("__workletHash").count() + 1, "{pan}");
     assert_eq!(factories(&code, "gesturelib_indexJs"), ["gesturelib_indexJs1Factory"], "{pan}");
+}
+
+/// R7: a package file with Flow types, a worklet and no `@flow` comment gets the Flow strip, then the worklets pass.
+#[tokio::test]
+async fn a_flow_package_with_worklets_gets_the_strip_then_the_worklets_pass() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    add_package(
+        &app,
+        "flow-worklets",
+        &[
+            ("package.json", "{\"name\": \"flow-worklets\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export function pkgWorklet(x: number) {\n  'worklet';\n  return 'MARKER_PKG_WORKLET' + x;\n}\n"),
+        ],
+    );
+    let without = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    std::fs::write(
+        app.join("app/flowworklet.tsx"),
+        "import { pkgWorklet } from 'flow-worklets'\n\nexport default function FlowWorklet() { return String(pkgWorklet(1)) }\n",
+    )
+    .unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(code.contains("MARKER_PKG_WORKLET"), "the package is not in the bundle");
+    let near = code.find("MARKER_PKG_WORKLET").and_then(|at| code.get(at.saturating_sub(400)..(at + 400).min(code.len()))).unwrap_or("");
+    assert_eq!(code.matches("__workletHash").count(), without.matches("__workletHash").count() + 1, "{near}");
+    assert!(!code.contains("x: number"), "{near}");
 }
 
 /// A hoisted layout: `react-native-worklets` is in the `node_modules` of a directory above the app (a
