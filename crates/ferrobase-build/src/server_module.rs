@@ -3084,6 +3084,22 @@ mod tests {
         }
     }
 
+    /// The chain of a refused import is the source file that the map gives for the offset of that import.
+    #[test]
+    fn a_refused_import_names_its_source_file_from_the_map() {
+        let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new(), app_client_only: Vec::new() };
+        let code = "import \"./chunk-a.js\";\nimport \"other\";\n";
+        let (allowed, entries) = (BTreeSet::from(["./chunk-a.js".to_string()]), BTreeSet::new());
+        let rules = OutputRules { allowed: &allowed, entries: &entries, module: "notes.js", label: "notes" };
+        let at = code.find("import \"other\"").and_then(|at| u32::try_from(at).ok()).unwrap();
+        let locate = |offset: u32| (offset == at).then(|| "packages/notes/server/index.ts".to_string());
+        let error = output_imports(&owners, &[], &Seen::default(), code, &rules, &locate).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::ServerExternalImport { chain, .. } if chain == &["packages/notes/server/index.ts"]),
+            "{error}"
+        );
+    }
+
     /// A chunk may import no instance: its allowed set has the chunks only.
     #[test]
     fn a_chunk_may_import_no_instance() {

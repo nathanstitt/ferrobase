@@ -432,6 +432,25 @@ async fn a_lazy_import_from_an_entry_with_no_export_builds() {
     }
 }
 
+/// A lazy `import()` of the package's own entry file builds, with and without an `export` in it: the file is one module
+/// of the bundle, and no module imports the entry module.
+#[tokio::test]
+async fn a_lazy_import_of_the_own_entry_file_builds() {
+    let plain = "import { hooks } from 'ferrobase:server'\nhooks.use('code-of-index')\nhooks.use(() => import('./index.ts'))\n";
+    let exporting = format!("{plain}export const later = 1\n");
+    for index in [plain, exporting.as_str()] {
+        let dir = app(&[("packages/notes/server/index.ts", index), ("packages/crm/server/index.ts", CRM_INDEX)]);
+        for names in [&["notes", "crm"][..], &["notes"]] {
+            let bundle = built(dir.path(), names).await;
+            for module in &bundle.modules {
+                assert!(!module.code.contains("\"./notes.js\""), "{}:\n{}", module.file, module.code);
+            }
+            let holding = files_with(&bundle, "code-of-index");
+            assert_eq!(holding.len(), 1, "{names:?}: {holding:?}");
+        }
+    }
+}
+
 /// The one rule that chooses the packages with server code, and their entry file: the `server` of the manifest, else
 /// `server/index.ts` when it exists; a package with a data step and no entry file still has server code.
 #[test]
