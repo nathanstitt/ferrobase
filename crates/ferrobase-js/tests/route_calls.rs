@@ -1842,3 +1842,29 @@ fn the_pool_drops_the_forwarded_chain_too() {
     let answer = server.route_request(client_request(&server, "/headers", None, &headers));
     assert_eq!(json_of(&server, answer, 200), json!(["x-test"]));
 }
+
+/// G121-(3), owner decision D5: the error answer of a route call that committed has the seq of its last commit, the
+/// same rule as the RPC error body. A route that throws before any write has none; a `rejected` after a write keeps its
+/// status 400 and has the seq.
+#[test]
+fn a_route_that_fails_after_a_commit_answers_its_seq() {
+    let server = server(&format!(
+        "routes.post('/written/:how', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    if (ctx.params.how === 'rejected') throw reject('bad_title', 'the title is bad')
+    throw new Error('x')
+}})
+routes.post('/early', async () => {{ throw new Error('x') }})",
+        bob = bob_id()
+    ));
+    let seq_of = |answer: RouteResponse| match answer {
+        RouteResponse::Error { status, code, seq, .. } => (status, code, seq),
+        RouteResponse::Head { status, .. } => panic!("a head answer: {status}"),
+    };
+    let thrown = seq_of(server.route("POST", "/written/thrown", Some(alice())));
+    assert_eq!(thrown, (500, "server_error".to_string(), Some(server.db.seq().unwrap())), "the seq of the create");
+    assert_eq!(seq_of(server.route("POST", "/early", Some(alice()))), (500, "server_error".to_string(), None));
+    let rejected = seq_of(server.route("POST", "/written/rejected", Some(alice())));
+    assert_eq!(rejected, (400, "rejected".to_string(), Some(server.db.seq().unwrap())));
+    assert_eq!(server.count_notes_of(&bob_id()), 2, "both creates are stored");
+}

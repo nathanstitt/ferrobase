@@ -195,6 +195,11 @@ fn refusal(code: &str, message: &str) -> RpcFailure {
 /// ends, an abandoned thread) stay as they are, for the caller of `Pool::rpc` to name.
 fn normalized(error: CallError) -> CallError {
     if matches!(error, CallError::Timeout(_) | CallError::OutOfMemory | CallError::NeverEnds | CallError::Abandoned) {
+        // A route logs its memory end (`route_failed`); a function logs it the same way, so the operator sees it
+        // (ruling R21). The other ends stay silent, as before.
+        if error == CallError::OutOfMemory {
+            report(&error, Reported::Function);
+        }
         return error;
     }
     if is_server_error(&error) {

@@ -471,6 +471,20 @@ async fn a_busy_server_answers_503_with_retry_after() {
     drop(sender);
 }
 
+/// G121-(3), owner decision D5: the error body of a route call that committed has `seq`, the seq of its last commit, as
+/// the RPC error body has; the body of a call with no commit has no `seq` key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_error_body_of_a_route_that_committed_has_its_seq() {
+    let served = serve_routes().await;
+    let post = |path: &'static str| guard("a POST", served.request(reqwest::Method::POST, path, Some("t-alice")).send());
+    let (status, body) = json_of(post("/fails-after-write").await.unwrap()).await;
+    assert_eq!((status, code(&body)), (500, "server_error"));
+    assert_eq!(body["error"]["seq"], json!(served.built.server.database.seq().unwrap()), "{body}");
+    let (status, body) = json_of(post("/fails-early").await.unwrap()).await;
+    assert_eq!((status, code(&body)), (500, "server_error"));
+    assert!(body["error"].get("seq").is_none(), "no commit, no seq key: {body}");
+}
+
 /// Yields until `ready`; a condition that never comes fails the test at `HANG_GUARD`.
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     guard(what, async {

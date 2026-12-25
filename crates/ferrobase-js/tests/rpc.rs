@@ -432,6 +432,25 @@ fn a_throw_is_server_error() {
     assert!(server.events.named("route_failed").is_empty(), "{:?}", server.events.all());
 }
 
+/// G121-(3), ruling R21: a function that runs out of memory after a write ends `OutOfMemory` with the seq of the write,
+/// and the log has one `error` event `rpc_failed`, as a route has `route_failed`.
+#[test]
+fn an_rpc_that_runs_out_of_memory_logs_rpc_failed() {
+    let server = server(
+        "rpc.define('notes.fills', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'stored' })
+    const a = []
+    for (;;) a.push({ i: a.length })
+})",
+    );
+    let failure = server.failed("notes.fills", Json::Null);
+    assert_eq!((&*failure.error, failure.seq), (&CallError::OutOfMemory, Some(server.db_seq())));
+    let failed = server.events.named("rpc_failed");
+    assert_eq!(failed.len(), 1, "{:?}", server.events.all());
+    assert_eq!(failed[0].level, tracing::Level::ERROR);
+    assert_eq!(failed[0].message, "rpc_failed: the function ran out of memory");
+}
+
 const LEAKS: &str = "
 rpc.define('notes.badSql', async (args, ctx) => { await ctx.admin.db.sql`SELECT * FROM secret_table_name` })
 rpc.define('notes.storage', () => { throw __test.fail('storage', 'disk I/O error at /var/secret/path') })

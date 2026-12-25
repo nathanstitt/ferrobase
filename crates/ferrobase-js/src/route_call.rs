@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::package_sessions::{ProofSlot, RouteSessionSlot};
 use crate::pool::Pool;
+use crate::rpc::CallSeq;
 use crate::shared::{CallError, Class, Place, PlaceWait, TopCall, TopTarget};
 use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, unavailable_here};
 use crate::trace::{Outcome, record_end, route_span};
@@ -229,6 +230,9 @@ pub enum RouteResponse {
         reason: Option<String>,
         /// The seconds after which the client may send the request again: a 503 and a 429 have it (ruling 13).
         retry_after: Option<u64>,
+        /// The sequence of the last commit of a route call that failed after it wrote; `None` for a call with no
+        /// commit. The rule of the RPC error body (`ErrorBody::seq`): the client can see that a write stayed.
+        seq: Option<u64>,
     },
 }
 
@@ -495,7 +499,17 @@ impl Drop for AbortOnDrop {
 const SERVER_ERROR_MESSAGE: &str = "the server could not answer this request";
 
 fn error_response(status: u16, code: &str, message: impl Into<String>, field: Option<String>, reason: Option<String>) -> RouteResponse {
-    RouteResponse::Error { status, code: code.to_string(), message: message.into(), field, reason, retry_after: None }
+    RouteResponse::Error { status, code: code.to_string(), message: message.into(), field, reason, retry_after: None, seq: None }
+}
+
+/// `answer` with the seq of the last commit of its call, when the call made one.
+fn with_seq(answer: RouteResponse, commit: Option<u64>) -> RouteResponse {
+    match answer {
+        RouteResponse::Error { status, code, message, field, reason, retry_after, .. } => {
+            RouteResponse::Error { status, code, message, field, reason, retry_after, seq: commit }
+        }
+        head @ RouteResponse::Head { .. } => head,
+    }
 }
 
 fn server_error() -> RouteResponse {
@@ -544,8 +558,8 @@ fn with_retry_after(status: u16, answer: RouteResponse) -> RouteResponse {
 
 fn with_wait(status: u16, answer: RouteResponse, seconds: u64) -> RouteResponse {
     match answer {
-        RouteResponse::Error { code, message, field, reason, .. } => {
-            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(seconds) }
+        RouteResponse::Error { code, message, field, reason, seq, .. } => {
+            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(seconds), seq }
         }
         head @ RouteResponse::Head { .. } => head,
     }
@@ -688,6 +702,8 @@ impl Pool {
             "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
         let (sender, head) = oneshot::channel();
+        // The commits of the call: an error answer with no head names the last one (owner decision D5).
+        let commits = Arc::new(CallSeq::new());
         let call = TopCall {
             target: TopTarget::Route { entry: entry.clone() },
             input: input.to_string(),
@@ -695,7 +711,7 @@ impl Pool {
             limit: if entry.stream { limits.stream_call } else { limits.call },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender, session_slot))),
-            seq: None,
+            seq: Some(commits.clone()),
             listener: None,
         };
         let trace = span.in_scope(TraceContext::capture);
@@ -732,20 +748,16 @@ impl Pool {
             Some(ended) => ended,
             None => task.await,
         };
-        match ended {
-            Ok(Err(error)) => {
-                let answer = answer_of(&error);
-                if let RouteResponse::Error { status, .. } = &answer {
-                    span.record("status", *status);
-                }
-                answer
-            }
+        // The call has ended (or its task is gone), so no commit comes after this read.
+        let answer = match ended {
+            Ok(Err(error)) => answer_of(&error),
             // The call ended with no head and no error, or its task failed: nothing was answered.
-            Ok(Ok(_)) | Err(_) => {
-                span.record("status", 500_u16);
-                server_error()
-            }
+            Ok(Ok(_)) | Err(_) => server_error(),
+        };
+        if let RouteResponse::Error { status, .. } = &answer {
+            span.record("status", *status);
         }
+        with_seq(answer, commits.get())
     }
 }
 

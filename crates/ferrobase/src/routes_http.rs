@@ -1122,7 +1122,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
 /// The HTTP answer of a route answer.
 fn answer_of(answer: RouteResponse, head_only: bool) -> Response {
     match answer {
-        RouteResponse::Error { status, code, message, field, reason, retry_after } => {
+        RouteResponse::Error { status, code, message, field, reason, retry_after, seq } => {
             let mut error = json!({ "code": code, "message": message });
             for (name, value) in [("field", field), ("reason", reason)] {
                 if let Some(value) = value {
@@ -1131,6 +1131,10 @@ fn answer_of(answer: RouteResponse, head_only: bool) -> Response {
             }
             if let Some(seconds) = retry_after {
                 error["retryAfter"] = json!(seconds);
+            }
+            // A call that wrote before it failed says so: its writes stayed (owner decision D5).
+            if let Some(seq) = seq {
+                error["seq"] = json!(seq);
             }
             error_answer(status, &error, retry_after)
         }

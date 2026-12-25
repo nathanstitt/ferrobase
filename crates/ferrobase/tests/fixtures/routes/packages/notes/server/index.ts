@@ -52,6 +52,15 @@ routes.post('/upload', async (request) => {
     return Response.json({ bytes: body.byteLength })
 })
 
+// A route that fails after a commit, and one that fails before any write: only the first error body has the seq.
+routes.post('/fails-after-write', async (_request, ctx) => {
+    await ctx.admin.db.create('notes/notes', { title: 'stored' })
+    throw new Error('x')
+})
+routes.post('/fails-early', async () => {
+    throw new Error('x')
+})
+
 // A running call that holds its place after it read its body (the timers of the tests are held).
 routes.post('/park', async (request) => {
     await request.arrayBuffer()
