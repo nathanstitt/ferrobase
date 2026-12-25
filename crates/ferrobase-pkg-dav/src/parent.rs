@@ -6,11 +6,13 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use ferrobase_auth::basic::VerifiedUser;
+use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, Row, Scalar};
 use ferrobase_packages::package_data::PackageData;
 
 use crate::auth::server_error;
 use crate::caldav::entry::ParentMap;
+use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::resolve::{read_error, text_of};
 use crate::state::DavState;
@@ -89,7 +91,7 @@ pub(crate) fn bounded_without(
         }));
         if rows.len() > limit {
             rows.truncate(limit);
-            tracing::warn!(event = "dav_list_cut", collection, limit, "a list of calendars or objects is cut at maxTreeItems");
+            tracing::warn!(event = "dav_list_cut", collection, limit, "a list of rows is cut at maxTreeItems");
             return Ok(rows);
         }
         from = match (page.stop, last) {
@@ -117,6 +119,38 @@ pub(crate) fn in_home(data: &PackageData, parent: &ParentMap, user: &str, row: &
     let filter = Expr::And(vec![eq(&members.parent, id), eq(&members.user, user)]);
     let rows = data.find(&members.collection, Some(&filter), &by_id(), Some(1)).map_err(|error| read_error(&error))?;
     Ok(!rows.is_empty())
+}
+
+/// The parent row `id` of `parent` when it is in the home of `user` ([`in_home`]).
+pub(crate) fn home_row(data: &PackageData, parent: &ParentMap, user: &str, id: &str) -> Result<Option<Row>, DavError> {
+    let Some(row) = data.get(&parent.collection, id).map_err(|error| read_error(&error))? else { return Ok(None) };
+    Ok(in_home(data, parent, user, &row)?.then_some(row))
+}
+
+/// The probe of plan ruling 10: true when the user cannot make the object `probe` in `collection`.
+pub(crate) fn read_only(data: &PackageData, collection: &str, probe: &Row) -> Result<bool, DavError> {
+    Ok(!crate::files::allowed(data.can_create(collection, probe))?)
+}
+
+/// The keys of `user` whose private segment of the entry `entry` is `segment` and whose row is not in the home now (gone,
+/// soft-deleted, or not readable): the keys that MKCALENDAR and MKCOL may leave in place (S23). `None` when one of them
+/// is a parent row of `parent` in the home.
+pub(crate) fn stale_segment_keys(
+    data: &PackageData,
+    db: &PackageDb,
+    parent: &ParentMap,
+    entry: &str,
+    user: &str,
+    segment: &str,
+) -> Result<Option<Vec<String>>, DavError> {
+    let keys = DeadProps::find_segment(db, user, entry, segment)?;
+    for key in &keys {
+        let Some(id) = key.strip_prefix(&format!("{entry}:")) else { continue };
+        if home_row(data, parent, user, id)?.is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(keys))
 }
 
 /// Adds to `rows` the live parent rows of other users that a members row of `parent` names for `user`, in the order of

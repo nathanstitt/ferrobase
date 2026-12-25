@@ -103,7 +103,7 @@ impl Seeded {
 }
 
 /// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
-fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
+pub(crate) fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
     let file = app.join(path);
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains(from), "{path} has no {from}");

@@ -17,9 +17,9 @@ use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
 use crate::mapping::Mapping;
 use crate::object::{ObjectEntry, object_named};
-use crate::parent::{add_shared, bounded, bounded_without, data_of, eq, field, in_home, owned_filter};
+use crate::parent::{add_shared, bounded, bounded_without, data_of, eq, field, home_row, owned_filter, read_only};
 use crate::path::DavPath;
-use crate::resolve::{Resource, blocking, read_error, text_of};
+use crate::resolve::{Resource, blocking, text_of};
 use crate::state::DavState;
 
 /// One address book of the home of a user.
@@ -49,18 +49,10 @@ impl BookRef {
     }
 }
 
-/// The probe of dav-3 ruling 10: true when the user cannot make a card in the book `id`.
-fn read_only(data: &PackageData, entry: &BookEntryTyped, id: &str) -> Result<bool, DavError> {
-    Ok(!crate::files::allowed(data.can_create(&entry.objects.collection, &entry.probe_row(id)))?)
-}
-
 /// The book `id` of `entry` when it is in the home of `user`.
 fn book_at(data: &PackageData, entry: &Arc<BookEntryTyped>, user: &str, id: &str) -> Result<Option<BookRef>, DavError> {
-    let Some(row) = data.get(&entry.parent.collection, id).map_err(|error| read_error(&error))? else { return Ok(None) };
-    if !in_home(data, &entry.parent, user, &row)? {
-        return Ok(None);
-    }
-    let read_only = read_only(data, entry, id)?;
+    let Some(row) = home_row(data, &entry.parent, user, id)? else { return Ok(None) };
+    let read_only = read_only(data, &entry.objects.collection, &entry.probe_row(id))?;
     Ok(Some(BookRef { entry: entry.clone(), parent_id: id.to_string(), row, read_only }))
 }
 
@@ -157,11 +149,11 @@ pub const MAX_MEMBERS: usize = 1_000;
 /// 403 `need-privileges` `dav_group_member_invalid` (ruling 11): a member of a group that does not name a live card of
 /// the same book that the user reads. A hidden card, a card of another book and a UID of no card get this one answer.
 #[must_use]
-pub fn group_member_invalid() -> DavError {
+pub(crate) fn group_member_invalid() -> DavError {
     DavError::Status { status: 403, precondition: Some(Precondition::dav("need-privileges")), code: GROUP_MEMBER_INVALID }
 }
 
-/// The code of [`group_member_invalid`]: also the reason of the refusal of the write guard of cards
+/// The code of the refusal of `group_member_invalid`: also the reason of the refusal of the write guard of cards
 /// (the module `carddav::guard`) on each other write path.
 pub const GROUP_MEMBER_INVALID: &str = "dav_group_member_invalid";
 
@@ -213,26 +205,6 @@ pub(crate) fn members_readable(data: &PackageData, entry: &ObjectEntry, book: &s
     Ok(true)
 }
 
-/// The keys of `user` whose private segment of `entry` is `segment` and whose row is not a book of the home now (gone,
-/// soft-deleted, or not readable): the keys that MKCOL may leave in place (S23). `None` when one of them is a book of
-/// the home.
-pub(crate) fn stale_segment_keys(
-    data: &PackageData,
-    db: &ferrobase_data::package_scope::PackageDb,
-    entry: &Arc<BookEntryTyped>,
-    user: &str,
-    segment: &str,
-) -> Result<Option<Vec<String>>, DavError> {
-    let keys = DeadProps::find_segment(db, user, &entry.name, segment)?;
-    for key in &keys {
-        let Some(id) = key.strip_prefix(&format!("{}:", entry.name)) else { continue };
-        if book_at(data, entry, user, id)?.is_some() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(keys))
-}
-
 /// The books of `user` in the home, read with the entries of `mapping` (S24: the mapping of the request): for each entry
 /// in mapping order, the live books that the user owns (by id), then the live books of other users that a members row
 /// names for the user (in the order of the members rows). At most `maxTreeItems` books: a longer list is cut, with a
@@ -254,7 +226,7 @@ pub async fn books_in(state: &DavState, user: &VerifiedUser, mapping: &Mapping) 
             add_shared(&data, &entry.parent, &own, left.saturating_sub(rows.len()), &mut rows)?;
             for row in rows {
                 let Some(id) = text_of(&row, "id").map(str::to_string) else { continue };
-                let read_only = read_only(&data, entry, &id)?;
+                let read_only = read_only(&data, &entry.objects.collection, &entry.probe_row(&id))?;
                 out.push(BookRef { entry: entry.clone(), parent_id: id, row, read_only });
             }
             if out.len() >= limit {

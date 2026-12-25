@@ -38,7 +38,7 @@ use crate::methods::Target;
 use crate::methods::lock::Walker;
 use crate::object::get::object_text;
 use crate::object::{ObjectEntry, PAGE_BYTES, PAGE_ROWS};
-use crate::parent::data_of;
+use crate::parent::{data_of, field};
 use crate::path::{DavPath, Href};
 use crate::props::{Text, no_text_of_one, prop_values_with};
 use crate::resolve::{Resource, blocking, read_error, text_of};
@@ -294,10 +294,6 @@ pub fn evaluate(ical: &ICalendar, filter: &CompFilter, expander: &Expander<'_>) 
         Some(error) => Err(error),
         None => Ok(found),
     }
-}
-
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
 }
 
 fn int(value: i64) -> Box<Expr> {

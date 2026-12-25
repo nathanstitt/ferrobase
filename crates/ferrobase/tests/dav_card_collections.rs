@@ -11,7 +11,7 @@ use crate::dav_support;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use dav_support::{DavAnswer, DavApp, DavClient};
+use dav_support::{DavAnswer, DavApp, DavClient, replace_in};
 use serde_json::{Value, json};
 
 const ANN: &str = "ann@example.test";
@@ -116,14 +116,6 @@ fn books_named(dav: &DavApp, name: &str) -> Vec<Value> {
 fn web_write(dav: &DavApp, user: &str, ops: Value) {
     let answer = dav.sync_write(user, ops);
     assert!(answer["error"].is_null(), "the web write failed: {answer}");
-}
-
-/// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
-fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
-    let file = app.join(path);
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains(from), "{path} has no {from}");
-    std::fs::write(&file, text.replace(from, to)).unwrap();
 }
 
 /// The path of the address book `id` of the entry `contacts` in the home of `user`.

@@ -37,7 +37,7 @@ use crate::methods::Target;
 use crate::methods::copymove::url_path;
 use crate::methods::lock::Walker;
 use crate::object::{ObjectEntry, PAGE_ROWS};
-use crate::parent::data_of;
+use crate::parent::{data_of, field};
 use crate::path::DavPath;
 use crate::resolve::Resource;
 use crate::xml::names::NS_DAV;
@@ -51,10 +51,6 @@ fn too_many_hrefs() -> DavError {
         precondition: Some(Precondition::dav("number-of-matches-within-limits")),
         code: "dav_multiget_too_large",
     }
-}
-
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
 }
 
 fn texts(values: &BTreeSet<String>) -> Vec<Scalar> {

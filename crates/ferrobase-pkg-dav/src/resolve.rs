@@ -4,7 +4,7 @@
 
 use ferrobase_auth::basic::VerifiedUser;
 use ferrobase_data::files::FileRecord;
-use ferrobase_data::{Direction, Expr, MAX_LIMIT, Nulls, OrderTerm, Row, Scalar, Value};
+use ferrobase_data::{Expr, MAX_LIMIT, Row, Scalar, Value};
 use ferrobase_packages::package_data::{DataError, PackageData, PackageFiles};
 
 use crate::auth::server_error;
@@ -12,6 +12,7 @@ use crate::caldav::home::CalendarRef;
 use crate::carddav::home::BookRef;
 use crate::error::DavError;
 use crate::mapping::{FileEntry, Mapping};
+use crate::parent::{by_id, eq, field};
 use crate::path::DavPath;
 use crate::state::DavState;
 
@@ -427,18 +428,6 @@ fn real_of_shown(shown: &str) -> Option<(String, String)> {
     let open = stem.strip_suffix(')')?.rfind(" (")?;
     let tail = &stem[open + 2..stem.len() - 1];
     (tail.chars().count() == 6 && open > 0).then(|| (format!("{}{ext}", &stem[..open]), tail.to_string()))
-}
-
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
-fn eq(name: &str, text: &str) -> Expr {
-    Expr::Eq(field(name), Box::new(Expr::Value(Scalar::Text(text.to_string()))))
-}
-
-fn by_id() -> [OrderTerm; 1] {
-    [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
 }
 
 /// The text of the column `key` of `row`; `None` for no value and for an empty text.

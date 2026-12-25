@@ -19,12 +19,13 @@ use std::sync::Arc;
 
 use calcard::icalendar::ICalendar;
 use calcard::vcard::VCard;
-use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, PackageName, Row, Scalar};
+use ferrobase_data::{Expr, PackageName, Row};
 use ferrobase_packages::package_data::PackageData;
 
 use crate::auth::server_error;
 use crate::caldav::entry::{CalendarEntryTyped, ObjectMap};
 use crate::carddav::entry::BookEntryTyped;
+use crate::parent::{by_id, eq, field};
 use crate::resolve::{read_error, text_of};
 use crate::{DavError, Precondition};
 
@@ -242,18 +243,6 @@ pub(crate) const PAGE_ROWS: usize = 50;
 
 /// The most stored bytes of one page of an object read (plan ruling P7): 64 MiB.
 pub(crate) const PAGE_BYTES: u64 = 64 * 1024 * 1024;
-
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
-fn eq(name: &str, text: &str) -> Expr {
-    Expr::Eq(field(name), Box::new(Expr::Value(Scalar::Text(text.to_string()))))
-}
-
-fn by_id() -> [OrderTerm; 1] {
-    [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
-}
 
 /// 507 `dav_row_too_large`: a row whose stored bytes alone are above one page (P7). Only the web app can write one.
 pub(crate) fn row_too_large() -> DavError {

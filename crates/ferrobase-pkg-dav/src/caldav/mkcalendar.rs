@@ -16,7 +16,6 @@ use ferrobase_data::{FieldType, Row, Value};
 use ferrobase_packages::package_data::PackageData;
 
 use crate::caldav::entry::CalendarEntryTyped;
-use crate::caldav::home::stale_segment_keys;
 use crate::caldav::props::{is_calendar_name, timezone_values, zones_of};
 use crate::error::{DavError, Precondition};
 use crate::files::refusal;
@@ -24,7 +23,7 @@ use crate::hooks::KIND_CALENDARS;
 use crate::methods::make_parent::{Kind, Planned, at, make_parent};
 use crate::methods::proppatch::display_text;
 use crate::methods::{Target, lock};
-use crate::parent::data_of;
+use crate::parent::{data_of, stale_segment_keys};
 use crate::path::DavPath;
 use crate::resolve::{Resource, blocking, read_error};
 use crate::xml::names::{NS_APPLE, NS_CALDAV, NS_DAV, PropName};
@@ -190,7 +189,8 @@ pub async fn make_calendar(target: &Target<'_>, headers: &HeaderMap, set: Vec<(P
     };
     let entries = mapping.calendars.clone();
     let stale = move |data: &PackageData, db: &PackageDb, index: usize, user: &str, segment: &str| {
-        stale_segment_keys(data, db, at(&entries, index)?, user, segment)
+        let entry = at(&entries, index)?;
+        stale_segment_keys(data, db, &entry.parent, &entry.name, user, segment)
     };
     make_parent(target, entry_name, segment, planned, &kind, stale).await
 }

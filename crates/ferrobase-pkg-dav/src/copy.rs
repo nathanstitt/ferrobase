@@ -28,7 +28,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use ferrobase_data::files::FileRecord;
-use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, Row, Scalar, User, Value, WriteError};
+use ferrobase_data::{Expr, Row, Scalar, User, Value, WriteError};
 use ferrobase_packages::package_data::{DataError, DataOp, PackageData};
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -41,6 +41,7 @@ use crate::files::{new_row_id, props_key, write_refusal};
 use crate::hooks::{HookEvent, KIND_FILES, call_hook};
 use crate::mapping::{FileEntry, Mapping};
 use crate::methods::delete::Removal;
+use crate::parent::{by_id, eq, field};
 use crate::resolve::{blocking, read_error, text_of};
 use crate::state::DavState;
 use crate::tree::{self, WalkRow};
@@ -398,20 +399,8 @@ impl TreeCopy {
     }
 }
 
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
 fn text(value: &str) -> Box<Expr> {
     Box::new(Expr::Value(Scalar::Text(value.to_string())))
-}
-
-fn eq(name: &str, value: &str) -> Expr {
-    Expr::Eq(field(name), text(value))
-}
-
-fn by_id() -> [OrderTerm; 1] {
-    [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
 }
 
 /// Records `copy` in the open transaction `tx` (in the scope of the package), in the phase that writes its rows.

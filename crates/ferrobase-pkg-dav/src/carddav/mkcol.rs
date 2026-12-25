@@ -13,7 +13,6 @@ use ferrobase_data::{Row, Value};
 use ferrobase_packages::package_data::PackageData;
 
 use crate::carddav::entry::BookEntryTyped;
-use crate::carddav::home::stale_segment_keys;
 use crate::carddav::props::is_book_name;
 use crate::error::{DavError, Precondition};
 use crate::files::refusal;
@@ -21,6 +20,7 @@ use crate::hooks::KIND_ADDRESSBOOKS;
 use crate::methods::make_parent::{Kind, Planned, at, make_parent};
 use crate::methods::proppatch::display_text;
 use crate::methods::{Target, lock};
+use crate::parent::stale_segment_keys;
 use crate::path::DavPath;
 use crate::resolve::Resource;
 use crate::xml::names::{NS_CARDDAV, NS_DAV, PropName};
@@ -133,7 +133,8 @@ pub async fn make_book(target: &Target<'_>, headers: &HeaderMap, set: Vec<(PropN
     };
     let entries = mapping.books.clone();
     let stale = move |data: &PackageData, db: &PackageDb, index: usize, user: &str, segment: &str| {
-        stale_segment_keys(data, db, at(&entries, index)?, user, segment)
+        let entry = at(&entries, index)?;
+        stale_segment_keys(data, db, &entry.parent, &entry.name, user, segment)
     };
     make_parent(target, entry_name, segment, planned, &kind, stale).await
 }

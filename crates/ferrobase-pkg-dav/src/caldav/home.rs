@@ -14,9 +14,9 @@ use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::mapping::Mapping;
 use crate::object::{ObjectEntry, object_named};
-use crate::parent::{add_shared, bounded, bounded_without, data_of, eq, field, in_home, owned_filter};
+use crate::parent::{add_shared, bounded, bounded_without, data_of, eq, field, home_row, owned_filter, read_only};
 use crate::path::DavPath;
-use crate::resolve::{Resource, blocking, read_error, text_of};
+use crate::resolve::{Resource, blocking, text_of};
 use crate::state::DavState;
 
 /// One calendar of the home of a user.
@@ -54,18 +54,10 @@ impl CalendarRef {
     }
 }
 
-/// The probe of plan ruling 10: true when the user cannot make an object in the calendar `id`.
-fn read_only(data: &PackageData, entry: &CalendarEntryTyped, id: &str) -> Result<bool, DavError> {
-    Ok(!crate::files::allowed(data.can_create(&entry.objects.collection, &entry.probe_row(id)))?)
-}
-
 /// The calendar `id` of `entry` when it is in the home of `user`.
 fn calendar_at(data: &PackageData, entry: &Arc<CalendarEntryTyped>, user: &str, id: &str) -> Result<Option<CalendarRef>, DavError> {
-    let Some(row) = data.get(&entry.parent.collection, id).map_err(|error| read_error(&error))? else { return Ok(None) };
-    if !in_home(data, &entry.parent, user, &row)? {
-        return Ok(None);
-    }
-    let read_only = read_only(data, entry, id)?;
+    let Some(row) = home_row(data, &entry.parent, user, id)? else { return Ok(None) };
+    let read_only = read_only(data, &entry.objects.collection, &entry.probe_row(id))?;
     Ok(Some(CalendarRef { entry: entry.clone(), parent_id: id.to_string(), row, read_only }))
 }
 
@@ -161,26 +153,6 @@ pub(crate) async fn objects_in(
         .collect())
 }
 
-/// The keys of `user` whose private segment of `entry` is `segment` and whose row is not a calendar of the home now
-/// (gone, soft-deleted, or not readable): the keys that MKCALENDAR may leave in place (S23). `None` when one of them is a
-/// calendar of the home.
-pub(crate) fn stale_segment_keys(
-    data: &PackageData,
-    db: &ferrobase_data::package_scope::PackageDb,
-    entry: &Arc<CalendarEntryTyped>,
-    user: &str,
-    segment: &str,
-) -> Result<Option<Vec<String>>, DavError> {
-    let keys = DeadProps::find_segment(db, user, &entry.name, segment)?;
-    for key in &keys {
-        let Some(id) = key.strip_prefix(&format!("{}:", entry.name)) else { continue };
-        if calendar_at(data, entry, user, id)?.is_some() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(keys))
-}
-
 /// The value of the `order` column of a calendar, for the sort of the home: an integer, or a text; none sorts last.
 fn order_of(entry: &CalendarEntryTyped, row: &Row) -> (u8, i64, String) {
     match entry.parent.order.as_ref().and_then(|column| row.get(column)) {
@@ -213,7 +185,7 @@ pub async fn calendars_in(state: &DavState, user: &VerifiedUser, mapping: &Mappi
             add_shared(&data, &entry.parent, &own, left.saturating_sub(rows.len()), &mut rows)?;
             for row in rows {
                 let Some(id) = text_of(&row, "id").map(str::to_string) else { continue };
-                let read_only = read_only(&data, entry, &id)?;
+                let read_only = read_only(&data, &entry.objects.collection, &entry.probe_row(&id))?;
                 out.push(CalendarRef { entry: entry.clone(), parent_id: id, row, read_only });
             }
             if out.len() >= limit {
