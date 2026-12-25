@@ -6,7 +6,7 @@
 //! directory protects nothing more. So a copy of `router.sqlite` holds the TLS keys and the ACME account key.
 //!
 //! The TLS service calls each method of [`CertStore`] in `spawn_blocking`. Each method uses the blocking path of the
-//! [`Store`] ([`Store::write_blocking`], [`Store::read_blocking`]): the write is a job of the one writer thread, whose
+//! [`Store`] (`Store::write_blocking`, `Store::read_blocking`): the write is a job of the one writer thread, whose
 //! connection has `synchronous = FULL` (checklist 25), and the caller's blocking thread waits for its answer. A second
 //! connection that writes would break the rule of one writer of the store. No key, no account and no SQL value goes to
 //! a log line or an error text (checklist 36).

@@ -167,6 +167,23 @@ pub(crate) fn job_write_hash(authority: &Authority, ops: &[Op]) -> PayloadHash {
     hasher.finalize().into()
 }
 
+/// The hash of the events of a job run at an order number (`Database::write_job_events`): each event's package, kind,
+/// collection, record and detail, so that a run again with another event at that place diverges. A fixed tag first, so
+/// that an event write is never the same payload as a record write or a transaction.
+pub(crate) fn job_events_hash(events: &[crate::audit::AuditEvent]) -> PayloadHash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferrobase job events");
+    put_len(&mut hasher, events.len());
+    for event in events {
+        put_text(&mut hasher, event.package().as_str());
+        put_text(&mut hasher, event.kind());
+        put_text(&mut hasher, &event.collection().map_or_else(String::new, ToString::to_string));
+        put_text(&mut hasher, event.record().unwrap_or_default());
+        put_json(&mut hasher, event.detail());
+    }
+    hasher.finalize().into()
+}
+
 /// The hash that a job's own key stores: a fixed value. An own key is checked by the key only (spec 11.4): a write with
 /// the key that is stored gets the stored answer, whatever its values are.
 pub(crate) fn own_key_hash() -> PayloadHash {

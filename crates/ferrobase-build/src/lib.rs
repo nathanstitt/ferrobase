@@ -1,7 +1,9 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod absorbed;
+mod after_hooks;
 mod assets;
+mod build_identity;
 mod client_packages;
 #[cfg(feature = "test-support")]
 pub mod compiler_bounds;
@@ -43,6 +45,11 @@ mod uniwind;
 pub mod walk;
 mod web;
 
+pub use after_hooks::{after_hook_fingerprint, fingerprint_after_hooks, fingerprint_server_code};
+pub use build_identity::{
+    BUILD_COMMIT_ENV, CommitSource, GIT_SMALL_CAP, IdentityEnv, IdentityPackage, PACKED_REFS_CAP, SOURCE_DATE_EPOCH_ENV, git_head,
+    read_build_identity,
+};
 pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, ClientSlotEntry, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
@@ -56,13 +63,18 @@ pub use fingerprint::{
 pub use help::{HelpRead, HelpTopic, read_help_topics};
 pub use packages_module::PACKAGES_MODULE;
 
-/// The source of `ferrobase:packages` for `packages` and the help topics `topics` (by package), for the tests of the
-/// crate.
+/// The source of `ferrobase:packages` for `packages`, the help topics `topics` (by package), the mounts of the app
+/// `mounts` and the build identity `build`, for the tests of the crate.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 #[must_use]
-pub fn packages_module_for_tests(packages: &[ClientPackage], topics: &std::collections::BTreeMap<String, Vec<HelpTopic>>) -> String {
-    packages_module::packages_module(packages, topics)
+pub fn packages_module_for_tests(
+    packages: &[ClientPackage],
+    topics: &std::collections::BTreeMap<String, Vec<HelpTopic>>,
+    mounts: &PackageMounts,
+    build: &ferrobase_data::BuildIdentity,
+) -> String {
+    packages_module::packages_module(packages, topics, mounts, build)
 }
 
 /// The source of the help module of `topic` of the package `package` (help directory `help`, image files `image_files`
@@ -88,7 +100,10 @@ pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use resolve::{GENERATED_MARK, GENERATED_TSCONFIG, MissingSet, app_tsconfig_paths};
-pub use routes::{RESERVED_MOUNTS, Route, RouteKind, RouteScan, route_table_module, scan_routes};
+pub use routes::{
+    CORE_PATH_FIRST_SEGMENTS, PackageMounts, RESERVED_MOUNTS, Route, RouteKind, RouteScan, package_mounts, package_mounts_of,
+    route_table_module, scan_routes,
+};
 pub use schema_bundle::{
     USERS_FILE, build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files, build_users_bundle_with_files,
 };
@@ -359,16 +374,66 @@ pub fn one_patch_drift(builtin_dep_patches_ts: &str, lock: &str) -> Vec<String> 
     depfix::drift(builtin_dep_patches_ts, lock)
 }
 
-/// The SWC transforms that the native build runs on the module `id` (the codegen of a spec, the Flow
-/// strip, the worklets transform with `worklets_version`), for the tests of the crate. `None` when
-/// none applies. `id` also names the file in an error.
+/// The app of [`native_module_for_tests`]: its module ids are absolute paths, and the build names a module as the app
+/// `/a` shows it (`/a/node_modules/x/y.js` is `node_modules/x/y.js`).
+const TEST_APP: &str = "/a";
+
+/// The SWC transforms that the native build runs on the module `id` (the class-field rule of a plain script of
+/// `node_modules`, the codegen of a spec, the Flow strip, the worklets transform with `worklets_version`), for the
+/// tests of the crate, in the app `/a`. `None` when none applies. The file in an error is `id` as that app shows it.
 ///
 /// # Errors
 ///
 /// A `BuildError::NativeTransform` of the step that failed.
+///
+/// The module is not app or package source of a client package (no package is known), so a plain script of
+/// `node_modules` gets the class-field rule.
 #[doc(hidden)]
 pub fn native_module_for_tests(id: &str, code: &str, worklets_version: Option<&str>) -> Result<Option<String>, BuildError> {
-    native::module_transforms(id, code, worklets_version, || id.to_string())
+    native::module_transforms(id, code, worklets_version, false, || {
+        sources::display(std::path::Path::new(TEST_APP), std::path::Path::new(id))
+    })
+}
+
+/// The results of a script with the Oxc pre-check and with the SWC path alone ([`precheck_comparison_for_tests`]).
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PrecheckComparison {
+    /// A plain script of `node_modules` (`.js .jsx .mjs .cjs`, as the app shows it) that the rules of the name, the
+    /// `@flow` comment and the Flow spec do not take.
+    pub in_scope: bool,
+    /// The pre-check clears the Flow parse.
+    pub cleared_flow: bool,
+    /// The pre-check clears the class-field rule.
+    pub cleared_fields: bool,
+    /// With the pre-check: the native build's SWC transforms (no worklets), and the web build's Flow decision (`Debug`).
+    pub with_precheck: (String, String),
+    /// The same with the SWC path alone.
+    pub swc_only: (String, String),
+}
+
+/// The native build's SWC transforms (no worklets) and the web build's Flow decision on the module `id` (an absolute
+/// path) of the app `app`, with the Oxc pre-check and with the SWC path alone, for the corpus test of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn precheck_comparison_for_tests(app: &std::path::Path, id: &str, code: &str) -> PrecheckComparison {
+    use native::precheck::ScriptText;
+    let file = || sources::display(app, std::path::Path::new(id));
+    let results = |script: &ScriptText<'_>| {
+        let native = native::module_transforms_of(id, script, None, false, file);
+        let web = native::swc::needs_flow_strip_on_web(id, script, file);
+        (format!("{native:?}"), format!("{web:?}"))
+    };
+    let script = ScriptText::new(code);
+    let with_precheck = results(&script);
+    let swc_only = results(&ScriptText::without_precheck(code));
+    PrecheckComparison {
+        in_scope: native::is_precheck_scope(id, code, &file()),
+        cleared_flow: script.clears_flow(),
+        cleared_fields: script.clears_fields(),
+        with_precheck,
+        swc_only,
+    }
 }
 
 /// The transforms of the native build on the source of the module `id` (an absolute path) of the app `app` (a
@@ -388,7 +453,9 @@ pub fn native_source_transforms_for_tests(
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
     let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
-    let code = native::source_transforms(Some(&step), id, code, worklets_version, || id.to_string())?;
+    let is_source = react_compiler::is_source(app, &react_compiler::source_packages(app, &[])?, id);
+    let file = || sources::display(app, std::path::Path::new(id));
+    let code = native::source_transforms(Some(&step), id, code, worklets_version, is_source, file)?;
     Ok((code, step.finish().0))
 }
 
@@ -408,7 +475,7 @@ pub fn native_compile_for_tests(
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
     let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
-    let module = native::compile(Some(&step), id, code, worklets_version, || id.to_string())?;
+    let module = native::compile(Some(&step), id, code, worklets_version, || sources::display(app, std::path::Path::new(id)))?;
     Ok((module.map(|module| module.code), step.finish().0))
 }
 
@@ -435,7 +502,8 @@ pub fn codegen_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
 
 /// The text of one SWC step of the native build in its production form and in the form that also gives a map (fact N6),
 /// for the tests of the crate: `step` is `flow-strip`, `codegen` (with the Flow strip for a Flow spec, as the build
-/// does), `worklets` (with `worklets_version`), or `flow-worklets` (the Flow strip, then the worklets transform).
+/// does), `worklets` (with `worklets_version`), `flow-worklets` (the Flow strip, then the worklets transform), or
+/// `class-fields` (the class-field rule of a plain script of `node_modules`; the text unchanged when it removes nothing).
 ///
 /// # Errors
 ///
@@ -450,6 +518,15 @@ pub fn native_step_texts_for_tests(step: &str, id: &str, code: &str, worklets_ve
         }
         "codegen" => Ok((swc::codegen(id, code)?, swc::codegen_mapped(id, code)?.code)),
         "worklets" => Ok((swc::worklets(id, code, worklets_version)?, swc::worklets_mapped(id, code, worklets_version)?.code)),
+        // The class-field rule of a plain script of `node_modules` (`id` is an absolute path in the app `/a`).
+        "class-fields" => {
+            let file = sources::display(std::path::Path::new(TEST_APP), std::path::Path::new(id));
+            let text = |maps| {
+                swc::strip_untyped_fields(id, &file, &native::precheck::ScriptText::new(code), maps)
+                    .map(|stepped| stepped.map_or_else(|| code.to_string(), |s| s.code))
+            };
+            Ok((text(false)?, text(true)?))
+        }
         // The Flow strip, then the worklets transform, as the build runs them on a Flow file that is not a spec.
         "flow-worklets" => Ok((
             native::native_transforms(id, code, false, true, Some(worklets_version))?,

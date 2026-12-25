@@ -176,7 +176,7 @@ impl Default for ThreadHooks {
 
 impl BackendThreads {
     /// Waits for each thread of the backend that a stop cancelled, with no time limit; a start that gave a backend stops
-    /// it as the final stop, within [`STOP_LIMIT`]. The lock of the data directory is free after it (when the session
+    /// it as the final stop, within `STOP_LIMIT`. The lock of the data directory is free after it (when the session
     /// holds it no more).
     ///
     /// # Errors
@@ -1264,6 +1264,7 @@ async fn start_rust(
         throttle,
         functions: backend.rust_functions.clone(),
         channels: backend.rust_channels.clone(),
+        started: backend.started_packages.clone(),
         publisher: backend.channels.clone(),
         convert: backend.convert.clone(),
         convert_background: backend.convert_background.clone(),
@@ -1463,6 +1464,7 @@ fn client_dirs_of(client: &ferrobase_build::ClientPackages, imports: &ferrobase_
         .map(|package| ClientDirs {
             package: package.name.clone(),
             routes: package.routes.clone(),
+            public_routes: package.public_routes.clone(),
             help: package.help.clone(),
             components: package
                 .settings
@@ -1558,8 +1560,15 @@ impl DevSession {
         // holds the lock of the directory).
         crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&data, &app))?;
         let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&data))?;
-        let mut loaded =
-            BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator, Some(&data)).await?;
+        let mut loaded = BackendInputs::load(
+            &app,
+            &crate::core_package::ManagerRoles::of(&auth_inputs.settings),
+            rust,
+            Arc::default(),
+            &operator,
+            Some(&data),
+        )
+        .await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
         // The limits of the JS listeners, from the layers as for `serve` (plan 3c-2, ruling 4): the pool takes
@@ -1610,7 +1619,10 @@ impl DevSession {
         // start (plan 4d, ruling 21).
         let counts = ferrobase_js::EngineCounts::new();
         let in_place_env = match &seed_on {
-            Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts).await?,
+            Some(on) => {
+                let timer = crate::hook_timer(&settings);
+                crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts, &timer).await?.in_place
+            }
             None => None,
         };
         // One convert service for the whole session: a reload of the backend keeps its places. `dev` reads no `convert.*`
@@ -1639,7 +1651,7 @@ impl DevSession {
                 env,
                 start_ms: on.start_ms,
                 utc_offset_minutes: on.utc_offset_minutes,
-                limit: on.limit,
+                limit: crate::seed_run::SeedLimit::timer(on.limit),
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
             };
@@ -1947,7 +1959,12 @@ impl DevSession {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(shared.plain_http.clone())
-            .with_rust(shared.rust_source()),
+            .with_rust(shared.rust_source())
+            // A browser start of a route needs an origin of this listener, the list that its guard applies.
+            .with_origins({
+                let lists = lists.clone();
+                Box::new(move |origin| lists.origin(origin))
+            }),
         ));
         // The one value of the session: the listeners share its claim cache.
         let top_level = shared.top_level.clone();
@@ -2702,7 +2719,7 @@ impl DevSession {
                 BackendInputs::load_reading(
                     &self.app,
                     &mut read,
-                    &self.auth.settings.manager_roles,
+                    &crate::core_package::ManagerRoles::of(&self.auth.settings),
                     rust,
                     config,
                     &operator,
@@ -2755,6 +2772,13 @@ impl DevSession {
         }
         if imports_changed {
             self.watch.set_package_imports(package_imports);
+        }
+        // A new build identity (a new commit or package version at this load, ruling 13 of plan G85) is a Routes batch
+        // too: `ferrobase:packages` holds it, and the full build reads it from the watch.
+        let build_identity = new.app.build_identity();
+        if build_identity != self.watch.build_identity() {
+            self.watch.set_build_identity(build_identity);
+            self.client_moved = true;
         }
         let new = Arc::new(new);
         let Some(running) = &self.backend else {
@@ -3023,12 +3047,12 @@ impl DevSession {
     }
 
     /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
-    /// [`BackendHooks::fire_stop_limit`]).
+    /// `BackendHooks::fire_stop_limit`).
     fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
         backend.stop_with_cut(stop, self.limit(), self.stop_limit.listener_cut())
     }
 
-    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// The end of [`STOP_LIMIT`] from now, or the test hook `BackendHooks::fire_stop_limit`. The future holds no
     /// borrow of the session (see `start_with`).
     fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
         self.stop_limit.start()
@@ -3655,6 +3679,7 @@ mod client_dirs_tests {
             companion: None,
             companion_missing: None,
             routes: None,
+            public_routes: None,
             nav: None,
             settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
             help: None,

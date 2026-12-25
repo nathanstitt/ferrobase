@@ -14,7 +14,7 @@
 //!
 //! - Only a definitive DNS answer changes a state. When either lookup is not definitive (a time-out or SERVFAIL), the
 //!   check gives `dns_failed` and writes nothing, also when the other answer is a definitive "no".
-//! - The lookups take the places of [`Hostnames::lookup`]: at most 8 at once for the names and the domains together,
+//! - The lookups take the places of `Hostnames::lookup`: at most 8 at once for the names and the domains together,
 //!   each with 10 s on the router's timer.
 //! - A write after a lookup is one transaction that reads the row again by domain and org (checklist 4).
 //! - A domain that another org holds moves only by the verify of the org that its proof names (ruling 12).
@@ -221,7 +221,7 @@ impl MailDomains {
     }
 
     /// The slug of the org of the verified mail domain `domain`: `None` for a pending or unknown domain, and for a
-    /// domain of a hidden, archived, purging or purged org (the rule of [`has_name`]).
+    /// domain of a hidden, archived, purging or purged org (the rule of `has_name`).
     #[must_use]
     pub fn org_of(&self, domain: &str) -> Option<String> {
         self.inner.table.org_of(domain)
@@ -497,8 +497,8 @@ impl MailDomains {
             .collect())
     }
 
-    /// One run of the checks again (9-3 ruling 11): each row whose time came is proved again, [`ROWS_AT_ONCE`] at a
-    /// time; a row of an org with no name ([`has_name`]) is not checked. Gives the count of rows that it checked.
+    /// One run of the checks again (9-3 ruling 11): each row whose time came is proved again, `ROWS_AT_ONCE` at a
+    /// time; a row of an org with no name (`has_name`) is not checked. Gives the count of rows that it checked.
     pub async fn check_due(&self) -> usize {
         if let Err(error) = self.reload_table().await {
             tracing::error!(error = %error, "the store cannot read the mail domains; the table of the MX route did not change");

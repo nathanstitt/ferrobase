@@ -39,7 +39,7 @@ use ferrobase_sync::{test_support::HANG_GUARD, test_support::TestClock, time::Ti
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt as _, net::UnixStream, sync::broadcast};
 
-use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, real_shard, unlock_tree};
+use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, private_dir_in, real_shard, unlock_tree};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The harness.
@@ -402,13 +402,15 @@ async fn h3_frames() {
     assert_eq!(answer["answer"], "hello", "{answer}");
     let session = answer["session"].as_u64().unwrap();
 
-    // A frame of 64 KiB passes; 64 KiB + 1 is `limit`, and the connection closes.
+    // A frame of 64 KiB passes; a length of 64 KiB + 1 is `limit`, and the connection closes. The helper answers from
+    // the length and reads no body, so the test sends only the length: a body after it would meet the close when it
+    // does not fit the send buffer of the socket (8 KiB on macOS), and its write gives `BrokenPipe`.
     let mut body = br#"{"op":"listBuilds"}"#.to_vec();
     body.resize(MAX_ROUTER_FRAME, b' ');
     timely.send_raw(&body).await;
     assert_eq!(timely.recv().await["answer"], "builds");
-    body.push(b' ');
-    timely.send_raw(&body).await;
+    let over = u32::try_from(MAX_ROUTER_FRAME + 1).unwrap();
+    timely.0.write_all(&over.to_be_bytes()).await.unwrap();
     assert_eq!(code(&timely.recv().await), "limit");
     assert!(timely.closed().await);
     running.session_ended(session).await;
@@ -1566,6 +1568,42 @@ fn root_with_run(parent: &Path, generation: u64) -> PathBuf {
     std::fs::set_permissions(root.join("run").join(SHARD), std::fs::Permissions::from_mode(0o711)).unwrap();
     std::fs::set_permissions(root.join("run").join(SHARD).join(generation.to_string()), std::fs::Permissions::from_mode(0o700)).unwrap();
     root
+}
+
+/// A group of the test that is not its effective group (`id -G`): the test needs one.
+fn other_own_group() -> u32 {
+    let output = std::process::Command::new("id").arg("-G").output().unwrap();
+    assert!(output.status.success(), "id -G: {}", output.status);
+    let gid = own_ids().1;
+    let groups = String::from_utf8(output.stdout).unwrap();
+    groups
+        .split_whitespace()
+        .map(|group| group.parse::<u32>().unwrap())
+        .find(|&group| group != gid)
+        .unwrap_or_else(|| panic!("the test needs a second group of its user; id -G gives {groups}"))
+}
+
+/// A directory made below another directory takes the group of that directory on macOS (`/private/tmp` is of the
+/// group `wheel`), and on Linux below a set-group-id directory; the helper refuses a top directory of 0711 whose group
+/// is not its own. The temporary directory of a test has the test's own group, so that the top directories that a
+/// test makes before the start of the helper have it too. Here the parent has another group and the set-group-id bit
+/// (the form of macOS on Linux), and a root with `run/` made by the test starts the helper.
+#[tokio::test]
+async fn h15_a_test_directory_below_a_parent_of_another_group_has_the_own_group() {
+    let (_, gid) = own_ids();
+    let base = private_dir();
+    let other = base.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::chown(&other, None, Some(other_own_group())).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o2700)).unwrap();
+    let parent = private_dir_in(&other);
+    let meta = std::fs::metadata(parent.path()).unwrap();
+    assert_eq!((meta.gid(), meta.mode() & 0o7777), (gid, 0o700), "the test directory has the own group and the mode 0700");
+    let root = root_with_run(parent.path(), 4);
+    assert_eq!(std::fs::metadata(root.join("run")).unwrap().gid(), gid, "the directories below it have the own group");
+    let running = Running::start_in(parent, Some("exit 0"), |config, _| config).await;
+    let mut conn = running.connect().await;
+    assert_eq!(conn.ask(json!({"op": "hello"})).await["answer"], "hello");
 }
 
 /// Writes the pid file of `generation`.

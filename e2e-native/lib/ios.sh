@@ -22,6 +22,12 @@ platform_tools() {
     command -v xcrun > /dev/null || fail_setup "xcrun not found: install Xcode"
 }
 
+# The system dialog check of lib/device-gate.sh has no iOS form, so this prints nothing: the simulator shows no "not
+# responding" or crash dialog (a hung app is ended with no dialog, and the simulator runs no watchdog), its system
+# alerts come from the app's own requests (the flows handle them), and no cheap reader exists without Maestro's XCTest
+# driver.
+system_dialog_windows() { :; }
+
 # The binary's runtime version (Info.plist OneUpdatesRuntimeVersion), or nothing when the binary is missing.
 binary_runtime_version() {
     [ -f "$BINARY/Info.plist" ] || return 0

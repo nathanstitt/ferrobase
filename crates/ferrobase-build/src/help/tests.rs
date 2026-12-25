@@ -29,6 +29,7 @@ fn package(name: &str, tokens: &[(&str, &str)], bools: &[&str]) -> ClientPackage
         companion: None,
         companion_missing: None,
         routes: None,
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: Some("help".into()),

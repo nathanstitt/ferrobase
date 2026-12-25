@@ -507,7 +507,14 @@ impl Core {
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
         let entry = match plain {
-            None => NativeEntry::of(&app, &scan, NativeMode::Dev { fast_refresh }, &client, options.watch.package_imports())?,
+            None => NativeEntry::of(
+                &app,
+                &scan,
+                NativeMode::Dev { fast_refresh },
+                &client,
+                &options.watch.build_identity(),
+                options.watch.package_imports(),
+            )?,
             // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
             Some(entry) => {
                 let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
@@ -769,6 +776,7 @@ impl Core {
                 &scan,
                 NativeMode::Dev { fast_refresh: self.refresh_code },
                 &client,
+                &self.watch.build_identity(),
                 self.watch.package_imports(),
             )?)
         };
@@ -932,6 +940,7 @@ impl Core {
         let transformed = std::mem::take(&mut *lock(&self.findings.transformed)).into_iter().collect();
         let plugin_error = self.findings.take_error();
         let env_report = std::mem::take(&mut *lock(&self.findings.env_report));
+        let fallback_warnings = self.findings.fallback_warnings();
         let mut errors: Vec<Diagnostic> = Vec::new();
         // The asset modules that the task loaded, with their files; kept from task to task.
         self.keep_assets(&mut errors);
@@ -958,6 +967,7 @@ impl Core {
                     rolldown_warnings.extend(output.warnings);
                     self.judge_warnings(rolldown_warnings, &mut errors, &mut warnings);
                     warnings.extend(env_report.warnings(ClientTarget::Native(self.platform)));
+                    warnings.extend(fallback_warnings);
                     let chunks: Vec<_> = output
                         .assets
                         .iter()

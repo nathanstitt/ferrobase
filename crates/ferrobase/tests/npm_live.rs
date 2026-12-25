@@ -601,7 +601,9 @@ async fn the_client_part_of_an_operator_npm_package_is_in_the_tree() {
     let rows: Vec<ferrobase_data::PackageRow> =
         ferrobase_data::packages::rows_on(&database(fixture.data())).unwrap().into_iter().filter(|row| row.origin == "operator").collect();
     let rust = ferrobase::rust_packages::compiled_in().unwrap();
-    let loaded = ferrobase::app::App::load_in(&fixture.app, fixture.data(), &[], rust, &rows).await.unwrap();
+    let loaded = ferrobase::app::App::load_in(&fixture.app, fixture.data(), &ferrobase::core_package::ManagerRoles::NONE, rust, &rows)
+        .await
+        .unwrap();
     let packages = loaded.client_packages();
     let crm = packages.iter().find(|package| package.name == "crm").unwrap_or_else(|| panic!("no crm"));
     let tree = fixture.data().join("packages/sources/crm/1.1.0").canonicalize().unwrap();

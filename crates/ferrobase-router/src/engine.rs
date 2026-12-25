@@ -559,13 +559,20 @@ fn io_code(op: &'static str, error: &io::Error) -> PrivError {
 const MOVE_TRIES: u32 = 1000;
 
 /// Renames `builds/<key>/` to the first absent `tmp-<m>` with `m` from [`FIRST_DELETE_NUMBER`] (the router's own build
-/// numbers stay below it), and gives that name.
+/// numbers stay below it), and gives that name. The top is 0755 of its owner first: macOS refuses the rename of a
+/// directory that the process cannot write, also in the same parent (`EACCES`, shown on macos-15); Linux does not.
 fn moved_out(builds: &OwnedFd, key: &BuildKey) -> Result<String, PrivError> {
     for m in (FIRST_DELETE_NUMBER..).take(usize::try_from(MOVE_TRIES).unwrap_or(usize::MAX)) {
         let name = BuildName::Tmp(m).dir_name();
         if fsat::facts_at(builds, OsStr::new(&name)).map_err(|error| io_code("deleteBuild", &error))?.is_some() {
             continue;
         }
+        // Safe while the build still has its store name: the router asks for this delete only after its sweep marked
+        // the build as deleting, with no use running and no org that names it (`Builds::sweep`), so no reader opens it
+        // again. The write bit is of the owner only (root, or the router's uid in `Direct` mode, which owns the
+        // directory and can change its mode anyway); the other bits stay read-only.
+        let top = fsat::open_dir(builds, OsStr::new(key.as_str())).map_err(|error| io_code("deleteBuild", &error))?;
+        fsat::chmod_fd(&top, 0o755).map_err(|error| io_code("deleteBuild", &error))?;
         nix::fcntl::renameat(builds, key.as_str(), builds, name.as_str())
             .map_err(|errno| io_code("deleteBuild", &fsat::io_error(errno)))?;
         return Ok(name);
@@ -832,4 +839,39 @@ fn seal_tree(
         hash.add(&path, Some(file));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use serde_json::json;
+
+    use super::{BuildKey, FIRST_DELETE_NUMBER, fsat, moved_out};
+    use crate::build_key::BuildName;
+
+    /// The rename out of the store of a sealed build (top 0555) makes the top 0755 of its owner first: macOS refuses
+    /// the rename of a directory that the process cannot write, also in the same parent (`EACCES` on macos-15); Linux
+    /// takes it, so on Linux this mode is the only trace of the step. Its files stay read-only.
+    #[test]
+    fn the_move_out_of_a_sealed_build_makes_its_top_writable_for_its_owner_first() {
+        let parent = ferrobase_testlog::private_tempdir();
+        let builds_path = parent.path().join("builds");
+        std::fs::create_dir(&builds_path).unwrap();
+        let key = BuildKey::of(&"0".repeat(64), &json!({})).unwrap();
+        let top = builds_path.join(key.as_str());
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("build.json"), "{}").unwrap();
+        std::fs::set_permissions(top.join("build.json"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let builds = fsat::open_dir(std::fs::File::open(parent.path()).unwrap(), std::ffi::OsStr::new("builds")).unwrap();
+
+        let name = moved_out(&builds, &key).unwrap();
+        assert_eq!(name, BuildName::Tmp(FIRST_DELETE_NUMBER).dir_name());
+        assert!(!top.exists(), "the store name is gone");
+        let moved = builds_path.join(&name);
+        let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&moved), 0o755, "the top is writable for its owner only");
+        assert_eq!(mode(&moved.join("build.json")), 0o444, "the files stay read-only");
+    }
 }

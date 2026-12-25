@@ -32,7 +32,7 @@ use crate::{
     mail_settings::MailSettings,
     migrate::Outcome,
     push_settings::PushSettings,
-    seed_run::{FreshRun, RunKind, SeedReport, SeedRun, auth_inputs_of, off_the_workers, run_seeds},
+    seed_run::{FreshRun, RunKind, SeedLimit, SeedReport, SeedRun, auth_inputs_of, off_the_workers, run_seeds},
     seed_settings::{seed_env_of, seed_limit_of, seed_start_of, seed_utc_offset_of},
     serve_settings,
 };
@@ -175,14 +175,15 @@ async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
     // of the lock (the caller holds the lock of the directory).
     crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&args.data, &args.app))?;
     let operator = crate::operation::record::operator_rows(&args.data)?;
-    let loaded = App::load_in(&args.app, &args.data, &auth.manager_roles, rust.clone(), &operator).await?;
+    let roles = crate::core_package::ManagerRoles::of(&auth);
+    let loaded = App::load_in(&args.app, &args.data, &roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     for warning in &package_settings.warnings {
         tracing::warn!(code = warning.code, "{}: {}", warning.code, warning.message);
     }
     let mut secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
     secret_keys.extend(package_settings.secret_keys);
-    let inputs = BackendInputs::load(&args.app, &auth.manager_roles, rust, package_settings.config, &operator, Some(&args.data)).await?;
+    let inputs = BackendInputs::load(&args.app, &roles, rust, package_settings.config, &operator, Some(&args.data)).await?;
     Ok(Prepared { inputs, auth, env_values, secret_keys, restart_keys: package_settings.restart_keys, settings, plan })
 }
 
@@ -274,7 +275,13 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         let mut opened = backend::open_backend(&inputs, &args.data, &settings, pool, timer)?;
         // The run is one task of an operator: the schedules of the cron wait for the next `serve`.
         opened.seeded = true;
-        let with = backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: &settings.push, convert: &convert };
+        let with = backend::ServiceSettings {
+            files: &settings.files,
+            mail: &settings.mail,
+            push: &settings.push,
+            convert: &convert,
+            keep_mail: None,
+        };
         backend::finish_backend(opened, &inputs, &auth_inputs, &with, None)
     })
     .map_err(backend::StartFailure::into_error)?;
@@ -284,7 +291,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         env: plan.env,
         start_ms: plan.start_ms,
         utc_offset_minutes: plan.utc_offset_minutes,
-        limit: plan.limit,
+        limit: SeedLimit::timer(plan.limit),
         server_code: settings.server_code.clone(),
         counts,
     };
@@ -320,6 +327,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         files: settings.files.clone(),
         mail: settings.mail.clone(),
         push: settings.push.clone(),
+        timer: crate::hook_timer(&settings),
     }));
     let run = SeedRun {
         inputs: &inputs,
@@ -327,7 +335,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         env: plan.env,
         start_ms: plan.start_ms,
         utc_offset_minutes: plan.utc_offset_minutes,
-        limit: plan.limit,
+        limit: SeedLimit::timer(plan.limit),
         server_code: settings.server_code.clone(),
         // A fresh run with no server: its seed pool has counts of its own.
         counts: ferrobase_js::EngineCounts::new(),

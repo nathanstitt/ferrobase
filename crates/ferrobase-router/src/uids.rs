@@ -5,7 +5,7 @@
 //! [`fsat::LIST_BATCH`] names, computes and checks the plan of each batch first (the paths and kinds, ruling 36 of plan
 //! 9-3), and then applies it entry by entry through the descriptors: a directory through its own descriptor
 //! (`fchown`), a file or a link through a descriptor of the entry (`O_PATH | O_NOFOLLOW` on Linux; see
-//! [`change_entry`]). It never follows a link, changes only an entry of the router's uid or of a uid of the range, and
+//! `change_entry`). It never follows a link, changes only an entry of the router's uid or of a uid of the range, and
 //! refuses a regular file with more than one link and a special file (`bad_path`). A shard of the same uid can change
 //! the tree between the check of a batch and its change, so the change opens each entry and checks its facts again
 //! (the same file, kind and owner range, and one link for a regular file); an entry that changed is `bad_path`.

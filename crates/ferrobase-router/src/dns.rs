@@ -1,6 +1,6 @@
 //! The DNS lookups of the router (plan 9-3, rulings 10, 11 and 16). Each lookup goes through the trait [`DnsLookup`]:
 //! production uses [`HickoryDns`] (`hickory-resolver`, with `router.dns.resolver` or the resolvers of the system); the
-//! tests use [`FakeDns`] (feature `test-support`), a table that a test fills. No test sends a DNS query.
+//! tests use `FakeDns` (feature `test-support`), a table that a test fills. No test sends a DNS query.
 //!
 //! An answer is [`Lookup::Records`] or [`Lookup::NoRecords`] (NXDOMAIN or NODATA) only when it is definitive; each other
 //! end (a time-out, SERVFAIL, a refused query) is [`Lookup::Failed`], and a check that gets it changes no state

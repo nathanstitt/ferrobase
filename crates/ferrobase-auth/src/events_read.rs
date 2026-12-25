@@ -1,9 +1,12 @@
 //! The read of the auth event log `_auth_events` by a superuser and by a manager (R48; the server call
 //! `ctx.auth.events`). A superuser reads each row. A manager reads the manager view: the kinds of [`MANAGER_EVENTS`]
-//! about the own user and about each user that the manager may act on (spec 6: no superuser, a role strictly below
-//! the own role), with no row of a superuser time, the request fields of another actor blank, and only the listed
-//! detail keys. Each term of the view is in one static SQL statement with bound values; the projection of the detail
-//! is in Rust after the read.
+//! about the own user and about each user that is not a superuser, of any role (spec 23.1 term 2, owner decision
+//! 2026-12-23; the act-on rule of spec 6 is narrower and stays for acts), with no row of a superuser time, the request
+//! fields of another actor blank, and only the listed detail keys. Each term of the view is in one static SQL
+//! statement with bound values; the projection of the detail is in Rust after the read.
+use std::sync::Arc;
+
+use ferrobase_data::{AuditReader, AuditReaderCheck};
 use rusqlite::{OptionalExtension as _, params};
 use serde_json::{Map, Value};
 
@@ -58,6 +61,8 @@ pub const MANAGER_EVENTS: &[(&str, &[&str])] = &[
     ("impersonation.start", &["actor", "target"]),
     ("impersonation.stop", &["actor", "target", "reason"]),
     ("token.cli", &["session"]),
+    ("session.package_start", &["package", "reason", "proof"]),
+    ("user.created", &["package", "email"]),
 ];
 
 /// Who reads the auth event log, read again from the caller's session at the call. Outside this module only
@@ -214,16 +219,16 @@ const SUPERUSER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.ses
      ORDER BY e.id DESC LIMIT ?6";
 
 /// The read of a manager: the terms of the manager view. `?7` is the JSON list of the kinds of [`MANAGER_EVENTS`],
-/// `?8` the manager's id, `?9` the JSON list of the roles at or above the manager's role, `?10` the manager's role. The
-/// reader's own users row is read again in the same statement: it must still hold that role, with no superuser flag,
-/// not disabled and not deleted, or the page is empty. So a reader that was read before a change of its user cannot
-/// read after the change. A role that is not in `auth.roles`, also the empty role of a deleted user, is below each
-/// listed role. The last column is true when the request fields are another actor's: the actor is not the subject, or
-/// the row is marked as a row of an impersonation session (its own mark: the session row can be gone after the trim).
+/// `?8` the manager's id, `?9` the manager's role. The reader's own users row is read again in the same statement: it
+/// must still hold that role, with no superuser flag, not disabled and not deleted, or the page is empty. So a reader
+/// that was read before a change of its user cannot read after the change. The role of the subject does not count
+/// (owner decision 2026-12-23): each user with no superuser flag is in the view, also a peer and a higher role. The last
+/// column is true when the request fields are another actor's: the actor is not the subject, or the row is marked as a
+/// row of an impersonation session (its own mark: the session row can be gone after the trim).
 const MANAGER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.session, e.api_token, e.ip, e.user_agent, e.detail, \
      (e.actor IS NOT NULL AND e.actor IS NOT e.user) OR e.impersonation = 1 \
      FROM _auth_events e \
-     WHERE EXISTS (SELECT 1 FROM users r WHERE r.id = ?8 AND r.role = ?10 AND r.superuser = 0 AND r.disabled = 0 \
+     WHERE EXISTS (SELECT 1 FROM users r WHERE r.id = ?8 AND r.role = ?9 AND r.superuser = 0 AND r.disabled = 0 \
          AND r.deleted = 0) \
      AND (?1 IS NULL OR e.user = ?1) AND (?2 IS NULL OR e.event = ?2) AND (?3 IS NULL OR e.at >= ?3) \
      AND (?4 IS NULL OR e.at < ?4) AND e.id < ?5 \
@@ -231,7 +236,6 @@ const MANAGER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.sessi
      AND e.user IS NOT NULL \
      AND e.subject_superuser = 0 \
      AND (e.user = ?8 OR EXISTS (SELECT 1 FROM users u WHERE u.id = e.user AND u.superuser = 0 \
-         AND u.role NOT IN (SELECT value FROM json_each(?9)) \
          AND NOT (u.deleted = 1 AND EXISTS (SELECT 1 FROM _auth_events x WHERE x.user = u.id AND x.subject_superuser = 1)))) \
      ORDER BY e.id DESC LIMIT ?6";
 
@@ -250,6 +254,43 @@ fn json_list<'a>(items: impl Iterator<Item = &'a str>) -> AuthResult<String> {
 /// The users row of a reader of the server call: superuser, role, disabled, deleted.
 const READER_ROW: &str = "SELECT superuser, role, disabled, deleted FROM users WHERE id = ?1";
 
+/// The users row of the reader `user_id`, read on `conn`: superuser, role, disabled, deleted; `None` when no row has the id.
+fn reader_row(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::Result<Option<(bool, String, bool, bool)>> {
+    conn.query_row(READER_ROW, [user_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional()
+}
+
+/// The reader of the user `user_id` whose users row is `row` ([`reader_row`]): the rule of [`Auth::event_reader_of_user`].
+fn reader_of_row(settings: &AuthSettings, user_id: &str, row: Option<(bool, String, bool, bool)>) -> AuthResult<EventReader> {
+    let Some((superuser, role, disabled, deleted)) = row else { return Err(forbidden()) };
+    if disabled || deleted {
+        return Err(forbidden());
+    }
+    if superuser {
+        return Ok(EventReader::Superuser);
+    }
+    if !is_manager(settings, &role) {
+        return Err(forbidden());
+    }
+    Ok(EventReader::Manager(ManagerReader { id: user_id.to_string(), role }))
+}
+
+/// The check of the reader of a user of the record audit log (`Database::audit_log_as`), with the rule of
+/// [`Auth::event_reader_of_user`]: a superuser reads all ([`AuditReader::All`]), a manager reads the manager view
+/// ([`AuditReader::Managers`]), and each other user (also a disabled, a deleted and an unknown one) reads nothing. The data
+/// layer runs it in the read transaction of the page, so a change of the user counts at once. The auth service attaches
+/// it when it opens.
+#[must_use]
+pub fn audit_reader_check(settings: Arc<AuthSettings>) -> AuditReaderCheck {
+    Arc::new(move |conn, user_id| {
+        let row = reader_row(conn, user_id)?;
+        Ok(match reader_of_row(&settings, user_id, row) {
+            Ok(EventReader::Superuser) => Some(AuditReader::All),
+            Ok(EventReader::Manager(_)) => Some(AuditReader::Managers),
+            Err(_) => None,
+        })
+    })
+}
+
 impl Auth {
     /// The reader of the user `user_id`, read again from its users row in one read: the reader of the server call
     /// `ctx.auth.events`, whose caller has no session id for [`Auth::actor_of`]. The rule is the rule of
@@ -261,23 +302,8 @@ impl Auth {
     /// `forbidden`, `storage`.
     pub fn event_reader_of_user(&self, user_id: &str) -> AuthResult<EventReader> {
         let id = user_id.to_string();
-        let row: Option<(bool, String, bool, bool)> = self
-            .db
-            .auth_read(move |conn| {
-                conn.query_row(READER_ROW, [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional()
-            })
-            .map_err(storage)?;
-        let Some((superuser, role, disabled, deleted)) = row else { return Err(forbidden()) };
-        if disabled || deleted {
-            return Err(forbidden());
-        }
-        if superuser {
-            return Ok(EventReader::Superuser);
-        }
-        if !is_manager(&self.settings, &role) {
-            return Err(forbidden());
-        }
-        Ok(EventReader::Manager(ManagerReader { id: user_id.to_string(), role }))
+        let row = self.db.auth_read(move |conn| reader_row(conn, &id)).map_err(storage)?;
+        reader_of_row(&self.settings, user_id, row)
     }
 
     /// A page of the auth event log for `reader`, newest first by id: at most `query.limit` rows (1 to
@@ -304,10 +330,8 @@ impl Auth {
                 if !is_manager(&self.settings, role) {
                     return Err(forbidden());
                 }
-                let rank = self.settings.role_rank(role);
                 let kinds = json_list(MANAGER_EVENTS.iter().map(|(name, _)| *name))?;
-                let at_or_above = json_list(self.settings.roles.iter().take(rank.saturating_add(1)).map(String::as_str))?;
-                Some((kinds, id.clone(), at_or_above, role.clone()))
+                Some((kinds, id.clone(), role.clone()))
             }
         };
         let view = manager.is_some();
@@ -332,9 +356,9 @@ impl Auth {
                 };
                 match manager {
                     None => conn.prepare(SUPERUSER_READ)?.query_map(params![user, event, since, until, before, limit + 1], read)?.collect(),
-                    Some((kinds, id, at_or_above, role)) => conn
+                    Some((kinds, id, role)) => conn
                         .prepare(MANAGER_READ)?
-                        .query_map(params![user, event, since, until, before, limit + 1, kinds, id, at_or_above, role], read)?
+                        .query_map(params![user, event, since, until, before, limit + 1, kinds, id, role], read)?
                         .collect(),
                 }
             })

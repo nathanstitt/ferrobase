@@ -561,7 +561,7 @@ const WRITE_FLAGS: OFlag = OFlag::O_WRONLY.union(OFlag::O_NOFOLLOW).union(OFlag:
 #[cfg(feature = "test-support")]
 const WRITE_FLAGS: OFlag = OFlag::O_WRONLY.union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC).union(OFlag::O_CREAT).union(OFlag::O_TRUNC);
 
-/// Opens the file `name` of `dir` for a write with [`WRITE_FLAGS`] and writes `text`.
+/// Opens the file `name` of `dir` for a write with `WRITE_FLAGS` and writes `text`.
 ///
 /// # Errors
 ///

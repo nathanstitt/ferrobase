@@ -61,18 +61,24 @@ fn user(name: &str, role: &str) -> User {
 }
 
 fn identity(name: &str) -> RouteIdentity {
-    RouteIdentity { user: user(name, "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user(name, "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 /// The limit of a call is 10 seconds of the held timer: only `advance` ends it.
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<ferrobase_js::Jobs>,
     timer: Arc<TestTimer>,
     runtime: tokio::runtime::Runtime,
     events: support::Events,
@@ -95,19 +101,18 @@ fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let db = Arc::new(db);
     pool.attach(db.clone());
     let runtime = tokio_runtime_with(&events);
-    Server { _dir: dir, db, pool, timer, runtime, events }
+    let after = {
+        let _in = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Server { _dir: dir, db, pool, after, timer, runtime, events }
 }
 
 impl Server {
@@ -168,7 +173,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
-    let bundle = Bundle::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
+    let bundle = support::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
     RuntimeThread::start(&bundle, &untimed()).unwrap_or_else(|error| panic!("the load failed: {error}"))
 }
 
@@ -380,6 +385,41 @@ channels.define('notes.keyed', {{ subscribe: (ctx) => ctx.key === 'room-1', publ
     assert!(!server.decides("notes.room", RuleUse::Subscribe, Some("room-1"), "bob"));
 }
 
+/// `ctx.db.read` of a function rule (plan user-sql-read): a read with SQL as the user of the run, with the read rule of
+/// that user. The key is a note id: each user passes only for its own note.
+#[test]
+fn a_function_rule_reads_with_sql_as_its_user() {
+    let server = server(
+        "channels.define('notes.own', { subscribe: async (ctx) => {
+    const rows = await ctx.db.read(async (read) => read.all(read.sql`SELECT id FROM ${read.table('notes/notes')} WHERE id = ${ctx.key}`))
+    return rows.length === 1
+} })",
+    );
+    server.note("n1", "alice");
+    server.note("n2", "bob");
+    let (n1, n2) = (test_id("n1"), test_id("n2"));
+    assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n1), "alice"));
+    assert!(!server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "alice"), "the rule of alice hides the note of bob");
+    assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "bob"));
+}
+
+/// Ruling 16 of user-sql-read: a function rule keeps the memory of a call (16 MiB) also in a package with
+/// `routeMemoryMb: 64`; only the routes and the functions of `rpc.define` of the package get it. The rule passes only
+/// for the memory of a call (a throw is `false` too, so `true` is the proof).
+#[test]
+fn a_function_rule_keeps_the_memory_of_a_call() {
+    let code = format!(
+        "channels.define('notes.memory', {{ subscribe: async () =>
+    JSON.parse(await __test.request(JSON.stringify({{ op: 'test.memory' }}))).memoryBytes === {}
+}})",
+        support::CALL_MEMORY
+    );
+    let mut raised = bundle(&format!("{PRELUDE}{code}"));
+    raised.route_memory.insert(notes(), 64 * 1024 * 1024);
+    let server = server_on(raised, shared_settings(1, 8));
+    assert!(server.decides("notes.memory", RuleUse::Subscribe, None, "alice"), "a rule of a package with routeMemoryMb: 64");
+}
+
 /// A rule that is not a function, a use with no rule and a name that the table does not have run nothing: the run fails
 /// with `unknown_channel`.
 #[test]
@@ -457,13 +497,14 @@ channels.define('notes.global', { subscribe: async () => {
     assert!(!server.decides("notes.global", RuleUse::Subscribe, None, "bob"));
 }
 
-/// F5: a rule that runs past the call limit is `false`, with a log line.
+/// F5: a rule that runs past the call limit is `false`, with a log line. The rule waits off the CPU, so it ends at the
+/// wall backstop of the limit (30 s, ruling 14 of g88).
 #[test]
 fn a_rule_past_its_limit_is_false() {
     let server = server("channels.define('notes.slow', { subscribe: async () => { await __test.wait('never'); return true } })\n");
     let task = server.spawn_rule("notes.slow", RuleUse::Subscribe, None, "alice");
     server.pool.wait_for_requests_for_tests("wait:never", 1);
-    server.timer.advance(Duration::from_secs(11));
+    server.timer.advance(Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     assert_eq!(server.finish(task), Ok(false));
     let failed = server.events.named("channel_rule_failed");
@@ -609,6 +650,7 @@ fn a_rule_call_whose_target_is_not_that_rule_fails_closed() {
                 input: json!({ "user": { "id": test_id("alice"), "role": "member" }, "key": null }).to_string(),
                 origin,
                 limit: Duration::from_secs(3600),
+                wall_limit: ferrobase_js::call_backstop(Duration::from_secs(3600)),
                 job: None,
                 route: None,
                 seq: None,
@@ -849,12 +891,7 @@ fn a_publish_outside_a_transaction_is_delivered() {
     assert_eq!(recorder.seen().len(), 3);
     // An after hook of a write and a job publish too.
     server.note("n1", "alice");
-    let pool = server.pool.clone();
-    server.runtime.block_on(async move {
-        if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
-            panic!("the after hook did not end in {HANG_GUARD:?}");
-        }
-    });
+    server.runtime.block_on(support::settle(&server.after));
     let pool = server.pool.clone();
     let ran = server
         .runtime
@@ -939,7 +976,11 @@ rpc.define('crm.publish', async (args) => { try { await channels.publish(args.ch
     let bundle = Bundle {
         modules: entries
             .iter()
-            .map(|(package, code)| ferrobase_js::BundleModule { name: format!("server/{package}.js"), code: code.clone(), map: None })
+            .map(|(package, code)| ferrobase_js::BundleModule {
+                name: format!("server/{package}.js"),
+                code: support::fingerprinted(code),
+                map: None,
+            })
             .collect(),
         packages: entries
             .iter()
@@ -948,7 +989,9 @@ rpc.define('crm.publish', async (args) => { try { await channels.publish(args.ch
         access: PackageAccess::new([(notes(), Peers::default()), (crm.clone(), Peers::default())].into()),
         grants: ferrobase_data::PackageGrants::app_code([notes(), crm]),
         build_id: "publish".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     let server = server_on(bundle, shared_settings(1, 8));
     let recorder = Recorder::attach(&server);

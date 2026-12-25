@@ -31,16 +31,26 @@ pub(crate) const ROUTE_CODES_DDL: &str = "CREATE TABLE IF NOT EXISTS _route_code
     tries INTEGER NOT NULL,
     used_at INTEGER,
     created_at INTEGER NOT NULL,
+    proof TEXT CHECK (proof IS NULL OR proof = 'email'),
     PRIMARY KEY (package, id)
 ) STRICT, WITHOUT ROWID;";
 
-/// The answer of a redeem.
+/// The answer of a redeem. `proof` is true when the stored code of the id is an email-proof code (`proof = 'email'`),
+/// also for a wrong code or an ended one: a failed redeem of such a code counts in class T (plan D9).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Redeemed {
     /// The code was live and right: the subject that it was issued for.
-    Subject(String),
+    Subject {
+        /// The subject of the code (for an email-proof code, the normal form of the email).
+        subject: String,
+        /// The code is an email-proof code.
+        proof: bool,
+    },
     /// Each other case.
-    Invalid,
+    Invalid {
+        /// A row of the id exists and is an email-proof code.
+        proof: bool,
+    },
 }
 
 /// The one compare of a MAC (ruling 37), in constant time for texts of one length: each MAC in the workspace, of a token
@@ -54,7 +64,16 @@ pub fn mac_eq(left: &[u8], right: &[u8]) -> bool {
 /// One operation on `_route_codes`. It has no `Debug`: it holds the hash of a code.
 pub(crate) enum CodeOp {
     /// Stores a code.
-    Issue { package: String, id: String, purpose: String, subject: String, mac: Zeroizing<[u8; 32]>, expires_at: i64 },
+    Issue {
+        package: String,
+        id: String,
+        purpose: String,
+        subject: String,
+        mac: Zeroizing<[u8; 32]>,
+        expires_at: i64,
+        /// `None`, or the kind of proof that a redeem of the code gives (`email`; the table refuses each other text).
+        proof: Option<String>,
+    },
     /// Redeems a code.
     Redeem { package: String, id: String, purpose: String, mac: Zeroizing<[u8; 32]> },
 }
@@ -79,6 +98,7 @@ struct Row {
     expires_at: i64,
     tries: i64,
     used_at: Option<i64>,
+    proof: bool,
 }
 
 /// Runs `op` on `conn` at the time `now_ms`, in the open write transaction of the writer.
@@ -88,11 +108,11 @@ struct Row {
 /// `storage` for a failure of SQLite (also an issue of an id that the package has).
 pub(crate) fn apply_on(conn: &Connection, op: &CodeOp, now_ms: i64) -> Result<CodeAnswer, DbError> {
     match op {
-        CodeOp::Issue { package, id, purpose, subject, mac, expires_at } => {
+        CodeOp::Issue { package, id, purpose, subject, mac, expires_at, proof } => {
             conn.execute(
-                "INSERT INTO _route_codes (package, id, purpose, subject, mac, expires_at, tries, used_at, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?7)",
-                params![package, id, purpose, subject, &mac[..], expires_at, now_ms],
+                "INSERT INTO _route_codes (package, id, purpose, subject, mac, expires_at, tries, used_at, created_at, proof) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?7, ?8)",
+                params![package, id, purpose, subject, &mac[..], expires_at, now_ms, proof],
             )
             .map_err(|error| storage(&error))?;
             Ok(CodeAnswer::Issued)
@@ -103,7 +123,9 @@ pub(crate) fn apply_on(conn: &Connection, op: &CodeOp, now_ms: i64) -> Result<Co
 
 fn redeem(conn: &Connection, package: &str, id: &str, purpose: &str, mac: &[u8; 32], now_ms: i64) -> Result<Redeemed, DbError> {
     let row = conn
-        .prepare_cached("SELECT purpose, subject, mac, expires_at, tries, used_at FROM _route_codes WHERE package = ?1 AND id = ?2")
+        .prepare_cached(
+            "SELECT purpose, subject, mac, expires_at, tries, used_at, proof IS NOT NULL FROM _route_codes WHERE package = ?1 AND id = ?2",
+        )
         .map_err(|error| storage(&error))?
         .query_row(params![package, id], |row| {
             Ok(Row {
@@ -113,25 +135,27 @@ fn redeem(conn: &Connection, package: &str, id: &str, purpose: &str, mac: &[u8; 
                 expires_at: row.get(3)?,
                 tries: row.get(4)?,
                 used_at: row.get(5)?,
+                proof: row.get(6)?,
             })
         })
         .optional()
         .map_err(|error| storage(&error))?;
-    let Some(row) = row else { return Ok(Redeemed::Invalid) };
+    let Some(row) = row else { return Ok(Redeemed::Invalid { proof: false }) };
+    let proof = row.proof;
     let live = row.used_at.is_none() && row.expires_at > now_ms && row.tries < MAX_CODE_TRIES && row.purpose == purpose;
     if !live {
-        return Ok(Redeemed::Invalid);
+        return Ok(Redeemed::Invalid { proof });
     }
     if mac_eq(&row.mac, mac) {
         conn.prepare_cached("UPDATE _route_codes SET used_at = ?3 WHERE package = ?1 AND id = ?2 AND used_at IS NULL")
             .and_then(|mut statement| statement.execute(params![package, id, now_ms]))
             .map_err(|error| storage(&error))?;
-        return Ok(Redeemed::Subject(row.subject));
+        return Ok(Redeemed::Subject { subject: row.subject, proof });
     }
     conn.prepare_cached("UPDATE _route_codes SET tries = tries + 1 WHERE package = ?1 AND id = ?2")
         .and_then(|mut statement| statement.execute(params![package, id]))
         .map_err(|error| storage(&error))?;
-    Ok(Redeemed::Invalid)
+    Ok(Redeemed::Invalid { proof })
 }
 
 /// Deletes the rows that ended (they expired, or were used more than a day ago) at `now_ms` (the trim). Returns the count.

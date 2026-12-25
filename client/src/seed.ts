@@ -7,14 +7,12 @@ import type { DaySpec, SeedInterval } from './seed-clock.js'
 export { at, dayAt } from './seed-clock.js'
 export type { DaySpec, SeedAnchor, SeedDayOfMonth, SeedInterval } from './seed-clock.js'
 
-/** The fields of `ctx.users.create`. Another field is refused with `invalid_request`. */
-export interface SeedUserInput {
+/** The fields of `ctx.users.create` that each user has. */
+export interface SeedUserFields {
     /** The email address, 1 to 320 bytes. */
     email: string
     /** The role of the user, 1 to 64 bytes. */
     role: string
-    /** The password, 1 to 1024 bytes. It is never logged. */
-    password: string
     /** The display name. */
     name?: string
     /** The user name. */
@@ -24,6 +22,28 @@ export interface SeedUserInput {
     /** The id of the user. Without it the id comes from the email address, so it is the same at each run. */
     id?: string
 }
+
+/**
+ * The fields of `ctx.users.create`. Another field is refused with `invalid_request`.
+ *
+ * `demo: true` makes a demo user of the seed's own package: the user gets the demo marker `users.demo_package`, so the
+ * route of the package can start a session of the user with no proof. A demo user cannot be a superuser, a manager or a
+ * user of `auth.firstRole` (`invalid_target`). A demo user may have no password: such a user signs in only through the
+ * route of the package.
+ */
+export type SeedUserInput =
+    | (SeedUserFields & {
+          /** The password, 1 to 1024 bytes. It is never logged. */
+          password: string
+          /** True for a demo user of the seed's package. */
+          demo?: boolean
+      })
+    | (SeedUserFields & {
+          /** The password, 1 to 1024 bytes; a demo user may have none. It is never logged. */
+          password?: string
+          /** True for a demo user of the seed's package. */
+          demo: true
+      })
 
 /** A user, as `ctx.users` gives it. It has no password. */
 export interface SeedUserRecord {

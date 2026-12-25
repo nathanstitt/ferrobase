@@ -6,6 +6,7 @@ pub mod itip;
 pub mod manifest;
 pub mod native;
 pub mod npm;
+pub mod offboard;
 pub mod package_auth;
 pub mod package_channels;
 pub mod package_convert;

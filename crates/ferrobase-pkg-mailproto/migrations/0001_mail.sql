@@ -113,6 +113,7 @@ CREATE TABLE "mailproto_messages" (
     "date" INTEGER CONSTRAINT "ck_mailproto_messages_date" CHECK ("date" BETWEEN -8640000000000000 AND 8640000000000000),
     "delivered_to" TEXT REFERENCES "mailproto_addresses"("id") ON DELETE SET NULL,
     "direction" TEXT NOT NULL CONSTRAINT "ck_mailproto_messages_direction" CHECK ("direction" IN ('in', 'out', 'draft')),
+    "dkim_b" TEXT,
     "envelope_from" TEXT,
     "from_address" TEXT,
     "from_name" TEXT,

@@ -9,18 +9,21 @@
 //!
 //! Each call runs in its own child process of this test binary: an abandoned thread keeps one core busy until its
 //! process ends, so it must not slow the next rows. Four children run at one time. Each child has a watchdog: if a step
-//! never returns, the child exits with status 3, so that a failure is a failed test and not a run that hangs. The table
-//! test takes about one minute (each abandoned row costs the wall backstop of its limit of 1 s, 2 s, plus the grace of
-//! 2 s; a row that runs on the CPU ends at its CPU limit of 1 s).
+//! never returns, the child exits with status 3, so that a failure is a failed test and not a run that hangs. The
+//! watchdog of a row is `HANG_GUARD` past the longest wait of the host for its load (`child_guard`), so it never ends a
+//! child before the bounded stop path of the load. The table test takes about two minutes (about 128 s in one run): a
+//! row that fills the memory has a limit of 30 s, so it costs the wall backstop of 60 s plus the grace of 2 s; each
+//! other abandoned row costs the wall backstop of its limit of 1 s, 2 s, plus the grace; a row that runs on the CPU ends
+//! at its CPU limit of 1 s.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::SystemTimer;
-use ferrobase_js::{Bundle, EngineCounts, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread};
+use ferrobase_js::{Bundle, EngineCounts, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread, THREAD_GRACE};
 
 use crate::native_rows::{NOT_QUICK, OTHER_CALLS, PROTOTYPES, prototype_code, receivers, row_code};
-use crate::support::{in_child_of, test_path};
+use crate::support::{HANG_GUARD, in_child_guarded, in_child_of, test_path};
 
 /// True in the child process of the test `name`. The child also starts the watchdog of the support module, whose line
 /// names the wait in progress.
@@ -28,20 +31,35 @@ fn in_child(name: &str) -> bool {
     in_child_of("FERROBASE_CHILD", name)
 }
 
-/// Runs the test `name` in a child process with the environment `row`, and returns its standard output, after it
-/// checks that the child ended by itself with success.
-fn run_child(name: &str, row: Option<&str>, fills_memory: bool) -> String {
+/// The watchdog of a child that loads under `limit`: `HANG_GUARD` past the longest wait of the host for the load (the
+/// wall backstop of `limit` plus `THREAD_GRACE`). So the watchdog never ends the child before the bounded stop path of
+/// the load that the test observes.
+fn child_guard(limit: Duration) -> Duration {
+    let backstop = ferrobase_js::load_backstop(limit).unwrap_or(Duration::MAX);
+    HANG_GUARD.saturating_add(backstop).saturating_add(THREAD_GRACE)
+}
+
+/// A row of the table that a child runs: its name, for the messages of the parent, and its code.
+struct Row<'a> {
+    name: &'a str,
+    code: &'a str,
+}
+
+/// Runs the test `name` in a child process with the environment of `row`, and returns its standard output, after it
+/// checks that the child ended by itself with success. A failure names the row.
+fn run_child(name: &str, row: Option<Row<'_>>, fills_memory: bool) -> String {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", &test_path(module_path!(), name), "--nocapture", "--test-threads", "1"]).env("FERROBASE_CHILD", name);
+    let label = row.as_ref().map_or_else(|| name.to_string(), |row| format!("the row {}", row.name));
     if let Some(row) = row {
-        command.env("FERROBASE_ROW", row);
+        command.env("FERROBASE_ROW", row.code);
     }
     if fills_memory {
         command.env("FERROBASE_FILLS_MEMORY", "1");
     }
     let output = command.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(output.status.success(), "status {:?}\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{label}: status {:?}\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
     stdout
 }
 
@@ -223,9 +241,10 @@ fn rows(functions: &BTreeMap<&str, String>) -> Vec<(String, String)> {
 #[test]
 fn each_native_loop_of_the_engine_has_its_known_class() {
     const NAME: &str = "each_native_loop_of_the_engine_has_its_known_class";
-    if in_child(NAME) {
+    // The limit of the row of a child; the watchdog of the child follows it.
+    let limit = if std::env::var_os("FERROBASE_FILLS_MEMORY").is_some() { MEMORY_ROW_LIMIT } else { ROW_LIMIT };
+    if in_child_guarded("FERROBASE_CHILD", NAME, child_guard(limit)) {
         let Ok(code) = std::env::var("FERROBASE_ROW") else { panic!("the child of a row needs FERROBASE_ROW") };
-        let limit = if std::env::var_os("FERROBASE_FILLS_MEMORY").is_some() { MEMORY_ROW_LIMIT } else { ROW_LIMIT };
         // The test harness writes the test's name with no line end before the child's first line.
         println!("\nCLASS\t{}", class_of(&code, limit));
         return;
@@ -245,7 +264,7 @@ fn each_native_loop_of_the_engine_has_its_known_class() {
                     chunk
                         .iter()
                         .map(|(row, code)| {
-                            let stdout = run_child(NAME, Some(code), FILLS_MEMORY.contains(&row.as_str()));
+                            let stdout = run_child(NAME, Some(Row { name: row, code }), FILLS_MEMORY.contains(&row.as_str()));
                             let line =
                                 stdout.lines().find_map(|line| line.strip_prefix("CLASS\t")).unwrap_or_else(|| panic!("{row}: {stdout}"));
                             let (class, how) = line.split_once('\t').unwrap_or_else(|| panic!("{row}: {line}"));

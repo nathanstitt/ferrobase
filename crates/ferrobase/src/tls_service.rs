@@ -347,7 +347,8 @@ mod tests {
         let rule = PlainHttpPeers::LoopbackAndProxies(Vec::new());
         let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
         let sync = crate::http::SyncSocket { hub: Hub::new(), caller: Arc::new(crate::routes_http::NoCallers) };
-        crate::http::app_router(sync, rule, Router::new(), Router::new(), site, None, crate::rust_runtime::TopLevel::none())
+        let pages = crate::page_frames::WebPages::new(site, None);
+        crate::http::app_router(sync, rule, Router::new(), Router::new(), pages, None, crate::rust_runtime::TopLevel::none())
     }
 
     fn rule() -> PlainHttpPeers {

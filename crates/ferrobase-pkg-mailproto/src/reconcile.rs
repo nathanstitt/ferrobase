@@ -21,8 +21,9 @@
 //! A deleted user (core spec 6a) is no user of mail, as a guest is not: the reconciler makes no profile and no personal
 //! mailbox for the user, removes the `rule` addresses of the user, and does not count the user's owner row as an owner.
 //! It also clears the `email_name` of the user's profile and does not count the user's `rule` addresses as taken, so a
-//! new user can get the name at once. The profile, the personal mailbox, its owner row, its `manual` addresses and the
-//! mail stay: the rows of a package that name the user stay (a later core part hands them over or cleans them up).
+//! new user can get the name at once. The profile, the personal mailbox, its owner row and the mail stay: the rows of a
+//! package that name the user stay. The offboard step of the delete (`offboard.rs`) already removed the user's
+//! identities and `rule` addresses, and moved or removed the `manual` addresses.
 //!
 //! Each write is a `system()` write. The rows that the reconciler writes are derived from rows that were already
 //! validated: the users (the core collection), the profiles, the domains, their groups and the core group members. A
@@ -113,7 +114,7 @@ fn name_part(text: &str) -> Option<String> {
 }
 
 /// The email name of a new profile (ruling 28): the local part of `email`, else `username`, else `user`, as
-/// [`name_part`] gives it. When `taken` holds the name, or the name is a reserved name, the first free name of the name
+/// `name_part` gives it. When `taken` holds the name, or the name is a reserved name, the first free name of the name
 /// with `2`, `3`, … appended up to [`MAX_NAME_SUFFIX`].
 ///
 /// # Errors

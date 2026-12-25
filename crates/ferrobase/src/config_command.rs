@@ -112,11 +112,12 @@ pub struct ConfigCommon {
     /// The public URL, as for `serve`.
     #[arg(long, value_name = "URL")]
     pub public_url: Option<String>,
-    /// The .env file; the default is <data>/.env when it exists.
-    #[arg(long, value_name = "PATH")]
+    /// The .env file; the default is `<data>/.env` when it exists.
+    // `help` keeps the backticks of rustdoc out of `--help`; so below.
+    #[arg(long, value_name = "PATH", help = "The .env file; the default is <data>/.env when it exists")]
     pub env_file: Option<PathBuf>,
-    /// The configuration file; the default is <data>/ferrobase.toml when it exists.
-    #[arg(long, value_name = "PATH")]
+    /// The configuration file; the default is `<data>/ferrobase.toml` when it exists.
+    #[arg(long, value_name = "PATH", help = "The configuration file; the default is <data>/ferrobase.toml when it exists")]
     pub config: Option<PathBuf>,
 }
 
@@ -600,6 +601,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.runtimeMemoryMb" => plain(json!(code.runtime_memory_mb)),
         "serverCode.sharedCallMemoryMb" => plain(json!(code.shared_call_memory_mb)),
         "serverCode.sharedThreadMemoryMb" => plain(json!(code.shared_thread_memory_mb)),
+        // It follows `serverCode.sharedCallMemoryMb` and `serverCode.sharedThreadMemoryMb` (ruling 16 of user-sql-read).
+        "serverCode.callMemoryMaxMb" => derived(json!(code.call_memory_max_mb)),
         "serverCode.sharedTurnLimitMs" => plain(millis(code.shared_turn_limit)),
         // A JS package with a `listen` grant raises the default (ruling 20 of plan 3c-2).
         "serverCode.sharedIdleRuntimes" => derived(json!(pool.idle_runtimes)),
@@ -611,8 +614,11 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.hookWallLimitMs" => derived(millis(code.hook_wall_limit)),
         "serverCode.guardLimitMs" => plain(millis(code.guard_limit)),
         "serverCode.callLimitMs" => plain(millis(code.call_limit)),
+        // It follows `serverCode.callLimitMs` (ruling 16 of g88).
+        "serverCode.callWallLimitMs" => derived(millis(code.call_wall_limit)),
         "serverCode.transactionLimitMs" => plain(millis(code.transaction_limit)),
         "serverCode.migrationStepLimitMs" => plain(millis(code.migration_step_limit)),
+        "serverCode.readHoldMaxMs" => plain(millis(code.read_hold_max)),
         "routes.calls" => derived(json!(code.route_calls)),
         "routes.waitMs" => plain(millis(code.route_wait)),
         "routes.bodyLimitMb" => plain(json!(code.route_body_limit_mb)),
@@ -646,6 +652,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         })),
         "mail.from" => plain(json!(mail.from)),
         "mail.replyTo" => plain(json!(mail.reply_to)),
+        "mail.maxRecipients" => plain(json!(mail.max_recipients)),
+        "mail.maxAttachments" => plain(json!(mail.max_attachments)),
+        "mail.maxAttachmentBytes" => plain(json!(mail.max_attachment_bytes)),
+        "mail.maxMessageBytes" => plain(json!(mail.max_message_bytes)),
         "mail.smtp.host" => plain(json!(mail.host)),
         "mail.smtp.port" => derived(json!(mail.port)),
         "mail.smtp.security" => plain(json!(match mail.security {
@@ -660,6 +670,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
         "mail.smtp.pool" => plain(json!(mail.pool)),
         "mail.sendsPerMinute" => plain(json!(mail.sends_per_minute)),
+        // Half of `mail.sendsPerMinute`, at least 1 (final fix M2).
+        "mail.packageSendsPerMinute" => derived(json!(mail.package_limit())),
         "push.transport" => plain(json!(match push.transport {
             PushTransport::Capture => "capture",
             PushTransport::Send => "send",

@@ -6,5 +6,5 @@ export const fields = {
     app_passwords: fieldRefs('app_passwords', ['id', 'user', 'name', 'scopes', 'created', 'last_used']),
     'notes/items': fieldRefs('notes/items', ['id', 'title', 'n', 'done', 'owner', 'secret', 'note']),
     'notes/members': fieldRefs('notes/members', ['id', 'user', 'item']),
-    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted', 'demo_package']),
 } as unknown as { readonly [A in Address]: Fields<A> }

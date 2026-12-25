@@ -52,6 +52,8 @@ pub struct Built {
     pub server: TestServer,
     pub pool: Arc<Pool>,
     pub jobs: Arc<Jobs>,
+    /// The after runner (plan g88, ruling 8): the attempts and the delays of `job_settings`, the places of the pool.
+    pub after: Arc<Jobs>,
     /// The clock of the writer and of the jobs; only the test moves it.
     pub clock: Arc<TestClock>,
     /// The clock of the limits of the hooks and of the calls; only the test moves it.
@@ -74,16 +76,25 @@ impl Built {
     /// server go, and the database closes in order, so it keeps its id. A client must have dropped its socket first.
     /// The clock of the jobs and the clock of the limits go on. The gates and the counts of the pool start again.
     pub async fn restart(self) -> Built {
-        let Built { server, pool, jobs, clock, timer, app, bundle, pool_settings, job_settings } = self;
-        // The runner and the pool each hold the database and each other: the runner goes first.
+        let Built { server, pool, jobs, after, clock, timer, app, bundle, pool_settings, job_settings } = self;
+        // The runners and the pool each hold the database and each other: the runners go first.
         drop(jobs);
+        drop(after);
         drop(pool);
         let (server, pool) = server
             .restart_with_bundle(ferrobase_sync::test_support::TEST_SCHEMA_VERSION, bundle.clone(), pool_settings.clone(), timer.clone())
             .await;
         pool.hold_limits_for_tests();
-        let jobs = Jobs::start(pool.clone(), server.database.clone(), job_settings).unwrap_or_else(|error| panic!("{error}"));
-        Built { server, pool, jobs, clock, timer, app, bundle, pool_settings, job_settings }
+        let (jobs, after) = runners(&pool, &server.database, &pool_settings, job_settings);
+        Built { server, pool, jobs, after, clock, timer, app, bundle, pool_settings, job_settings }
+    }
+}
+
+impl Built {
+    /// As `restart`, with the server code `bundle` (a build of the app after an edit).
+    pub async fn restart_with(mut self, bundle: Bundle) -> Built {
+        self.bundle = bundle;
+        self.restart().await
     }
 }
 
@@ -148,7 +159,7 @@ pub async fn compiled_schema(app: &Path) -> String {
 }
 
 /// Builds the fixture app in process (`build_server_module`, the schema of the app) and starts a `TestServer` with its
-/// pool, its `after` listener and its job runner. The limits of the pool and of the hooks are held (a frozen timer
+/// pool, its job runner and its after runner. The limits of the pool and of the hooks are held (a frozen timer
 /// and `hold_limits_for_tests`): no limit comes by real time.
 pub async fn start_built(fixture: &str, pool: PoolSettings, jobs: JobSettings) -> Built {
     start_built_at(&fixture_dir(fixture), pool, jobs).await
@@ -174,6 +185,21 @@ pub async fn start_built_with(
     let timer = LimitTimer::new();
     let (server, pool) = start_with_bundle(schema_json, bundle.clone(), pool_settings.clone(), clock.clone(), timer.clone()).await;
     pool.hold_limits_for_tests();
-    let jobs = Jobs::start(pool.clone(), server.database.clone(), job_settings).unwrap_or_else(|error| panic!("{error}"));
-    Built { server, pool, jobs, clock, timer, app, bundle, pool_settings, job_settings }
+    let (jobs, after) = runners(&pool, &server.database, &pool_settings, job_settings);
+    Built { server, pool, jobs, after, clock, timer, app, bundle, pool_settings, job_settings }
+}
+
+/// The job runner and the after runner of `pool` on `database`, as the backend starts them (`Jobs::start_pair`).
+fn runners(
+    pool: &Arc<Pool>,
+    database: &Arc<ferrobase_data::Database>,
+    pool_settings: &PoolSettings,
+    job_settings: JobSettings,
+) -> (Arc<Jobs>, Arc<Jobs>) {
+    let source: ferrobase_js::JobsPoolSource = {
+        let pool = pool.clone();
+        Arc::new(move || pool.clone())
+    };
+    let after = job_settings.for_after_of(pool_settings);
+    Jobs::start_pair(source, database.clone(), job_settings, after).unwrap_or_else(|error| panic!("{error}"))
 }

@@ -15,6 +15,7 @@ use crate::{
     expand::ExpandPlan,
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
+    offboard::{OffboardCounts, OffboardInput, OffboardPhase},
     order::OrderTerm,
     raw_sql::{SqlRow, SqlScope, SqlValue},
     scalar::{Row, User},
@@ -138,19 +139,22 @@ pub enum HookKind {
     Before,
     /// A `beforeCommit` hook (spec section 9.3).
     BeforeCommit,
+    /// The offboard hook of a package (`hooks.offboard`), in the transaction of a user delete.
+    Offboard,
     /// A seat hook (`hooks.beforeSeat`): it runs before an op that gives a `users` row a seat, and can only refuse
     /// (`crate::seat`).
     Seat,
 }
 
 impl HookKind {
-    /// The name of the kind: `guard`, `before`, `before_commit` or `seat`.
+    /// The name of the kind: `guard`, `before`, `before_commit`, `offboard` or `seat`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             HookKind::Guard => "guard",
             HookKind::Before => "before",
             HookKind::BeforeCommit => "before_commit",
+            HookKind::Offboard => "offboard",
             HookKind::Seat => "seat",
         }
     }
@@ -167,6 +171,11 @@ pub struct HookTable {
     pub before_commit: Vec<(usize, CollectionName)>,
     /// The `after` hooks of each collection and operation. The write path does not run them (they run after the commit).
     pub after: BTreeMap<(CollectionName, Operation), Vec<usize>>,
+    /// The offboard hook of each package that registered one (`hooks.offboard`, at most one for each package).
+    pub offboard: BTreeMap<PackageName, usize>,
+    /// The `before` offboard hook of each package that registered one (`hooks.offboard.before`, at most one for each
+    /// package): it runs before the core reassign.
+    pub offboard_before: BTreeMap<PackageName, usize>,
     /// The seat hooks, in registration order (`crate::seat`): each runs before an op that gives a `users` row a seat.
     pub seat: Vec<usize>,
 }
@@ -232,6 +241,14 @@ pub enum HookInput {
         /// One entry for each changed record.
         changes: Vec<RecordChange>,
     },
+    /// An offboard hook of a user delete.
+    Offboard {
+        /// The phase of the hook.
+        phase: OffboardPhase,
+        /// The leaver, the new owner, the actor, the options and the marks of the delete. Boxed: it is much larger than
+        /// the input of the other kinds.
+        input: Box<OffboardInput>,
+    },
     /// A seat hook: the kind, the row after and before the op, the actor and the counts of the live rows.
     Seat(Box<SeatInput>),
 }
@@ -245,7 +262,7 @@ pub struct HookCall {
     pub index: usize,
     /// The collection of the registration.
     pub collection: CollectionName,
-    /// The operation of the registration; `None` for a `beforeCommit` hook.
+    /// The operation of the registration; `None` for a `beforeCommit` hook and an offboard hook.
     pub operation: Option<Operation>,
     /// The input of the call.
     pub input: HookInput,
@@ -263,6 +280,8 @@ pub enum HookReply {
     Done,
     /// The record as a create or update hook left it.
     Record(Row),
+    /// The counts that an offboard hook returned (ruling C2); an offboard hook that returned nothing answers `Done`.
+    Counts(OffboardCounts),
 }
 
 /// A limit of hook time (spec sections 8.7 and 8.9).
@@ -285,11 +304,14 @@ pub enum Limit {
     /// The wall limit for hooks: the wall time of all outermost hook calls of one transaction, together. The backstop of
     /// the limits that count CPU time, so that a hook that blocks or waits still ends.
     HookWall,
+    /// The work of one statement of a read as a user (`timeoutMs`): its prepare and the steps of all its batches, not
+    /// the wait between two batches.
+    ReadStatement,
 }
 
 impl Limit {
-    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or
-    /// `seat` or `hook_wall`.
+    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch`,
+    /// `seat`, `hook_wall` or `read_statement`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -301,6 +323,7 @@ impl Limit {
             Limit::GuardBatch => "guard_batch",
             Limit::Seat => "seat",
             Limit::HookWall => "hook_wall",
+            Limit::ReadStatement => "read_statement",
         }
     }
 }
@@ -382,6 +405,26 @@ impl HookError {
     }
 }
 
+/// The wall backstop of a call limit, in call limits (ruling 14 of g88): the limit counts the CPU time of the call's own
+/// turns, and a call that waits off the CPU ends at this many limits of wall time.
+const CALL_BACKSTOP_LIMITS: u32 = 3;
+
+/// The wall backstop of the call limit `limit`: three limits, or `Duration::MAX` when that does not fit. It is the
+/// default of `serverCode.callWallLimitMs` (ruling 16 of g88), of the backstop of a listener call and of a registry
+/// call. The core and the router read this one rule.
+#[must_use]
+pub const fn call_backstop(limit: Duration) -> Duration {
+    limit.saturating_mul(CALL_BACKSTOP_LIMITS)
+}
+
+/// The default of the wall limit for hooks (`serverCode.hookWallLimitMs`) for the transaction limit for hooks
+/// `transaction`: the same value, so that the worst hold of the writer does not grow (ruling 5 of lane
+/// hook-limit-cpu). The core and the router read this one rule.
+#[must_use]
+pub fn hook_wall_default(transaction: Duration) -> Duration {
+    transaction
+}
+
 /// The time limits of hooks and the hook depth (spec section 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookLimits {
@@ -400,6 +443,11 @@ pub struct HookLimits {
     pub guard: Duration,
     /// The deepest hook chain: a write at a greater depth fails.
     pub depth: u8,
+    /// The default work budget of one statement of a read as a user (`timeoutMs`, 1 to 30,000 ms): its prepare and the
+    /// steps of all its batches, not the wait between two batches.
+    pub read_statement: Duration,
+    /// The longest `holdMs` of a read as a user: the most time that it holds its snapshot (`--read-hold-max-ms`).
+    pub read_hold_max: Duration,
 }
 
 impl Default for HookLimits {
@@ -412,6 +460,8 @@ impl Default for HookLimits {
             db_transaction: Duration::from_secs(1),
             guard: Duration::from_millis(100),
             depth: 8,
+            read_statement: crate::user_read::MAX_READ_TIMEOUT,
+            read_hold_max: Duration::from_secs(600),
         }
     }
 }
@@ -561,6 +611,11 @@ pub enum TxRequest {
         /// The number of the run in `_seed_runs`.
         run: i64,
     },
+    /// `tx.audit.event` (design `docs/specs/2026-12-22-audit-core-design.md`, section 12): the event joins the commit of
+    /// the explicit transaction, and its row is written with that commit, or not at all. The answer is [`TxReply::Done`];
+    /// a bad collection and more events than one commit holds get `audit_event`, and the transaction goes on. A hook and a
+    /// guard get `unavailable_here`.
+    AuditEvent(crate::audit::AuditEvent),
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
@@ -621,13 +676,6 @@ pub trait HookSession: Send {
     /// `HookError::Timeout` of that kind; the call does not wait for the hook to stop. The reply is the hook's refusal
     /// or failure, the memory limit, or an end of the deadline when the hook did not give a result.
     fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome;
-
-    /// The generation of the server code of the session (a number of the pool; spec 7.6), which the writer puts in the
-    /// `Commit` of its write: the `after` hooks of the commit are those of this generation. `None` when the session
-    /// belongs to no generation (a test session).
-    fn generation(&self) -> Option<u64> {
-        None
-    }
 }
 
 /// No runtime was free in time (spec section 7.5).
@@ -661,6 +709,16 @@ pub trait ServerCode: Send + Sync {
     /// its generation changed since. `None` (the default): this value is the server code, and the write has no check.
     fn pinned(&self) -> Option<(std::sync::Arc<dyn ServerCode>, u64)> {
         None
+    }
+
+    /// A session for the offboard hooks of a user delete, when a package of the server code has one; `None` (the
+    /// default) when none has.
+    ///
+    /// # Errors
+    ///
+    /// [`Busy`] when no runtime is free in time.
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(None)
     }
 
     /// A session for the seat hooks of a write that has no session of its own (a system write, a plain

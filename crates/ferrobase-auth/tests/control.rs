@@ -701,7 +701,7 @@ async fn control_password_reset_link_refuses_an_invited_user() {
 }
 
 /// Plan Task 11: `OPS` is the list of this task (and `user.password_reset_link` of plan 9-2 ruling 30, and the
-/// `api_token` ops of the remote CLI spec), compared as
+/// `api_token` ops of the remote CLI spec, and `user.set_demo` of the package-sessions plan), compared as
 /// sets, and each name gets an answer that is not `unknown_op`.
 #[tokio::test]
 async fn control_ops_list() {
@@ -711,6 +711,7 @@ async fn control_ops_list() {
         "user.set_password",
         "user.set_role",
         "user.set_superuser",
+        "user.set_demo",
         "user.disable",
         "user.enable",
         "user.delete",
@@ -843,7 +844,8 @@ async fn control_user_ops() {
     // 6a), and the address is free: `user.create` with it makes a new user.
     let last = auth.sign_in(&test_user).await;
     let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": id}})).await;
-    assert_eq!(result(&deleted), &json!({}));
+    // The counts of the offboard (plan offboard, ruling C2): the test app declares no reassign field and no step.
+    assert_eq!(result(&deleted), &json!({"reassigned": {}, "packages": {}, "dryRun": false}));
     let reply = auth.http().with_bearer(&last.access_token).get("/api/auth/me").await;
     assert_eq!(reply.json()["error"]["code"], "session_ended");
     let row_id = id.clone();

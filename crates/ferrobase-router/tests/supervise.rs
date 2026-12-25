@@ -862,6 +862,27 @@ async fn u9_a_router_that_cannot_lock_reaps_nothing() {
     shard.kill().await.unwrap();
 }
 
+/// The start of the router refuses a root below a symbolic link, with an error that names the link and no `CANTOPEN`
+/// of the store. The twin: the same root by its path with no link serves.
+#[tokio::test]
+async fn the_start_refuses_a_root_below_a_symbolic_link() {
+    let parent = private_dir();
+    let real = parent.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = router_root(&real);
+    let link = parent.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (ok, stderr) = router_refused(&link.join("root")).await;
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains(&format!("the symbolic link {}", link.display())), "{stderr}");
+    assert!(stderr.contains("refuses a symbolic link"), "{stderr}");
+    assert!(!stderr.contains("unable to open database file"), "{stderr}");
+    let (mut router, ready) = router_child(root.path()).await;
+    assert_eq!(ready["event"], "ready", "the twin: the path with no link serves");
+    router.kill().await.unwrap();
+}
+
 /// U8: a second router on the same root is refused by the lock, and the first one still serves (the second did not
 /// remove its admin socket).
 #[tokio::test]

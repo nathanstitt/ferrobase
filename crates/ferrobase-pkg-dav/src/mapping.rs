@@ -1,7 +1,8 @@
 //! The checked mapping of one pool generation (plan rulings 4, 9 and 11; spec 9.6). The first request of a generation
-//! reads the three data registries, checks each `dav.files` entry against the schema, leaves out each entry that fails
-//! (one `error` line `dav_mapping_invalid` for each, for the generation), and watches the scope column of each valid
-//! entry. The calendars and the address books keep their raw value until dav-3 and dav-4 add their checks.
+//! reads the three data registries, checks each `dav.files` and `dav.calendars` entry against the schema, leaves out each
+//! entry that fails (one `error` line `dav_mapping_invalid` for each, for the generation), and watches the scope column of
+//! each valid entry: the folders of a file entry and the objects of a calendar entry, in one call (plan dav-3 D6). The
+//! address books keep their raw value until dav-4 adds their check.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,20 +17,21 @@ use ferrobase_packages::rust_package::{PackageContext, PackagePool, PoolKey};
 use serde_json::Value;
 
 use crate::auth::server_error;
+use crate::caldav::entry::{CalendarEntryTyped, check_calendar_entry};
 use crate::error::DavError;
 use crate::registries::{ADDRESSBOOKS, CALENDARS, FILES};
 use crate::state::DavState;
 
 /// The address of the core collection of the users.
-const USERS: &str = "users";
+pub(crate) const USERS: &str = "users";
 
 /// The entries that the current generation serves, and the aliases of their roots.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Mapping {
     /// The valid `dav.files` entries.
     pub files: Vec<FileEntry>,
-    /// The `dav.calendars` entries (the check of their schema comes in dav-3).
-    pub calendars: Vec<CalendarEntry>,
+    /// The valid `dav.calendars` entries, in registry order.
+    pub calendars: Vec<Arc<CalendarEntryTyped>>,
     /// The `dav.addressbooks` entries (the check of their schema comes in dav-4).
     pub books: Vec<BookEntry>,
     /// The aliases of the entries above, each one time (spec 10.3).
@@ -41,6 +43,12 @@ impl Mapping {
     #[must_use]
     pub fn file(&self, name: &str) -> Option<&FileEntry> {
         self.files.iter().find(|entry| entry.name == name)
+    }
+
+    /// The calendar entry `name`.
+    #[must_use]
+    pub fn calendar(&self, name: &str) -> Option<&Arc<CalendarEntryTyped>> {
+        self.calendars.iter().find(|entry| entry.name == name)
     }
 
     /// The roots of the DAV tree: `/dav` and each alias.
@@ -104,7 +112,7 @@ pub struct MembersOf {
     pub user: String,
 }
 
-/// One `dav.calendars` entry; dav-3 fills its typed form.
+/// One `dav.calendars` entry as the package gave it; [`CalendarEntryTyped`] is its checked form.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalendarEntry {
     /// The name of the entry.
@@ -141,6 +149,8 @@ pub enum FieldKind {
     File,
     /// `text` or `enum`.
     TextOrEnum,
+    /// `int`.
+    Int,
 }
 
 impl FieldKind {
@@ -149,6 +159,7 @@ impl FieldKind {
             (self, field_type),
             (FieldKind::Text | FieldKind::TextOrEnum, FieldType::Text)
                 | (FieldKind::TextOrEnum, FieldType::Enum(_))
+                | (FieldKind::Int, FieldType::Int)
                 | (FieldKind::Bool, FieldType::Bool)
                 | (FieldKind::Date, FieldType::Date)
                 | (FieldKind::Relation, FieldType::Relation { .. })
@@ -164,6 +175,7 @@ impl FieldKind {
             FieldKind::Relation => "relation",
             FieldKind::File => "file",
             FieldKind::TextOrEnum => "text or enum",
+            FieldKind::Int => "int",
         }
     }
 }
@@ -182,7 +194,7 @@ pub struct FieldWant {
 
 /// The first fault of `want` (each item with the column that the entry names, `None` when it names none): the key and
 /// the reason.
-fn first_fault(def: &Collection, want: &[(FieldWant, Option<&str>)]) -> Option<(&'static str, String)> {
+pub(crate) fn first_fault(def: &Collection, want: &[(FieldWant, Option<&str>)]) -> Option<(&'static str, String)> {
     for (field, column) in want {
         let Some(column) = column else {
             if field.required {
@@ -233,13 +245,13 @@ struct Fault {
 }
 
 /// The parts that the check reads: the access of the pool and a handle to read a schema.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     access: &'a PackageAccess,
     data: &'a PackageData,
 }
 
 /// A text at `path` of `value`.
-fn text_at(value: &Value, path: &[&str]) -> Option<String> {
+pub(crate) fn text_at(value: &Value, path: &[&str]) -> Option<String> {
     path.iter().try_fold(value, |value, key| value.get(key)).and_then(Value::as_str).map(str::to_string)
 }
 
@@ -254,7 +266,7 @@ const ITEM: FieldWant = FieldWant { key: "members.item", kinds: &[FieldKind::Rel
 const MEMBER_USER: FieldWant = FieldWant { key: "members.user", kinds: &[FieldKind::Relation], required: true };
 
 /// The target of the relation `column` of `def`.
-fn target(def: &Collection, column: &str) -> Option<String> {
+pub(crate) fn target(def: &Collection, column: &str) -> Option<String> {
     match def.fields.get(column).map(|field| &field.field_type) {
         Some(FieldType::Relation { target, .. }) => Some(target.to_string()),
         _ => None,
@@ -263,7 +275,7 @@ fn target(def: &Collection, column: &str) -> Option<String> {
 
 impl Reader<'_> {
     /// The definition of `address`, which `package` must own (ruling 11), or the reason that it fails.
-    fn owned_collection(&self, address: &str, package: &PackageName) -> Result<Collection, String> {
+    pub(crate) fn owned_collection(&self, address: &str, package: &PackageName) -> Result<Collection, String> {
         if let Some(reason) = owner_fault(self.access, address, package) {
             return Err(reason);
         }
@@ -424,35 +436,45 @@ fn aliases_of(value: &Value) -> Vec<String> {
     value.get("aliases").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
-/// Watches the scope column of each entry of `files`; an entry whose watch is refused is left out with a fault. The call
-/// replaces each watch of the package, all or nothing, so a refusal is found by a call for each entry.
-fn watch(
-    changes: &PackageChanges,
-    files: Vec<(FileEntry, Vec<String>)>,
-    retention: Duration,
-    faults: &mut Vec<Fault>,
-) -> Vec<(FileEntry, Vec<String>)> {
-    let watch_of = |(entry, _): &(FileEntry, Vec<String>)| (entry.items.clone(), entry.parent.clone(), retention);
-    if changes.watch(files.iter().map(watch_of).collect()).is_ok() {
-        return files;
+/// One watch of a valid entry (D6): its registry and its name, the key of its scope column, and the watch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Watched {
+    registry: &'static str,
+    entry: String,
+    field: &'static str,
+    collection: String,
+    column: String,
+}
+
+/// Watches the scope column of each item of `items` (the folders of the file entries and the objects of the calendar
+/// entries) in one call: the call replaces each watch of the package, all or nothing, so a second call for one registry
+/// would remove the watches of the other. When the call is refused, a call for each item finds the refused ones, and a
+/// last call watches the others. Gives the (registry, entry) of each refused item, with a fault for each.
+fn watch(changes: &PackageChanges, items: &[Watched], retention: Duration, faults: &mut Vec<Fault>) -> BTreeSet<(&'static str, String)> {
+    let watch_of = |item: &Watched| (item.collection.clone(), item.column.clone(), retention);
+    let mut refused = BTreeSet::new();
+    if changes.watch(items.iter().map(watch_of).collect()).is_ok() {
+        return refused;
     }
     let mut kept = Vec::new();
-    for item in files {
-        let entry = &item.0;
-        match changes.watch(vec![watch_of(&item)]) {
-            Ok(()) => kept.push(item),
-            Err(error) => faults.push(Fault {
-                registry: FILES.name,
-                entry: entry.name.clone(),
-                field: "parent".to_string(),
-                reason: format!("the watch of the scope column was refused: {error}"),
-            }),
+    for item in items {
+        match changes.watch(vec![watch_of(item)]) {
+            Ok(()) => kept.push(watch_of(item)),
+            Err(error) => {
+                refused.insert((item.registry, item.entry.clone()));
+                faults.push(Fault {
+                    registry: item.registry,
+                    entry: item.entry.clone(),
+                    field: item.field.to_string(),
+                    reason: format!("the watch of the scope column was refused: {error}"),
+                });
+            }
         }
     }
-    if let Err(error) = changes.watch(kept.iter().map(watch_of).collect()) {
-        tracing::error!(event = "dav_watch_failed", error = %error, "the watch of the valid file entries failed");
+    if let Err(error) = changes.watch(kept) {
+        tracing::error!(event = "dav_watch_failed", error = %error, "the watch of the valid entries failed");
     }
-    kept
+    refused
 }
 
 /// The mapping of the generation of `pool` and the faults of the entries that it leaves out. It blocks.
@@ -467,19 +489,44 @@ fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges
             Err((field, reason)) => faults.push(Fault { registry: FILES.name, entry: name, field, reason }),
         }
     }
+    let mut calendars = Vec::new();
+    for (name, value) in named_values(pool, CALENDARS.name, &mut faults) {
+        let raw = CalendarEntry { name: name.clone(), package: value.package, raw: value.value };
+        match check_calendar_entry(&raw, &reader) {
+            Ok(entry) => calendars.push(Arc::new(entry)),
+            Err(fault) => {
+                let (field, reason) = fault.split_once(": ").map_or((fault.as_str(), ""), |(field, reason)| (field, reason));
+                faults.push(Fault { registry: CALENDARS.name, entry: name, field: field.to_string(), reason: reason.to_string() });
+            }
+        }
+    }
     if let Some(changes) = changes {
-        valid = watch(changes, valid, retention, &mut faults);
+        let files = valid.iter().map(|(entry, _)| Watched {
+            registry: FILES.name,
+            entry: entry.name.clone(),
+            field: "parent",
+            collection: entry.items.clone(),
+            column: entry.parent.clone(),
+        });
+        let objects = calendars.iter().map(|entry| Watched {
+            registry: CALENDARS.name,
+            entry: entry.name.clone(),
+            field: "objects.parent",
+            collection: entry.objects.collection.clone(),
+            column: entry.objects.parent.clone(),
+        });
+        let items: Vec<Watched> = files.chain(objects).collect();
+        let refused = watch(changes, &items, retention, &mut faults);
+        valid.retain(|(entry, _)| !refused.contains(&(FILES.name, entry.name.clone())));
+        calendars.retain(|entry| !refused.contains(&(CALENDARS.name, entry.name.clone())));
     }
     let mut aliases: Vec<String> = valid.iter().flat_map(|(_, aliases)| aliases.iter().cloned()).collect();
     let files: Vec<FileEntry> = valid.into_iter().map(|(entry, _)| entry).collect();
-    let raw = |registry: &'static str, faults: &mut Vec<Fault>| {
-        named_values(pool, registry, faults).into_iter().map(|(name, value)| (name, value.package, value.value)).collect::<Vec<_>>()
-    };
-    let calendars: Vec<CalendarEntry> =
-        raw(CALENDARS.name, &mut faults).into_iter().map(|(name, package, raw)| CalendarEntry { name, package, raw }).collect();
-    let books: Vec<BookEntry> =
-        raw(ADDRESSBOOKS.name, &mut faults).into_iter().map(|(name, package, raw)| BookEntry { name, package, raw }).collect();
-    aliases.extend(calendars.iter().flat_map(|entry| aliases_of(&entry.raw)));
+    let books: Vec<BookEntry> = named_values(pool, ADDRESSBOOKS.name, &mut faults)
+        .into_iter()
+        .map(|(name, value)| BookEntry { name, package: value.package, raw: value.value })
+        .collect();
+    aliases.extend(calendars.iter().flat_map(|entry| entry.aliases.iter().cloned()));
     aliases.extend(books.iter().flat_map(|entry| aliases_of(&entry.raw)));
     let mut seen = BTreeSet::new();
     aliases.retain(|alias| seen.insert(alias.clone()));

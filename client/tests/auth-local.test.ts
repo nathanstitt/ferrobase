@@ -3,11 +3,12 @@
 // connection at a sign-out, and the local sign-out mark. Each wait is on an event.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Auth, createAuth } from '../src/auth/index.ts'
+import { ACCESS_TOKEN_MARGIN_MS, type Auth, createAuth } from '../src/auth/index.ts'
 import { authLinkOf } from '../src/auth/link.ts'
 import { keysOf } from '../src/auth/storage.ts'
 import { type Connection, connect } from '../src/connection.ts'
 import { FerrobaseError, memoryQueue } from '../src/index.ts'
+import { webSessionKeys } from '../src/testing.ts'
 import { memoryStorage } from './auth-server.ts'
 import { FakeSocket, ready } from './fake-socket.ts'
 import { insert, untilEntries, writeFrames } from './queue-kit.ts'
@@ -29,7 +30,7 @@ function answer(user: string, session: string, expiresAt = Date.now() + HOUR) {
         expiresAt,
         refreshToken: `fb_rt_${session}`,
         user: { id: user, name: user, email: `${user}@example.test`, username: null, role: 'member', superuser: false, emailVerified: false },
-        session: { id: session, kind: 'user', mfa: false, provedAt: 0 },
+        session: { id: session, kind: 'user', mfa: false, provedAt: 0, package: null, reason: null },
     }
 }
 
@@ -827,5 +828,134 @@ describe('a store write that lands late (review of Task 20)', () => {
         await storage.control.landed.promise
         await settle()
         expect([...storage.values.values()]).toContain('fb_rt_s1_2')
+    })
+})
+
+// Task 6 fix round 1: the client judges the end of an access token on the server clock. The offset is the end of the
+// `iat` second of the token (a second of the server clock) minus the local time when the token came. The browser clock here is one year
+// ahead of the server, or one year behind it.
+describe('access tokens on the server clock', () => {
+    const YEAR = 365 * 24 * HOUR
+
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    /** A JWT shape with `iat` (seconds of the server clock). */
+    function jwtAt(user: string, session: string, iatMs: number): string {
+        const part = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
+        return `${part({ alg: 'EdDSA' })}.${part({ sub: user, sid: session, iat: Math.floor(iatMs / 1000) })}.c2ln`
+    }
+
+    /** A session answer of a server whose clock is at `serverNow`, for a token of `lifeMs`. */
+    function answerAt(serverNow: number, lifeMs: number) {
+        return { ...answer('A', 'sA', serverNow + lifeMs), accessToken: jwtAt('A', 'sA', serverNow) }
+    }
+
+    async function signedIn(serverNow: () => number, lifeMs: () => number) {
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answerAt(serverNow(), lifeMs())),
+            '/api/auth/refresh': () => json(answerAt(serverNow(), lifeMs())),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        return { auth, fake }
+    }
+
+    for (const [name, skew] of [
+        ['ahead', YEAR],
+        ['behind', -YEAR],
+    ] as const) {
+        it(`with the browser clock a year ${name}, a fresh token is live: no renewal for each call`, async () => {
+            const { auth, fake } = await signedIn(
+                () => Date.now() - skew,
+                () => HOUR
+            )
+            const token = await auth.accessToken()
+            expect(await auth.accessToken()).toBe(token)
+            expect(await auth.accessToken()).toBe(token)
+            expect(fake.count('/api/auth/refresh')).toBe(0)
+        })
+    }
+
+    it('with the browser clock a year behind, a token that ends within the margin on the server clock is renewed', async () => {
+        let life = 30_000
+        const { auth, fake } = await signedIn(
+            () => Date.now() + YEAR,
+            () => life
+        )
+        life = HOUR
+        await auth.accessToken()
+        expect(fake.count('/api/auth/refresh')).toBe(1)
+        await auth.accessToken()
+        expect(fake.count('/api/auth/refresh')).toBe(1)
+    })
+
+    // The server cuts `iat` and `exp` to whole seconds, so `expiresAt - iat * 1000` is the whole life of the token. The
+    // server issued it later in that second (up to 999 ms): the client must judge it on the latest time of the second, or
+    // a token that lives exactly the margin is live while no local millisecond has passed (CI, test-e2e PR 142).
+    for (const ms of [0, 999]) {
+        it(`a token that lives the margin, issued at ms ${ms} of its second, is renewed with no local time passing`, async () => {
+            const at = Date.UTC(2026, 0, 1) + ms
+            vi.useFakeTimers({ toFake: ['Date'], now: at })
+            const issued = () => {
+                const iat = Math.floor(Date.now() / 1000)
+                return { ...answer('A', 'sA', iat * 1000 + ACCESS_TOKEN_MARGIN_MS), accessToken: jwtAt('A', 'sA', iat * 1000) }
+            }
+            const fake = fakeFetch({ '/api/auth/sign-in': () => json(issued()), '/api/auth/refresh': () => json(issued()) })
+            const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+            await auth.signIn('a', 'pw')
+            await auth.accessToken()
+            await auth.accessToken()
+            expect(Date.now()).toBe(at)
+            expect(fake.count('/api/auth/refresh')).toBe(2)
+        })
+    }
+
+    it('with the browser clock a year ahead, the impersonation token is kept', async () => {
+        const serverNow = () => Date.now() - YEAR
+        const impersonation = jwtAt('X', 'sX', serverNow())
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answerAt(serverNow(), HOUR)),
+            '/api/auth/impersonate': () => json({ ...answer('X', 'sX', serverNow() + HOUR), accessToken: impersonation }),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        await auth.impersonate('X')
+        const link = authLinkOf(auth)
+        if (link === undefined) throw new Error('the auth has no link')
+        expect(await link.tokenFor('connect')).toBe(impersonation)
+        expect(auth.impersonating?.id).toBe('X')
+    })
+})
+
+// `webSessionKeys` of `@ferrobase/client/testing` names the keys that the start of a web client reads (a browser test puts
+// a session cookie into a context with no form, and the user id under `user`). The URL may end with a slash, as for
+// `createAuth`.
+describe('webSessionKeys', () => {
+    const start = async (values: Record<string, string>) => {
+        const plainStorage = memoryStorage()
+        for (const [key, value] of Object.entries(values)) await plainStorage.set(key, value)
+        const fake = fakeFetch({ '/api/auth/refresh': () => json(answer('A', 'sA')) })
+        const auth = createAuth({ url: URL, plainStorage, fetch: fake.fetcher })
+        await auth.start()
+        return { auth, refreshes: fake.count('/api/auth/refresh') }
+    }
+
+    it('with no user key the start makes no refresh: the control', async () => {
+        expect((await start({})).refreshes).toBe(0)
+    })
+
+    it('with the user key the start refreshes and signs in', async () => {
+        const { auth, refreshes } = await start({ [webSessionKeys(`${URL}/`).user]: 'A' })
+        expect(refreshes).toBe(1)
+        expect(auth.state).toBe('signedIn')
+    })
+
+    it('with the sign-out mark too the start makes no refresh', async () => {
+        const keys = webSessionKeys(URL)
+        const { auth, refreshes } = await start({ [keys.user]: 'A', [keys.signedOut]: '1' })
+        expect(refreshes).toBe(0)
+        expect(auth.state).toBe('signedOut')
     })
 })

@@ -5,7 +5,7 @@
 //! `8BITMIME`, `SMTPUTF8` and (before TLS) `STARTTLS`, no AUTH; `HELO`, `MAIL`, `RCPT`, `DATA`, `RSET`, `NOOP`, `QUIT`
 //! and `STARTTLS` (the router's certificate for `mxHostname`).
 //!
-//! - The org of a recipient comes only from the table of the verified mail domains ([`DomainTable::mx_route`]): an
+//! - The org of a recipient comes only from the table of the verified mail domains (`DomainTable::mx_route`): an
 //!   unknown or pending domain and a domain of a hidden, archived or purging org get the one line [`DENIED`]; a domain
 //!   of a suspended org gets the temporary [`LATER`].
 //! - Limits: a command line of at most [`MAX_LINE`] bytes; [`COMMAND_TIME`] for each command and for each read of the
@@ -15,7 +15,7 @@
 //!   and drop the rest of a refused message.
 //! - Only `CRLF . CRLF` ends the data. A message with a bare CR or a bare LF is read to its end, goes to no org, and
 //!   gets [`BARE`] (the ruling of the controller: a shard could read such a line end another way, SMTP smuggling).
-//! - `DATA` writes the message to one spool file ([`Spool`]) in the form of the wire (the dots stay stuffed), then
+//! - `DATA` writes the message to one spool file (`Spool`) in the form of the wire (the dots stay stuffed), then
 //!   relays it to each org of the transaction at the same time ([`relay`]). Each org took it: `250`. Any org gave a
 //!   `4xx`, a time-out or no shard: [`LATER`] for the whole message. Each org gave a `5xx`: the first `5xx` line in the
 //!   order of the orgs. A mix of `5xx` and `250`: `250`. The spool file goes before the answer.

@@ -9,7 +9,7 @@
 //! `builds.concurrency` places ([`Builds::job_permit`]).
 //!
 //! The router does not trust the build id that a job writes into `build.json`: the seal names a build by the hash of its
-//! sealed tree ([`crate::engine`]), so a job cannot claim the key of another build. The seal bounds the tree by
+//! sealed tree (`crate::engine`), so a job cannot claim the key of another build. The seal bounds the tree by
 //! `builds.maxMb` and a fixed count of entries.
 //!
 //! Each write of `orgs.build_key` holds the sweep lock of the builds (checklist 5; Tasks 6 and 9 too): the sweep reads

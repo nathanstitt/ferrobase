@@ -116,7 +116,18 @@ impl HookTimer for TestTimer {
 
 /// A bundle of the text `code`.
 pub fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
+    single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
+}
+
+/// `Bundle::single` of `code` after the fingerprint step of the server build (ruling B of g88): each `hooks.after` call
+/// gets the hash of its function, as a built bundle gives it. A test of the code with no hash calls `Bundle::single`.
+pub fn single(package: ferrobase_data::PackageName, code: impl Into<String>, map: Option<String>, build_id: &str) -> Bundle {
+    Bundle::single(package, fingerprinted(&code.into()), map, build_id)
+}
+
+/// The text `code` after the fingerprint step of the server build. A refusal of the step fails the test.
+pub fn fingerprinted(code: &str) -> String {
+    ferrobase_build::fingerprint_server_code(code).unwrap_or_else(|refusal| panic!("the build refuses the test code: {refusal}"))
 }
 
 /// The shared kind of the tests: 8 calls, 16 MiB for each call, a turn limit of 1 h, no idle runtime. A test names
@@ -243,6 +254,7 @@ impl Driver {
             clock: None,
             permits: None,
             turn_limit: None,
+            memory_bytes: None,
         }
     }
 
@@ -257,6 +269,14 @@ impl Driver {
         let deadline = self.far();
         let mut call = self.call(id, None, target, NO_INPUT, deadline);
         call.permits = Some(permits);
+        assert!(thread.begin(call).is_ok(), "the thread ended before the begin of call {id}");
+    }
+
+    /// Begins the top-level call `id` of `target` with the memory limit `memory` (`CallStart::memory_bytes`).
+    pub fn begin_with_memory(&mut self, thread: &RuntimeThread, id: u64, target: CallTarget, memory: Option<usize>) {
+        let deadline = self.far();
+        let mut call = self.call(id, None, target, NO_INPUT, deadline);
+        call.memory_bytes = memory;
         assert!(thread.begin(call).is_ok(), "the thread ended before the begin of call {id}");
     }
 
@@ -406,6 +426,12 @@ pub fn in_child(name: &str) -> bool {
 
 /// As `in_child`, with the environment variable `variable`.
 pub fn in_child_of(variable: &str, name: &str) -> bool {
+    in_child_guarded(variable, name, HANG_GUARD)
+}
+
+/// As `in_child_of`, with the watchdog `guard` in place of `HANG_GUARD`: for a child whose step waits longer than
+/// `HANG_GUARD` by design (the wait of the host for a load is the wall backstop of its limit plus `THREAD_GRACE`).
+pub fn in_child_guarded(variable: &str, name: &str, guard: Duration) -> bool {
     if std::env::var(variable).ok().as_deref() != Some(name) {
         return false;
     }
@@ -414,7 +440,7 @@ pub fn in_child_of(variable: &str, name: &str) -> bool {
     let (keep, never) = std::sync::mpsc::channel::<()>();
     std::mem::forget(keep);
     ferrobase_log::spawn_thread(move || {
-        if never.recv_timeout(HANG_GUARD).is_err() {
+        if never.recv_timeout(guard).is_err() {
             let wait = WAITING.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let wait = wait.unwrap_or_else(|| "no wait of the support module".to_string());
             println!("WATCHDOG: a step of the child did not return; the wait in progress: {wait}");
@@ -650,6 +676,30 @@ pub fn pool_timed(body: &str, settings: PoolSettings) -> (Arc<Pool>, Arc<TestTim
     }
 }
 
+/// Starts the after runner of `pool` on `db` (ruling 8 of g88): it runs the `after` rows that the commits of `db` store,
+/// with `JobSettings::for_after` of the pool's settings. Call it in a tokio runtime.
+pub fn after_runner(pool: &Arc<Pool>, db: &Arc<ferrobase_data::Database>) -> Arc<ferrobase_js::Jobs> {
+    after_runner_with(pool, db, ferrobase_js::JobSettings::for_after(pool.settings()))
+}
+
+/// `after_runner` with `settings` (a test of the attempts or the backlog level gives its own).
+pub fn after_runner_with(
+    pool: &Arc<Pool>,
+    db: &Arc<ferrobase_data::Database>,
+    settings: ferrobase_js::JobSettings,
+) -> Arc<ferrobase_js::Jobs> {
+    ferrobase_js::Jobs::start(pool.clone(), db.clone(), settings)
+        .unwrap_or_else(|error| panic!("the after runner did not start: {error:?}"))
+}
+
+/// Waits until `after` has no `after` row that runs or is due (`server.hooks.settled()`); a wait past `HANG_GUARD`
+/// fails the test.
+pub async fn settle(after: &ferrobase_js::Jobs) {
+    if tokio::time::timeout(HANG_GUARD, after.idle()).await.is_err() {
+        panic!("the after runs did not settle in {HANG_GUARD:?}");
+    }
+}
+
 /// The collection `notes/notes`.
 pub fn notes() -> CollectionName {
     CollectionName::parse("notes/notes").unwrap()
@@ -846,6 +896,107 @@ pub fn tokio_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
+/// One hour: no limit of the calls of a `RoutePool` comes.
+pub const HOUR: Duration = Duration::from_secs(3600);
+
+/// A pool for the tests of the memory of a call (ruling 16 of user-sql-read): one shared thread of `places` places of
+/// 16 MiB, a held timer and no idle runtime. Each package has the route memory that the test gives (its
+/// `routeMemoryMb`), the route `GET /big/:gate`, which waits at its gate, and the job `hold`, which waits at the gate
+/// `job`; a body of the test follows in the entry of each package. The log of the pool and of its calls goes to
+/// `events`.
+pub struct RoutePool {
+    pub pool: Arc<Pool>,
+    pub runtime: tokio::runtime::Runtime,
+    pub events: Events,
+}
+
+impl RoutePool {
+    /// The pool of the packages `packages` (a name and its route memory in bytes), with `places` places and `body` in
+    /// each entry.
+    pub fn start(packages: &[(&str, Option<usize>)], places: usize, body: &str) -> RoutePool {
+        RoutePool::start_with(packages, PoolSettings { idle_runtimes: 0, ..shared_settings(1, places) }, body)
+    }
+
+    /// As `start`, with the settings `settings`.
+    pub fn start_with(packages: &[(&str, Option<usize>)], settings: PoolSettings, body: &str) -> RoutePool {
+        let code = format!(
+            "import {{ routes, jobs }} from 'ferrobase:server'
+routes.get('/big/:gate', async (request, ctx) => {{ await __test.wait(ctx.params.gate); return new Response('big') }}, {{ public: true }})
+jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
+{body}"
+        );
+        let names: Vec<PackageName> = packages.iter().map(|(name, _)| PackageName::parse(name).unwrap()).collect();
+        let bundle = Bundle {
+            modules: names
+                .iter()
+                .map(|name| ferrobase_js::BundleModule { name: ferrobase_js::module_of(name), code: code.clone(), map: None })
+                .collect(),
+            packages: names
+                .iter()
+                .map(|name| ferrobase_js::BundlePackage { package: name.clone(), entry: ferrobase_js::module_of(name) })
+                .collect(),
+            access: ferrobase_data::PackageAccess::new(names.iter().map(|name| (name.clone(), Default::default())).collect()),
+            grants: ferrobase_data::PackageGrants::app_code(names.clone()),
+            build_id: "route-memory".to_string(),
+            build: ferrobase_data::BuildIdentity::unknown(),
+            step_modules: Default::default(),
+            route_memory: names
+                .iter()
+                .zip(packages)
+                .filter_map(|(name, (_, memory))| memory.map(|memory| (name.clone(), memory)))
+                .collect(),
+        };
+        let events = collect_events();
+        let pool = Pool::start_with_timer(bundle, Arc::new(pool_schema()), settings, TestTimer::held())
+            .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        let runtime = tokio_runtime_with(&events);
+        RoutePool { pool, runtime, events }
+    }
+
+    /// The route call `GET path` of the package `package` as a task. It waits for its place with no bound (a held
+    /// timer), and no limit of the call comes.
+    pub fn spawn_route(&self, package: &str, path: &str) -> tokio::task::JoinHandle<ferrobase_js::RouteResponse> {
+        self.spawn_route_waiting(package, path, HOUR)
+    }
+
+    /// As `spawn_route`, with the longest wait for a place `wait` (`Duration::ZERO`: the call takes a place at once or
+    /// gets `server_busy`).
+    pub fn spawn_route_waiting(&self, package: &str, path: &str, wait: Duration) -> tokio::task::JoinHandle<ferrobase_js::RouteResponse> {
+        let matched = match self.pool.find_route(package, "GET", path) {
+            ferrobase_js::RouteLookup::Found(found) => found,
+            other => panic!("GET {path} of {package} finds no route: {other:?}"),
+        };
+        let request = ferrobase_js::RouteRequest {
+            matched,
+            method: "GET".to_string(),
+            url: format!("https://app.test{path}"),
+            headers: Vec::new(),
+            caller: None,
+            client: None,
+            body: None,
+            request_id: format!("request-{package}-{path}"),
+            session_slot: None,
+        };
+        let limits = ferrobase_js::RouteLimits { call: HOUR, call_wall: HOUR, stream_call: HOUR, wait };
+        let pool = self.pool.clone();
+        ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits).await })
+    }
+
+    /// The answer of a route task.
+    pub fn answer(&self, call: tokio::task::JoinHandle<ferrobase_js::RouteResponse>) -> ferrobase_js::RouteResponse {
+        self.runtime
+            .block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer in HANG_GUARD").expect("the task ended") })
+    }
+
+    /// The status of the answer of a route task; an error answer fails the test.
+    pub fn status(&self, call: tokio::task::JoinHandle<ferrobase_js::RouteResponse>) -> u16 {
+        match self.answer(call) {
+            ferrobase_js::RouteResponse::Head { status, .. } => status,
+            ferrobase_js::RouteResponse::Error { status, code, message, .. } => panic!("an error answer: {status} {code}: {message}"),
+        }
+    }
+}
+
 /// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`. It is not a job run:
 /// it has no job id, so its writes have no key.
 pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
@@ -856,6 +1007,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
         origin: Origin::new(format!("job-{name}"), None),
         limit,
+        wall_limit: ferrobase_js::call_backstop(limit),
         job: None,
         route: None,
         seq: None,

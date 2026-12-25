@@ -581,7 +581,7 @@ impl Hostnames {
             .collect())
     }
 
-    /// One run of the checks again (9-3 ruling 11): each row whose time came is proved again, [`ROWS_AT_ONCE`] at a
+    /// One run of the checks again (9-3 ruling 11): each row whose time came is proved again, `ROWS_AT_ONCE` at a
     /// time. Gives the count of rows that it checked.
     pub async fn check_due(&self) -> usize {
         // Each run reads the table again, so a refresh that failed leaves no stale table for long.

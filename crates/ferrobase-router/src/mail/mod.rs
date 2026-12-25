@@ -7,14 +7,14 @@
 //! 1. The caps of ruling 21 ([`MailFront::admit`]): `router.mail.maxConnections` for the whole connection, and
 //!    `router.mail.maxPerAddress` for each address (an IPv6 address counts for its /64) until the org is known. Over a
 //!    cap the connection is closed at once, with no byte.
-//! 2. `submission` only: the plain SMTP dialog up to `STARTTLS` ([`submission`]): at most [`PLAIN_COMMANDS`] commands
+//! 2. `submission` only: the plain SMTP dialog up to `STARTTLS` (`submission`): at most [`PLAIN_COMMANDS`] commands
 //!    of at most [`PLAIN_LINE`] bytes in [`PLAIN_TIME`]. No byte of it goes to the shard.
 //! 3. The TLS handshake in [`MAIL_HANDSHAKE`], with the mail server config of [`RouterTls::mail_server_config`] (no
 //!    ALPN; a name with no certificate ends the handshake).
 //! 4. The org comes only from the TLS server name ([`Route`]). No org, or an org that is not routable, gets the one
 //!    refusal line of the protocol ([`refuse_line`]) and the close; an org that opens is waited for [`ORG_WAIT`].
 //! 5. The router connects to the listener socket of the org's shard and writes the one preamble
-//!    (`ferrobase_shard_protocol::preamble`) before any byte of the client; then it splices both ways ([`splice`])
+//!    (`ferrobase_shard_protocol::preamble`) before any byte of the client; then it splices both ways (`splice`)
 //!    until one side ends, [`IDLE`] passes with no byte, or the stop cuts it.
 //!
 //! Each time limit runs on the router's `Timer`. A refused connection writes no log line that names its org or its

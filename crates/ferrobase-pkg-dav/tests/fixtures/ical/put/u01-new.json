@@ -1,0 +1,17 @@
+{
+  "uid": "u1-new@example.test",
+  "component": "VEVENT",
+  "summary": "Planning",
+  "description": "The plan of the quarter",
+  "location": "Room 7",
+  "start": 1784116800000,
+  "end": 1784122200000,
+  "allDay": false,
+  "tz": "Europe/Berlin",
+  "rrule": null,
+  "recurrenceEnd": null,
+  "status": "CONFIRMED",
+  "due": null,
+  "transp": "OPAQUE",
+  "organizer": "ann@example.test"
+}

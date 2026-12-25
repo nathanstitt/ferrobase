@@ -94,7 +94,7 @@ fn access() -> ferrobase_data::PackageAccess {
 }
 
 fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
+    crate::support::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
 }
 
 fn start_with(code: &str, settings: &RuntimeSettings) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -571,6 +571,34 @@ fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     for name in hidden {
         assert!(exported.split(',').any(|exported| exported == name), "{name} is not exported: {exported}");
     }
+}
+
+/// The export `build` is the identity of the bundle (G85, ruling 10): the same JSON value, frozen at each level, with a
+/// `packages` that has no prototype, so no code can change it.
+#[test]
+fn the_server_module_exports_the_frozen_identity_of_the_bundle() {
+    const A: &str = "0123456789abcdef0123456789abcdef01234567";
+    const CODE: &str = "import { build } from 'ferrobase:server'\nglobalThis.b = build\n";
+    let identity = ferrobase_data::BuildIdentity {
+        app: ferrobase_data::AppBuild { built_at: Some(1_797_465_600_000), commit: Some(A.to_string()) },
+        packages: [("notes".to_string(), ferrobase_data::PackageBuild { commit: None, version: "1.2.3".to_string() })].into(),
+        server: ferrobase_data::ServerBuild { version: "9.9.9".to_string() },
+    };
+    let bundle = Bundle { build: identity.clone(), ..bundle(CODE) };
+    let (rt, _raw) = RuntimeThread::start(&bundle, &untimed()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&eval(&rt, "JSON.stringify(globalThis.b)")).unwrap(),
+        serde_json::to_value(&identity).unwrap()
+    );
+    assert_eq!(
+        eval(
+            &rt,
+            "[Object.isFrozen(b), Object.isFrozen(b.app), Object.isFrozen(b.server), Object.isFrozen(b.packages), \
+             Object.isFrozen(b.packages.notes), Object.getPrototypeOf(b.packages) === null].join()"
+        ),
+        "true,true,true,true,true,true"
+    );
+    assert_eq!(eval(&rt, "(() => { 'use strict'; try { b.app.commit = 'x'; return 'changed' } catch { return b.app.commit } })()"), A);
 }
 
 /// The names of `globalThis` after the load, sorted. A binding upgrade that adds a global fails here. The tests build

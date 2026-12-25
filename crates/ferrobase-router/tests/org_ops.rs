@@ -1875,7 +1875,9 @@ async fn g19_shard_list_gives_each_shard_with_its_orgs() {
         let (handle, _) = handles.iter().find(|(handle, _)| shard["name"].as_str() == Some(handle.name.as_str())).unwrap();
         assert_eq!(shard["generation"].as_u64(), Some(handle.generation), "{shard}");
         assert_eq!(shard["pid"].as_u64(), Some(u64::from(handle.pid)), "{shard}");
-        assert!(std::path::Path::new(&format!("/proc/{}", handle.pid)).exists(), "the pid runs: {shard}");
+        // `kill(pid, 0)`, not `/proc/<pid>`: macOS has no `/proc`. As the old check, it states that the pid exists.
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(handle.pid).unwrap());
+        assert_eq!(nix::sys::signal::kill(pid, None), Ok(()), "the pid runs: {shard}");
     }
     world.create("gamma", "basic").await;
     let listed = world.run(AdminOp::ShardList).await.unwrap();

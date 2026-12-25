@@ -23,12 +23,18 @@ fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
 }
 
-/// A bundle of the packages `entries` (the bundle order), each with the text of its entry module.
+/// A bundle of the packages `entries` (the bundle order), each with the text of its entry module after the fingerprint
+/// step of the server build (ruling B of g88).
 fn bundle(entries: &[(&str, &str)]) -> Bundle {
     Bundle {
         modules: entries
             .iter()
-            .map(|(package, code)| BundleModule { name: format!("server/{package}.js"), code: (*code).to_string(), map: None })
+            .map(|(package, code)| BundleModule {
+                name: format!("server/{package}.js"),
+                code: ferrobase_build::fingerprint_server_code(code)
+                    .unwrap_or_else(|refusal| panic!("the build refuses the test code: {refusal}")),
+                map: None,
+            })
             .collect(),
         packages: entries
             .iter()
@@ -37,7 +43,9 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
         access: PackageAccess::new(entries.iter().map(|(package, _)| (name(package), ferrobase_data::Peers::default())).collect()),
         grants: Default::default(),
         build_id: "seed".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 
@@ -191,6 +199,7 @@ struct Seeded {
     runtime: tokio::runtime::Runtime,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<ferrobase_js::Jobs>,
     source: Arc<SeedSource>,
     services: Arc<Recording>,
     events: Events,
@@ -230,7 +239,6 @@ fn seeded_on(
         // A database of an in-place run has no seed source and the clock of the system.
         seed: database_clock.is_none().then(|| source.clone()),
         clock: database_clock.unwrap_or_else(|| source.clock()),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
@@ -241,7 +249,11 @@ fn seeded_on(
     let services = Arc::new(services);
     pool.attach_seed(services.clone());
     let runtime = tokio_runtime_with(&events);
-    Seeded { _dir: dir, runtime, db, pool, source, services, events, timer }
+    let after = {
+        let _in = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Seeded { _dir: dir, runtime, db, pool, after, source, services, events, timer }
 }
 
 fn run_info() -> SeedRunInfo {
@@ -609,13 +621,15 @@ fn the_guards_of_the_js_half_throw_at_once_in_a_seed() {
     at_once('setInterval', () => setInterval(() => {}, 1))
     at_once('clearTimeout', () => clearTimeout(1))
     at_once('mail', () => mail.send({ to: 'a@example.test', subject: 's', text: 't' }))
+    at_once('mailLimits', () => mail.limits())
     at_once('push', () => push.send({}))
     ctx.log.info('codes', codes.join(','))
 })
 ";
     let server = seeded(body, Recording::default(), |_| {});
     server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
-    let expected = ["fetch", "setTimeout", "setInterval", "clearTimeout", "mail", "push"].map(|name| format!("{name}:unavailable_here"));
+    let expected =
+        ["fetch", "setTimeout", "setInterval", "clearTimeout", "mail", "mailLimits", "push"].map(|name| format!("{name}:unavailable_here"));
     assert!(server.logged(&expected.join(",")), "{:?}", server.events.all());
 }
 
@@ -660,12 +674,7 @@ __registerSeed(async (ctx) => {{ await ctx.db.create('demo/notes', {{ id: ctx.id
 impl Seeded {
     /// The titles of the notes after the `after` runs settled.
     fn titles(&self) -> std::collections::BTreeSet<String> {
-        let pool = self.pool.clone();
-        self.runtime.block_on(async move {
-            if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
-                panic!("the after runs did not settle in {HANG_GUARD:?}");
-            }
-        });
+        self.runtime.block_on(support::settle(&self.after));
         let collection = CollectionName::parse("demo/notes").unwrap();
         let rows = self.db.find_records(&Authority::Full, &collection, None, &[], None).unwrap();
         rows.into_iter()

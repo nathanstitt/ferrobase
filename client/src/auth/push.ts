@@ -22,6 +22,10 @@ export interface NewPushDevice {
     environment: 'production' | 'sandbox'
 }
 
+/**
+ * The push helpers. A session of the kind `package` (a session that the route of a package started) gets `not_allowed` from
+ * each of them: many visitors can share one demo user, so a device of one would get the pushes of the others.
+ */
 export interface PushHelpers {
     /** Registers the push token of this device for the signed-in user (a token of another user moves to this user). */
     registerDevice(device: NewPushDevice): Promise<PushDevice>

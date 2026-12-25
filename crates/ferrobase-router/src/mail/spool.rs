@@ -9,7 +9,7 @@
 //!   lower hex digits. The file is never opened again by its name: each relay reads the bytes through a copy of the
 //!   descriptor with positional reads.
 //! - The sum of the bytes of the open files is at most the cap (`router.mail.spoolMaxMb`): each write reserves its
-//!   bytes first, and a write that does not fit is refused ([`SpoolFile::reserve`]).
+//!   bytes first, and a write that does not fit is refused (`SpoolFile::reserve`).
 //! - The drop of a [`SpoolFile`] removes the file and gives its bytes back to the sum.
 //!
 //! No function writes a log line with a byte of a file or a name of a sender or a recipient.

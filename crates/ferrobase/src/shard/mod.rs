@@ -1,6 +1,6 @@
 //! A shard: one process that serves many orgs (plan 9-1, Task 5). The shard is passive: it holds no list of orgs, routes
 //! no host name, holds no TLS key and has no idle timer. A supervisor opens each org over the private config socket
-//! ([`config`]), gives the HTTP requests of the orgs on the HTTP socket ([`serve_http`], Task 7) and their listener
+//! (`config`), gives the HTTP requests of the orgs on the HTTP socket ([`serve_http`], Task 7) and their listener
 //! connections on the listener socket (Task 8).
 //!
 //! [`run`] is the command `ferrobase shard`: it checks the directory of each socket (ruling 5), binds the three

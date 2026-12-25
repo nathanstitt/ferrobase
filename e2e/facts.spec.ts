@@ -76,7 +76,10 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
     })
     const sockets: { socket: WebSocket; frames: { out: Frame[]; in: Frame[] }; closed: Promise<unknown> }[] = []
     page.on('websocket', (socket) => {
-        sockets.push({ socket, frames: recordFrames(socket), closed: socket.waitForEvent('close') })
+        // The last socket can still be open when the test ends. Then the wait ends with an error ("Test ended"), which
+        // no test reads: with no catch, that error fails a test that passed.
+        const closed = socket.waitForEvent('close', { timeout: 0 }).catch(() => undefined)
+        sockets.push({ socket, frames: recordFrames(socket), closed })
     })
 
     await signIn(page, 'alice', `http://127.0.0.1:${proxy.port}`)

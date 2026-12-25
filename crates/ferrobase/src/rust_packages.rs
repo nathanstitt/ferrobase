@@ -84,12 +84,13 @@ fn packages() -> Vec<Arc<dyn RustPackage>> {
         packages,
         vec![
             Arc::new(ferrobase_pkg_fbtest::Fbtest::default()) as Arc<dyn RustPackage>,
-            // The seed-only packages of the seed tests (plan 4d, U4, U5, the serial place and the end of a Rust seed): an app
-            // installs them by name only.
+            // The seed-only packages of the seed tests (plan 4d, U4, U5, the serial place, the end of a Rust seed and the timer
+            // of its limit): an app installs them by name only.
             Arc::new(ferrobase_pkg_fbtest::put_probe()),
             Arc::new(ferrobase_pkg_fbtest::scope_probe()),
             Arc::new(ferrobase_pkg_fbtest::serial_probe()),
             Arc::new(ferrobase_pkg_fbtest::stop_probe()),
+            Arc::new(ferrobase_pkg_fbtest::hang_probe()),
             // The client parts of a Rust package (plan 4e, ruling 40): an app installs it by name, with its companion.
             Arc::new(ferrobase_pkg_fbtest::ClientProbe),
             // A write of a data handle in `start` (plan dav-1b, Task 7): an app installs it by name.
@@ -131,6 +132,7 @@ mod tests {
                 "fbscopeprobe",
                 "fbserialprobe",
                 "fbstopprobe",
+                "fbhangprobe",
                 "fbclient",
                 "fbstartprobe",
                 "fbfailprobe",
