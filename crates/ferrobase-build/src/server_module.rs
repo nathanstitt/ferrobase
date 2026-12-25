@@ -1629,9 +1629,10 @@ fn generated_entry(index: Option<&str>, steps: &[DataStepFile], seed: Option<&st
     }
     if let Some(seed) = seed {
         // A lazy `import()`, so the seed and what only it imports are a chunk: a runtime that runs no seed does not load
-        // them (G125). The server calls the loader during the load of a pool that runs seeds.
+        // them (G125). The server calls the loader during the load of a pool that runs seeds. The `await` makes a seed
+        // that does not settle fail that load, and not the later run.
         code.push_str(&format!("import {{ __registerSeed }} from {};\n", quoted(SERVER_MODULE)));
-        code.push_str(&format!("__registerSeed(() => import({}));\n", quoted(seed)));
+        code.push_str(&format!("await __registerSeed(() => import({}));\n", quoted(seed)));
     }
     if index.is_none() && steps.is_empty() && seed.is_none() {
         code.push_str("export {};\n");

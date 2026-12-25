@@ -1398,12 +1398,11 @@ fn still_open(shared: &Shared, mut state: MutexGuard<'_, State>, slot: usize) ->
 /// Starts one shared thread of `generation`; its table must be the table of the generation.
 pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<RuntimeThread, LoadError> {
     let (thread, raw): (RuntimeThread, Vec<RawRegistration>) = RuntimeThread::start_mapped(
-        &generation.bundle,
         &shared.threads.start.settings,
         shared.threads.start.kind,
         shared.timer.clone(),
         generation.stacks.clone(),
-        shared.shares(),
+        shared.shares(generation),
     )?;
     if !same_table(&raw, &generation.table) {
         return Err(LoadError::RegistrationDiffers);

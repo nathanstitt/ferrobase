@@ -326,6 +326,7 @@ function registerMigrationStep(P, key, up, down) {
  *
  * Only a runtime of a pool that runs seeds (`P.seeded`) calls `load`, during the load of the package (G125): the top-level
  * code of the seed runs under the limits of the load and sees no seed value, and another runtime does not hold the seed.
+ * It gives the promise of that load, which the entry awaits: a seed module that does not settle fails the load.
  */
 function registerSeed(P, load) {
     if (typeof load !== 'function') {
@@ -337,9 +338,9 @@ function registerSeed(P, load) {
         return seed.run(ctx)
     })
     if (!P.seeded) return
-    // A default that is no function, and a module that does not load, are rejections that nothing handles: the load of
-    // the package fails with their reason.
-    PromisePrototypeThen(load(), (module) => {
+    // A default that is no function, and a module that does not load, reject the entry: the load of the package fails
+    // with their reason.
+    return PromisePrototypeThen(load(), (module) => {
         if (typeof module.default !== 'function') {
             throw new TypeErrorConstructor('the default export of a seed is not a function')
         }

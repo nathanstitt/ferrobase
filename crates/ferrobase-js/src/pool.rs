@@ -29,6 +29,7 @@ use crate::package_sessions::AppSessions;
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
+use crate::resolver::ImportTable;
 use crate::runtime::PoolShares;
 use crate::seed::{SeedRunInfo, SeedServices};
 #[cfg(feature = "test-support")]
@@ -331,7 +332,9 @@ pub(crate) struct Generation {
     /// 0 at the start of the pool; one more at each swap.
     pub(crate) number: u64,
     /// The bundle, for the start of a new thread in a dead slot of this generation.
-    pub(crate) bundle: Bundle,
+    pub(crate) bundle: Arc<Bundle>,
+    /// The import table of `bundle`.
+    pub(crate) imports: Arc<ImportTable>,
     /// The raw table of the first load: each new thread of the generation must give the same.
     pub(crate) table: Vec<RawRegistration>,
     /// The source map of the bundle, read one time; `None` for a bundle with no map.
@@ -564,12 +567,11 @@ impl Shared {
     fn restart(&self, generation: &Generation) -> Result<RuntimeThread, LoadError> {
         let (thread, raw) = tracing::dispatcher::with_default(&self.dispatch, || {
             RuntimeThread::start_mapped(
-                &generation.bundle,
                 &self.runtime,
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
-                self.shares(),
+                self.shares(generation),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -580,8 +582,10 @@ impl Shared {
     }
 
     /// What each thread of the pool gets at its start: a restarted thread gets the same as the first one.
-    pub(crate) fn shares(&self) -> PoolShares {
+    pub(crate) fn shares(&self, generation: &Generation) -> PoolShares {
         PoolShares {
+            bundle: generation.bundle.clone(),
+            imports: generation.imports.clone(),
             package_config: self.package_config.clone(),
             seed: self.seed.clone(),
             counts: self.counts.clone(),
@@ -654,6 +658,8 @@ fn load(
     // nothing.
     let stacks = tracing::dispatcher::with_default(dispatch, || StackMap::of_bundle(&bundle))?.map(Arc::new);
     let shared_start = shared_start(settings);
+    let bundle = Arc::new(bundle);
+    let imports = Arc::new(ImportTable::of(&bundle));
     let public_url = settings.public_url.clone().map(Arc::new);
     let kinds: Vec<(RuntimeSettings, RuntimeKind)> = std::iter::repeat_n((settings.runtime, RuntimeKind::Write), settings.write_runtimes)
         .chain(std::iter::repeat_n((shared_start.settings, shared_start.kind), settings.shared_threads))
@@ -662,8 +668,10 @@ fn load(
         let loads: Vec<_> = kinds
             .iter()
             .map(|(runtime, kind)| {
-                let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
+                let (timer, kind, stacks) = (timer.clone(), *kind, stacks.clone());
                 let shares = PoolShares {
+                    bundle: bundle.clone(),
+                    imports: imports.clone(),
                     package_config: settings.package_config.clone(),
                     seed: settings.seed.clone(),
                     counts: settings.counts.clone(),
@@ -671,9 +679,7 @@ fn load(
                     public_url: public_url.clone(),
                 };
                 ferrobase_log::spawn_scoped(scope, move || {
-                    tracing::dispatcher::with_default(dispatch, || {
-                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, shares)
-                    })
+                    tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_mapped(runtime, kind, timer, stacks, shares))
                 })
             })
             .collect();
@@ -709,7 +715,8 @@ fn load(
     let shared = threads.split_off(settings.write_runtimes);
     let access = Arc::new(bundle.access.clone());
     let grants = Arc::new(bundle.grants.clone());
-    let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, access, grants, holds: AtomicUsize::new(0) });
+    let generation =
+        Arc::new(Generation { number, bundle, imports, table, stacks, registrations, access, grants, holds: AtomicUsize::new(0) });
     Ok(Loaded { write: threads, shared, generation })
 }
 
@@ -1084,7 +1091,7 @@ impl Pool {
     /// can leave the pool newer than the inputs of its owner, so the owner reads the code from the pool.
     #[must_use]
     pub fn current_bundle(&self) -> Bundle {
-        self.shared.current().bundle.clone()
+        Bundle::clone(&self.shared.current().bundle)
     }
 
     /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting

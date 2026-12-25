@@ -51,7 +51,8 @@ async fn a_seed_is_in_the_entry_of_its_package() {
 }
 
 /// G125: the seed and the files that only it imports are a lazy chunk of the entry, so that a runtime that runs no seed
-/// does not load them. A file that the entry also imports is not in the entry module's copy of the seed.
+/// does not load them. A file that the entry and the seed import is in one module only. The entry awaits the loader, so
+/// that a seed that does not settle fails the load.
 #[tokio::test]
 async fn a_seed_and_its_imports_are_a_lazy_chunk() {
     let seed = "import { tag } from './server/tag.ts'\nimport { big } from './big.ts'\nexport default async (ctx) => { ctx.log.info('s', tag(big)) }\n";
@@ -68,6 +69,10 @@ async fn a_seed_and_its_imports_are_a_lazy_chunk() {
     let entry = code_of(&bundle, "server/demo.js");
     assert!(!entry.contains("SEED_ONLY_MARKER"), "{entry}");
     assert!(entry.contains("import("), "{entry}");
+    assert!(entry.contains("await __registerSeed("), "{entry}");
+    let shared: Vec<&str> =
+        bundle.modules.iter().filter(|module| module.code.contains("TAG_SHARED")).map(|module| module.file.as_str()).collect();
+    assert_eq!(shared.len(), 1, "{shared:?}");
     let marked: Vec<&str> =
         bundle.modules.iter().filter(|module| module.code.contains("SEED_ONLY_MARKER")).map(|module| module.file.as_str()).collect();
     assert!(marked.len() == 1 && marked[0].starts_with("server/demo_"), "{marked:?}");

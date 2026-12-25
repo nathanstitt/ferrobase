@@ -291,6 +291,10 @@ pub(crate) type SettleWake = Box<dyn Fn() + Send + Sync>;
 /// What each runtime thread of one pool gets from the pool at its start.
 #[derive(Clone)]
 pub(crate) struct PoolShares {
+    /// The server bundle of one generation: the threads of the generation hold one copy of it.
+    pub(crate) bundle: Arc<Bundle>,
+    /// The import table of `bundle`.
+    pub(crate) imports: Arc<crate::resolver::ImportTable>,
     /// The settings of the packages, for `config.get`.
     pub(crate) package_config: Arc<PackageConfig>,
     /// The seed source of the pool, for the natives of `Date`, `newId`, `Math.random` and `crypto`.
@@ -308,7 +312,7 @@ pub(crate) struct PoolShares {
 pub(crate) struct Start {
     /// The server bundle of the thread: each load of the thread loads it.
     pub(crate) bundle: Arc<Bundle>,
-    /// The import table of `bundle`, which the runtimes of the thread share.
+    /// The import table of `bundle`.
     pub(crate) imports: Arc<crate::resolver::ImportTable>,
     pub(crate) settings: RuntimeSettings,
     pub(crate) kind: RuntimeKind,
@@ -892,24 +896,31 @@ impl RuntimeThread {
         counts: Arc<EngineCounts>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
         let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        let shares = PoolShares { package_config: Arc::default(), seed: None, counts, schema_names: Arc::default(), public_url: None };
-        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, shares)
+        let bundle = Arc::new(bundle.clone());
+        let shares = PoolShares {
+            imports: Arc::new(crate::resolver::ImportTable::of(&bundle)),
+            bundle,
+            package_config: Arc::default(),
+            seed: None,
+            counts,
+            schema_names: Arc::default(),
+            public_url: None,
+        };
+        RuntimeThread::start_mapped(settings, kind, timer, stacks, shares)
     }
 
     /// As `start_counted`, with the source map that the pool read one time for its generation, and what the threads of
     /// the pool share.
     pub(crate) fn start_mapped(
-        bundle: &Bundle,
         settings: &RuntimeSettings,
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
         stacks: Option<Arc<StackMap>>,
         shares: PoolShares,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        let PoolShares { package_config, seed, counts, schema_names, public_url } = shares;
-        let bundle = Arc::new(bundle.clone());
+        let PoolShares { bundle, imports, package_config, seed, counts, schema_names, public_url } = shares;
         RuntimeThread::spawn(Start {
-            imports: Arc::new(crate::resolver::ImportTable::of(&bundle)),
+            imports,
             bundle,
             settings: *settings,
             kind,

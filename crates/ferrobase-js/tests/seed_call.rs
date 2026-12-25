@@ -312,7 +312,7 @@ impl Seeded {
 
 /// The loader of the seed imports the chunk, as the entry of a build does; `probe` gives the loads of the chunk in the
 /// runtime.
-const LAZY_SEED: &str = "registerLoader(() => import('./demo_s.js'))
+const LAZY_SEED: &str = "await registerLoader(() => import('./demo_s.js'))
 jobs.define('probe', () => globalThis.seedLoads ?? 0)
 ";
 
@@ -344,23 +344,41 @@ fn a_seed_module_loads_only_in_a_seeded_pool() {
     assert_eq!(server.job("probe", "null"), "1");
 }
 
-/// G125: a default export that is no function fails the load of a seeded pool, as a registration of no function does. The
-/// twin: a pool with no seed never loads the module, and starts.
-#[test]
-fn a_seed_default_that_is_no_function_fails_the_load_of_a_seeded_pool() {
-    let (_pool, _runtime) = unseeded("export default 3\n");
+/// The load of a seeded pool of `LAZY_SEED` and `chunk` fails with an error that names the package and holds `reason`.
+/// The twin: a pool with no seed never loads the module, and starts.
+fn assert_only_a_seeded_load_fails(chunk: &str, reason: &str) {
+    let (_pool, _runtime) = unseeded(chunk);
     let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
     let code = format!("{PRELUDE}{LAZY_SEED}");
-    let lazy = with_seed_chunk(bundle(&[("demo", &code)]), "export default 3\n");
+    let lazy = with_seed_chunk(bundle(&[("demo", &code)]), chunk);
     let source = Arc::new(SeedSource::new(SEED_EPOCH_MS, "test"));
     let settings = PoolSettings { seed: Some(source), ..shared_settings(1, 2) };
     match Pool::start_with_timer(lazy, Arc::new(schema), settings, TestTimer::held()) {
         Err(error) => {
             let text = error.to_string();
-            assert!(text.contains("the default export of a seed is not a function") && text.contains("demo"), "{text}");
+            assert!(text.contains(reason) && text.contains("demo"), "{text}");
         }
-        Ok(_) => panic!("the seeded pool started"),
+        Ok(_) => panic!("the seeded pool started with the seed module `{chunk}`"),
     }
+}
+
+/// G125: a default export that is no function fails the load of a seeded pool, as a registration of no function does.
+#[test]
+fn a_seed_default_that_is_no_function_fails_the_load_of_a_seeded_pool() {
+    assert_only_a_seeded_load_fails("export default 3\n", "the default export of a seed is not a function");
+}
+
+/// G125: a seed module that throws at its top level fails the load of a seeded pool with its error.
+#[test]
+fn a_seed_that_throws_at_its_top_level_fails_the_load_of_a_seeded_pool() {
+    assert_only_a_seeded_load_fails("throw new Error('seed-top-level')\nexport default async () => {}\n", "seed-top-level");
+}
+
+/// G125: a seed module whose top-level `await` does not settle fails the load of a seeded pool, not the later seed run.
+#[test]
+fn a_seed_that_does_not_settle_fails_the_load_of_a_seeded_pool() {
+    let chunk = "await new Promise(() => {})\nexport default async () => {}\n";
+    assert_only_a_seeded_load_fails(chunk, "awaits a promise that nothing resolves");
 }
 
 /// The seed that S1 and S3 use: a user, a row with a stable id, and an asset in the log.
