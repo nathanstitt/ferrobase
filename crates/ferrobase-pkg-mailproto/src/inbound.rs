@@ -92,6 +92,8 @@ impl StoredCopy {
         let Some((row, mailbox, users)) = read.map_err(StoreError::Data)? else { return Ok(None) };
         let json = |name: &str| match row.get(name) {
             Some(ferrobase_data::Value::Json(value)) => Some(value.clone()),
+            // A row read from the database holds the stored text.
+            Some(ferrobase_data::Value::StoredJson(value)) => ferrobase_json::from_str(value.text()).ok(),
             Some(ferrobase_data::Value::Text(value)) => ferrobase_json::from_str(value).ok(),
             _ => None,
         };
