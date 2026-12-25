@@ -16,7 +16,7 @@ use ferrobase_auth::{
     },
     settings::AuthSettings,
     test_support::{SettingsPatch, TestAuth},
-    throttle::{LimitClass, MAX_KEYS, Throttle, ThrottleKey},
+    throttle::{LimitClass, MAX_KEYS, Throttle, ThrottleKey, Throttles},
 };
 use ferrobase_sync::test_support::TestClock;
 use ipnet::IpNet;
@@ -488,6 +488,45 @@ fn throttle_map_bound() {
     assert_eq!(throttle.len(LimitClass::A, &newest), MAX_KEYS);
     // Another map is not filled by this one.
     assert_eq!(throttle.len(LimitClass::A, &address("198.51.100.7")), 0);
+}
+
+/// Task 5c of plan test-e2e: a held throttle (`Throttles::Held`, the default of `ferrobase test-server`) allows each request
+/// of each class of auth and counts nothing, also past each limit; class L (the package listeners, no limit of auth)
+/// still counts. The twin, a counted throttle, refuses the same requests.
+#[test]
+fn a_held_throttle_allows_each_class_of_auth_and_counts_class_l() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let counted = Throttle::with_throttles(&settings(), Arc::new(clock.clone()), Throttles::Counted);
+    let held = Throttle::with_throttles(&settings(), Arc::new(clock.clone()), Throttles::Held);
+    let (client, target, step) = (address("198.51.100.7"), name(1), ThrottleKey::Pending([7; 32]));
+    let each_request =
+        [(LimitClass::M, &client, 31), (LimitClass::M, &target, 4), (LimitClass::G, &client, 601), (LimitClass::R, &client, 3001)];
+    for (class, key, requests) in each_request {
+        for _ in 0..requests - 1 {
+            held.check(class, key).expect("held");
+            counted.check(class, key).expect("below the limit");
+        }
+        held.check(class, key).unwrap_or_else(|error| panic!("{class:?} held past the limit: {error}"));
+        limited(counted.check(class, key));
+    }
+    let failures = [(LimitClass::A, &target, 10), (LimitClass::A, &client, 30), (LimitClass::T, &client, 30), (LimitClass::P, &step, 5)];
+    for (class, key, failures) in failures {
+        for _ in 0..failures {
+            held.fail(class, key);
+            counted.fail(class, key);
+        }
+        held.check(class, key).unwrap_or_else(|error| panic!("{class:?} held past the limit: {error}"));
+        limited(counted.check(class, key));
+    }
+    for _ in 0..5 {
+        assert!(!held.fail_locks(LimitClass::S, &client), "a held throttle starts no lock");
+    }
+    held.check(LimitClass::S, &client).expect("class S held");
+    assert!(held.is_empty(), "a held throttle counts nothing of auth");
+    let held_listener = held.with_rule(LimitClass::L, 2);
+    held_listener.check(LimitClass::L, &client).expect("1");
+    held_listener.check(LimitClass::L, &client).expect("2");
+    limited(held_listener.check(LimitClass::L, &client));
 }
 
 /// Review 7, item 5: a request with more than one `Origin`, `Sec-Fetch-Site` or `Content-Type` is 400

@@ -415,6 +415,8 @@ fn setup_token_on_stderr() {
     let mut ready = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().expect("stdout")), &mut ready).expect("a line");
     assert!(ready.contains("\"ready\""), "{ready}");
+    // Only `ferrobase test-server` gives the token on stdout (plan test-e2e, ruling 5).
+    assert!(!ready.contains("setupToken"), "serve has no setup token in its ready line: {ready}");
     // The line is written before the ready line: it is in the pipe now. The server stops, and stderr ends.
     let stopped = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status().expect("kill");
     assert!(stopped.success());

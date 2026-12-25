@@ -9,5 +9,5 @@
         "noEmit": true,
         "allowImportingTsExtensions": true
     },
-    "include": ["*.ts", "storage/*.ts"]
+    "include": ["*.ts", "storage/*.ts", "fixture/**/*.ts"]
 }

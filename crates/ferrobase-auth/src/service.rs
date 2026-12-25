@@ -31,7 +31,7 @@ use crate::{
     password::Hasher,
     secrets::MasterKey,
     settings::{AuthSettings, SignInWith},
-    throttle::Throttle,
+    throttle::{Throttle, Throttles},
     trim::TimerReport,
 };
 
@@ -72,6 +72,9 @@ pub struct AuthParts {
     /// The wrapped tables of the Rust packages of the binary (ruling 5 of plan mail-1b): the key check of the open sees
     /// their sealed values, and a master key rotation seals them again.
     pub package_wrapped: Vec<crate::secrets::PackageWrapped>,
+    /// Whether the limits of spec 14.2 count: [`Throttles::Held`] only for a start of `ferrobase test-server` that does not
+    /// turn them on (plan test-e2e, Task 5c).
+    pub throttles: Throttles,
 }
 
 /// Who does an operation (decision P5).
@@ -510,6 +513,7 @@ impl Auth {
             repeat_keys,
             env,
             package_wrapped,
+            throttles,
         } = parts;
         let secrets = Secrets::new(secret_keys, restart_keys, repeat_keys, &env);
         drop(env);
@@ -522,7 +526,7 @@ impl Auth {
         let clock: Arc<dyn Clock> = timer.clone();
         let keys = SigningKeys::load(&db, &master, clock)?;
         let hasher = Hasher::new(&settings)?;
-        let throttle = Arc::new(Throttle::new(&settings, timer.clone()));
+        let throttle = Arc::new(Throttle::with_throttles(&settings, timer.clone(), throttles));
         let audience =
             db.database_id().map_err(|error| AuthError::storage(format!("the database id cannot be read: {error}")))?.to_string();
         let issuer = settings.public_origin();
@@ -1032,14 +1036,20 @@ impl Auth {
 
     /// Runs `work` (for a mail of `kind`) after the caller's commit, in the mail queue (review 22, item 4). The
     /// receiver fires when `work` ends, also when it panics, or at once when the queue refuses it: over the cap the job
-    /// is dropped with a warning and the event `mail.dropped`; after the close, with a warning. [`Auth::mails_settled`]
-    /// waits for each job.
-    pub(crate) fn after_commit(&self, kind: MailKind, work: impl FnOnce(&Auth) + Send + 'static) -> tokio::sync::oneshot::Receiver<()> {
+    /// is dropped with a warning, the event `mail.dropped` and a note to the mailer with the target `to`; after the
+    /// close, with a warning. [`Auth::mails_settled`] waits for each job.
+    pub(crate) fn after_commit(
+        &self,
+        kind: MailKind,
+        to: Option<&str>,
+        work: impl FnOnce(&Auth) + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<()> {
         match self.outbox.push(kind, Box::new(work)) {
             Ok(receiver) => receiver,
             Err(crate::mail_queue::Refused::Full(receiver)) => {
                 tracing::warn!(?kind, "a mail was dropped: the mail queue is full");
                 self.mail_event_off_thread("mail.dropped", kind);
+                self.drop_mail(to.map(str::to_string), kind, crate::mail::DropReason::QueueFull);
                 receiver
             }
             Err(crate::mail_queue::Refused::Closed(receiver)) => {
@@ -1091,8 +1101,8 @@ impl Auth {
     }
 
     /// The mail of `draft`, rendered from the templates; the link of the draft is the link of the mail line.
-    /// `None`, with one warning and the event `mail.failed`, when the render fails: a mail that is not rendered is not
-    /// sent. The warning holds the kind and the fault, never a value.
+    /// `None`, with one warning, the event `mail.failed` and a note to the mailer, when the render fails: a mail that is
+    /// not rendered is not sent. The warning holds the kind and the fault, never a value.
     pub(crate) fn render_mail(&self, draft: MailDraft) -> Option<Mail> {
         let MailDraft { kind, to, values, link } = draft;
         let rendered = self.templates.render(kind.name(), &values.json(&self.settings.issuer_name));
@@ -1102,6 +1112,7 @@ impl Auth {
             }
             Err(error) => {
                 self.report_render_fault(kind, &error);
+                self.drop_mail(Some(to), kind, crate::mail::DropReason::RenderFailed);
                 None
             }
         }
@@ -1134,7 +1145,8 @@ impl Auth {
     pub(crate) fn send_mail(&self, draft: MailDraft) {
         // The render runs in the job, on a worker of the mail queue, so a template render never blocks the task of an
         // async route. A render that fails keeps its behaviour: one warning, the event, no send.
-        drop(self.after_commit(draft.kind, move |auth| {
+        let to = draft.to.clone();
+        drop(self.after_commit(draft.kind, Some(&to), move |auth| {
             if let Some(mail) = auth.render_mail(draft) {
                 auth.deliver(mail);
             }
@@ -1150,7 +1162,7 @@ impl Auth {
     /// Puts a job that panics in the mail queue, for a mail of the kind `PasswordChanged`: a test of the queue.
     #[cfg(feature = "test-support")]
     pub fn queue_panicking_mail_job(&self) {
-        self.after_commit(crate::mail::MailKind::PasswordChanged, |_| panic!("a mail job of a test panics"));
+        self.after_commit(crate::mail::MailKind::PasswordChanged, None, |_| panic!("a mail job of a test panics"));
     }
 
     /// Ends when each event write of a mail that was dropped over the cap has ended (review 23, item 2).
@@ -1191,12 +1203,13 @@ impl Auth {
     /// (the ruling after Task 28): only a real send enters the queue, so a flood of addresses of no user cannot fill
     /// it. Class G bounds the requests of one client. At most [`crate::mail::OTP_LOOKUPS`] tasks run at one time, and
     /// at most [`crate::mail::OTP_LOOKUPS_PER_CLIENT`] of the client address `ip` (the ruling after Task 29): over a
-    /// bound, `work` does not run and the request keeps its answer, so the answer does not show the bound. With no
-    /// runtime, `work` runs on the caller's thread. The receiver fires when `work` ends, also when it panics, or at once
-    /// when `work` does not run.
+    /// bound, `work` does not run and the request keeps its answer, so the answer does not show the bound; the mailer
+    /// gets a note for the address `mail_to` of a mail that may go. With no runtime, `work` runs on the caller's thread.
+    /// The receiver fires when `work` ends, also when it panics, or at once when `work` does not run.
     pub(crate) fn after_answer(
         &self,
         ip: std::net::IpAddr,
+        mail_to: Option<&str>,
         work: impl FnOnce(&Auth) + Send + 'static,
     ) -> tokio::sync::oneshot::Receiver<()> {
         let (done, receiver) = tokio::sync::oneshot::channel();
@@ -1210,6 +1223,10 @@ impl Auth {
                     refused_in_the_window_before = before,
                     "an OTP request got no task: the bound of the lookups is reached; the next refusals of this window are counted"
                 );
+            }
+            // A request with no address that a mail may go to has its note already: class M or no valid address.
+            if let Some(to) = mail_to {
+                self.drop_mail(Some(to.to_string()), MailKind::Otp, crate::mail::DropReason::LookupBound);
             }
             let _ = done.send(());
             return receiver;

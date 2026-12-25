@@ -145,8 +145,8 @@ fn server(body: &str) -> Server {
     server_with(body, settings(), options())
 }
 
-/// The server with the pool `settings` and the database `options`; the commits of the database go to the `after`
-/// listener of the pool. The pool and the writer get one held timer.
+/// The server with the pool `settings` and the database `options`; the commits of the database store the `after` runs
+/// of the pool, which `settle` runs. The pool and the writer get one held timer.
 fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
     server_of(bundle(&format!("{PRELUDE}{body}")), settings, options)
 }
@@ -160,7 +160,7 @@ fn server_of(bundle: ferrobase_js::Bundle, settings: PoolSettings, options: Opti
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options { on_commit: Box::new(pool.after_listener()), hook_timer: timer.clone(), ..options };
+    let options = Options { hook_timer: timer.clone(), ..options };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -217,11 +217,13 @@ impl Server {
         self.get(&notes(), id).and_then(|row| row.get("title").cloned())
     }
 
-    /// The rows of `_jobs`: id, name, payload, key and `run_at`, in the order of their creation.
+    /// The rows of `_jobs` of the kind `job` (not the `after` runs of the commits): id, name, payload, key and `run_at`,
+    /// in the order of their creation.
     fn job_rows(&self) -> Vec<(String, String, String, Option<String>, i64)> {
         self.db
             .read_for_tests(|conn| {
-                let mut statement = conn.prepare("SELECT id, name, payload, key, run_at FROM _jobs ORDER BY created_at, id")?;
+                let mut statement =
+                    conn.prepare("SELECT id, name, payload, key, run_at FROM _jobs WHERE kind = 'job' ORDER BY created_at, id")?;
                 statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect()
             })
             .unwrap()
@@ -301,7 +303,8 @@ fn route_body(server: &Server, path: &str) -> String {
         request_id: "request-1".to_string(),
         session_slot: None,
     };
-    let limits = ferrobase_js::RouteLimits { call: support::HOUR, stream_call: support::HOUR, wait: support::HOUR };
+    let limits =
+        ferrobase_js::RouteLimits { call: support::HOUR, call_wall: support::HOUR, stream_call: support::HOUR, wait: support::HOUR };
     let pool = server.pool.clone();
     let answer = tokio_runtime().block_on(async move {
         tokio::time::timeout(support::HANG_GUARD, pool.route(request, limits)).await.expect("an answer in HANG_GUARD")
@@ -528,9 +531,10 @@ jobs.define('ok', () => 'ok')
 
 /// Review M6: the guards of a `db.as(user)` write of a call on a shared thread end at the end of the call, not at their
 /// own limits: the write runtime that they hold is free again soon after the call ended. The guard never ends; its own
-/// limits are longer than the call limit, and the test moves the held timer past the call limit only, when the guard
-/// holds its server session. Mutation: `guard` with no end of the call → the guard runs to its own limit, which the
-/// timer never reaches, the server session stays, and the test fails at the hang guard of `wait_for`.
+/// limits are longer than the call limit, and the test moves the held timer past the wall backstop of the call limit
+/// only (the call waits off the CPU, ruling 14 of g88), when the guard holds its server session. Mutation: `guard`
+/// with no end of the call → the guard runs to its own limit, which the timer never reaches, the server session stays,
+/// and the test fails at the hang guard of `wait_for`.
 #[test]
 fn the_guards_of_a_db_as_user_write_end_at_the_end_of_the_call() {
     let hour = Duration::from_secs(3600);
@@ -563,7 +567,7 @@ jobs.define('guarded', async ({{ payload }}) => {{
     let Some(handle) = runtime.0.as_ref() else { unreachable!("the runtime is set above") };
     let job = server.job(handle, "guarded", &payload);
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance(call_limit);
+    server.advance(ferrobase_js::call_backstop(call_limit));
     let ended = within_guard(&job, "the end of the job");
     // The guard stops at the end of the call, and the limit of the call ends it at the same moment: the job ends with
     // whichever of the two comes first. The free session below is the proof.
@@ -760,18 +764,21 @@ jobs.define('enqueue', async () => {{
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(id, Ok(serde_json::json!(rows[0].0)));
     // The write of the job fires the `after` hook: its run writes a1.
-    settle(&server.pool);
+    settle(&server);
     assert_eq!((server.title("a2"), server.title("a1")), (Some(text("job")), Some(text("after:job"))));
     // A client write fires it too: its run writes a3.
     server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
-    settle(&server.pool);
+    settle(&server);
     assert_eq!((server.title("n1"), server.title("a3")), (Some(text("x")), Some(text("after:x"))));
 }
 
-/// Waits for `Pool::settled()`; a wait past `HANG_GUARD` fails the test with the counts of the pool.
-fn settle(pool: &Arc<Pool>) {
-    let settled = tokio_runtime().block_on(async { tokio::time::timeout(support::HANG_GUARD, pool.settled()).await });
-    assert!(settled.is_ok(), "the after runs did not settle in {:?}; counts {:?}", support::HANG_GUARD, pool.counts());
+/// Runs the `after` rows of the commits of `server` until none runs or is due: an after runner on a runtime of this
+/// wait (ruling 8 of g88), which stops at the end of the wait. A wait past `HANG_GUARD` fails the test.
+fn settle(server: &Server) {
+    tokio_runtime().block_on(async {
+        let after = support::after_runner(&server.pool, &server.db);
+        support::settle(&after).await;
+    });
 }
 
 #[test]
@@ -1232,9 +1239,10 @@ jobs.define('t', () => db.transaction(async () => 1))
     // The tokio runtime lives past the gate: its blocking task still waits for "begun" after the job ended.
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "t", "null");
-    // The job holds its server session: its transaction goes to the writer, which the gate holds. Then its limit ends.
+    // The job holds its server session: its transaction goes to the writer, which the gate holds. Then its limit ends:
+    // the wall backstop, as the job waits off the CPU (ruling 14 of g88).
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance_wall(call_limit);
+    server.advance_wall(ferrobase_js::call_backstop(call_limit));
     assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
@@ -1321,9 +1329,10 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
     seen(&server.pool, "wait:w");
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "j", "null");
-    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends.
+    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends: the
+    // wall backstop, as the job waits off the CPU (ruling 14 of g88).
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance_wall(call_limit);
+    server.advance_wall(ferrobase_js::call_backstop(call_limit));
     assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
@@ -1513,9 +1522,10 @@ fn an_endless_promise_chain_of_a_job_ends_at_a_limit() {
     assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::Timeout(TimeoutOf::Turn))), "{ended:?}");
     let big = PoolSettings { shared_call_memory_bytes: 256 * 1024 * 1024, shared_thread_memory_bytes: 1024 * 1024 * 1024, ..settings() };
     assert_eq!(chain(big.clone(), big.turn_limit), Err(CallError::Timeout(TimeoutOf::Turn)));
-    // The third case is about the call limit: the turn limit is longer than the call limit.
+    // The third case is about the call limit: the turn limit is longer than the call limit. The chain runs on the CPU,
+    // so it ends at the CPU limit of the call (ruling 14 of g88).
     let long_turn = PoolSettings { turn_limit: Duration::from_secs(3600), ..big };
-    assert_eq!(chain(long_turn.clone(), long_turn.call_limit), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(chain(long_turn.clone(), long_turn.call_limit), Err(CallError::Timeout(TimeoutOf::Cpu)));
 }
 
 /// Probe of the review: an endless promise chain in a `before` hook ends at the record limit. The hook marks its start
@@ -1913,7 +1923,7 @@ jobs.define('same', (ctx) => ctx.db === db)
     assert_eq!(server.run("same", "null"), Ok("true".to_string()));
     server.seed(vec![insert(note("n2", "bob", true, "private"))]);
     server.write(&alice(), vec![insert(note("a1", "alice", false, "x"))]).unwrap();
-    settle(&server.pool);
+    settle(&server);
     assert_eq!(server.get(&authors(), "au").and_then(|row| row.get("name").cloned()), Some(text("true:2")));
 }
 

@@ -113,7 +113,12 @@ fn check() -> ferrobase_data::AuditReaderCheck {
 }
 
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 struct Server {
@@ -135,8 +140,7 @@ fn server() -> Server {
     let pool = Pool::start_with_timer(bundle(&code()), Arc::new(schema()), shared_settings(1, 8), timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
-    let options =
-        Options { durability: Durability::Off, hook_timer: timer, on_commit: Box::new(pool.after_listener()), ..Options::default() };
+    let options = Options { durability: Durability::Off, hook_timer: timer, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -243,7 +247,7 @@ fn the_global_db_reads_each_row() {
     assert_eq!(server.job("all"), all);
     assert_eq!(server.job("none"), all);
     let keys: std::collections::BTreeSet<String> = server.job("all").as_object().unwrap().keys().cloned().collect();
-    assert_eq!(keys, ["next".to_string(), "rows".to_string()].into_iter().collect());
+    assert_eq!(keys, ["next".to_string(), "rows".to_string()].into_iter().collect::<std::collections::BTreeSet<String>>());
 }
 
 /// J2: the cursor of a page reads the next page in JS: the two pages hold each row once, in order.

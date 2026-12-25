@@ -40,6 +40,8 @@ mod tls;
 
 // The test files.
 mod admin_after_user;
+mod after_durable;
+mod after_imports;
 mod audit;
 mod audit_trim;
 mod auth_api_token_cli;
@@ -191,6 +193,7 @@ mod route_keys;
 mod route_settings;
 mod routes_auth;
 mod routes_http;
+mod routes_under_load;
 mod rpc;
 mod rpc_auth;
 mod rust_basic;
@@ -233,6 +236,7 @@ mod shard_open;
 mod shard_settings;
 mod stack_traces;
 mod static_files;
+mod test_e2e;
 mod test_log_dispatch;
 mod test_server;
 mod text_log;

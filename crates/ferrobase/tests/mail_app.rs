@@ -53,9 +53,16 @@ fn scene(settings: &MailSettings) -> Scene {
     let templates = Arc::new(Templates::load(Some(&mail), AUTH_TEMPLATES).unwrap());
     let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(1_000_000);
-    let service =
-        MailService::open(settings, data.path(), templates, "a.example", AuthCredentials::new("probe.secret"), Arc::new(clock.clone()))
-            .unwrap();
+    let service = MailService::open(
+        settings,
+        data.path(),
+        templates,
+        "a.example",
+        AuthCredentials::new("probe.secret"),
+        Arc::new(clock.clone()),
+        None,
+    )
+    .unwrap();
     Scene { data, _app: app, clock, service }
 }
 

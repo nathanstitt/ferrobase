@@ -846,6 +846,29 @@ fn the_wall_time_of_a_batch_passes_the_wall_limit_for_hooks() {
     assert_eq!(state(&fx), start);
 }
 
+/// The wall time of the hooks of a batch grows with its ops, so a large batch with hooks fails on a loaded host where a
+/// small one passes (Task 12 of plan test-e2e). Each hook here waits 6 ms off the CPU, as on a host so loaded that a
+/// thread waits for the OS scheduler. With the default limits, the batch of 1,000 notes that `e2e/reconnect.spec.ts`
+/// wrote ends at the wall limit for hooks (5 s) after 834 calls, and the batch of 11 notes that the spec writes now
+/// passes. No real time passes: the result does not depend on the speed of the machine.
+#[test]
+fn a_batch_of_1000_hooked_inserts_on_a_loaded_host_ends_at_the_wall_limit_and_a_batch_of_11_passes() {
+    let wait = Duration::from_millis(6);
+    let batch = |count: usize| -> Vec<Op> { (0..count).map(|n| note(&format!("n{n}"), "t")).collect() };
+    let (fx, timer) = open_timed(HookLimits::default());
+    let start = state(&fx);
+    let table = || before(&[("notes", Operation::Create, &[0])]);
+    let (session, seen) = Scripted::timed(table(), vec![spends(&timer, Duration::ZERO, wait)], timer.clone());
+    let error = write(&fx, batch(1000), session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(seen.count(), 834, "the wall limit for hooks is used up after 834 waits of 6 ms");
+    assert_eq!(state(&fx), start);
+    let (session, seen) = Scripted::timed(table(), vec![spends(&timer, Duration::ZERO, wait)], timer.clone());
+    write(&fx, batch(11), session).unwrap();
+    assert_eq!(seen.count(), 11);
+    assert_eq!(state(&fx).notes.len(), 11);
+}
+
 /// The deadline that a session gets: its CPU budget is the earliest CPU limit, and its wall end the earliest wall end.
 #[test]
 fn the_deadline_of_a_hook_has_the_earliest_cpu_limit_and_the_earliest_wall_end() {

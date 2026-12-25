@@ -13,7 +13,7 @@ use ferrobase::{
     audit_trim::{self, AuditTrim, AuditTrimReport, STEP_ROWS, TRIM_PERIOD, TrimReport, TrimState},
     serve_settings::{self, ServeGiven},
 };
-use ferrobase_data::{AuditRegistration, PackageName};
+use ferrobase_data::{AuditInstall, AuditRegistration, PackageName};
 use ferrobase_sync::test_support::{Client, HANG_GUARD, Held, TestClock, TestServer, start_with_clock, test_id};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -48,7 +48,7 @@ async fn serve() -> (TestServer, TestClock) {
         parent: None,
         readers: ferrobase_data::AuditReaders::Rule,
     };
-    assert!(server.database.install_audit(vec![memo], 1).unwrap());
+    assert_eq!(server.database.install_audit(vec![memo], 1).unwrap(), AuditInstall::Installed);
     (server, clock)
 }
 

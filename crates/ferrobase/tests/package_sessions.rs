@@ -97,9 +97,16 @@ impl Scene {
         let data = ferrobase_testlog::private_tempdir();
         let templates = Arc::new(Templates::load(None, AUTH_TEMPLATES).unwrap());
         let clock = Arc::new(auth.clock().clone());
-        let mail =
-            MailService::open(&MailSettings::default(), data.path(), templates, "a.example", AuthCredentials::new("probe.secret"), clock)
-                .unwrap();
+        let mail = MailService::open(
+            &MailSettings::default(),
+            data.path(),
+            templates,
+            "a.example",
+            AuthCredentials::new("probe.secret"),
+            clock,
+            None,
+        )
+        .unwrap();
         pool.attach_mail(mail.clone());
         pool.attach_sessions(Arc::new(PackageSessionsService::of(auth.auth(), mail)));
         let current = pool.clone();
@@ -375,8 +382,12 @@ impl Scene {
             identity,
             client: None,
         };
-        let limits =
-            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = ferrobase_js::RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
     }
 }
@@ -449,8 +460,12 @@ impl Scene {
             identity,
             client: None,
         };
-        let limits =
-            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = ferrobase_js::RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
     }
 }
@@ -740,8 +755,12 @@ impl Scene {
             identity,
             client: None,
         };
-        let limits =
-            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        let limits = ferrobase_js::RouteLimits {
+            call: Duration::from_secs(10),
+            call_wall: Duration::from_secs(30),
+            stream_call: Duration::from_secs(10),
+            wait: Duration::ZERO,
+        };
         guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
     }
 }
