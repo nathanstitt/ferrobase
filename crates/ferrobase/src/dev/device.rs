@@ -143,7 +143,7 @@ pub fn parse_simctl(stdout: &str) -> Result<Vec<(String, String)>, serde_json::E
     struct List {
         devices: std::collections::BTreeMap<String, Vec<Simulator>>,
     }
-    let list: List = serde_json::from_str(stdout)?;
+    let list: List = ferrobase_json::from_str(stdout)?;
     Ok(list.devices.into_values().flatten().filter(|simulator| simulator.state == "Booted").map(|s| (s.udid, s.name)).collect())
 }
 
@@ -249,7 +249,7 @@ fn bundle_id(args: &DeviceArgs) -> Result<String, BundleIdError> {
     };
     let Some(app) = &args.app else { return Err(missing()) };
     let text = std::fs::read_to_string(app.join("package.json")).map_err(|_| missing())?;
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|_| missing())?;
+    let json: serde_json::Value = ferrobase_json::from_str(&text).map_err(|_| missing())?;
     let id = ferrobase_config::app_key(&json, ferrobase_config::AppKey::IosBundleId)
         .ok()
         .flatten()

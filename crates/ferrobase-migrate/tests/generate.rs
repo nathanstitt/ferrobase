@@ -841,6 +841,18 @@ fn flags_parse_and_refuse_bad_text() {
     assert_eq!(parse(&["--backfill", "a.b=1", "--backfill", "a.b=2"]).expect_err("twice"), "--backfill a.b=2 is given twice");
 }
 
+/// A backfill value with a token key of serde_json is refused: a parse would read it as other JSON, and as plain text
+/// it would fill a json field with a string that nobody asked for. The twin: the token as a string value is a value.
+#[test]
+fn a_backfill_with_a_token_key_is_refused() {
+    let parse = |value: &str| Decisions::from_args(["--backfill", &format!("a.b={value}")]).map_err(|e| e.to_string());
+    for marker in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+        let value = format!(r#"{{"{marker}":"1"}}"#);
+        assert_eq!(parse(&value).expect_err(marker), format!("--backfill a.b={value}: the value has a key that is reserved"), "{marker}");
+        parse(&format!(r#"["{marker}"]"#)).expect("the token as a value");
+    }
+}
+
 #[test]
 fn a_view_or_a_trigger_is_refused() {
     let old = notes(TITLE, "");

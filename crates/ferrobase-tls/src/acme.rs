@@ -157,7 +157,7 @@ async fn account(config: &AcmeConfig, client: &Arc<OwnedClient>, store: &Arc<dyn
     let stored = blocking(store, move |store| store.account(&directory)).await?;
     if let Some(json) = stored {
         let builder = Account::builder_with_http(Box::new(ArcClient::new(client, &config.directory)));
-        let credentials: AccountCredentials = serde_json::from_str(&json).map_err(|_| TlsError::Store)?;
+        let credentials: AccountCredentials = ferrobase_json::from_str(&json).map_err(|_| TlsError::Store)?;
         return builder.from_credentials(credentials).await.map_err(acme_fault);
     }
     new_account(config, client, store).await

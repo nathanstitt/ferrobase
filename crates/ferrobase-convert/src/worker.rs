@@ -342,7 +342,7 @@ fn failed(message: &str) -> WorkerError {
 /// small one).
 fn read_request(input: &mut impl Read, limit: u64) -> Result<(Request, Vec<Vec<u8>>), WorkerError> {
     let header = read_frame(input, MAX_HEADER_BYTES).map_err(|error| frame_failure("the request header", &error))?;
-    let request: Request = serde_json::from_slice(&header).map_err(|_| failed("the request header is not valid"))?;
+    let request: Request = ferrobase_json::from_slice(&header).map_err(|_| failed("the request header is not valid"))?;
     let mut data = Vec::new();
     let mut room = limit;
     for _ in 0..data_frames(&request.op) {
@@ -487,6 +487,9 @@ fn model_of<T: serde::de::DeserializeOwned>(model: &[u8]) -> Result<T, WorkerErr
     if !depth_within(model, MAX_MODEL_DEPTH) {
         return Err(failed(&format!("the model is nested deeper than {MAX_MODEL_DEPTH} levels")));
     }
+    // The parse turns the recursion limit off, so it keeps its own deserializer; the token check runs first. Its
+    // message names only the fixed token.
+    ferrobase_json::check_text(model).map_err(|error| failed(&error.to_string()))?;
     let mut deserializer = serde_json::Deserializer::from_slice(model);
     deserializer.disable_recursion_limit();
     let value = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {

@@ -131,7 +131,7 @@ async fn page(client: &Client, request: &QueryRequest) -> Result<QueryAnswer, Re
 /// `usage` for a `--where` that is not JSON, and for an `--order` with no field.
 pub fn query_request(args: ListArgs) -> Result<QueryRequest, RemoteError> {
     let filter = match &args.filter {
-        Some(text) => Some(serde_json::from_str::<Value>(text).map_err(|_| RemoteError::usage("--where is not JSON text"))?),
+        Some(text) => Some(ferrobase_json::from_str::<Value>(text).map_err(|_| RemoteError::usage("--where is not JSON text"))?),
         None => None,
     };
     let order_by = args.order.iter().map(|term| order_term(term)).collect::<Result<Vec<_>, _>>()?;
@@ -239,7 +239,7 @@ pub async fn batch(run: &mut Run<'_>, data: &str, write: WriteArgs) -> Result<Do
         .lines()
         .filter(|line| !line.trim().is_empty())
         .enumerate()
-        .map(|(index, line)| match serde_json::from_str::<Value>(line) {
+        .map(|(index, line)| match ferrobase_json::from_str::<Value>(line) {
             Ok(op @ Value::Object(_)) => Ok(op),
             _ => Err(RemoteError::usage(format!("line {} of --data is not a JSON op", index + 1))),
         })
@@ -344,7 +344,7 @@ fn op_id(op: &Value) -> Option<String> {
 /// `usage` when the data cannot be read or is not a JSON object.
 async fn data_object(run: &mut Run<'_>, data: &str) -> Result<Map<String, Value>, RemoteError> {
     let text = data_text(run, data).await?;
-    match serde_json::from_str::<Value>(&text) {
+    match ferrobase_json::from_str::<Value>(&text) {
         Ok(Value::Object(object)) => Ok(object),
         _ => Err(RemoteError::usage("--data is not a JSON object")),
     }

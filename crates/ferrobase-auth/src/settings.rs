@@ -890,7 +890,7 @@ fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<Strin
         Raw::Texts(texts) if texts.len() > 1 => return Err(problem(key, source, "takes one JSON string, not a list")),
         Raw::Texts(texts) => {
             let text = texts.first().map_or("{}", String::as_str);
-            serde_json::from_str::<Value>(text).map_err(|_| problem(key, source, "must be a JSON object"))?
+            ferrobase_json::from_str::<Value>(text).map_err(|_| problem(key, source, "must be a JSON object"))?
         }
         Raw::Json(value) => value.clone(),
     };
@@ -957,7 +957,7 @@ impl OrgSettings {
             .query_row("SELECT value FROM _settings WHERE key = 'requireMfa'", [], |r| r.get(0))
             .optional()
             .map_err(|error| AuthError::storage(format!("the org setting requireMfa cannot be read: {error}")))?;
-        match stored.map(|text| serde_json::from_str::<Value>(&text)) {
+        match stored.map(|text| ferrobase_json::from_str::<Value>(&text)) {
             None => Ok(false),
             Some(Ok(Value::Bool(on))) => Ok(on),
             Some(_) => Err(AuthError::storage("the org setting requireMfa is not a bool")),

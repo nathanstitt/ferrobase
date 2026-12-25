@@ -168,8 +168,8 @@ pub struct TopCall {
     pub job: Option<String>,
     /// The body, the head sender and the caller of a route call; `None` for each other call.
     pub route: Option<Arc<RouteChannels>>,
-    /// The record of a call of `rpc.define` or of a function rule of a channel (its commits, and a caller that a recheck
-    /// found gone), and of a listener call (its caller-gone mark); `None` for each other call.
+    /// The record of a call of `rpc.define`, of a route or of a function rule of a channel (its commits, and a caller that
+    /// a recheck found gone), and of a listener call (its caller-gone mark); `None` for each other call.
     pub seq: Option<Arc<crate::rpc::CallSeq>>,
     /// The connection of a listener call: its output, its identity and its frame (`listener.write`,
     /// `listener.authenticate`, `listener.frame`). `None` for each other call: then those requests are refused.
@@ -1885,6 +1885,8 @@ impl Place {
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
             // The package of the request, which the loop knows and the text does not say, must be the package of the read.
             Some(SideKind::ReadCancel) => side.answer_now(request, crate::side::serve_read_cancel(&text, package, context)),
+            // The origin of a mail is the package of the natives that sent it (ruling C14), not a value of the text.
+            Some(SideKind::MailSend) => side.start_mail(request, (&text, bytes), package, context, taken),
             Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }
@@ -2048,7 +2050,7 @@ impl Place {
             let answer = match text.strip_prefix("wait:") {
                 Some(name) => Some((Some(name.to_string()), "null".to_string(), None)),
                 None if side_kind(text) == Some(SideKind::TestEcho) => {
-                    let options: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                    let options: serde_json::Value = ferrobase_json::from_str(text).unwrap_or_default();
                     let echoed = match options["answer_bytes"].as_u64().and_then(|size| usize::try_from(size).ok()) {
                         Some(size) => Some(::bytes::Bytes::from(vec![0_u8; size])),
                         None => bytes,
@@ -2320,7 +2322,7 @@ impl Threads {
             self.keep_outgoing(body);
             streams.add_outgoing(outgoing)
         } else {
-            let spec: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+            let spec: serde_json::Value = ferrobase_json::from_str(text).unwrap_or_default();
             let chunks = spec["chunks"].as_array().cloned().unwrap_or_default();
             let (sender, receiver) = tokio::sync::mpsc::channel(chunks.len() + 1);
             for chunk in &chunks {

@@ -135,6 +135,8 @@ pub(crate) fn value_text(value: &Value) -> String {
         Value::Real(real) => serde_json::Number::from_f64(*real).map_or_else(|| real.to_string(), |n| n.to_string()),
         Value::Text(text) => serde_json::Value::String(text.clone()).to_string(),
         Value::Json(json) => json.to_string(),
+        // A backfill value comes from a flag, never from a stored row; the text is the JSON as is.
+        Value::StoredJson(json) => json.text().to_string(),
     }
 }
 
@@ -202,8 +204,10 @@ impl Decisions {
                 if target.field.is_none() {
                     return Err(form("a backfill fills a field: write collection.field=value"));
                 }
+                // Text that does not parse is taken as it is, so a token key is refused first: else it would be taken too.
+                ferrobase_json::check_text(text.as_bytes()).map_err(|_| form("the value has a key that is reserved"))?;
                 let value =
-                    serde_json::from_str::<serde_json::Value>(text).map_or_else(|_| Value::Text(text.to_string()), Value::from_json);
+                    ferrobase_json::from_str::<serde_json::Value>(text).map_or_else(|_| Value::Text(text.to_string()), Value::from_json);
                 twice(self.backfill.insert(target, value).is_none())
             }
             other => Err(FlagError::Unknown(other.to_string())),

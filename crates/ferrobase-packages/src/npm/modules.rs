@@ -191,7 +191,7 @@ fn checked_version(text: &str) -> Result<NpmVersion, ModulesError> {
 /// The edges of an edge JSON text. Each key and each alias `name` is parsed with `NpmName::parse` first, so a name
 /// that is a path is `npm_name`.
 fn checked_edges(text: &str) -> Result<BTreeMap<String, Edge>, ModulesError> {
-    if let Ok(serde_json::Value::Object(edges)) = serde_json::from_str::<serde_json::Value>(text) {
+    if let Ok(serde_json::Value::Object(edges)) = ferrobase_json::from_str::<serde_json::Value>(text) {
         for (key, edge) in &edges {
             NpmName::parse(key).map_err(ModulesError::Name)?;
             if let Some(serde_json::Value::String(name)) = edge.get("name") {

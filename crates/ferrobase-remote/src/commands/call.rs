@@ -27,7 +27,7 @@ pub async fn call(run: &mut Run<'_>, name: &str, data: Option<&str>) -> Result<D
     let args = match data {
         Some(data) => {
             let text = data_text(run, data).await?;
-            Some(serde_json::from_str::<Value>(&text).map_err(|_| RemoteError::usage("--data is not JSON text"))?)
+            Some(ferrobase_json::from_str::<Value>(&text).map_err(|_| RemoteError::usage("--data is not JSON text"))?)
         }
         None => None,
     };

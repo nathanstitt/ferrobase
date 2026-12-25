@@ -199,7 +199,7 @@ pub(crate) fn refused_in_a_seed(kind: SideKind) -> String {
 
 /// True for the kinds that a seed call refuses (ruling 10).
 pub(crate) fn is_refused_in_a_seed(kind: SideKind) -> bool {
-    matches!(kind, SideKind::Fetch | SideKind::Timer | SideKind::MailSend | SideKind::PushSend)
+    matches!(kind, SideKind::Fetch | SideKind::Timer | SideKind::MailSend | SideKind::MailLimits | SideKind::PushSend)
 }
 
 fn invalid(message: &str) -> String {
@@ -245,7 +245,7 @@ pub(crate) fn prepare(kind: SideKind, text: &str, context: &SideContext) -> Resu
     let Some(services) = seed.services.clone() else {
         return Err(unavailable_here("a seed needs the seed services of the binary".to_string()));
     };
-    let Some(Value::Object(mut json)) = serde_json::from_str::<Value>(text).ok() else {
+    let Some(Value::Object(mut json)) = ferrobase_json::from_str::<Value>(text).ok() else {
         return Err(invalid("a seed request is a JSON object"));
     };
     let (package, run) = (seed.package.clone(), seed.run.clone());

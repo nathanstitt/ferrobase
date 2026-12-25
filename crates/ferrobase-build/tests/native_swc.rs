@@ -89,6 +89,168 @@ fn flow_strip_error_names_the_file() {
     assert!(error.to_string().contains("node_modules/pkg/broken.js"), "{error}");
 }
 
+/// A Flow enum member with no value has its own name as its value (Flow's rule, as Metro's
+/// `babel-plugin-transform-flow-enums` gives it), not a number (TypeScript's rule).
+#[test]
+fn a_flow_enum_member_has_its_name_as_its_value() {
+    let out = strip_flow_for_tests("node_modules/react-native/e.js", "// @flow\nenum E {A, B}\nexport const v = E.A\n").unwrap();
+    assert!(!out.contains("= 0"), "{out}");
+    assert!(out.contains("v = \"A\""), "{out}");
+    let out = strip_flow_for_tests("node_modules/react-native/e.js", "// @flow\nenum E {A, B}\nmodule.exports = [E.A, E.B];\n").unwrap();
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let script = format!("var module = {{}};\n{out}\nmodule.exports.join()");
+    let result: String = context.with(|ctx| ctx.eval(script)).unwrap();
+    assert_eq!(result, "A,B", "{out}");
+}
+
+/// The form of `react-native-blob-util` 0.25.1's `fs.js`: Flow types, no `@flow` comment.
+const BLOB_LIKE: &str = "// import type {X} from './types'\nfunction addCode(code: string, error: Error): Error {\n  error.code = code;\n  return error;\n}\nfunction readFile(path: string, encoding?: string = 'utf8'): Promise<any> { return Promise.resolve(path + encoding) }\nimport type { Y } from './y'\nmodule.exports = { addCode, readFile }\n";
+
+/// Metro's Babel strips Flow from every file, with no `@flow` comment needed: a script of `node_modules` whose Flow
+/// parse holds Flow types gets the strip.
+#[test]
+fn a_node_modules_script_with_flow_and_no_flow_comment_gets_the_strip() {
+    let out = native_module_for_tests("/a/node_modules/typed/fs.js", BLOB_LIKE, None).unwrap();
+    let out = out.expect("the Flow types of the script are stripped");
+    assert!(!out.contains(": string"), "{out}");
+    assert!(!out.contains("Promise<any>"), "{out}");
+    assert!(!out.contains("import type"), "{out}");
+    assert!(out.contains("function addCode(code, error)"), "{out}");
+}
+
+/// A `node_modules` script with no Flow node keeps its bytes (`None`: the hook gives Rolldown the text that it read).
+/// The type arguments of a call, a `new`, an `async` call and a tagged template (`f<T>(x)`) are types to SWC's Flow
+/// parse, but plain JavaScript (two comparisons) to Babel in a file with no `@flow` comment: they are no Flow here.
+/// `a ? (b) : c => c` is a conditional to both.
+#[test]
+fn a_node_modules_script_with_no_flow_keeps_its_bytes() {
+    for (name, code) in [
+        ("a.js", "export const a = 1 < 2;\n"),
+        ("e.js", "export const e = <p/>\n"),
+        ("call.js", "const f = 1, T = 2, x = 3;\nmodule.exports = f<T>(x);\n"),
+        ("new.js", "function C() {}\nconst T = 1, x = 2;\nmodule.exports = new C<T>(x);\n"),
+        ("async.js", "const async = 1, T = 2, x = 3;\nmodule.exports = async<T>(x);\n"),
+        ("tag.js", "const tag = 1, T = 2;\nmodule.exports = tag<T>`s`;\n"),
+        ("opt.js", "const a = { b: 1 }, T = 2, x = 3;\nmodule.exports = a?.b<T>(x);\n"),
+        ("lines.js", "var a = 1, b = 2, c = 3, x;\nx = a < b >\n c;\nmodule.exports = x;\n"),
+        ("opt2.js", "const a = { b: { c: 1 } }, T = 2, x = 3;\nmodule.exports = a?.b.c<T>(x);\n"),
+        ("cond.js", "const a = 1, b = 2;\nmodule.exports = a ? (b) : c => c;\n"),
+        ("m.mjs", "export const a = { b: 1 };\n"),
+        ("c.cjs", "module.exports = { b: 1 };\n"),
+    ] {
+        let id = format!("/a/node_modules/plain/{name}");
+        assert_eq!(native_module_for_tests(&id, code, None).unwrap(), None, "{name}");
+    }
+}
+
+#[test]
+fn a_flow_mjs_and_cjs_in_node_modules_get_the_strip() {
+    for name in ["a.mjs", "a.cjs"] {
+        let id = format!("/a/node_modules/typed/{name}");
+        let out = native_module_for_tests(&id, "const a: number = 1;\nexport default a;\n", None).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{name}: the Flow types are stripped"));
+        assert!(!out.contains(": number"), "{name}: {out}");
+        assert!(out.contains("const a = 1"), "{name}: {out}");
+    }
+}
+
+/// R7: a `node_modules` script with Flow, a worklet and no `@flow` comment gets the strip, then the worklets pass.
+#[test]
+fn a_flow_package_worklet_with_no_flow_comment_gets_the_strip_and_the_worklets_pass() {
+    let code = "export function w(x: number) {\n'worklet';\nreturn x;\n}\n";
+    let out = native_module_for_tests("/a/node_modules/fw/i.js", code, Some(WORKLETS_VERSION)).unwrap();
+    let out = out.expect("the module is transformed");
+    assert!(out.contains("__workletHash"), "{out}");
+    assert!(!out.contains(": number"), "{out}");
+}
+
+/// `async <T>(x) => x` is a generic arrow to Babel with no `@flow` comment too (its Flow plugin reads it ungated).
+#[test]
+fn an_async_generic_arrow_is_flow() {
+    for code in ["export const f = async <T>(x: T) => x;\n", "export const g = async <T>(x) => x;\n"] {
+        let out = native_module_for_tests("/a/node_modules/generic/a.js", code, None).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{code}: the Flow types are stripped"));
+        assert!(!out.contains("<T>"), "{code}: {out}");
+        assert!(out.contains("async (x)=>x") || out.contains("async (x) => x"), "{code}: {out}");
+    }
+}
+
+/// `a?.<T>(x)` is no plain JavaScript: Babel's Flow plugin reads `?.<` as type arguments with no `@flow` comment
+/// (`@babel/parser` `parseSubscript`), so a file with it and no `@flow` comment gets the strip.
+#[test]
+fn an_optional_call_with_type_arguments_after_the_dot_is_flow() {
+    let out = native_module_for_tests("/a/node_modules/optcall/a.js", "const a = null;\nmodule.exports = a?.<T>(1);\n", None).unwrap();
+    let out = out.expect("the type arguments are stripped");
+    assert!(!out.contains("<T>"), "{out}");
+    assert!(out.contains("a?.(1)"), "{out}");
+}
+
+/// Type arguments of a call, an optional call, a `new`, a tagged template, a JSX element or an instantiation before a
+/// line break (`x = a < b >\n c`) in a Flow file with no `@flow` comment: SWC's strip would keep a call (or `a`),
+/// Babel reads comparisons (or fails), so no output is right and the build fails with the file and the place.
+#[test]
+fn type_arguments_in_a_flow_file_with_no_flow_comment_fail() {
+    for code in [
+        "const n: number = 1;\nx = a < b >\n c;\n",
+        "const n: number = 1;\nmodule.exports = f<T>(n);\n",
+        "const n: number = 1;\nmodule.exports = new Map<string, number>();\n",
+        "const n: number = 1;\nmodule.exports = tag<T>`s`;\n",
+        "const n: number = 1;\nmodule.exports = a?.b<T>(n);\n",
+        "const n: number = 1;\nmodule.exports = a?.b.c<T>(n);\n",
+        "const n: number = 1;\nmodule.exports = <C<T> />;\n",
+    ] {
+        let id = "/a/node_modules/typed-args/index.js";
+        let error = native_module_for_tests(id, code, None).unwrap_err();
+        match &error {
+            BuildError::NativeTransform { step, file, .. } => {
+                assert_eq!((*step, file.as_str()), ("flow-strip", "node_modules/typed-args/index.js"), "{code}");
+            }
+            other => panic!("{code}: expected NativeTransform, got {other:?}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("node_modules/typed-args/index.js") && text.contains("line 2"), "{code}: {text}");
+    }
+}
+
+/// A `declare` field is Flow, so a file with one and no `@flow` comment gets the strip, whose class-field rule refuses
+/// it, as Metro's Flow strip does.
+#[test]
+fn a_declare_field_in_a_flow_file_with_no_flow_comment_fails() {
+    let error =
+        native_module_for_tests("/a/node_modules/declared/a.js", "class A { declare x: number }\nmodule.exports = A;\n", None).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("`declare` class field") && text.contains("node_modules/declared/a.js"), "{text}");
+}
+
+/// A record of SWC's Flow parse, not of Babel: `type` or `declare` alone on a line before a declaration, and a class
+/// member `declare` alone on a line before a field. Babel with no `@flow` comment reads a Flow declaration (and
+/// refuses `declare var x = 2` and the `declare` field). SWC reads two statements (or two fields), or fails on
+/// `declare\nvar x = 2`, so the build finds no Flow and the file keeps its bytes; the class's field `declare` has no
+/// value, so the class-field rule of a plain script of `node_modules` removes it. A known difference; no real package
+/// writes a keyword alone on a line.
+#[test]
+fn keyword_statements_on_two_lines_follow_the_swc_flow_parse() {
+    for code in ["var type = 1, T;\ntype\nT = 1;\n", "var declare = 1, x;\ndeclare\nvar x = 2;\n"] {
+        assert_eq!(native_module_for_tests("/a/node_modules/keywords/a.js", code, None).unwrap(), None, "{code}");
+    }
+    let class = native_module_for_tests("/a/node_modules/keywords/a.js", "class A { declare\n x = 1 }\n", None).unwrap();
+    assert_eq!(class.as_deref(), Some("class A {\n    x = 1;\n}\n"));
+}
+
+/// App source keeps the rule of a `@flow` comment: Rolldown reports the file.
+#[test]
+fn an_app_script_with_flow_and_no_flow_comment_is_not_stripped() {
+    assert_eq!(native_module_for_tests("/a/app/x.js", BLOB_LIKE, None).unwrap(), None);
+}
+
+/// A script that is neither JavaScript nor Flow keeps its text, and Rolldown reports its own parse error with the
+/// file's name, not a `flow-strip` error.
+#[test]
+fn a_node_modules_script_that_is_broken_js_is_left_to_rolldown() {
+    assert_eq!(native_module_for_tests("/a/node_modules/broken/x.js", "const = ;", None).unwrap(), None);
+}
+
 #[test]
 fn block_scoping_gives_each_loop_turn_its_own_binding() {
     let out = lower_block_scoping_for_tests("var f=[];for(let i=0;i<2;i++){f.push(()=>i)}", false).unwrap();
@@ -310,6 +472,28 @@ fn codegen_replaces_the_call_with_a_view_config() {
     assert!(!out.contains("codegenNativeComponent("), "{out}");
     // The output keeps its Flow types, and the Flow strip reads it.
     strip_flow_for_tests(id, &out).unwrap();
+}
+
+/// A Flow spec gets the codegen and the Flow strip in one pass (`codegen_and_strip_flow`), with Flow's enum rule: a
+/// member with no value has its name as its value, in the production form and in the form with a map.
+#[test]
+fn a_flow_enum_in_a_flow_spec_has_its_names_as_values() {
+    let id = "node_modules/example/src/specs/ExampleSwitchNativeComponent.js";
+    let code = format!("{FLOW_SPEC}enum Mode {{On, Off}}\nexport const mode = Mode.On;\n");
+    let (text, mapped) = native_step_texts_for_tests("codegen", id, &code, WORKLETS_VERSION).unwrap();
+    assert_eq!(text, mapped);
+    assert!(text.contains("NativeComponentRegistry.get"), "{text}");
+    assert!(text.contains("mode = \"On\""), "{text}");
+    assert!(!text.contains("= 0"), "{text}");
+}
+
+/// `flow_strip_sources` gives only the import and export-from sources after the strip, so it cannot carry an enum
+/// value; it reads an enum (the strip's syntax) and keeps the sources around it.
+#[test]
+fn the_sources_after_the_strip_read_a_flow_enum() {
+    let code = "// @flow\nimport type {T} from './t';\nimport {X} from './x';\nenum E {A, B}\nexport default ([X, E.A]: T);\n";
+    let sources = ferrobase_build::flow_strip_sources_for_tests("node_modules/react-native/e.js", code).unwrap();
+    assert_eq!(sources, ["./x"]);
 }
 
 #[test]
@@ -938,6 +1122,103 @@ fn the_production_text_of_each_step_is_unchanged() {
     let (text, _) = native_step_texts_for_tests("flow-worklets", "app/f.js", flow_worklet, WORKLETS_VERSION).unwrap();
     assert!(text.contains("__workletHash") && !text.contains(": number"), "{text}");
     same("flow-worklets", "app/f.js", flow_worklet);
+}
+
+/// The value of `module.exports` after `code` runs as CommonJS in QuickJS, as JSON.
+fn run_commonjs(code: &str) -> String {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let script = format!("var module = {{}};\n{code}\nJSON.stringify(module.exports)");
+    context.with(|ctx| ctx.eval::<String, _>(script)).unwrap_or_else(|e| panic!("{e:?}: {code}"))
+}
+
+/// A class whose parent sets `x`, and a field `x;` with no value in the child.
+const PARENT_SET_FIELD: &str =
+    "class B { constructor() { this.x = 1 } }\nclass A extends B { x; }\nmodule.exports = [new A().x, Object.keys(new A())];\n";
+
+/// Metro's Babel removes a class field with no value in every file (`metro-field-check.md`: plain JS, `// @flow` and
+/// `.ts`), so a value that the parent sets survives. The build matches it for a plain script of `node_modules` (with
+/// the class-field rule of the Flow strip); app source keeps the standard field.
+#[test]
+fn a_field_with_no_value_in_a_node_modules_script_is_removed() {
+    let out = native_module_for_tests("/a/node_modules/cls/a.js", PARENT_SET_FIELD, None).unwrap();
+    let out = out.unwrap_or_else(|| PARENT_SET_FIELD.to_string());
+    assert_eq!(run_commonjs(&out), "[1,[\"x\"]]", "{out}");
+    assert!(out.contains("this.x = 1"), "{out}");
+    for id in ["/a/node_modules/cls/a.mjs", "/a/node_modules/cls/a.cjs", "/a/node_modules/cls/a.jsx"] {
+        let out = native_module_for_tests(id, PARENT_SET_FIELD, None).unwrap();
+        assert!(out.as_deref().is_some_and(|out| !out.contains("x;")), "{id}: {out:?}");
+    }
+    // A computed key (Babel's `ClassProperty` too), a class expression, and a class inside a method of another class.
+    let parent = "class B { constructor() { this.x = 1 } }\nconst k = 'x';\n";
+    for (code, expected) in [
+        (format!("{parent}class A extends B {{ [k]; }}\nmodule.exports = new A().x;\n"), "1"),
+        (format!("{parent}const A = class extends B {{ x; }};\nmodule.exports = new A().x;\n"), "1"),
+        (format!("{parent}class O {{ make() {{ return new (class extends B {{ x; }})() }} }}\nmodule.exports = new O().make().x;\n"), "1"),
+    ] {
+        let out = native_module_for_tests("/a/node_modules/cls/k.js", &code, None).unwrap().unwrap_or_else(|| code.clone());
+        assert_eq!(run_commonjs(&out), expected, "{out}");
+    }
+}
+
+/// App source keeps a field with no value, with its bytes; so does a TypeScript file of `node_modules` (Rolldown's
+/// TypeScript transform reads it).
+#[test]
+fn a_field_with_no_value_outside_a_node_modules_script_keeps_its_bytes() {
+    for id in ["/a/app/a.js", "/a/packages/p/a.js", "/a/node_modules/cls/a.ts"] {
+        assert_eq!(native_module_for_tests(id, PARENT_SET_FIELD, None).unwrap(), None, "{id}");
+    }
+}
+
+/// A field with a value (also `undefined`) stays, as in Metro: the file keeps its bytes.
+#[test]
+fn a_field_with_a_value_stays_in_a_node_modules_script() {
+    let code = "class B { constructor() { this.x = 1 } }\nclass A extends B { x = undefined; }\nmodule.exports = new A().x;\n";
+    assert_eq!(native_module_for_tests("/a/node_modules/cls/u.js", code, None).unwrap(), None);
+}
+
+/// A static field with no value goes too (Babel's `ClassProperty` visitor); a private field stays (not a
+/// `ClassProperty`).
+#[test]
+fn a_static_field_goes_and_a_private_field_stays_in_a_node_modules_script() {
+    let code = "class A { static y; #z; w; has(o) { return #z in o } }\nmodule.exports = [Object.hasOwn(A, 'y'), Object.keys(new A()), new A().has(new A())];\n";
+    let out = native_module_for_tests("/a/node_modules/cls/s.js", code, None).unwrap().unwrap_or_else(|| code.to_string());
+    assert_eq!(run_commonjs(&out), "[false,[],true]", "{out}");
+    assert!(out.contains("#z;"), "{out}");
+}
+
+/// A plain script of `node_modules` with no field to remove keeps its bytes.
+#[test]
+fn a_node_modules_script_with_no_field_to_remove_keeps_its_bytes() {
+    for code in [
+        "class A { m() { return 1 } }\nmodule.exports = A;\n",
+        "class A { #p; static q = 1; r = 2; }\nmodule.exports = A;\n",
+        "export const klass = 'class'\n",
+        "module.exports = class extends Object {}\n",
+    ] {
+        assert_eq!(native_module_for_tests("/a/node_modules/plain/k.js", code, None).unwrap(), None, "{code}");
+    }
+}
+
+/// The field removal keeps the comments of the file, as Metro's Babel does: a `/*#__PURE__*/` mark (tree-shaking), a
+/// `/*! */` and a `// @license` comment.
+#[test]
+fn the_field_removal_keeps_the_comments() {
+    let code = "/*! lic */\n// @license x\nfunction f() { return 1 }\nexport const v = /*#__PURE__*/ f();\nexport class A { x; }\n";
+    let out = native_module_for_tests("/a/node_modules/cls/c.js", code, None).unwrap().unwrap_or_else(|| code.to_string());
+    for comment in ["/*! lic */", "// @license x", "/*#__PURE__*/"] {
+        assert!(out.contains(comment), "{comment:?} is not in:\n{out}");
+    }
+    assert!(!out.contains("x;"), "{out}");
+}
+
+/// The form of the build that gives a map has the same text.
+#[test]
+fn the_field_removal_has_the_same_text_with_a_map() {
+    let (text, mapped) =
+        native_step_texts_for_tests("class-fields", "/a/node_modules/cls/a.js", PARENT_SET_FIELD, WORKLETS_VERSION).unwrap();
+    assert_eq!(text, mapped);
+    assert!(!text.contains("x;"), "{text}");
 }
 
 /// A shared value that a worklet writes and that render reads only through `useAnimatedStyle`: the compiler must not

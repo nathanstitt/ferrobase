@@ -100,7 +100,8 @@ fn lock_entries(rows: &[LockRow]) -> Value {
 /// # Errors
 /// `prebuilt_mismatch`, with the parts that differ; a package directory or a database that cannot be read.
 pub(crate) fn check(dir: &Path, app: &App, beside: &Beside<'_>) -> anyhow::Result<()> {
-    let Some(manifest) = std::fs::read(dir.join("build.json")).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
+    let Some(manifest) = std::fs::read(dir.join("build.json")).ok().and_then(|bytes| ferrobase_json::from_slice::<Value>(&bytes).ok())
+    else {
         return Ok(());
     };
     let Some(built) = manifest.get(FIELD) else {

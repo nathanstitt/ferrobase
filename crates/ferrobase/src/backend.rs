@@ -948,6 +948,7 @@ pub(crate) fn open_backend_checking(
         readers: storage.readers,
         row_limits,
         hook_limits: server_code.hooks(),
+        max_change_bytes: server_code.max_change_bytes,
         hook_timer: timer,
         ..Options::default()
     };

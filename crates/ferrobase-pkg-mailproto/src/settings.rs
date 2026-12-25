@@ -398,7 +398,7 @@ impl Reader<'_> {
             return Some(value.clone());
         }
         let declared = crate::DECL.config.iter().find(|declared| declared.key == key)?;
-        declared.default.and_then(|text| serde_json::from_str(text).ok())
+        declared.default.and_then(|text| ferrobase_json::from_str(text).ok())
     }
 
     fn optional_text(&self, key: &str, rule: TextRule) -> Result<Option<String>, SettingError> {

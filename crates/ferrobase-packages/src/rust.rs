@@ -394,7 +394,7 @@ fn settings_of(ctx: &Ctx, decl: &PackageDecl) -> Checked<(BTreeMap<String, Confi
         let field = format!("config.{}", clip(key.key));
         let default = match key.default {
             Some(text) => Some(
-                serde_json::from_str::<serde_json::Value>(text)
+                ferrobase_json::from_str::<serde_json::Value>(text)
                     .map_err(|_| fail(format!("{field}.default"), "the default is not JSON text"))?,
             ),
             None => None,

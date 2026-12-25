@@ -67,7 +67,7 @@ pub async fn discover(http: &ProviderHttp, issuer: &str, clock: &dyn Clock) -> A
     }
     let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
     let body = http.get_json(&url).await?;
-    let document: Document = serde_json::from_value(body)
+    let document: Document = ferrobase_json::from_value(body)
         .map_err(|error| provider_failed(format!("the discovery document of {issuer} is not of the form: {error}")))?;
     if document.issuer.as_deref() != Some(issuer) {
         return Err(provider_failed(format!(
@@ -148,7 +148,7 @@ pub async fn jwks(http: &ProviderHttp, metadata: &Metadata, kid: Option<&str>, c
         }
     };
     // A key of a type that the server does not read is left out: the provider may publish more kinds of keys.
-    let keys = entries.iter().filter_map(|entry| serde_json::from_value(entry.clone()).ok()).collect();
+    let keys = entries.iter().filter_map(|entry| ferrobase_json::from_value(entry.clone()).ok()).collect();
     let keys = Arc::new(JwkSet { keys });
     let mut cache = http.keys.lock().unwrap_or_else(PoisonError::into_inner);
     cache.insert(place, super::client::CachedKeys { at: now, refetched_at: refetch.then_some(now), keys: keys.clone() });

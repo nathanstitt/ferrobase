@@ -1077,8 +1077,8 @@ impl Auth {
                     // replay than the channel allows is reuse.
                     let Some(sealed) = grace_pair else { return reuse() };
                     let opened = wrap.open(SESSIONS, id.as_bytes(), &sealed).map_err(sealing)?;
-                    let pair: GracePair =
-                        serde_json::from_slice(&opened).map_err(|_| WriteError::Storage("a stored grace pair does not parse".into()))?;
+                    let pair: GracePair = ferrobase_json::from_slice(&opened)
+                        .map_err(|_| WriteError::Storage("a stored grace pair does not parse".into()))?;
                     tx.execute(
                         "UPDATE _sessions SET grace_replays = grace_replays + 1, last_used_at = max(last_used_at, ?1) WHERE id = ?2",
                         params![now, id],

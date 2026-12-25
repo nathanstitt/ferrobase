@@ -150,7 +150,7 @@ pub fn fill_package_manager_roles(text: &str, manager_roles: &[String]) -> Resul
 /// `text` parsed, with each marker in its place filled with `roles`, and the count of the lists filled.
 /// `fallback` is the collection that an error names when the marker is out of a collection.
 fn fill_strict(text: &str, roles: &[String], fallback: &str) -> Result<(Value, usize), SchemaError> {
-    let mut json: Value = serde_json::from_str(text).map_err(SchemaError::Parse)?;
+    let mut json: Value = ferrobase_json::from_str(text).map_err(SchemaError::Parse)?;
     let filled = fill(&mut json, roles);
     if let Some(path) = marker_at(&json, &mut Vec::new()) {
         let message = format!(
@@ -188,7 +188,7 @@ fn fill(json: &mut Value, roles: &[String]) -> usize {
 /// holds none here; its parser gives the error.
 #[must_use]
 pub fn has_manager_roles_marker(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|json| marker_at(&json, &mut Vec::new()).is_some())
+    ferrobase_json::from_str::<Value>(text).is_ok_and(|json| marker_at(&json, &mut Vec::new()).is_some())
 }
 
 /// The path of the first text or key that holds the marker, or `None`.

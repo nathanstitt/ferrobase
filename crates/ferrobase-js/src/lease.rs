@@ -37,6 +37,7 @@ use crate::queue::Kind;
 use crate::side::{refused_in_hook, side_kind};
 use crate::trace::{Outcome, record_end};
 use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeThread, ThreadGone, TimeoutOf, TraceContext};
+use ferrobase_data::hook_input::{Part, context_text};
 
 /// One write runtime, held for one transaction: the session of a client batch, or a server session (the write or the
 /// transaction of a call on a shared thread). Dropping it frees the runtime, and for a server session one server
@@ -341,7 +342,11 @@ impl Lease {
         };
         let target = CallTarget::Hook { kind: call.kind, index: call.index };
         let drove = self.drive(target, input, call.origin.clone(), &scope, tx, deadline);
-        let result = drove.ended.and_then(|end| result_of(call.kind, call.operation, end, &self.generation));
+        let record = match &call.input {
+            HookInput::Before { record, .. } => Some(record),
+            _ => None,
+        };
+        let result = drove.ended.and_then(|end| result_of(call.kind, call.operation, record, end, &self.generation));
         (result, drove.outcome, drove.used)
     }
 
@@ -496,7 +501,7 @@ impl Lease {
         record_end(&span, started, outcome);
         ended.and_then(|end| match end_of(&end) {
             CallEnd::Done { result, .. } => Ok(result.clone()),
-            _ => result_of(HookKind::BeforeCommit, None, end, &self.generation).map(|_| String::new()),
+            _ => result_of(HookKind::BeforeCommit, None, None, end, &self.generation).map(|_| String::new()),
         })
     }
 
@@ -567,18 +572,26 @@ impl HookSession for NoRuntime {
 
 /// The result of a hook call that ended with `end` (spec sections 9.1 and 9.2). The stack of a throw is mapped through
 /// the source map of `shared`'s bundle (spec 12.3). The end of the CPU budget is `Timeout(Cpu)`; each other time-out (the
-/// wall end of the call or of a parent, a cut, a load) is `Timeout(Wall)`.
-fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generation: &Generation) -> Result<HookReply, HookError> {
+/// wall end of the call or of a parent, a cut, a load) is `Timeout(Wall)`. `given` is the record of the input of a
+/// `before` hook.
+fn result_of(
+    kind: HookKind,
+    operation: Option<Operation>,
+    given: Option<&Row>,
+    end: CallEnd,
+    generation: &Generation,
+) -> Result<HookReply, HookError> {
     match end {
         CallEnd::Done { result, record } => match kind {
             HookKind::Guard if result != "null" => Err(HookError::Failed("a guard returned a value; it can only reject".to_string())),
             HookKind::Before if result != "null" => {
                 Err(HookError::Failed("a before hook must change record in place and return nothing".to_string()))
             }
-            HookKind::Before if matches!(operation, Some(Operation::Create | Operation::Update)) => match record {
-                Some(text) => parse_row(&text).map(HookReply::Record).map_err(HookError::Failed),
-                None => Err(HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
-            },
+            HookKind::Before if matches!(operation, Some(Operation::Create | Operation::Update)) => given
+                .zip(record)
+                .and_then(|(given, patch)| patched_row(given, &patch))
+                .map(HookReply::Record)
+                .ok_or_else(|| HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
             HookKind::Offboard => offboard_reply(&result),
             HookKind::Guard | HookKind::Before | HookKind::BeforeCommit | HookKind::Seat => Ok(HookReply::Done),
         },
@@ -593,7 +606,7 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
         CallEnd::Timeout(TimeoutOf::Cpu) => Err(HookError::Timeout(TimeoutKind::Cpu)),
         CallEnd::Timeout(TimeoutOf::Call | TimeoutOf::Turn | TimeoutOf::Load) => Err(HookError::Timeout(TimeoutKind::Wall)),
         CallEnd::NeverEnds => Err(HookError::Failed("the call awaits a promise that nothing resolves".to_string())),
-        CallEnd::Floating(inner) => result_of(kind, operation, *inner, generation),
+        CallEnd::Floating(inner) => result_of(kind, operation, given, *inner, generation),
         CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),
         CallEnd::Recreated(reason) => Err(HookError::Failed(format!("the runtime thread of the session ended: {reason}"))),
     }
@@ -606,17 +619,30 @@ fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
         return Ok(HookReply::Done);
     }
     let bad = || HookError::Failed("an offboard hook returns nothing or a flat object of whole counts of 0 or more".to_string());
-    let fields: Map<String, Value> = serde_json::from_str(result).map_err(|_| bad())?;
+    let fields: Map<String, Value> = ferrobase_json::from_str(result).map_err(|_| bad())?;
     let counts = fields.into_iter().map(|(key, value)| value.as_u64().map(|count| (key, count)).ok_or_else(bad));
     Ok(HookReply::Counts(counts.collect::<Result<_, _>>()?))
 }
 
-/// A row from the JSON text of a record. Each value is read as `Value::from_json` reads it; the write path then checks
-/// it against its field.
-fn parse_row(text: &str) -> Result<Row, String> {
-    let fields: Map<String, Value> =
-        serde_json::from_str(text).map_err(|error| format!("the record of the hook is not a JSON object: {error}"))?;
-    Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
+/// The answer of a create or update `before` hook (`recordPatch` of `server_module.js`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patch {
+    set: Map<String, Value>,
+    removed: Vec<String>,
+}
+
+/// The row `given` to a hook with the answer `patch` of the hook; `None` when `patch` is not such an answer. Each value
+/// that the hook set is read as `Value::from_json` reads it; the write path then checks it against its field. A field
+/// that the hook did not set stays as it was, so a stored json value stays its text.
+fn patched_row(given: &Row, patch: &str) -> Option<Row> {
+    let Patch { set, removed } = ferrobase_json::from_str(patch).ok()?;
+    let mut row = given.clone();
+    for name in &removed {
+        row.remove(name);
+    }
+    row.extend(set.into_iter().map(|(name, value)| (name, RowValue::from_json(value))));
+    Some(row)
 }
 
 /// A user as server code sees it (`ctx.user`): the id, the role, and the session values (`session.kind`,
@@ -631,10 +657,6 @@ pub(crate) fn user_value(user: &User) -> Value {
     })
 }
 
-fn row_value(row: Option<&Row>) -> Result<Value, serde_json::Error> {
-    row.map_or(Ok(Value::Null), serde_json::to_value)
-}
-
 /// The context object of a hook call as JSON text (spec sections 9.1 to 9.3; `client/src/server.d.ts`). `db` is added
 /// in the runtime. `user` is the caller of the write (null only for a write that no user caused), `authority` says
 /// how the write ran, and `origin` where it came from (the source of the origin of the call).
@@ -642,46 +664,36 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
     if let HookInput::Seat(input) = &call.input {
         return seat_text(input);
     }
-    let caller = call.origin.caller.as_ref().map_or(Value::Null, user_value);
-    let mut context = Map::new();
-    context.insert("authority".to_string(), Value::String(authority_text(call.authority)?.to_string()));
-    context.insert("origin".to_string(), Value::String(source_text(call.origin.source)?.to_string()));
+    let caller = || call.origin.caller.as_ref().map_or(Value::Null, user_value);
+    let mut context = vec![
+        ("authority", Part::Value(Value::String(authority_text(call.authority)?.to_string()))),
+        ("origin", Part::Value(Value::String(source_text(call.origin.source)?.to_string()))),
+    ];
     match &call.input {
         HookInput::Guard { user, values, old } => {
-            context.insert("user".to_string(), user_value(user));
+            context.push(("user", Part::Value(user_value(user))));
             if let Some(values) = values {
-                context.insert("values".to_string(), serde_json::to_value(values)?);
+                context.push(("values", Part::Row(Some(values))));
             }
             if call.operation != Some(Operation::Create) {
-                context.insert("old".to_string(), row_value(old.as_ref())?);
+                context.push(("old", Part::Row(old.as_ref())));
             }
         }
         HookInput::Before { record, old } => {
-            context.insert("record".to_string(), serde_json::to_value(record)?);
+            context.push(("record", Part::Row(Some(record))));
             if call.operation == Some(Operation::Update) {
-                context.insert("old".to_string(), row_value(old.as_ref())?);
+                context.push(("old", Part::Row(old.as_ref())));
             }
-            context.insert("user".to_string(), caller);
+            context.push(("user", Part::Value(caller())));
         }
         HookInput::BeforeCommit { changes } => {
-            let changes = changes
-                .iter()
-                .map(|change| -> Result<Value, serde_json::Error> {
-                    Ok(json!({
-                        "operation": change.operation.as_str(),
-                        "id": change.id.as_str(),
-                        "record": row_value(change.record.as_ref())?,
-                        "old": row_value(change.old.as_ref())?,
-                    }))
-                })
-                .collect::<Result<Vec<Value>, serde_json::Error>>()?;
-            context.insert("changes".to_string(), Value::Array(changes));
-            context.insert("user".to_string(), caller);
+            context.push(("changes", Part::Changes(changes)));
+            context.push(("user", Part::Value(caller())));
         }
         HookInput::Offboard { input, .. } => return offboard_text(input),
         HookInput::Seat(_) => {}
     }
-    serde_json::to_string(&Value::Object(context))
+    context_text(&context)
 }
 
 /// The context of an offboard hook as JSON text (`client/src/server.d.ts`, `OffboardContext`): the leaver as the row was

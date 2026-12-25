@@ -1399,7 +1399,7 @@ impl Schema {
     /// Those of `from_compiled`, `ForeignCollection` and `OptionalPeerReference`.
     pub fn from_compiled_with_peers(package: &PackageName, json: &str, peers: &Peers) -> Result<Schema, SchemaError> {
         // The version first, so that a schema of another format gets the version message, not an error of its shape.
-        let version: VersionProbe = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        let version: VersionProbe = ferrobase_json::from_str(json).map_err(SchemaError::Parse)?;
         match version.format_version {
             Some(version) if version.as_u64() == Some(FORMAT_VERSION) => {}
             other => {
@@ -1410,7 +1410,7 @@ impl Schema {
             }
         }
         // From the text, not from a `serde_json::Value`: the rules keep a duplicate key (see `CompiledRules`).
-        let compiled: CompiledSchema = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        let compiled: CompiledSchema = ferrobase_json::from_str(json).map_err(SchemaError::Parse)?;
         let compiled_collections = compiled.collections.unique("collection").map_err(|message| SchemaError::Invalid {
             collection: package.to_string(),
             field: None,

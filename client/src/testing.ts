@@ -133,7 +133,9 @@ export interface TestServer {
      * given. The server keeps the last 1,000; `reset()` empties them. A mail of auth (an invite, a reset link) goes through a
      * queue after the request that caused it: with `settle` (the default `true`) the server first waits until that queue
      * is empty and no mail of it is in progress. The wait ends when the queue drains; it does not wait for a mail that no
-     * request queued. `settle: false` reads at once.
+     * request queued. `settle: false` reads at once. A mail of `mail.send` of server code (`kind` `app`) is there when
+     * `mail.send` has answered; a bcc recipient of it is only in `recipients.bcc`, as the server never writes it in a
+     * header. The list is empty when the server sends by SMTP.
      */
     mail(filter?: { to?: string; kind?: string; settle?: boolean }): Promise<CapturedMail[]>
     /**
@@ -215,8 +217,9 @@ export interface ClaimedSession extends SignedIn {
 /** The path of the claim route of `TestServer.sessionClaim`. */
 export const CLAIM_PATH = '/_test/claim'
 
-/** A mail that the server captured. */
+/** A mail that the server captured. The fields after `replyTo` are those of a mail of server code that it has. */
 export interface CapturedMail {
+    /** The address; for a mail of server code, the first `to` address. */
     readonly to: string
     /** What the mail is for: `app` (server code), `invite`, `reset`, `verify`, `email_change`, ... */
     readonly kind: string
@@ -226,6 +229,28 @@ export interface CapturedMail {
     /** The link of a mail of auth (`auth.urls.*`), else `null`. */
     readonly link: string | null
     readonly replyTo: string | null
+    readonly replyToName?: string
+    /** The name that replaces the name of `mail.from`. */
+    readonly fromName?: string
+    readonly recipients?: { readonly to: CapturedAddress[]; readonly cc?: CapturedAddress[]; readonly bcc?: CapturedAddress[] }
+    /** The headers of a mail of server code (`Auto-Submitted`, `X-Ferrobase-Origin` and the one app header, if any). */
+    readonly headers?: Readonly<Record<string, string>>
+    /** What each attachment is: its filename, its type, its size in bytes and the lower-hex SHA-256 of its content, never the content. */
+    readonly attachments?: CapturedAttachment[]
+}
+
+/** A recipient of a `CapturedMail`. */
+export interface CapturedAddress {
+    readonly address: string
+    readonly name?: string
+}
+
+/** An attachment of a `CapturedMail`: what it is, never its content. */
+export interface CapturedAttachment {
+    readonly name: string
+    readonly type: string
+    readonly bytes: number
+    readonly sha256: string
 }
 
 /** A mail that auth did not send, and no error reports it. */
@@ -615,8 +640,65 @@ function isMail(value: unknown): value is CapturedMail {
         'link' in value &&
         isTextOrNull(value.link) &&
         'replyTo' in value &&
-        isTextOrNull(value.replyTo)
+        isTextOrNull(value.replyTo) &&
+        isOptional(value, 'replyToName', isText) &&
+        isOptional(value, 'fromName', isText) &&
+        isOptional(value, 'recipients', isRecipients) &&
+        isOptional(value, 'headers', isHeaders) &&
+        isOptional(value, 'attachments', isAttachments)
     )
+}
+
+function isText(value: unknown): value is string {
+    return typeof value === 'string'
+}
+
+/** True when `object` has no `key`, or has it with a value that passes `check`. */
+function isOptional(object: object, key: string, check: (value: unknown) => boolean): boolean {
+    return !(key in object) || check(Reflect.get(object, key))
+}
+
+function isAddress(value: unknown): value is CapturedAddress {
+    return typeof value === 'object' && value !== null && 'address' in value && isText(value.address) && isOptional(value, 'name', isText)
+}
+
+function isAddresses(value: unknown): value is CapturedAddress[] {
+    return Array.isArray(value) && value.every(isAddress)
+}
+
+/** `{to, cc?, bcc?}`, each a list of `{address, name?}`. */
+function isRecipients(value: unknown): boolean {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'to' in value &&
+        isAddresses(value.to) &&
+        isOptional(value, 'cc', isAddresses) &&
+        isOptional(value, 'bcc', isAddresses)
+    )
+}
+
+function isHeaders(value: unknown): boolean {
+    return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every(isText)
+}
+
+function isAttachment(value: unknown): value is CapturedAttachment {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'name' in value &&
+        isText(value.name) &&
+        'type' in value &&
+        isText(value.type) &&
+        'bytes' in value &&
+        typeof value.bytes === 'number' &&
+        'sha256' in value &&
+        isText(value.sha256)
+    )
+}
+
+function isAttachments(value: unknown): boolean {
+    return Array.isArray(value) && value.every(isAttachment)
 }
 
 function isDroppedMail(value: unknown): value is DroppedMail {

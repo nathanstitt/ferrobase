@@ -39,6 +39,7 @@ fn kind(error: &DataError) -> &'static str {
         DataError::Scope => "scope",
         DataError::Audit { .. } => "audit",
         DataError::AuditEvent { .. } => "audit_event",
+        DataError::TooLarge { .. } => "too_large",
     }
 }
 
@@ -55,6 +56,7 @@ fn refused(error: &DataError) -> Response {
         | DataError::Audit { .. } => StatusCode::FORBIDDEN,
         DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
         DataError::Validation { .. } | DataError::UnknownActor | DataError::AuditEvent { .. } => StatusCode::BAD_REQUEST,
+        DataError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
         DataError::HookFailed { .. } | DataError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -110,7 +112,7 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 
 /// The row `key` of `value`; the error is the message of a bad request.
 fn row(value: &Value, key: &str) -> Result<Row, String> {
-    serde_json::from_value(value[key].clone()).map_err(|error| format!("{key} is not a row: {error}"))
+    ferrobase_json::from_value(value[key].clone()).map_err(|error| format!("{key} is not a row: {error}"))
 }
 
 /// The op of a write body: `{"type": "insert", "collection", "row"}`, `{"type": "update", "collection", "id", "set"}` or

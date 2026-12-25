@@ -340,7 +340,7 @@ fn prebuilt_platform(dir: &Path) -> Option<Platform> {
         platform: String,
     }
     let text = std::fs::read_to_string(dir.join("native.json")).ok()?;
-    serde_json::from_str::<Named>(&text).ok()?.platform.parse().ok()
+    ferrobase_json::from_str::<Named>(&text).ok()?.platform.parse().ok()
 }
 
 /// The text of a start that needs the compiler and has none: [`NO_COMPILER`] when a platform of `--native` has no

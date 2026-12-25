@@ -142,7 +142,7 @@ pub(crate) fn npm_form(code: &str) -> Result<String, NpmFormError> {
     // The workspace's serde_json keeps each number's digits (`arbitrary_precision`) and writes an exponent with its
     // sign: `1e999` becomes `1e+999`, which `JSON.parse` also reads as Infinity.
     let mut json: serde_json::Value =
-        serde_json::from_str(&out).map_err(|error| NpmFormError::Unknown(format!("JSON that does not read back ({error})")))?;
+        ferrobase_json::from_str(&out).map_err(|error| NpmFormError::Unknown(format!("JSON that does not read back ({error})")))?;
     shapes::to_1_30(&mut json)?;
     serde_json::to_string(&json).map_err(|error| NpmFormError::Unknown(format!("JSON that does not write ({error})")))
 }

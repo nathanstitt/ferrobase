@@ -105,6 +105,11 @@ log.sentry.environment Deployment Shard false - ignored
 log.sentry.sampleRate Deployment Shard false - ignored
 log.sqliteLevel Deployment Org false - ignored
 mail.from Deployment Org false - ignored
+mail.maxAttachmentBytes Deployment Org false - ignored
+mail.maxAttachments Deployment Org false - ignored
+mail.maxMessageBytes Deployment Org false - ignored
+mail.maxRecipients Deployment Org false - ignored
+mail.packageSendsPerMinute Deployment Org false - ignored
 mail.replyTo Deployment Org false - ignored
 mail.sendsPerMinute Deployment Org false - ignored
 mail.smtp.host Deployment Org false - ignored
@@ -194,3 +199,4 @@ tls.httpPort Deployment Shard false - ignored
 tls.keyFile Deployment Shard false - ignored
 tls.mode Deployment Shard false - ignored
 tls.port Deployment Shard false - ignored
+writes.maxChangeBytes Deployment Org false --writes-max-change-bytes ignored

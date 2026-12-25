@@ -17,6 +17,7 @@ import {
     type ConvertWarning,
     type DataStep,
     type Db,
+    type FerrobaseError,
     type Fragment,
     type GuardCreateContext,
     type GuardDeleteContext,
@@ -51,9 +52,14 @@ import {
     type NextFrame,
     type DeleteAnswer,
     type OffboardContext,
+    type MailAddress,
+    type MailErrorCode,
+    type MailLimits,
+    type MailSent,
     auth,
     listeners,
     log,
+    mail,
     registries,
     routes,
     rpc,
@@ -102,6 +108,16 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
     })
     const made: Rec<'notes/notes'> = await db.create('notes/notes', { title: 'Milk', private: false, owner: user.id })
     const next: Rec<'notes/notes'> = await db.update('notes/notes', id, { title: 'Bread' })
+    // With `record: false` a create or an update reads and gives no record.
+    const unread: void = await db.update('notes/notes', id, { title: 'Bread' }, { record: false })
+    const unmade: void = await db.create('notes/notes', { title: 'Milk', private: false, owner: user.id }, { record: false })
+    const kept: Rec<'notes/notes'> = await db.update('notes/notes', id, { title: 'Bread' }, { record: true })
+    const either: Rec<'notes/notes'> | undefined = await db.create('notes/notes', { title: 'Milk', private: false, owner: user.id }, { record: next.private })
+    // A committed write whose record does not fit throws `written_not_sent` with the seq of the commit.
+    const notSent: number | undefined = await db.update('notes/notes', id, { title: 'Bread' }).then(
+        () => undefined,
+        (error: FerrobaseError) => (error.code === 'written_not_sent' ? error.seq : undefined)
+    )
     await db.delete('notes/notes', id)
     await db.batch([
         { create: 'notes/notes', record: { title: 'A', private: false, owner: user.id } },
@@ -485,3 +501,36 @@ routes.post('/leave', async () => {
     const removed = await auth.admin.remove('u2', { transferTo: 'u1', dryRun: true })
     return Response.json({ left: left.dryRun, moved: removed.reassigned['notes/notes.owner'] ?? 0, counts: removed.packages })
 })
+
+// `mail.send` with each address form, each `autoSubmitted` value, one app header and attachments of each bytes form;
+// `mail.limits` and the codes of a refusal.
+export async function mailForms(): Promise<void> {
+    const limits: MailLimits = await mail.limits()
+    const most: number = limits.maxRecipients + limits.maxAttachments + limits.maxAttachmentBytes + limits.maxMessageBytes + limits.sendsPerMinute
+    const ann: MailAddress = { address: 'a@b.example', name: 'A' }
+    const sent: MailSent = await mail.send({
+        to: [ann, 'c@b.example'],
+        cc: 'd@b.example',
+        bcc: [{ address: 'e@b.example' }],
+        replyTo: { address: 'support@b.example', name: 'Support' },
+        fromName: 'Notes',
+        subject: 'Hello',
+        text: 'Plain text',
+        html: '<p>Hello</p>',
+        autoSubmitted: 'no',
+        header: { name: 'X-Notes-Id', value: 'n1' },
+        attachments: [
+            { name: 'a.txt', type: 'text/plain', bytes: new Uint8Array([104, 105]) },
+            { name: 'b.bin', type: 'application/octet-stream', bytes: new ArrayBuffer(4) },
+            { name: 'c.bin', type: 'application/octet-stream', bytes: new DataView(new ArrayBuffer(8), 2, 4) },
+        ],
+    })
+    const refused: readonly string[] = sent.refused
+    const count: number = sent.recipients
+    const transport: 'smtp' | 'capture' = sent.transport
+    for (const autoSubmitted of ['auto-generated', 'auto-replied', 'auto-forwarded', 'no'] as const) {
+        await mail.send({ to: 'a@b.example', template: 'welcome', data: { name: 'A' }, autoSubmitted })
+    }
+    const deferred: MailErrorCode = 'mail_deferred'
+    log.info('notes.mail', 'sent', { most, refused: refused.length, count, transport, deferred })
+}

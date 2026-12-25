@@ -561,12 +561,17 @@ async fn an_unparsable_message_is_stored() {
 
 /// The part list of an index row.
 fn parts_of(message_row: &Row) -> Vec<PartEntry> {
-    let value = match message_row.get("parts") {
+    serde_json::from_value(json_of(message_row, "parts")).expect("the part list")
+}
+
+/// The JSON of the column `name` of a row: a parsed value, or the stored text of a row read from the database.
+fn json_of(row: &Row, name: &str) -> serde_json::Value {
+    match row.get(name) {
         Some(Value::Json(value)) => value.clone(),
-        Some(Value::Text(value)) => serde_json::from_str(value).expect("the JSON of parts"),
-        other => panic!("parts: {other:?}"),
-    };
-    serde_json::from_value(value).expect("the part list")
+        Some(Value::StoredJson(json)) => ferrobase_json::from_str(json.text()).expect("the stored JSON"),
+        Some(Value::Text(value)) => ferrobase_json::from_str(value).expect("the JSON text"),
+        other => panic!("{name}: {other:?}"),
+    }
 }
 
 /// D8 (spec 10.7, ruling 10): a mailbox 10 bytes below its quota takes a message of 1 KiB (grace), and the next `RCPT`
@@ -760,11 +765,7 @@ fn events_named<'a>(log: &'a ferrobase_testlog::Captured, event: &str) -> Vec<&'
 /// The `verdict`, the `reasons` and the DMARC result of the index row `id`.
 fn verdict_reasons_dmarc(fx: &Fx, id: &str) -> (String, String, serde_json::Value) {
     let message_row = fx.h.system().get(MESSAGES, id).expect("the read").expect("the row");
-    let auth = match message_row.get("auth") {
-        Some(Value::Json(value)) => value.clone(),
-        Some(Value::Text(value)) => serde_json::from_str(value).expect("the JSON of auth"),
-        other => panic!("auth: {other:?}"),
-    };
+    let auth = json_of(&message_row, "auth");
     (text_of(&message_row, "verdict").to_string(), text_of(&message_row, "reasons").to_string(), auth["dmarc"]["result"].clone())
 }
 
@@ -794,10 +795,7 @@ async fn the_dedupe_key_covers_the_header_block() {
         for round in 0..2 {
             let outcome = deliver(&fx, vec![ann()], raw.as_bytes()).await;
             let message_row = fx.h.system().get(MESSAGES, &one_id(&outcome)).expect("the read").expect("the row");
-            let auth = match message_row.get("auth") {
-                Some(Value::Json(value)) => value.clone(),
-                other => panic!("auth: {other:?}"),
-            };
+            let auth = json_of(&message_row, "auth");
             assert_eq!(auth["dkim"][0]["result"], json!(dkim), "{case}, round {round}: {auth}");
         }
     }

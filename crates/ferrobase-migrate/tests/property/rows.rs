@@ -153,6 +153,7 @@ pub fn stored_default(value: &ferrobase_data::Value) -> Sql {
         V::Real(r) => Sql::Real(*r),
         V::Text(t) => Sql::Text(t.clone()),
         V::Json(j) => Sql::Text(j.to_string()),
+        V::StoredJson(j) => Sql::Text(j.text().to_string()),
     }
 }
 

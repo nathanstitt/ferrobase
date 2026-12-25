@@ -278,9 +278,9 @@ impl ShardClient {
                 Err(error) => return Err(unreachable(&error)),
             };
             if status.is_success() {
-                return serde_json::from_slice(&body).map_err(|error| ShardRefusal::BadAnswer(error.to_string()));
+                return ferrobase_json::from_slice(&body).map_err(|error| ShardRefusal::BadAnswer(error.to_string()));
             }
-            match serde_json::from_slice::<ErrorAnswer>(&body) {
+            match ferrobase_json::from_slice::<ErrorAnswer>(&body) {
                 Ok(refused) => {
                     Err(ShardRefusal::Refused { status: status.as_u16(), code: refused.error.code, message: refused.error.message })
                 }

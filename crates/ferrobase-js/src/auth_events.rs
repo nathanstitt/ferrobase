@@ -107,7 +107,7 @@ fn whole(json: &serde_json::Map<String, Value>, field: &str, max: i64) -> Result
 
 /// Reads the request `text` of `auth.events` again, and trusts none of it.
 fn read(text: &str) -> Result<AuthEventsFilter, String> {
-    let Some(Value::Object(json)) = serde_json::from_str::<Value>(text).ok() else {
+    let Some(Value::Object(json)) = ferrobase_json::from_str::<Value>(text).ok() else {
         return Err(invalid("a request of ctx.auth.events is a JSON object"));
     };
     if let Some(name) = json.keys().find(|name| !NAMES.contains(&name.as_str())) {

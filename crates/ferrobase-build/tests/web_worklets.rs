@@ -162,6 +162,36 @@ export default function Page() {\n\
     assert!(!chunk.contains("__initData"), "{chunk}");
 }
 
+/// A package file with Flow types, no `@flow` comment and a worklet gets the Flow strip, then the worklets transform,
+/// as on native.
+#[tokio::test]
+async fn a_flow_package_with_a_worklet_gets_the_strip_then_the_worklets_pass() {
+    let root = ferrobase_testlog::private_tempdir();
+    let app_dir = root.path().join("app");
+    let route = "import { pkgWorklet } from 'flow-worklets'\n\nexport default function Page() { return <div>{pkgWorklet(1)}</div> }\n";
+    app(
+        &app_dir,
+        &[
+            ("app/index.tsx", route),
+            ("node_modules/flow-worklets/package.json", "{\"name\": \"flow-worklets\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            (
+                "node_modules/flow-worklets/index.js",
+                "export function pkgWorklet(x: number) {\n  'worklet';\n  return 'MARKER_PKG_WORKLET' + x;\n}\n",
+            ),
+            WORKLETS,
+            WORKLETS_INDEX,
+        ],
+    );
+    let out = root.path().join("out");
+    build_web(&app_dir, &out, &options(ReactCompiler::Off)).await.unwrap();
+    let chunk = chunk_with(&out, "MARKER_PKG_WORKLET");
+    assert!(!chunk.contains("x: number"), "{chunk}");
+    let found = worklets::check(&chunk);
+    assert_eq!(found.worklets, 1, "{chunk}");
+    assert!(found.problems.is_empty(), "{:?}\n{chunk}", found.problems);
+    assert!(!chunk.contains("__initData"), "{chunk}");
+}
+
 #[tokio::test]
 async fn an_app_without_the_worklets_package_gets_no_worklets_transform() {
     let root = ferrobase_testlog::private_tempdir();
@@ -188,8 +218,9 @@ async fn reanimated_without_the_worklets_package_fails_the_build() {
     assert!(reason.contains("react-native-worklets"), "{reason}");
 }
 
-/// A module that the gate takes and SWC cannot read (types in a `.js` file, which the web build reads as JavaScript)
-/// fails the build: the web build has no Flow strip, and the transform is never skipped.
+/// A module of app source that the gate takes and SWC cannot read (types in a `.js` file with no `@flow` comment, which
+/// the web build reads as JavaScript) fails the build: app source gets the Flow strip only with the comment, and the
+/// transform is never skipped.
 #[tokio::test]
 async fn a_module_that_the_transform_cannot_read_fails_the_build() {
     let work = ferrobase_testlog::private_tempdir();

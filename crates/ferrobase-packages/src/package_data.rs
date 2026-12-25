@@ -178,6 +178,12 @@ pub enum DataError {
     /// answer is 403.
     #[error("the token of this caller may not write")]
     Scope,
+    /// The changes of the write are over `writes.maxChangeBytes` (`write_too_large`). Nothing was written.
+    #[error("{message}")]
+    TooLarge {
+        /// The count and the cap.
+        message: String,
+    },
     /// An event of the audit log was refused ([`PackageData::audit_event`]): a bad kind, detail, collection or record
     /// (`audit_event`). Nothing was written.
     #[error("{message}")]
@@ -214,6 +220,7 @@ impl DataError {
             DataError::ReadOnly => "read_only",
             DataError::UnknownActor => "unknown_actor",
             DataError::AuditReadOnly => "audit_read_only",
+            DataError::TooLarge { .. } => "write_too_large",
             DataError::Scope => "insufficient_scope",
             DataError::Audit { code, .. } => code,
             DataError::AuditEvent { .. } => ferrobase_data::AUDIT_EVENT,
@@ -246,6 +253,7 @@ fn write_error(error: WriteError) -> DataError {
         "read_only" => DataError::ReadOnly,
         "unknown_actor" => DataError::UnknownActor,
         "audit_read_only" => DataError::AuditReadOnly,
+        "write_too_large" => DataError::TooLarge { message: error.to_string() },
         ferrobase_data::AUDIT_EVENT => DataError::AuditEvent { message: error.to_string() },
         _ => DataError::Storage(error.to_string()),
     }

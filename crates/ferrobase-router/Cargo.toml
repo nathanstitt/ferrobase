@@ -29,6 +29,8 @@ hyper = { workspace = true, features = ["server", "client", "http1"] }
 hyper-util.workspace = true
 http-body-util.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: each JSON text that the router reads parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 # `admin.rs`: the limit of a request runs on a `Timer`, so a test moves it with its own clock (Global Constraints).
 ferrobase-sync = { path = "../ferrobase-sync" }
 # `store.rs`: the one module that opens SQLite (`ferrobase_data::connection`, ruling 4), and the ULID of an org id.

@@ -58,7 +58,7 @@ fn encode(value: &XmlValue) -> String {
 }
 
 fn decode(text: &str) -> Option<XmlValue> {
-    let value: Value = serde_json::from_str(text).ok()?;
+    let value: Value = ferrobase_json::from_str(text).ok()?;
     let xml = value.get("xml")?.as_str()?.to_string();
     let lang = value.get("lang").and_then(Value::as_str).map(str::to_string);
     Some(XmlValue { xml, lang })
@@ -421,5 +421,15 @@ mod tests {
         assert_eq!(decode(&encode(&value)), Some(value));
         let plain = XmlValue { xml: String::new(), lang: None };
         assert_eq!(decode(&encode(&plain)), Some(plain));
+    }
+
+    // A PROPPATCH value that holds the text of a serde_json token is a string value in the stored JSON: it round-trips.
+    // A stored text with the token as a key does not parse a second time; it reads as no value.
+    #[test]
+    fn a_token_key_in_a_stored_value_is_refused() {
+        let value = XmlValue { xml: "<a xmlns=\"urn:x\">$serde_json::private::RawValue</a>".to_string(), lang: None };
+        assert_eq!(decode(&encode(&value)), Some(value));
+        assert_eq!(decode(r#"{"xml":"<a/>"}"#), Some(XmlValue { xml: "<a/>".to_string(), lang: None }), "the twin passes");
+        assert_eq!(decode(r#"{"$serde_json::private::RawValue":"{\"xml\":\"<a/>\"}"}"#), None);
     }
 }

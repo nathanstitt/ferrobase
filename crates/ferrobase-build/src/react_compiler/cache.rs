@@ -78,7 +78,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 28;
+pub(crate) const STEP_VERSION: u32 = 30;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -266,7 +266,7 @@ fn read_entry(bytes: &[u8], key: &str) -> Option<Entry> {
     if check != hex(&Sha256::digest(body.as_bytes())) {
         return None;
     }
-    let entry: Entry = serde_json::from_str(body).ok()?;
+    let entry: Entry = ferrobase_json::from_str(body).ok()?;
     (entry.format == CACHE_FORMAT && entry.key == key).then_some(entry)
 }
 

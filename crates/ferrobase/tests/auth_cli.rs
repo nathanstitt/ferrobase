@@ -177,6 +177,27 @@ fn app_password_cli_lists_and_revokes() {
     }
 }
 
+/// With no server, a write has the cap of the configuration (`writes.maxChangeBytes`), not the default: the disable of
+/// a user with a 1 MiB name is over a cap of 1 MiB.
+#[test]
+fn the_direct_path_takes_the_configured_change_cap() {
+    let data = ferrobase_testlog::private_tempdir();
+    create(data.path(), "alice@example.test", "member");
+    {
+        // Raw SQL: no CLI command makes a user of this size.
+        let conn =
+            ferrobase_data::connection::open_with_flags(data.path().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .expect("the database");
+        conn.execute("UPDATE users SET name = ?1", ["x".repeat(1024 * 1024)]).expect("the name");
+    }
+    let mut command = ferrobase(&["auth", "disable", "--user", "alice@example.test", "--json"]);
+    command.args(["--data", data.path().to_str().expect("a path"), "--public-url", PUBLIC_URL]);
+    let output = command.env("FERROBASE_WRITES_MAX_CHANGE_BYTES", "1048576").output().expect("the command");
+    assert_eq!(failed(&output), "write_too_large");
+    let disabled: bool = read_db(data.path()).query_row("SELECT disabled FROM users", [], |row| row.get(0)).expect("alice");
+    assert!(!disabled, "nothing of the write is stored");
+}
+
 /// Spec 26.1 and spec 28 `cli_without_server`: `create-user`, `disable` and `settings set` with no server. The rows
 /// have `_seq` and a tombstone as a system write gives; the events have the actor `cli`; a server that starts then
 /// serves the result. `delete-user` needs the server (plan offboard, F7): with none it is `offboard_unavailable`, and
