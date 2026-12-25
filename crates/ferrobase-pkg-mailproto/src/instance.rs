@@ -947,7 +947,7 @@ impl MailInstance {
         *self.stop.borrow()
     }
 
-    /// [`MailInstance::stopped`] for a test (feature `test-support`).
+    /// `MailInstance::stopped` for a test (feature `test-support`).
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn tasks_stopped(&self) -> bool {

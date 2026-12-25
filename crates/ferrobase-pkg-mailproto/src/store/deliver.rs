@@ -531,7 +531,7 @@ fn signed_duplicate_of(
     Ok(found.first().and_then(|row| text(row, "id")).map(str::to_string))
 }
 
-/// Blocking. The duplicate of each mailbox of `mailboxes` (the dedupe of the inbound path, [`signed_duplicate_of`]),
+/// Blocking. The duplicate of each mailbox of `mailboxes` (the dedupe of the inbound path, `signed_duplicate_of`),
 /// when each mailbox has one; `None` when a mailbox has none. The inbound path reads it before it stores the blob, so a
 /// retry whose copies are all duplicates writes no blob (M1 of the final review). [`store_copies`] reads the dedupe
 /// again in its transaction, so a copy stored between the two reads is still found.
