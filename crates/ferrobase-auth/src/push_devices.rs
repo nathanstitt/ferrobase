@@ -28,6 +28,25 @@ fn invalid_request(message: &str) -> AuthError {
     AuthError::new("invalid_request", 400, message.to_string())
 }
 
+/// One select of the devices to send to, with `$which` as the column that `?1` names. A device goes out only while its
+/// session or API token is live at `?3` (idle: last used after `?4`): a session past a limit gets no push before a
+/// refresh or the sweep ends it. The filter is in SQL, so that `?2` counts live rows only.
+macro_rules! targets_sql {
+    ($which:literal) => {
+        concat!(
+            "SELECT d.id, d.user, d.platform, d.environment, d.bundle, d.token FROM _push_devices AS d \
+             JOIN users AS u ON u.id = d.user WHERE ",
+            $which,
+            " IN (SELECT value FROM json_each(?1)) AND d.disabled_at IS NULL AND u.disabled = 0 \
+             AND (EXISTS (SELECT 1 FROM _sessions AS s WHERE s.id = d.session AND s.user = d.user AND s.ended_at IS NULL \
+             AND s.expires_at > ?3 AND s.last_used_at > ?4) \
+             OR EXISTS (SELECT 1 FROM _api_tokens AS t WHERE t.id = d.session AND t.user = d.user AND t.revoked_at IS NULL \
+             AND (t.expires_at IS NULL OR t.expires_at > ?3))) \
+             ORDER BY d.id LIMIT ?2"
+        )
+    };
+}
+
 /// The checks of ruling 5, in the order platform, environment, bundle, token. Each message names the field and holds
 /// no value of the request. Returns the token as it is stored (an iOS token in lower case).
 fn checked(device: &NewPushDevice, apns_topic: Option<&str>) -> AuthResult<String> {
@@ -83,6 +102,13 @@ struct Owner<'a> {
     session: &'a str,
 }
 
+/// The time of a write, and the last use that a session must be newer than ([`Auth::idle_cut`]).
+#[derive(Clone, Copy)]
+struct Times {
+    now: i64,
+    idle_cut: i64,
+}
+
 /// The one write of a registration. Returns the row, and whether a token moved from another user; `None`, with no write,
 /// when the session of `owner` is not a live one of the user. The check is in the write: an end of the session that ran
 /// since the bearer check is seen.
@@ -92,14 +118,15 @@ fn register_in(
     device: &NewPushDevice,
     token: &str,
     new_id: &str,
-    now: i64,
+    Times { now, idle_cut }: Times,
 ) -> Result<Option<(PushDeviceView, bool)>, WriteError> {
     let Owner { user, session } = *owner;
     let live: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL AND expires_at > ?3) \
+        "SELECT EXISTS (SELECT 1 FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL AND expires_at > ?3 \
+         AND last_used_at > ?4) \
          OR EXISTS (SELECT 1 FROM _api_tokens WHERE id = ?1 AND user = ?2 AND revoked_at IS NULL \
          AND (expires_at IS NULL OR expires_at > ?3))",
-        params![session, user, now],
+        params![session, user, now, idle_cut],
         |row| row.get(0),
     )?;
     if !live {
@@ -255,11 +282,14 @@ impl Auth {
         apns_topic: Option<&str>,
     ) -> AuthResult<PushDeviceView> {
         let token = Zeroizing::new(checked(&device, apns_topic)?);
+        // The liveness check reads `last_used_at`: the uses that are still in memory go to the rows first.
+        self.flush_last_used()?;
         let now = self.timer.now_ms();
+        let times = Times { now, idle_cut: self.idle_cut(now) };
         let (user, session, new_id) = (user.to_string(), session.to_string(), random::ulid(now)?);
         let made = self
             .db
-            .system_write(Vec::new(), move |tx| register_in(tx, &Owner { user: &user, session: &session }, &device, &token, &new_id, now))
+            .system_write(Vec::new(), move |tx| register_in(tx, &Owner { user: &user, session: &session }, &device, &token, &new_id, times))
             .map_err(storage)?
             .1;
         let Some((view, moved)) = made else { return Err(refusal(&AuthRefusal::SessionEnded)) };
@@ -308,7 +338,8 @@ impl Auth {
         Ok(removed > 0)
     }
 
-    /// Deletes the devices that `targets` names; how many rows went.
+    /// Deletes the devices that `targets` names; how many rows went. `_push_devices` is a private table: no collection
+    /// rules apply to it, and server code, the only caller, has full authority.
     ///
     /// # Errors
     ///
@@ -323,7 +354,8 @@ impl Auth {
         Ok(u64::try_from(removed).unwrap_or(u64::MAX))
     }
 
-    /// The live devices that `targets` names, of users that are not disabled, by `id`; at most `limit` rows.
+    /// The devices that `targets` names, of users that are not disabled and of sessions and API tokens that are live now,
+    /// by `id`; at most `limit` rows.
     ///
     /// # Errors
     ///
@@ -335,17 +367,15 @@ impl Auth {
         };
         let ids = serde_json::to_string(ids).map_err(|_| AuthError::storage("the ids of the push targets cannot be written"))?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let sql = if by_user {
-            "SELECT d.id, d.user, d.platform, d.environment, d.bundle, d.token FROM _push_devices AS d JOIN users AS u ON u.id = d.user \
-             WHERE d.user IN (SELECT value FROM json_each(?1)) AND d.disabled_at IS NULL AND u.disabled = 0 ORDER BY d.id LIMIT ?2"
-        } else {
-            "SELECT d.id, d.user, d.platform, d.environment, d.bundle, d.token FROM _push_devices AS d JOIN users AS u ON u.id = d.user \
-             WHERE d.id IN (SELECT value FROM json_each(?1)) AND d.disabled_at IS NULL AND u.disabled = 0 ORDER BY d.id LIMIT ?2"
-        };
+        let sql = if by_user { targets_sql!("d.user") } else { targets_sql!("d.id") };
+        // As the register: the uses in memory go to the rows, or a session in use could lose its pushes.
+        self.flush_last_used()?;
+        let now = self.timer.now_ms();
+        let idle_cut = self.idle_cut(now);
         self.db
             .auth_read(move |conn| {
                 conn.prepare(sql)?
-                    .query_map(params![ids, limit], |row| {
+                    .query_map(params![ids, limit, now, idle_cut], |row| {
                         Ok(PushDeviceRow {
                             id: row.get(0)?,
                             user: row.get(1)?,

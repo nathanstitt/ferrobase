@@ -590,6 +590,24 @@ pub(crate) async fn caller_with_id(
     }
 }
 
+/// [`caller_with`] for a route that binds a row to the credential of the caller: also the id of its session, or of its
+/// API token, from the one check of the bearer.
+pub(crate) async fn bound_caller(
+    caller: &dyn RouteCaller,
+    token: &str,
+    needed: ScopeNeed,
+) -> Result<(RouteIdentity, String), Box<Response>> {
+    let identity = caller.identity(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
+    let bound = match &identity.binding {
+        Binding::Session(id) | Binding::ApiToken(id) => id.clone(),
+    };
+    let identity = route_identity(identity, None);
+    match RouteScopes::lacking(identity.scopes, needed) {
+        None => Ok((identity, bound)),
+        Some(scope) => Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}")))),
+    }
+}
+
 /// The caller of a v1 data API request (ruling 30): the bearer of `headers` (the one parse of [`bearer`]), its full
 /// identity from `caller`, and the scopes of `needed`. The entry point states its need; the HTTP method never sets it.
 /// A session has each scope.

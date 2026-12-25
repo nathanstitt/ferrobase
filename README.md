@@ -4999,10 +4999,10 @@ curl -X DELETE https://app.example/api/push/devices/$ID -H "Authorization: Beare
   - the end of a session from another device (`DELETE /api/auth/sessions/{id}`)
   - a password change by the user (each other session ends; the session that made the change keeps its devices)
   - a reuse of an old refresh token
-  - the idle limit or the absolute limit, at the next refresh or at the sweep (each hour); until then a session past its limit keeps its devices
+  - the idle limit or the absolute limit, at the next refresh or at the sweep (each hour). `push.send` skips the devices of a session past its limit at once, and such a session cannot register a device
   - a disable of the user (an enable does not bring the devices back)
   - a secrets reset
-- An API token ends, and its devices go, when it is revoked, at the sweep after its expiry, and at a disable of the user.
+- An API token ends, and its devices go, when it is revoked, at the sweep after its expiry, and at a disable of the user. `push.send` skips the devices of an expired token at once.
 - A sign-out everywhere (`signOutAll`), the sign-out of a user by a manager, a password reset, an operator password set, an MFA reset, a forced provider change that ends a user's only sign-in method and a delete of the user remove all the devices of the user, those of API tokens too. The user registers its own phones again after the next sign-in.
 - Server code removes devices with `push.removeDevices` (see "Push in server code").
 - Other errors: 400 `invalid_request` (a bad body), 401 `invalid_token`, 403 `insufficient_scope`.
@@ -5012,8 +5012,7 @@ The client has the helper `auth.push` (`@ferrobase/client/auth`):
 ```ts
 const device = await auth.push.registerDevice({ platform: 'ios', token, bundle: 'com.example.app', environment: 'production' })
 const devices = await auth.push.devices()
-await auth.push.removeDevice(device.id) // before signOut
-await auth.signOut()
+await auth.push.removeDevice(device.id) // to stop the pushes and stay signed in
 ```
 
 A sign-out removes the devices of its session, so `removeDevice` before `signOut` is not necessary. The app registers the token again after each sign-in.

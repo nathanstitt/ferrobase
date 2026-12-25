@@ -29,7 +29,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::files_http::{finish_unread, insecure_bearer, route_fault};
-use crate::routes_http::{RouteCaller, bearer, before, busy, caller_with, closing, error_answer, refuse, refused, request_client};
+use crate::routes_http::{RouteCaller, bearer, before, bound_caller, busy, closing, error_answer, refuse, refused, request_client};
 
 /// The most bytes of the body of a registration.
 pub const DEVICE_BODY_BYTES: usize = 4096;
@@ -82,16 +82,8 @@ pub fn router(routes: Arc<PushRoutes>) -> Router {
 struct Admitted {
     identity: RouteIdentity,
     auth: Arc<Auth>,
-    /// The bearer of the request: [`session_of`] reads the id of an API token from it.
-    token: String,
-}
-
-/// The id that a device of this caller is bound to: the session, or the API token.
-async fn session_of(identity: &RouteIdentity, auth: &Arc<Auth>, token: &str) -> Result<String, AuthError> {
-    if let Some(session) = &identity.session {
-        return Ok(session.clone());
-    }
-    Ok(auth.bearer(Some(token)).await?.session)
+    /// The id that a device of this caller is bound to: the session, or the API token.
+    session: String,
 }
 
 /// The checks of each route, in the order of the module comment. `needed` is the scopes that an API token needs (fix H
@@ -113,7 +105,7 @@ async fn admit(
         return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
     }
     let Some(token) = bearer(headers)? else { return Err(Box::new(refuse(401, "invalid_token", sign_in))) };
-    let identity = caller_with(routes.caller.as_ref(), &token, needed).await?;
+    let (identity, session) = bound_caller(routes.caller.as_ref(), &token, needed).await?;
     // The phone of the actor of an impersonation session must never take the pushes of the target (ruling 6).
     if needed.writes() && identity.mark.is_some() {
         return Err(Box::new(refuse(403, "not_allowed", "an impersonation session cannot change push devices")));
@@ -125,7 +117,7 @@ async fn admit(
         return Err(Box::new(refuse(403, "not_allowed", "a package session cannot use push devices")));
     }
     let Some(auth) = (routes.auth)() else { return Err(Box::new(busy())) };
-    Ok(Admitted { identity, auth, token })
+    Ok(Admitted { identity, auth, session })
 }
 
 /// The answer for an error of auth: its status and code (a message that holds no value of the request).
@@ -194,12 +186,8 @@ async fn register_answer(routes: &PushRoutes, parts: &axum::http::request::Parts
     let Ok(device) = serde_json::from_slice::<NewPushDevice>(&bytes) else {
         return refuse(400, "invalid_request", "the body must be {platform, token, bundle, environment}");
     };
-    let Admitted { identity, auth, token } = admitted;
+    let Admitted { identity, auth, session } = admitted;
     let user = identity.user.id.to_string();
-    let session = match session_of(&identity, &auth, &token).await {
-        Ok(session) => session,
-        Err(error) => return auth_error(routes, &error),
-    };
     let topic = routes.apns_topic.clone();
     let made = ferrobase_log::spawn_blocking(move || auth.push_device_register(&user, &session, device, topic.as_deref())).await;
     match made {
