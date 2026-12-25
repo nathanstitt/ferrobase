@@ -1518,13 +1518,19 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
     if !outside.job.as_ref().is_some_and(JobRun::has_diverged) {
         return text;
     }
-    match ferrobase_json::from_str::<Map<String, Value>>(&text) {
-        Ok(mut answer) => {
-            answer.insert("diverged".to_string(), Value::Bool(true));
-            Value::Object(answer).to_string()
-        }
-        Err(_) => text,
-    }
+    with_diverged(text)
+}
+
+/// The answer `text` of a run that diverged, with `diverged: true`. An answer that ferrobase_json refuses (a stored row
+/// with a token key of serde_json) fails closed as `server_error` and keeps the flag (R44 of g118): without it, the JS
+/// half would give the rest of the run the ids of the first run.
+fn with_diverged(text: String) -> String {
+    let mut answer = match ferrobase_json::from_str::<Map<String, Value>>(&text) {
+        Ok(answer) => answer,
+        Err(cause) => error_map(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))),
+    };
+    answer.insert("diverged".to_string(), Value::Bool(true));
+    Value::Object(answer).to_string()
 }
 
 /// The answer to the request `{"op":"test.memory"}` of the tests (feature `test-support`): the memory limit of the
@@ -2297,7 +2303,12 @@ pub(crate) fn error_text(refusal: &DbError) -> String {
 }
 
 fn error_value(refusal: &DbError) -> Value {
-    json!({ "error": { "code": refusal.code, "message": refusal.message, "field": refusal.field, "reason": refusal.reason } })
+    Value::Object(error_map(refusal))
+}
+
+fn error_map(refusal: &DbError) -> Map<String, Value> {
+    let error = json!({ "code": refusal.code, "message": refusal.message, "field": refusal.field, "reason": refusal.reason });
+    Map::from_iter([("error".to_string(), error)])
 }
 
 /// The attached database of `pool`, or the refusal of a call of a pool with none.
@@ -2352,5 +2363,20 @@ mod tests {
         let get = json!({ "view": "ctx", "op": "get", "name": "db.get", "as": null, "collection": "notes/notes", "id": "a" }).to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
         assert!(hook_request(&guard, &get, None, (&package, &access, &grants)).is_ok());
+    }
+
+    /// R44 of g118: the answer of a run that diverged keeps `diverged: true`. An answer whose text the guard refuses (a
+    /// stored row with a token key of serde_json) fails closed as `server_error`, with the flag; the twin keeps its fields.
+    #[test]
+    fn a_diverged_answer_keeps_its_flag() {
+        let plain = serde_json::from_str::<Value>(&with_diverged(json!({ "record": { "a": 1 } }).to_string())).unwrap();
+        assert_eq!(plain, json!({ "record": { "a": 1 }, "diverged": true }));
+        for marker in ["$serde_json::private::RawValue", "$serde_json::private::Number"] {
+            let stored = json!({ "record": { "data": { marker: "{\"a\": 1}" } } }).to_string();
+            let answer = serde_json::from_str::<Value>(&with_diverged(stored)).unwrap();
+            assert_eq!(answer["diverged"], true, "{marker}: {answer}");
+            assert_eq!(answer["error"]["code"], "server_error", "{marker}: {answer}");
+            assert!(answer.get("record").is_none(), "{marker}: {answer}");
+        }
     }
 }
