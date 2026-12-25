@@ -557,6 +557,7 @@ fn is_space_byte(byte: u8) -> bool {
 
 /// The class of a byte at the start of a token: the `CC_` classes of SQLite's tokenizer (`sqlite3GetToken`).
 #[derive(Debug, Clone, Copy)]
+// The names are those of SQLite's `CC_*` without the case and the `_`: a test compares them with the source.
 enum Class {
     X,
     Kywd0,
@@ -671,7 +672,20 @@ mod tests {
             .unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let metadata: serde_json::Value = serde_json::from_slice(&made.stdout).unwrap();
-        let package = metadata["packages"].as_array().unwrap().iter().find(|package| package["name"] == "libsqlite3-sys").unwrap();
+        let packages = metadata["packages"].as_array().unwrap();
+        let nodes = metadata["resolve"]["nodes"].as_array().unwrap();
+        // The package named `name` among the dependencies that the resolve gives `of`: a lock file can hold two versions.
+        let dependency = |of: &serde_json::Value, name: &str| {
+            let node = nodes.iter().find(|node| node["id"] == of["id"]).unwrap();
+            node["deps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|dep| packages.iter().find(|package| package["id"] == dep["pkg"] && package["name"] == name))
+                .unwrap()
+        };
+        let this = packages.iter().find(|package| package["name"] == env!("CARGO_PKG_NAME")).unwrap();
+        let package = dependency(dependency(this, "rusqlite"), "libsqlite3-sys");
         let manifest = std::path::Path::new(package["manifest_path"].as_str().unwrap());
         std::fs::read_to_string(manifest.with_file_name("sqlite3").join("sqlite3.c")).unwrap()
     }
@@ -698,6 +712,19 @@ mod tests {
         let source = bundled_source();
         let (_, classes) = source.split_once("static const unsigned char aiClass[] = {").unwrap();
         assert_eq!(numbers(classes, "#ifdef SQLITE_ASCII", "#endif"), SQLITE_CLASS.to_vec(), "aiClass");
+        // The meaning of each number: `#define CC_NAME number`.
+        let mut defined: Vec<(usize, String)> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("#define CC_"))
+            .map(|line| {
+                let mut words = line.split_whitespace();
+                let name = words.next().unwrap().replace('_', "");
+                (words.next().unwrap().parse().unwrap(), name)
+            })
+            .collect();
+        defined.sort();
+        let ours: Vec<(usize, String)> = Class::BY_NUMBER.iter().map(|class| format!("{class:?}").to_uppercase()).enumerate().collect();
+        assert_eq!(defined, ours, "CC_*");
         // `IdChar` is `sqlite3CtypeMap & 0x46`, `sqlite3Isspace` is `& 0x01`.
         let ctype = numbers(&source, "sqlite3CtypeMap[256] = {", "};");
         assert_eq!(ctype.len(), 256);

@@ -1630,9 +1630,21 @@ pub(crate) fn insert_changes<'a>(spec: &Collection, sent: &'a BTreeSet<String>, 
         .collect()
 }
 
+/// The fields that a `row_too_large` may name: what the write sent, and for a user what that user may read in `row`.
+/// Server code gets only what it sent: its refusal can reach a client.
+fn may_name<'a>(spec: &'a Collection, authority: &'a Authority, sent: &'a BTreeSet<String>, row: &'a Row) -> impl Fn(&str) -> bool + 'a {
+    move |field| sent.contains(field) || authority.user().is_some_and(|user| spec.visible_fields(row, user).contains(field))
+}
+
 /// Each key must be a field with a value that fits it. With `complete`, every field must be present.
-/// The values must be normalized first.
-fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bool) -> Result<(), WriteError> {
+/// The values must be normalized first. `may_name` is that of `check_row_size`.
+fn check_types(
+    name: &CollectionName,
+    spec: &Collection,
+    row: &Row,
+    complete: bool,
+    may_name: &dyn Fn(&str) -> bool,
+) -> Result<(), WriteError> {
     let invalid =
         |field: &str, message: String| WriteError::InvalidRow { collection: name.clone(), message, field: Some(field.to_string()) };
     for (field, value) in row {
@@ -1646,16 +1658,17 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
     if complete && let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
         return Err(invalid(field, format!("field \"{field}\" is missing")));
     }
-    check_row_size(name, row)
+    check_row_size(name, row, may_name)
 }
 
 /// The bytes that SQLite's record of a row needs beside the fields: `_version`, `_seq` and the sizes of the record.
 const ROW_OVERHEAD_BYTES: usize = 128;
 
-/// Refuses a row above [`MAX_STORED_VALUE_BYTES`] before SQLite does, and names its largest field. It counts not less
+/// Refuses a row above [`MAX_STORED_VALUE_BYTES`] before SQLite does, and names its largest field of those that
+/// `may_name` allows (a field that the writer cannot read must not be told to be large). It counts not less
 /// than SQLite's record: each value at its text or 8 bytes, and 9 bytes of header for each field. It runs on the values
 /// of a write before a rule or a statement binds them, and on the whole row.
-fn check_row_size(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
+fn check_row_size(name: &CollectionName, row: &Row, may_name: &dyn Fn(&str) -> bool) -> Result<(), WriteError> {
     let value_bytes = |value: &Value| match value {
         Value::Null => 0,
         Value::Text(_) | Value::Json(_) => text_bytes(value),
@@ -1665,7 +1678,8 @@ fn check_row_size(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
     if bytes <= MAX_STORED_VALUE_BYTES {
         return Ok(());
     }
-    let largest = row.iter().max_by_key(|(_, value)| value_bytes(value)).map(|(field, _)| field.clone());
+    let named = row.iter().filter(|(field, _)| may_name(field));
+    let largest = named.max_by_key(|(_, value)| value_bytes(value)).map(|(field, _)| field.clone());
     Err(WriteError::RowTooLarge { collection: name.clone(), field: largest })
 }
 
@@ -2441,14 +2455,15 @@ pub(crate) fn apply(
     match op {
         Op::Insert { collection, row } => {
             let spec = unknown(w.schema, &collection)?;
-            check_row_size(&collection, &row)?;
+            // Every field of `row` here is one that the write sent.
+            check_row_size(&collection, &row, &|_| true)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
                 run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
             }
             let (sent, row) = prepare_insert(spec, row);
             // The rules see the new row after defaults and normalization, before the hook and before it is stored.
             authorize_insert(w.conn, w.schema, &collection, spec, authority, &sent, &row)?;
-            check_types(&collection, spec, &row, true)?;
+            check_types(&collection, spec, &row, true, &may_name(spec, authority, &sent, &row))?;
             check_new_id(&collection, &row)?;
             let id = id_text(&row);
             let mut row = match session.as_deref_mut() {
@@ -2458,7 +2473,7 @@ pub(crate) fn apply(
                 None => row,
             };
             normalize(spec, &mut row);
-            check_types(&collection, spec, &row, true)?;
+            check_types(&collection, spec, &row, true, &may_name(spec, authority, &sent, &row))?;
             // The create rule ran on the row with this id.
             if id_text(&row) != id {
                 return Err(changed_id(collection));
@@ -2476,7 +2491,8 @@ pub(crate) fn apply(
         }
         Op::Update { collection, id, set } => {
             let spec = unknown(w.schema, &collection)?;
-            check_row_size(&collection, &set)?;
+            check_row_size(&collection, &set, &|_| true)?;
+            let sent: BTreeSet<String> = set.keys().cloned().collect();
             // A row that the user cannot read is no row, for the guards and for the answer (`visible_to`).
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
@@ -2488,7 +2504,7 @@ pub(crate) fn apply(
             // The rules run before the hook, on the stored row and on the merged row; the table still holds
             // the old version of this row. Then the type check of `set`.
             authorize_update(w.conn, w.schema, &collection, spec, authority, &id, &old, &set, &new)?;
-            check_types(&collection, spec, &set, false)?;
+            check_types(&collection, spec, &set, false, &may_name(spec, authority, &sent, &old))?;
             let mut new = match session.as_deref_mut() {
                 Some(session) => {
                     run_before_hooks(w, session, (place, hook_authority), &mut time, &collection, Operation::Update, new, Some(&old))?
@@ -2496,7 +2512,8 @@ pub(crate) fn apply(
                 None => new,
             };
             normalize(spec, &mut new);
-            check_types(&collection, spec, &new, true)?;
+            // What the writer may read is what the stored row shows it, not the row that is refused.
+            check_types(&collection, spec, &new, true, &may_name(spec, authority, &sent, &old))?;
             if id_text(&new) != id {
                 return Err(changed_id(collection));
             }

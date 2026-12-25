@@ -579,6 +579,10 @@ pub(crate) fn restore(snapshot: &Path, data: &Path) -> anyhow::Result<()> {
 }
 
 /// Builds the copy of the snapshot in the empty directory `staging`.
+///
+/// The sizes of the rows are not checked: the key of a snapshot holds the hash of the running executable, so this build
+/// wrote each row, through a connection with the store limit of one row (`MAX_STORED_VALUE_BYTES`). A person who edits
+/// the cache can edit the database of the app too.
 fn build_restore(snapshot: &Path, staging: &Path) -> anyhow::Result<()> {
     // The directory is private before the database file is made, so that the WAL files take the mode of the file.
     let db_dir = staging.join("db");

@@ -16,7 +16,8 @@ const SCHEMA: &str = r#"{
             "fields": {
                 "title": { "type": "text", "required": false },
                 "body": { "type": "text", "required": false },
-                "meta": { "type": "json", "required": false }
+                "meta": { "type": "json", "required": false },
+                "secret": { "type": "text", "required": false, "read": { "_user": { "role": { "_eq": "admin" } } } }
             },
             "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
@@ -101,6 +102,20 @@ fn the_store_limit_bounds_the_whole_row_too() {
     db.write(&user(), vec![insert("n4", &[("body", long(half + 1))])]).unwrap();
     let merged = db.write(&user(), vec![update("n4", &[("title", long(half))])]);
     assert_eq!(refused_as(merged, "row_too_large").as_deref(), Some("body"));
+}
+
+/// A field that a read rule hides can be what makes the row too large. The refusal does not name it, also not for
+/// server code, whose refusal can reach a client: it names a field of the write.
+#[test]
+fn row_too_large_never_names_a_hidden_field_that_the_write_did_not_send() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    db.write(&user(), vec![insert("n1", &[("secret", long(MAX_STORED_VALUE_BYTES - 1024))])]).unwrap();
+    let grow = || vec![update("n1", &[("title", long(2048))])];
+    assert_eq!(refused_as(db.write(&user(), grow()), "row_too_large").as_deref(), Some("title"));
+    let origin = Origin::new("server".into(), None);
+    let full = db.write_job_unless_gone(&Authority::Full, origin, &job(0), grow(), None, WriteClaim::new());
+    assert_eq!(refused_as(full, "row_too_large").as_deref(), Some("title"));
 }
 
 /// Raw SQL of server code is a write path too. SQLite refuses the row, so no field is named.
