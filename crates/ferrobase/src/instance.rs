@@ -322,6 +322,7 @@ impl Instance {
             seed,
             auth,
             files,
+            thumbs,
             mailer,
             push,
             convert,
@@ -502,6 +503,7 @@ impl Instance {
                 files_clock.clone(),
             )
             .with_redirect(redirect)
+            .with_thumbs(thumbs)
             .with_plain_http(plain_http.clone()),
         );
         let file_routes = files_http::router(file_service.clone());

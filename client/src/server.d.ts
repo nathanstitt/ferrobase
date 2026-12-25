@@ -1323,8 +1323,14 @@ declare module 'ferrobase:server' {
          * `limit_exceeded`.
          */
         put(body: BodyInit, options?: { readonly name?: string; readonly type?: string }): Promise<StoredFile>
-        /** The row and the bytes of a file; `not_found` for no file. Read `body` to its end or cancel it. */
-        get(id: string): Promise<{ file: StoredFile; body: ReadableStream<Uint8Array> }>
+        /**
+         * The row and the bytes of a file; `not_found` for no file. Read `body` to its end or cancel it.
+         *
+         * With `thumb` (`'200x200'`), `body` is the thumbnail of that size, and `file.type` (`image/webp`) and `file.size`
+         * are those of the thumbnail. The sizes and errors are those of the thumbnail route, with no access check:
+         * `not_found`, `thumb_unsupported`, `server_busy`, `read_only`, `server_error`.
+         */
+        get(id: string, options?: { readonly thumb?: string }): Promise<{ file: StoredFile; body: ReadableStream<Uint8Array> }>
         /**
          * A URL of the file, which works with no bearer: a signed URL for `minutes` (1 to 10,080, which is 7 days; the default
          * is `files.urlMinutes`, which the server holds to 1 to 10,080 at its start), or, for a file that a `public` field holds, the URL with no end. `not_found` for no file.

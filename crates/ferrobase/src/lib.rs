@@ -94,6 +94,7 @@ pub mod test_hooks;
 #[cfg(feature = "test-support")]
 pub mod test_log;
 pub mod test_server;
+mod thumbs_bridge;
 pub mod thumbs_http;
 pub mod tls_http;
 pub mod tls_service;
@@ -1327,6 +1328,8 @@ struct Started {
     push: Arc<push_service::PushService>,
     /// The convert service: the one of the process, kept for the stop.
     convert: Arc<ferrobase_convert::service::Convert>,
+    /// The thumbnail work of the instance, which the file routes use.
+    thumbs: Arc<thumbs_http::ThumbWork>,
     /// The org gate of the backend (ruling 24 of plan mail-2), which the Rust packages of the start hold; the test
     /// routes of `test-support` hold it too.
     convert_background: ferrobase_convert::service::BackgroundGate,
@@ -1517,6 +1520,8 @@ async fn start(
         Some(convert) => convert,
         None => Arc::new(convert_settings::service_of(settings.convert)?),
     };
+    // The one thumbnail work of this instance: the thumbnail route and server code share its limits.
+    let thumbs = Arc::new(thumbs_http::ThumbWork::new());
     check_data_dir(data, settings.allow_acl)?;
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
@@ -1829,6 +1834,8 @@ async fn start(
         // `serve` holds the one convert service of the process itself (`convert`).
         convert: _,
         convert_background,
+        // `serve` holds the one thumbnail work of the instance itself (`thumbs`).
+        thumbs: _,
         rust: _,
         js_listeners: _,
         rust_functions,
@@ -1847,6 +1854,7 @@ async fn start(
             mail: &settings.mail,
             push: push_settings,
             convert: &convert,
+            thumbs: &thumbs,
             keep_mail: test_server::mail_kept(&settings),
         },
         pre_migration.as_ref(),
@@ -2103,6 +2111,7 @@ async fn start(
             mail: mailer.clone(),
             push: push.clone(),
             convert: convert.clone(),
+            thumbs: thumbs.clone(),
             jobs: jobs.clone(),
             timer: live.current().pool.hook_timer(),
         };
@@ -2136,6 +2145,7 @@ async fn start(
                 mail: Arc::downgrade(&mailer),
                 push: Arc::downgrade(&push),
                 convert: Arc::downgrade(&convert),
+                thumbs: thumbs.clone(),
                 jobs: Arc::downgrade(&jobs),
                 cron: cron.as_ref().map(Arc::downgrade),
                 rust: Arc::downgrade(&rust_running),
@@ -2237,6 +2247,7 @@ async fn start(
         seed,
         auth,
         files,
+        thumbs,
         mailer,
         push,
         convert,

@@ -58,8 +58,8 @@ use super::site::DevSite;
 use super::symbolicate::NativeMaps;
 use super::watcher::{WatchControl, WatchRoots, companion_roots};
 use crate::backend::{
-    AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_control,
-    start_backend_with,
+    AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, SharedWork, StartFailure, Stop, StopError, schema_pending,
+    start_backend_control, start_backend_with,
 };
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
@@ -814,6 +814,8 @@ struct Shared {
     /// The files service of the backend that runs, for the file routes; `None` while no backend runs (no file is found).
     /// It changes with the pool, at the same places.
     files: Arc<RwLock<Option<Arc<Files>>>>,
+    /// The one thumbnail work of the session: the file routes of each listener and each backend share it.
+    thumbs: Arc<crate::thumbs_http::ThumbWork>,
     /// What the v1 data API of the backend that runs works on; `None` while no backend runs (the answer is 503). It
     /// changes with the pool, at the same places.
     data: Arc<RwLock<Option<crate::data_http::ApiBackend>>>,
@@ -1043,8 +1045,8 @@ pub struct DevSession {
     last_version: String,
     /// The settings of each start of a backend, and the inputs of its auth service (part 1c).
     settings: Settings,
-    /// The one convert service of the session: each backend start shares it.
-    convert: Arc<ferrobase_convert::service::Convert>,
+    /// The one convert service and thumbnail work of the session: each backend start shares them.
+    work: SharedWork,
     auth: Arc<AuthInputs>,
     /// The layers of the start (the flags, the env, the file): each backend start resolves the settings of the packages
     /// from them again, so a package or a setting key that the session adds gets its value and its checks.
@@ -1385,14 +1387,14 @@ fn spawn_start(
     data: &Path,
     auth: &Arc<AuthInputs>,
     settings: &Settings,
-    convert: &Arc<ferrobase_convert::service::Convert>,
+    work: &SharedWork,
     threads: &BackendThreads,
     lock: &Arc<DataDirLock>,
     counts: &Arc<ferrobase_js::EngineCounts>,
 ) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
     #[cfg(feature = "test-support")]
     let hook = threads.next_start();
-    let (data, auth, settings, convert, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), convert.clone(), counts.clone());
+    let (data, auth, settings, work, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), work.clone(), counts.clone());
     let starting = threads.starting.clone();
     let started = ferrobase_log::spawn_blocking(move || {
         #[cfg(feature = "test-support")]
@@ -1400,7 +1402,7 @@ fn spawn_start(
             Ok(()) => None,
             Err(hook) => hook.run()?,
         };
-        start_backend_with(&inputs, &data, &auth, &settings, &counts, &convert, |database| {
+        start_backend_with(&inputs, &data, &auth, &settings, &counts, &work, |database| {
             let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
             starting.retain(|known| known.strong_count() > 0);
             starting.push(Arc::downgrade(database));
@@ -1665,7 +1667,8 @@ impl DevSession {
         // One convert service for the whole session: a reload of the backend keeps its places. `dev` reads no `convert.*`
         // key (`dev_registry` ignores them), so it has the settings of `Settings`, the defaults.
         let convert = Arc::new(crate::convert_settings::service_of(settings.convert)?);
-        let mut backend = spawn_start(inputs.clone(), &data, &auth, &settings, &convert, &threads, &lock, &counts)
+        let work = SharedWork { convert, thumbs: Arc::new(crate::thumbs_http::ThumbWork::new()) };
+        let mut backend = spawn_start(inputs.clone(), &data, &auth, &settings, &work, &threads, &lock, &counts)
             .await
             .map_err(StartFailure::into_error)?;
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
@@ -1761,6 +1764,7 @@ impl DevSession {
             hub: Arc::new(HubSlot::new(HubState::Running(backend.hub.clone()), stop_limit.clone())),
             pool,
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
+            thumbs: work.thumbs.clone(),
             data: Arc::new(RwLock::new(Some(api_backend_of(&backend)))),
             rust,
             help_values: Arc::new(RwLock::new(help_values)),
@@ -1805,7 +1809,7 @@ impl DevSession {
             roots_pending: false,
             inputs,
             settings,
-            convert,
+            work,
             auth,
             package_layers,
             listeners: kept_listeners,
@@ -2017,6 +2021,7 @@ impl DevSession {
                 &self.settings.files,
                 Arc::new(ferrobase_data::SystemClock),
             )
+            .with_thumbs(shared.thumbs.clone())
             .with_plain_http(shared.plain_http.clone()),
         );
         let file_routes = files_http::router(file_service.clone());
@@ -3041,7 +3046,7 @@ impl DevSession {
     /// the text of the panic.
     fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
         // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
-        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.convert, &self.threads, &self.lock, &self.counts)
+        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.work, &self.threads, &self.lock, &self.counts)
     }
 
     /// Puts `backend` (started with `inputs`) into the slot of the router, with its `/api/` routes and its control socket

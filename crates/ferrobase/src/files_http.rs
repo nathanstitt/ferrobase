@@ -177,6 +177,20 @@ impl FileService {
         &self.thumbs
     }
 
+    /// The service with the thumbnail work that the server code of the app shares (default: a work of its own).
+    #[must_use]
+    pub(crate) fn with_thumbs(mut self, thumbs: Arc<ThumbWork>) -> FileService {
+        self.thumbs = thumbs;
+        self
+    }
+
+    /// (feature `test-support`) The thumbnail service that server code gets, on the work and the clock of this service.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn app_thumbs(&self) -> Arc<dyn ferrobase_js::AppThumbs> {
+        Arc::new(crate::thumbs_bridge::AppThumbService { work: self.thumbs.clone(), clock: self.clock.clone() })
+    }
+
     /// The service that answers a download of a store with presigned URLs with a 302 (ruling 12). Default: no.
     #[must_use]
     pub fn with_redirect(mut self, redirect: bool) -> FileService {

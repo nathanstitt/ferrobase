@@ -22,6 +22,7 @@ use crate::auth_events::AppAuthEvents;
 use crate::channels::AppChannels;
 use crate::convert::AppConvert;
 use crate::egress::{Egress, EgressSettings};
+use crate::files::AppThumbs;
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
 use crate::package_config::{PackageConfig, PackageSecrets};
@@ -774,6 +775,8 @@ pub struct Pool {
     token_key: Mutex<Option<Arc<dyn TokenKey>>>,
     /// The files service of `files` (`attach_files`).
     files: Mutex<Option<Arc<Files>>>,
+    /// The thumbnail service of `files.get` (`attach_thumbs`).
+    thumbs: Mutex<Option<Arc<dyn AppThumbs>>>,
     /// The mail service of `mail` (`attach_mail`).
     mail: Mutex<Option<Arc<dyn AppMail>>>,
     /// The channel service of `channels.publish` (`attach_channels`).
@@ -895,6 +898,7 @@ impl Pool {
             database: Mutex::new(None),
             token_key: Mutex::new(None),
             files: Mutex::new(None),
+            thumbs: Mutex::new(None),
             mail: Mutex::new(None),
             channels: Mutex::new(None),
             push: Mutex::new(None),
@@ -1503,6 +1507,17 @@ impl Pool {
     /// `unavailable_here`.
     pub fn attach_files(&self, files: Arc<Files>) {
         *self.files.lock().unwrap_or_else(PoisonError::into_inner) = Some(files);
+    }
+
+    /// Gives the pool the thumbnail service of `files.get` with `thumb`. With none attached, such a call throws
+    /// `unavailable_here`.
+    pub fn attach_thumbs(&self, thumbs: Arc<dyn AppThumbs>) {
+        *self.thumbs.lock().unwrap_or_else(PoisonError::into_inner) = Some(thumbs);
+    }
+
+    /// The attached thumbnail service.
+    pub(crate) fn thumbs(&self) -> Option<Arc<dyn AppThumbs>> {
+        self.thumbs.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Gives the pool the mail service of `mail` (plan 1e-3). With none attached, `mail.send` throws `unavailable_here`.

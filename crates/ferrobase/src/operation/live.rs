@@ -63,6 +63,8 @@ pub(crate) struct OperationsParts {
     pub(crate) mail: Weak<MailService>,
     pub(crate) push: Weak<PushService>,
     pub(crate) convert: Weak<ferrobase_convert::service::Convert>,
+    /// The one thumbnail work of the instance: step 4 gives it to the pool of the new set.
+    pub(crate) thumbs: Arc<crate::thumbs_http::ThumbWork>,
     pub(crate) jobs: Weak<Jobs>,
     pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) rust: Weak<RustRunning>,
@@ -110,6 +112,7 @@ struct Context {
     mail: Arc<MailService>,
     push: Arc<PushService>,
     convert: Arc<ferrobase_convert::service::Convert>,
+    thumbs: Arc<crate::thumbs_http::ThumbWork>,
     jobs: Arc<Jobs>,
     cron: Option<Arc<Cron>>,
     rust: Arc<RustRunning>,
@@ -637,6 +640,7 @@ impl Operations {
             mail: parts.mail.upgrade()?,
             push: parts.push.upgrade()?,
             convert: parts.convert.upgrade()?,
+            thumbs: parts.thumbs.clone(),
             jobs: parts.jobs.upgrade()?,
             cron: match &parts.cron {
                 Some(cron) => Some(cron.upgrade()?),
@@ -1138,6 +1142,7 @@ impl Operations {
                 push: context.push.clone(),
                 channels: context.channels.clone(),
                 convert: context.convert.clone(),
+                thumbs: context.thumbs.clone(),
             };
             backend::attach_services(&pool, &services, app);
             // `secret set` and `secrets.get` of the new set know its secret keys (ruling 41).

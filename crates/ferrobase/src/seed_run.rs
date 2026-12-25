@@ -54,6 +54,8 @@ use crate::{
     push_settings::PushSettings,
     routes_http::MasterTokenKey,
     server_code_settings::ServerCodeSettings,
+    thumbs_bridge::AppThumbService,
+    thumbs_http::ThumbWork,
 };
 
 /// The start of the text of a failed in-place run; the error of the cause follows it.
@@ -71,6 +73,8 @@ pub(crate) struct LiveHandles {
     pub push: Arc<PushService>,
     /// The one convert service of the running server: a seed may convert, as a job may.
     pub convert: Arc<ferrobase_convert::service::Convert>,
+    /// The one thumbnail work of the running server, for `files.get` with `thumb` of a seed.
+    pub thumbs: Arc<ThumbWork>,
     pub jobs: Arc<Jobs>,
     /// The timer of the limits of the backend: the seed pool shares it with the writer (a hook deadline of the writer is on
     /// this clock; with the timer of the system it would be a deadline of another clock in a held-limits test).
@@ -88,6 +92,7 @@ impl LiveHandles {
             mail: Arc::downgrade(&self.mail),
             push: Arc::downgrade(&self.push),
             convert: Arc::downgrade(&self.convert),
+            thumbs: self.thumbs.clone(),
             jobs: Arc::downgrade(&self.jobs),
             timer: self.timer.clone(),
         }
@@ -102,6 +107,7 @@ pub(crate) struct LiveWeak {
     mail: Weak<MailService>,
     push: Weak<PushService>,
     convert: Weak<ferrobase_convert::service::Convert>,
+    thumbs: Arc<ThumbWork>,
     jobs: Weak<Jobs>,
     timer: Arc<dyn HookTimer>,
 }
@@ -116,6 +122,7 @@ impl LiveWeak {
             mail: self.mail.upgrade()?,
             push: self.push.upgrade()?,
             convert: self.convert.upgrade()?,
+            thumbs: self.thumbs.clone(),
             jobs: self.jobs.upgrade()?,
             timer: self.timer.clone(),
         })
@@ -334,6 +341,7 @@ async fn fresh(inputs: &BackendInputs, dir: &Path, auth: FreshAuth, pool: FreshP
             mail: &settings.mail,
             push: &settings.push,
             convert: &convert,
+            thumbs: &Arc::new(ThumbWork::new()),
             keep_mail: None,
         };
         backend::finish_backend(opened, inputs, auth_inputs, &with, None)
@@ -387,6 +395,7 @@ async fn in_place(
     let services = Arc::new(AuthSeedServices::new(handles.auth.clone(), handles.database.clone(), &inputs.app));
     pool.attach_seed(services.clone());
     pool.attach_files(handles.files.clone());
+    pool.attach_thumbs(Arc::new(AppThumbService { work: handles.thumbs.clone(), clock: Arc::new(SystemClock) }));
     pool.attach_token_key(Arc::new(MasterTokenKey::of(&handles.auth)));
     pool.attach_mail(handles.mail.clone());
     // No read of the audit log (`attach_auth_events`): a seed has no caller, so `ctx.auth.events` has no place in it.
@@ -1341,8 +1350,9 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
         let defaults = Settings::default();
         let auth_inputs = auth_inputs_of(&dir, auth_settings, env_values, secret_keys)?;
         let convert = Arc::new(crate::convert_settings::service_of(defaults.convert)?);
+        let shared = backend::SharedWork { convert, thumbs: Arc::new(ThumbWork::new()) };
         let started =
-            tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, &counts, &convert, |_| {}))
+            tokio::task::block_in_place(|| backend::start_backend_with(&inputs, &dir, &auth_inputs, &defaults, &counts, &shared, |_| {}))
                 .map_err(backend::StartFailure::into_error)?;
         let handles = started.live_handles();
         let server_code = settings.server_code.clone();

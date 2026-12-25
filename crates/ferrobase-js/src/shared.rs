@@ -302,6 +302,7 @@ impl SharedThread {
 struct AttachedServices {
     clock: Option<Arc<dyn ferrobase_data::Clock>>,
     files: Option<Arc<ferrobase_data::files::Files>>,
+    thumbs: Option<Arc<dyn crate::AppThumbs>>,
     mail: Option<Arc<dyn crate::mail::AppMail>>,
     push: Option<Arc<dyn crate::push::AppPush>>,
     convert: Option<Arc<dyn crate::convert::AppConvert>>,
@@ -1866,6 +1867,7 @@ impl Place {
             auth_delete: services.auth_delete,
             clock: services.clock,
             files: services.files,
+            thumbs: services.thumbs,
             mail: services.mail,
             push: services.push,
             convert: services.convert,
@@ -1890,6 +1892,7 @@ impl Place {
         let services = AttachedServices {
             clock: pool.call_clock(),
             files: pool.files(),
+            thumbs: pool.thumbs(),
             mail: pool.mail(),
             push: pool.push(),
             convert: pool.convert(),

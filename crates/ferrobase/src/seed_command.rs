@@ -280,6 +280,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
             mail: &settings.mail,
             push: &settings.push,
             convert: &convert,
+            thumbs: &std::sync::Arc::new(crate::thumbs_http::ThumbWork::new()),
             keep_mail: None,
         };
         backend::finish_backend(opened, &inputs, &auth_inputs, &with, None)

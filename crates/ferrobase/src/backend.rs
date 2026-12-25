@@ -29,6 +29,9 @@ use ferrobase_sync::{
 
 use ferrobase_mail::templates::Templates;
 
+use crate::thumbs_bridge::AppThumbService;
+use crate::thumbs_http::ThumbWork;
+
 use crate::{
     Settings,
     app::{App, Package},
@@ -445,6 +448,8 @@ pub(crate) struct Backend {
     /// made one time here, and each `PackageConvert` of the org gets a clone of it: a start of the Rust packages keeps
     /// it, and another backend (another org of a shard) has its own.
     pub convert_background: ferrobase_convert::service::BackgroundGate,
+    /// The one thumbnail work of the process or of the dev session: the thumbnail route and server code share it.
+    pub thumbs: Arc<ThumbWork>,
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
@@ -530,6 +535,7 @@ impl Backend {
             mail: self.mail.clone(),
             push: self.push.clone(),
             convert: self.convert.clone(),
+            thumbs: self.thumbs.clone(),
             jobs: self.jobs.clone(),
             timer: self.pool.hook_timer(),
         }
@@ -701,7 +707,8 @@ impl StartFailure {
 #[cfg(test)]
 pub(crate) fn start_backend(inputs: &BackendInputs, data: &Path, auth: &AuthInputs, settings: &Settings) -> Result<Backend, StartFailure> {
     let convert = Arc::new(crate::convert_settings::service_of(settings.convert).map_err(StartFailure::Unchanged)?);
-    start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), &convert, |_| {})
+    let shared = SharedWork { convert, thumbs: Arc::new(ThumbWork::new()) };
+    start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), &shared, |_| {})
 }
 
 /// `start_backend` that gives the database to `opened` as soon as it is open, before its migrations: the dev session
@@ -714,7 +721,7 @@ pub(crate) fn start_backend_with(
     auth: &AuthInputs,
     settings: &Settings,
     counts: &Arc<ferrobase_js::EngineCounts>,
-    convert: &Arc<ferrobase_convert::service::Convert>,
+    shared: &SharedWork,
     opened: impl FnOnce(&Arc<Database>),
 ) -> Result<Backend, StartFailure> {
     let timer = crate::hook_timer(settings);
@@ -738,7 +745,9 @@ pub(crate) fn start_backend_with(
     // `dev` keeps no captured mail in memory (plan test-e2e, owner answer 1): the mails hold live links and tokens. A `dev`
     // start has no harness, so `mail_kept` gives `None`: the one rule of `test_server::mail_kept` and its test cover it.
     let keep_mail = crate::test_server::mail_kept(settings);
-    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert, keep_mail };
+    let SharedWork { convert, thumbs } = shared;
+    let with =
+        ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert, thumbs, keep_mail };
     let mut backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.
@@ -803,6 +812,17 @@ pub(crate) struct Services {
     /// The one convert service of the process (`serve`) or of the dev session: each backend and each live operation
     /// shares it, so there is one set of places.
     pub(crate) convert: Arc<ferrobase_convert::service::Convert>,
+    /// The thumbnail work of the thumbnail route, which `files.get` with `thumb` shares.
+    pub(crate) thumbs: Arc<ThumbWork>,
+}
+
+/// The work that each backend of one process or dev session shares.
+#[derive(Clone)]
+pub(crate) struct SharedWork {
+    /// The one convert service: one set of places.
+    pub(crate) convert: Arc<ferrobase_convert::service::Convert>,
+    /// The one thumbnail work: one set of decode limits for the thumbnail route and server code.
+    pub(crate) thumbs: Arc<ThumbWork>,
 }
 
 /// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
@@ -819,6 +839,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     // file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
     pool.attach_token_key(Arc::new(MasterTokenKey::of(&services.auth)));
     pool.attach_files(services.files.clone());
+    // The clock of the system: the database of a seed run has a clock that does not move, so a wait on it would not end.
+    pool.attach_thumbs(Arc::new(AppThumbService { work: services.thumbs.clone(), clock: Arc::new(ferrobase_data::SystemClock) }));
     // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
     pool.attach_mail(services.mail.clone());
     // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
@@ -1004,6 +1026,7 @@ pub(crate) struct ServiceSettings<'a> {
     pub(crate) mail: &'a MailSettings,
     pub(crate) push: &'a PushSettings,
     pub(crate) convert: &'a Arc<ferrobase_convert::service::Convert>,
+    pub(crate) thumbs: &'a Arc<ThumbWork>,
     pub(crate) keep_mail: Option<usize>,
 }
 
@@ -1022,7 +1045,7 @@ pub(crate) fn finish_backend(
     with: &ServiceSettings<'_>,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
-    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, keep_mail } = *with;
+    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, thumbs, keep_mail } = *with;
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source, channels } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
@@ -1076,6 +1099,7 @@ pub(crate) fn finish_backend(
             push: push.clone(),
             channels: channels.clone(),
             convert: convert.clone(),
+            thumbs: thumbs.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
         // R19, once for each open of a backend (a start of `serve`, `dev` and `test-server`, a restart of `dev`, and the
@@ -1140,6 +1164,7 @@ pub(crate) fn finish_backend(
                 push,
                 convert: convert.clone(),
                 convert_background: ferrobase_convert::service::BackgroundGate::new(),
+                thumbs: thumbs.clone(),
                 rust: None,
                 js_listeners: None,
                 rust_functions,

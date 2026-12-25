@@ -968,7 +968,7 @@ function kvOf(P) {
 function filesOf(P) {
     return ObjectFreeze({
         put: (body, options) => filesPut(P, body, options),
-        get: (id) => filesGet(P, id),
+        get: (id, options) => filesGet(P, id, options),
         url: (id, options) => filesUrl(P, id, options),
         delete: (id) => filesDelete(P, id),
     })

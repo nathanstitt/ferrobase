@@ -577,6 +577,8 @@ pub(crate) struct SideContext {
     pub(crate) mail: Option<Arc<dyn crate::mail::AppMail>>,
     /// The push service that `push.send` uses; `None` when none is attached to the pool.
     pub(crate) push: Option<Arc<dyn crate::push::AppPush>>,
+    /// The thumbnail service that `files.get` with `thumb` uses; `None` when none is attached to the pool.
+    pub(crate) thumbs: Option<Arc<dyn crate::AppThumbs>>,
     /// The convert service that `convert.*` use; `None` when none is attached to the pool.
     pub(crate) convert: Option<Arc<dyn crate::convert::AppConvert>>,
     /// The grant `fetch` of the package of the call (plan 4f, ruling 6).
@@ -1013,6 +1015,7 @@ mod tests {
             head: crate::route_call::HeadSlot::default(),
             seed: None,
             files: None,
+            thumbs: None,
             mail: None,
             push: None,
             convert: None,

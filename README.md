@@ -4744,6 +4744,8 @@ The server makes the thumbnail at the first request, keeps it as a blob (in the 
 
 **The limits.** The source is at most 64 MiB. The image is at most 50 megapixels, and the decoder uses at most 256 MiB. A large progressive or CMYK JPEG needs more memory than the other types, so such a JPEG can be refused even when it is under 50 megapixels. At most 2 decodes run at one time, each on its own thread. The server copies the source before a request gets its decode turn, so a slow store does not hold a decode. At most 4 source copies exist at one time (each is a temp file of at most 64 MiB, so at most 256 MiB of temp disk). A copy stays until its decode ends. At most 64 requests make or wait for a thumbnail at one time: a request counts from its first wait until the store of the WebP. A request whose wait and copy of the source take 30 s, and each request past the 64, gets `503 server_busy` with `Retry-After: 1`.
 
+Server code gets a thumbnail with `files.get` (see "Files in server code"). It shares the thumbnails and these limits with the route.
+
 **The errors.**
 
 | Answer | Code | When |
@@ -4769,6 +4771,15 @@ export async function saveCover(id: string, png: Uint8Array): Promise<string> {
 
 - `files.put(body, { name, type })` takes a string, bytes, a `Blob` or a `ReadableStream`. It answers `{id, size, type, name, createdAt}`. The same limits apply as for an upload, and the process shares the slots of `files.uploads`. A body over `files.maxUploadMb` throws `too_large`. A stream that fails before its end throws `upload_cut`. A call when all upload slots are in use, or when the call has too many files and fetches open, throws `limit_exceeded`. The server finds the type in the bytes, so the file must have the type that the field takes (the example puts PNG bytes in `cover`, which takes `image/*`).
 - `files.get(id)` answers `{file, body}`, with `body` a `ReadableStream`. Read it to its end or cancel it. An id with no file gives `not_found`.
+- `files.get(id, { thumb: '<w>x<h>' })` answers the thumbnail (see "Thumbnails"). The sizes and the errors are those of the thumbnail route, with no access check: `not_found`, `thumb_unsupported`, `server_busy`, `read_only` and `server_error`. `file` then has the type `image/webp` and the size of the thumbnail. To send it from a route, return `body`:
+
+  ```ts
+  routes.get('/avatar', async () => {
+      const { file, body } = await files.get(id, { thumb: '200x200' })
+      return new Response(body, { headers: { 'Content-Type': file.type } })
+  })
+  ```
+
 - `files.url(id, { minutes })` gives a signed URL for 1 to 10 080 minutes (default `files.urlMinutes`). A file in a `public` field gets its plain URL, with no end, also when you give `minutes`.
 - `files.delete(id)` gives `true` for a file that no record holds. It gives `conflict` for an attached file and `not_found` for no file.
 

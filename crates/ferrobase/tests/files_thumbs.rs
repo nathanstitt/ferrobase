@@ -5,17 +5,22 @@
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input. A held decode is
 //! `ThumbWork::hold_decode`; time moves only on the clock of the scene; each image is made here from fixed pixels.
 use crate::files_scene;
+use crate::server_code;
 
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use bytes::Bytes;
 use ferrobase::file_settings::FileSettings;
+use ferrobase::routes_http::{self, RouteService, RouteSettings};
 use ferrobase::thumbs_http::{THUMB_COPIES, THUMB_WAIT, THUMB_WAITING};
-use ferrobase_data::test_id;
+use ferrobase_data::{FrozenTimer, PackageName, Schema, test_id};
+use ferrobase_js::{Pool, PoolSettings};
 use ferrobase_s3::S3Limits;
+use ferrobase_sync::test_support::CORE_SCHEMA;
 use ferrobase_testlog::Capturing;
 use files_scene::{Scene, code, guard, s3_server, send_to};
 use image::codecs::jpeg::JpegEncoder;
@@ -177,6 +182,101 @@ async fn start() -> (Scene, (String, String), (String, String)) {
     let a = scene.member().await;
     let b = scene.member().await;
     (scene, a, b)
+}
+
+/// The route router of the fixture app `thumb_routes`, over a pool with the files and the thumbnail service of a scene.
+struct ServerCode {
+    router: axum::Router,
+    _pool: Arc<Pool>,
+    _app: tempfile::TempDir,
+}
+
+impl ServerCode {
+    async fn start(scene: &Scene) -> ServerCode {
+        let app = server_code::fixture_copy("thumb_routes");
+        let bundle = server_code::built_bundle(app.path()).await;
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
+        schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), files_scene::SCHEMA).unwrap()).unwrap();
+        let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
+        let timer = Arc::new(FrozenTimer::new());
+        let schema = Arc::new(schema);
+        let pool = ferrobase_log::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, timer))
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        pool.attach(scene.auth.database().clone());
+        pool.attach_files(scene.files.clone());
+        pool.attach_thumbs(scene.app_thumbs());
+        pool.hold_limits_for_tests();
+        let current = pool.clone();
+        let service = Arc::new(RouteService::new(
+            Box::new(move || Some(current.clone())),
+            scene.caller(),
+            RouteSettings::standard(Duration::from_secs(10)),
+            scene.auth.auth().settings().public_origin(),
+            Arc::new(scene.auth.clock().clone()),
+        ));
+        ServerCode { router: routes_http::router(service), _pool: pool, _app: app }
+    }
+
+    async fn thumb(&self, id: &str, size: &str) -> (u16, HeaderMap, Bytes) {
+        send_to(&self.router, request(None, &format!("/api/demo/thumb?id={id}&size={size}"), "GET", &[])).await
+    }
+}
+
+#[tokio::test]
+async fn server_code_gets_the_thumbnail_of_a_held_file() {
+    let (scene, (a_id, a), _) = start().await;
+    let (id, _) = upload_attached(&scene, &a_id, &a, "photo", "face.png", "image/png", &png_bytes(128, 96)).await;
+    let code = ServerCode::start(&scene).await;
+
+    let (status, headers, body) = code.thumb(&id, "64x64").await;
+    assert_eq!(status, 200, "{}", json_of(&body));
+    assert_eq!(header(&headers, "content-type"), Some("image/webp"));
+    assert_eq!(webp_size(&body), (64, 64));
+    let file: serde_json::Value = serde_json::from_str(header(&headers, "x-file").expect("the file")).unwrap();
+    let source = scene.files.get(&id).unwrap().unwrap();
+    assert_eq!(
+        file,
+        serde_json::json!({ "id": id, "name": "face.png", "createdAt": source.created_at, "type": "image/webp", "size": body.len() })
+    );
+    assert_eq!(scene.work.decodes(), 1);
+
+    // The HTTP route reads the thumbnail that server code made: the same type and bytes, no new decode.
+    let (status, headers, route) = get_thumb(&scene, None, &id, "64x64").await;
+    assert_eq!(status, 200, "{}", json_of(&route));
+    assert_eq!(header(&headers, "content-type"), Some("image/webp"));
+    assert_eq!(route, body);
+    assert_eq!(scene.work.decodes(), 1);
+}
+
+#[tokio::test]
+async fn server_code_thumbnail_follows_the_route_rules() {
+    let (scene, (a_id, a), _) = start().await;
+    let (held, _) = upload_attached(&scene, &a_id, &a, "pic", "mine.png", "image/png", &png_bytes(300, 300)).await;
+    let (bomb, _) = upload_attached(&scene, &a_id, &a, "photo", "bomb.png", "image/png", &bomb_png()).await;
+    let (text, _) = upload_attached(&scene, &a_id, &a, "doc", "note.txt", "text/plain", b"not an image").await;
+    let (status, body) = scene.upload(&a, "loose.png", "image/png", &png_bytes(310, 310)).await;
+    assert_eq!(status, 200);
+    let loose = body["id"].as_str().unwrap().to_string();
+    let code = ServerCode::start(&scene).await;
+    let refused = |answer: (u16, HeaderMap, Bytes)| {
+        assert_eq!(answer.0, 409, "{}", json_of(&answer.2));
+        json_of(&answer.2)["code"].as_str().unwrap_or_default().to_string()
+    };
+
+    assert_eq!(refused(code.thumb(&loose, "200x200").await), "not_found", "an unattached file");
+    assert_eq!(refused(code.thumb(&held, "30x30").await), "not_found", "a size that the field does not have");
+    assert_eq!(refused(code.thumb(&text, "200x200").await), "not_found", "a field with no thumbs");
+    assert_eq!(scene.work.decodes(), 0);
+    assert_eq!(refused(code.thumb(&bomb, "64x64").await), "thumb_unsupported");
+    assert_eq!(refused(code.thumb(&bomb, "64x64").await), "thumb_unsupported");
+    assert_eq!(scene.work.decodes(), 1, "a recorded failure is not decoded again");
+
+    // Server code has full authority: a file of a field with a read rule needs no caller.
+    let (status, headers, body) = code.thumb(&held, "200x200").await;
+    assert_eq!(status, 200, "{}", json_of(&body));
+    assert_eq!(header(&headers, "content-type"), Some("image/webp"));
 }
 
 #[tokio::test]
