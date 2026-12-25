@@ -676,12 +676,19 @@ fn a_cost_above_max_is_refused_with_no_row() {
 fn a_zero_cost_hit_counts_nothing() {
     let fx = open();
     assert_eq!(fx.kv(costly("app", "k", 2, 1000, 0)), allowed(2));
+    assert_eq!(fx.count("app", "k"), None, "a probe with no live window makes no counter");
+    fx.clock.advance(Duration::from_millis(300));
     assert_eq!(fx.kv(costly("app", "k", 2, 1000, 1)), allowed(1));
     assert_eq!(fx.kv(costly("app", "k", 2, 1000, 0)), allowed(1));
     assert_eq!(fx.kv(costly("app", "k", 2, 1000, 1)), allowed(0));
-    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 0)), allowed(0), "a probe of a full window passes");
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 1)), refused(1000), "the window starts at the first real hit, not at the probe");
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 0)), allowed(0), "a probe of a full window passes with remaining 0");
     assert_eq!(fx.count("app", "k"), Some(2));
-    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 1)), refused(1000));
+    assert_eq!(fx.kv(costly("app", "k", 1, 1000, 0)), refused(1000), "a probe of a window above a lowered max is refused");
+    fx.clock.advance(Duration::from_millis(1000));
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 0)), allowed(2), "a probe after the end of the window");
+    assert_eq!(fx.count("app", "k"), Some(2), "the probe did not start a new window");
+    assert_eq!(fx.kv(costly("app", "k", 2, 1000, 1)), allowed(1), "the next real hit starts the new window");
 }
 
 #[test]

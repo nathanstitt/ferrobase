@@ -1247,10 +1247,12 @@ declare module 'ferrobase:server' {
         /**
          * One hit on the fixed-window counter `key` of the package. `key` is 1 to 512 bytes of UTF-8, `max` a whole number
          * from 1 to 1,000,000, `windowMs` a whole number of milliseconds from 1 to 30 days, `cost` a whole number from 0 to
-         * 1,000,000 (default 1); a value out of its range is a `TypeError`. The first hit starts a window of `windowMs`. A
-         * hit counts `cost` hits, and it counts only when the count of the window plus `cost` is at most `max`. A refused
-         * hit counts nothing. A `cost` of 0 counts nothing: it tells if the window is full. When the window ends, the next
-         * hit starts a new one. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of
+         * 1,000,000 (default 1); a value out of its range is a `TypeError`. The first counted hit starts a window of
+         * `windowMs`. A hit counts `cost` hits, and it counts only when the count of the window plus `cost` is at most
+         * `max`. A refused hit counts nothing. A `cost` of 0 is a probe: it writes nothing and starts no window. A probe
+         * gives `allowed: false` only when the count is above `max` (after a lower `max`); `remaining: 0` shows a full
+         * window, so test `remaining` and not `allowed`. When the window ends, the next counted hit starts a new one.
+         * Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of
          * the transaction, and a rollback takes it back: for an abuse limit, call it outside `db.transaction`. Also
          * `ctx.limit` of a route and of an RPC function.
          */

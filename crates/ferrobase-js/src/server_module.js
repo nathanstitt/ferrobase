@@ -1311,7 +1311,10 @@ async function kvList(P, options) {
  */
 async function kvLimit(P, options) {
     if (options === null || typeof options !== 'object') throw typeError('kv.limit', 'the options must be an object')
-    const { key, max, windowMs, cost = 1 } = options
+    const { key, max, windowMs } = options
+    // An own option only: a `cost` on `Object.prototype` must not change each limit of the realm.
+    const ownCost = ownOption('kv.limit', options, 'cost')
+    const cost = ownCost === undefined ? 1 : ownCost
     if (!kvTextOk(key) || key.length === 0) throw typeError('kv.limit', `the key must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`)
     if (typeof max !== 'number' || !NumberIsInteger(max) || max < 1 || max > MAX_KV_LIMIT) {
         throw typeError('kv.limit', `max must be a whole number from 1 to ${MAX_KV_LIMIT}`)

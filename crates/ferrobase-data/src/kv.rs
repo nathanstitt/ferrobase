@@ -297,12 +297,12 @@ pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAn
         }
         KvOp::Limit { package, key, max, window_ms, cost } => {
             // One statement counts the hit with its cost: a new counter, a counter whose window ended (a new window), or a
-            // live counter with room for the cost. Else the `WHERE` of the insert (a cost above `max`) or of the update is
-            // false, so no row is made or changed and no row returns. The `WHERE` of the `SELECT` comes before `ON CONFLICT`,
-            // so SQLite parses the upsert.
+            // live counter with room for the cost. Else the `WHERE` of the insert (a cost of 0, or a cost above `max`) or of
+            // the update is false, so no row is made or changed and no row returns: a probe of cost 0 writes nothing and
+            // starts no window. The `WHERE` of the `SELECT` comes before `ON CONFLICT`, so SQLite parses the upsert.
             let mut statement = conn
                 .prepare_cached(
-                    "INSERT INTO _kv_limits (package, key, count, window_end) SELECT ?1, ?2, ?6, ?3 + ?4 WHERE ?6 <= ?5 \
+                    "INSERT INTO _kv_limits (package, key, count, window_end) SELECT ?1, ?2, ?6, ?3 + ?4 WHERE ?6 > 0 AND ?6 <= ?5 \
                      ON CONFLICT (package, key) DO UPDATE SET \
                      count = CASE WHEN _kv_limits.window_end <= ?3 THEN ?6 ELSE _kv_limits.count + ?6 END, \
                      window_end = CASE WHEN _kv_limits.window_end <= ?3 THEN ?3 + ?4 ELSE _kv_limits.window_end END \
@@ -317,7 +317,7 @@ pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAn
             if let Some(count) = counted {
                 return Ok(KvAnswer::Limit { allowed: true, remaining: max.saturating_sub(count).max(0), retry_after_ms: 0 });
             }
-            // A refusal (ruling 4): the live counter, read in the same transaction of the writer.
+            // A refusal (ruling 4) or a probe: the live counter, read in the same transaction of the writer.
             let mut statement = conn
                 .prepare_cached("SELECT count, window_end FROM _kv_limits WHERE package = ?1 AND key = ?2 AND window_end > ?3")
                 .map_err(|error| storage(&error))?;
@@ -329,6 +329,10 @@ pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAn
                 .transpose()
                 .map_err(|error| storage(&error))?;
             let remaining = live.map_or(*max, |(count, _)| max.saturating_sub(count).max(0));
+            // A probe (cost 0) passes when the live window is not above `max` (a lowered max), or when no window is live.
+            if *cost == 0 && live.is_none_or(|(count, _)| count <= *max) {
+                return Ok(KvAnswer::Limit { allowed: true, remaining, retry_after_ms: 0 });
+            }
             // No window allows a cost above `max`: a retry does not help.
             if cost > max {
                 return Ok(KvAnswer::Limit { allowed: false, remaining, retry_after_ms: 0 });

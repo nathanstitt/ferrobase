@@ -733,6 +733,27 @@ async fn kv_limit_counts_its_cost_and_a_bad_cost_is_a_type_error() {
     assert_eq!(server.run("bounds", "{}").await, "[1,0]");
 }
 
+/// G106: `cost` is an own option only. A `cost` on `Object.prototype` does not change the default of 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_limit_reads_no_cost_from_the_prototype() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        jobs.define('j', async () => {
+            Object.prototype.cost = 0
+            try {
+                const hit = () => kv.limit({ key: 'p', max: 1, windowMs: 1000 })
+                return [(await hit()).allowed, (await hit()).allowed]
+            } finally {
+                delete Object.prototype.cost
+            }
+        })
+        ",
+    );
+    assert_eq!(server.run("j", "{}").await, "[true,false]");
+    assert_eq!(server.limit_rows(), vec![counter("p", 1)]);
+}
+
 /// G19: `kv.limit` in a guard is `unavailable_here`, as each KV operation is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kv_limit_in_a_guard_is_unavailable_here() {
