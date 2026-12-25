@@ -203,7 +203,8 @@ impl Rollouts {
 
     /// The task of the active rollout: takes its pending orgs, at most `parallel` at one time, until none is pending
     /// (the rollout is then `done`) or the rollout is not active (halted). A failure of the store has one `error` line
-    /// and ends the run; a resume runs it again. One run goes at a time (I-1): a run that starts while another one
+    /// and ends the run, and the rollout stays `active`: a `halt` and a `resume` of the operator (or the next start of
+    /// the router) run it again. One run goes at a time (I-1): a run that starts while another one
     /// goes waits for it, and then reads the state again (a resume during a run is not lost: the run reads the state
     /// after each batch).
     pub async fn run_until_idle(&self) {

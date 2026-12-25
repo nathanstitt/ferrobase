@@ -37,6 +37,12 @@ pub const MAX_BUILD_JSON: u64 = 1 << 20;
 /// The most names that `ListBuilds` gives (ruling 38).
 pub const MAX_LIST: usize = 10_000;
 
+/// A form that passed the checks of [`Engine::check`]: its spec, and the open file of its binary of `bin/`, if any.
+pub(crate) struct Checked {
+    spec: ChildSpec,
+    exec: Option<OwnedFd>,
+}
+
 /// A child of the table.
 struct Entry {
     session: u64,
@@ -79,6 +85,9 @@ pub(crate) struct Engine {
     /// A gate that each seal waits on after it marked its slot busy (a test seam).
     #[cfg(feature = "test-support")]
     seal_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// A gate that each check of a binary of `bin/` waits on after its hash (a test seam).
+    #[cfg(feature = "test-support")]
+    check_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// A lower bound of the entries of a sealed tree than [`MAX_SEAL_ENTRIES`] (a test seam).
     #[cfg(feature = "test-support")]
     seal_entries: Option<usize>,
@@ -126,6 +135,8 @@ impl Engine {
             start_fault: None,
             #[cfg(feature = "test-support")]
             seal_gate: None,
+            #[cfg(feature = "test-support")]
+            check_gate: None,
             #[cfg(feature = "test-support")]
             seal_entries: None,
             #[cfg(feature = "test-support")]
@@ -248,9 +259,15 @@ impl Engine {
     /// Starts the child of `form` for the session `session` (ruling 38): the form's checks, the `busy` check of its
     /// slot, its cgroup with its limits, the start, and `cgroup.procs`. Gives its id and the started child.
     pub async fn spawn(&self, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
+        let checked = self.check(form).await?;
+        self.start_checked(session, form, checked)
+    }
+
+    /// The checks of [`Engine::spawn`] before the start: the spec of `form`, and the binary of `bin/` that it names.
+    /// Checklist 14: a binary of `bin/` passes its checks at this spawn, and the child starts from the file that
+    /// passed. The first hash of a large binary takes time: it runs on a blocking thread (M-2).
+    pub async fn check(&self, form: &SpawnForm) -> Result<Checked, PrivError> {
         let spec = child_spec(form, &self.layout, &self.ids)?;
-        // Checklist 14: a binary of `bin/` passes its checks at this spawn, and the child starts from the file that
-        // passed. The first hash of a large binary takes time: it runs on a blocking thread (M-2).
         let exec = match form.binary() {
             Some(hash) => {
                 let (root, binaries, hash, owner) = (Arc::clone(&self.root), Arc::clone(&self.binaries), hash.clone(), self.binary_owner());
@@ -258,11 +275,33 @@ impl Engine {
             }
             None => None,
         };
-        self.spawn_checked(session, form, &spec, exec)
+        self.check_gate().await;
+        Ok(Checked { spec, exec })
     }
 
-    /// The rest of [`Engine::spawn`] after the check of the binary: `exec` is the open file that passed, if any.
-    fn spawn_checked(&self, session: u64, form: &SpawnForm, spec: &ChildSpec, exec: Option<OwnedFd>) -> Result<(u64, Started), PrivError> {
+    /// The wait of a check at its gate (a test seam): none in production.
+    async fn check_gate(&self) {
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = &self.check_gate {
+            let _ = self.events.send(RunEvent::CheckWaits);
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
+    /// This engine with a gate that each check of a form waits on after the hash of its binary (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_check_gate(mut self, gate: Option<Arc<tokio::sync::Semaphore>>) -> Engine {
+        self.check_gate = gate;
+        self
+    }
+
+    /// The rest of [`Engine::spawn`] after [`Engine::check`], with no wait: the `busy` check of the slot, the table
+    /// entry, the cgroup and the start.
+    pub fn start_checked(&self, session: u64, form: &SpawnForm, checked: Checked) -> Result<(u64, Started), PrivError> {
+        let Checked { spec, exec } = checked;
         let slot = if self.ids.range.is_some() { form.slot() } else { None };
         let id = {
             let mut table = lock(&self.table);
@@ -309,7 +348,7 @@ impl Engine {
         // open while another child forks.
         let started = {
             let _spawns = self.exec_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            child::start(spec, program, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), (on_exit, on_free))?
+            child::start(&spec, program, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), (on_exit, on_free))?
         };
         if let Some(entry) = lock(&self.table).children.get_mut(&id) {
             entry.control = Some(started.control.clone());

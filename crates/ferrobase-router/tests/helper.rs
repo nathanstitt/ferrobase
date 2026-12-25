@@ -107,7 +107,7 @@ impl Running {
     }
 
     /// A new connection to the helper.
-    async fn connect(&self) -> Conn {
+    pub(crate) async fn connect(&self) -> Conn {
         Conn(UnixStream::connect(self.root.join("helper/helper.sock")).await.unwrap())
     }
 
@@ -120,7 +120,7 @@ impl Running {
     }
 
     /// Waits for the first event that `pick` takes.
-    async fn event(&mut self, pick: impl Fn(&RunEvent) -> bool) -> RunEvent {
+    pub(crate) async fn event(&mut self, pick: impl Fn(&RunEvent) -> bool) -> RunEvent {
         tokio::time::timeout(HANG_GUARD, async {
             loop {
                 let event = self.events.recv().await.unwrap();
@@ -139,7 +139,7 @@ impl Running {
     }
 
     /// Waits for the end of the session `session`.
-    async fn session_ended(&mut self, session: u64) {
+    pub(crate) async fn session_ended(&mut self, session: u64) {
         self.event(|event| *event == RunEvent::SessionEnded { session }).await;
     }
 

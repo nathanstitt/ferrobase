@@ -87,7 +87,8 @@ pub struct HelperConfig {
 }
 
 /// The test seams of a helper: a fault for each start, a gate of each seal, a recorder of each request, a stop, a hold
-/// of each give, a fault of the next give of one target to one owner, and the counts of the directory reads.
+/// of each give, a fault of the next give of one target to one owner, the counts of the directory reads, the owner of
+/// the binaries of `bin/`, and a gate of each check of a form.
 #[cfg(feature = "test-support")]
 type Seams = (
     Option<crate::child::StartFault>,
@@ -98,6 +99,7 @@ type Seams = (
     Option<GiveFault>,
     Option<Arc<crate::fsat::ReadStats>>,
     Option<u32>,
+    Option<Arc<tokio::sync::Semaphore>>,
 );
 
 /// The fault of one give that a test arms at any time (a test seam of K7 and G11): the next `Give` of the target to
@@ -153,7 +155,7 @@ impl HelperConfig {
             own: None,
             events: broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
-            seams: (None, None, None, None, None, None, None, None),
+            seams: (None, None, None, None, None, None, None, None, None),
         }
     }
 
@@ -177,7 +179,7 @@ impl HelperConfig {
             flags,
             own: Some((uid, gid)),
             events: broadcast::channel(256).0,
-            seams: (None, None, None, None, None, None, None, None),
+            seams: (None, None, None, None, None, None, None, None, None),
         }
     }
 
@@ -258,6 +260,15 @@ impl HelperConfig {
     #[must_use]
     pub fn with_seal_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> HelperConfig {
         self.seams.1 = Some(gate);
+        self
+    }
+
+    /// This config with a gate that each check of a spawn waits on after the hash of its binary; the event
+    /// [`RunEvent::CheckWaits`] says that a check waits (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_check_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> HelperConfig {
+        self.seams.8 = Some(gate);
         self
     }
 
@@ -491,7 +502,12 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
     let layout = Layout { root: flags.root.clone(), ferrobase_bin: flags.ferrobase_bin.clone(), has_cgroup: cgroup.is_some() };
     let engine = Engine::new(flags.root.clone(), root, ids, layout, cgroup, timer, events);
     #[cfg(feature = "test-support")]
-    let engine = engine.with_start_fault(seams.0).with_seal_gate(seams.1).with_read_stats(seams.6).with_binary_owner(seams.7);
+    let engine = engine
+        .with_start_fault(seams.0)
+        .with_seal_gate(seams.1)
+        .with_read_stats(seams.6)
+        .with_binary_owner(seams.7)
+        .with_check_gate(seams.8);
     let reaped = engine.reap().await;
     let helper = Arc::new(Helper {
         engine,
@@ -884,7 +900,17 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
 /// A `Spawn`: the session, its limits, then the start.
 async fn spawn(helper: &Helper, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
     admit(helper, session, true).map_err(PrivError::Code)?;
-    let (child, started) = helper.engine.spawn(session, form).await?;
+    let checked = helper.engine.check(form).await?;
+    // N-1 (ruling 40): the session can end during the check (the hash of a binary). The child starts under the lock of
+    // the sessions, after a new look at the session: either the end comes first and the spawn is `not_owned`, or the
+    // child is in the table before the end, whose stop then reaches it.
+    let (child, started) = {
+        let state = sessions(helper);
+        if state.live != Some(session) {
+            return Err(PrivError::Code(Code::NotOwned));
+        }
+        helper.engine.start_checked(session, form, checked)?
+    };
     tracing::info!(op = "spawn", kind = form.kind(), name = %form.name(), slot = ?form.slot(), child, pid = started.pid, "the helper started a child");
     Ok((child, started))
 }

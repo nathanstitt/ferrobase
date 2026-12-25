@@ -86,6 +86,10 @@ pub fn upgrade_dir(root: &Path, slug: &str, id: i64) -> PathBuf {
 /// ended, refused the open or gave no answer, the build with it failed, or the shard refused that build. A back-off,
 /// a failed store, a held org, a lost helper, a failed give, an operation with no end or failed org files is no verdict
 /// on the binary.
+///
+/// The ruling of I-3 makes each open a first open, also the open of a package operation of the org. When that open
+/// fails because of the package (for example, its migration), the reason is a verdict too (N-2): the org goes back to
+/// its old binary and the rollout halts. No data is lost, and the operator resumes the rollout.
 pub(super) fn upgrade_failure(reason: &str) -> bool {
     [NO_SHARD, SHARD_ENDED, SHARD_REFUSED, NO_ANSWER, OPEN_FAILED, PREBUILT_MISMATCH].contains(&reason)
         || reason.starts_with(BUILD_FAILED_PREFIX)

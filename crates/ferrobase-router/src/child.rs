@@ -89,6 +89,8 @@ pub enum RunEvent {
         /// The pid of the child (the id of its process group).
         pid: u32,
     },
+    /// The check of a form hashed its binary and waits at its test gate (a test seam).
+    CheckWaits,
     /// A seal marked the slot of its build busy and waits at its test gate (a test seam).
     SealWaits {
         /// The number of `builds/tmp-<n>/`.
