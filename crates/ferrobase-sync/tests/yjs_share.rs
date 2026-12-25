@@ -659,46 +659,195 @@ fn awareness_of(entries: &[(u64, u64, &str)]) -> Vec<u8> {
     out
 }
 
-/// Ruling 55 (Review I5): one principal binds at most 32 awareness client ids in a room, also when it closes and opens
-/// the document again (a leave keeps each binding). Its frames for a new id past 32 are dropped, with one warn line.
-/// The twin: another principal still binds a new id.
+/// The limits of the awareness tests of rulings 55 to 57: no rate limit stops their frames.
+fn many_frames(limits: &mut Limits) {
+    limits.yjs.awareness_per_second = 100_000;
+    limits.yjs.rate_per_second = 100_000;
+    limits.yjs.rate_burst = 100_000;
+    limits.max_connections_per_user = 64;
+}
+
+/// The awareness ids that `watcher` gets, until a frame that holds `until`.
+async fn ids_until(watcher: &mut Client, until: u64) -> std::collections::BTreeSet<u64> {
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let next = next_yjs(watcher).await;
+        if next.kind != FrameKind::Awareness {
+            continue;
+        }
+        let ids = awareness_ids(&next.payload);
+        seen.extend(ids.iter().copied());
+        if ids.contains(&until) {
+            return seen;
+        }
+    }
+}
+
+/// Opens `document` on `client`, sends the entries of `ids` (state `{}`, clock `clock`), and, with `close`, closes it.
+/// The awareness frames of the others that came before the `state_reply` are skipped.
+async fn present(client: &mut Client, document: &str, ids: &[u64], clock: u64, close: bool) {
+    client.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+    loop {
+        let next = next_yjs(client).await;
+        if next.kind == FrameKind::StateReply {
+            break;
+        }
+        assert_eq!(next.kind, FrameKind::Awareness, "{next:?}");
+    }
+    let entries: Vec<(u64, u64, &str)> = ids.iter().map(|id| (*id, clock, "{}")).collect();
+    client.send_yjs(&frame(FrameKind::Awareness, document, 0, awareness_of(&entries))).await;
+    if close {
+        client.send_yjs(&frame(FrameKind::Close, document, 0, Vec::new())).await;
+    }
+}
+
+/// Ruling 55 (Review I5), the refusal: a principal whose 32 bound ids are all held by live connections binds no new id.
+/// Five live connections of alice send 8 new ids each: the fifth's are dropped, and a sixth's too, with one warn line.
+/// The twin: another principal (a share) still binds a new id.
 #[tokio::test]
-async fn a_principal_binds_at_most_32_awareness_ids() {
+async fn a_principal_with_32_live_ids_binds_no_more() {
     let (logs, ()) = ferrobase_testlog::capture_async(async {
-        let (server, _clock, verifier) = server_with(|limits| limits.yjs.awareness_per_second = 1_000).await;
+        let (server, _clock, verifier) = server_with(many_frames).await;
         let document = document_of("d1");
         let mut watcher = Client::connect(server.port, &test_id("bob")).await;
-        assert!(!open(&mut watcher, &document).await);
-        let mut share = share_client(&server, &token(&verifier, false)).await;
-        // Six opens of 8 ids each (the cap of one connection): ids 100 to 147; two frames go past the cap of the principal.
+        open(&mut watcher, &document).await;
+        let mut live = Vec::new();
         for round in 0..6u64 {
-            assert!(open(&mut share, &document).await);
-            let entries: Vec<(u64, u64, &str)> = (0..8).map(|n| (100 + round * 8 + n, 1, "{\"s\":1}")).collect();
-            share.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness_of(&entries))).await;
-            share.send_yjs(&frame(FrameKind::Close, &document, 0, Vec::new())).await;
+            let mut alice = Client::connect(server.port, &test_id("alice")).await;
+            let ids: Vec<u64> = (0..8).map(|n| 100 + round * 8 + n).collect();
+            present(&mut alice, &document, &ids, 1, false).await;
+            // The probe of the connection: its awareness frame has run.
+            settle(&mut alice, &document).await;
+            live.push(alice);
         }
-        let mut alice = Client::connect(server.port, &test_id("alice")).await;
-        assert!(!open(&mut alice, &document).await);
-        alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(300, 1, "{\"a\":1}"))).await;
-        let mut seen = std::collections::BTreeSet::new();
-        loop {
-            let next = next_yjs(&mut watcher).await;
-            if next.kind != FrameKind::Awareness {
-                continue;
-            }
-            let ids = awareness_ids(&next.payload);
-            seen.extend(ids.iter().copied());
-            if ids.contains(&300) {
-                break;
-            }
-        }
-        let share_ids: Vec<u64> = seen.iter().copied().filter(|id| *id < 300).collect();
-        assert_eq!(share_ids, (100..132).collect::<Vec<u64>>(), "the share bound its first 32 ids only");
+        let mut share = share_client(&server, &token(&verifier, false)).await;
+        present(&mut share, &document, &[300], 1, false).await;
+        let seen = ids_until(&mut watcher, 300).await;
+        let alice_ids: Vec<u64> = seen.iter().copied().filter(|id| *id < 300).collect();
+        assert_eq!(alice_ids, (100..132).collect::<Vec<u64>>(), "alice bound the ids of its first 4 connections only");
     })
     .await;
     let over = logs.events_named("an awareness client id over the cap of its principal");
     assert_eq!(over.len(), 1, "one line for the principal: {over:?}");
-    assert_eq!((over[0].field("sender"), over[0].level), (Some("share"), tracing::Level::WARN), "{over:?}");
+    assert_eq!((over[0].field("sender"), over[0].level), (Some("user"), tracing::Level::WARN), "{over:?}");
+}
+
+/// Ruling 56: Yjs makes a new client id for each new `Y.Doc`, so a user who reloads gets a new id each time. A principal
+/// at its cap frees its own oldest bound id that no live member holds, and binds the new one: alice opens and closes
+/// the document 40 times with a new id each time, and each id gets to the room.
+#[tokio::test]
+async fn a_principal_at_its_cap_frees_its_own_idle_ids() {
+    let (server, _clock, _verifier) = server_with(many_frames).await;
+    let document = document_of("d1");
+    let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+    open(&mut watcher, &document).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    for round in 0..40u64 {
+        present(&mut alice, &document, &[1_000 + round], 1, true).await;
+        assert!(ids_until(&mut watcher, 1_000 + round).await.contains(&(1_000 + round)), "the id of open {round}");
+    }
+}
+
+/// Ruling 56, the other principal: a principal at its cap frees only its own ids. A share leaves 32 idle ids (100 to
+/// 131); alice, at its cap with 32 idle ids (200 to 231), binds 240 (it frees 200), and its frame for the share's id
+/// 100 is dropped. The twin: the share still uses its id 100.
+#[tokio::test]
+async fn a_principal_never_frees_the_ids_of_another() {
+    let (server, _clock, verifier) = server_with(many_frames).await;
+    let document = document_of("d1");
+    let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+    open(&mut watcher, &document).await;
+    let mut share = share_client(&server, &token(&verifier, false)).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    for round in 0..4u64 {
+        let ids: Vec<u64> = (0..8).map(|n| 100 + round * 8 + n).collect();
+        present(&mut share, &document, &ids, 1, true).await;
+        let ids: Vec<u64> = (0..8).map(|n| 200 + round * 8 + n).collect();
+        present(&mut alice, &document, &ids, 1, true).await;
+    }
+    present(&mut alice, &document, &[240], 1, false).await;
+    ids_until(&mut watcher, 240).await;
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(100, 9, "{\"a\":1}"))).await;
+    alice.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(241, 1, "{}"))).await;
+    let seen = ids_until(&mut watcher, 241).await;
+    assert!(!seen.contains(&100), "alice cannot take the share's id 100: {seen:?}");
+    present(&mut share, &document, &[100], 9, false).await;
+    assert!(ids_until(&mut watcher, 100).await.contains(&100), "the twin: the share still holds its id 100");
+}
+
+/// Ruling 57: the cap of a share counts for each connection of the share, so 40 anonymous viewers of one link each get
+/// presence.
+#[tokio::test]
+async fn forty_viewers_of_one_link_each_get_presence() {
+    let (server, _clock, verifier) = server_with(many_frames).await;
+    let document = document_of("d1");
+    let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+    open(&mut watcher, &document).await;
+    let token = token(&verifier, false);
+    let mut viewers = Vec::new();
+    for viewer in 0..40u64 {
+        let mut client = share_client(&server, &token).await;
+        present(&mut client, &document, &[500 + viewer], 1, false).await;
+        assert!(ids_until(&mut watcher, 500 + viewer).await.contains(&(500 + viewer)), "viewer {viewer}");
+        viewers.push(client);
+    }
+}
+
+/// Ruling 57: one share connection that opens the document 5,000 times with a new id each time stays at its cap and
+/// keeps presence; the 5,000 ids are more than the room cap of 4,096, so the freed ids leave the room. The twin of the
+/// room cap: another principal still binds an id after them.
+#[tokio::test]
+async fn a_viewer_that_reopens_5000_times_keeps_presence() {
+    let (server, _clock, verifier) = server_with(many_frames).await;
+    let document = document_of("d1");
+    let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+    open(&mut watcher, &document).await;
+    let mut viewer = share_client(&server, &token(&verifier, false)).await;
+    for round in 0..5_000u64 {
+        present(&mut viewer, &document, &[10_000 + round], 1, true).await;
+        ids_until(&mut watcher, 10_000 + round).await;
+    }
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    present(&mut alice, &document, &[300], 1, false).await;
+    ids_until(&mut watcher, 300).await;
+}
+
+/// Ruling 57 (coordinator change): an id of a share is held by its connection. Another viewer of the same link cannot
+/// set or clear it while the holder is a live member: the frame is dropped, with one warn line. The twin: after the
+/// holder leaves, a new connection of the link with the same id (a reconnect) uses it.
+#[tokio::test]
+async fn a_viewer_cannot_change_the_live_id_of_another_viewer() {
+    let (logs, ()) = ferrobase_testlog::capture_async(async {
+        let (server, _clock, verifier) = server_with(many_frames).await;
+        let document = document_of("d1");
+        let mut watcher = Client::connect(server.port, &test_id("bob")).await;
+        open(&mut watcher, &document).await;
+        let token = token(&verifier, false);
+        let mut first = share_client(&server, &token).await;
+        present(&mut first, &document, &[700], 1, false).await;
+        ids_until(&mut watcher, 700).await;
+        let mut second = share_client(&server, &token).await;
+        present(&mut second, &document, &[701], 1, false).await;
+        ids_until(&mut watcher, 701).await;
+        for (clock, state) in [(5, "{\"evil\":1}"), (6, "null"), (7, "{\"evil\":2}")] {
+            second.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(700, clock, state))).await;
+        }
+        // The probe: a frame of the second viewer for its own id comes next.
+        second.send_yjs(&frame(FrameKind::Awareness, &document, 0, awareness(701, 2, "{}"))).await;
+        let next = next_yjs(&mut watcher).await;
+        assert_eq!(awareness_ids(&next.payload), [701], "the frames for the live id 700 were dropped: {next:?}");
+        first.send_yjs(&frame(FrameKind::Close, &document, 0, Vec::new())).await;
+        let left = next_yjs(&mut watcher).await;
+        assert_eq!(awareness_ids(&left.payload), [700], "the leave of the first viewer: {left:?}");
+        let mut again = share_client(&server, &token).await;
+        present(&mut again, &document, &[700], 9, false).await;
+        let back = next_yjs(&mut watcher).await;
+        assert_eq!(awareness_ids(&back.payload), [700], "the twin: a reconnect uses the id: {back:?}");
+    })
+    .await;
+    let held = logs.events_named("an awareness client id of another live connection");
+    assert_eq!(held.len(), 1, "one line: {held:?}");
+    assert_eq!((held[0].field("sender"), held[0].level), (Some("share"), tracing::Level::WARN), "{held:?}");
 }
 
 /// The hub checks the end of a share credential on its own clock too (a layer under the verifier's check): with a

@@ -155,6 +155,12 @@ pub struct Room {
     awareness_warned: Mutex<HashSet<(u64, String)>>,
 }
 
+/// The mark of the line of ruling 55 in the warned set: `u64::MAX`, the server's local id, which no client uses.
+const OVER_CAP_MARK: u64 = u64::MAX;
+
+/// The mark of the line of ruling 57 in the warned set: past 2^53, so no JavaScript client uses it.
+const HELD_MARK: u64 = u64::MAX - 1;
+
 /// The kind of a principal of `RoomConn::principal`, for the log: `user`, `share` or `connection`. Only the kind: the
 /// rest of a principal names a user or a share row.
 fn principal_kind(principal: &str) -> &'static str {
@@ -319,14 +325,21 @@ impl Room {
     /// [`DocError::InvalidUpdate`] when the bytes are not an awareness update; nothing changes.
     pub(crate) fn relay_awareness(&self, from: u64, update: &[u8]) -> Result<(), DocError> {
         let mut awareness = self.awareness();
-        let Some(principal) = self.lock().conns.get(&from).map(|member| member.conn.principal()) else { return Ok(()) };
-        // Ruling 52: an id that another principal used in this room is dropped with no error.
-        let Relayed { update: sent, foreign, over_cap } = awareness.apply_as(from, &principal, update)?;
+        let Some((principal, share)) = self.lock().conns.get(&from).map(|member| (member.conn.principal(), member.conn.share.is_some()))
+        else {
+            return Ok(());
+        };
+        // Ruling 52: an id that another principal used in this room is dropped with no error. Ruling 57: the cap of a
+        // share counts for each of its connections.
+        let Relayed { update: sent, foreign, over_cap, held_by_other } = awareness.apply_as(from, &principal, share, update)?;
         if !foreign.is_empty() {
             self.warn_foreign(&principal, &foreign);
         }
         if over_cap {
-            self.warn_over_cap(&principal);
+            self.warn_once(&principal, OVER_CAP_MARK, "an awareness client id over the cap of its principal: the entry is dropped");
+        }
+        if held_by_other {
+            self.warn_once(&principal, HELD_MARK, "an awareness client id of another live connection: the entry is dropped");
         }
         if sent.is_empty() {
             return Ok(());
@@ -359,20 +372,16 @@ impl Room {
         }
     }
 
-    /// Logs at warn level, once for each principal of the room, that `sender` is at its cap of bound awareness ids
-    /// (ruling 55), with the room and the kind of the principal only. The set of the lines is the leaf lock of
-    /// [`Room::warn_foreign`]; the client id `u64::MAX` (which no client uses) marks a line of the cap.
-    fn warn_over_cap(&self, sender: &str) {
+    /// Logs `message` at warn level, once for each principal of the room and `mark`, with the room and the kind of the
+    /// principal only: a drop at the cap of ruling 55 ([`OVER_CAP_MARK`]), or of an id that another live connection
+    /// holds (ruling 57, [`HELD_MARK`]). The set of the lines is the leaf lock of [`Room::warn_foreign`]; a mark is a
+    /// client id that no client uses.
+    fn warn_once(&self, sender: &str, mark: u64, message: &'static str) {
         let mut warned = self.awareness_warned.lock().unwrap_or_else(PoisonError::into_inner);
-        if warned.len() >= MAX_BOUND_IDS || !warned.insert((u64::MAX, sender.to_string())) {
+        if warned.len() >= MAX_BOUND_IDS || !warned.insert((mark, sender.to_string())) {
             return;
         }
-        tracing::warn!(
-            parent: None,
-            room = %self.document.as_str(),
-            sender = principal_kind(sender),
-            "an awareness client id over the cap of its principal: the entry is dropped"
-        );
+        tracing::warn!(parent: None, room = %self.document.as_str(), sender = principal_kind(sender), "{message}");
     }
 
     /// The synthetic leave of the connection `conn_id`, which left the room (spec 12.5): each other connection gets one

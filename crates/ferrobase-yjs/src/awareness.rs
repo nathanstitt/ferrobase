@@ -4,7 +4,7 @@
 //! The local id of y-octo's `Awareness` is `u64::MAX`, an id that no client uses: y-octo never stores an update for
 //! its local id. An entry for `u64::MAX` is dropped.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use y_octo::{AwarenessState, AwarenessStates};
 
@@ -27,33 +27,47 @@ const VARINT_BYTES: usize = 10;
 /// the memory of a room that many connections join; a new id past it is not taken.
 pub const MAX_BOUND_IDS: usize = 4_096;
 
-/// The most client ids that one principal binds in one room for the life of the room (plan 2d-3 ruling 55), inside
-/// [`MAX_BOUND_IDS`]: a principal that closes and opens the document again keeps its bindings, so without this cap one
-/// principal could bind every place of the room and stop the presence of each later client.
+/// The most client ids that one cap key binds in one room (plan 2d-3 rulings 55 and 57), inside [`MAX_BOUND_IDS`]. The
+/// cap key of a user is the user; the cap key of a share is the share row and the connection, so each viewer of one link
+/// has its own cap. At the cap, the key frees its oldest bound id that no live member holds (ruling 56: Yjs makes a new
+/// client id for each new `Y.Doc`, so each reload of a client brings a new id).
 pub const MAX_IDS_PER_PRINCIPAL: usize = 32;
+
+/// The binding of one client id (ruling 52): the principal that may use it, and the cap key that counts it.
+struct Binding {
+    principal: String,
+    key: String,
+}
 
 /// The awareness states of one room, the connection that introduced each client id, and the principal that each id is
 /// bound to.
 pub struct Awareness {
     states: y_octo::Awareness,
+    /// The live member (connection) that holds each client id; a leave removes its ids.
     owners: BTreeMap<u64, u64>,
-    /// The principal of each client id that a connection used in this room (ruling 52). A leave does not remove it.
-    bound: BTreeMap<u64, String>,
-    /// The number of ids of `bound` of each principal (ruling 55).
-    per_principal: BTreeMap<String, usize>,
+    /// The binding of each client id that a connection used in this room (ruling 52). A leave does not remove it; a
+    /// release of ruling 56 does.
+    bound: BTreeMap<u64, Binding>,
+    /// The ids of `bound`, oldest first (ruling 56).
+    order: VecDeque<u64>,
+    /// The number of ids of `bound` of each cap key (rulings 55 and 57).
+    per_key: BTreeMap<String, usize>,
 }
 
 /// What [`Awareness::apply_as`] gives: the update to send to the other connections, each client id of the update that
-/// it dropped because the id is bound to another principal (with that principal), and whether it dropped a new id
-/// because the principal is at [`MAX_IDS_PER_PRINCIPAL`].
+/// it dropped because the id is bound to another principal (with that principal), whether it dropped a new id because
+/// its cap key is at [`MAX_IDS_PER_PRINCIPAL`] with no idle id to free, and whether it dropped an entry for an id that
+/// another live connection holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Relayed {
     /// The entries that the room took, as an awareness update; empty when nothing is to be sent.
     pub update: Vec<u8>,
     /// The client ids that another principal holds, each with that principal.
     pub foreign: Vec<(u64, String)>,
-    /// True when an entry for a new id was dropped at the cap of the principal.
+    /// True when an entry for a new id was dropped at the cap of its key.
     pub over_cap: bool,
+    /// True when an entry was dropped because another live connection holds its id (ruling 57).
+    pub held_by_other: bool,
 }
 
 impl Default for Awareness {
@@ -161,7 +175,8 @@ impl Awareness {
             states: y_octo::Awareness::new(SERVER_LOCAL_ID),
             owners: BTreeMap::new(),
             bound: BTreeMap::new(),
-            per_principal: BTreeMap::new(),
+            order: VecDeque::new(),
+            per_key: BTreeMap::new(),
         }
     }
 
@@ -173,64 +188,85 @@ impl Awareness {
     /// # Errors
     /// [`DocError::InvalidUpdate`] when the bytes are not an awareness update; nothing is applied.
     pub fn apply_from(&mut self, from: u64, update: &[u8]) -> Result<Vec<u8>, DocError> {
-        Ok(self.apply_as(from, &format!("connection:{from}"), update)?.update)
+        Ok(self.apply_as(from, &format!("connection:{from}"), false, update)?.update)
     }
 
     /// [`Awareness::apply_from`] for a connection of the principal `principal` (a user, or a share credential; plan 2d-3
-    /// ruling 52). A client id is bound to the first principal that uses it, for the life of the room: an entry for an id
-    /// that is bound to another principal is dropped, also after the connection that introduced it left; the same
-    /// principal may use the id again from a new connection. The room binds at most [`MAX_BOUND_IDS`] ids; an entry for a
-    /// new id past them is dropped.
+    /// ruling 52). A client id is bound to the first principal that uses it: an entry for an id that is bound to another
+    /// principal is dropped, also after the connection that introduced it left; the same principal may use the id again
+    /// from a new connection, once no other live connection holds it (ruling 57). Each cap key binds at most
+    /// [`MAX_IDS_PER_PRINCIPAL`] ids: the principal, or with `per_connection` (a share) the principal and `from`. A key at
+    /// its cap frees its oldest id that no live connection holds (ruling 56); with none, the new id is dropped. The room
+    /// binds at most [`MAX_BOUND_IDS`] ids; at that cap the principal frees its own oldest idle id, or the new id is
+    /// dropped.
     ///
     /// # Errors
     /// [`DocError::InvalidUpdate`] when the bytes are not an awareness update; nothing is applied.
-    pub fn apply_as(&mut self, from: u64, principal: &str, update: &[u8]) -> Result<Relayed, DocError> {
+    pub fn apply_as(&mut self, from: u64, principal: &str, per_connection: bool, update: &[u8]) -> Result<Relayed, DocError> {
         let mut own = decode(update)?;
         let mut foreign = Vec::new();
         own.retain(|id, _| match self.bound.get(id) {
-            Some(bound) if bound != principal => {
-                foreign.push((*id, bound.clone()));
+            Some(bound) if bound.principal != principal => {
+                foreign.push((*id, bound.principal.clone()));
                 false
             }
             _ => true,
         });
+        let held_by_other = own.keys().any(|id| self.owners.get(id).is_some_and(|owner| *owner != from));
+        let key = if per_connection { format!("{principal}#{from}") } else { principal.to_string() };
         let free = MAX_IDS_PER_CONNECTION.saturating_sub(self.owners.values().filter(|owner| **owner == from).count());
         let mut new_ids: Vec<u64> = own.keys().copied().filter(|id| *id != SERVER_LOCAL_ID && !self.owners.contains_key(id)).collect();
         new_ids.sort_unstable();
-        let mut room = MAX_BOUND_IDS.saturating_sub(self.bound.len());
-        // Ruling 55: each principal binds at most `MAX_IDS_PER_PRINCIPAL` ids, so one principal cannot fill the room.
-        let mut left = MAX_IDS_PER_PRINCIPAL.saturating_sub(self.per_principal.get(principal).copied().unwrap_or(0));
+        // The ids of this update are never freed for one of its own new ids.
+        let keep: BTreeSet<u64> = own.keys().copied().collect();
         let mut over_cap = false;
-        let claimed: BTreeSet<u64> = new_ids
-            .into_iter()
-            .take(free)
-            .filter(|id| {
-                if self.bound.contains_key(id) {
-                    return true;
-                }
-                if left == 0 {
-                    over_cap = true;
-                    return false;
-                }
-                let fits = room > 0;
-                room = room.saturating_sub(1);
-                left = left.saturating_sub(usize::from(fits));
-                fits
-            })
-            .collect();
+        let mut claimed = BTreeSet::new();
+        for id in new_ids.into_iter().take(free) {
+            if self.bound.contains_key(&id) {
+                claimed.insert(id);
+                continue;
+            }
+            if self.per_key.get(&key).copied().unwrap_or(0) >= MAX_IDS_PER_PRINCIPAL && !self.release_idle(&keep, |bound| bound.key == key)
+            {
+                over_cap = true;
+                continue;
+            }
+            if self.bound.len() >= MAX_BOUND_IDS && !self.release_idle(&keep, |bound| bound.principal == principal) {
+                continue;
+            }
+            self.bound.insert(id, Binding { principal: principal.to_string(), key: key.clone() });
+            self.order.push_back(id);
+            let count = self.per_key.entry(key.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            claimed.insert(id);
+        }
         own.retain(|id, _| claimed.contains(id) || self.owners.get(id) == Some(&from));
         for id in own.keys() {
             self.owners.insert(*id, from);
-            if !self.bound.contains_key(id) {
-                self.bound.insert(*id, principal.to_string());
-                let count = self.per_principal.entry(principal.to_string()).or_insert(0);
-                *count = count.saturating_add(1);
-            }
         }
         self.states.apply_update(own.clone());
         let held = self.states.get_states();
         own.retain(|id, state| held.get(id) == Some(state));
-        Ok(Relayed { update: encode(own).unwrap_or_default(), foreign, over_cap })
+        Ok(Relayed { update: encode(own).unwrap_or_default(), foreign, over_cap, held_by_other })
+    }
+
+    /// Frees the oldest bound id that `releasable` takes, that no live connection holds and that is not in `keep`
+    /// (ruling 56). False when there is none.
+    fn release_idle(&mut self, keep: &BTreeSet<u64>, releasable: impl Fn(&Binding) -> bool) -> bool {
+        let found = self
+            .order
+            .iter()
+            .position(|id| !keep.contains(id) && !self.owners.contains_key(id) && self.bound.get(id).is_some_and(&releasable));
+        let Some(id) = found.and_then(|at| self.order.remove(at)) else { return false };
+        if let Some(binding) = self.bound.remove(&id)
+            && let Some(count) = self.per_key.get_mut(&binding.key)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.per_key.remove(&binding.key);
+            }
+        }
+        true
     }
 
     /// The synthetic leave of connection `from` (spec 12.5): each of its ids set to null with clock + 1. The room

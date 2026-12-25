@@ -275,7 +275,9 @@ impl ferrobase_sync::rooms::share::ShareVerifier for ShareTokens {
         // two packages only: no token, no row and no user.
         let document_package = claims.document.collection.package().map(PackageName::as_str);
         if document_package != Some(package.as_str()) {
+            // No parent span: a caller's span can name a user (review N1).
             tracing::info!(
+                parent: None,
                 minter = %package,
                 document_package = document_package.unwrap_or("core"),
                 "a share token for a document of another package"
@@ -1271,15 +1273,19 @@ mod tests {
         let own = json!({"c": "notes/docs", "i": "r1", "f": "body", "r": "read", "s": ["notes/links", "l1"]});
         let foreign_token = signed("notes", &share_payload(SHARE_PURPOSE, "notes", &foreign, 2_000_000));
         let own_token = signed("notes", &share_payload(SHARE_PURPOSE, "notes", &own, 2_000_000));
-        let (logs, (foreign_claims, own_claims)) =
-            ferrobase_testlog::capture(|| (verifier.verify(&foreign_token), verifier.verify(&own_token)));
+        // Review N1: a call from a span that names a user puts no user in the line.
+        let (logs, (foreign_claims, own_claims)) = ferrobase_testlog::capture(|| {
+            let _user = tracing::info_span!("connection", user.id = "u1-of-a-span").entered();
+            (verifier.verify(&foreign_token), verifier.verify(&own_token))
+        });
         assert_eq!(foreign_claims.map(|claims| claims.document.collection.to_string()), Ok("crm/docs".to_string()));
         assert!(own_claims.is_ok());
         let lines = logs.events_named("a share token for a document of another package");
         assert_eq!(lines.len(), 1, "one line, for the foreign document only: {lines:?}");
         assert_eq!((lines[0].field("minter"), lines[0].field("document_package")), (Some("notes"), Some("crm")), "{lines:?}");
         let text = format!("{:?}", lines[0]);
-        for secret in [foreign_token.as_str(), "r1", "l1"] {
+        assert!(lines[0].spans.is_empty(), "the line has no parent span: {text}");
+        for secret in [foreign_token.as_str(), "r1", "l1", "u1-of-a-span"] {
             assert!(!text.contains(secret), "the line holds no token and no row: {text}");
         }
     }
