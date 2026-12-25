@@ -5,23 +5,55 @@ import { type ChildProcess, spawn } from 'node:child_process'
 import { isIP } from 'node:net'
 import { createInterface } from 'node:readline'
 import { isSessionAnswer, type SessionAnswer, sessionAnswerProblem } from './auth/http.ts'
+import { keysOf, signedOutKeyOf } from './auth/storage.ts'
+
+/**
+ * The localStorage keys of the web client (`createAuth({ url })`) for the server at `url`: `user` holds the id of the last
+ * signed-in user, and `signedOut` is the mark of a local sign-out. At its start the web client refreshes with the cookie
+ * only when `user` is there and `signedOut` is not, so a browser test that puts a session cookie into a context with no
+ * form also puts the user id under `user` (`@ferrobase/playwright` does both).
+ */
+export function webSessionKeys(url: string): { readonly user: string; readonly signedOut: string } {
+    const base = url.replace(/\/+$/, '')
+    return { user: keysOf(base).user, signedOut: signedOutKeyOf(base) }
+}
 
 /** A running `ferrobase test-server`. */
 export interface TestServer {
     /** The base URL of the server, `http://127.0.0.1:<port>`. */
     readonly url: string
     /**
+     * The process id of the server, a child process of this process. A test of the harness checks with it that no server
+     * outlives the process that started it.
+     */
+    readonly pid: number
+    /**
      * The JS listeners of the app, by full name (`notes.hello`): `test-server` binds each one on `127.0.0.1` with a free
      * port, plain (no TLS). A test connects with `node:net`: `net.connect(server.listeners['notes.hello'])`.
      */
     readonly listeners: Readonly<Record<string, ListenerAddress>>
     /**
-     * The start of the seed clock, when the app has a seed (else `undefined`): `day` is its UTC day `YYYY-MM-DD` and
-     * `startMs` the time where `Date` of the seed starts (UTC noon of the day for `seed.clock` `today` or a day; midnight of
-     * `2026-01-01` for `fixed`); `utcOffsetMinutes` is `seed.utcOffsetMinutes` (0 by default). A test anchors its expected
-     * dates on it.
+     * The seed of the server, when the app has a seed (else `undefined`): `day` is the UTC day `YYYY-MM-DD` of the seed
+     * clock and `startMs` the time where `Date` of the seed starts (UTC noon of the day for `seed.clock` `today` or a day;
+     * midnight of `2026-01-01` for `fixed`); `utcOffsetMinutes` is `seed.utcOffsetMinutes` (0 by default); `env` is the
+     * seed environment and `key` the key of the snapshot. The clock of the server starts at `startMs`. A test anchors its
+     * expected dates on it.
      */
     readonly seed?: SeedStart
+    /**
+     * The setup token of the server while no user is a superuser (else `undefined`): `POST /api/auth/setup` with it makes
+     * the first superuser. It is the bare token, also when `auth.urls.setup` is set. After `reset()` it is the token of the
+     * new database.
+     */
+    readonly setupToken?: string
+    /**
+     * Puts the server back at its start under the same URL: the seed snapshot (or an empty database), the clock at the seed
+     * start (or the real time), a new setup token. Open sync sockets close with 1012. The result is the seed and the setup
+     * token of the new database, which `seed` and `setupToken` give from then on. `throttles: true` makes the new database
+     * count the auth throttles (spec 14.2), `false` holds them; left out, they are as `startServer` set them (held by
+     * default). A test of a limit resets with `{ throttles: true }`; the next `reset()` holds them again.
+     */
+    reset(options?: { throttles?: boolean }): Promise<ResetAnswer>
     /**
      * `fetch` of `path` against `url`. With `origin: true` the request has the app's own `Origin` (the server's URL), as a
      * page of the app sends it: a route that starts a session then answers with the refresh cookie (`Set-Cookie`). Note:
@@ -49,12 +81,24 @@ export interface TestServer {
         idle(): Promise<void>
     }
     readonly hooks: {
-        /** Resolves when no `after` hook is queued or running. */
-        settled(): Promise<void>
+        /**
+         * Resolves when no `after` run is running or due. A run that waits for a later retry does not hold it. The counts are
+         * since the start or the last reset: `afterFailed`, the runs that failed at their last attempt, and `afterAttemptsFailed`, all the
+         * failed attempts (the last attempts included).
+         */
+        settled(): Promise<HooksSettled>
     }
     readonly clock: {
-        /** Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since the Unix epoch. */
+        /**
+         * Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since
+         * the Unix epoch.
+         */
         advance(ms: number): Promise<number>
+        /**
+         * The time of the server now, in ms since the Unix epoch. The browser clock does not follow it: a test that needs
+         * the browser to agree calls `page.clock.setSystemTime(await server.clock.now())`.
+         */
+        now(): Promise<number>
     }
     /**
      * Makes a user (a role of `options.role`, `member` when absent) and a session of it, with the code of the auth service,
@@ -69,6 +113,55 @@ export interface TestServer {
      * email, and with `invalid_email` when the text is no email.
      */
     signInAs(email: string): Promise<SignedIn>
+    /**
+     * As `signInAs`, for a browser: the session also has a refresh token, which is only in `setCookie`, the `Set-Cookie`
+     * value of the answer (`__Host-fb_refresh=...; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=...`, the cookie of a
+     * browser sign-in). A Playwright test posts it into the cookie jar of its browser context; at its start the web client
+     * refreshes the session with it. Rejects as `signInAs` does.
+     */
+    session(email: string, options: { cookie: true }): Promise<BrowserSession>
+    /**
+     * As `session(email, { cookie: true })`, but the cookie stays on the server: the answer has `claim`, a code that
+     * `POST /_test/claim` with the body `{"code": claim}` (JSON, no control token) takes one time, within 30 s of the server
+     * clock, for the `Set-Cookie` of this session. A browser context posts the code through its own `request`, so the cookie
+     * lands in its jar and the control token is never in a request of the browser (nor in a Playwright trace).
+     * `@ferrobase/playwright` does this in `signInPage`. Rejects as `signInAs` does.
+     */
+    sessionClaim(email: string): Promise<ClaimedSession>
+    /**
+     * The mails that the server captured (it sends none), the oldest first, only those to `to` and of `kind` when they are
+     * given. The server keeps the last 1,000; `reset()` empties them. A mail of auth (an invite, a reset link) goes through a
+     * queue after the request that caused it: with `settle` (the default `true`) the server first waits until that queue
+     * is empty and no mail of it is in progress. The wait ends when the queue drains; it does not wait for a mail that no
+     * request queued. `settle: false` reads at once. A mail of `mail.send` of server code (`kind` `app`) is there when
+     * `mail.send` has answered; a bcc recipient of it is only in `recipients.bcc`, as the server never writes it in a
+     * header. The list is empty when the server sends by SMTP.
+     */
+    mail(filter?: { to?: string; kind?: string; settle?: boolean }): Promise<CapturedMail[]>
+    /**
+     * The mails that auth did not send and that no error reports, the oldest first, with the filters and the settle of
+     * `mail()` (the same answer of the server). `reason` is one of {@link DROP_REASONS}. A test checks here instead of
+     * waiting for a mail that will not come. The server keeps the last 1,000; `reset()` empties them.
+     */
+    droppedMail(filter?: { to?: string; kind?: string; settle?: boolean }): Promise<DroppedMail[]>
+    /** The pushes that the server captured (it sends none), the oldest first: the last 100. */
+    push(): Promise<CapturedPush[]>
+    /**
+     * Numbers of the server now: `openSockets` is the sync sockets that are open, `droppedMails` the mails that auth
+     * dropped since the start or the last reset (also those past the last 1,000 of `droppedMail()`).
+     */
+    stats(): Promise<{ openSockets: number; droppedMails: number }>
+    /**
+     * Reads and writes records with full authority, as server code does: validation, the constraints and the hooks of the
+     * server code apply, the rules do not. `get` gives `null` for no record. `create` gives the stored record (a new id
+     * when `data` has none). A refusal rejects with the code of the server (`invalid_row`, `not_found`, ...).
+     */
+    readonly records: {
+        get(collection: string, id: string): Promise<StoredRecord | null>
+        create(collection: string, data: Readonly<Record<string, unknown>>): Promise<StoredRecord>
+        update(collection: string, id: string, data: Readonly<Record<string, unknown>>): Promise<StoredRecord>
+        delete(collection: string, id: string): Promise<void>
+    }
     /** Closes the stdin of the server and waits for its exit. The server removes its data directory at its end. */
     stop(): Promise<void>
 }
@@ -85,6 +178,14 @@ export interface SeedStart {
     readonly startMs: number
     /** `seed.utcOffsetMinutes`: the minutes that the seed's local midnight comes before UTC midnight, -840 to 840. */
     readonly utcOffsetMinutes: number
+    readonly env: string
+    readonly key: string
+}
+
+/** What `TestServer.reset` gives: the seed and the setup token of the new database, as the ready line has them. */
+export interface ResetAnswer {
+    readonly seed?: SeedStart
+    readonly setupToken?: string
 }
 
 /** The most minutes of `seed.utcOffsetMinutes` either side of UTC. */
@@ -100,6 +201,104 @@ export interface SignedIn {
     /** `TestServer.fetchFrom` as this user: the request has the bearer and `X-Forwarded-For: <address>`. */
     fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
 }
+
+/** A session of `TestServer.session` with `cookie: true`. */
+export interface BrowserSession extends SignedIn {
+    /** The `Set-Cookie` value of the refresh token of the session. */
+    readonly setCookie: string
+}
+
+/** A session of `TestServer.sessionClaim`. */
+export interface ClaimedSession extends SignedIn {
+    /** The single-use code of `/_test/claim` for the refresh cookie of the session. */
+    readonly claim: string
+}
+
+/** The path of the claim route of `TestServer.sessionClaim`. */
+export const CLAIM_PATH = '/_test/claim'
+
+/** A mail that the server captured. The fields after `replyTo` are those of a mail of server code that it has. */
+export interface CapturedMail {
+    /** The address; for a mail of server code, the first `to` address. */
+    readonly to: string
+    /** What the mail is for: `app` (server code), `invite`, `reset`, `verify`, `email_change`, ... */
+    readonly kind: string
+    readonly subject: string
+    readonly text: string
+    readonly html: string | null
+    /** The link of a mail of auth (`auth.urls.*`), else `null`. */
+    readonly link: string | null
+    readonly replyTo: string | null
+    readonly replyToName?: string
+    /** The name that replaces the name of `mail.from`. */
+    readonly fromName?: string
+    readonly recipients?: { readonly to: CapturedAddress[]; readonly cc?: CapturedAddress[]; readonly bcc?: CapturedAddress[] }
+    /** The headers of a mail of server code (`Auto-Submitted`, `X-Ferrobase-Origin` and the one app header, if any). */
+    readonly headers?: Readonly<Record<string, string>>
+    /** What each attachment is: its filename, its type, its size in bytes and the lower-hex SHA-256 of its content, never the content. */
+    readonly attachments?: CapturedAttachment[]
+}
+
+/** A recipient of a `CapturedMail`. */
+export interface CapturedAddress {
+    readonly address: string
+    readonly name?: string
+}
+
+/** An attachment of a `CapturedMail`: what it is, never its content. */
+export interface CapturedAttachment {
+    readonly name: string
+    readonly type: string
+    readonly bytes: number
+    readonly sha256: string
+}
+
+/** A mail that auth did not send, and no error reports it. */
+export interface DroppedMail {
+    /** The address in its normal form (lower case), or `null` when the request named no valid one. */
+    readonly to: string | null
+    /** What the mail was for: `reset`, `otp`, `invite`, `verify`, `email_change`, ... */
+    readonly kind: string
+    readonly reason: DropReason
+}
+
+/**
+ * Why auth did not send a mail:
+ * - `throttled`: a limit of class M (spec 14.2); only when the throttles count.
+ * - `unknown_target`: no user can take the mail. A password reset or a sign-in code for an address of no user, a request
+ *   that named no valid address, or an email verification, an invite sent again or a manager's reset link (with `sendMail` and
+ *   no `sendTo`) of a user with no address (`to` is `null` for all but the first). The route sends no mail, and its
+ *   answer does not show it.
+ * - `queue_full`: the mail queue of auth was full.
+ * - `lookup_bound`: a sign-in code request got no task, because too many lookups ran at one time.
+ * - `render_failed`: the mail templates did not render the mail.
+ * - `failed`: the lookup of a password reset or a sign-in code request failed after the answer (a storage error or a failure of
+ *   the random source).
+ */
+export const DROP_REASONS = ['throttled', 'unknown_target', 'queue_full', 'lookup_bound', 'render_failed', 'failed'] as const
+
+/** One of {@link DROP_REASONS}. */
+export type DropReason = (typeof DROP_REASONS)[number]
+
+function isDropReason(value: unknown): value is DropReason {
+    return DROP_REASONS.some((reason) => reason === value)
+}
+
+/** A push that the server captured: one device of one send. It holds no device token. */
+export interface CapturedPush {
+    /** The time of the send, on the clock of the server. */
+    readonly at: number
+    readonly device: string
+    readonly user: string
+    readonly platform: 'ios' | 'android'
+    readonly environment: 'production' | 'sandbox'
+    readonly bundle: string
+    /** iOS: `{headers, body}`. Android: the FCM `message` with no `token`. */
+    readonly payload: unknown
+}
+
+/** A record as the server stored it. */
+export type StoredRecord = Readonly<Record<string, unknown>> & { readonly id: string }
 
 /** The `init` of `TestServer.fetch`: `origin: true` adds the app's own `Origin`. */
 export type TestFetchInit = RequestInit & { origin?: boolean }
@@ -129,7 +328,14 @@ interface Exit {
 const STDERR_TAIL = 8192
 
 function isReady(event: unknown): event is { event: 'ready'; url: string } {
-    return typeof event === 'object' && event !== null && 'event' in event && event.event === 'ready' && 'url' in event && typeof event.url === 'string'
+    return (
+        typeof event === 'object' &&
+        event !== null &&
+        'event' in event &&
+        event.event === 'ready' &&
+        'url' in event &&
+        typeof event.url === 'string'
+    )
 }
 
 /** The host of each JS listener of `test-server`: it binds each one on the IPv4 loopback address. */
@@ -156,8 +362,9 @@ function listenersOf(event: object): Record<string, ListenerAddress> {
 }
 
 /**
- * The `seed` of a ready line (`"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes}`), or
- * `undefined` when the line has none. A value of another shape throws: the harness does not guess the day of a seed.
+ * The `seed` of a ready line or of a reset answer (`"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes":
+ * minutes, "env": name, "key": key}`), or `undefined` when it has none. A value of another shape throws: the harness does
+ * not guess the day of a seed.
  */
 function seedOf(event: object): SeedStart | undefined {
     if (!('seed' in event) || event.seed === undefined) return undefined
@@ -174,11 +381,35 @@ function seedOf(event: object): SeedStart | undefined {
         !('utcOffsetMinutes' in given) ||
         typeof given.utcOffsetMinutes !== 'number' ||
         !Number.isInteger(given.utcOffsetMinutes) ||
-        Math.abs(given.utcOffsetMinutes) > MAX_UTC_OFFSET_MINUTES
+        Math.abs(given.utcOffsetMinutes) > MAX_UTC_OFFSET_MINUTES ||
+        !('env' in given) ||
+        typeof given.env !== 'string' ||
+        !('key' in given) ||
+        typeof given.key !== 'string'
     ) {
-        throw new Error(`the ready line has a seed that is not {day, startMs, utcOffsetMinutes}: ${JSON.stringify(given)}`)
+        throw new Error(`the seed is not {day, startMs, utcOffsetMinutes, env, key}: ${JSON.stringify(given)}`)
     }
-    return { day: given.day, startMs: given.startMs, utcOffsetMinutes: given.utcOffsetMinutes }
+    return { day: given.day, startMs: given.startMs, utcOffsetMinutes: given.utcOffsetMinutes, env: given.env, key: given.key }
+}
+
+/** The `setupToken` of a ready line or of a reset answer, or `undefined` when it has none; another value throws. */
+function setupTokenOf(event: object): string | undefined {
+    if (!('setupToken' in event) || event.setupToken === undefined) return undefined
+    if (typeof event.setupToken !== 'string') throw new Error(`the setupToken is not a text: ${JSON.stringify(event.setupToken)}`)
+    return event.setupToken
+}
+
+/**
+ * The header of the control token: `test-server` refuses each `/_test` call that does not send the `controlToken` of its
+ * ready line in it (403 `forbidden`).
+ */
+export const CONTROL_HEADER = 'x-ferrobase-control'
+
+/** The `controlToken` of a ready line, or `undefined` when it has none; another value throws. */
+function controlTokenOf(event: object): string | undefined {
+    if (!('controlToken' in event) || event.controlToken === undefined) return undefined
+    if (typeof event.controlToken !== 'string') throw new Error('the controlToken of the ready line is not a text')
+    return event.controlToken
 }
 
 /** What `launch` gives once the child printed its ready line. */
@@ -187,6 +418,8 @@ interface Launched {
     url: string
     listeners: Record<string, ListenerAddress>
     seed: SeedStart | undefined
+    setupToken: string | undefined
+    controlToken: string | undefined
     exited: Promise<Exit>
     stderr: () => string
 }
@@ -230,22 +463,31 @@ function launch(binary: string, args: string[]): Promise<Launched> {
             if (!isReady(event)) return
             let listeners: Record<string, ListenerAddress>
             let seed: SeedStart | undefined
+            let setupToken: string | undefined
+            let controlToken: string | undefined
             try {
                 listeners = listenersOf(event)
                 seed = seedOf(event)
+                setupToken = setupTokenOf(event)
+                controlToken = controlTokenOf(event)
             } catch (error) {
                 child.kill('SIGTERM')
                 rejectStart(error)
                 return
             }
-            resolveStart({ child, url: event.url, listeners, seed, exited, stderr: () => stderr })
+            resolveStart({ child, url: event.url, listeners, seed, setupToken, controlToken, exited, stderr: () => stderr })
         })
     })
 }
 
 function isUser(answer: unknown): answer is { id: string; token: string } {
     return (
-        typeof answer === 'object' && answer !== null && 'id' in answer && typeof answer.id === 'string' && 'token' in answer && typeof answer.token === 'string'
+        typeof answer === 'object' &&
+        answer !== null &&
+        'id' in answer &&
+        typeof answer.id === 'string' &&
+        'token' in answer &&
+        typeof answer.token === 'string'
     )
 }
 
@@ -267,6 +509,7 @@ async function fetchFrom(url: string, trustProxy: boolean, address: string, path
     if (!trustProxy) throw new Error('fetchFrom needs startServer({ trustProxy: true }): without a trusted proxy the server ignores X-Forwarded-For')
     if (isIP(address) === 0) throw new TypeError(`fetchFrom: the address must be an IPv4 or IPv6 address, not ${JSON.stringify(address)}`)
     const headers = new Headers(init?.headers)
+    // `forEach`, not `for … of`: a project that has the DOM lib without `DOM.Iterable` (e2e/stock) type-checks this file too.
     more?.forEach((value, name) => headers.set(name, value))
     headers.set('X-Forwarded-For', address)
     return fetch(new URL(path, url), { ...init, headers })
@@ -282,6 +525,21 @@ function signedIn(url: string, path: string, answer: unknown, trustProxy: boolea
         fetch: bearerFetch(url, token),
         fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init, new Headers({ Authorization: `Bearer ${token}` })),
     }
+}
+
+/** The answer of `server.hooks.settled()`: the failed `after` runs and the failed attempts since the start or the last reset. */
+export interface HooksSettled {
+    afterFailed: number
+    afterAttemptsFailed: number
+}
+
+/** The counts of an answer of `/_test/settled`; any other answer is an error. */
+function hooksSettled(answer: unknown): HooksSettled {
+    if (typeof answer === 'object' && answer !== null && 'afterFailed' in answer && 'afterAttemptsFailed' in answer) {
+        const { afterFailed, afterAttemptsFailed } = answer
+        if (typeof afterFailed === 'number' && typeof afterAttemptsFailed === 'number') return { afterFailed, afterAttemptsFailed }
+    }
+    throw new Error(`/_test/settled answered ${JSON.stringify(answer)}`)
 }
 
 /**
@@ -323,69 +581,338 @@ function serverFetch(url: string, path: string, init?: TestFetchInit): Promise<R
     return fetch(new URL(path, url), { ...rest, headers })
 }
 
-async function control(url: string, path: string, body: unknown): Promise<unknown> {
-    // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
-    const response = await fetch(new URL(path, url), {
+/** The server of a control call: its URL and the control token of its ready line. */
+interface ControlTarget {
+    url: string
+    token: string | undefined
+}
+
+/** `POST` of a control route: the answer as it came. */
+async function post(target: ControlTarget, path: string, body: unknown): Promise<Response> {
+    if (target.token === undefined) throw new Error(`${path}: the ready line of the server has no controlToken`)
+    // `Content-Type`, `Host` and the control token are what the control routes require (they refuse a form post, a
+    // rebound name and a caller that did not read the ready line).
+    return fetch(new URL(path, target.url), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Host: new URL(url).host },
+        headers: { 'Content-Type': 'application/json', Host: new URL(target.url).host, [CONTROL_HEADER]: target.token },
         body: JSON.stringify(body),
     })
+}
+
+/** The JSON body of an answer of a control route; an answer that is not 2xx throws with its status and text. */
+async function bodyOf(path: string, response: Response): Promise<unknown> {
     const text = await response.text()
     if (!response.ok) throw new Error(`${path} answered ${response.status}: ${text}`)
     return JSON.parse(text)
+}
+
+async function control(target: ControlTarget, path: string, body: unknown): Promise<unknown> {
+    return bodyOf(path, await post(target, path, body))
+}
+
+/** The array `key` of an answer of `path`; another answer throws. */
+function listOf(path: string, answer: unknown, key: string): unknown[] {
+    if (typeof answer !== 'object' || answer === null || !(key in answer)) throw new Error(`${path} answered ${JSON.stringify(answer)}`)
+    const list: unknown = Reflect.get(answer, key)
+    if (!Array.isArray(list)) throw new Error(`${path} answered ${JSON.stringify(answer)}`)
+    return list
+}
+
+/** A text or `null`: the type of a field of a captured mail that the mail may not have. */
+function isTextOrNull(value: unknown): value is string | null {
+    return value === null || typeof value === 'string'
+}
+
+function isMail(value: unknown): value is CapturedMail {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'to' in value &&
+        typeof value.to === 'string' &&
+        'kind' in value &&
+        typeof value.kind === 'string' &&
+        'subject' in value &&
+        typeof value.subject === 'string' &&
+        'text' in value &&
+        typeof value.text === 'string' &&
+        'html' in value &&
+        isTextOrNull(value.html) &&
+        'link' in value &&
+        isTextOrNull(value.link) &&
+        'replyTo' in value &&
+        isTextOrNull(value.replyTo) &&
+        isOptional(value, 'replyToName', isText) &&
+        isOptional(value, 'fromName', isText) &&
+        isOptional(value, 'recipients', isRecipients) &&
+        isOptional(value, 'headers', isHeaders) &&
+        isOptional(value, 'attachments', isAttachments)
+    )
+}
+
+function isText(value: unknown): value is string {
+    return typeof value === 'string'
+}
+
+/** True when `object` has no `key`, or has it with a value that passes `check`. */
+function isOptional(object: object, key: string, check: (value: unknown) => boolean): boolean {
+    return !(key in object) || check(Reflect.get(object, key))
+}
+
+function isAddress(value: unknown): value is CapturedAddress {
+    return typeof value === 'object' && value !== null && 'address' in value && isText(value.address) && isOptional(value, 'name', isText)
+}
+
+function isAddresses(value: unknown): value is CapturedAddress[] {
+    return Array.isArray(value) && value.every(isAddress)
+}
+
+/** `{to, cc?, bcc?}`, each a list of `{address, name?}`. */
+function isRecipients(value: unknown): boolean {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'to' in value &&
+        isAddresses(value.to) &&
+        isOptional(value, 'cc', isAddresses) &&
+        isOptional(value, 'bcc', isAddresses)
+    )
+}
+
+function isHeaders(value: unknown): boolean {
+    return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every(isText)
+}
+
+function isAttachment(value: unknown): value is CapturedAttachment {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'name' in value &&
+        isText(value.name) &&
+        'type' in value &&
+        isText(value.type) &&
+        'bytes' in value &&
+        typeof value.bytes === 'number' &&
+        'sha256' in value &&
+        isText(value.sha256)
+    )
+}
+
+function isAttachments(value: unknown): boolean {
+    return Array.isArray(value) && value.every(isAttachment)
+}
+
+function isDroppedMail(value: unknown): value is DroppedMail {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'to' in value &&
+        isTextOrNull(value.to) &&
+        'kind' in value &&
+        typeof value.kind === 'string' &&
+        'reason' in value &&
+        isDropReason(value.reason)
+    )
+}
+
+/** The answer of `/_test/mail`: both lists, each item checked; another answer throws. */
+function mailAnswerOf(answer: unknown): { mails: CapturedMail[]; dropped: DroppedMail[] } {
+    const path = '/_test/mail'
+    return {
+        mails: itemsOf(path, listOf(path, answer, 'mails'), isMail),
+        dropped: itemsOf(path, listOf(path, answer, 'dropped'), isDroppedMail),
+    }
+}
+
+function isPush(value: unknown): value is CapturedPush {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        'at' in value &&
+        typeof value.at === 'number' &&
+        'device' in value &&
+        typeof value.device === 'string' &&
+        'user' in value &&
+        typeof value.user === 'string' &&
+        'platform' in value &&
+        (value.platform === 'ios' || value.platform === 'android') &&
+        'environment' in value &&
+        (value.environment === 'production' || value.environment === 'sandbox') &&
+        'bundle' in value &&
+        typeof value.bundle === 'string' &&
+        'payload' in value
+    )
+}
+
+/** Each item of `list` when each one passes `check`; else it throws. */
+function itemsOf<T>(path: string, list: unknown[], check: (value: unknown) => value is T): T[] {
+    const items: T[] = []
+    for (const item of list) {
+        if (!check(item)) throw new Error(`${path} answered an item of another shape: ${JSON.stringify(item)}`)
+        items.push(item)
+    }
+    return items
+}
+
+function isStoredRecord(value: unknown): value is StoredRecord {
+    return typeof value === 'object' && value !== null && 'id' in value && typeof value.id === 'string'
+}
+
+/** The `record` of an answer of `/_test/record`; another answer throws. */
+function recordOf(answer: unknown): StoredRecord {
+    const record = typeof answer === 'object' && answer !== null && 'record' in answer ? answer.record : undefined
+    if (!isStoredRecord(record)) throw new Error(`/_test/record answered ${JSON.stringify(answer)}`)
+    return record
 }
 
 /**
  * Starts `ferrobase test-server` for `app`. The binary is `binary`, else `FERROBASE_BIN`, else `ferrobase` on the PATH. A
  * test gives `binary`, so that it does not change the environment of its own process. `env` is the seed environment
  * (`--env`; left out: the setting `seed.env`, else `test`): an app that a package seeds starts with the seeded rows of that
- * environment. `trustProxy` (`--trusted-proxy 127.0.0.1/32`) makes the loopback address a trusted proxy: the server then
- * reads `X-Forwarded-For` of the test's own requests, so that `fetchFrom` can set the client address of a request.
+ * environment. `settings` are settings of the server, each one passed as `--set <key>=<value>` (`mail.*`, `push.*`,
+ * `tls.*`, `http.publicUrl` and `listeners.*` are the server's own and are refused). In a link template
+ * (`auth.urls.reset`, `verify`, `emailChange`, `invite`, `setup`, `oauthReturn`) a leading `{origin}` is the origin of the
+ * server, whose port is not known before the start: `{ 'auth.urls.invite': '{origin}/invite#token={token}' }`. The auth
+ * throttles (spec 14.2) are held by default, since one test worker is one client address; `throttles: true` counts them
+ * as `serve` does (`--set test.throttles=on`), for the tests of a limit. `trustProxy` (`--trusted-proxy 127.0.0.1/32`)
+ * makes the loopback address a trusted proxy: the server then reads `X-Forwarded-For` of the test's own requests, so
+ * that `fetchFrom` can set the client address of a request. A reset keeps it.
  */
-export async function startServer(options: { app: string; prebuilt?: string; env?: string; binary?: string; trustProxy?: boolean }): Promise<TestServer> {
+export async function startServer(options: {
+    app: string
+    prebuilt?: string
+    env?: string
+    settings?: Readonly<Record<string, string>>
+    throttles?: boolean
+    trustProxy?: boolean
+    binary?: string
+}): Promise<TestServer> {
     const binary = options.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase'
     const trustProxy = options.trustProxy === true
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
     if (trustProxy) args.push('--trusted-proxy', '127.0.0.1/32')
-    const { child, url, listeners, seed, exited, stderr } = await launch(binary, args)
+    for (const [key, value] of Object.entries(options.settings ?? {})) args.push('--set', `${key}=${value}`)
+    if (options.throttles !== undefined) args.push('--set', `test.throttles=${options.throttles ? 'on' : 'off'}`)
+    const launched = await launch(binary, args)
+    const { child, url, listeners, exited, stderr } = launched
+    // A child that printed its ready line was spawned, so it has a pid.
+    const pid = child.pid
+    if (pid === undefined) throw new Error('ferrobase test-server has no process id')
+    // Each control call sends the control token of the ready line; a reset keeps it.
+    const target: ControlTarget = { url, token: launched.controlToken }
+    // The seed and the setup token of the current database: a reset replaces them.
+    let current: ResetAnswer = { seed: launched.seed, setupToken: launched.setupToken }
+    const advanceClock = async (ms: number) => {
+        const answer = await control(target, '/_test/clock', { advanceMs: ms })
+        if (typeof answer !== 'object' || answer === null || !('now' in answer) || typeof answer.now !== 'number') {
+            throw new Error(`/_test/clock answered ${JSON.stringify(answer)}`)
+        }
+        return answer.now
+    }
     return {
         url,
+        pid,
         listeners,
-        seed,
+        get seed() {
+            return current.seed
+        },
+        get setupToken() {
+            return current.setupToken
+        },
+        async reset(options) {
+            const answer = await control(target, '/_test/reset', { throttles: options?.throttles })
+            if (typeof answer !== 'object' || answer === null) throw new Error(`/_test/reset answered ${JSON.stringify(answer)}`)
+            current = { seed: seedOf(answer), setupToken: setupTokenOf(answer) }
+            return current
+        },
         fetch: (path, init) => serverFetch(url, path, init),
         adopt: (answer) => adopted(url, answer, trustProxy),
         fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init),
         jobs: {
             async idle() {
-                await control(url, '/_test/jobs-idle', {})
+                await control(target, '/_test/jobs-idle', {})
             },
         },
         hooks: {
             async settled() {
-                await control(url, '/_test/settled', {})
+                return hooksSettled(await control(target, '/_test/settled', {}))
             },
         },
         clock: {
-            async advance(ms) {
-                const answer = await control(url, '/_test/clock', { advanceMs: ms })
-                if (typeof answer !== 'object' || answer === null || !('now' in answer) || typeof answer.now !== 'number') {
-                    throw new Error(`/_test/clock answered ${JSON.stringify(answer)}`)
-                }
-                return answer.now
-            },
+            advance: (ms) => advanceClock(ms),
+            now: () => advanceClock(0),
         },
         async signIn(options) {
-            return signedIn(url, '/_test/user', await control(url, '/_test/user', { role: options?.role ?? 'member' }), trustProxy)
+            return signedIn(url, '/_test/user', await control(target, '/_test/user', { role: options?.role ?? 'member' }), trustProxy)
         },
         async signInAs(email) {
-            return signedIn(url, '/_test/session', await control(url, '/_test/session', { email }), trustProxy)
+            return signedIn(url, '/_test/session', await control(target, '/_test/session', { email }), trustProxy)
+        },
+        async session(email, options) {
+            const response = await post(target, '/_test/session', { email, cookie: options.cookie })
+            const setCookie = response.headers.get('set-cookie')
+            const user = signedIn(url, '/_test/session', await bodyOf('/_test/session', response), trustProxy)
+            if (setCookie === null) throw new Error('/_test/session answered no Set-Cookie')
+            return { ...user, setCookie }
+        },
+        async sessionClaim(email) {
+            const answer = await control(target, '/_test/session', { email, cookie: true, claim: true })
+            const user = signedIn(url, '/_test/session', answer, trustProxy)
+            const claim = typeof answer === 'object' && answer !== null && 'claim' in answer ? answer.claim : undefined
+            if (typeof claim !== 'string') throw new Error('/_test/session answered no claim')
+            return { ...user, claim }
+        },
+        async mail(filter) {
+            const answer = await control(target, '/_test/mail', { to: filter?.to, kind: filter?.kind, settle: filter?.settle ?? true })
+            return mailAnswerOf(answer).mails
+        },
+        async droppedMail(filter) {
+            const answer = await control(target, '/_test/mail', { to: filter?.to, kind: filter?.kind, settle: filter?.settle ?? true })
+            return mailAnswerOf(answer).dropped
+        },
+        async push() {
+            return itemsOf('/_test/push', listOf('/_test/push', await control(target, '/_test/push', {}), 'pushes'), isPush)
+        },
+        async stats() {
+            const answer = await control(target, '/_test/stats', {})
+            if (
+                typeof answer !== 'object' ||
+                answer === null ||
+                !('openSockets' in answer) ||
+                typeof answer.openSockets !== 'number' ||
+                !('droppedMails' in answer) ||
+                typeof answer.droppedMails !== 'number'
+            ) {
+                throw new Error(`/_test/stats answered ${JSON.stringify(answer)}`)
+            }
+            return { openSockets: answer.openSockets, droppedMails: answer.droppedMails }
+        },
+        records: {
+            async get(collection, id) {
+                const response = await post(target, '/_test/record', { op: 'get', collection, id })
+                if (response.status === 404) {
+                    await response.body?.cancel()
+                    return null
+                }
+                return recordOf(await bodyOf('/_test/record', response))
+            },
+            async create(collection, data) {
+                return recordOf(await control(target, '/_test/record', { op: 'create', collection, data }))
+            },
+            async update(collection, id, data) {
+                return recordOf(await control(target, '/_test/record', { op: 'update', collection, id, data }))
+            },
+            async delete(collection, id) {
+                await control(target, '/_test/record', { op: 'delete', collection, id })
+            },
         },
         async stop() {
             child.stdin?.end()
             const { code, signal } = await exited
-            if (code !== 0) throw new Error(`ferrobase test-server did not stop in order (code ${code}, signal ${signal}): ${stderr().trim()}`)
+            if (code !== 0) {
+                throw new Error(`ferrobase test-server did not stop in order (code ${code}, signal ${signal}): ${stderr().trim()}`)
+            }
         },
     }
 }

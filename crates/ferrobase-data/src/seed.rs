@@ -37,7 +37,7 @@ const DAY_MS: i64 = 86_400_000;
 const NOON_MS: i64 = 43_200_000;
 
 /// The stream of the writer of a seeded database (a job id, a file id): the built-in name, which no package can have.
-const WRITER_STREAM: &str = BUILTIN_PACKAGE;
+pub(crate) const WRITER_STREAM: &str = BUILTIN_PACKAGE;
 
 /// The most bytes of a key of `seed_row_id`.
 const MAX_ROW_KEY_BYTES: usize = 200;

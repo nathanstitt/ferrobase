@@ -4,11 +4,11 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use ferrobase_data::{
-    CollectionName, Database, DbError, MAX_READ_PIECES, MAX_READ_TEXT_BYTES, MAX_READ_VALUES, Options, PackageAccess, PackageName, Piece,
-    Schema, SqlRow, SqlScope, SqlValue, Statement, User, test_id, test_user,
+    CollectionName, Database, DbError, FrozenTimer, MAX_READ_PIECES, MAX_READ_TEXT_BYTES, MAX_READ_VALUES, Options, PackageAccess,
+    PackageName, Piece, Schema, SqlRow, SqlScope, SqlValue, Statement, User, test_id, test_user,
 };
 
-use crate::{auth_fixture, support, timer::TestTimer};
+use crate::{auth_fixture, support};
 
 /// `notes` (no rule), `mine` (the rows of the user; its field `books_notes` has the name of a table) and `wide` (60
 /// fields of long names: a long fragment).
@@ -58,11 +58,11 @@ fn user(short: &str) -> User {
 }
 
 /// A database with the tables of `schema` and the rows `rows` (static SQL of the test).
+///
+/// The timer is frozen: no test here is of a time limit, and the statements at the size limits (32,766 values, 2 MiB of
+/// text) can take more than the 1 s of `db_transaction` on a loaded debug build, and the read then fails by the clock.
 fn open_with(dir: &Path, schema: Schema, rows: &'static str) -> Database {
-    open_options(dir, schema, rows, Options::default())
-}
-
-fn open_options(dir: &Path, schema: Schema, rows: &'static str, options: Options) -> Database {
+    let options = Options { hook_timer: Arc::new(FrozenTimer::new()), ..Options::default() };
     let db = Database::open(&dir.join("data"), schema.clone(), options).unwrap();
     let ddl = support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(rows))).unwrap().unwrap();
@@ -306,9 +306,7 @@ fn a_private_auth_table_is_refused() {
 #[test]
 fn the_sizes_of_a_statement_are_bounded() {
     let dir = ferrobase_testlog::private_tempdir();
-    // A held timer: the test is of sizes, and the time limit of a read must not end it on a loaded machine.
-    let options = Options { hook_timer: Arc::new(TestTimer::default()), ..Options::default() };
-    let db = open_options(dir.path(), schema(), "", options);
+    let db = open(dir.path());
     // The text pieces together: at most 512 KiB.
     let head = "SELECT 1 AS a";
     let long = format!("{head}{}", " ".repeat(MAX_READ_TEXT_BYTES + 1 - head.len()));

@@ -16,6 +16,9 @@ minijinja.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 lettre.workspace = true
+email-encoding.workspace = true
+# The bytes of an attachment: slices of the request buffer, with no copy.
+bytes.workspace = true
 tokio.workspace = true
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 # The roots of a private CA (`Roots::Only`), the random Message-ID, the password type, and the `debug` line of a send.

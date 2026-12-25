@@ -470,7 +470,7 @@ for f in "${RUNNERS[@]}"; do scan_runner "$E2E" "$f" >> "$WORK/scan.txt" || chec
 cat > "$WORK/want-keys.txt" << 'TXT'
 lib/ota.sh:(cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" ${envs[@]+"${envs[@]}"} \
 lib/ota.sh:device_start
-lib/ota.sh:if app_launch; then
+lib/ota.sh:if ! app_launch; then
 lib/ota.sh:install_clean "$RUN/copy" > "$RUN/install.log" 2>&1 || fail_setup "the install of the copy failed (see $RUN/install.log)"
 run-dev.sh:adb_device install -g "$DEBUG_BINARY" > /dev/null
 run-dev.sh:adb_device shell am start -W -n "$APP_ID/.MainActivity" > /dev/null

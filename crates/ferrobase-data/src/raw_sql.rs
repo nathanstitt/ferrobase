@@ -1263,6 +1263,9 @@ pub(crate) fn run_sql_command(
         Some((end, tools.timer.as_ref())),
         command.claim.as_deref(),
         tools.audit(schema, &actor),
+        &command.origin,
+        // Raw SQL needs full authority (spec section 6.5).
+        crate::session::HookAuthority::Full,
     )
     .map_err(|error| DbError::from(&error))?;
     Ok((Some(seq), rows))

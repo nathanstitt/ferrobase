@@ -324,7 +324,6 @@ fn server() -> Server {
         durability: Durability::Off,
         hook_timer: timer,
         hook_limits: HookLimits { wall: Duration::from_secs(600), ..HookLimits::default() },
-        on_commit: Box::new(pool.after_listener()),
         packages: Some(Arc::new(PackageAccess::single(package()))),
         ..Options::default()
     };
@@ -458,7 +457,8 @@ impl Server {
             request_id: "request-1".to_string(),
             session_slot: None,
         };
-        let limits = ferrobase_js::RouteLimits { call: support::HOUR, stream_call: support::HOUR, wait: support::HOUR };
+        let limits =
+            ferrobase_js::RouteLimits { call: support::HOUR, call_wall: support::HOUR, stream_call: support::HOUR, wait: support::HOUR };
         let pool = self.pool.clone();
         let answer = tokio_runtime().block_on(async move {
             tokio::time::timeout(support::HANG_GUARD, pool.route(request, limits)).await.expect("an answer in HANG_GUARD")

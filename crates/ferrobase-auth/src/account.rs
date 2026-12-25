@@ -421,7 +421,8 @@ impl Auth {
                 if api_tokens {
                     let tokens: Vec<(String, String, String)> = tx
                         .prepare(
-                            "SELECT id, name, scopes FROM _api_tokens WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL ORDER BY id",
+                            "SELECT id, name, scopes FROM _api_tokens \
+                             WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL ORDER BY id",
                         )?
                         .query_map([user.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                         .collect::<rusqlite::Result<_>>()?;
@@ -603,11 +604,14 @@ impl Auth {
     /// R13 (spec 14.1, 15.4): a reset token for the user of `email`, by mail. The answer does not wait: this function
     /// returns before the lookup, which runs in a task after it, with the row write and the mail. The receiver fires
     /// when that task ends. Class M counts the request by the client address and by the address first; past a limit no
-    /// task runs and no mail goes (the answer stays the same), and the receiver fires at once. A token is made only for a user who exists, is not disabled and
-    /// has accepted the invite. Any spelling of the address with the same normal form finds the user.
+    /// task runs and no mail goes (the answer stays the same), and the receiver fires at once. A token is made only for a
+    /// user who exists, is not disabled and has accepted the invite. Any spelling of the address with the same normal form finds the user.
     pub fn password_reset_request(&self, email: &str, request: &Request<'_>) -> oneshot::Receiver<()> {
         let normal = names::email(email).ok();
-        let allowed = self.mail_limit(request.ip, normal.as_deref()).is_ok();
+        let allowed = self.mail_limit(request.ip, normal.as_deref(), MailKind::Reset).is_ok();
+        if allowed && normal.is_none() {
+            self.drop_mail(None, MailKind::Reset, crate::mail::DropReason::UnknownTarget);
+        }
         // A request that class M stops, or an address that is not valid, puts no job in the mail queue, so a flood
         // takes no place there (review 23, item 2). The answer does not wait in either case.
         let Some(email) = normal.filter(|_| allowed) else {
@@ -616,16 +620,19 @@ impl Auth {
             return receiver;
         };
         let source = source_of(request);
-        self.after_commit(MailKind::Reset, move |auth| {
+        let to = email.clone();
+        self.after_commit(MailKind::Reset, Some(&to), move |auth| {
             auth.reset_lookup_step();
             if let Err(error) = auth.reset_for_address(&email, &source) {
                 tracing::warn!(code = error.code, "a reset request failed");
+                auth.drop_mail(Some(email), MailKind::Reset, crate::mail::DropReason::Failed);
             }
         })
     }
 
     /// The lookup, the token and the mail of R13 for the normal form `email`.
     fn reset_for_address(&self, email: &str, source: &Source) -> AuthResult<()> {
+        let target = email.to_string();
         let (now, settings, email, source) = (self.timer.now_ms(), self.settings.clone(), email.to_string(), source.clone());
         let (_, found) = self
             .db
@@ -656,11 +663,15 @@ impl Auth {
                 Ok(Some((user, to, issued)))
             })
             .map_err(storage)?;
-        if let Some((user, to, issued)) = found {
-            let name = self.name_of(&user);
-            if let Some(mail) = self.render_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued)) {
-                self.deliver(mail);
+        match found {
+            Some((user, to, issued)) => {
+                let name = self.name_of(&user);
+                if let Some(mail) = self.render_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued)) {
+                    self.deliver(mail);
+                }
             }
+            // After the answer, so the note cannot change it (plan test-e2e, Task 5c).
+            None => self.drop_mail(Some(target), MailKind::Reset, crate::mail::DropReason::UnknownTarget),
         }
         Ok(())
     }
@@ -803,9 +814,13 @@ impl Auth {
                 Ok(issued)
             })
             .map_err(|error| refusal.or(error, storage))?;
-        if let Some(to) = to {
-            let name = self.name_of(user);
-            self.send_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued));
+        match to {
+            Some(to) => {
+                let name = self.name_of(user);
+                self.send_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued));
+            }
+            None if send.send_mail => self.drop_mail(None, MailKind::Reset, crate::mail::DropReason::UnknownTarget),
+            None => {}
         }
         Ok(issued)
     }
@@ -818,7 +833,10 @@ impl Auth {
     /// `session_ended`, `storage`.
     pub fn email_verify_request(&self, caller: &Caller) -> AuthResult<()> {
         let view = self.user_view(caller.user.as_str()).map_err(|_| session_ended())?;
-        let Some(to) = view.email else { return Ok(()) };
+        let Some(to) = view.email else {
+            self.drop_mail(None, MailKind::Verify, crate::mail::DropReason::UnknownTarget);
+            return Ok(());
+        };
         let actor = self.actor_of(&caller.session)?.ok_or_else(session_ended)?;
         let (now, settings, id, sent_to) = (self.timer.now_ms(), self.settings.clone(), caller.user.to_string(), to.clone());
         let (_, issued) = self

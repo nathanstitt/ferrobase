@@ -619,3 +619,37 @@ async fn a_failed_registry_entry_falls_back() {
     assert_eq!(lines[0].level, tracing::Level::DEBUG);
     assert_eq!(lines[0].field("code"), Some("registry_entry_failed"));
 }
+
+/// The code of an entry that throws an error with the text `SECRET-BODY-TEXT` and the base64 bytes of the PDF part.
+const SECRET_EXTRACTOR: &str = "import { registries } from 'ferrobase:server'
+registries.provide('mailproto.extract', (input) => {
+    if (input.type === 'application/pdf') throw new Error('SECRET-BODY-TEXT ' + input.bytes)
+    return undefined
+})
+";
+
+/// E13b (ruling T12-b, security C50): the log of an entry that throws holds a fixed code, never the text of the throw.
+/// The entry throws `SECRET-BODY-TEXT` and the bytes of the attachment: no captured event (its message, a field or a
+/// field of a span) and no span holds the text or the bytes.
+#[tokio::test]
+async fn a_throw_logs_no_attachment_text() {
+    let fx = fixture_of(MailHarness::with_registry(&[], SECRET_EXTRACTOR).await);
+    let id = fx.store("attachments.eml", "msg-e13b").await;
+    let fake = FakeExtractor::new();
+    fake.answer(PDF_TYPE, pdf_text("pdf-text"));
+    fake.answer(DOCX_TYPE, pdf_text("docx-text"));
+    let inst = fx.instance();
+    let (log, step) = ferrobase_testlog::capture_async(extract_message(&inst, &fake, &id)).await;
+    assert_eq!(step.expect("the job"), JobStep::Done);
+    let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_extract_registry_failed")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", log.events);
+    assert_eq!(lines[0].field("code"), Some("registry_entry_failed"));
+    for needle in ["SECRET-BODY-TEXT", PDF_BASE64] {
+        let held = |map: &std::collections::BTreeMap<String, String>| map.values().any(|value| value.contains(needle));
+        let in_events = log
+            .events
+            .iter()
+            .any(|event| event.message.contains(needle) || held(&event.fields) || event.spans.iter().any(|(_, fields)| held(fields)));
+        assert!(!in_events && !log.spans.iter().any(|span| held(&span.fields)), "a captured line holds {needle}: {:?}", log.events);
+    }
+}

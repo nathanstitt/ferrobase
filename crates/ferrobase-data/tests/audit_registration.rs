@@ -8,8 +8,8 @@ use crate::support;
 use std::collections::BTreeSet;
 
 use ferrobase_data::{
-    AuditEntry, AuditRegistration, AuditSet, Authority, CollectionName, Database, Op, Options, PackageName, Peers, Row, Schema, Value,
-    test_id,
+    AuditEntry, AuditInstall, AuditRegistration, AuditSet, Authority, CollectionName, Database, Op, Options, PackageName, Peers, Row,
+    Schema, Value, test_id,
 };
 
 /// The core: `users` (each signed-in user reads it), `user_groups` (each user but a guest reads it) and `audit`.
@@ -280,11 +280,11 @@ fn an_install_changes_the_set_of_the_next_batches_only() {
     let (db, _dir) = open();
     assert_eq!(insert_and_count(&db, "demo/projects", "p1"), 0, "before the install, projects is not recorded");
 
-    assert!(db.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap());
+    assert_eq!(db.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap(), AuditInstall::Installed);
     assert_eq!(addresses(db.schema().audit()), ["demo/projects", "demo/teams"]);
     assert_eq!(insert_and_count(&db, "demo/projects", "p2"), 1, "after the install, a write of projects writes its row");
 
-    assert!(db.install_audit(Vec::new(), 2).unwrap());
+    assert_eq!(db.install_audit(Vec::new(), 2).unwrap(), AuditInstall::Installed);
     assert_eq!(addresses(db.schema().audit()), ["demo/teams"]);
     assert_eq!(insert_and_count(&db, "demo/projects", "p3"), 0, "after the install that drops it, no row");
     assert_eq!(insert_and_count(&db, "demo/teams", "t1"), 1, "the declared part stays");
@@ -313,11 +313,11 @@ fn a_refused_install_keeps_the_set() {
 #[test]
 fn an_install_of_an_older_generation_keeps_the_newer_set() {
     let (db, _dir) = open();
-    assert!(db.install_audit(vec![reg("projects", &["name"], None)], 2).unwrap());
+    assert_eq!(db.install_audit(vec![reg("projects", &["name"], None)], 2).unwrap(), AuditInstall::Installed);
 
     let installed = db.install_audit(vec![reg("boards", &["name"], None)], 1).unwrap();
 
-    assert!(!installed, "an older install answers false");
+    assert_eq!(installed, AuditInstall::Stale, "an older install is stale");
     assert_eq!(
         (addresses(db.schema().audit()), db.schema().audit().stamp()),
         (vec!["demo/projects".to_string(), "demo/teams".to_string()], 2)
@@ -325,6 +325,21 @@ fn an_install_of_an_older_generation_keeps_the_newer_set() {
     assert_eq!(insert_and_count(&db, "demo/boards", "b1"), 0, "the older set is not installed");
     assert_eq!(insert_and_count(&db, "demo/projects", "p1"), 1, "the newer set stays");
 
-    assert!(db.install_audit(vec![reg("boards", &["name"], None)], 2).unwrap(), "the same stamp installs");
+    assert_eq!(db.install_audit(vec![reg("boards", &["name"], None)], 2).unwrap(), AuditInstall::Installed, "the same stamp installs");
     assert_eq!(addresses(db.schema().audit()), ["demo/boards", "demo/teams"]);
+}
+
+/// R11 (CI fix 5): an install that reaches the writer after its orderly stop (a stop of the server at once after a swap)
+/// answers `Stopped`, not `server_busy`: no batch reads a set any more. A writer that died still refuses with
+/// `server_busy`.
+#[test]
+fn an_install_after_the_stop_of_the_writer_answers_stopped() {
+    let (db, _dir) = open();
+    db.close().unwrap();
+    assert_eq!(db.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap(), AuditInstall::Stopped);
+
+    let (died, _dir) = open();
+    died.kill_writer_for_tests();
+    let error = died.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap_err();
+    assert_eq!(error.code, "server_busy", "{error:?}");
 }

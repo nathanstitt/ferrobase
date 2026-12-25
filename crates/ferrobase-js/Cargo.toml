@@ -57,6 +57,8 @@ ipnet.workspace = true
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }
+# The fingerprint step of the server build: the tests give their `after` hooks the hash that a built bundle has.
+ferrobase-build = { path = "../ferrobase-build" }
 # The recording `Writer` and the byte budget of the tests of the listener call.
 ferrobase-listen = { path = "../ferrobase-listen", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows.

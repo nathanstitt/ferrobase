@@ -13,8 +13,8 @@ use ferrobase_data::{
     Authority, CollectionName, Database, Durability, HookCall, HookDeadline, HookLimits, HookOutcome, HookSession, HookTable, HookTimer,
     Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, SystemTimer, TxServer, User, Value, WriteError, Written, test_id,
 };
-use ferrobase_js::{Pool, PoolSettings};
-use support::{CALL_MEMORY, HANG_GUARD, alice, bundle};
+use ferrobase_js::{Jobs, Pool, PoolSettings};
+use support::{CALL_MEMORY, alice, bundle, settle};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
@@ -90,13 +90,7 @@ fn server(code: &str, limits: HookLimits) -> Server {
     let pool = Pool::start_with_timer(bundle(&code), Arc::new(schema()), settings, timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_limits: limits,
-        hook_timer: timer,
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_limits: limits, hook_timer: timer, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -106,6 +100,11 @@ fn server(code: &str, limits: HookLimits) -> Server {
 }
 
 impl Server {
+    /// Starts the after runner, which runs the `after` runs that the commits stored, on the runtime of the test.
+    fn after_runner(&self) -> Arc<Jobs> {
+        support::after_runner(&self.pool, &self.db)
+    }
+
     /// A client write, as the sync server makes it: the session, the `old` rows, the guards, then the write.
     fn write(&self, user: &User, op: Op) -> Result<Written, WriteError> {
         let ops = vec![op];
@@ -233,7 +232,7 @@ hooks.before('notes/notes', 'update', ({ record }) => {
     assert_eq!(server.title("n1"), text("TypeError:TypeError:0"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_after_hook_of_a_row_with_512_kb_of_objects_runs() {
     let server = server(
         "hooks.after('notes/notes', 'update', async ({ record }) => {
@@ -244,9 +243,28 @@ async fn an_after_hook_of_a_row_with_512_kb_of_objects_runs() {
     );
     server.seed("n1", &objects(HALF_MIB));
     server.rename("n1", "renamed").unwrap();
-    tokio::time::timeout(HANG_GUARD, server.pool.settled()).await.expect("the after runs settle in HANG_GUARD");
+    settle(&server.after_runner()).await;
     let marks = server.db.find_records(&Authority::Full, &marks(), None, &[], None).unwrap();
     assert_eq!(marks.len(), 1);
+}
+
+/// The stored payload of an `after` run keeps the text of each json field: while the hook reads none, `jsonBytes` gives
+/// the bytes of the stored text, with its spaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_after_hook_gets_the_stored_text_of_a_json_field() {
+    let server = server(
+        "import { jsonBytes } from 'ferrobase:server'
+hooks.after('notes/notes', 'update', async ({ record, old }) => {
+    await db.create('notes/marks', { title: jsonBytes(record, 'data') + ':' + jsonBytes(old, 'data') })
+})
+",
+        HookLimits::default(),
+    );
+    let stored = r#"{ "a" : "é" }"#;
+    server.seed("n1", stored);
+    server.rename("n1", "renamed").unwrap();
+    settle(&server.after_runner()).await;
+    assert_eq!(mark_titles(&server), [text(&format!("{0}:{0}", stored.len()))]);
 }
 
 /// Hooks of `code` for both `before` operations that a hook answers.
@@ -400,10 +418,6 @@ impl HookSession for Counted {
         *self.cpu.lock().unwrap() += outcome.cpu;
         outcome
     }
-
-    fn generation(&self) -> Option<u64> {
-        self.session.generation()
-    }
 }
 
 /// The peak resident size of the process (`VmHWM`), where the system gives it (Linux).
@@ -415,7 +429,7 @@ fn peak_resident() -> String {
 /// Measures only, with no time bar (ruling R38): the CPU time of an empty `before` hook, the wall time of an empty
 /// `after` hook and the peak resident size, for a save of a record with a 128 KiB definition of 16,000 small parts. Run
 /// it alone with `--nocapture` for the numbers.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_save_of_16000_small_parts_with_empty_hooks_is_measured() {
     const SAVES: u32 = 5;
     let server = server(
@@ -427,6 +441,7 @@ hooks.after('notes/notes', 'create', () => {})
     let parts = format!("[{}]", vec![r#"{"a":1}"#; 16_000].join(","));
     let cpu = Arc::new(Mutex::new(Duration::ZERO));
     let mut after = Duration::ZERO;
+    let runner = server.after_runner();
     let start = peak_resident();
     for save in 0..SAVES {
         let row: Row = [
@@ -443,7 +458,7 @@ hooks.after('notes/notes', 'create', () => {})
         let origin = Origin::client("hook-json-text-test".to_string(), alice());
         server.db.write_keyed_with(&Authority::User(alice()), origin, None, ops, Some(session)).unwrap();
         let written = Instant::now();
-        tokio::time::timeout(HANG_GUARD, server.pool.settled()).await.expect("the after runs settle in HANG_GUARD");
+        settle(&runner).await;
         after += written.elapsed();
     }
     let before = *cpu.lock().unwrap() / SAVES;
@@ -512,7 +527,7 @@ fn a_before_commit_hook_reads_the_json_of_record_and_old() {
     assert_eq!(mark_titles(&server), [text("2:1")]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_after_hook_reads_the_json_of_record_and_old() {
     let server = server(
         "hooks.after('notes/notes', 'update', async ({ record, old }) => {
@@ -522,6 +537,6 @@ async fn an_after_hook_reads_the_json_of_record_and_old() {
         HookLimits::default(),
     );
     change_data(&server, "n1").unwrap();
-    tokio::time::timeout(HANG_GUARD, server.pool.settled()).await.expect("the after runs settle in HANG_GUARD");
+    settle(&server.after_runner()).await;
     assert_eq!(mark_titles(&server), [text("2:1")]);
 }

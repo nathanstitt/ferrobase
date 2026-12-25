@@ -23,6 +23,21 @@ impl PackageConfig {
     pub fn get(&self, package: &PackageName, key: &str) -> Option<Option<&serde_json::Value>> {
         self.packages.get(package)?.get(key).map(Option::as_ref)
     }
+
+    /// The JSON text of the settings: `{package: {key: value or null}}`. Both maps are sorted and each value is a scalar, so
+    /// the same settings always give the same text (the snapshot key of a seed hashes it). This type does not check that
+    /// each value is a scalar: the caller that makes it does. `package_settings` of the `ferrobase` crate (`value_of`)
+    /// parses each value by its declared type (`string`, `int`, `bool`, `duration`), and the manifest check gives each
+    /// default that type. It holds no secret: the secrets
+    /// are not in the settings.
+    ///
+    /// # Errors
+    /// The error of `serde_json`.
+    pub fn canonical_json(&self) -> serde_json::Result<String> {
+        let named: BTreeMap<&str, &BTreeMap<String, Option<serde_json::Value>>> =
+            self.packages.iter().map(|(package, values)| (package.as_str(), values)).collect();
+        serde_json::to_string(&named)
+    }
 }
 
 /// Why a secret of a package was not read.

@@ -405,6 +405,26 @@ impl HookError {
     }
 }
 
+/// The wall backstop of a call limit, in call limits (ruling 14 of g88): the limit counts the CPU time of the call's own
+/// turns, and a call that waits off the CPU ends at this many limits of wall time.
+const CALL_BACKSTOP_LIMITS: u32 = 3;
+
+/// The wall backstop of the call limit `limit`: three limits, or `Duration::MAX` when that does not fit. It is the
+/// default of `serverCode.callWallLimitMs` (ruling 16 of g88), of the backstop of a listener call and of a registry
+/// call. The core and the router read this one rule.
+#[must_use]
+pub const fn call_backstop(limit: Duration) -> Duration {
+    limit.saturating_mul(CALL_BACKSTOP_LIMITS)
+}
+
+/// The default of the wall limit for hooks (`serverCode.hookWallLimitMs`) for the transaction limit for hooks
+/// `transaction`: the same value, so that the worst hold of the writer does not grow (ruling 5 of lane
+/// hook-limit-cpu). The core and the router read this one rule.
+#[must_use]
+pub fn hook_wall_default(transaction: Duration) -> Duration {
+    transaction
+}
+
 /// The time limits of hooks and the hook depth (spec section 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookLimits {
@@ -659,13 +679,6 @@ pub trait HookSession: Send {
     /// `HookError::Timeout` of that kind; the call does not wait for the hook to stop. The reply is the hook's refusal
     /// or failure, the memory limit, or an end of the deadline when the hook did not give a result.
     fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome;
-
-    /// The generation of the server code of the session (a number of the pool; spec 7.6), which the writer puts in the
-    /// `Commit` of its write: the `after` hooks of the commit are those of this generation. `None` when the session
-    /// belongs to no generation (a test session).
-    fn generation(&self) -> Option<u64> {
-        None
-    }
 }
 
 /// No runtime was free in time (spec section 7.5).

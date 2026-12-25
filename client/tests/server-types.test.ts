@@ -22,7 +22,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts', 'users.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-audit.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts', 'bad-audit-read.ts', 'bad-build.ts', 'bad-offboard.ts', 'bad-read.ts', 'bad-record.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-audit.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts', 'bad-audit-read.ts', 'bad-build.ts', 'bad-offboard.ts', 'bad-read.ts', 'bad-record.ts', 'bad-mail.ts', 'bad-mail-attachment.ts', 'bad-mail-header.ts', 'bad-mail-code.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -155,6 +155,14 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-read.ts', 'TS2339', `Property 'read' does not exist on type`],
         // `record` on `batch` and `delete`, which give no record (ruling R18 of G118).
         ['bad-record.ts', 'TS2353', `Object literal may only specify known properties, and 'record' does not exist in type 'WriteOptions'`],
+        // A recipient that is a number, and a limit read as a text. Each of the two marked lines has this error.
+        ['bad-mail.ts', 'TS2322', "Type 'number' is not assignable to type"],
+        // An attachment with no `type`.
+        ['bad-mail-attachment.ts', 'TS2741', "Property 'type' is missing"],
+        // An `autoSubmitted` that is not one of the four values.
+        ['bad-mail-header.ts', 'TS2322', `Type '"yes"' is not assignable to type`],
+        // A code that `mail.send` never gives.
+        ['bad-mail-code.ts', 'TS2322', `Type '"mail_lost"' is not assignable to type`],
     ]
     for (const [file, code, reason] of refusals) {
         it(`S2 refuses ${file} on its marked lines with ${code}`, () => {

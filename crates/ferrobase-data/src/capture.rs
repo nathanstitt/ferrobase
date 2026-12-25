@@ -652,6 +652,67 @@ pub(crate) fn audit_changes(feed: &Feed<'_>, schema: &Schema, collection: &Colle
     })
 }
 
+/// One change of a collection with `after` hooks, for the rows of its runs (`crate::after_rows`).
+pub(crate) enum HookedChange {
+    /// The change, with its rows as their fields hold them. An old row that does not convert is its id only.
+    Read { collection: CollectionName, change: RecordChange },
+    /// A change with no text id, with a new row that does not convert, or of a collection that the schema or the
+    /// columns do not know.
+    Unreadable { collection: CollectionName, operation: Operation },
+}
+
+/// The changes so far that a record write touched (`by_record`) of each collection for which `hooked` is true, as the
+/// `after` hooks get them: the capture's view (the merge of `to_changes`), in the order of each record's first change
+/// over all tables. A record that the transaction made and removed is no change. A row of another collection, and a
+/// row that only raw SQL changed, is left out before its values are read. Reads the capture only: no statement runs.
+///
+/// A row that cannot be read is no error here (as it is for [`record_changes`]). An old row that does not convert gives
+/// its id only, as `after::parts` of the JS runtime does; each other case is a [`HookedChange::Unreadable`], so that the
+/// commit can stay with no run of its hooks.
+pub(crate) fn hooked_changes(feed: &Feed<'_>, schema: &Schema, hooked: impl Fn(&CollectionName) -> bool) -> Vec<HookedChange> {
+    feed.capture.read(|raw| hooked_of(merge(raw.iter().map(Edit::of), feed.tables, feed.columns), feed, schema, hooked))
+}
+
+/// The body of [`hooked_changes`] over the merged changes, borrowed from the capture (one copy of each row: `to_row`).
+fn hooked_of(
+    merged: Vec<Merged<&Vec<Stored>>>,
+    feed: &Feed<'_>,
+    schema: &Schema,
+    hooked: impl Fn(&CollectionName) -> bool,
+) -> Vec<HookedChange> {
+    let mut changes = Vec::new();
+    for merged in merged {
+        if !merged.by_record || !hooked(&merged.name) {
+            continue;
+        }
+        let operation = match (&merged.old, &merged.new) {
+            (None, None) => continue,
+            (None, Some(_)) => Operation::Create,
+            (Some(_), Some(_)) => Operation::Update,
+            (Some(_), None) => Operation::Delete,
+        };
+        let Merged { name, id, old, new, .. } = merged;
+        let (Some(spec), Some(names), Some(id)) = (schema.collections.get(&name), feed.columns.get(&name), id) else {
+            changes.push(HookedChange::Unreadable { collection: name, operation });
+            continue;
+        };
+        // An old row that does not convert gives its id only, as the listener of the JS runtime gives it (`after::parts`):
+        // the hooks still run for the change.
+        let only_id = || -> Row { [("id".to_string(), Value::Text(id.clone()))].into() };
+        let old = old.map(|values| to_row(values, names, &name, spec).unwrap_or_else(only_id));
+        // `Some(None)`: a new row that does not convert. Its hooks do not run.
+        let new = new.map(|values| to_row(values, names, &name, spec));
+        if matches!(new, Some(None)) {
+            changes.push(HookedChange::Unreadable { collection: name, operation });
+            continue;
+        }
+        // The record of a delete is its last row; `write_rows` reads it from `old`.
+        let change = RecordChange { operation, id: RowId::from(id.as_str()), record: new.flatten(), old };
+        changes.push(HookedChange::Read { collection: name, change });
+    }
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +863,67 @@ mod tests {
         let mut not_utf8 = stored("i1", "a", 0, 1);
         not_utf8[1] = Stored::Text(vec![0xff]);
         assert_eq!(convert(vec![raw(Some(not_utf8), None)]), vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, None)]);
+    }
+
+    /// The operations of the hooked changes of `raw`, read with `schema`; `None` for an unreadable change. The tables and
+    /// the columns come from [`schema()`].
+    fn hooked(raw: Vec<RawChange>, schema: &Schema) -> Vec<(Operation, Option<RecordChange>)> {
+        let capture = Capture::default();
+        lock(&capture.buffer).extend(raw);
+        let known = self::schema();
+        let tables = table_names(&known);
+        let columns = BTreeMap::from([(items(), vec!["id".into(), "name".into(), "done".into(), "_version".into()])]);
+        let (no_files, triggers, watched) =
+            (BTreeMap::new(), crate::raw_sql::TriggerMap::default(), crate::departures::WatchSet::default());
+        let feed = Feed {
+            capture: &capture,
+            tables: &tables,
+            columns: &columns,
+            file_fields: &no_files,
+            auth_triggers: &[],
+            access: None,
+            triggers: &triggers,
+            watched: &watched,
+            audit: known.audit(),
+            after: &crate::after_rows::AfterSet::default(),
+        };
+        hooked_changes(&feed, schema, |_| true)
+            .into_iter()
+            .map(|change| match change {
+                HookedChange::Read { change, .. } => (change.operation, Some(change)),
+                HookedChange::Unreadable { operation, .. } => (operation, None),
+            })
+            .collect()
+    }
+
+    /// An old row that does not convert gives its id (as the listener of the JS runtime): the old row of a delete (its
+    /// record in the context) and of an update. A new row that does not convert is unreadable, and an update stays an
+    /// update.
+    #[test]
+    fn a_hooked_change_with_an_unreadable_old_row_keeps_its_id() {
+        let mut not_utf8 = stored("i1", "a", 0, 1);
+        not_utf8[1] = Stored::Text(vec![0xff]);
+        let only_id: Row = [("id".to_string(), Value::Text(crate::test_id("i1")))].into();
+        let id = RowId::from(crate::test_id("i1").as_str());
+        let deleted = hooked(vec![raw(Some(not_utf8.clone()), None)], &schema());
+        let delete = RecordChange { operation: Operation::Delete, id: id.clone(), record: None, old: Some(only_id.clone()) };
+        assert_eq!(deleted, vec![(Operation::Delete, Some(delete))]);
+        let updated = hooked(vec![raw(Some(not_utf8.clone()), Some(stored("i1", "b", 0, 2)))], &schema());
+        let update = RecordChange { operation: Operation::Update, id, record: Some(row("i1", "b", 2)), old: Some(only_id) };
+        assert_eq!(updated, vec![(Operation::Update, Some(update))]);
+        let broken_new = hooked(vec![raw(Some(stored("i1", "a", 0, 1)), Some(not_utf8))], &schema());
+        assert_eq!(broken_new, vec![(Operation::Update, None)]);
+    }
+
+    /// A hooked collection that the schema of the commit does not know is unreadable (its hooks log `after_hook_skipped`),
+    /// never left out with no word.
+    #[test]
+    fn a_hooked_change_of_a_collection_that_the_schema_does_not_know_is_unreadable() {
+        let other = r#"{"formatVersion":6,"collections":{"labels":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let other = Schema::from_compiled(&PackageName::parse("demo").unwrap(), other).unwrap();
+        let change = || vec![raw(None, Some(stored("i1", "a", 0, 1)))];
+        assert_eq!(hooked(change(), &other), vec![(Operation::Create, None)]);
+        // The twin: with the schema that knows it, the change is read.
+        assert!(matches!(hooked(change(), &schema()).as_slice(), [(Operation::Create, Some(_))]));
     }
 }

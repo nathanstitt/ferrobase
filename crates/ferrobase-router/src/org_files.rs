@@ -14,6 +14,7 @@ use std::{
     io::{self, Read as _, Write as _},
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use sha2::{Digest as _, Sha256};
@@ -105,6 +106,36 @@ pub enum Ceiling {
     JobConcurrency,
     /// `serverCode.sharedIdleRuntimes`: the core's default for an app with a JS listener.
     IdleRuntimes,
+    /// `serverCode.callWallLimitMs`: the core's default for the effective `serverCode.callLimitMs` of the set
+    /// ([`ferrobase_data::call_backstop`], ruling 16 of g88).
+    CallWall,
+    /// `serverCode.hookWallLimitMs`: the core's default for the effective `serverCode.transactionHookLimitMs` of the set
+    /// ([`ferrobase_data::hook_wall_default`], ruling 5 of lane hook-limit-cpu).
+    HookWall,
+}
+
+/// The core's rule of the default of a wall backstop for the effective value of its limit.
+type BackstopRule = fn(Duration) -> Duration;
+
+impl Ceiling {
+    /// The key whose effective value a wall backstop follows, and the core's rule of its default: `None` for a ceiling
+    /// that is no backstop.
+    fn backstop(self) -> Option<(&'static str, BackstopRule)> {
+        match self {
+            Ceiling::CallWall => Some(("serverCode.callLimitMs", ferrobase_data::call_backstop)),
+            Ceiling::HookWall => Some(("serverCode.transactionHookLimitMs", ferrobase_data::hook_wall_default)),
+            Ceiling::Fixed(_) | Ceiling::RouteCalls | Ceiling::AfterHookConcurrency | Ceiling::JobConcurrency | Ceiling::IdleRuntimes => {
+                None
+            }
+        }
+    }
+}
+
+/// The value of a backstop by the rule `rule` for the limit text `limit` (ms), as the core resolves it; `None` for a
+/// text that is no count of ms (the core refuses that limit itself).
+fn backstop_text(rule: BackstopRule, limit: &str) -> Option<String> {
+    let limit = limit.parse::<u64>().ok()?;
+    Some(u64::try_from(rule(Duration::from_millis(limit)).as_millis()).unwrap_or(u64::MAX).to_string())
 }
 
 /// The process ceilings that are keys of an org (prep R-4): each bounds the memory, the CPU time, the connections or
@@ -128,6 +159,12 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("files.maxUploadMb", Ceiling::Fixed("100")),
     ("files.uploads", Ceiling::Fixed("64")),
     ("files.uploadsPerUser", Ceiling::Fixed("8")),
+    ("mail.maxAttachmentBytes", Ceiling::Fixed("10485760")),
+    ("mail.maxAttachments", Ceiling::Fixed("10")),
+    ("mail.maxMessageBytes", Ceiling::Fixed("20971520")),
+    ("mail.maxRecipients", Ceiling::Fixed("50")),
+    // The core derives it from `mail.sendsPerMinute` (half, at least 1); the router pins that key at 60, so 30.
+    ("mail.packageSendsPerMinute", Ceiling::Fixed("30")),
     ("mail.sendsPerMinute", Ceiling::Fixed("60")),
     ("mail.smtp.pool", Ceiling::Fixed("2")),
     ("push.sendsPerMinute", Ceiling::Fixed("600")),
@@ -141,9 +178,13 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("serverCode.afterHookConcurrency", Ceiling::AfterHookConcurrency),
     ("serverCode.beforeCommitLimitMs", Ceiling::Fixed("100")),
     ("serverCode.callLimitMs", Ceiling::Fixed("10000")),
+    // The wall backstops: a file of the org could raise them to hold a place or the writer long. When the plan does not
+    // give one, it follows the plan's limit, so that the core does not refuse the pair.
+    ("serverCode.callWallLimitMs", Ceiling::CallWall),
     ("serverCode.guardLimitMs", Ceiling::Fixed("100")),
     ("serverCode.hookDepth", Ceiling::Fixed("8")),
     ("serverCode.hookLimitMs", Ceiling::Fixed("100")),
+    ("serverCode.hookWallLimitMs", Ceiling::HookWall),
     ("serverCode.jobConcurrency", Ceiling::JobConcurrency),
     ("serverCode.migrationStepLimitMs", Ceiling::Fixed("600000")),
     ("serverCode.runtimeLoadLimitMs", Ceiling::Fixed("5000")),
@@ -283,6 +324,7 @@ impl OrgFiles {
         let mut set: BTreeMap<String, String> =
             ceiling_defaults(&settings.shards).into_iter().map(|(key, value)| (key.to_string(), value)).collect();
         set.extend(plan.set.iter().map(|(key, value)| (key.clone(), value.clone())));
+        follow_backstops(&mut set, &plan.set);
         // Ruling 7 (prep D5): a plan's prefix is a base only, and each org that can use the operator's S3 keys gets its
         // own prefix, so that those keys never reach the objects of another org. R-11-3: a group that the plan and the
         // env sources do not name gets no prefix, so that the core does not warn that its S3 keys are unused.
@@ -450,18 +492,44 @@ pub fn ceiling_defaults(shards: &ShardsSettings) -> BTreeMap<&'static str, Strin
     let places = size("shard.org.sharedThreadMemoryMb", CORE_SHARED_THREAD_MEMORY_MB) / call;
     let calls = (threads.saturating_mul(places) / 2).clamp(1, MOST_CALLS);
     let jobs = threads.saturating_mul(4).clamp(1, MOST_JOBS);
-    CEILINGS
+    let mut defaults: BTreeMap<&'static str, String> = CEILINGS
         .iter()
-        .map(|(key, ceiling)| {
+        .filter_map(|(key, ceiling)| {
             let value = match ceiling {
                 Ceiling::Fixed(value) => (*value).to_string(),
                 Ceiling::RouteCalls | Ceiling::AfterHookConcurrency => calls.to_string(),
                 Ceiling::JobConcurrency => jobs.to_string(),
                 Ceiling::IdleRuntimes => CORE_IDLE_RUNTIMES_WITH_LISTENERS.to_string(),
+                // A backstop follows the default of its limit, below.
+                Ceiling::CallWall | Ceiling::HookWall => return None,
             };
-            (*key, value)
+            Some((*key, value))
         })
-        .collect()
+        .collect();
+    for (key, ceiling) in CEILINGS {
+        if let Some((limit, rule)) = ceiling.backstop()
+            && let Some(value) = defaults.get(limit).and_then(|limit| backstop_text(rule, limit))
+        {
+            defaults.insert(key, value);
+        }
+    }
+    defaults
+}
+
+/// Sets in `set` each wall backstop that the plan `given` does not give from the effective value of its limit in `set`,
+/// with the core's rule of its default: so a plan that raises a limit and not its backstop gets a pair that the core
+/// takes, and a file of the org still cannot raise the backstop.
+fn follow_backstops(set: &mut BTreeMap<String, String>, given: &BTreeMap<String, String>) {
+    for (key, ceiling) in CEILINGS {
+        if given.contains_key(*key) {
+            continue;
+        }
+        if let Some((limit, rule)) = ceiling.backstop()
+            && let Some(value) = set.get(limit).and_then(|limit| backstop_text(rule, limit))
+        {
+            set.insert((*key).to_string(), value);
+        }
+    }
 }
 
 /// The text of `set.json`.

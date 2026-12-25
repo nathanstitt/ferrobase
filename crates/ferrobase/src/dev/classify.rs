@@ -424,7 +424,8 @@ fn is_ignored(parts: &[&str]) -> bool {
 /// - Vim: a backup `x~`, the test file `4913` (a write check), a swap file `.x.swp` (`.swo`, `.swx`);
 /// - Emacs: a lock `.#x` (a link), an autosave `#x#`, a backup `x~`;
 /// - JetBrains (safe write): `x___jb_tmp___`, `x___jb_old___`;
-/// - a name that starts with `.~` (an editor's temporary copy, as `.~x`).
+/// - a name that starts with `.~` (an editor's temporary copy, as `.~x`; also the temporary file of
+///   `ferrobase migrate generate`).
 fn is_editor_temporary(name: &str) -> bool {
     let swap = name.starts_with('.') && (name.ends_with(".swp") || name.ends_with(".swo") || name.ends_with(".swx"));
     let emacs_autosave = name.len() > 2 && name.starts_with('#') && name.ends_with('#');
@@ -798,6 +799,22 @@ mod tests {
                 let got = classify(&layout(), &FileChange { path: path_of(name), kind });
                 assert!(got.is_empty(), "{name} {kind:?}: {got:?}");
             }
+        }
+    }
+
+    /// `migrate generate` writes a temporary file and links it to the migration file: the watcher can deliver a batch
+    /// for the temporary file before the link exists, which must not run the backend procedure (with the old migrations
+    /// it says `pending` again). The twin: the migration file is `server`.
+    #[test]
+    fn the_temporary_file_of_migrate_generate_is_in_no_class() {
+        for dir in ["packages/notes/migrations", "migrations"] {
+            let name = format!("{dir}/{}", crate::migrate::temporary_name("0001_x.sql"));
+            for kind in [ChangeKind::Create, ChangeKind::Update, ChangeKind::Delete] {
+                let got = classify(&layout(), &FileChange { path: path_of(&name), kind });
+                assert!(got.is_empty(), "{name} {kind:?}: {got:?}");
+            }
+            let written = FileChange { path: path_of(&format!("{dir}/0001_x.sql")), kind: ChangeKind::Create };
+            assert_eq!(classify(&layout(), &written), classes("server"), "{dir}");
         }
     }
 

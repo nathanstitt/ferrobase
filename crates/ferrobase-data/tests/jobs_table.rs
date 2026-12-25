@@ -6,13 +6,14 @@
 use crate::scripted;
 use crate::support;
 
+use std::collections::BTreeSet;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicI64, Ordering},
 };
 
 use ferrobase_data::{
-    Authority, Clock, CollectionName, Commit, Database, HookCall, HookReply, HookSession, HookTable, MAX_JOB_PAYLOAD, NewJob, Op,
+    Authority, Clock, CollectionName, Commit, Database, HookCall, HookReply, HookSession, HookTable, JobKind, MAX_JOB_PAYLOAD, NewJob, Op,
     Operation, Options, Origin, PackageName, Row, Schema, TxHandle, TxReply, TxRequest, TxServer, Value, test_id,
 };
 use scripted::{Script, Scripted};
@@ -199,12 +200,8 @@ fn a_transaction_that_only_enqueues_commits_its_job() {
     assert_eq!(*wake.borrow_and_update(), start + 1);
 }
 
-/// A batch whose ops cancel out (an insert and its delete) and whose `before` hook only enqueues: the enqueue is the
-/// change, so the batch commits with a new number and the job stays.
-#[test]
-fn a_batch_whose_hook_only_enqueues_and_whose_ops_cancel_out_commits_its_job() {
-    let fx = open();
-    let before = fx.db.seq().unwrap();
+/// A session whose `before` hook of a create of a note enqueues one job, and the count of its calls.
+fn enqueue_on_create() -> (Box<dyn HookSession>, scripted::Seen) {
     let table = HookTable { before: [((notes(), Operation::Create), vec![0])].into(), ..HookTable::default() };
     let enqueue: Script = Arc::new(|call: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, _| {
         match tx.serve(TxRequest::Enqueue(job("j", None, 0)), session) {
@@ -215,13 +212,48 @@ fn a_batch_whose_hook_only_enqueues_and_whose_ops_cancel_out_commits_its_job() {
             other => panic!("expected Enqueued, got {other:?}"),
         }
     });
-    let (session, seen) = Scripted::boxed(table, vec![enqueue]);
+    Scripted::boxed(table, vec![enqueue])
+}
+
+/// A batch whose ops cancel out (an insert and its delete) and whose `before` hook only enqueues: the enqueue is the
+/// change, so the batch commits with a new number, the job stays and the commit wakes the job runner (g88, Task 3:
+/// with no commit listener, the wake is the only way the runner learns of the job). Mutation: `write_batch` does not
+/// count the job of its hook → the batch rolls back, and no row.
+#[test]
+fn a_batch_whose_hook_only_enqueues_and_whose_ops_cancel_out_commits_its_job() {
+    let fx = open();
+    let before = fx.db.seq().unwrap();
+    let mut wake = fx.db.job_wake();
+    let start = *wake.borrow_and_update();
+    let (session, seen) = enqueue_on_create();
     let row: Row = [("id".to_string(), Value::Text(test_id("n1"))), ("title".to_string(), Value::Text("t".into()))].into();
     let ops = vec![Op::Insert { collection: notes(), row }, Op::Delete { collection: notes(), id: test_id("n1").into() }];
     let written = fx.db.write_keyed_with(&Authority::Full, origin("batch"), None, ops, Some(session)).unwrap();
     assert_eq!(seen.count(), 1);
     assert_eq!(written.seq, before + 1);
     assert_eq!(rows(&fx).len(), 1);
+    assert_eq!(*wake.borrow_and_update(), start + 1, "the commit of the batch wakes the job runner");
+}
+
+/// The twin of the batch test on the path of a server transaction (`tx.rs`): a write in the transaction whose `before`
+/// hook enqueues a job, then the commit, wakes the job runner one time; the write alone does not (the job does not exist
+/// before the commit). Mutation: the transaction's commit does not read the jobs that its hooks added → no wake.
+#[test]
+fn a_transaction_whose_hook_enqueues_wakes_the_job_runner_at_its_commit() {
+    let fx = open();
+    let mut wake = fx.db.job_wake();
+    let start = *wake.borrow_and_update();
+    let (session, seen) = enqueue_on_create();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("tx"), session).unwrap();
+    let row: Row = [("id".to_string(), Value::Text(test_id("n1"))), ("title".to_string(), Value::Text("t".into()))].into();
+    let written =
+        tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![Op::Insert { collection: notes(), row }], records: true });
+    assert!(matches!(written, TxReply::Written(_)), "{written:?}");
+    assert_eq!(seen.count(), 1);
+    assert!(!wake.has_changed().unwrap(), "the write in the transaction woke the runner before its commit");
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!(rows(&fx).len(), 1);
+    assert_eq!(*wake.borrow_and_update(), start + 1, "the commit of the transaction wakes the job runner");
 }
 
 #[test]
@@ -284,8 +316,8 @@ fn a_closure_that_writes_a_job_row_wakes_the_runner_and_a_read_does_not() {
     fx.db
         .with_writer(|conn| {
             conn.execute(
-                "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                 VALUES (?1, 'app', 'raw', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
+                "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'job', 'app', 'raw', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
                 [test_id("raw")],
             )
         })
@@ -293,4 +325,162 @@ fn a_closure_that_writes_a_job_row_wakes_the_runner_and_a_read_does_not() {
         .unwrap();
     assert!(wake.has_changed().unwrap(), "a closure that added a due job did not wake the runner");
     assert_eq!(*wake.borrow_and_update(), start + 1);
+}
+
+/// Inserts an `after` row `id` with raw SQL (the commit writes these rows in a later task): key NULL, the state, the
+/// attempts, `run_at` and `updated_at` as given.
+fn insert_after(fx: &Fx, id: &str, state: &str, attempts: i64, run_at: i64, updated_at: i64) {
+    let (id, state) = (id.to_string(), state.to_string());
+    fx.db
+        .with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'after', 'app', 'notes:create:0', '{}', NULL, ?2, ?3, ?4, NULL, 0, ?5)",
+                rusqlite::params![id, state, attempts, run_at, updated_at],
+            )
+        })
+        .unwrap()
+        .unwrap();
+}
+
+/// The (id, kind, state) of each row of `_jobs`, as a set.
+fn kinds(fx: &Fx) -> BTreeSet<(String, String, String)> {
+    fx.db
+        .with_writer(|conn| {
+            let mut statement = conn.prepare("SELECT id, kind, state FROM _jobs").unwrap();
+            statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+        })
+        .unwrap()
+}
+
+fn triple(id: &str, kind: &str, state: &str) -> (String, String, String) {
+    (id.to_string(), kind.to_string(), state.to_string())
+}
+
+/// A claim of the job runner never takes an `after` row, and the claim of the after runner takes it. Mutation: a claim
+/// with no kind in its `WHERE` → the job claim takes the after row.
+#[test]
+fn a_job_claim_never_takes_an_after_row() {
+    let fx = open();
+    insert_after(&fx, "after-1", "waiting", 0, 0, 0);
+    assert_eq!(fx.db.claim_job(JobKind::Job).unwrap(), None, "the job claim took an after row");
+    let claimed = fx.db.claim_job(JobKind::After).unwrap().expect("a due after row");
+    assert_eq!((claimed.id.as_str(), claimed.kind, claimed.attempts), ("after-1", JobKind::After, 1));
+    assert_eq!(kinds(&fx), [triple("after-1", "after", "running")].into());
+}
+
+/// The twin: the after claim never takes a job row, and the job claim takes it.
+#[test]
+fn an_after_claim_never_takes_a_job_row() {
+    let fx = open();
+    let id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
+    assert_eq!(fx.db.claim_job(JobKind::After).unwrap(), None, "the after claim took a job row");
+    let claimed = fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    assert_eq!((claimed.id, claimed.kind), (id.clone(), JobKind::Job));
+    assert_eq!(kinds(&fx), [triple(&id, "job", "running")].into());
+}
+
+/// A waiting job with a key does not take the place of an after row of the same package and name: the after row has no
+/// key. The key still dedupes the job.
+#[test]
+fn a_key_of_a_job_does_not_dedupe_an_after_row() {
+    let fx = open();
+    let first = fx.db.enqueue_job(&origin("a"), job("notes:create:0", Some("k"), 0), None).unwrap();
+    insert_after(&fx, "after-1", "waiting", 0, 0, 0);
+    assert_eq!(fx.db.enqueue_job(&origin("b"), job("notes:create:0", Some("k"), 0), None).unwrap(), first);
+    assert_eq!(kinds(&fx), [triple(&first, "job", "waiting"), triple("after-1", "after", "waiting")].into());
+}
+
+/// The recovery of the after runner sets a cut `after` row back to `waiting`, and one at its limit to `failed`; it does
+/// not touch a cut job row.
+#[test]
+fn recover_sets_a_cut_after_row_back_to_waiting_and_at_the_limit_to_failed() {
+    let fx = open();
+    insert_after(&fx, "after-cut", "running", 1, 0, 0);
+    insert_after(&fx, "after-last", "running", 5, 0, 0);
+    let job_id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
+    fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    assert_eq!(fx.db.recover_jobs(JobKind::After, &|_, _| 5).unwrap(), (2, vec!["after-last".to_string()]));
+    assert_eq!(
+        kinds(&fx),
+        [triple("after-cut", "after", "waiting"), triple("after-last", "after", "failed"), triple(&job_id, "job", "running")].into()
+    );
+}
+
+/// The twin: the recovery of the job runner does not touch a cut `after` row (the after runner can still run it).
+#[test]
+fn recover_of_jobs_leaves_a_running_after_row() {
+    let fx = open();
+    insert_after(&fx, "after-cut", "running", 1, 0, 0);
+    let job_id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
+    fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    assert_eq!(fx.db.recover_jobs(JobKind::Job, &|_, _| 5).unwrap(), (1, Vec::new()));
+    assert_eq!(kinds(&fx), [triple("after-cut", "after", "running"), triple(&job_id, "job", "waiting")].into());
+}
+
+/// The next due time of one kind ignores the rows of the other kind, so that a due row of the other kind never wakes a
+/// runner in a loop.
+#[test]
+fn the_next_due_time_of_jobs_ignores_a_due_after_row() {
+    let fx = open();
+    insert_after(&fx, "after-1", "waiting", 0, 7, 0);
+    assert_eq!(fx.db.next_job_at(JobKind::Job).unwrap(), None);
+    assert_eq!(fx.db.next_job_at(JobKind::After).unwrap(), Some(7));
+    fx.db.enqueue_job(&origin("a"), job("j", None, 5_000), None).unwrap();
+    assert_eq!(fx.db.next_job_at(JobKind::Job).unwrap(), Some(NOW + 5_000));
+    assert_eq!(fx.db.next_job_at(JobKind::After).unwrap(), Some(7));
+}
+
+/// The table refuses a row of an unknown kind, a row with no kind, and an after row with a key (an after row never takes
+/// part in the dedupe of a job key). Each is refused with a constraint error. The twin: a job row with a key passes.
+#[test]
+fn the_table_refuses_an_unknown_kind_no_kind_and_an_after_row_with_a_key() {
+    let fx = open();
+    let insert = |sql: &'static str| {
+        fx.db.with_writer(move |conn| conn.execute(sql, [])).unwrap().map(|_| ()).map_err(|error| error.sqlite_error_code())
+    };
+    let constraint = Err(Some(rusqlite::ErrorCode::ConstraintViolation));
+    assert_eq!(
+        insert(
+            "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, created_at, updated_at) \
+             VALUES ('other', 'other', 'app', 'n', '{}', NULL, 'waiting', 0, 0, 0, 0)"
+        ),
+        constraint,
+        "an unknown kind"
+    );
+    assert_eq!(
+        insert(
+            "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, created_at, updated_at) \
+             VALUES ('none', 'app', 'n', '{}', NULL, 'waiting', 0, 0, 0, 0)"
+        ),
+        constraint,
+        "no kind"
+    );
+    assert_eq!(
+        insert(
+            "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, created_at, updated_at) \
+             VALUES ('keyed-after', 'after', 'app', 'n', '{}', 'k', 'waiting', 0, 0, 0, 0)"
+        ),
+        constraint,
+        "an after row with a key"
+    );
+    assert_eq!(
+        insert(
+            "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, created_at, updated_at) \
+             VALUES ('keyed-job', 'job', 'app', 'n', '{}', 'k', 'waiting', 0, 0, 0, 0)"
+        ),
+        Ok(()),
+        "a job row with a key"
+    );
+    assert_eq!(kinds(&fx), [triple("keyed-job", "job", "waiting")].into());
+}
+
+/// The trim deletes a `failed` after row older than the retention, and keeps a newer one.
+#[test]
+fn the_trim_deletes_failed_after_rows_after_the_retention() {
+    let fx = open();
+    insert_after(&fx, "after-old", "failed", 5, 0, 0);
+    insert_after(&fx, "after-new", "failed", 5, 0, NOW);
+    fx.db.trim_now().unwrap();
+    assert_eq!(kinds(&fx), [triple("after-new", "after", "failed")].into());
 }

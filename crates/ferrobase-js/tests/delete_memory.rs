@@ -144,8 +144,10 @@ struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    /// The runner of the `after` runs that the commits store.
+    after: Arc<ferrobase_js::Jobs>,
     runtime: tokio::runtime::Runtime,
-    /// One message for each commit that deleted a row, sent after the `after` runs of the commit were queued.
+    /// One message for each commit that deleted a row; the commit stored its `after` runs.
     deletes: mpsc::Receiver<()>,
     ids: Vec<String>,
     folder: String,
@@ -167,15 +169,12 @@ fn server_of(in_folder: bool, after_hook: bool, rows: usize, bytes: usize) -> Se
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
     let (sender, deletes) = mpsc::channel();
-    let after = pool.after_listener();
     let options = Options {
         durability: Durability::Off,
         hook_timer: TestTimer::held(),
         hook_limits: HookLimits { wall: HOUR, ..HookLimits::default() },
         on_commit: Box::new(move |commit| {
-            let deleted = commit.changes.iter().any(|change| change.new.is_none());
-            after(commit);
-            if deleted {
+            if commit.changes.iter().any(|change| change.new.is_none()) {
                 let _ = sender.send(());
             }
         }),
@@ -212,7 +211,11 @@ fn server_of(in_folder: bool, after_hook: bool, rows: usize, bytes: usize) -> Se
     .unwrap()
     .unwrap();
     let runtime = tokio_runtime_with(&events);
-    Server { _dir: dir, db, pool, runtime, deletes, ids, folder, events, after_hook }
+    let after = {
+        let _guard = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Server { _dir: dir, db, pool, after, runtime, deletes, ids, folder, events, after_hook }
 }
 
 impl Server {
@@ -231,10 +234,7 @@ impl Server {
         let base = reset_peak();
         delete(self);
         within_guard(&self.deletes, "the commit of the delete");
-        let pool = self.pool.clone();
-        self.runtime.block_on(async move {
-            tokio::time::timeout(HANG_GUARD, pool.settled()).await.expect("the after runs settle in HANG_GUARD");
-        });
+        self.runtime.block_on(support::settle(&self.after));
         let added = HEAP.peak_usage().saturating_sub(base);
         eprintln!("{case}: added {added} bytes of heap");
         print_peak_resident(case, "after the delete");
@@ -294,7 +294,7 @@ fn rpc_batch(after_hook: bool) {
         client: None,
     };
     server.measure("rpc batch", MAX_ADDED, |server| {
-        let limits = RouteLimits { call: HOUR, stream_call: HOUR, wait: HOUR };
+        let limits = RouteLimits { call: HOUR, call_wall: HOUR, stream_call: HOUR, wait: HOUR };
         let pool = server.pool.clone();
         let answer = server.runtime.block_on(async move {
             tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits)).await.expect("an answer in HANG_GUARD")
