@@ -379,6 +379,8 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::store_refusal_for",
         Bound::Unruled("writes `_writes` only (a refusal under the user's own write key), a table of the server"),
     ),
+    // Compares the values of the ops with the limits of the schema, before a guard runs.
+    ("database::Database::check_max_bytes", Bound::NoRows),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_unless_gone", Bound::Authority),
     ("database::Database::write_unless_gone_marked", Bound::Authority),
