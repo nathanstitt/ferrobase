@@ -82,7 +82,7 @@ pub struct ServerPackageInput<'a> {
     /// absent or has another text, the build fails with `server_fields_stale`. `None`: no check.
     pub fields_module: Option<&'a str>,
     /// The seed file, relative to `dir`: the `seed` of the manifest (plan 4d). The generated entry of the package registers
-    /// its default export with `__registerSeed`. `None`: the package has no seed.
+    /// a lazy import of it with `__registerSeed`. `None`: the package has no seed.
     pub seed: Option<&'a str>,
 }
 
@@ -1610,7 +1610,7 @@ fn is_migration_stem(stem: &str) -> bool {
 
 /// The text of the entry of a package: its entry file first, so that its registrations come first, then each data step,
 /// then the registration of each step with the hidden function of `ferrobase:server`, then the registration of the seed
-/// with `__registerSeed`. A package with none of them gets an entry with no code.
+/// with `__registerSeed`, as a function that imports it. A package with none of them gets an entry with no code.
 fn generated_entry(index: Option<&str>, steps: &[DataStepFile], seed: Option<&str>) -> String {
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
     let mut code = String::new();
@@ -1628,9 +1628,10 @@ fn generated_entry(index: Option<&str>, steps: &[DataStepFile], seed: Option<&st
         code.push_str(&format!("__registerMigrationStep({}, step{number}.default?.up, step{number}.default?.down);\n", quoted(&step.key)));
     }
     if let Some(seed) = seed {
-        code.push_str(&format!("import seed from {};\n", quoted(seed)));
+        // A lazy `import()`, so the seed and what only it imports are a chunk: a runtime that runs no seed does not load
+        // them (G125). The server calls the loader during the load of a pool that runs seeds.
         code.push_str(&format!("import {{ __registerSeed }} from {};\n", quoted(SERVER_MODULE)));
-        code.push_str("__registerSeed(seed);\n");
+        code.push_str(&format!("__registerSeed(() => import({}));\n", quoted(seed)));
     }
     if index.is_none() && steps.is_empty() && seed.is_none() {
         code.push_str("export {};\n");

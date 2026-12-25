@@ -95,6 +95,7 @@ const uncurry = (fn) => (self, ...args) => ReflectApply(fn, self, args)
 const getter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).get)
 const setter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).set)
 
+const PromisePrototypeThen = uncurry(Promise.prototype.then)
 const StringSlice = uncurry(String.prototype.slice)
 const StringIndexOf = uncurry(String.prototype.indexOf)
 const StringStartsWith = uncurry(String.prototype.startsWith)
@@ -174,6 +175,7 @@ function packageContext(natives) {
         request: natives.request,
         requestBytes: natives.requestBytes,
         seedRowId: natives.seedRowId,
+        seeded: natives.seeded,
         schemaHas: natives.schemaHas,
         isTableName: natives.isTableName,
         readHoldMaxMs: natives.readHoldMaxMs,
@@ -320,13 +322,29 @@ function registerMigrationStep(P, key, up, down) {
 
 /**
  * The hidden registration of the seed of a package (plan 4d, ruling 23): the entry that the build generates calls it with
- * the default export of `seed.ts`. It is not in `server.d.ts`; a call after the load throws `unavailable_here`.
+ * a function that imports `seed.ts`. It is not in `server.d.ts`; a call after the load throws `unavailable_here`.
+ *
+ * Only a runtime of a pool that runs seeds (`P.seeded`) calls `load`, during the load of the package (G125): the top-level
+ * code of the seed runs under the limits of the load and sees no seed value, and another runtime does not hold the seed.
  */
-function registerSeed(P, run) {
-    if (typeof run !== 'function') {
-        throw new TypeErrorConstructor('the default export of a seed is not a function')
+function registerSeed(P, load) {
+    if (typeof load !== 'function') {
+        throw new TypeErrorConstructor('a seed registration needs the function that loads the seed module')
     }
-    register(P, 'seed', 'a seed', null, null, null, null, run)
+    const seed = { __proto__: null, run: null }
+    register(P, 'seed', 'a seed', null, null, null, null, (ctx) => {
+        if (seed.run === null) throw new FerrobaseError('unavailable_here', 'the seed module did not load in this runtime')
+        return seed.run(ctx)
+    })
+    if (!P.seeded) return
+    // A default that is no function, and a module that does not load, are rejections that nothing handles: the load of
+    // the package fails with their reason.
+    PromisePrototypeThen(load(), (module) => {
+        if (typeof module.default !== 'function') {
+            throw new TypeErrorConstructor('the default export of a seed is not a function')
+        }
+        seed.run = module.default
+    })
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -3048,7 +3066,7 @@ export function bind() {
         isAllowedFrameOrigin,
         publicUrl,
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),
-        __registerSeed: (run) => registerSeed(P, run),
+        __registerSeed: (load) => registerSeed(P, load),
     })
 }
 

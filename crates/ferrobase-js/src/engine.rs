@@ -29,6 +29,7 @@ use rquickjs::{
 use crate::bundle::{RUNTIME_MODULE, instance_of};
 use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
+use crate::resolver::ImportTable;
 use crate::runtime::{
     Budget, Control, JS_STACK_BYTES, Message, Open, Settle, Start, State, load_error, note_kept, rejection_tracker, set_natives,
     set_package_natives,
@@ -416,6 +417,7 @@ impl Unit {
     async fn load(
         &self,
         bundle: &Bundle,
+        imports: &Arc<ImportTable>,
         limit: Duration,
         timer: &dyn HookTimer,
         deadline: Option<Instant>,
@@ -428,7 +430,7 @@ impl Unit {
         let result = async {
             // The resolver and the loader come before the first module: QuickJS asks the resolver at each declare.
             self.state.refusals.clear();
-            let (resolver, loader) = crate::resolver::for_bundle(bundle, self.state.refusals.clone());
+            let (resolver, loader) = crate::resolver::for_table(imports, self.state.refusals.clone());
             self.runtime.set_loader(resolver, loader).await;
             let (loading, stage) = self.start_runtime(&bundle.build.to_json()).await?;
             let mut stage = Some(stage);
@@ -1025,7 +1027,7 @@ impl Engine {
         // The host waits for this load until its wall backstop on the real clock plus the grace
         // (`RuntimeThread::start`), not through `running()`.
         let armed = |meter: &LoadMeter| control.arm_first_load(meter.ends_backstop());
-        let loaded = unit.load(&start.bundle, start.settings.load_limit, start.timer.as_ref(), None, armed).await;
+        let loaded = unit.load(&start.bundle, &start.imports, start.settings.load_limit, start.timer.as_ref(), None, armed).await;
         let raw = match loaded {
             Ok(raw) => raw,
             Err(error) => {
@@ -1280,7 +1282,8 @@ impl Engine {
         // the deadline of the call.
         let control = &self.control;
         let armed = |meter: &LoadMeter| control.set_running(Some((id, meter.backstop_end().map_or(deadline, |load| load.min(deadline)))));
-        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline), armed).await;
+        let (start, timer) = (&self.start, self.start.timer.as_ref());
+        let loaded = unit.load(&start.bundle, &start.imports, start.settings.load_limit, timer, Some(deadline), armed).await;
         self.control.set_running(None);
         unit.state.call.set(None);
         if let Some(call) = self.calls.get_mut(&id) {
@@ -1337,7 +1340,8 @@ impl Engine {
             #[cfg(feature = "test-support")]
             control.reload_starts.note();
         };
-        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), None, armed).await;
+        let (start, timer) = (&self.start, self.start.timer.as_ref());
+        let loaded = unit.load(&start.bundle, &start.imports, start.settings.load_limit, timer, None, armed).await;
         self.control.set_running(None);
         unit.take_fired();
         let failed = match loaded {

@@ -742,7 +742,11 @@ async fn a_seed_imports_a_pure_entry() {
     let seed = "import { norm } from '@t/a/lib/norm'\nexport default async (ctx) => { ctx.log.info('s', norm('x')) }\n";
     let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/seed.ts", seed)]);
     let bundle = built_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
-    assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
+    // The seed is a lazy chunk of the entry, so what it imports is there.
+    assert!(!code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
+    let marked: Vec<&str> =
+        bundle.modules.iter().filter(|module| module.code.contains("MARKER_NORM")).map(|module| module.file.as_str()).collect();
+    assert!(marked.len() == 1 && marked[0].starts_with("server/b_"), "{marked:?}");
 }
 
 /// A package of the map whose directory holds the app (the link of a Rust companion that leads to the app) owns no file:

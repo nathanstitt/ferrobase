@@ -50,6 +50,32 @@ async fn a_seed_is_in_the_entry_of_its_package() {
     assert!(code_of(&bundle, "server/demo.js").contains("__registerSeed"), "{}", code_of(&bundle, "server/demo.js"));
 }
 
+/// G125: the seed and the files that only it imports are a lazy chunk of the entry, so that a runtime that runs no seed
+/// does not load them. A file that the entry also imports is not in the entry module's copy of the seed.
+#[tokio::test]
+async fn a_seed_and_its_imports_are_a_lazy_chunk() {
+    let seed = "import { tag } from './server/tag.ts'\nimport { big } from './big.ts'\nexport default async (ctx) => { ctx.log.info('s', tag(big)) }\n";
+    let dir = app(&[
+        (
+            "packages/demo/server/index.ts",
+            "import { hooks } from 'ferrobase:server'\nimport { tag } from './tag.ts'\nhooks.use(tag('entry'))\n",
+        ),
+        ("packages/demo/server/tag.ts", "export const tag = (t: string): string => t + 'TAG_SHARED'\n"),
+        ("packages/demo/big.ts", "export const big = 'SEED_ONLY_MARKER'\n"),
+        ("packages/demo/seed.ts", seed),
+    ]);
+    let bundle = build(dir.path()).await.unwrap_or_else(|error| panic!("the build failed: {error}"));
+    let entry = code_of(&bundle, "server/demo.js");
+    assert!(!entry.contains("SEED_ONLY_MARKER"), "{entry}");
+    assert!(entry.contains("import("), "{entry}");
+    let marked: Vec<&str> =
+        bundle.modules.iter().filter(|module| module.code.contains("SEED_ONLY_MARKER")).map(|module| module.file.as_str()).collect();
+    assert!(marked.len() == 1 && marked[0].starts_with("server/demo_"), "{marked:?}");
+    for module in &bundle.modules {
+        assert!(!module.code.contains("\"./demo.js\""), "{} imports the entry: {}", module.file, module.code);
+    }
+}
+
 /// E2: the shapes of the default export, as the build reads them from the text.
 #[tokio::test]
 async fn seed_shapes() {

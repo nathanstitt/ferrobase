@@ -308,6 +308,8 @@ pub(crate) struct PoolShares {
 pub(crate) struct Start {
     /// The server bundle of the thread: each load of the thread loads it.
     pub(crate) bundle: Arc<Bundle>,
+    /// The import table of `bundle`, which the runtimes of the thread share.
+    pub(crate) imports: Arc<crate::resolver::ImportTable>,
     pub(crate) settings: RuntimeSettings,
     pub(crate) kind: RuntimeKind,
     pub(crate) timer: Arc<dyn HookTimer>,
@@ -907,6 +909,7 @@ impl RuntimeThread {
         let PoolShares { package_config, seed, counts, schema_names, public_url } = shares;
         let bundle = Arc::new(bundle.clone());
         RuntimeThread::spawn(Start {
+            imports: Arc::new(crate::resolver::ImportTable::of(&bundle)),
             bundle,
             settings: *settings,
             kind,
@@ -2352,6 +2355,8 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
             requests.request(&ctx, text, Asker::Package(owner.clone()))
         })?),
     )?;
+    // True in a pool that runs seeds: its load loads the seed module of each package (G125, `registerSeed`).
+    natives.prop("seeded", Property::from(state.seed.is_some()))?;
     // `config.get` (ruling 15): the settings are the pool's and do not change in the life of the runtime, so the read is sync.
     let settings = state.clone();
     let owner = package.clone();

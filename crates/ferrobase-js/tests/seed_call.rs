@@ -17,7 +17,7 @@ use ferrobase_js::seed::{
 use ferrobase_js::{
     Bundle, BundleModule, BundlePackage, CallError, LoadError, Pool, PoolSettings, Registrations, RuntimeSettings, RuntimeThread, TimeoutOf,
 };
-use support::{Events, HANG_GUARD, TestTimer, collect_events, shared_settings, tokio_runtime_with};
+use support::{Events, HANG_GUARD, TestTimer, collect_events, shared_settings, tokio_runtime, tokio_runtime_with};
 
 fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
@@ -102,7 +102,9 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-const PRELUDE: &str = "import { jobs, hooks, db, kv, mail, push, __registerSeed } from 'ferrobase:server'
+const PRELUDE: &str = "import { jobs, hooks, db, kv, mail, push, __registerSeed as registerLoader } from 'ferrobase:server'
+// The seed of a test is in the entry: its loader gives it at once.
+const __registerSeed = (run) => registerLoader(async () => ({ default: run }))
 // A job that sends one request as the test names it, and gives the code of the refusal.
 jobs.define('side', async ({ payload }) => {
     const answer = JSON.parse(await __test.request(JSON.stringify({ op: payload.op, h: 1, ...payload.fields })))
@@ -207,12 +209,20 @@ struct Seeded {
 }
 
 fn seeded(seed_body: &str, services: Recording, change: impl FnOnce(&mut PoolSettings)) -> Seeded {
-    seeded_on(seed_body, services, None, change)
+    seeded_on(seed_body, None, services, None, change)
 }
 
-/// As [`seeded`], with the clock `database_clock` for the database (`None`: the clock of the seed source, as a fresh run).
+/// `bundle` with the chunk `server/demo_s.js` of the code `chunk`, as the lazy `import()` of a seed in a build.
+fn with_seed_chunk(mut bundle: Bundle, chunk: &str) -> Bundle {
+    bundle.modules.push(BundleModule { name: "server/demo_s.js".to_string(), code: chunk.to_string(), map: None });
+    bundle
+}
+
+/// As [`seeded`], with the chunk `chunk` of the seed, and the clock `database_clock` for the database (`None`: the clock
+/// of the seed source, as a fresh run).
 fn seeded_on(
     seed_body: &str,
+    chunk: Option<&str>,
     services: Recording,
     database_clock: Option<Arc<dyn ferrobase_data::Clock>>,
     change: impl FnOnce(&mut PoolSettings),
@@ -228,6 +238,9 @@ fn seeded_on(
     let mut with_map = bundle(&[("demo", &code)]);
     let mappings = vec!["AACA"; code.lines().count()].join(";");
     with_map.modules[0].map = Some(format!(r#"{{"version":3,"sources":["seed.ts"],"names":[],"mappings":"{mappings}"}}"#));
+    if let Some(chunk) = chunk {
+        with_map = with_seed_chunk(with_map, chunk);
+    }
     let pool = match Pool::start_with_timer(with_map, Arc::new(schema.clone()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
@@ -294,6 +307,59 @@ impl Seeded {
 
     fn logged(&self, text: &str) -> bool {
         self.events.all().iter().any(|event| event.message.contains(text))
+    }
+}
+
+/// The loader of the seed imports the chunk, as the entry of a build does; `probe` gives the loads of the chunk in the
+/// runtime.
+const LAZY_SEED: &str = "registerLoader(() => import('./demo_s.js'))
+jobs.define('probe', () => globalThis.seedLoads ?? 0)
+";
+
+/// A seed module that counts its loads and logs its run.
+const SEED_CHUNK: &str = "globalThis.seedLoads = (globalThis.seedLoads ?? 0) + 1
+export default async (ctx) => { ctx.log.info('s', 'ran') }
+";
+
+/// A pool of `LAZY_SEED` and `chunk` with `seed: None`, and its runtime.
+fn unseeded(chunk: &str) -> (Arc<Pool>, tokio::runtime::Runtime) {
+    let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
+    let code = format!("{PRELUDE}{LAZY_SEED}");
+    let lazy = with_seed_chunk(bundle(&[("demo", &code)]), chunk);
+    let pool = Pool::start_with_timer(lazy, Arc::new(schema), shared_settings(1, 2), TestTimer::held())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    (pool, tokio_runtime())
+}
+
+/// G125: the seed module of a package loads only in the runtimes of a seeded pool, with the load of the package.
+#[test]
+fn a_seed_module_loads_only_in_a_seeded_pool() {
+    let (pool, runtime) = unseeded(SEED_CHUNK);
+    assert_eq!(runtime.block_on(pool.run_package_for_tests(&name("demo"), "probe", "null")), Ok("0".to_string()));
+
+    let server = seeded_on(LAZY_SEED, Some(SEED_CHUNK), Recording::default(), None, |_| {});
+    assert_eq!(server.job("probe", "null"), "1", "the seed did not load with the package");
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    assert!(server.logged("ran"), "{:?}", server.events.all());
+    assert_eq!(server.job("probe", "null"), "1");
+}
+
+/// G125: a default export that is no function fails the load of a seeded pool, as a registration of no function does. The
+/// twin: a pool with no seed never loads the module, and starts.
+#[test]
+fn a_seed_default_that_is_no_function_fails_the_load_of_a_seeded_pool() {
+    let (_pool, _runtime) = unseeded("export default 3\n");
+    let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
+    let code = format!("{PRELUDE}{LAZY_SEED}");
+    let lazy = with_seed_chunk(bundle(&[("demo", &code)]), "export default 3\n");
+    let source = Arc::new(SeedSource::new(SEED_EPOCH_MS, "test"));
+    let settings = PoolSettings { seed: Some(source), ..shared_settings(1, 2) };
+    match Pool::start_with_timer(lazy, Arc::new(schema), settings, TestTimer::held()) {
+        Err(error) => {
+            let text = error.to_string();
+            assert!(text.contains("the default export of a seed is not a function") && text.contains("demo"), "{text}");
+        }
+        Ok(_) => panic!("the seeded pool started"),
     }
 }
 
@@ -566,7 +632,7 @@ fn in_place_timers_wait_for_their_delay() {
     let (registered, registrations) = std::sync::mpsc::channel();
     let timers = ferrobase_js::SeedTimers(Arc::new(SpyClock { clock: inner.clone(), registered: Mutex::new(registered) }));
     let system = Arc::new(ferrobase_data::SystemClock);
-    let server = seeded_on("", Recording::default(), Some(system.clone()), |settings| settings.seed_timers = Some(timers));
+    let server = seeded_on("", None, Recording::default(), Some(system.clone()), |settings| settings.seed_timers = Some(timers));
     let ended = server.start_job("t");
     support::seen(&server.pool, &timer_request());
     // The wait is on the inner clock before the test moves it: the inner time that the wait ends at is relative to its start.
@@ -580,7 +646,7 @@ fn in_place_timers_wait_for_their_delay() {
     let now: i64 = value.parse().unwrap();
     assert!(now >= SEED_EPOCH_MS + 5000, "Date reads the seed time: {now}");
 
-    let server = seeded_on("", Recording::default(), Some(system), |_| {});
+    let server = seeded_on("", None, Recording::default(), Some(system), |_| {});
     let ended = server.start_job("t");
     support::within_guard(&ended, "the job of the twin").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
 }

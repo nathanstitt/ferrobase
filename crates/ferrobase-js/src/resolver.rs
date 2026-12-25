@@ -137,10 +137,10 @@ impl Loader for ChunkLoader {
     }
 }
 
-/// The resolver and the loader for `bundle`; each refusal they make goes to `refusals`.
-pub(crate) fn for_bundle(bundle: &Bundle, refusals: Arc<Refusals>) -> (BundleResolver, ChunkLoader) {
-    let table = Arc::new(ImportTable::of(bundle));
-    (BundleResolver(table.clone(), refusals.clone()), ChunkLoader(table, refusals))
+/// The resolver and the loader of a runtime for `table`, which the runtimes of a thread share, so that no runtime has a
+/// copy of the text of the chunks. Each refusal they make goes to `refusals`.
+pub(crate) fn for_table(table: &Arc<ImportTable>, refusals: Arc<Refusals>) -> (BundleResolver, ChunkLoader) {
+    (BundleResolver(table.clone(), refusals.clone()), ChunkLoader(table.clone(), refusals))
 }
 
 /// The refusals that the resolver and the loader of a load made. A load error is an `ImportRefused` only when it holds the
