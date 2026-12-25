@@ -652,9 +652,32 @@ const MAX_DATE = 8_640_000_000_000_000
 const MAX_INT = Number.MAX_SAFE_INTEGER
 
 /**
+ * The bytes of `text` as UTF-8, as the server counts them: a lone surrogate counts 3, the bytes of U+FFFD, which the
+ * server stores for it.
+ */
+function utf8Bytes(text: string): number {
+    let bytes = 0
+    for (let index = 0; index < text.length; index += 1) {
+        const point = text.codePointAt(index) ?? 0
+        if (point < 0x80) {
+            bytes += 1
+        } else if (point < 0x800) {
+            bytes += 2
+        } else if (point < 0x10000) {
+            bytes += 3
+        } else {
+            bytes += 4
+            // The second unit of the pair.
+            index += 1
+        }
+    }
+    return bytes
+}
+
+/**
  * The first value of a row or a set that the schema refuses, as an `invalid_row` error that names the
- * field: an unknown field, null for a field that cannot hold null, an enum value outside the list, or
- * an int or a date that is not an integer in its range. The server checks the same and more; this gives a fast,
+ * field: an unknown field, null for a field that cannot hold null, an enum value outside the list, a text
+ * above the `maxBytes` of its field, or an int or a date that is not an integer in its range. The server checks the same and more; this gives a fast,
  * clear error before the write leaves the client.
  */
 function schemaProblem(address: string, definition: CompiledCollection, values: Row): FerrobaseError | null {
@@ -672,6 +695,12 @@ function schemaProblem(address: string, definition: CompiledCollection, values: 
                 return invalid(name, field.required ? 'cannot be null: it is required' : 'cannot be null: it has a default')
             }
             continue
+        }
+        if (field.type === 'text' && field.maxBytes !== undefined && typeof value === 'string') {
+            const bytes = utf8Bytes(value)
+            if (bytes > field.maxBytes) {
+                return invalid(name, `is ${bytes} bytes of text; the most is ${field.maxBytes}`)
+            }
         }
         if (field.type === 'enum' && (typeof value !== 'string' || !field.values.includes(value))) {
             return invalid(name, `must be one of ${field.values.join(', ')}`)
