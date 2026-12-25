@@ -187,7 +187,8 @@ fn wait_line(lines: &Receiver<String>, needle: &str) -> String {
     }
 }
 
-/// `ferrobase-test serve` of `app` on `data` with `more`: the server, its stdin, and the lines of its stderr.
+/// `ferrobase-test serve` of `app` on `data` with `more`: the server, its stdin, and the lines of its stderr. It has
+/// `--test-held-limits`: a seed with a server up uses the server's timer.
 fn start_test_server(app: &Path, data: &Path, more: &[&str]) -> (Server, ChildStdin, Receiver<String>) {
     let mut command = ferrobase_test(&[
         "serve",
@@ -199,6 +200,7 @@ fn start_test_server(app: &Path, data: &Path, more: &[&str]) -> (Server, ChildSt
         "0",
         "--public-url",
         PUBLIC_URL,
+        "--test-held-limits",
     ]);
     command.args(more).env("RUST_LOG", "info").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();

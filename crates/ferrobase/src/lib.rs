@@ -1399,8 +1399,8 @@ impl Hangups {
     }
 }
 
-/// The timer of the limits of the pool and of the writer of a backend, for `serve` and `dev`: the real clock, or with
-/// the feature `test-support` the timer of the test seams (one frozen timer for `--test-held-limits`).
+/// The timer of the limits of the pool and of the writer of a backend, for `serve`, `dev` and `seed`: the real
+/// clock, or with the feature `test-support` the timer of the test seams (one frozen timer for `--test-held-limits`).
 #[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
 pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
     #[cfg(feature = "test-support")]
