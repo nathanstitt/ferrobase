@@ -296,7 +296,7 @@ impl Inner {
             }
             None => return self.refuse(tls, &port.listener, &mut cut).await,
         };
-        splice::splice(tls, shard, &*self.timer, &mut cut).await;
+        splice::splice(tls, shard, refuse_line(&port.listener), &*self.timer, &mut cut).await;
         drop(org);
     }
 

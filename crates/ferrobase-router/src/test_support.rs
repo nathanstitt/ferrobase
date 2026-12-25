@@ -83,6 +83,9 @@ pub struct FakeState {
     pub download_gate: Option<Arc<Semaphore>>,
     /// The listener socket: each connection, in the order of its accept (plan 9-3, Task 7).
     pub listen_conns: Vec<ListenConn>,
+    /// The listeners (`<package>.<listener>`) that no org serves: a connection for one closes with no byte after its
+    /// first line, as on a real shard.
+    pub no_listeners: std::collections::BTreeSet<String>,
     /// The answers of the small SMTP server of a listener whose name ends with `.smtp` (plan 9-3, Task 8).
     pub smtp: SmtpScript,
     /// Each `POST /org/read-only` that came: the org and the mode (plan 9-3, Task 9).
@@ -506,6 +509,16 @@ async fn listen_connection(mut stream: tokio::net::UnixStream, shared: Arc<Share
         state.listen_conns.len() - 1
     };
     shared.listened.send_modify(|count| *count = count.wrapping_add(1));
+    let unserved = {
+        let state = lock(&shared);
+        state.listen_conns[index].preamble.split(' ').nth(2).is_some_and(|listener| state.no_listeners.contains(listener))
+    };
+    if unserved {
+        drop(stream);
+        lock(&shared).listen_conns[index].ended = true;
+        shared.listened.send_modify(|count| *count = count.wrapping_add(1));
+        return;
+    }
     // The server name with the rule of the real shard: a name that it refuses closes with no byte here too.
     let text = String::from_utf8_lossy(&line).into_owned();
     let words: Vec<&str> = text.trim_end_matches("\r\n").split(' ').collect();

@@ -821,3 +821,24 @@ async fn m8_an_unreachable_listener_socket_refuses() {
     }
     assert_eq!(shard.fake.listen_connections().len(), 1, "only the twin reached the shard");
 }
+
+/// M9 (ruling 20, the Task 7 carry): the org serves no such listener, so its shard closes with no byte: the client gets
+/// the one refusal line of the protocol, on an implicit port and after STARTTLS, also when it spoke first.
+#[tokio::test]
+async fn m9_a_shard_with_no_listener_refuses() {
+    let mail = Mail::files("").await;
+    mail.world.ready("a", 1).await;
+    let (mut twin, _) = mail.implicit("mail.imaps", Some(A)).await.expect("a handshake");
+    assert_eq!(read_n(&mut twin, LISTEN_GREETING.len()).await, LISTEN_GREETING, "the twin is served");
+    let shard = mail.world.shard(0).await;
+    shard.fake.state().no_listeners = ["mail.imaps", "mail.submissions", "mail.submission"].map(str::to_owned).into();
+    for (listener, refusal) in [("mail.imaps", IMAP_REFUSAL), ("mail.submissions", SMTP_REFUSAL)] {
+        let (mut stream, _) = mail.implicit(listener, Some(A)).await.expect("a handshake");
+        assert_eq!(rest(&mut stream).await, refusal, "{listener}");
+    }
+    let (mut stream, _) = mail.starttls(Some(A)).await.expect("a handshake after STARTTLS");
+    stream.write_all(b"EHLO c.test\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(rest(&mut stream).await, SMTP_REFUSAL, "mail.submission");
+    assert_eq!(shard.fake.listen_connections().len(), 4, "each connection reached the shard");
+}
