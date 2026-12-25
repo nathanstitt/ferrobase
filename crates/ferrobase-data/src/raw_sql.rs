@@ -1241,7 +1241,10 @@ pub(crate) fn raw_on_writer(
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
     let triggers = scope.map(|scope| (scope, feed.triggers));
     let result = prepare_raw(conn, text, params, end, timer, (None, Some(ends)), feed.auth_triggers, triggers)
-        .and_then(|prepared| prepared.run(Some(feed.capture)))
+        .and_then(|prepared| prepared.run(Some(feed.capture)));
+    // Over the cap the capture keeps no more rows, so this comes before each read of them.
+    feed.capture.check().map_err(RawFailure::Fatal)?;
+    let result = result
         .and_then(|rows| check_new_rows(feed, schema, start).map(|()| rows).map_err(|error| RawFailure::Refused(DbError::from(&error))));
     // A fatal error first: SQLite rolls the whole transaction back when it stops a write, and the cause is the limit.
     let result = match result {

@@ -96,7 +96,7 @@ fn string(json: &serde_json::Map<String, Value>, field: &str) -> Result<Option<S
 
 /// Reads the request `text` of `auth.delete` again, and trusts none of it.
 fn read(text: &str) -> Result<AuthDeleteRequest, String> {
-    let Some(Value::Object(json)) = serde_json::from_str::<Value>(text).ok() else {
+    let Some(Value::Object(json)) = ferrobase_json::from_str::<Value>(text).ok() else {
         return Err(invalid("a request of a user delete is a JSON object"));
     };
     if let Some(name) = json.keys().find(|name| !NAMES.contains(&name.as_str())) {
@@ -115,7 +115,7 @@ fn read(text: &str) -> Result<AuthDeleteRequest, String> {
     // The JS half sends the options as their JSON text: a side request carries primitives only.
     let options = match string(&json, "options")? {
         None => None,
-        Some(text) => Some(serde_json::from_str::<Value>(&text).map_err(|_| invalid("options must be a JSON object"))?),
+        Some(text) => Some(ferrobase_json::from_str::<Value>(&text).map_err(|_| invalid("options must be a JSON object"))?),
     };
     let transfer_to = string(&json, "transferTo")?;
     let target = match (own, string(&json, "user")?) {

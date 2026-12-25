@@ -222,7 +222,7 @@ pub fn should_retry(kind: RequestKind, outcome: &Outcome, tries: u32) -> bool {
 /// hook limits of the server count CPU time, so a repeat passes the same limit again.
 #[must_use]
 pub fn is_hook_timeout(body: Option<&[u8]>) -> bool {
-    body.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+    body.and_then(|bytes| ferrobase_json::from_slice::<Value>(bytes).ok())
         .is_some_and(|body| body.get("error").and_then(|error| error.get("code")).and_then(Value::as_str) == Some("hook_timeout"))
 }
 
@@ -522,7 +522,7 @@ impl Client {
             let result = match (answer, outcome.error(kind)) {
                 (_, Some(error)) => Err(error),
                 (Some((headers, Ok(bytes))), None) => finish(status_of(outcome), headers, request_id, bytes),
-                (Some((_, Err(status))), None) => Err(too_large(status, request_id)),
+                (Some((headers, Err(status))), None) => Err(too_large(status, &headers, request_id)),
                 (None, None) => Err(RemoteError::network("no answer came")),
             };
             // A keyed write whose earlier try was sent and cut can be done on the server: a later failure (no
@@ -660,6 +660,12 @@ fn request_id_of(headers: &HeaderMap) -> Option<String> {
     headers.get(REQUEST_ID).and_then(|value| value.to_str().ok()).map(str::to_owned)
 }
 
+/// The `Ferrobase-Seq` of `headers`: the commit sequence of the last write of a route call, when it is a number.
+#[must_use]
+pub fn seq_of(headers: &HeaderMap) -> Option<u64> {
+    headers.get("ferrobase-seq").and_then(|value| value.to_str().ok()).and_then(|text| text.parse().ok())
+}
+
 /// The status of an outcome with an answer.
 fn status_of(outcome: Outcome) -> u16 {
     match outcome {
@@ -679,10 +685,12 @@ fn unknown_after_cut(later: &RemoteError) -> RemoteError {
 }
 
 /// The `invalid_answer` error of a body larger than [`MAX_TEXT_BODY`].
-fn too_large(status: u16, request_id: Option<String>) -> RemoteError {
+fn too_large(status: u16, headers: &HeaderMap, request_id: Option<String>) -> RemoteError {
     let mut error = RemoteError::new("invalid_answer", "the answer is larger than 16 MiB", Exit::Failure);
     error.status = Some(status);
     error.request_id = request_id;
+    // The body is not read, so only the header can name the commit of a route call.
+    error.seq = seq_of(headers);
     error
 }
 
@@ -690,7 +698,7 @@ fn too_large(status: u16, request_id: Option<String>) -> RemoteError {
 fn json_of(raw: RawAnswer) -> Result<Answer, RemoteError> {
     let RawAnswer { status, headers, request_id, body } = raw;
     let bytes = body.unwrap_or_default();
-    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { serde_json::from_slice::<Value>(&bytes) };
+    let parsed = if bytes.is_empty() { Ok(Value::Null) } else { ferrobase_json::from_slice::<Value>(&bytes) };
     match parsed {
         Ok(body) => Ok(Answer { status, headers, request_id, body }),
         Err(_) => {
@@ -717,8 +725,12 @@ fn finish(status: u16, headers: HeaderMap, request_id: Option<String>, body: Opt
         return Ok(RawAnswer { status, headers, request_id, body });
     }
     let bytes = body.unwrap_or_default();
-    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-    let error = RemoteError::from_answer(status, &body, request_id);
+    let body = ferrobase_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    let mut error = RemoteError::from_answer(status, &body, request_id);
+    // A route's error answer can name its commit in the header only (owner decision D13).
+    if error.seq.is_none() {
+        error.seq = seq_of(&headers);
+    }
     let detail =
         |key: &str| body.get("error").and_then(|error| error.get(key)).and_then(Value::as_str).map(|text| format!("{key}: {text}"));
     let hint: Vec<String> = ["field", "reason"].into_iter().filter_map(detail).collect();

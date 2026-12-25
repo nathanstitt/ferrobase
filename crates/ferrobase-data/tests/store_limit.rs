@@ -104,6 +104,17 @@ fn the_store_limit_bounds_the_whole_row_too() {
     assert_eq!(refused_as(merged, "row_too_large").as_deref(), Some("body"));
 }
 
+/// A `json` value that a write does not change is its stored text (`StoredJson`): it counts in the size of the row.
+#[test]
+fn the_store_limit_counts_the_stored_text_of_an_unchanged_json_field() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let half = MAX_STORED_VALUE_BYTES / 2;
+    db.write(&user(), vec![insert("n1", &[("meta", long_json(half + 1))])]).unwrap();
+    let merged = db.write(&user(), vec![update("n1", &[("body", long(half))])]);
+    assert_eq!(refused_as(merged, "row_too_large").as_deref(), Some("meta"));
+}
+
 /// A field that a read rule hides can be what makes the row too large. The refusal does not name it, also not for
 /// server code, whose refusal can reach a client: it names a field of the write.
 #[test]
@@ -114,7 +125,7 @@ fn row_too_large_never_names_a_hidden_field_that_the_write_did_not_send() {
     let grow = || vec![update("n1", &[("title", long(2048))])];
     assert_eq!(refused_as(db.write(&user(), grow()), "row_too_large").as_deref(), Some("title"));
     let origin = Origin::new("server".into(), None);
-    let full = db.write_job_unless_gone(&Authority::Full, origin, &job(0), grow(), None, WriteClaim::new());
+    let full = db.write_job_unless_gone(&Authority::Full, origin, &job(0), grow(), None, true, WriteClaim::new());
     assert_eq!(refused_as(full, "row_too_large").as_deref(), Some("title"));
 }
 
@@ -142,7 +153,7 @@ fn a_job_write_whose_answer_is_above_the_limit_is_answer_too_large() {
     let db = open(dir.path());
     let ops = (0..17).map(|n| insert(&format!("n{n}"), &[("body", long(1_048_576))])).collect();
     let origin = Origin::new("job".into(), None);
-    let written = db.write_job_unless_gone(&Authority::Full, origin, &job(0), ops, None, WriteClaim::new());
+    let written = db.write_job_unless_gone(&Authority::Full, origin, &job(0), ops, None, true, WriteClaim::new());
     assert_eq!(refused_as(written, "answer_too_large"), None);
     assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "no row was written");
 }
@@ -154,7 +165,7 @@ fn a_job_transaction_whose_result_is_above_the_limit_is_answer_too_large() {
     let db = Arc::new(open(dir.path()));
     let session = Scripted::boxed(HookTable::default(), Vec::new()).0;
     let tx = crate::scripted::full_transaction(&db, Origin::new("job".into(), None), session).unwrap();
-    let write = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("n1", &[])] });
+    let write = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("n1", &[])], records: true });
     assert!(matches!(write, TxReply::Written(_)), "{write:?}");
     let result = format!("\"{}\"", "x".repeat(MAX_STORED_VALUE_BYTES));
     let reply = tx.request(TxRequest::Commit { key: Some(JobCommit { key: job(0), result }) });

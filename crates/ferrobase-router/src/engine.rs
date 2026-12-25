@@ -474,7 +474,7 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, mut bounds: Sea
         Ok(None) => return Err(PrivError::Code(Code::BadName)),
         Err(_) => return Err(PrivError::Code(Code::BadPath)),
     };
-    let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| PrivError::Code(Code::BadName))?;
+    let manifest: Value = ferrobase_json::from_slice(&bytes).map_err(|_| PrivError::Code(Code::BadName))?;
     let build_id = manifest.get("buildId").and_then(Value::as_str).unwrap_or_default().to_string();
     if !is_build_id(&build_id) {
         return Err(PrivError::Code(Code::BadName));

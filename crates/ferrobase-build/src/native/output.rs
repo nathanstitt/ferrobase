@@ -212,11 +212,11 @@ pub(crate) fn known_native_manifest(dir: &Path) -> Option<NativeManifest> {
     if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let value: serde_json::Value = ferrobase_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
     if value.get("formatVersion") != Some(&serde_json::json!(NATIVE_FORMAT_VERSION)) {
         return None;
     }
-    serde_json::from_value(value).ok()
+    ferrobase_json::from_value(value).ok()
 }
 
 /// Builds the React Native bundle of the app at `app` for `options.platform` into the directory `out`:

@@ -44,17 +44,17 @@ fn text_success_has_no_format() {
     assert_eq!(serde_json::from_str::<Value>(&stdout.text()).unwrap(), json!({"seq": 4}));
 }
 
-/// O2.
+/// O2, with `seq` (owner decision D13).
 #[test]
-fn the_error_document_has_five_keys() {
+fn the_error_document_has_six_keys() {
     let (mut io, stdout, stderr) = streams();
     Out::new(&mut io, true).error(&full_error()).unwrap();
     let docs = lines(&stdout.text());
     assert_eq!(
         docs,
-        [
-            json!({"error": {"code": "key_reused", "message": "the key is in use", "hint": "send a new key", "status": 409, "requestId": "r1"}})
-        ]
+        [json!({"error": {
+            "code": "key_reused", "message": "the key is in use", "hint": "send a new key", "status": 409, "requestId": "r1", "seq": null
+        }})]
     );
     assert!(stderr.text().contains("the key is in use"), "{}", stderr.text());
 
@@ -62,8 +62,8 @@ fn the_error_document_has_five_keys() {
     Out::new(&mut io, true).error(&RemoteError::usage("bad")).unwrap();
     let doc = &lines(&stdout.text())[0]["error"];
     let keys: BTreeSet<_> = doc.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, BTreeSet::from(["code", "message", "hint", "status", "requestId"]));
-    assert_eq!((&doc["hint"], &doc["status"], &doc["requestId"]), (&Value::Null, &Value::Null, &Value::Null));
+    assert_eq!(keys, BTreeSet::from(["code", "message", "hint", "status", "requestId", "seq"]));
+    assert_eq!((&doc["hint"], &doc["status"], &doc["requestId"], &doc["seq"]), (&Value::Null, &Value::Null, &Value::Null, &Value::Null));
 
     // Without --json, stdout holds the result only: an error is text on stderr.
     let (mut io, stdout, stderr) = streams();

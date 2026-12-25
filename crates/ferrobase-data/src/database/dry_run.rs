@@ -79,7 +79,8 @@ fn prepare(
     let also: AlsoJob = Box::new(move |tx| {
         let mut records = Vec::with_capacity(targets.len());
         for (collection, id) in &targets {
-            let record = get_on(tx, &schema, &reader, collection, id).map_err(|error| WriteError::Storage(error.to_string()))?;
+            let record =
+                get_on(tx, &schema, &reader, collection, id, (None, None)).map_err(|error| WriteError::Storage(error.to_string()))?;
             records.push(record);
         }
         let _ = records_tx.send(records);

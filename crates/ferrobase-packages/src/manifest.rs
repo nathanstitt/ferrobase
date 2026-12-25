@@ -458,6 +458,8 @@ impl Ctx<'_> {
     }
 
     fn parse(&self, json: &str) -> Checked<RawManifest> {
+        // The parse keeps its own deserializer for the path of a field in an error, so the token check runs first.
+        ferrobase_json::check_text(json.as_bytes()).map_err(|error| self.err("manifest_field", "", error.to_string()))?;
         let mut deserializer = serde_json::Deserializer::from_str(json);
         let raw: RawManifest = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| self.serde_error(&error))?;
         deserializer.end().map_err(|error| self.err("manifest_field", "", error.to_string()))?;

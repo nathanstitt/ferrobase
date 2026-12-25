@@ -537,7 +537,8 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),
     ("server_read::Database::find_records_within", Bound::Authority),
-    ("server_read::Database::find_records_expanded", Bound::Authority),
+    ("server_read::Database::get_record_shaped", Bound::Authority),
+    ("server_read::Database::find_records_shaped", Bound::Authority),
     ("server_read::Database::aggregate_records", Bound::Authority),
     ("server_read::Database::expand_records", Bound::Authority),
     ("server_read::Database::stored_rows", Bound::User),
@@ -712,6 +713,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::stale_seeded", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::seeded_owners", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::mark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
+    ("database::Database::build_done", Bound::Unruled("reads the done-mark of a build hook only: no row of a collection")),
     ("database::Database::unmark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
     (
         "database::Database::seed_put",

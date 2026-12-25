@@ -700,6 +700,56 @@ fn generated(schema: &Schema, package: &PackageName) -> MigrationFile {
     MigrationFile::new("0001_init.sql", render(&migration))
 }
 
+// ---- maxBytes of a text field ----
+
+/// Core `users` and a collection `notes/notes` whose `body` holds at most `max` bytes.
+fn limited(max: u32) -> Schema {
+    let mut schema = Schema::from_compiled(
+        &PackageName::builtin(),
+        &format!(r#"{{"formatVersion":6,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
+    )
+    .expect("core");
+    let notes_json = format!(
+        r#"{{"formatVersion":6,"collections":{{"notes":{{"fields":{{"body":{{"type":"text","required":false,"maxBytes":{max}}}}},"indexes":[],{NO_RULES}}}}}}}"#
+    );
+    schema.merge(Schema::from_compiled(&notes_package(), &notes_json).expect("notes")).expect("merge");
+    schema
+}
+
+/// A database at `old` by its first migrations, with a note of `bytes` bytes; and the package's files with the
+/// migration to `new`.
+fn limit_change(old: u32, bytes: usize, new: u32) -> (Connection, Vec<MigrationFile>) {
+    let old = limited(old);
+    let first = generated(&old, &notes_package());
+    let mut conn = open();
+    up(&mut conn, &[core(vec![generated(&old, &PackageName::builtin())]), notes(vec![first.clone()])]).expect("setup");
+    conn.execute("INSERT INTO notes_notes (id, body) VALUES ('06E31000000000000000000000', ?1)", ["x".repeat(bytes)]).expect("row");
+    let change = generate(&read_shape(&conn).expect("shape"), &limited(new), &notes_package(), &Decisions::default())
+        .expect("generate")
+        .expect("a migration");
+    (conn, vec![first, MigrationFile::new("0002_limit.sql", render(&change))])
+}
+
+#[test]
+fn a_lower_max_bytes_with_a_longer_stored_text_fails_the_migration_and_keeps_the_rows() {
+    let (mut conn, files) = limit_change(20, 15, 10);
+    let before = content(&conn);
+    let error = up(&mut conn, &[notes(files)]).expect_err("a row above the limit");
+    assert!(chain(&error).contains("ck_notes_notes_body"), "{}", chain(&error));
+    assert_eq!(content(&conn), before);
+}
+
+#[test]
+fn a_down_to_a_lower_max_bytes_with_a_longer_stored_text_fails_and_keeps_the_rows() {
+    let (mut conn, files) = limit_change(10, 10, 20);
+    up(&mut conn, &[notes(files.clone())]).expect("up");
+    conn.execute("UPDATE notes_notes SET body = ?1", ["x".repeat(15)]).expect("below the new limit");
+    let before = content(&conn);
+    let error = down(&mut conn, &notes(files), None).expect_err("a row above the old limit");
+    assert!(chain(&error).contains("ck_notes_notes_body"), "{}", chain(&error));
+    assert_eq!(content(&conn), before);
+}
+
 #[test]
 fn check_shape_passes_after_up_of_generated_migrations_and_lists_the_differences_after_a_hand_change() {
     let schema = sample_schema();

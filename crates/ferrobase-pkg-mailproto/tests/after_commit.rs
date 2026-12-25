@@ -448,6 +448,9 @@ async fn hooks_run_after_the_reply() {
         assert_eq!((copy.message.as_str(), copy.mailbox.as_str()), (m1.as_str(), ann_box().as_str()));
         assert_eq!(copy.users, std::slice::from_ref(&fx.ann));
         assert_eq!(copy.subject, "Hello");
+        // `parts` and `auth` are stored json, so the load reads them as their stored text.
+        assert!(!copy.parts.is_empty(), "the parts of the row: {copy:?}");
+        assert!(copy.auth.is_some(), "the results of the row: {copy:?}");
     }
     assert_eq!(panics.messages(), std::slice::from_ref(&m1), "the panicking hook was called");
     let failed = lines(&log, "mail_hook_failed", Some("test.panic"));

@@ -184,7 +184,7 @@ fn optional_text(json: &Value, field: &str, max: usize) -> Result<Option<String>
 /// `max_text` bytes: no larger text is parsed.
 fn parsed_text(json: &Value, field: &str, max_text: usize) -> Result<Option<Value>, String> {
     let Some(text) = optional_text(json, field, max_text)? else { return Ok(None) };
-    serde_json::from_str::<Value>(&text).map(Some).map_err(|_| invalid(&format!("{field} is JSON text")))
+    ferrobase_json::from_str::<Value>(&text).map(Some).map_err(|_| invalid(&format!("{field} is JSON text")))
 }
 
 /// The ids that the list `field` holds: 1 to `max` of them; each id is a ULID, and no id repeats. `None` when the field is
@@ -250,7 +250,7 @@ fn count(json: &Value, field: &str) -> Result<Option<u32>, String> {
 
 /// Reads the request `text` of `push.send` again, and trusts none of it.
 fn read(text: &str) -> Result<AppPushRequest, String> {
-    let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+    let Some(json) = ferrobase_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
         return Err(invalid("a push request is a JSON object"));
     };
     Ok(AppPushRequest {
@@ -312,7 +312,7 @@ pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result
 /// takes one of the in-flight permits of the call, as `push.send`.
 pub(crate) fn prepare_remove(text: &str, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(push) = context.push.clone() else { return Err(unavailable_here("push needs a server".to_string())) };
-    let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+    let Some(json) = ferrobase_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
         return Err(invalid("a remove request is a JSON object"));
     };
     let target = target(&json)?;

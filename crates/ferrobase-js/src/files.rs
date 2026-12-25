@@ -73,7 +73,7 @@ fn refusal(error: &DbError) -> String {
 /// Checks the request `text` of `kind` and gives the work that answers it, or the answer of a refusal.
 pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(files) = context.files.clone() else { return Err(unavailable()) };
-    let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+    let Some(json) = ferrobase_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
         return Err(invalid("a files request is a JSON object"));
     };
     match kind {

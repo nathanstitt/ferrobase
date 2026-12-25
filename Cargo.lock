@@ -2010,6 +2010,7 @@ dependencies = [
  "ferrobase-convert",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-listen",
  "ferrobase-log",
  "ferrobase-mail",
@@ -2088,6 +2089,7 @@ dependencies = [
  "ferrobase-client-tls",
  "ferrobase-config",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-mail",
  "ferrobase-migrate",
  "ferrobase-spawn",
@@ -2130,6 +2132,7 @@ dependencies = [
  "chacha20poly1305",
  "data-encoding",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-s3",
  "ferrobase-spawn",
  "ferrobase-testlog",
@@ -2158,6 +2161,7 @@ dependencies = [
  "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-react-compiler",
  "ferrobase-spawn",
  "ferrobase-testlog",
@@ -2239,6 +2243,7 @@ name = "ferrobase-convert"
 version = "0.0.1"
 dependencies = [
  "ferrobase-convert",
+ "ferrobase-json",
  "ferrobase-spawn",
  "ferrobase-testlog",
  "fontconfig-parser",
@@ -2269,12 +2274,14 @@ dependencies = [
  "chacha20",
  "data-encoding",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-migrate",
  "ferrobase-spawn",
  "ferrobase-testlog",
  "getrandom 0.3.4",
  "infer",
  "nix 0.30.1",
+ "peak_alloc",
  "percent-encoding",
  "proptest",
  "rand_chacha 0.9.0",
@@ -2305,6 +2312,7 @@ dependencies = [
  "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-listen",
  "ferrobase-log",
  "ferrobase-migrate",
@@ -2315,6 +2323,7 @@ dependencies = [
  "hmac 0.13.0",
  "ipnet",
  "oxc_sourcemap",
+ "peak_alloc",
  "psl",
  "reqwest",
  "rquickjs",
@@ -2329,6 +2338,14 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "ferrobase-json"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2358,6 +2375,7 @@ dependencies = [
  "axum",
  "ferrobase-client-tls",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-log",
  "ferrobase-spawn",
  "ferrobase-testlog",
@@ -2407,6 +2425,7 @@ name = "ferrobase-migrate"
 version = "0.0.1"
 dependencies = [
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-testlog",
  "proptest",
  "rusqlite",
@@ -2429,6 +2448,7 @@ dependencies = [
  "ferrobase-convert",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-listen",
  "ferrobase-migrate",
  "ferrobase-packages",
@@ -2473,6 +2493,7 @@ dependencies = [
  "ferrobase-auth",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-packages",
  "ferrobase-spawn",
  "ferrobase-testlog",
@@ -2501,6 +2522,7 @@ dependencies = [
  "ferrobase-build",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-listen",
  "ferrobase-packages",
  "ferrobase-spawn",
@@ -2529,6 +2551,7 @@ dependencies = [
  "ferrobase-convert",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-listen",
  "ferrobase-mail",
  "ferrobase-packages",
@@ -2571,6 +2594,7 @@ dependencies = [
  "data-encoding",
  "ferrobase-client-tls",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-push",
  "ferrobase-spawn",
  "ferrobase-sync",
@@ -2625,6 +2649,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "ferrobase-client-tls",
+ "ferrobase-json",
  "ferrobase-spawn",
  "ferrobase-testlog",
  "getrandom 0.4.3",
@@ -2652,6 +2677,7 @@ dependencies = [
  "clap",
  "ferrobase-config",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-log",
  "ferrobase-router",
  "ferrobase-shard-protocol",
@@ -2737,6 +2763,7 @@ dependencies = [
  "axum",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-json",
  "ferrobase-migrate",
  "ferrobase-spawn",
  "ferrobase-sync",
@@ -2785,6 +2812,7 @@ dependencies = [
  "data-encoding",
  "ferrobase-client-tls",
  "ferrobase-data",
+ "ferrobase-json",
  "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
@@ -6174,6 +6202,12 @@ name = "pathdiff"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df94ce210e5bc13cb6651479fa48d14f601d9858cfe0467f43ae157023b938d3"
+
+[[package]]
+name = "peak_alloc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccc90935a8dd139fdf341762773687a1e361d3f54b396a55d9dd1f7001e484bb"
 
 [[package]]
 name = "pem"

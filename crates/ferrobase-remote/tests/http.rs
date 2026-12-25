@@ -488,6 +488,15 @@ async fn answers() {
     assert_eq!(small.map_err(|error| error.code), Ok(json!({"a": 1})));
 }
 
+/// The error body of a route that committed can be too large to read; the header still names the commit.
+#[tokio::test]
+async fn an_error_answer_that_is_too_large_keeps_its_seq() {
+    let large = vec![b' '; 16 * 1024 * 1024 + 1];
+    let server = FakeServer::start(vec![Reply::raw(422, &[("ferrobase-seq", "7")], &large)]).await;
+    let error = error_of(get(&server.url(), "/a", RequestKind::Read).await);
+    assert_eq!((error.code.as_str(), error.status, error.seq), ("invalid_answer", Some(422), Some(7)));
+}
+
 /// H10: `Debug` of a request body shows its length and type, never its bytes (a sign-in body holds a password).
 #[test]
 fn a_request_body_debug_hides_the_bytes() {

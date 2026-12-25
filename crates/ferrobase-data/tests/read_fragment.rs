@@ -529,6 +529,7 @@ fn audit_rule_rows(db: &Database, user: &User) -> BTreeSet<String> {
                         Some(Value::Int(int)) => serde_json::Value::from(*int),
                         Some(Value::Bool(flag)) => serde_json::Value::from(*flag),
                         Some(Value::Json(json)) => json.clone(),
+                        Some(Value::StoredJson(json)) => json.value().unwrap(),
                         Some(other) => panic!("an audit value is text, int, bool, json or null: {other:?}"),
                     };
                     (name.clone(), value)

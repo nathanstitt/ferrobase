@@ -2772,7 +2772,7 @@ impl Connection {
                 Some(HelloProtocol::Version(_)) | None => {}
             }
         }
-        let message = match serde_json::from_str::<ClientMessage>(text) {
+        let message = match ferrobase_json::from_str::<ClientMessage>(text) {
             Ok(message) => message,
             Err(parse_error) => {
                 // The position only: the error text can quote the frame, which may hold user data.
@@ -3437,15 +3437,18 @@ impl Connection {
             mark: session.mark.clone(),
             binding: session.binding.clone(),
             client: self.client,
+            commits: Arc::default(),
         };
-        // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
+        // A panic of the call future is caught here: the client gets `server_error` with a fixed message, and the `seq`
+        // of what the call committed before.
+        let commits = request.commits.clone();
         let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
         self.call_ids.insert(id.clone());
         // The task runs in the current span (the connection, in the `org` span of its org).
         ferrobase_spawn::spawn_in(&mut self.calls, async move {
             let answer = running.await.unwrap_or_else(|_| {
                 tracing::error!(call = %shown(&id), "the future of a call panicked");
-                CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), None)
+                CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), commits.get())
             });
             (id, answer)
         });
@@ -4446,7 +4449,7 @@ impl Connection {
     /// (it is never refused, and the client counts the socket dead without an answer); every other frame
     /// waits in `queued_frames`, in order.
     fn on_busy_text(&mut self, text: &str) -> Vec<ServerMessage> {
-        if self.session.is_some() && matches!(serde_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
+        if self.session.is_some() && matches!(ferrobase_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
             return vec![ServerMessage::Pong];
         }
         self.queued_frames.push_back(QueuedFrame::Text(text.to_string()));

@@ -183,7 +183,7 @@ async fn register_answer(routes: &PushRoutes, parts: &axum::http::request::Parts
         Some(Err(_)) => return closing(refuse(400, "invalid_request", "the request body is too large or cannot be read")),
         Some(Ok(bytes)) => bytes,
     };
-    let Ok(device) = serde_json::from_slice::<NewPushDevice>(&bytes) else {
+    let Ok(device) = ferrobase_json::from_slice::<NewPushDevice>(&bytes) else {
         return refuse(400, "invalid_request", "the body must be {platform, token, bundle, environment}");
     };
     let Admitted { identity, auth, session } = admitted;

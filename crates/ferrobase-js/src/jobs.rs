@@ -1162,7 +1162,7 @@ fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str, pool: Option<Pool
 /// The call of the job on its place, with the request id of the run: how its row ends, and the outcome of its span.
 async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id: String) -> (JobEnd, Outcome) {
     let registrations = place.registrations();
-    let payload: serde_json::Value = match serde_json::from_str(&job.payload) {
+    let payload: serde_json::Value = match ferrobase_json::from_str(&job.payload) {
         Ok(payload) => payload,
         Err(error) => {
             drop(place);

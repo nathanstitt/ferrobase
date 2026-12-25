@@ -9,11 +9,13 @@ publish = false
 autotests = false
 description = "The client of `ferrobase remote`: it uses an app server over the network as a user. It has no dependency on the server crates."
 
-# Only `ferrobase-client-tls` and `ferrobase-spawn` of the workspace crates may come here (ruling 12; the test
-# `deps::no_server_crate` reads this file).
+# Only `ferrobase-client-tls`, `ferrobase-spawn` and `ferrobase-json` of the workspace crates may come here (ruling
+# 12; the test `deps::no_server_crate` reads this file).
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: the JSON of an argument, a file and an answer of the server parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 # The random bits of a ULID and of a write key.
 getrandom.workspace = true
 # The base 32 text of a write key.

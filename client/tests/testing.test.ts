@@ -532,7 +532,8 @@ it('mail, push, stats, records and a browser session', async () => {
     })
     expect(device.status, await device.clone().text()).toBe(200)
     const pushed = await member.fetch('/api/notes/push', { method: 'POST' })
-    expect(await pushed.json()).toEqual({ sent: 1, failed: 0, disabled: 0 })
+    const sentDevice = { id: expect.any(String), user: member.id, platform: 'android', result: 'sent', reason: null, disabled: false }
+    expect(await pushed.json()).toEqual({ sent: 1, failed: 0, disabled: 0, devices: [sentDevice] })
     const pushes = await server.push()
     expect(pushes.map((push) => [push.user, push.platform])).toEqual([[member.id, 'android']])
 

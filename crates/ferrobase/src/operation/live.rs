@@ -580,7 +580,7 @@ impl Operations {
     /// until it ends.
     async fn grant_change(self: &Arc<Self>, kind: GrantChange, args: Value) -> Result<Value, AuthError> {
         let arguments: GrantArguments =
-            serde_json::from_value(args).map_err(|_| AuthError::new("invalid_request", 400, "the argument is grant"))?;
+            ferrobase_json::from_value(args).map_err(|_| AuthError::new("invalid_request", 400, "the argument is grant"))?;
         let spec = match parse_grants(&[arguments.grant]) {
             Ok(mut specs) => specs.pop().ok_or_else(|| storage("one grant text gave no grant"))?,
             Err(refused) => return Ok(refusal(&refused)),
@@ -673,7 +673,7 @@ impl Operations {
     /// Steps 1 and 2 of `package.<kind>`, and the task of the other steps; the answer comes at once (ruling 25).
     async fn start(self: &Arc<Self>, kind: OpKind, args: Value, actor: Actor) -> Result<Value, AuthError> {
         let _starting = self.starting();
-        let arguments: OpArguments = serde_json::from_value(args).map_err(|_| {
+        let arguments: OpArguments = ferrobase_json::from_value(args).map_err(|_| {
             AuthError::new(
                 "invalid_request",
                 400,
@@ -1286,7 +1286,7 @@ impl Operations {
             Err(ferrobase_data::OperationError::Work(text)) => {
                 step_line(id, "migrate", "failed");
                 self.after_failure(context, &pool, &stopped).await;
-                let error = serde_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
+                let error = ferrobase_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
                 return (OpState::Failed, Some(error));
             }
             Err(ferrobase_data::OperationError::Writer(error)) => {
@@ -1692,7 +1692,7 @@ impl Operations {
     /// `package.ops {id?, wait?}`: the newest rows, or the row of `id`; with `wait`, when the operation ends.
     async fn ops(&self, args: Value) -> Result<Value, AuthError> {
         let OpsArguments { id, wait } =
-            serde_json::from_value(args).map_err(|_| AuthError::new("invalid_request", 400, "the arguments are id and wait"))?;
+            ferrobase_json::from_value(args).map_err(|_| AuthError::new("invalid_request", 400, "the arguments are id and wait"))?;
         let database = self.parts.database.upgrade().ok_or_else(stopping)?;
         let Some(id) = id else {
             let rows = blocking(move || database.ops(OPS_LIST_LIMIT)).await?.map_err(storage)?;

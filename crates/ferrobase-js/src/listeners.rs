@@ -128,7 +128,7 @@ pub(crate) fn check_definition(
         return Err(option(&format!("closeReply must be at most {MAX_CLOSE_REPLY} bytes of UTF-8")));
     }
     // Rust trusts no text of the JS half: the options are parsed again and each value is checked.
-    let Some(Value::Object(given)) = raw.payload.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()) else {
+    let Some(Value::Object(given)) = raw.payload.as_deref().and_then(|text| ferrobase_json::from_str::<Value>(text).ok()) else {
         return Err(option("the options are not JSON"));
     };
     let port = whole(&given, "port", 1, u64::from(u16::MAX), None)

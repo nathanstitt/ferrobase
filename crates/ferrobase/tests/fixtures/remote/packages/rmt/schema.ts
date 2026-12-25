@@ -44,6 +44,7 @@ export default defineSchema({
         fields: {
             title: text({ required: true }),
             owner: relation('users', { required: true, onDelete: 'cascade' }),
+            note: text({ maxBytes: 10 }),
         },
         rules: {
             // A user creates a drop and never reads one.

@@ -60,7 +60,9 @@ export type OnDelete = 'restrict' | 'cascade' | 'setNull'
 
 /** A field of the compiled schema. `read` and `write`, its field rules, are in the JSON form (spec section 5). */
 export type CompiledField =
-    | { type: 'text' | 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
+    // `maxBytes`: the most UTF-8 bytes of the text; absent when the field has no limit.
+    | { type: 'text'; required: boolean; maxBytes?: number; default?: unknown; read?: Condition; write?: Condition }
+    | { type: 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | {
           type: 'relation'
@@ -414,9 +416,18 @@ declare const textType: unique symbol
 /** `text()` returns this: a `FieldSpec<string, R, D, 'ordered'>` that the types know as a text field (for `search`). */
 export type TextSpec<R extends boolean, D extends boolean> = FieldSpec<string, R, D, 'ordered'> & { readonly [textType]: true }
 
-export function text<O extends FieldOptions<string> = {}>(options?: O): TextSpec<IsRequired<O>, HasDefault<O>> {
+export interface TextOptions extends FieldOptions<string> {
+    /** The most bytes of the text as UTF-8 (not characters); with no value, no limit. */
+    maxBytes?: number
+}
+
+export function text<O extends TextOptions = {}>(options?: O): TextSpec<IsRequired<O>, HasDefault<O>> {
     // The brand is a phantom type, as the value type is: the object is the same as for every field.
-    return scalar('text', options) as TextSpec<IsRequired<O>, HasDefault<O>>
+    const made = scalar<string, O, 'ordered'>('text', options)
+    if (options?.maxBytes !== undefined && made.compiled.type === 'text') {
+        made.compiled.maxBytes = options.maxBytes
+    }
+    return made as TextSpec<IsRequired<O>, HasDefault<O>>
 }
 export function int<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
     return scalar('int', options)
@@ -981,6 +992,16 @@ function refuseOffboardOnLocalUsers(compiled: CompiledSchema): void {
     }
 }
 
+/** Refuses, as the server does, a `maxBytes` of a text field that is not an integer from 1 to 2^53 - 1. */
+function refuseBadMaxBytes(collectionName: string, fieldName: string, field: CompiledField): void {
+    if (field.type !== 'text' || field.maxBytes === undefined) {
+        return
+    }
+    if (!Number.isSafeInteger(field.maxBytes) || field.maxBytes < 1) {
+        throw new Error(`collection "${collectionName}", field "${fieldName}": maxBytes must be an integer from 1 to ${Number.MAX_SAFE_INTEGER}`)
+    }
+}
+
 /** `never` when every key of `fieldRules` is a field; else a message, which `defineSchema` refuses. */
 type UnknownRuleKeys<F extends FieldMap, R> = [Exclude<keyof R, keyof F>] extends [never] ? never : 'fieldRules has a key that is not a field'
 
@@ -1049,6 +1070,7 @@ export function collection<F extends FieldMap, R = {}, const X extends TextField
             refuseUncarriable(`collection "${name}": the field name`, fieldName)
             fields[fieldName] = { ...field.compiled }
             refuseBadOffboard(name, fieldName, fields[fieldName])
+            refuseBadMaxBytes(name, fieldName, fields[fieldName])
             if (field.unique) {
                 indexes.push({ fields: [fieldName], unique: true })
             }

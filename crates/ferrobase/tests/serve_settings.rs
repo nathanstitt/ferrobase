@@ -693,6 +693,24 @@ fn s4_an_env_typo_of_server_code_stops_and_the_env_wins_over_the_file() {
     assert!(layers.check(&registry).err().unwrap().message.contains("FERROBASE_SERVER_CODE_HOOK_DEPT"));
 }
 
+/// `writes.maxChangeBytes`: 256 MiB with no value; a value under 1 MiB is refused with the key and the minimum.
+#[test]
+fn the_cap_on_change_bytes_has_a_default_and_a_minimum() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let registry = serve_settings::registry().unwrap();
+    let settings = |text: &str| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        let mut flags = ferrobase::ServerCodeFlags::default();
+        let filled = flags.fill_from(&layers, &registry).unwrap();
+        flags.settings_with_sources(&filled)
+    };
+    assert_eq!(settings("").unwrap().max_change_bytes, 256 * 1024 * 1024);
+    assert_eq!(settings("[writes]\nmaxChangeBytes = 1048576\n").unwrap().max_change_bytes, 1024 * 1024);
+    let error = format!("{:#}", settings("[writes]\nmaxChangeBytes = 1048575\n").expect_err("under 1 MiB"));
+    assert!(error.contains("writes.maxChangeBytes") && error.contains("1048576") && error.contains("ferrobase.toml"), "{error}");
+}
+
 #[test]
 fn s6_a_set_flag_is_named_as_set_and_a_named_flag_as_itself() {
     let dir = ferrobase_testlog::private_tempdir();

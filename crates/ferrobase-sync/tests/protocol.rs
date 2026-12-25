@@ -624,6 +624,63 @@ async fn a_json_value_nested_too_deep_gets_a_write_result_and_64_deep_is_stored(
     assert_eq!(snapshot["rows"][0]["data"], nested(64));
 }
 
+/// The text of `levels` objects with serde_json's `RawValue` token key, each under `inner` arrays. With the `raw_value`
+/// feature on, a `Value` parse reads the string of a token key as JSON again, with a new depth limit.
+fn token_nested(levels: usize, inner: usize) -> String {
+    (0..levels).fold("1".to_owned(), |text, _| {
+        let quoted = Value::String(text).to_string();
+        format!("{}{{\"$serde_json::private::RawValue\":{quoted}}}{}", "[".repeat(inner), "]".repeat(inner))
+    })
+}
+
+/// A write frame whose json value is nested about 2 000 deep through the `RawValue` token key does not parse, as a
+/// frame nested deeper than 128 does not: `invalid_message`. The server runs on the test thread (2 MiB, the stack of a
+/// tokio worker).
+#[tokio::test]
+async fn a_json_value_nested_through_the_raw_value_token_gets_invalid_message() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let data = token_nested(17, 120);
+    let frame = format!(
+        r#"{{"t":"write","id":"w1","key":"{}","ops":[{{"op":"insert","collection":"notes/docs","row":{{"id":"{}","data":{data}}}}}]}}"#,
+        ferrobase_sync::test_support::fresh_key(),
+        test_id("d1")
+    );
+    assert!(frame.len() <= ferrobase_sync::limits::MAX_FRAME_BYTES, "{} bytes", frame.len());
+    client.send_text(frame).await;
+    let result = client.next().await;
+    assert_eq!((result["t"].clone(), result["error"]["code"].clone()), (json!("writeResult"), json!("invalid_message")), "{result}");
+}
+
+/// A json value that is one object with a serde_json token key (`RawValue` or `Number`) is refused with
+/// `invalid_message`; the server must not store the JSON or the number of its string in its place. A key that only
+/// looks like one is stored as it is.
+#[tokio::test]
+async fn a_json_value_with_a_serde_json_token_key_gets_invalid_message() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let insert_doc = |id: &str, data: Value| json!([{"op": "insert", "collection": "notes/docs", "row": {"id": id, "data": data}}]);
+    let raw = json!({"$serde_json::private::RawValue": "{\"a\":1}"});
+    let result = client.write("w1", insert_doc(&test_id("d1"), raw)).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_message")), "{result}");
+    let number = json!({"$serde_json::private::Number": "12"});
+    let result = client.write("w2", insert_doc(&test_id("d2"), number)).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_message")), "{result}");
+    let similar = json!({"$serde_json::private::RawValue ": "{\"a\":1}", "b": {"$serde_json::private::number": "12"}});
+    let result = client.write("w3", insert_doc(&test_id("d3"), similar.clone())).await;
+    assert_eq!(result["ok"], true, "{result}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": null})).await;
+    let snapshot = loop {
+        let message = client.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    let stored: Vec<(Value, Value)> =
+        snapshot["rows"].as_array().unwrap().iter().map(|row| (row["id"].clone(), row["data"].clone())).collect();
+    assert_eq!(stored, vec![(json!(test_id("d3")), similar)]);
+}
+
 #[tokio::test]
 async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
     let server = serve().await;

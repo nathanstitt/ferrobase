@@ -396,6 +396,19 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         expect(writeFrames(at(0))).toHaveLength(1)
     })
 
+    it('a write refused with write_too_large is not sent again: the same write is too large again', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(failure('write_too_large'))
+        const [first] = writeFrames(at(0))
+        at(0).receive({ t: 'writeResult', id: first?.id, ok: false, error: { code: 'write_too_large', message: 'too large' } })
+        await rejection
+        vi.advanceTimersByTime(10 * RATE_RETRY_MS)
+        expect(writeFrames(at(0))).toHaveLength(1)
+    })
+
     it('hook_timeout rejects a direct write at once, with no second send', async () => {
         const { connection, at } = openFake()
         at(0).fireOpen()

@@ -218,7 +218,7 @@ fn captured_push(at: i64, message: &PushMessage, target: &PushTarget) -> Option<
             if let Some(collapse_id) = headers.collapse_id {
                 map.insert("apns-collapse-id".into(), collapse_id.into());
             }
-            let body: serde_json::Value = serde_json::from_slice(message.apns_body()).ok()?;
+            let body: serde_json::Value = ferrobase_json::from_slice(message.apns_body()).ok()?;
             serde_json::json!({ "headers": map, "body": body })
         }
         Platform::Android => message.fcm_message_without_token(),

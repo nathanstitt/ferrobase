@@ -350,6 +350,27 @@ async fn answers_have_the_headers() {
     assert!(disposition.ends_with("name.txt"), "{disposition}");
 }
 
+/// A stored part list with a token key of serde_json, which only raw SQL can have written, is not read: the part route
+/// answers an error and no byte of the part. The twin before the write: the part is served.
+#[tokio::test]
+async fn a_part_list_with_a_token_key_is_not_served() {
+    // One fixture for each token: the next store reads the changed row too, and it refuses it.
+    for marker in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+        let fx = fixture().await;
+        let bearer = Some(fx.bob_bearer.as_str());
+        let id = fx.store("served.eml", "token", Verdict::Accept).await;
+        let path = format!("/api/mailproto/messages/{id}/parts/1");
+        assert_eq!(fx.get(&path, bearer).await.status(), StatusCode::OK, "{marker}: the twin");
+        let (end, message) = (format!(r#","x":{{"{marker}":"1"}}}}]"#), id.clone());
+        let changed = fx.h.database().with_writer(move |conn| {
+            conn.execute("UPDATE mailproto_messages SET parts = replace(parts, '}]', ?1) WHERE id = ?2", [end, message])
+        });
+        assert_eq!(changed.expect("the writer").expect("the update"), 1);
+        let status = fx.get(&path, bearer).await.status();
+        assert!(status.is_server_error(), "{marker}: {status}");
+    }
+}
+
 /// H5: the read rule of the row decides: no access and no row give the same 404, before any open of a blob.
 #[tokio::test]
 async fn access_is_the_row_rule() {

@@ -48,6 +48,8 @@ rusqlite.workspace = true
 percent-encoding.workspace = true
 quick-xml = { workspace = true }
 serde_json.workspace = true
+# The one JSON parse boundary: a stored dead property parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

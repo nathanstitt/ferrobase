@@ -354,7 +354,7 @@ fn dependency_version(file: &Path, files: &Files<'_>) -> Option<String> {
             return None;
         }
         let Some(text) = (files.read)(&dir.join("package.json")) else { continue };
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+        if let Ok(json) = ferrobase_json::from_str::<serde_json::Value>(&text)
             && let Some(version) = json.get("version").and_then(serde_json::Value::as_str)
         {
             return Some(version.to_string());

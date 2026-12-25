@@ -260,7 +260,7 @@ pub fn register(data: &Path, fingerprint: &str, record: &Path, replace: bool, js
         .map_err(|source| OtaError::Io { action: "read", path: record.to_path_buf(), source })
         .and_then(|text| {
             ferrobase_build::no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
-            serde_json::from_str::<serde_json::Value>(&text).map_err(|error| invalid(error.to_string()))
+            ferrobase_json::from_str::<serde_json::Value>(&text).map_err(|error| invalid(error.to_string()))
         })
         .and_then(|value| LinkedSet::from_json(&value).map_err(OtaError::LinkSet));
     let written = open(data).and_then(|store| Ok((store, read?))).and_then(|(store, set)| {

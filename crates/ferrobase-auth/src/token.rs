@@ -94,7 +94,7 @@ pub fn verify_access(
     if !keys.verify(kid, signed.as_bytes(), &signature) {
         return Err(AuthRefusal::InvalidToken);
     }
-    let claims: AccessClaims = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).map_err(invalid)?).map_err(invalid)?;
+    let claims: AccessClaims = ferrobase_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).map_err(invalid)?).map_err(invalid)?;
     // An API token is not a JWT: a token of that kind is not a token of this server.
     let known_kind = SessionKind::parse(&claims.knd).is_some_and(|kind| kind != SessionKind::ApiToken);
     if claims.iss != iss || claims.aud != aud || claims.sub.is_empty() || claims.sid.is_empty() || !known_kind {

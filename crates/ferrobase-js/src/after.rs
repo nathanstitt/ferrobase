@@ -9,6 +9,7 @@
 //! An `after` hook starts a new hook chain (plan 2, E7): its writes are at the depth of the commit that fired it plus
 //! 1, with the collection of the change added to the chain; a commit at or above the hook depth limit stores no row.
 use ferrobase_data::{ClaimedJob, CollectionName, HookAuthority, HookRef, Operation, Origin, PackageName, SessionKindValue, WriteSource};
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 
 use crate::shared::CallError;
@@ -32,7 +33,8 @@ pub(crate) struct AfterRun {
     /// The id of the user of the commit, for the span; `None` when no user caused it.
     pub user_id: Option<String>,
     /// The context of the hook as the commit stored it: `record`, `old` (an update only), `user`, `authority`,
-    /// `origin` and `seq` (spec 9.4).
+    /// `origin` and `seq` (spec 9.4), and the `texts` of the `json` values of the rows, which `runCall` of
+    /// `server_module.js` puts back in the rows.
     context: Map<String, Value>,
     /// The origin of the run's writes: the commit's, one level deeper, with the collection of the change added to its
     /// chain, the mark of the commit, the source `Server`, and no caller (spec 9.2).
@@ -94,6 +96,30 @@ fn user_ok(user: &Value) -> bool {
         && session_ok
 }
 
+/// The number of the `texts` of a stored payload: 0 with no `texts`; `None` when it is not a list of JSON texts. The
+/// check of a text builds no value.
+fn text_count(texts: Option<&Value>) -> Option<usize> {
+    let Some(texts) = texts else { return Some(0) };
+    let texts = texts.as_array()?;
+    let is_json = |text: &Value| text.as_str().is_some_and(|text| serde_json::from_str::<IgnoredAny>(text).is_ok());
+    texts.iter().all(is_json).then_some(texts.len())
+}
+
+/// True for a row of a stored payload (`ferrobase_data::hook_input`): an object whose values are scalars, or `{"t":i}`
+/// with `i` one of the `texts` texts.
+fn row_ok(row: &Value, texts: usize) -> bool {
+    let marker_ok = |marker: &Map<String, Value>| {
+        marker.len() == 1 && marker.get("t").and_then(Value::as_u64).and_then(|t| usize::try_from(t).ok()).is_some_and(|t| t < texts)
+    };
+    row.as_object().is_some_and(|row| {
+        row.values().all(|value| match value {
+            Value::Object(marker) => marker_ok(marker),
+            Value::Array(_) => false,
+            _ => true,
+        })
+    })
+}
+
 /// The parts of the name `<collection>:<operation>:<ordinal>` of an `after` row.
 fn name_parts(name: &str) -> Result<(CollectionName, Operation, u32), String> {
     let mut parts = name.rsplitn(3, ':');
@@ -113,7 +139,7 @@ impl AfterRun {
     /// The text of the first fault: a payload that is not a JSON object, a name, a package, an authority, a source, a
     /// user, a chain or a hook reference that the runner does not know.
     pub(crate) fn of_row(job: &ClaimedJob) -> Result<AfterRun, String> {
-        let payload: Value = serde_json::from_str(&job.payload).map_err(|error| format!("the stored payload is not JSON: {error}"))?;
+        let payload: Value = ferrobase_json::from_str(&job.payload).map_err(|error| format!("the stored payload is not JSON: {error}"))?;
         let Value::Object(mut payload) = payload else { return Err("the stored payload is not a JSON object".to_string()) };
         let (collection, operation, ordinal) = name_parts(&job.name)?;
         let package = PackageName::parse(&job.package).map_err(|_| "the package of the row is not a package name".to_string())?;
@@ -135,11 +161,12 @@ impl AfterRun {
         }
         let user_id = user.get("id").and_then(Value::as_str).map(str::to_string);
         let seq = payload.get("seq").and_then(Value::as_u64).ok_or("the payload has no sequence number")?;
-        if !payload.get("record").is_some_and(Value::is_object) {
+        let texts = text_count(payload.get("texts")).ok_or("the texts of the payload are not a list of JSON texts")?;
+        if !payload.get("record").is_some_and(|record| row_ok(record, texts)) {
             return Err("the payload has no record".to_string());
         }
         let old = payload.get("old");
-        if (operation == Operation::Update) != old.is_some() || old.is_some_and(|old| !old.is_object() && !old.is_null()) {
+        if (operation == Operation::Update) != old.is_some() || old.is_some_and(|old| !old.is_null() && !row_ok(old, texts)) {
             return Err("the old row of the payload does not fit its operation".to_string());
         }
         let depth = payload.remove("depth").and_then(|depth| depth.as_u64()).and_then(|depth| u8::try_from(depth).ok());
@@ -158,7 +185,7 @@ impl AfterRun {
         // Only the keys of the context of an `after` run go to the hook (C7 of g88).
         let context: Map<String, Value> = payload
             .into_iter()
-            .filter(|(key, _)| matches!(key.as_str(), "record" | "old" | "user" | "authority" | "origin" | "seq"))
+            .filter(|(key, _)| matches!(key.as_str(), "record" | "old" | "texts" | "user" | "authority" | "origin" | "seq"))
             .collect();
         chain.push(collection.clone());
         // No caller and the default kind: an `after` run acts for no user (its code may name one with `db.withActor`).
@@ -302,6 +329,48 @@ mod tests {
         ];
         for session in refused {
             assert!(!super::user_ok(&with_session(session.clone())), "{session}");
+        }
+    }
+
+    /// The rows of a stored payload hold scalars and markers of `texts` only, and each text is JSON: each other payload
+    /// fails the row.
+    #[test]
+    fn a_row_or_a_text_that_the_writer_does_not_store_fails_closed() {
+        let session = serde_json::json!({ "kind": "user", "mfa": false, "package": null, "reason": null });
+        let run = |record: serde_json::Value, texts: Option<serde_json::Value>| {
+            let mut payload = serde_json::json!({
+                "record": record, "user": { "id": "u", "role": null, "session": session }, "authority": "user",
+                "origin": "client", "seq": 1, "chain": [], "depth": 0, "request_id": "r",
+                "hook": { "ordinal": 0, "fingerprint": "fp" },
+            });
+            if let Some(texts) = texts {
+                payload["texts"] = texts;
+            }
+            super::AfterRun::of_row(&ferrobase_data::ClaimedJob {
+                id: "id".to_string(),
+                kind: ferrobase_data::JobKind::After,
+                package: "notes".to_string(),
+                name: "notes/notes:create:0".to_string(),
+                payload: payload.to_string(),
+                attempts: 1,
+                origin: None,
+                mark: None,
+                created_at_ms: 0,
+            })
+        };
+        let marked = || serde_json::json!({ "data": { "t": 0 }, "title": "a", "count": 1, "done": true, "memo": null });
+        assert!(run(marked(), Some(serde_json::json!(["[1]"]))).is_ok());
+        for (record, texts) in [
+            (marked(), None),
+            (marked(), Some(serde_json::json!([]))),
+            (marked(), Some(serde_json::json!(["[1"]))),
+            (marked(), Some(serde_json::json!([1]))),
+            (marked(), Some(serde_json::json!("[1]"))),
+            (serde_json::json!({ "data": [1] }), None),
+            (serde_json::json!({ "data": { "a": 1 } }), None),
+            (serde_json::json!({ "data": { "t": 0, "a": 1 } }), Some(serde_json::json!(["1"]))),
+        ] {
+            assert!(run(record.clone(), texts.clone()).is_err(), "{record} {texts:?}");
         }
     }
 

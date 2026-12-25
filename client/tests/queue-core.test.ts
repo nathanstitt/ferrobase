@@ -156,6 +156,7 @@ describe('the rules', () => {
             'unknown_collection',
             'key_reused',
             'invalid_message',
+            'write_too_large',
             'a_code_of_a_later_server',
         ]) {
             expect(answerKind(code), code).toBe('refusal')

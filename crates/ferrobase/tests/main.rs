@@ -59,6 +59,7 @@ mod build_data;
 mod build_hook;
 mod build_identity;
 mod build_native;
+mod change_cap;
 mod channels;
 mod client_packages;
 mod config_cli;

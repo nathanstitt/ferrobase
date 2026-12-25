@@ -16,8 +16,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{
-    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, RETRY_AFTER, SET_COOKIE,
-    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH,
+    CONTENT_TYPE, COOKIE, ORIGIN, RETRY_AFTER, SET_COOKIE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
@@ -1167,7 +1167,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
 /// The HTTP answer of a route answer.
 fn answer_of(answer: RouteResponse, head_only: bool) -> Response {
     match answer {
-        RouteResponse::Error { status, code, message, field, reason, retry_after } => {
+        RouteResponse::Error { status, code, message, field, reason, retry_after, seq } => {
             let mut error = json!({ "code": code, "message": message });
             for (name, value) in [("field", field), ("reason", reason)] {
                 if let Some(value) = value {
@@ -1177,9 +1177,57 @@ fn answer_of(answer: RouteResponse, head_only: bool) -> Response {
             if let Some(seconds) = retry_after {
                 error["retryAfter"] = json!(seconds);
             }
-            error_answer(status, &error, retry_after)
+            // A call that wrote before it failed says so: its writes stayed (owner decision D5).
+            if let Some(seq) = seq {
+                error["seq"] = json!(seq);
+            }
+            // The header too (owner ruling Q2): a client reads the seq of each route answer in one place.
+            let mut response = error_answer(status, &error, retry_after);
+            name_seq(response.headers_mut(), seq);
+            response
         }
-        RouteResponse::Head { status, headers, body } => head_answer(status, headers, body, head_only),
+        RouteResponse::Head { status, headers, body, seq } => {
+            let mut response = head_answer(status, headers, body, head_only);
+            name_seq(response.headers_mut(), seq);
+            expose_seq(response.headers_mut());
+            response
+        }
+    }
+}
+
+/// The header of a route answer with the seq of the last commit of its call before the head.
+const SEQ_HEADER: HeaderName = HeaderName::from_static("ferrobase-seq");
+
+/// Sets `Ferrobase-Seq` to `seq`. Only the server names the commit: a route's own header of this name is dropped
+/// (owner ruling (4) of Task 5).
+fn name_seq(map: &mut HeaderMap, seq: Option<u64>) {
+    map.remove(SEQ_HEADER);
+    if let Some(seq) = seq {
+        map.insert(SEQ_HEADER, HeaderValue::from(seq));
+    }
+}
+
+/// A cross-origin answer (the route set `Access-Control-Allow-Origin`) lists `Ferrobase-Seq` in
+/// `Access-Control-Expose-Headers`, or a browser hides it from the page (owner decision D12). The route's own list is
+/// kept: the name is added to it, never in its place.
+fn expose_seq(map: &mut HeaderMap) {
+    if !map.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN) {
+        return;
+    }
+    let own: Vec<&[u8]> = map.get_all(ACCESS_CONTROL_EXPOSE_HEADERS).iter().map(HeaderValue::as_bytes).collect();
+    let named =
+        own.iter().flat_map(|value| value.split(|byte| *byte == b',')).any(|name| name.trim_ascii().eq_ignore_ascii_case(b"ferrobase-seq"));
+    if named {
+        return;
+    }
+    let mut list = own.join(&b", "[..]);
+    if !list.is_empty() {
+        list.extend_from_slice(b", ");
+    }
+    list.extend_from_slice(b"Ferrobase-Seq");
+    // Each byte comes from a value that was valid, plus ASCII, so the list is valid; a failure keeps the route's list.
+    if let Ok(value) = HeaderValue::from_bytes(&list) {
+        map.insert(ACCESS_CONTROL_EXPOSE_HEADERS, value);
     }
 }
 
@@ -1478,7 +1526,7 @@ mod tests {
     /// is a line that does not read the value of the header; the one read is `parse_bearer` in [`bearer`]. A new line
     /// fails the test, so a person must look at it. Comment lines are not code.
     const HEADER_LINES: [&str; 3] = [
-        "ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, RETRY_AFTER, SET_COOKIE,",
+        "ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH,",
         ".filter(|(name, _)| *name != AUTHORIZATION && *name != COOKIE)",
         "if headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {",
     ];

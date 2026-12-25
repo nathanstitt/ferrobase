@@ -70,7 +70,7 @@ impl Grants {
         if !text.trim_start().starts_with('{') {
             return Err(GrantsError("not an object".to_string()));
         }
-        serde_json::from_str(text).map_err(|error| GrantsError(error.to_string()))
+        ferrobase_json::from_str(text).map_err(|error| GrantsError(error.to_string()))
     }
 
     /// The column text: the three keys, in the order fetch, sql, listen.

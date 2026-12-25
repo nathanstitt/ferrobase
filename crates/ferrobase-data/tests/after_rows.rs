@@ -41,7 +41,8 @@ const SCHEMA: &str = r#"{
         "tags": {
             "fields": {
                 "note": { "type": "relation", "target": "notes", "required": false, "onDelete": "setNull" },
-                "memo": { "type": "text", "required": false }
+                "memo": { "type": "text", "required": false },
+                "meta": { "type": "json", "required": false }
             },
             "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
@@ -268,7 +269,7 @@ fn a_server_transaction_writes_rows_in_its_commit() {
     let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
     let tx = scripted::full_transaction(&fx.db, Origin::new("t1".into(), Some(alice())), session).unwrap();
     assert!(matches!(
-        tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert_note("n1", "one")] }),
+        tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert_note("n1", "one")], records: true }),
         TxReply::Written(_)
     ));
     let seq = match tx.request(TxRequest::Commit { key: None }) {
@@ -336,7 +337,7 @@ fn a_rolled_back_batch_leaves_no_row() {
     let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
     let tx = scripted::full_transaction(&fx.db, Origin::new("t1".into(), None), session).unwrap();
     assert!(matches!(
-        tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert_note("n2", "two")] }),
+        tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert_note("n2", "two")], records: true }),
         TxReply::Written(_)
     ));
     assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
@@ -364,7 +365,10 @@ fn write_at_depth(fx: &Fx, request_id: &str, depth: u8, short: &str) {
     let origin = Origin { depth, chain: vec![name("lines")], ..Origin::new(request_id.into(), None) };
     let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
     let tx = scripted::full_transaction(&fx.db, origin, session).unwrap();
-    assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert_note(short, "x")] }), TxReply::Written(_)));
+    assert!(matches!(
+        tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert_note(short, "x")], records: true }),
+        TxReply::Written(_)
+    ));
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
 }
 
@@ -488,7 +492,7 @@ fn an_unreadable_old_row_of_an_update_writes_old_with_its_id() {
     let repaired = tx.request(repair);
     assert!(matches!(repaired, TxReply::SqlRows(_)), "the repair: {repaired:?}");
     let set = Op::Update { collection: name("lines"), id: id("l1"), set: [("memo".to_string(), text("record"))].into() };
-    assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![set] }), TxReply::Written(_)));
+    assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![set], records: true }), TxReply::Written(_)));
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     let found = rows(&fx);
     assert_eq!(found.len(), 1, "{found:?}");
@@ -601,6 +605,26 @@ fn the_payload_has_record_old_user_authority_origin_seq_chain_depth() {
     });
     assert_eq!(found[0].payload, expected);
     assert_eq!(found[0].name, "notes/notes:update:2");
+}
+
+/// A json field is not a value of the payload: the row has `{"t":i}` in its place, and `texts[i]` is the stored text.
+/// Equal texts of `record` and `old` are stored once.
+#[test]
+fn the_payload_keeps_the_stored_text_of_a_json_field() {
+    let fx = open();
+    fx.db.set_after_hooks(after_set(vec![("tags", Operation::Update, vec![hook(0, "fp")])]), 1);
+    // `1.50` tells a kept text from a written one.
+    let stored = r#"{"n":1.50,"a":[1]}"#;
+    let meta = Value::Json(serde_json::from_str(stored).unwrap());
+    let tag: Row = [("id".to_string(), text(&test_id("t1"))), ("meta".to_string(), meta)].into();
+    client_write(&fx, "c0", vec![Op::Insert { collection: name("tags"), row: tag }]);
+    let set = [("memo".to_string(), text("m"))].into();
+    client_write(&fx, "c1", vec![Op::Update { collection: name("tags"), id: id("t1"), set }]);
+    let found = rows(&fx);
+    assert_eq!(found.len(), 1);
+    let payload = &found[0].payload;
+    assert_eq!((&payload["record"]["meta"], &payload["old"]["meta"]), (&json!({ "t": 0 }), &json!({ "t": 0 })));
+    assert_eq!(payload["texts"], json!([stored]));
 }
 
 /// The keys of a JSON object.

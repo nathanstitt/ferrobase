@@ -41,7 +41,7 @@ CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (kind, state, run_at);
 CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (package, name, key) WHERE key IS NOT NULL AND state = 'waiting';
 CREATE TABLE IF NOT EXISTS _jobs_after_values (
     job TEXT NOT NULL REFERENCES _jobs (id) ON DELETE CASCADE,
-    part TEXT NOT NULL CHECK (part IN ('record', 'old')),
+    part TEXT NOT NULL CHECK (part IN ('record', 'old', 'texts')),
     piece INTEGER NOT NULL,
     text TEXT NOT NULL,
     PRIMARY KEY (job, part, piece)
@@ -137,9 +137,10 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
 
 /// The row of one run of an `after` hook before its insert (ruling 1 of g88): the package of the hook, the reference
 /// text of the hook (`<collection>:<operation>:<ordinal>`), the context of the run without its row values as JSON text,
-/// and `record` and `old` (an update only) as JSON texts. The values are not in the row of `_jobs`: each has its own
-/// rows of `_jobs_after_values`, so that a write is not refused because its two values together are above the store limit.
-/// The texts are not held to [`MAX_JOB_PAYLOAD`]: the row limits of the collection bound them.
+/// and `record`, `old` (an update only) and the `texts` of their `json` values (`hook_input::row_texts`) as JSON texts.
+/// The values are not in the row of `_jobs`: each has its own rows of `_jobs_after_values`, so that a write is not
+/// refused because its two values together are above the store limit. They are not held to [`MAX_JOB_PAYLOAD`]: the row
+/// limits of the collection bound them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AfterRow<'a> {
     pub(crate) package: &'a str,
@@ -147,6 +148,7 @@ pub(crate) struct AfterRow<'a> {
     pub(crate) payload: &'a str,
     pub(crate) record: &'a str,
     pub(crate) old: Option<&'a str>,
+    pub(crate) texts: Option<&'a str>,
 }
 
 /// The insert of an `after` row, a constant: no key, `waiting`, no attempt, due at once.
@@ -198,7 +200,7 @@ pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow<'_>, origin: &Or
     )?;
     // A raw write to a core table, with no validated save: each value is derived from a row that the commit validated.
     let mut insert = conn.prepare_cached(INSERT_AFTER_VALUE)?;
-    for (part, text) in [("record", Some(row.record)), ("old", row.old)] {
+    for (part, text) in [("record", Some(row.record)), ("old", row.old), ("texts", row.texts)] {
         for (piece, text) in (0_i64..).zip(pieces(text.unwrap_or_default(), AFTER_PIECE_BYTES)) {
             insert.execute(params![id, part, piece, text])?;
         }
@@ -209,8 +211,8 @@ pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow<'_>, origin: &Or
 /// The read of the values of the `after` row `?1`, in the order of their pieces.
 const AFTER_VALUES: &str = "SELECT part, piece, text FROM _jobs_after_values WHERE job = ?1 ORDER BY part, piece";
 
-/// The context of the claimed `after` row `id`: its stored `payload` (a JSON object) with the fields `record` and `old`
-/// from the rows of its values. A value with no row adds no field, and the runner then refuses the run. So it does when
+/// The context of the claimed `after` row `id`: its stored `payload` (a JSON object) with the fields `record`, `old` and
+/// `texts` from the rows of its values. A value with no row adds no field, and the runner then refuses the run. So it does when
 /// the piece numbers of a value are not 0, 1, 2, ...: a piece is lost, and no value is added.
 fn after_payload(conn: &Connection, id: &str, mut payload: String) -> rusqlite::Result<String> {
     let mut statement = conn.prepare_cached(AFTER_VALUES)?;
@@ -224,7 +226,12 @@ fn after_payload(conn: &Connection, id: &str, mut payload: String) -> rusqlite::
     while let Some(row) = rows.next()? {
         let part: String = row.get(0)?;
         if part != last {
-            payload.push_str(if part == "old" { ",\"old\":" } else { ",\"record\":" });
+            // The table allows no other part.
+            payload.push_str(match part.as_str() {
+                "old" => ",\"old\":",
+                "record" => ",\"record\":",
+                _ => ",\"texts\":",
+            });
             (last, next) = (part, 0);
         }
         if row.get::<_, i64>(1)? != next {

@@ -11,8 +11,9 @@ use crate::{error::RemoteError, io::Io};
 /// The `format` of each success document and of each `end` line. A removed key, or a new meaning, is a new format.
 pub const FORMAT: u64 = 1;
 
-/// The one document of an error: `{"error": {code, message, hint, status, requestId}}`. Each of the five keys is
-/// always there; a value that the client does not know is `null`.
+/// The one document of an error: `{"error": {code, message, hint, status, requestId, seq}}`. Each of the six keys is
+/// always there; a value that the client does not know is `null`. `seq` is the commit of a request that failed after
+/// it wrote (owner decision D13).
 pub struct ErrorDoc;
 
 impl ErrorDoc {
@@ -30,6 +31,7 @@ impl ErrorDoc {
             "hint": error.hint,
             "status": error.status,
             "requestId": error.request_id,
+            "seq": error.seq,
         })
     }
 }

@@ -16,6 +16,7 @@ use std::{
 use anyhow::Context;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -1802,7 +1803,7 @@ struct ClockBody {
     advance_ms: i64,
 }
 
-async fn clock(State(control): State<Arc<dyn Control>>, Json(body): Json<ClockBody>) -> Response {
+async fn clock(State(control): State<Arc<dyn Control>>, JsonOf(body): JsonOf<ClockBody>) -> Response {
     if body.advance_ms < 0 {
         let error = json!({"error": {"code": "bad_request", "message": "advanceMs is 0 or more: the clock never moves back"}});
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
@@ -1827,7 +1828,7 @@ struct UserBody {
 /// `{"role": "member", "superuser": false}`: a new user and an access token of a new session of it. The route is behind
 /// [`control_guard`] like the others, and it exists only in `test-server`, whose database is its own temporary one, so a
 /// superuser that it makes exists only there (ruling 25).
-async fn user(State(control): State<Arc<dyn Control>>, Json(body): Json<UserBody>) -> Response {
+async fn user(State(control): State<Arc<dyn Control>>, JsonOf(body): JsonOf<UserBody>) -> Response {
     match control.user(body.role, body.superuser).await {
         Ok(made) => Json(json!({"id": made.id, "token": made.token})).into_response(),
         Err(refusal) => refused(refusal),
@@ -1862,7 +1863,7 @@ fn refused(refusal: UserRefusal) -> Response {
 async fn session(
     State(control): State<Arc<dyn Control>>,
     axum::Extension(claims): axum::Extension<Arc<Claims>>,
-    Json(body): Json<SessionBody>,
+    JsonOf(body): JsonOf<SessionBody>,
 ) -> Response {
     if body.claim && !body.cookie {
         return bad_request("claim needs cookie: true");
@@ -1918,22 +1919,71 @@ fn bad_request(message: impl Into<String>) -> Response {
 }
 
 /// The JSON body of the routes of Task 5: a body that does not read as `T` (not JSON, a missing field, a field of another
-/// type, an unknown field) is 400 `bad_request`, and a body over [`BODY_MAX`] is 413 `too_large`.
+/// type, an unknown field, a token key of serde_json) is 400 `bad_request`, and a body over [`BODY_MAX`] is 413
+/// `too_large`.
 struct Body<T>(T);
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<T>::from_request(request, state).await {
-            Ok(Json(body)) => Ok(Body(body)),
-            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+        match JsonOf::<T>::from_request(request, state).await {
+            Ok(JsonOf(body)) => Ok(Body(body)),
+            Err(refusal) if refusal.status == StatusCode::PAYLOAD_TOO_LARGE => {
                 let body = json!({"error": {"code": "too_large", "message": format!("the body is over {BODY_MAX} bytes")}});
                 Err((StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response())
             }
-            Err(rejection) => Err(bad_request(rejection.body_text())),
+            Err(refusal) => Err(bad_request(refusal.text)),
         }
     }
+}
+
+/// A JSON body with the answers of axum's `Json` (415 for a type that is not JSON, 400 for text that is not JSON, 422 for
+/// JSON of a wrong shape, the answer of a body that does not read, such as 413), parsed through ferrobase_json: a token
+/// key of serde_json is a wrong shape (422), never JSON that parses again.
+struct JsonOf<T>(T);
+
+/// The refusal of [`JsonOf`]: the status and the text of the answer.
+struct JsonRefusal {
+    status: StatusCode,
+    text: String,
+}
+
+impl IntoResponse for JsonRefusal {
+    fn into_response(self) -> Response {
+        (self.status, self.text).into_response()
+    }
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonOf<T> {
+    type Rejection = JsonRefusal;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json_type(request.headers()) {
+            let text = "Expected request with `Content-Type: application/json`".to_string();
+            return Err(JsonRefusal { status: StatusCode::UNSUPPORTED_MEDIA_TYPE, text });
+        }
+        let bytes = Bytes::from_request(request, state)
+            .await
+            .map_err(|rejection| JsonRefusal { status: rejection.status(), text: rejection.body_text() })?;
+        ferrobase_json::from_slice(&bytes).map(JsonOf).map_err(|error| {
+            let (status, what) = match error.classify() {
+                serde_json::error::Category::Data => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "Failed to deserialize the JSON body into the target type")
+                }
+                _ => (StatusCode::BAD_REQUEST, "Failed to parse the request body as JSON"),
+            };
+            JsonRefusal { status, text: format!("{what}: {error}") }
+        })
+    }
+}
+
+/// The rule of axum's `Json` for the `Content-Type`: `application/json` or `application/<name>+json`, with parameters or
+/// none.
+fn is_json_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()) else { return false };
+    let essence = content_type.split_once(';').map_or(content_type, |(essence, _)| essence).trim().to_ascii_lowercase();
+    essence.split_once('/').is_some_and(|(kind, subtype)| kind == "application" && (subtype == "json" || subtype.ends_with("+json")))
 }
 
 #[derive(Deserialize)]
@@ -2052,6 +2102,28 @@ mod tests {
 
     fn pair(key: &str, value: &str) -> (String, String) {
         (key.to_string(), value.to_string())
+    }
+
+    /// `JsonOf` answers 415 for a body with no `Content-Type` or a type that is not JSON, as axum's `Json` did, and takes
+    /// `application/json` with parameters and `application/<name>+json`. The guard of the control routes refuses a type
+    /// that is not `application/json` first (403), so only this test reaches the 415.
+    #[tokio::test]
+    async fn json_of_answers_415_for_a_type_that_is_not_json() {
+        use axum::extract::FromRequest as _;
+        let read = |content_type: Option<&'static str>| async move {
+            let mut request = axum::http::Request::builder().method("POST").uri("/");
+            if let Some(value) = content_type {
+                request = request.header(header::CONTENT_TYPE, value);
+            }
+            let request = request.body(axum::body::Body::from("{\"advanceMs\":1}")).unwrap();
+            super::JsonOf::<super::ClockBody>::from_request(request, &()).await.err().map(|refusal| refusal.status)
+        };
+        for content_type in [None, Some("text/plain"), Some("application/jsonx"), Some("text/json")] {
+            assert_eq!(read(content_type).await, Some(StatusCode::UNSUPPORTED_MEDIA_TYPE), "{content_type:?}");
+        }
+        for content_type in ["application/json", "Application/JSON; charset=utf-8", "application/merge-patch+json"] {
+            assert_eq!(read(Some(content_type)).await, None, "{content_type}");
+        }
     }
 
     /// Ruling 6a: a leading `{origin}` in the value of a link template becomes the origin of the test server; anywhere else,

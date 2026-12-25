@@ -317,7 +317,11 @@ fn no_hooks() -> Box<dyn ferrobase_data::HookSession> {
 fn an_event_in_a_transaction_joins_its_commit() {
     let fx = open();
     let tx = scripted::full_transaction(&fx.db, origin(Some(member("alice"))), no_hooks()).unwrap();
-    let write = TxRequest::Write { authority: Authority::Full, ops: vec![insert("demo/r", "r2", &[("title", Value::Text("two".into()))])] };
+    let write = TxRequest::Write {
+        records: true,
+        authority: Authority::Full,
+        ops: vec![insert("demo/r", "r2", &[("title", Value::Text("two".into()))])],
+    };
     assert!(matches!(tx.request(write), TxReply::Written(_)));
     assert_eq!(tx.request(TxRequest::AuditEvent(event("in.tx", Some("r"), Some("r2"), 1))), TxReply::Done);
     let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit") };

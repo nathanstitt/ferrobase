@@ -6,6 +6,8 @@
 //! label after numeric labels, fact F51), so this is not full conformance with the standard for such hosts.
 
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, String as JsString, Value};
+
+use crate::error::Text;
 use url::Url;
 
 /// The longest text that `urlParse` and `urlSet` take, in bytes: a longer one is not a URL of this server. It keeps one
@@ -35,18 +37,23 @@ fn parts<'js>(ctx: &Ctx<'js>, url: &Url) -> rquickjs::Result<Object<'js>> {
 }
 
 /// The URL of `input` against `base` (a string, or `undefined` for none), or `None`.
-fn parse(input: &str, base: &Value<'_>) -> Option<Url> {
+///
+/// # Errors
+///
+/// The copy of `base` into Rust does not fit in the memory of the call.
+fn parse(input: &str, base: &Value<'_>) -> rquickjs::Result<Option<Url>> {
     if input.len() > MAX_URL_BYTES {
-        return None;
+        return Ok(None);
     }
     match base.as_string() {
-        None => Url::parse(input).ok(),
-        Some(base) => {
-            let base = base.to_string().ok()?;
+        None => Ok(Url::parse(input).ok()),
+        Some(text) => {
+            // A copy that does not fit is the memory end of the call, not a URL that does not parse.
+            let base = text.to_string().map_err(|error| crate::error::with_cause(base.ctx(), error))?;
             if base.len() > MAX_URL_BYTES {
-                return None;
+                return Ok(None);
             }
-            Url::parse(&base).ok()?.join(input).ok()
+            Ok(Url::parse(&base).ok().and_then(|base| base.join(input).ok()))
         }
     }
 }
@@ -171,10 +178,8 @@ fn utf8_encode<'js>(ctx: Ctx<'js>, text: JsString<'js>) -> rquickjs::Result<Arra
 /// error is pending. `Error::Exception` keeps that error, so the call ends `OutOfMemory`; else rquickjs would throw a
 /// new error that a script can catch.
 fn wtf8_of(text: JsString<'_>) -> rquickjs::Result<rquickjs::CString<'_>> {
-    text.to_cstring().map_err(|error| match error {
-        rquickjs::Error::Unknown => rquickjs::Error::Exception,
-        other => other,
-    })
+    let ctx = text.ctx().clone();
+    text.to_cstring().map_err(|error| crate::error::with_cause(&ctx, error))
 }
 
 /// `native.utf8Length(text)`: the length of the WHATWG UTF-8 of `text`, the `byteLength` of `utf8Encode(text)`. It is
@@ -238,8 +243,8 @@ pub(crate) fn utf8_decode<'js>(ctx: Ctx<'js>, bytes: &[u8], fatal: bool, ignore_
 pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
     natives.set(
         "urlParse",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, input: String, base: Value<'js>| -> rquickjs::Result<Value<'js>> {
-            match parse(&input, &base) {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, Text(input): Text, base: Value<'js>| -> rquickjs::Result<Value<'js>> {
+            match parse(&input, &base)? {
                 Some(url) => Ok(parts(&ctx, &url)?.into_value()),
                 None => Ok(Value::new_null(ctx)),
             }
@@ -247,7 +252,7 @@ pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rqu
     )?;
     natives.set(
         "urlSet",
-        Function::new(ctx.clone(), |href: String, part: String, value: String| -> String {
+        Function::new(ctx.clone(), |Text(href): Text, Text(part): Text, Text(value): Text| -> String {
             match Url::parse(&href) {
                 Ok(mut url) if value.len() <= MAX_URL_BYTES => {
                     apply(&mut url, &part, &value);
@@ -259,16 +264,16 @@ pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rqu
     )?;
     natives.set(
         "formDecode",
-        Function::new(ctx.clone(), |text: String| -> Vec<String> {
+        Function::new(ctx.clone(), |Text(text): Text| -> Vec<String> {
             url::form_urlencoded::parse(text.as_bytes()).flat_map(|(name, value)| [name.into_owned(), value.into_owned()]).collect()
         })?,
     )?;
     natives.set(
         "formEncode",
-        Function::new(ctx.clone(), |list: Vec<String>| -> String {
+        Function::new(ctx.clone(), |list: Vec<Text>| -> String {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
             let (pairs, _) = list.as_chunks::<2>();
-            for [name, value] in pairs {
+            for [Text(name), Text(value)] in pairs {
                 serializer.append_pair(name, value);
             }
             serializer.finish()

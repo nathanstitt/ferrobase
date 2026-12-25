@@ -396,6 +396,7 @@ fn the_steps_run_in_package_name_order_after_the_reassign() {
             order: Vec::new(),
             limit: None,
             expand: None,
+            shape: ferrobase_data::ReadShape::default(),
         };
         let TxReply::Records(rows) = tx.serve(find, session) else { panic!("no records") };
         let n1 = rows.iter().find(|row| row.get("id") == Some(&text(&id("n1")))).unwrap();

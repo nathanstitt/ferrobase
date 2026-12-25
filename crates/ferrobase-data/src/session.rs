@@ -11,7 +11,7 @@ use std::{
 use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::{Authority, CheckOperation},
-    database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
+    database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, ReadShape, WriteError, capped},
     expand::ExpandPlan,
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
@@ -547,6 +547,11 @@ pub enum TxRequest {
         collection: CollectionName,
         /// The id of the record.
         id: RowId,
+        /// The fields of the record, with `id` and `_version`; `None`: every field.
+        fields: Option<Vec<String>>,
+        /// The memory limit of the server code call that reads: the stored bytes of the record are at most a quarter of
+        /// it, else `result_too_large` (owner answer O3). `None`: no bound.
+        memory_bytes: Option<std::num::NonZeroU64>,
     },
     /// `db.find`: the records that match, as `authority` sees them.
     Find {
@@ -562,6 +567,9 @@ pub enum TxRequest {
         limit: Option<usize>,
         /// The related records to give with each record, under its key `expand`; the answer is still [`TxReply::Records`].
         expand: Option<ExpandPlan>,
+        /// The fields of the records and of the related records, and the byte bound. Each path of `shape.expand_fields`
+        /// is a node of `expand`.
+        shape: ReadShape,
     },
     /// `db.aggregate`: the groups of an aggregate of `collection`, as `authority` sees its rows. The answer is
     /// [`TxReply::Groups`].
@@ -581,6 +589,9 @@ pub enum TxRequest {
         authority: Authority,
         /// The ops.
         ops: Vec<Op>,
+        /// True when the answer has the stored record of each insert and update (`db.create`, `db.update`). A
+        /// `db.batch` reads none, so that a write beside large rows does not hold them all in the call.
+        records: bool,
     },
     /// `can` and `authorize`: whether the rules let `user` do `operation`.
     Check {

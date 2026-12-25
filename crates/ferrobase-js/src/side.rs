@@ -624,7 +624,7 @@ pub(crate) struct SideContext {
 /// The user comes from the text of the request, so it is a second guard only: the limits are the package of the asker
 /// (`package`, from the natives that sent the request) and the call (`context.reads` holds the reads of this call only).
 pub(crate) fn serve_read_cancel(text: &str, package: &ferrobase_data::PackageName, context: &SideContext) -> String {
-    let Ok(message) = serde_json::from_str::<serde_json::Value>(text) else {
+    let Ok(message) = ferrobase_json::from_str::<serde_json::Value>(text) else {
         return unavailable_here("a read.cancel request is a JSON object".to_string());
     };
     let read = message.get("read").and_then(serde_json::Value::as_u64);
@@ -673,7 +673,7 @@ pub(crate) struct Side {
 
 /// The JSON value of the request text `text`; `None` when it is not JSON.
 fn request_json(text: &str) -> Option<serde_json::Value> {
-    serde_json::from_str(text).ok()
+    ferrobase_json::from_str(text).ok()
 }
 
 /// The JSON integer `field` of the request text `text`.

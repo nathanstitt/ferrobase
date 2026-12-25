@@ -21,10 +21,13 @@ const DDL: &str = r#"CREATE TABLE "users" ("id" TEXT PRIMARY KEY NOT NULL, "supe
         "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
     CREATE TABLE "demo_child" ("id" TEXT PRIMARY KEY NOT NULL, "memo_id" TEXT NOT NULL REFERENCES "demo_memo" ("id") ON DELETE CASCADE,
         "title" TEXT, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+    CREATE TABLE "demo_doc" ("id" TEXT PRIMARY KEY NOT NULL, "data" TEXT, "_version" INTEGER NOT NULL DEFAULT 1,
+        "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
     CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;"#;
 
-/// `memo` and `child`: each signed-in user reads each row.
+/// `memo`, `child` and `doc` (a json field `data`): each signed-in user reads each row.
 const DEMO: &str = r#"{"formatVersion":6,"collections":{
+    "doc":{"fields":{"data":{"type":"json","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "memo":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "child":{"fields":{"title":{"type":"text","required":false},"memo_id":{"type":"relation","target":"memo","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
 
@@ -57,13 +60,17 @@ fn schema() -> Schema {
     });
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &core.to_string()).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), DEMO).unwrap()).unwrap();
-    let entry = |parent: Option<&str>| AuditEntry {
-        fields: vec!["title".into()],
+    let entry = |field: &str, parent: Option<&str>| AuditEntry {
+        fields: vec![field.into()],
         redact: Vec::new(),
         parent: parent.map(str::to_string),
         readers: AuditReaders::Rule,
     };
-    schema.set_audit(AuditSet::new([(name("demo/memo"), entry(None)), (name("demo/child"), entry(Some("memo_id")))]));
+    schema.set_audit(AuditSet::new([
+        (name("demo/memo"), entry("title", None)),
+        (name("demo/child"), entry("title", Some("memo_id"))),
+        (name("demo/doc"), entry("data", None)),
+    ]));
     schema.validate().unwrap();
     schema
 }
@@ -248,4 +255,26 @@ fn the_age_cut_reads_the_index_on_at_and_seq() {
         .unwrap();
     assert!(plan.iter().any(|line| line.contains("ix_audit:at,_seq")), "{plan:?}");
     assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")), "{plan:?}");
+}
+
+/// G118 (ruling R3): a stored json text longer than `MAX_VALUE_BYTES` is recorded as `{"_truncated": <length of the
+/// text>}`, with no parse of the value. Raw SQL writes the text with spaces, so its length is not the length of the
+/// compact form.
+#[test]
+fn the_audit_log_truncates_a_large_stored_json_without_a_value() {
+    let (db, _dir) = open();
+    let data = format!("[{}1]", "1, ".repeat(600));
+    assert!(data.len() > super::MAX_VALUE_BYTES);
+    let stored = (test_id("d1"), data.clone());
+    db.with_writer(move |conn| conn.execute(r#"INSERT INTO "demo_doc" ("id", "data") VALUES (?1, ?2)"#, stored)).unwrap().unwrap();
+    let delete = Op::Delete { collection: name("demo/doc"), id: RowId::from(test_id("d1").as_str()) };
+    db.write_as(&Authority::Full, vec![delete]).unwrap();
+
+    let changes: String = db
+        .read_for_tests(|conn| {
+            conn.query_row("SELECT changes FROM audit WHERE op = 'delete' AND collection = 'demo/doc'", [], |r| r.get(0))
+        })
+        .unwrap();
+    let changes: serde_json::Value = serde_json::from_str(&changes).unwrap();
+    assert_eq!(changes, serde_json::json!({ "data": [{ "_truncated": data.len() }, null] }));
 }
