@@ -2151,6 +2151,8 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock, packages: &[
         let kid = crate::keys::insert_new(tx, &sealed_by, now).map_err(failed)?;
         let ended = tx.execute("UPDATE _sessions SET ended_at = ?1, ended_reason = 'secrets_reset' WHERE ended_at IS NULL", [now])?;
         tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
+        // The devices of the ended sessions go. A device of an API token stays: the reset does not revoke the token.
+        tx.execute("DELETE FROM _push_devices WHERE session IN (SELECT id FROM _sessions WHERE ended_at IS NOT NULL)", [])?;
         tx.execute("DELETE FROM _meta WHERE key = 'auth_key_check'", [])?;
         sealed_by.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
         note(tx, "secrets.reset", None, &actor, now, json!({"kid": kid, "sessionsEnded": ended, "secretsDeleted": keys}))?;

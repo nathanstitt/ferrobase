@@ -44,6 +44,8 @@ pub(crate) enum SideKind {
     MailSend,
     /// `push.send`: one push message to the push service (plan 1e-7).
     PushSend,
+    /// `push.removeDevices`: a delete of push devices through the push service.
+    PushRemove,
     /// `convert.file`: one file to another format, through the convert service (plan 2d-4).
     ConvertFile,
     /// `convert.read`: the model of a file.
@@ -124,6 +126,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "files.delete" => Some(SideKind::FilesDelete),
         "mail.send" => Some(SideKind::MailSend),
         "push.send" => Some(SideKind::PushSend),
+        "push.removeDevices" => Some(SideKind::PushRemove),
         "convert.file" => Some(SideKind::ConvertFile),
         "convert.read" => Some(SideKind::ConvertRead),
         "convert.write" => Some(SideKind::ConvertWrite),
@@ -170,6 +173,7 @@ impl SideKind {
             SideKind::FilesDelete => "files.delete",
             SideKind::MailSend => "mail.send",
             SideKind::PushSend => "push.send",
+            SideKind::PushRemove => "push.removeDevices",
             SideKind::ConvertFile => "convert.file",
             SideKind::ConvertRead => "convert.read",
             SideKind::ConvertWrite => "convert.write",
@@ -210,6 +214,7 @@ impl SideKind {
                 | SideKind::FilesDelete
                 | SideKind::MailSend
                 | SideKind::PushSend
+                | SideKind::PushRemove
                 | SideKind::ConvertFile
                 | SideKind::ConvertRead
                 | SideKind::ConvertWrite
@@ -245,6 +250,7 @@ impl SideKind {
                 | SideKind::AuthSessionsStart
                 | SideKind::AuthDelete
                 | SideKind::PushSend
+                | SideKind::PushRemove
                 | SideKind::FilesPut
                 | SideKind::FilesGet
                 | SideKind::ConvertFile
@@ -268,6 +274,7 @@ impl SideKind {
             | SideKind::FilesDelete
             | SideKind::MailSend
             | SideKind::PushSend
+            | SideKind::PushRemove
             | SideKind::SeedUserCreate
             | SideKind::SeedUserGet
             | SideKind::SeedUserList
@@ -731,6 +738,10 @@ impl Side {
                 Err(answer) => self.answer_now(request, answer),
             },
             Some(SideKind::PushSend) => match crate::push::prepare(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::PushRemove) => match crate::push::prepare_remove(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },

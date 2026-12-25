@@ -585,7 +585,7 @@ async fn provider_change_that_ends_an_only_method_needs_force() {
             bundle: "org.example.app".into(),
             environment: "production".into(),
         };
-        auth.auth().push_device_register(&user.id, device, None).expect("a device");
+        auth.register_device(&user.id, device, None).expect("a device");
     }
     assert_eq!(set("gh", false, "?force=true").await.status, 200, "a forced disable");
     let devices = |id: &str| auth.auth().push_devices(id).expect("the devices").len();

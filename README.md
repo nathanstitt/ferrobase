@@ -4985,14 +4985,24 @@ curl -X DELETE https://app.example/api/push/devices/$ID -H "Authorization: Beare
 
 - `POST` answers `200 {device}`, `GET` answers `200 {devices}` (the rows of the caller, disabled ones too) and `DELETE` answers `204`. No answer holds a token.
 - The body is JSON of at most 4 096 bytes with the four members and no other. `platform` is `ios` or `android`. `environment` is `production` or `sandbox`; `android` takes `production` only. `bundle` is 1 to 155 characters of `A-Za-z0-9._-`, and for `ios` it must equal `push.apns.topic` when that is set. An iOS token is 64 to 200 hex characters, and the server stores it in lower case. An Android token is 1 to 1 024 characters of `A-Za-z0-9_:-`. The body must arrive within 30 s (else 408 `request_timeout`).
-- A token that the same user registers again keeps its row; the bundle, the environment and the time are updated, and a disabled device is enabled again.
+- A token that the same user registers again keeps its row; the bundle, the environment, the time and the session of the device are updated, and a disabled device is enabled again.
 - A token that another user has **moves**: the server deletes the row of the other user and makes a new row for the caller with a **new id**. A device id never changes its owner.
 - A user has at most 20 devices. The 21st registration deletes the device with the oldest `lastSeenAt`.
 - `DELETE` of the row of another user and of an unknown id both give 404 `not_found`.
 - An impersonation session may `GET` only. `POST` and `DELETE` give 403 `not_allowed`: the phone of the actor must never take the pushes of the user.
 - A package session (see "Sessions from a package route") gets 403 `not_allowed` on each route, `GET` too: many visitors can share one demo user.
-- A user who is disabled gets no push. The rows stay, and an enable brings the devices back.
-- A sign-out everywhere (`signOutAll`), the sign-out of a user by a manager, a password reset, an operator password set, an MFA reset and a forced provider change that ends a user's only sign-in method delete all the devices of the user, so a phone that an intruder registered gets no more pushes. The user registers its own phones again after the next sign-in. A password change by the user does not delete them.
+- A device is bound to the session that registered it (for an API token, to that token). Each end of the session removes its devices in the same transaction, so a lost phone whose session ended gets no more pushes. A registration from a session that ended gets 401 `session_ended`.
+- A session ends, and its devices go, at each of these:
+  - a sign-out, with the access token or the refresh token
+  - the end of a session from another device (`DELETE /api/auth/sessions/{id}`)
+  - a password change by the user (each other session ends; the session that made the change keeps its devices)
+  - a reuse of an old refresh token
+  - the idle limit or the absolute limit, at the next refresh or at the sweep (each hour); until then a session past its limit keeps its devices
+  - a disable of the user (an enable does not bring the devices back)
+  - a secrets reset
+- An API token ends, and its devices go, when it is revoked, at the sweep after its expiry, and at a disable of the user.
+- A sign-out everywhere (`signOutAll`), the sign-out of a user by a manager, a password reset, an operator password set, an MFA reset, a forced provider change that ends a user's only sign-in method and a delete of the user remove all the devices of the user, those of API tokens too. The user registers its own phones again after the next sign-in.
+- Server code removes devices with `push.removeDevices` (see "Push in server code").
 - Other errors: 400 `invalid_request` (a bad body), 401 `invalid_token`, 403 `insufficient_scope`.
 
 The client has the helper `auth.push` (`@ferrobase/client/auth`):
@@ -5004,7 +5014,7 @@ await auth.push.removeDevice(device.id) // before signOut
 await auth.signOut()
 ```
 
-The app calls `removeDevice` **before** `signOut`. Sign-out removes no device by itself: an app that forgets it sends the next pushes of the user to a phone that is signed out, until another user registers the token (the token then moves).
+A sign-out removes the devices of its session, so `removeDevice` before `signOut` is not necessary. The app registers the token again after each sign-in.
 
 ### Push in server code
 
@@ -5022,6 +5032,7 @@ export async function newMessage(userId: string, preview: string): Promise<void>
 - The answer is `{ sent, failed, disabled, devices }`. `disabled` counts the devices that this call disabled: a device that a service called invalid but that registered again during the send is kept and is not counted, and nor is a device whose disable could not be written. So the three numbers add up to the devices tried only when each disable was written. A device that is already disabled, a user that is disabled or does not exist, and an unknown device id add no device and count nothing.
 - `devices` gives each device: `id`, `user`, `platform` (`ios`, `android` or `unknown`), `result`, `reason` and `disabled`. It has one entry for each device that the call tried, in the order in which the server read the devices. `result` is `sent`, `failed` or `gone` (the push service calls the token invalid). `reason` is `null` for `sent`, `unregistered` or `bad_token` for `gone`, and a fixed code for `failed` (for example `timeout`, `not_configured` or `rejected`). `disabled` is true only when this call disabled the device. No entry holds a token. You can remove a device whose `result` is `gone` and whose `disabled` is true. A `gone` device with `disabled` false can have a new registration: keep it. You can count deliveries from the list.
 - A device that APNs calls `410` or `BadDeviceToken`, or that FCM calls `UNREGISTERED`, is disabled in the same call, with the reason `unregistered` or `bad_token`. A disabled row stays until the app registers the token again or removes it. A registration that comes during the send is not undone.
+- `push.removeDevices({ users })` or `push.removeDevices({ devices })` removes each device of 1 to 100 users, or 1 to 500 devices, and gives `{ removed }`, the number of devices that went. It takes exactly one of the two, and it is refused where `push.send` is refused. It does not count in `push.sendsPerMinute`.
 - A message with no title, no body, no data and no badge is refused. A message with no title, body, badge and sound is a background push (APNs `content-available`, priority 5; an FCM data message).
 - The message limits: `title` 0 to 256 bytes with no control character (and no bidi control); `body` 0 to 2 048 bytes; `data` at most 64 pairs of text to text, with a key of `A-Za-z0-9_.-` up to 64 characters that does not start with a digit, is not `aps`, `from`, `notification`, `message_type` or `collapse_key`, and does not start with `google` or `gcm`; `badge` 0 to 99 999; `sound` 1 to 64 characters; `collapseKey` 1 to 64 printable ASCII bytes; `tag` 1 to 64 printable ASCII bytes, and only with a `title` or a `body` (else `invalid_request`: Android would drop it with no error); `ttlSeconds` 0 to 2 419 200. The APNs body and the FCM message must each be at most 4 096 bytes, for each call, whatever the platforms of its devices. An app that sends more data sends an id and lets the app fetch the rest.
 - One call sends to at most 500 devices. At most 16 device requests run at one time in the process. Each device has 10 s, and the whole call 60 s: a device that is not done by then is failed (`timeout`).

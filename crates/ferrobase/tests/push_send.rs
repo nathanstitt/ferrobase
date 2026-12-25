@@ -6,7 +6,7 @@
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time (`HANG_GUARD` is a failure path only), no
 //! random input. Time moves on the `TestClock` of `TestAuth`. The APNs server has a certificate of the dev CA; the FCM
 //! server is plain HTTP on `127.0.0.1`.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
@@ -17,8 +17,8 @@ use ferrobase::dev::tls::server_config;
 use ferrobase::push_service::{AuthPushSecret, PushSecrets, PushService};
 use ferrobase::push_settings::{PushSettings, PushTransport};
 use ferrobase_auth::push_devices::NewPushDevice;
-use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TestAuth};
-use ferrobase_js::push::{AppPushCounts, AppPushDevice, AppPushRefusal, AppPushRequest, AppPushTarget, PushResult};
+use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, Signed, TestAuth, TestUser};
+use ferrobase_js::push::{AppPush as _, AppPushCounts, AppPushDevice, AppPushRefusal, AppPushRequest, AppPushTarget, PushResult};
 use ferrobase_push::apns::ApnsConfig;
 use ferrobase_push::endpoints::{Endpoints, Roots};
 use ferrobase_push::pusher::PushLimits;
@@ -94,7 +94,7 @@ fn register(auth: &TestAuth, user: &str, platform: &str, token: &str) -> String 
         bundle: TOPIC.to_owned(),
         environment: "production".to_owned(),
     };
-    let id = auth.auth().push_device_register(user, device, None).expect("a device").id;
+    let id = auth.register_device(user, device, None).expect("a device").id;
     // A send starts after the registration: a disable keeps a row that was seen in the millisecond of the start.
     auth.clock().advance(Duration::from_millis(1));
     id
@@ -632,6 +632,184 @@ async fn no_secret_or_value_in_the_log() {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
     }
+}
+
+/// A session of a new sign-in of `user`, with one iOS device of the token `hex(number)`: the access token, the refresh
+/// token, the session id and the device id.
+async fn phone(rig: &Rig, user: &TestUser, number: usize) -> (Signed, String) {
+    let signed = rig.auth.sign_in(user).await;
+    let id = rig.auth.auth().push_device_register(&user.id, &signed.session, ios_device(number), None).expect("a device").id;
+    rig.auth.clock().advance(Duration::from_millis(1));
+    (signed, id)
+}
+
+fn ios_device(number: usize) -> NewPushDevice {
+    NewPushDevice { platform: "ios".to_owned(), token: hex(number), bundle: TOPIC.to_owned(), environment: "production".to_owned() }
+}
+
+fn device_ids(rig: &Rig, user: &TestUser) -> BTreeSet<String> {
+    rig.devices(&user.id).into_iter().map(|device| device.id).collect()
+}
+
+/// A send to `user` reaches no device and makes no request to a push service.
+async fn assert_unreached(rig: &Rig, user: &TestUser) {
+    let before = (rig.apns.requests().len(), rig.fcm.sends().len());
+    assert_eq!(rig.send(request(users(&[&user.id]))).await, Ok(counts(0, 0, 0)));
+    assert_eq!((rig.apns.requests().len(), rig.fcm.sends().len()), before);
+}
+
+/// Sign-out, with the bearer or with the refresh token, removes the devices of that session only.
+#[tokio::test]
+async fn a_signed_out_session_has_no_device() {
+    let rig = Rig::start(600).await;
+    let user = rig.auth.make_user("member").await;
+    let (first, of_first) = phone(&rig, &user, 1).await;
+    let (second, _) = phone(&rig, &user, 2).await;
+
+    let out = rig.auth.http().with_bearer(&second.access_token).post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_eq!(device_ids(&rig, &user), BTreeSet::from([of_first]), "the other session keeps its device");
+
+    let out = rig.auth.http().post("/api/auth/sign-out", &json!({"refreshToken": first.refresh_token})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_eq!(device_ids(&rig, &user), BTreeSet::new());
+    assert_unreached(&rig, &user).await;
+}
+
+#[tokio::test]
+async fn a_session_ended_from_another_device_has_no_device() {
+    let rig = Rig::start(600).await;
+    let user = rig.auth.make_user("member").await;
+    let (first, of_first) = phone(&rig, &user, 1).await;
+    let (lost, _) = phone(&rig, &user, 2).await;
+
+    let path = format!("/api/auth/sessions/{}", lost.session);
+    let ended = rig.auth.http().with_bearer(&first.access_token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!(ended.status, 204, "{ended:?}");
+    assert_eq!(device_ids(&rig, &user), BTreeSet::from([of_first]));
+}
+
+/// A session past its limit ends at its next refresh, or at the sweep (the trim): both remove its devices.
+#[tokio::test]
+async fn an_expired_session_has_no_device() {
+    let rig = Rig::start(600).await;
+    let (refreshed, swept) = (rig.auth.make_user("member").await, rig.auth.make_user("member").await);
+    let (late, _) = phone(&rig, &refreshed, 1).await;
+    phone(&rig, &swept, 2).await;
+    rig.auth.clock().advance(Duration::from_secs(400 * 24 * 60 * 60));
+
+    let reply = rig.auth.http().post("/api/auth/refresh", &json!({"refreshToken": late.refresh_token})).await;
+    assert_eq!(reply.status, 401, "{reply:?}");
+    assert_eq!(device_ids(&rig, &refreshed), BTreeSet::new(), "the refresh ends the session");
+    rig.auth.auth().trim().expect("the sweep");
+    assert_eq!(device_ids(&rig, &swept), BTreeSet::new(), "the sweep ends the session");
+    assert_unreached(&rig, &refreshed).await;
+    assert_unreached(&rig, &swept).await;
+}
+
+/// The reuse of an old refresh token ends the session of that token family, and its devices go.
+#[tokio::test]
+async fn a_refresh_reuse_ends_the_devices_of_the_family() {
+    let rig = Rig::start(600).await;
+    let user = rig.auth.make_user("member").await;
+    let (stolen, _) = phone(&rig, &user, 1).await;
+    let (_, of_other) = phone(&rig, &user, 2).await;
+    let body = json!({"refreshToken": stolen.refresh_token});
+    let first = rig.auth.http().post("/api/auth/refresh", &body).await;
+    assert_eq!(first.status, 200, "{first:?}");
+    assert_eq!(device_ids(&rig, &user).len(), 2, "a refresh keeps the device");
+    rig.auth.clock().advance(Duration::from_secs(31));
+
+    let reuse = rig.auth.http().post("/api/auth/refresh", &body).await;
+    assert_eq!(reuse.status, 401, "{reuse:?}");
+    assert_eq!(device_ids(&rig, &user), BTreeSet::from([of_other]));
+}
+
+/// A registration whose session ended between the check of the bearer and the write is refused.
+#[tokio::test]
+async fn a_device_of_an_ended_session_is_refused() {
+    let rig = Rig::start(600).await;
+    let (user, other) = (rig.auth.make_user("member").await, rig.auth.make_user("member").await);
+    let gone = rig.auth.sign_in(&user).await;
+    let live = rig.auth.sign_in(&user).await;
+    let foreign = rig.auth.sign_in(&other).await;
+    let out = rig.auth.http().with_bearer(&gone.access_token).post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+
+    for session in [&gone.session, &foreign.session] {
+        let refused = rig.auth.auth().push_device_register(&user.id, session, ios_device(1), None);
+        let refused = refused.expect_err("no live session of the user");
+        assert_eq!((refused.code, refused.status), ("session_ended", 401));
+    }
+    assert_eq!(device_ids(&rig, &user), BTreeSet::new());
+    rig.auth.auth().push_device_register(&user.id, &live.session, ios_device(1), None).expect("a live session registers");
+}
+
+/// A password change ends the other sessions of the user and keeps the one that made the change.
+#[tokio::test]
+async fn a_password_change_removes_the_devices_of_the_other_sessions() {
+    let rig = Rig::start(600).await;
+    let user = rig.auth.make_user("member").await;
+    let (a, of_a) = phone(&rig, &user, 1).await;
+    phone(&rig, &user, 2).await;
+
+    let body = json!({"password": "a new password of the changer"});
+    let changed = rig.auth.http().with_bearer(&a.access_token).post("/api/auth/password/change", &body).await;
+    assert_eq!(changed.status, 204, "{changed:?}");
+    assert_eq!(device_ids(&rig, &user), BTreeSet::from([of_a]), "B's device is gone, A's stays");
+    assert_eq!(rig.send(request(users(&[&user.id]))).await, Ok(counts(1, 0, 0)));
+}
+
+/// A disable ends each session: the devices go, and an enable does not bring them back.
+#[tokio::test]
+async fn a_disabled_user_has_no_device() {
+    let rig = Rig::start(600).await;
+    let user = rig.auth.make_user("member").await;
+    phone(&rig, &user, 1).await;
+    let actor = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
+    rig.auth.patch_user(&actor, &user.id, &json!({"disabled": true})).await.expect("a disable");
+    assert_eq!(device_ids(&rig, &user), BTreeSet::new());
+    rig.auth.patch_user(&actor, &user.id, &json!({"disabled": false})).await.expect("an enable");
+    rig.auth.user_changes_settled().await;
+    assert_unreached(&rig, &user).await;
+}
+
+/// An API token is the session of its caller: its devices go when it expires (at the sweep).
+#[tokio::test]
+async fn an_expired_api_token_has_no_device() {
+    let rig = Rig::start(600).await;
+    let user = rig.auth.make_user("member").await;
+    let token = rig.auth.api_token(&user, &["read", "write"]).await;
+    let id = rig.auth.auth().bearer(Some(&token)).await.expect("the token").session;
+    rig.auth.auth().push_device_register(&user.id, &id, ios_device(1), None).expect("a device");
+    rig.auth.auth().trim().expect("a sweep before the end");
+    assert_eq!(device_ids(&rig, &user).len(), 1);
+    rig.auth.clock().advance(Duration::from_secs(31 * 24 * 60 * 60));
+
+    let refused = rig.auth.auth().push_device_register(&user.id, &id, ios_device(2), None).expect_err("an expired token");
+    assert_eq!(refused.code, "session_ended");
+    rig.auth.auth().trim().expect("the sweep");
+    assert_eq!(device_ids(&rig, &user), BTreeSet::new());
+}
+
+/// `push.removeDevices` in the service: by user, and by device id; the other devices stay.
+#[tokio::test]
+async fn push_remove_devices_removes_by_user_and_by_id() {
+    let rig = Rig::start(600).await;
+    let (a, b) = (rig.member().await, rig.member().await);
+    register(&rig.auth, &a, "ios", &hex(1));
+    register(&rig.auth, &a, "android", "tok-a-android");
+    let gone = register(&rig.auth, &b, "ios", &hex(2));
+    let kept = register(&rig.auth, &b, "android", "tok-b-android");
+
+    assert_eq!(guarded("the remove", rig.service.remove(users(&[&a]))).await, Ok(2));
+    assert!(rig.devices(&a).is_empty());
+    assert_eq!(rig.devices(&b).len(), 2);
+    let unknown = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
+    assert_eq!(guarded("the remove", rig.service.remove(AppPushTarget::Devices(vec![gone, unknown]))).await, Ok(1));
+    let left: Vec<String> = rig.devices(&b).into_iter().map(|device| device.id).collect();
+    assert_eq!(left, vec![kept]);
+    assert_eq!(guarded("the remove", rig.service.remove(users(&[&a]))).await, Ok(0));
 }
 
 /// P9: the transport `capture` keeps the last 100 and writes one line for each device, with no token.

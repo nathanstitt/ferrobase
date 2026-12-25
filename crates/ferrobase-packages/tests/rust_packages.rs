@@ -358,6 +358,10 @@ impl ferrobase_js::push::AppPush for NoPush {
     fn send(&self, _request: ferrobase_js::push::AppPushRequest) -> ferrobase_js::push::AppPushFuture {
         Box::pin(async { Ok(ferrobase_js::push::AppPushCounts { sent: 0, failed: 0, disabled: 0, devices: Vec::new() }) })
     }
+
+    fn remove(&self, _target: ferrobase_js::push::AppPushTarget) -> ferrobase_js::push::AppPushRemoveFuture {
+        Box::pin(async { Ok(0) })
+    }
 }
 
 /// P3 `no_push_without_the_service` (plan mail-1b, Task 5): a context with no `with_push` has no push handle; the twin: a

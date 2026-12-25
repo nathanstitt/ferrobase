@@ -1227,7 +1227,7 @@ function secretsOf(P) {
 // `push` (plan 1e-7, ruling 14): the function is in `web/push.js`. It is a side request of full authority and throws
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
 function pushOf(P) {
-    return ObjectFreeze({ send: (options) => pushSend(P, options) })
+    return ObjectFreeze({ send: (options) => pushSend(P, options), removeDevices: (options) => pushRemoveDevices(P, options) })
 }
 
 // `convert` (plan 2d-4, ruling 14): the functions are in `web/convert.js`. Each is a side request and throws

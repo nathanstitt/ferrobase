@@ -2,11 +2,12 @@
 //! token of a phone; the token is never in an answer, a log line or a `Debug` text. A token has one owner: a
 //! registration of a token that another user has moves it to the caller with a new id.
 use ferrobase_data::WriteError;
+use ferrobase_sync::auth::AuthRefusal;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::{AuthError, AuthResult, random, service::Auth};
+use crate::{AuthError, AuthResult, random, service::Auth, sessions::refusal};
 
 /// A fault of the table gets one fixed text; the database error goes in `cause`, for the log of the caller (it holds no
 /// value of a request: SQLite names the table or the statement, never a bound value).
@@ -76,15 +77,34 @@ fn view_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushDeviceView> {
     })
 }
 
-/// The one write of a registration. Returns the row, and whether a token moved from another user.
+/// Who registers: the user, and the session (or the API token) that the device is bound to.
+struct Owner<'a> {
+    user: &'a str,
+    session: &'a str,
+}
+
+/// The one write of a registration. Returns the row, and whether a token moved from another user; `None`, with no write,
+/// when the session of `owner` is not a live one of the user. The check is in the write: an end of the session that ran
+/// since the bearer check is seen.
 fn register_in(
     tx: &Transaction<'_>,
-    user: &str,
+    owner: &Owner<'_>,
     device: &NewPushDevice,
     token: &str,
     new_id: &str,
     now: i64,
-) -> Result<(PushDeviceView, bool), WriteError> {
+) -> Result<Option<(PushDeviceView, bool)>, WriteError> {
+    let Owner { user, session } = *owner;
+    let live: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL AND expires_at > ?3) \
+         OR EXISTS (SELECT 1 FROM _api_tokens WHERE id = ?1 AND user = ?2 AND revoked_at IS NULL \
+         AND (expires_at IS NULL OR expires_at > ?3))",
+        params![session, user, now],
+        |row| row.get(0),
+    )?;
+    if !live {
+        return Ok(None);
+    }
     let found: Option<(String, String)> = tx
         .query_row("SELECT id, user FROM _push_devices WHERE platform = ?1 AND token = ?2", params![device.platform, token], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -94,9 +114,9 @@ fn register_in(
     let id = match found {
         Some((id, owner)) if owner == user => {
             tx.execute(
-                "UPDATE _push_devices SET bundle = ?2, environment = ?3, last_seen_at = ?4, disabled_at = NULL, disabled_reason = NULL \
-                 WHERE id = ?1",
-                params![id, device.bundle, device.environment, now],
+                "UPDATE _push_devices SET bundle = ?2, environment = ?3, last_seen_at = ?4, disabled_at = NULL, disabled_reason = NULL, \
+                 session = ?5 WHERE id = ?1",
+                params![id, device.bundle, device.environment, now, session],
             )?;
             id
         }
@@ -113,9 +133,9 @@ fn register_in(
                 )?;
             }
             tx.execute(
-                "INSERT INTO _push_devices (id, user, platform, token, bundle, environment, created_at, last_seen_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                params![new_id, user, device.platform, token, device.bundle, device.environment, now],
+                "INSERT INTO _push_devices (id, user, platform, token, bundle, environment, created_at, last_seen_at, session) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                params![new_id, user, device.platform, token, device.bundle, device.environment, now, session],
             )?;
             new_id.to_string()
         }
@@ -125,7 +145,7 @@ fn register_in(
         [id],
         view_of,
     )?;
-    Ok((view, moved))
+    Ok(Some((view, moved)))
 }
 
 /// The most devices of one user (ruling 5).
@@ -222,16 +242,27 @@ impl std::fmt::Debug for Disable {
 
 impl Auth {
     /// Ruling 5: checks `device` (`apns_topic` is `push.apns.topic` when it is set), and adds, keeps or moves the row.
+    /// The row is bound to `session`, the session or the API token of the caller, and goes when that one ends.
     ///
     /// # Errors
     ///
-    /// `invalid_request` (400) with the name of the field and no value; `storage`.
-    pub fn push_device_register(&self, user: &str, device: NewPushDevice, apns_topic: Option<&str>) -> AuthResult<PushDeviceView> {
+    /// `invalid_request` (400) with the name of the field and no value; `session_ended`; `storage`.
+    pub fn push_device_register(
+        &self,
+        user: &str,
+        session: &str,
+        device: NewPushDevice,
+        apns_topic: Option<&str>,
+    ) -> AuthResult<PushDeviceView> {
         let token = Zeroizing::new(checked(&device, apns_topic)?);
         let now = self.timer.now_ms();
-        let (user, new_id) = (user.to_string(), random::ulid(now)?);
-        let (view, moved) =
-            self.db.system_write(Vec::new(), move |tx| register_in(tx, &user, &device, &token, &new_id, now)).map_err(storage)?.1;
+        let (user, session, new_id) = (user.to_string(), session.to_string(), random::ulid(now)?);
+        let made = self
+            .db
+            .system_write(Vec::new(), move |tx| register_in(tx, &Owner { user: &user, session: &session }, &device, &token, &new_id, now))
+            .map_err(storage)?
+            .1;
+        let Some((view, moved)) = made else { return Err(refusal(&AuthRefusal::SessionEnded)) };
         if moved {
             tracing::debug!("push device moved");
         }
@@ -275,6 +306,21 @@ impl Auth {
             })
             .map_err(storage)?;
         Ok(removed > 0)
+    }
+
+    /// Deletes the devices that `targets` names; how many rows went.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn push_devices_remove(&self, targets: PushTargets<'_>) -> AuthResult<u64> {
+        let (sql, ids) = match targets {
+            PushTargets::Users(ids) => ("DELETE FROM _push_devices WHERE user IN (SELECT value FROM json_each(?1))", ids),
+            PushTargets::Devices(ids) => ("DELETE FROM _push_devices WHERE id IN (SELECT value FROM json_each(?1))", ids),
+        };
+        let ids = serde_json::to_string(ids).map_err(|_| AuthError::storage("the ids of the push targets cannot be written"))?;
+        let (_, removed) = self.db.system_write(Vec::new(), move |tx| tx.execute(sql, [ids]).map_err(WriteError::from)).map_err(storage)?;
+        Ok(u64::try_from(removed).unwrap_or(u64::MAX))
     }
 
     /// The live devices that `targets` names, of users that are not disabled, by `id`; at most `limit` rows.

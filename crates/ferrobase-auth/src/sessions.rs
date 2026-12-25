@@ -596,6 +596,8 @@ impl Auth {
         if changed == 0 {
             return Ok(false);
         }
+        // A push device ends with the session that registered it: a lost phone gets no more pushes.
+        tx.execute("DELETE FROM _push_devices WHERE session = ?1", [id])?;
         let actor: Option<(Option<String>, Option<String>)> = tx
             .query_row("SELECT actor, actor_session FROM _sessions WHERE id = ?1 AND kind = 'impersonation'", [id], |row| {
                 Ok((row.get(0)?, row.get(1)?))

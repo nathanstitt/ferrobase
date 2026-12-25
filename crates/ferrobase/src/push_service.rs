@@ -9,7 +9,9 @@ use anyhow::{Context as _, anyhow};
 use ferrobase_auth::Auth;
 use ferrobase_auth::push_devices::{Disable, PushDeviceRow, PushTargets};
 use ferrobase_data::Clock;
-use ferrobase_js::push::{AppPush, AppPushCounts, AppPushDevice, AppPushFuture, AppPushRefusal, AppPushRequest, AppPushTarget, PushResult};
+use ferrobase_js::push::{
+    AppPush, AppPushCounts, AppPushDevice, AppPushFuture, AppPushRefusal, AppPushRemoveFuture, AppPushRequest, AppPushTarget, PushResult,
+};
 use ferrobase_push::apns::Apns;
 use ferrobase_push::capture::{Capture, CapturedPush};
 use ferrobase_push::endpoints::Endpoints;
@@ -257,6 +259,25 @@ impl AppPush for PushService {
             })));
         };
         Box::pin(async move { service.send(request).await })
+    }
+
+    fn remove(&self, target: AppPushTarget) -> AppPushRemoveFuture {
+        let auth = self.auth.upgrade();
+        Box::pin(async move {
+            let auth = auth.ok_or_else(stopping)?;
+            let removed = ferrobase_log::spawn_blocking(move || match &target {
+                AppPushTarget::Users(ids) => auth.push_devices_remove(PushTargets::Users(ids)),
+                AppPushTarget::Devices(ids) => auth.push_devices_remove(PushTargets::Devices(ids)),
+            })
+            .await;
+            let cause = match removed {
+                Ok(Ok(count)) => return Ok(count),
+                Ok(Err(error)) => error.cause.unwrap_or_else(|| error.code.to_owned()),
+                Err(_) => "panicked".to_owned(),
+            };
+            tracing::error!(event = "push_remove_failed", cause = cause.as_str(), "push devices could not be removed");
+            Err(refusal("unavailable_here", "the push devices cannot be removed now".to_owned()))
+        })
     }
 }
 

@@ -131,3 +131,31 @@ async function sendPush(P, options) {
     const answer = await askIn(P, sideRequest('push.send', newSideHandle(), fields))
     return { sent: answer.sent, failed: answer.failed, disabled: answer.disabled, devices: answer.devices }
 }
+
+/** The checked fields of `push.removeDevices`: exactly one of `users` and `devices`, with the counts of `push.send`. */
+function pushRemoveFields(options) {
+    if (!isPlainObject(options)) throw invalidPush('the options must be an object')
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && own[i] !== 'users' && own[i] !== 'devices') {
+            throw invalidPush(`${StringSlice(own[i], 0, 64)} is not an option of push.removeDevices`)
+        }
+    }
+    const users = pushIds(options, 'users', MAX_PUSH_USERS)
+    const devices = pushIds(options, 'devices', MAX_PUSH_DEVICES)
+    if ((users === null) === (devices === null)) throw invalidPush('give users or devices, and not both')
+    return { users, devices }
+}
+
+function pushRemoveDevices(P, options) {
+    // As `push.send`: it throws at once where that one does.
+    checkNotInSeed('push.removeDevices')
+    checkTimers('push.removeDevices')
+    return removeDevices(P, options)
+}
+
+async function removeDevices(P, options) {
+    const fields = pushRemoveFields(options)
+    const answer = await askIn(P, sideRequest('push.removeDevices', newSideHandle(), fields))
+    return { removed: answer.removed }
+}

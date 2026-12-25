@@ -154,7 +154,13 @@ pub type AppPushFuture = Pin<Box<dyn Future<Output = Result<AppPushCounts, AppPu
 pub trait AppPush: Send + Sync {
     /// Sends one message.
     fn send(&self, request: AppPushRequest) -> AppPushFuture;
+
+    /// Removes the devices that `target` names.
+    fn remove(&self, target: AppPushTarget) -> AppPushRemoveFuture;
 }
+
+/// The work of one remove: how many devices went.
+pub type AppPushRemoveFuture = Pin<Box<dyn Future<Output = Result<u64, AppPushRefusal>> + Send + 'static>>;
 
 /// A request that passed the checks that need no service: the work that answers it.
 pub(crate) type Work = Pin<Box<dyn Future<Output = String> + Send>>;
@@ -297,6 +303,26 @@ pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result
         let _held = permit;
         match push.send(request).await {
             Ok(counts) => counts_answer(&counts),
+            Err(refusal) => error_message(refusal.code, &refusal.message),
+        }
+    }))
+}
+
+/// Checks the request `text` of `push.removeDevices` and gives the work that answers it, or the answer of a refusal. It
+/// takes one of the in-flight permits of the call, as `push.send`.
+pub(crate) fn prepare_remove(text: &str, context: &SideContext, taken: Taken) -> Result<Work, String> {
+    let Some(push) = context.push.clone() else { return Err(unavailable_here("push needs a server".to_string())) };
+    let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+        return Err(invalid("a remove request is a JSON object"));
+    };
+    let target = target(&json)?;
+    let permit = taken.ok_or_else(|| {
+        error_message("limit_exceeded", "a call has too many sends, mails or fetches in flight: wait for one to end before the next remove")
+    })?;
+    Ok(Box::pin(async move {
+        let _held = permit;
+        match push.remove(target).await {
+            Ok(removed) => json!({ "removed": removed }).to_string(),
             Err(refusal) => error_message(refusal.code, &refusal.message),
         }
     }))

@@ -215,6 +215,8 @@ impl Auth {
                 ] {
                     report.tokens_deleted += tx.execute(sql, [now])?;
                 }
+                // The devices of an expired API token go now: its row stays for some days more.
+                tx.execute("DELETE FROM _push_devices WHERE session IN (SELECT id FROM _api_tokens WHERE expires_at <= ?1)", [now])?;
                 // A row of a disable waits for the change worker, which closes its sockets and writes the revoke time
                 // (review 29): the trim keeps it until then, and the normal retention counts from that time.
                 report.api_tokens_deleted = tx.execute(

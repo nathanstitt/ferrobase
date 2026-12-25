@@ -140,10 +140,12 @@ CREATE TABLE IF NOT EXISTS "_secrets" (
 CREATE TABLE IF NOT EXISTS "_push_devices" (
     "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT NOT NULL, "platform" TEXT NOT NULL CHECK ("platform" IN ('ios', 'android')),
     "token" TEXT NOT NULL, "bundle" TEXT NOT NULL, "environment" TEXT NOT NULL CHECK ("environment" IN ('production', 'sandbox')),
-    "created_at" INTEGER NOT NULL, "last_seen_at" INTEGER NOT NULL, "disabled_at" INTEGER, "disabled_reason" TEXT
+    "created_at" INTEGER NOT NULL, "last_seen_at" INTEGER NOT NULL, "disabled_at" INTEGER, "disabled_reason" TEXT,
+    "session" TEXT NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_push_devices_platform_token" ON "_push_devices" ("platform", "token");
 CREATE INDEX IF NOT EXISTS "_push_devices_user" ON "_push_devices" ("user");
+CREATE INDEX IF NOT EXISTS "_push_devices_session" ON "_push_devices" ("session");
 CREATE TABLE IF NOT EXISTS "_tls_certs" (
     "name" TEXT PRIMARY KEY NOT NULL, "directory" TEXT NOT NULL, "chain" TEXT NOT NULL, "key" BLOB NOT NULL,
     "not_after" INTEGER NOT NULL, "updated_at" INTEGER NOT NULL

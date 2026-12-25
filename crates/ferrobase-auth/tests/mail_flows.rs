@@ -265,7 +265,7 @@ async fn reset_deletes_the_push_devices() {
             bundle: "org.example.app".into(),
             environment: "production".into(),
         };
-        auth.auth().push_device_register(&person.id, device, None).expect("a device");
+        auth.register_device(&person.id, device, None).expect("a device");
     }
     let devices = |id: &str| auth.auth().push_devices(id).expect("the devices").len();
     assert_eq!((devices(&user.id), devices(&other.id)), (1, 1));

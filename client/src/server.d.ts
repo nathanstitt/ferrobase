@@ -1433,6 +1433,11 @@ declare module 'ferrobase:server' {
     export const push: {
         /** Sends one message to the devices of `users` or to the `devices` (exactly one of the two). */
         send(options: PushSendOptions): Promise<PushSent>
+        /**
+         * Removes every device of `users` (1 to 100 ids), or the `devices` (1 to 500 ids): exactly one of the two.
+         * `removed` is the number of devices that went. It is refused where `send` is.
+         */
+        removeDevices(options: { users: string[] } | { devices: string[] }): Promise<{ readonly removed: number }>
     }
 
     /** One part of a document that the output of a conversion does not keep. */

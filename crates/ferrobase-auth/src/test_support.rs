@@ -904,6 +904,45 @@ impl TestAuth {
         reply.json()["token"].as_str().unwrap_or_else(|| panic!("no token: {reply:?}")).to_string()
     }
 
+    /// The id of a new live session of `user`, written straight into `_sessions` with no sign-in and no token, for a
+    /// test that needs a session that a row is bound to.
+    ///
+    /// # Panics
+    ///
+    /// When the session cannot be written.
+    pub fn live_session(&self, user: &str) -> String {
+        let now = self.clock.now_ms();
+        let session = data_encoding::BASE64URL_NOPAD.encode(&crate::random::bytes::<16>().expect("random bytes"));
+        let (id, user) = (session.clone(), user.to_string());
+        self.database
+            .system_write(Vec::new(), move |tx| {
+                let seq = crate::sessions::next_session_seq(tx)?;
+                tx.execute(
+                    "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, expires_at, \
+                     user_agent, ip, tokens_until, seq) \
+                     VALUES (?1, ?2, 'user', 'password', ?3, ?3, ?3, ?4, '', '', ?3, ?5)",
+                    rusqlite::params![id, user, now, now.saturating_add(24 * 60 * 60 * 1000), seq],
+                )?;
+                Ok(())
+            })
+            .expect("the session is written");
+        session
+    }
+
+    /// [`Auth::push_device_register`] with a new [`TestAuth::live_session`] of `user`.
+    ///
+    /// # Errors
+    ///
+    /// As the register.
+    pub fn register_device(
+        &self,
+        user: &str,
+        device: crate::push_devices::NewPushDevice,
+        apns_topic: Option<&str>,
+    ) -> crate::AuthResult<crate::push_devices::PushDeviceView> {
+        self.auth.push_device_register(user, &self.live_session(user), device, apns_topic)
+    }
+
     /// An impersonation session of `actor` on `target` (spec 21), written straight into `_sessions`, with its access
     /// token and no refresh token. Task 31 makes the route that starts one.
     ///

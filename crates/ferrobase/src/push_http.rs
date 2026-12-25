@@ -82,6 +82,16 @@ pub fn router(routes: Arc<PushRoutes>) -> Router {
 struct Admitted {
     identity: RouteIdentity,
     auth: Arc<Auth>,
+    /// The bearer of the request: [`session_of`] reads the id of an API token from it.
+    token: String,
+}
+
+/// The id that a device of this caller is bound to: the session, or the API token.
+async fn session_of(identity: &RouteIdentity, auth: &Arc<Auth>, token: &str) -> Result<String, AuthError> {
+    if let Some(session) = &identity.session {
+        return Ok(session.clone());
+    }
+    Ok(auth.bearer(Some(token)).await?.session)
 }
 
 /// The checks of each route, in the order of the module comment. `needed` is the scopes that an API token needs (fix H
@@ -115,7 +125,7 @@ async fn admit(
         return Err(Box::new(refuse(403, "not_allowed", "a package session cannot use push devices")));
     }
     let Some(auth) = (routes.auth)() else { return Err(Box::new(busy())) };
-    Ok(Admitted { identity, auth })
+    Ok(Admitted { identity, auth, token })
 }
 
 /// The answer for an error of auth: its status and code (a message that holds no value of the request).
@@ -184,10 +194,14 @@ async fn register_answer(routes: &PushRoutes, parts: &axum::http::request::Parts
     let Ok(device) = serde_json::from_slice::<NewPushDevice>(&bytes) else {
         return refuse(400, "invalid_request", "the body must be {platform, token, bundle, environment}");
     };
-    let Admitted { identity, auth } = admitted;
+    let Admitted { identity, auth, token } = admitted;
     let user = identity.user.id.to_string();
+    let session = match session_of(&identity, &auth, &token).await {
+        Ok(session) => session,
+        Err(error) => return auth_error(routes, &error),
+    };
     let topic = routes.apns_topic.clone();
-    let made = ferrobase_log::spawn_blocking(move || auth.push_device_register(&user, device, topic.as_deref())).await;
+    let made = ferrobase_log::spawn_blocking(move || auth.push_device_register(&user, &session, device, topic.as_deref())).await;
     match made {
         Ok(Ok(view)) => json_answer(&json!({ "device": view })),
         Ok(Err(error)) => auth_error(routes, &error),
@@ -206,7 +220,7 @@ async fn list_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, pe
         Ok(admitted) => admitted,
         Err(refusal) => return *refusal,
     };
-    let Admitted { identity, auth } = admitted;
+    let Admitted { identity, auth, .. } = admitted;
     let user = identity.user.id.to_string();
     match ferrobase_log::spawn_blocking(move || auth.push_devices(&user)).await {
         Ok(Ok(devices)) => json_answer(&json!({ "devices": devices })),
@@ -239,7 +253,7 @@ async fn remove_answer(routes: &PushRoutes, parts: &axum::http::request::Parts, 
     if !is_ulid(id) {
         return no_such_device();
     }
-    let Admitted { identity, auth } = admitted;
+    let Admitted { identity, auth, .. } = admitted;
     let (user, id) = (identity.user.id.to_string(), id.to_string());
     match ferrobase_log::spawn_blocking(move || auth.push_device_remove(Some(&user), &id)).await {
         Ok(Ok(true)) => {

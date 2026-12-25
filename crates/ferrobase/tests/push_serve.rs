@@ -116,7 +116,9 @@ async fn a_route_of_the_app_sends_a_push_to_the_capture_file() {
     let id = made["device"]["id"].as_str().unwrap().to_owned();
 
     let (status, sent) = answer(client.post(url("/api/notes/push")).bearer_auth(&token)).await;
-    assert_eq!((status, &sent), (200, &json!({ "sent": 1, "failed": 0, "disabled": 0 })), "{sent}");
+    assert_eq!((status, &sent["sent"], &sent["failed"], &sent["disabled"]), (200, &json!(1), &json!(0), &json!(0)), "{sent}");
+    assert_eq!(sent["devices"].as_array().map(Vec::len), Some(1), "{sent}");
+    assert_eq!((&sent["devices"][0]["id"], &sent["devices"][0]["result"]), (&json!(id), &json!("sent")), "{sent}");
 
     let log = stopped_stderr(server, stderr);
     let file = std::fs::read_to_string(data.path().join("captured-push.jsonl")).unwrap();
