@@ -7915,7 +7915,24 @@ impl Database {
         pieces: &[crate::user_read::Piece],
         values: &[SqlValue],
     ) -> Result<Vec<SqlRow>, DbError> {
-        self.user_read_once(user, scope, (pieces, values), false)
+        self.user_read_once(user, scope, (pieces, values), (false, crate::raw_sql::MAX_SQL_RESULT_BYTES))
+    }
+
+    /// As [`Database::read_once_for_tests`], for a call whose memory holds an answer of at most `cap` bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::read_once_for_tests`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_capped_for_tests(
+        &self,
+        user: &User,
+        scope: &SqlScope,
+        pieces: &[crate::user_read::Piece],
+        values: &[SqlValue],
+        cap: usize,
+    ) -> Result<Vec<SqlRow>, DbError> {
+        self.user_read_once(user, scope, (pieces, values), (false, cap))
     }
 
     /// As [`Database::read_once_for_tests`], with `user_read::explain` in place of the run: the rows of `EXPLAIN QUERY
@@ -7932,7 +7949,7 @@ impl Database {
         pieces: &[crate::user_read::Piece],
         values: &[SqlValue],
     ) -> Result<Vec<SqlRow>, DbError> {
-        self.user_read_once(user, scope, (pieces, values), true)
+        self.user_read_once(user, scope, (pieces, values), (true, crate::raw_sql::MAX_SQL_RESULT_BYTES))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -7941,13 +7958,12 @@ impl Database {
         user: &User,
         scope: &SqlScope,
         (pieces, values): (&[crate::user_read::Piece], &[SqlValue]),
-        plan: bool,
+        (plan, cap): (bool, usize),
     ) -> Result<Vec<SqlRow>, DbError> {
         let schema = self.schema();
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
         self.with_watched_reader(|conn, stopped| {
             let watch = crate::user_read::Watch { stopped: stopped.clone(), cancelled: Arc::default() };
-            let cap = crate::raw_sql::MAX_SQL_RESULT_BYTES;
             let _limits = match crate::user_read::ReadLimits::install(conn, cap) {
                 Ok(limits) => limits,
                 Err(error) => return Ok(Err(error)),

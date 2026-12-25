@@ -412,13 +412,17 @@ fn read_layer(seen: &Arc<Mutex<ReadSeen>>, allowed: &Allowed) -> authorizer::Lay
     })
 }
 
-/// The limits of SQLite for the life of a read (ruling 5: the reader is the read's alone). `cap`: the most bytes of the
-/// answer of `all` (ruling 17), also the most bytes of one value. The other limits stay at their defaults, as for raw
-/// SQL (`raw_sql::raw_limits`).
+/// The limits of SQLite for the life of a read (ruling 5: the reader is the read's alone). The other limits stay at
+/// their defaults, as for raw SQL (`raw_sql::raw_limits`).
+///
+/// `cap`, the most bytes of the answer of `all` (ruling 17), is counted on the rows of the answer and is not SQLite's
+/// length limit: a limit below a stored value would raise when a comparison loads it, also on a row that the read rule
+/// hides. So the length limit is never below the store limit of one value, and that bounds each value that a statement
+/// builds (`zeroblob`, `printf`, `replace`).
 fn read_limits(cap: usize) -> [(SqlLimit, i32); 4] {
     let bytes = |count: usize| i32::try_from(count).unwrap_or(i32::MAX);
     [
-        (SqlLimit::SQLITE_LIMIT_LENGTH, bytes(cap)),
+        (SqlLimit::SQLITE_LIMIT_LENGTH, bytes(cap.max(crate::connection::MAX_STORED_VALUE_BYTES))),
         (SqlLimit::SQLITE_LIMIT_SQL_LENGTH, bytes(MAX_READ_STATEMENT_BYTES)),
         (SqlLimit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, MAX_LIKE_PATTERN_BYTES),
         (SqlLimit::SQLITE_LIMIT_VARIABLE_NUMBER, bytes(MAX_READ_VALUES)),

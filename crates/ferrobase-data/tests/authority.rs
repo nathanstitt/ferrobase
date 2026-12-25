@@ -750,6 +750,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::fragments_for_tests", Bound::User),
     ("database::Database::fragment_rows_for_tests", Bound::User),
     ("database::Database::read_once_for_tests", Bound::User),
+    ("database::Database::read_capped_for_tests", Bound::User),
     ("database::Database::explain_once_for_tests", Bound::User),
     (
         "database::Database::prepare_statement_for_tests",
@@ -765,6 +766,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("connection::open_with_flags", Bound::Unruled("opens a raw connection (read only for the shape checks); not for serving clients")),
     ("connection::open_in_memory", Bound::Unruled("opens a scratch connection that holds no row of the app")),
+    ("connection::limit_stored_values", Bound::Unruled("sets the store limit of one value on a connection; reads no row")),
     (
         "connection::open_unchanged",
         Bound::Unruled(

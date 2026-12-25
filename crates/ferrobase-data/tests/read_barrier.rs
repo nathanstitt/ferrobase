@@ -279,6 +279,93 @@ fn a_raising_outer_term_never_tells_a_hidden_row() {
     assert!(silent.is_empty(), "these attacks raise nothing on a visible row, so they test nothing: {silent:#?}");
 }
 
+/// The memory of a small call, in the two tests below.
+const SMALL_CAP: usize = 64 * 1024;
+
+fn read_small(db: &Database, pieces: &[Piece], values: &[SqlValue]) -> Answer {
+    let books = PackageName::parse("books").unwrap();
+    let scope = SqlScope { package: books.clone(), access: Arc::new(PackageAccess::single(books)) };
+    db.read_capped_for_tests(&reader(), &scope, pieces, values, SMALL_CAP)
+        .map(|rows| rows.iter().map(|row| serde_json::to_string(row).unwrap()).collect())
+        .map_err(|error| error.message)
+}
+
+/// A value above the memory of the call raises no error: not on a row that a comparison loads, in the filter of the
+/// statement or behind the seek of the fragment, where it would tell that a hidden row exists. The row has a `date`
+/// inside the range of the seek, so each index loads the value.
+#[test]
+fn a_hidden_long_value_never_changes_an_answer() {
+    let values = &values()[..3];
+    let range = "t.account = §0§ AND t.date >= §1§ AND t.date <= §2§";
+    let seek: Expr =
+        serde_json::from_str(r#"{"_and":[{"account":{"_eq":"a1"}},{"date":{"_gte":"2025-03-01"}},{"date":{"_lte":"2025-03-31"}}]}"#)
+            .unwrap();
+    let mut statements = Vec::new();
+    for term in ["t.date = 'x'", "t.date <> 'x'", "t.date > '2025-03-02'"] {
+        let outside = format!("SELECT count(*) AS n FROM §R§ AS t WHERE {range} AND {term}");
+        let inside = format!("SELECT count(*) AS n FROM §R§ AS t WHERE {term}");
+        statements.push((format!("{term}, filter outside"), pieces(&outside, &Piece::Table(name("lines")))));
+        statements.push((format!("{term}, seek inside"), pieces(&inside, &Piece::TableWhere(name("lines"), seek.clone()))));
+    }
+    let long_row = |dir: &Path, rule, indexes, company: &str, length: usize| {
+        let db = open(dir, rule, indexes, Row::Absent);
+        let mut row = line("x", company, "b2", 5, AMOUNT);
+        for (column, value) in &mut row.cells {
+            if *column == "date" {
+                *value = Value::Text(format!("2025-03-05{}", "x".repeat(length - 10)));
+            }
+        }
+        if company == "c1" {
+            row.cells.iter_mut().filter(|(column, _)| *column == "branch").for_each(|(_, value)| *value = text("b1"));
+        }
+        insert_all(&db, vec![row]);
+        db
+    };
+    let mut leaks = Vec::new();
+    for rule in RULES {
+        for (set, indexes) in INDEXES.into_iter().enumerate() {
+            for length in [SMALL_CAP + 1, ferrobase_data::MAX_STORED_VALUE_BYTES - 1024] {
+                let dirs = [(); 3].map(|()| ferrobase_testlog::private_tempdir());
+                let absent = open(dirs[0].path(), rule, indexes, Row::Absent);
+                let hidden = long_row(dirs[1].path(), rule, indexes, "c2", length);
+                let visible = long_row(dirs[2].path(), rule, indexes, "c1", length);
+                let mut counted = false;
+                for (attack, pieces) in &statements {
+                    let expected = read_small(&absent, pieces, values);
+                    assert!(expected.is_ok(), "{rule:?}, {set}, {attack} with no such row: {expected:?}");
+                    if read_small(&hidden, pieces, values) != expected {
+                        leaks.push(format!("{rule:?}, indexes {set}, {length} bytes: {attack}"));
+                    }
+                    counted |= read_small(&visible, pieces, values) != expected;
+                }
+                assert!(counted, "{rule:?}, {set}: the long row is in no answer, so the statements test nothing");
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "a hidden row changed {} answers: {leaks:#?}", leaks.len());
+}
+
+/// The functions that make a value build none above the store limit, also in a call with little memory.
+#[test]
+fn a_read_builds_no_value_above_the_store_limit() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path(), Rule::OneField, INDEXES[0], Row::Absent);
+    let limit = ferrobase_data::MAX_STORED_VALUE_BYTES;
+    let none = Piece::Table(name("lines"));
+    let length = |term: &str| read_small(&db, &pieces(&format!("SELECT length({term}) AS n"), &none), &[]);
+    let built = |bytes: usize| Ok([format!(r#"{{"n":{bytes}}}"#)].into());
+    let half = limit / 2;
+    assert_eq!(length(&format!("zeroblob({limit})")), built(limit));
+    assert_eq!(length(&format!("replace(printf('%.*c', {half}, 'x'), 'x', 'xx')")), built(limit));
+    for over in [format!("zeroblob({})", limit + 1), format!("replace(printf('%.*c', {}, 'x'), 'x', 'xx')", half + 1)] {
+        let answer = length(&over);
+        assert_eq!(answer, Err(format!("a value of the statement is larger than {limit} bytes")), "{over}");
+    }
+    // `printf` keeps one byte of the limit for itself, and gives NULL for a value that does not fit.
+    assert_eq!(length(&format!("printf('%.*c', {}, 'x')", limit - 1)), built(limit - 1));
+    assert_eq!(length(&format!("printf('%.*c', {limit}, 'x')")), Ok([r#"{"n":null}"#.to_string()].into()));
+}
+
 /// The bundled SQLite pushes no outer term into a subquery with a `LIMIT` and does not flatten it: the whole barrier
 /// rests on that. When this test fails after a new SQLite, the barrier of `read_fragment` holds no more.
 #[test]
