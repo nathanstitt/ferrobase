@@ -379,6 +379,24 @@ impl ServerLog {
         }
     }
 
+    /// Each line from now on, up to and with the first one whose `fields.event` is `event`: for work that the server does
+    /// after it answered, which a stop can end. A line that never comes fails at the hang guard.
+    pub fn until(&self, event: &str) -> Vec<Value> {
+        let mut all = Vec::new();
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) => {
+                    let found = line["fields"]["event"] == event;
+                    all.push(line);
+                    if found {
+                        return all;
+                    }
+                }
+                Err(error) => panic!("no line of {event:?} in the log: {error}\n{all:?}"),
+            }
+        }
+    }
+
     /// Stops `app` in order and gives each line of its log. A log that does not end fails at the hang guard.
     pub fn stop(self, app: DavApp) -> Vec<Value> {
         drop(app);
