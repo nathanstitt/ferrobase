@@ -992,7 +992,24 @@ pub enum LogFormat {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_IDLE_RUNTIMES, ServerCodeFlags};
+    use super::{DEFAULT_IDLE_RUNTIMES, MAX_AFTER_HOOK_CONCURRENCY, MAX_IDLE_RUNTIMES, ServerCodeFlags};
+
+    /// The value of `const <name> = <n>` in `client/src/testing.ts` (`_` separators allowed).
+    fn client_bound(text: &str, name: &str) -> usize {
+        let prefix = format!("const {name} = ");
+        let line = text.lines().find_map(|line| line.trim().strip_prefix(&prefix)).unwrap_or_else(|| panic!("no {prefix} in testing.ts"));
+        line.trim().replace('_', "").parse().unwrap_or_else(|_| panic!("{name} of testing.ts is not a number: {line}"))
+    }
+
+    /// The bounds that `startServer` of `client/src/testing.ts` checks are copies of the bounds of the binary: the two do
+    /// not drift apart (g105 Task 9).
+    #[test]
+    fn the_bounds_of_start_server_are_those_of_the_binary() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../client/src/testing.ts");
+        let text = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("cannot read {path}: {error}"));
+        assert_eq!(client_bound(&text, "MAX_IDLE_RUNTIMES"), MAX_IDLE_RUNTIMES, "MAX_IDLE_RUNTIMES");
+        assert_eq!(client_bound(&text, "MAX_AFTER_HOOK_CONCURRENCY"), MAX_AFTER_HOOK_CONCURRENCY, "MAX_AFTER_HOOK_CONCURRENCY");
+    }
 
     fn flags(idle: Option<usize>) -> ServerCodeFlags {
         ServerCodeFlags { shared_idle_runtimes: idle, ..ServerCodeFlags::default() }
