@@ -361,8 +361,8 @@ describe('ready (protocol 6)', () => {
 describe('frames of protocol 6: search', () => {
     const snapshot = { t: 'snapshot', sub: 's7', rows: [{ id: testId('n1'), title: 'The quick fox', _version: 3 }], seq: 91 }
 
-    it('speaks protocol 8', () => {
-        expect(PROTOCOL_VERSION).toBe(8)
+    it('speaks protocol 9', () => {
+        expect(PROTOCOL_VERSION).toBe(9)
     })
 
     it('has a sub with search (the JSON of 1d spec section 8.1) and the code invalid_search', () => {
@@ -574,11 +574,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 8', async () => {
+    it('hello sends protocol 9', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 8 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 9 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {

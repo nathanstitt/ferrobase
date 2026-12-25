@@ -57,6 +57,7 @@ import {
 import type { QueueScope, QueueStorage, StoredMutation } from './queue-storage.ts'
 import type { UnknownRpc } from './rpc.ts'
 import { type ChannelHandle, type ChannelHandlers, createChannels } from './channel.ts'
+import { createWatches, type WatchHandlers } from './watch.ts'
 import type { Auth } from './auth/index.ts'
 import { type AuthLink, authLinkOf, type TokenReason } from './auth/link.ts'
 
@@ -263,6 +264,13 @@ export interface Connection<R extends UnknownRpc = UnknownRpc> {
      * connection that is closed for good, `onClose` gets the error after the call returns, and nothing is sent.
      */
     channel(name: string, key: string | null, handlers: ChannelHandlers): ChannelHandle
+    /**
+     * Watches `collections` (`<package>/<name>`, at most 64) for commits (protocol 9): a change signal with no row data.
+     * The result ends the watch, and no handler runs after it. After each reconnect the `watch` goes again with a new id,
+     * and `onChange` gets every accepted name once. A refusal of the whole watch calls `onError` once and ends it. On a
+     * connection that is closed for good, `onError` gets the error after the call returns, and nothing is sent.
+     */
+    watch(collections: readonly string[], handlers: WatchHandlers): () => void
     /**
      * Subscribes to the rows of a collection that `query` selects; the result ends the subscription. On a connection
      * that is closed for good (`close()`, or a refusal of the server) it fails at once: `onError` gets the error
@@ -856,6 +864,18 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         sendNow: (text) => socket?.send(text),
         tooLarge: (text) => tooLarge(text),
         frameTooLarge: (what) => frameTooLarge(what),
+        callHandler: (run) => {
+            callHandler(run)
+        },
+        afterRateRetry: (then) => afterRateRetry(then),
+    })
+    // The change signal watches of the app (protocol 9). A `watch` takes a token of the send queue; an `unwatch` takes
+    // none. As the channels, they need no load of the queue's store.
+    const watches = createWatches({
+        ready: () => isReady && socket !== null,
+        newId,
+        sendPaced: (prepare) => sendPaced({ prepare }),
+        sendNow: (text) => socket?.send(text),
         callHandler: (run) => {
             callHandler(run)
         },
@@ -2351,6 +2371,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         rejectTokenRequests()
         rejectCalls()
         channels.socketClosed()
+        watches.socketClosed()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
             return
@@ -2666,6 +2687,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 }
                 // A reconnect replays no message (2d spec 9.3): each channel handle subscribes again, with a new id.
                 channels.socketReady()
+                watches.socketReady()
                 for (const listener of [...readyListeners]) {
                     callHandler(() => listener(resumed))
                 }
@@ -2881,6 +2903,12 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             case 'chclosed':
                 channels.chclosed(message.id, new FerrobaseError(message.code, message.message))
                 break
+            case 'watching':
+                watches.watching(message.id, message.refused)
+                break
+            case 'changed':
+                watches.changed(message.id, message.collections)
+                break
             case 'token': {
                 const request = tokenRequests.get(message.id)
                 tokenRequests.delete(message.id)
@@ -2946,6 +2974,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         keys.fail(error)
         channels.endAll(error)
+        watches.endAll(error)
         const failedAggs = [...aggs.values()]
         aggs.clear()
         aggByWireId.clear()
@@ -3013,6 +3042,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         // A refusal of a `chsub` or a `chpub`, with the id of the channel subscription.
         if (message.id !== undefined && channels.error(message.id, error)) {
+            return
+        }
+        if (message.id !== undefined && watches.error(message.id, error)) {
             return
         }
         const agg = message.id === undefined ? undefined : aggByWireId.get(message.id)
@@ -3229,6 +3261,13 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 return channels.failed(handlers, failure, later)
             }
             return channels.open(name, key, handlers)
+        }),
+        watch: entered((collections: readonly string[], handlers: WatchHandlers): (() => void) => {
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
+            if (failure !== null) {
+                return watches.failed(handlers, failure, later)
+            }
+            return watches.open(collections, handlers)
         }),
         get user() {
             return readyUser
@@ -3498,6 +3537,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         keys.fail(ended)
         channels.endAll(new FerrobaseError('closed', 'The connection was closed'))
+        watches.endAll(new FerrobaseError('closed', 'The connection was closed'))
         for (const listener of [...closeListeners]) {
             callHandler(listener)
         }

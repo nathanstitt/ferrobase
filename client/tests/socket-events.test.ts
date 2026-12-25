@@ -6,7 +6,7 @@ import { fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import { note, testId, waitFor } from './helpers.ts'
 
 // The hello of a script in Node: no define, no meta tag, no page.
-const GENERATION_NULL = { t: 'hello', protocol: 8, schemaVersion: null, build: null, platform: null }
+const GENERATION_NULL = { t: 'hello', protocol: 9, schemaVersion: null, build: null, platform: null }
 
 describe('connection events on a fake socket', () => {
     const connections: Connection[] = []
@@ -181,7 +181,7 @@ describe('connection events on a fake socket', () => {
         expect(reports).toHaveLength(1)
     })
 
-    it('hello carries protocol 8 and no resume on the first socket, and the session of the last ready after a reconnect', () => {
+    it('hello carries protocol 9 and no resume on the first socket, and the session of the last ready after a reconnect', () => {
         vi.useFakeTimers()
         const { sockets } = openFake()
         const old = first(sockets)

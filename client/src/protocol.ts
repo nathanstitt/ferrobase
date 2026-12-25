@@ -26,8 +26,9 @@ import type { Condition } from './wire.ts'
  * Version 8: `call` and `callResult` (2d-1); `ready.limits` has `callLimitMs` and `maxCallsInFlight`, and the error of a
  * `callResult` can have `seq`. Channels (2d-2): `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`;
  * `ready.limits` has `maxChannels` and `maxChannelBytes`.
+ * Version 9: change signals: `watch`, `unwatch`, `watching` and `changed`.
  */
-export const PROTOCOL_VERSION = 8
+export const PROTOCOL_VERSION = 9
 
 /** The platform that a client names in `hello`. The server checks a `web` build against the web build id, and a native one against its update store. */
 export type ClientPlatform = 'web' | 'ios' | 'android'
@@ -206,6 +207,10 @@ export type ClientMessage =
     | { t: 'chunsub'; id: string }
     /** Publishes `data` (any JSON value, also null) to the channel of the live subscription `id`. */
     | { t: 'chpub'; id: string; data: unknown }
+    /** Watches 1 to 64 collections for commits (protocol 9). The id shares the space of `sub`. */
+    | { t: 'watch'; id: string; collections: string[] }
+    /** Ends a watch. It has no answer and takes no token of the rate. */
+    | { t: 'unwatch'; id: string }
 
 /** The user of a connection, from `ready` (1c spec section 9.2). */
 export interface ReadyUser {
@@ -223,6 +228,13 @@ export interface ReadyAuth {
     scopes: string[] | null
     package: string | null
     reason: string | null
+}
+
+/** A name of a watch that the server does not watch, and why (`unknown_collection`, `not_allowed`). */
+export interface RefusedWatch {
+    collection: string
+    code: string
+    message: string
 }
 
 export interface ErrorBody {
@@ -331,6 +343,10 @@ export type ServerMessage =
     | { t: 'chgap'; id: string; dropped: number }
     /** The server ended the channel subscription `id`. `code`: such as `not_allowed` or `not_found`. */
     | { t: 'chclosed'; id: string; code: string; message: string }
+    /** The watch `id` is live for each name that `refused` does not have (protocol 9). */
+    | { t: 'watching'; id: string; refused: RefusedWatch[] }
+    /** A commit changed these collections of the watch `id`. */
+    | { t: 'changed'; id: string; collections: string[] }
     /**
      * `id`: the id of the message that failed. For a `keys` it is the subscription's id, and `n` is the `n` of
      * that `keys`; an error with a key subscription's id and no `n` is about the `sub` (it ended).
@@ -614,6 +630,13 @@ function isStrings(value: unknown): value is string[] {
     return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string')
 }
 
+function isRefused(value: unknown): value is RefusedWatch[] {
+    return (
+        Array.isArray(value) &&
+        value.every((item: unknown) => isObj(item) && typeof item.collection === 'string' && typeof item.code === 'string' && typeof item.message === 'string')
+    )
+}
+
 function isScalars(value: unknown): value is Scalar[] {
     return Array.isArray(value) && value.every(isScalarValue)
 }
@@ -753,6 +776,10 @@ export function parseServerMessage(text: string): ServerMessage | null {
             return typeof json.id === 'string' && typeof json.code === 'string' && typeof json.message === 'string'
                 ? { t: 'chclosed', id: json.id, code: json.code, message: json.message }
                 : null
+        case 'watching':
+            return typeof json.id === 'string' && isRefused(json.refused) ? { t: 'watching', id: json.id, refused: json.refused } : null
+        case 'changed':
+            return typeof json.id === 'string' && isStrings(json.collections) ? { t: 'changed', id: json.id, collections: json.collections } : null
         case 'error':
             if (typeof json.code !== 'string' || typeof json.message !== 'string') {
                 return null

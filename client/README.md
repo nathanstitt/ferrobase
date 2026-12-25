@@ -131,6 +131,27 @@ cursors.close()
 - **`onPublishError`.** The server refuses a publish with an `error` frame that has the id of the subscription and no tie to one `publish` call. These codes go to `onPublishError`, and the subscription stays live: `rate_limited` (the publish rate of the subscription, or the message rate of the connection), `message_too_large` (a channel with a smaller `maxBytes`), `not_allowed` (the `publish` rule refused) and `insufficient_scope` (an API token with no `write` scope). Any other code with that id ends the subscription (`onClose`).
 - **`close()`** sends `chunsub` and ends the handle. No handler runs after it, and a publish that still waits in the send queue rejects with `not_subscribed`.
 
+## Change signals: `watch()`
+
+`connection.watch(collections, handlers)` tells the app that a commit changed one of the collections. A signal has no row data. Use it to run a query again, such as a report. It returns a function that ends the watch. The main README has the server side ("Change signals").
+
+```ts
+const stop = connection.watch(['reports/reports', 'crm/contacts'], {
+    onChange: (collections) => runReport(),
+    onRefused: (refused) => {},
+    onError: (error) => {},
+})
+stop()
+```
+
+- **The names.** A name is `<package>/<collection>`. A watch has 1 to 64 names, and takes one place of the 100 subscriptions of a connection.
+- **`onChange`** gets the watched names that had a commit in the last window of the server (250 ms). It also runs for a write to a row that the user cannot read. After a reconnect it gets every accepted name one time, because the server does not replay signals.
+- **`onRefused`** gets the names that the server does not watch: `unknown_collection`, or `not_allowed` (the collection has no read rule). The other names stay watched. It runs again after each reconnect.
+- **`onError`** runs one time, and then the watch is ended: `too_many_subscriptions`, `insufficient_scope` (an API token with no `read` scope) or `invalid_message` (0 or more than 64 names). A `close()` of the connection gives `closed`. A `watch()` on a connection that is closed gives `offline`.
+- **The end.** The returned function sends `unwatch`, which takes no token of the rate. No handler runs after it.
+
+This client speaks protocol 9. A server of protocol 8 refuses it, and a server of protocol 9 refuses a client of protocol 8.
+
 ## A stale client: `onStale`
 
 The server changes when an operator installs, upgrades, downgrades or uninstalls a package, and at a `SIGHUP` that changes the app. The client sends `schemaVersion`, `build` and `platform` in `hello`. When they are not the current ones, the server closes the socket with 4005. The client then:
