@@ -238,17 +238,17 @@ fn full_authority_groups_and_measures_a_field_with_a_read_rule() {
         ],
     );
     let sums = query(&["h"], vec![measure(AggregateFn::Sum, Some("open"), "s"), count()]);
-    let grouped = db.aggregate_records(&Authority::Full, &things(), None, &sums).unwrap();
+    let grouped = db.aggregate_records(&Authority::Full, &things(), None, &sums).map(|snapshot| snapshot.groups);
     assert_eq!(
-        grouped.groups,
-        vec![
+        grouped,
+        Ok(vec![
             group(vec![Scalar::Int(1)], vec![("s", Scalar::Int(5)), ("count", Scalar::Int(2))]),
             group(vec![Scalar::Int(2)], vec![("s", Scalar::Int(7)), ("count", Scalar::Int(1))]),
-        ]
+        ])
     );
     let highest = query(&[], vec![measure(AggregateFn::Max, Some("h"), "m")]);
-    let measured = db.aggregate_records(&Authority::Full, &things(), None, &highest).unwrap();
-    assert_eq!(measured.groups, vec![group(vec![], vec![("m", Scalar::Int(2))])]);
+    let measured = db.aggregate_records(&Authority::Full, &things(), None, &highest).map(|snapshot| snapshot.groups);
+    assert_eq!(measured, Ok(vec![group(vec![], vec![("m", Scalar::Int(2))])]));
     // The same request with the authority of a user is refused, as for an `agg` frame.
     let refused = db.aggregate_records(&Authority::User(alice()), &things(), None, &sums).unwrap_err();
     assert_eq!(refused, QueryError::InvalidAggregate(AggregateError::HiddenField { field: "h".into() }));

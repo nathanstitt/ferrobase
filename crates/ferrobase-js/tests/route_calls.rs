@@ -52,6 +52,14 @@ const SCHEMA: &str = r#"{
                 "update": { "owner": { "_eq": { "_user": "id" } } }
             }
         },
+        "ledger": {
+            "fields": {
+                "title": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
         "vault": {
             "fields": { "title": { "type": "text", "required": false } },
             "indexes": [],
@@ -294,6 +302,23 @@ fn ctx_db_reads_as_the_caller_and_admin_db_reads_all() {
     server.insert("notes/notes", "n1", "bob's note", Some(&bob_id()));
     let body = json_of(&server, server.route("GET", &format!("/read/{}", test_id("n1")), Some(alice())), 200);
     assert_eq!(body, json!({ "caller": null, "admin": "bob's note", "own": 0 }));
+}
+
+/// Lane g123, R11: `ctx.db` of a route aggregates as the caller, so a field with a field read rule is refused, also for the
+/// owner of each row; `ctx.admin.db` has full authority and groups by it.
+#[test]
+fn ctx_db_cannot_aggregate_a_field_with_a_read_rule_and_admin_db_can() {
+    let server = server(
+        "routes.get('/agg', async (request, ctx) => {
+    const query = { groupBy: ['title'], measures: [{ fn: 'count', as: 'n' }] }
+    let caller = 'none'
+    try { await ctx.db.aggregate('notes/ledger', query) } catch (error) { caller = error.code }
+    return Response.json({ caller, admin: await ctx.admin.db.aggregate('notes/ledger', query) })
+})",
+    );
+    server.insert("notes/ledger", "l1", "mine", Some(&alice_id()));
+    let body = json_of(&server, server.route("GET", "/agg", Some(alice())), 200);
+    assert_eq!(body, json!({ "caller": "invalid_aggregate", "admin": [{ "group": ["mine"], "values": { "n": 1 } }] }));
 }
 
 /// Plan 4d, Task 5: raw SQL of a route (full authority) cannot read the record of seeding, and a seed request of a route is
