@@ -8,7 +8,7 @@ use ferrobase_data::{
     Schema, SqlRow, SqlScope, SqlValue, Statement, User, test_id, test_user,
 };
 
-use crate::{auth_fixture, support};
+use crate::{auth_fixture, support, timer::TestTimer};
 
 /// `notes` (no rule), `mine` (the rows of the user; its field `books_notes` has the name of a table) and `wide` (60
 /// fields of long names: a long fragment).
@@ -59,7 +59,11 @@ fn user(short: &str) -> User {
 
 /// A database with the tables of `schema` and the rows `rows` (static SQL of the test).
 fn open_with(dir: &Path, schema: Schema, rows: &'static str) -> Database {
-    let db = Database::open(&dir.join("data"), schema.clone(), Options::default()).unwrap();
+    open_options(dir, schema, rows, Options::default())
+}
+
+fn open_options(dir: &Path, schema: Schema, rows: &'static str, options: Options) -> Database {
+    let db = Database::open(&dir.join("data"), schema.clone(), options).unwrap();
     let ddl = support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(rows))).unwrap().unwrap();
     db
@@ -302,7 +306,9 @@ fn a_private_auth_table_is_refused() {
 #[test]
 fn the_sizes_of_a_statement_are_bounded() {
     let dir = ferrobase_testlog::private_tempdir();
-    let db = open(dir.path());
+    // A held timer: the test is of sizes, and the time limit of a read must not end it on a loaded machine.
+    let options = Options { hook_timer: Arc::new(TestTimer::default()), ..Options::default() };
+    let db = open_options(dir.path(), schema(), "", options);
     // The text pieces together: at most 512 KiB.
     let head = "SELECT 1 AS a";
     let long = format!("{head}{}", " ".repeat(MAX_READ_TEXT_BYTES + 1 - head.len()));
