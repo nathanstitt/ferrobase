@@ -1028,7 +1028,8 @@ fn bare_delete_seed(email: &str) -> String {
 /// Small-fixes-7, Task 5: a row with a relation of `onDelete: 'restrict'` to the user fails `ctx.users.delete` with
 /// `user_referenced`, and the seed step fails; the user stays in the state "deleted". A user that this package seeded keeps
 /// its mark, and a later run that deletes the row first purges it (`true`). A user that no seed made is `false` at that
-/// run and stays deleted.
+/// run and stays deleted. At the clean-up, a restrict row keeps the user deleted and marked, the run ends done and logs
+/// `seed_clean_kept`; the next clean-up after the row goes purges the user.
 #[test]
 fn a_restrict_row_fails_a_seed_user_delete_with_user_referenced() {
     let app = fixture_app();
@@ -1071,6 +1072,33 @@ fn a_restrict_row_fails_a_seed_user_delete_with_user_referenced() {
     assert_eq!(report_lines(&db), ["zoe:true", "bob:false"]);
     assert!(row(&db, "users", &zoe).is_none(), "the row of zoe is purged");
     assert_eq!(row(&db, "users", &bob).unwrap()["deleted"], 1, "no seed purges bob");
+    // The clean-up: a restrict row keeps a user that demo no longer seeds; the run ends done and logs `seed_clean_kept`.
+    // The next clean-up after the row goes purges the user.
+    let sam = seed_user_id("sam@example.test");
+    let creating_sam = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.users.create({ email: 'sam@example.test', role: 'member', name: 'Sam', password: 'seed-password' })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), creating_sam).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    hold(&db, "h3", &sam);
+    std::fs::write(
+        app.path().join(DEMO_SEED),
+        "import { defineSeed } from '@ferrobase/client/seed'\n\nexport default defineSeed(async () => {})\n",
+    )
+    .unwrap();
+    let kept = in_place(app.path(), dir.path(), "test");
+    let stderr = stderr_of(&kept);
+    assert!(kept.status.success(), "the clean-up does not fail the run: {stderr}");
+    assert!(stderr.contains("seed_clean_kept") && stderr.contains("onDelete restrict"), "{stderr}");
+    assert_eq!(row(&db, "users", &sam).unwrap()["deleted"], 1, "sam stays deleted");
+    assert!(column(&table(&db, "_seeded"), "id").contains(&sam), "sam keeps the mark of demo");
+    {
+        let conn = ferrobase_data::connection::open(&db).unwrap();
+        assert_eq!(conn.execute("DELETE FROM pin_holds", []).unwrap(), 1);
+    }
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert!(row(&db, "users", &sam).is_none(), "the next clean-up purges sam");
 }
 
 /// Ruling 9 (fix round): the check of the jobs is in each drain, so the seeds after the failed job do not run, and the error
