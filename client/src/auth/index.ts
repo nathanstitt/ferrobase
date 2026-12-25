@@ -38,7 +38,7 @@ import { type ProviderHelpers, providerHelpers } from './provider.ts'
 import { type PushHelpers, pushHelpers } from './push.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
-import { inKeyOrder, type KeyOrder, keyOrdered, keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
+import { inKeyOrder, type KeyOrder, keyOrdered, keysOf, localStorageOf, memoryStorage, signedOutKeyOf, STORAGE_TIMEOUT_MS, type TokenStorage } from './storage.ts'
 import { clockOffsetOf, sessionOfToken } from './token-claims.ts'
 
 export type {
@@ -133,15 +133,14 @@ export interface SignOutResult {
 /** The default of `requestTimeoutMs`. */
 export const REQUEST_TIMEOUT_MS = 30_000
 
-/** The default of `storageTimeoutMs`. */
-export const STORAGE_TIMEOUT_MS = 10_000
+export { STORAGE_TIMEOUT_MS } from './storage.ts'
 
 /**
  * `store` as the auth module uses it: the calls of one key run in order, and each has a time limit. A call waits for the
- * one before it at most that long; the store can then still run that one.
+ * earlier ones at most that long; the store can then still run them.
  */
 function orderedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
-    const order = inKeyOrder()
+    const order = inKeyOrder(timeoutMs)
     return keyOrdered(timedStorage(store, timeoutMs, order), order)
 }
 

@@ -13,17 +13,34 @@ export interface TokenStorage {
     set(key: string, value: string | null): Promise<void>
 }
 
-/** Runs `call` after each earlier call of `key` has ended. */
+/** The default of `storageTimeoutMs`. */
+export const STORAGE_TIMEOUT_MS = 10_000
+
+/** Runs `call` after the earlier calls of `key`. */
 export type KeyOrder = <T>(key: string, call: () => Promise<T>) => Promise<T>
 
-/** A new {@link KeyOrder}. It waits as long as the earlier call runs, so give it calls that have a time limit. */
-export function inKeyOrder(): KeyOrder {
+/** Resolves when `earlier` does (it never rejects), or `timeoutMs` from now. */
+function endOrDeadline(earlier: Promise<void>, timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs)
+        void earlier.then(() => {
+            clearTimeout(timer)
+            resolve()
+        })
+    })
+}
+
+/**
+ * A new {@link KeyOrder}. A call waits for the earlier calls of its key at most `timeoutMs` from the time it was asked
+ * for, however many they are; then it starts, also when they did not end.
+ */
+export function inKeyOrder(timeoutMs = STORAGE_TIMEOUT_MS): KeyOrder {
     // The end of the last call of each key that runs.
     const last = new Map<string, Promise<void>>()
     return <T>(key: string, call: () => Promise<T>): Promise<T> => {
         // A call of an idle key starts at once: a removal of a token does not wait for a later turn.
         const previous = last.get(key)
-        const run = previous === undefined ? new Promise<T>((resolve) => resolve(call())) : previous.then(call)
+        const run = previous === undefined ? new Promise<T>((resolve) => resolve(call())) : endOrDeadline(previous, timeoutMs).then(call)
         const forget = () => {
             if (last.get(key) === end) last.delete(key)
         }

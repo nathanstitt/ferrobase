@@ -1159,6 +1159,52 @@ describe('the repair of a late write (review of G141)', () => {
     })
 })
 
+describe('the wait for the earlier calls of a key (review of G141)', () => {
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    it('is one storageTimeoutMs for a call, also behind three calls that never settle', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        let sessions = 0
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => {
+                sessions += 1
+                return json(answer('A', `s${sessions}`))
+            },
+        })
+        const inner = memoryStorage()
+        const control = { hang: false, reads: 0 }
+        const storage = {
+            get(key: string) {
+                if (!control.hang) return inner.get(key)
+                control.reads += 1
+                return new Promise<string | null>(() => undefined)
+            },
+            set: inner.set,
+        }
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+        await auth.signIn('a', 'pw')
+        control.hang = true
+        // Each sign-out reads the refresh token.
+        for (let count = 0; count < 3; count += 1) await auth.signOut()
+        let outcome = 'pending'
+        void auth.signIn('a', 'pw').then(
+            () => {
+                outcome = 'signed in'
+            },
+            (error: unknown) => {
+                outcome = error instanceof FerrobaseError ? `rejected ${error.code}` : `rejected ${String(error)}`
+            }
+        )
+        // The product's timeout, one time.
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(outcome).toBe('signed in')
+        expect(inner.values.get(keysOf(URL).refresh)).toBe('fb_rt_s2')
+        expect(control.reads).toBe(3)
+    })
+})
+
 describe('the stores of the auth module (review of Task 19)', () => {
     afterEach(() => {
         vi.useRealTimers()
