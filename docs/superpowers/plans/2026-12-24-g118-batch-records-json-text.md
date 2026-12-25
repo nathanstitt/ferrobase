@@ -798,7 +798,8 @@ Behavior:
   - a client write over the cap: HTTP 413 and the sync error code; the client does not retry (a client test in `client/src` if the retry rule is there);
   - one write just under the cap: it commits;
   - start: a value under 1 MiB is refused; 1 MiB is accepted; `config` shows the key and the default.
-- [ ] **Step 2:** Build it. No new process-wide state: the cap is part of the database options, the count is per transaction.
+  - (C, coordinator ruling 2026-12-24: A + C, the default stays 256 MiB) a client cascade delete of one parent with 2,000 children of about 100 KB each: added peak Rust heap at most 2x the stored bytes (counting allocator, own test binary as R4; VmHWM printed). Measured on the branch before C: about 3x (TinyCld rule-delete, +581 MiB for about 195 MiB).
+- [ ] **Step 2:** Build it. No new process-wide state: the cap is part of the database options, the count is per transaction. For C, remove the extra copies of a cascade at the source: the capture's `Stored` text against the change rows that `to_changes` builds (move, do not copy), and the copies of the commit work (change log, realtime, audit). If 2x cannot be reached without a design change, stop and report the measured factor and its cause; do not lower the bar.
 - [ ] **Step 3:** Run the new tests, `reassign_memory`, `delete_memory`, fmt and workspace clippy. Commit.
 
-Task 3: the README states the cap, its default, its minimum, what it counts, the error on each surface, and that it bounds a cascade.
+Task 3: the README states the cap, its default, its minimum, what it counts, the error on each surface, that it bounds a cascade, and the worst case of one write: the cap x the measured factor of Task 10 (C).
