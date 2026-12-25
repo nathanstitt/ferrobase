@@ -677,9 +677,18 @@ pub enum TxRequest {
     },
     /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
     Rollback,
+    /// A record write of the transaction of a job run again, with the creates of an id of the run whose row an earlier
+    /// run made: the hash of the key is of `write` as the code sent it, and then each of those creates updates its row.
+    JobWrite {
+        /// The `Write`.
+        write: Box<TxRequest>,
+        /// The places of those creates in its ops.
+        as_updates: Vec<usize>,
+    },
     /// The first request of the transaction of a job run at an order number (G130): the writer keeps the hash of each
-    /// write of the transaction for its key, and when the key is stored (a run again), a create of a row that the first
-    /// run created here updates it and a delete of a row that is gone does nothing. The answer is [`TxReply::Done`].
+    /// write and of the authority of each read for its key. When the key is stored (a run again), a create of a row
+    /// that the first run created here updates it and a delete that the first run made of a row that is gone does
+    /// nothing. The answer is [`TxReply::Allowed`]: true for a run again, also for a key that the commit replaces.
     JobBegin {
         /// The key of the transaction.
         key: crate::write_key::JobWriteKey,
@@ -697,12 +706,17 @@ pub enum TxRequest {
 pub enum JobChecked {
     /// The key is not stored: commit with it.
     New,
-    /// The same writes are stored: roll back. The answer is the stored JSON text of the result of the callback.
+    /// The stored transaction wrote nothing: commit, and replace its key.
+    Fresh,
+    /// The same hash is stored: roll back. The answer is the stored JSON text of the result of the callback.
     Same(String),
-    /// The same writes are stored as a refusal: roll back and give it.
+    /// The same hash is stored with a refusal: roll back and give it.
     Refused(DbError),
-    /// Other writes are stored: the run diverged. Commit with no key.
-    Differs,
+    /// Another hash is stored: the run diverged. Commit, and replace the key.
+    Differs {
+        /// A create with an id of the app met the row that the first run made: it is a `conflict`, so roll back.
+        conflict: bool,
+    },
 }
 
 impl TxRequest {
@@ -719,6 +733,7 @@ impl TxRequest {
             | TxRequest::JobCheck { .. } => OpKind::Read,
             TxRequest::Kv(op) if !op.writes() => OpKind::Read,
             TxRequest::Write { .. }
+            | TxRequest::JobWrite { .. }
             | TxRequest::Sql { .. }
             | TxRequest::Enqueue(_)
             | TxRequest::Kv(_)

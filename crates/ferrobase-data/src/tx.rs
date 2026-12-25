@@ -87,7 +87,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let user = self.guard.as_ref()?;
         let as_caller = |authority: &Authority| authority.user() == Some(user);
         match request {
-            TxRequest::Write { .. } | TxRequest::Commit { .. } | TxRequest::Rollback => {
+            TxRequest::Write { .. } | TxRequest::JobWrite { .. } | TxRequest::Commit { .. } | TxRequest::Rollback => {
                 Some(unavailable("a guard cannot write: its database handle is the caller's view"))
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
@@ -165,62 +165,78 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::JobBegin { .. } | TxRequest::JobCheck { .. } if self.outer.is_some() => {
                 unavailable("a hook has no key of a job transaction")
             }
-            TxRequest::JobBegin { key } => match stored_transaction_on(conn, &key) {
-                Ok(stored) => {
-                    self.w.batch.job = Some(JobTx::new(stored.map(|stored| stored.created)));
-                    TxReply::Done
-                }
-                Err(error) => self.failure(error),
-            },
+            TxRequest::JobBegin { key } => self.job_begin(&key),
             TxRequest::JobCheck { key } => self.job_check(&key),
+            // `dispatch_of_job` takes the write out of it: only a hook comes here.
+            TxRequest::JobWrite { .. } => unavailable("a hook has no write of a job transaction"),
+        }
+    }
+
+    /// Starts the writes of a job transaction. A key that the commit replaces (a divergence at the begin) is not read:
+    /// what it holds is not of this transaction, and the run is a run again.
+    fn job_begin(&mut self, key: &JobWriteKey) -> TxReply {
+        let replaces = matches!(key, JobWriteKey::Replace { .. });
+        let stored = if replaces { Ok(None) } else { stored_transaction_on(self.w.conn, key) };
+        match stored {
+            Ok(stored) => {
+                let first = stored.filter(|stored| !stored.fresh).map(|stored| stored.touched);
+                let again = replaces || first.is_some();
+                self.w.batch.job = Some(JobTx::new(first));
+                TxReply::Allowed(again)
+            }
+            Err(error) => self.failure(error),
         }
     }
 
     /// Compares the writes of the transaction with what `key` stores (G130).
     fn job_check(&mut self, key: &JobWriteKey) -> TxReply {
-        let writes = self.w.batch.job.as_ref().map_or_else(|| JobTx::default().hash(), JobTx::hash);
-        let keyed = Keyed::job_transaction(key, writes);
-        let checked = match stored_key(self.w.conn, &keyed) {
-            Ok(None) => JobChecked::New,
-            Ok(Some(Ok(_))) => match stored_transaction_on(self.w.conn, key) {
-                Ok(stored) => JobChecked::Same(stored.map_or_else(|| "null".to_string(), |stored| stored.result)),
-                Err(error) => return self.failure(error),
-            },
-            Ok(Some(Err(WriteError::KeyReused))) => {
-                if let Some(updates) = self.w.batch.job.as_ref().map(|job| job.as_updates).filter(|updates| *updates > 0) {
-                    tracing::warn!(
-                        request_id = %self.origin.request_id,
-                        creates = updates,
-                        "job_create_as_update: creates of a transaction of a run again met rows of the run; they update those rows"
-                    );
-                }
-                JobChecked::Differs
-            }
-            Ok(Some(Err(refusal))) => JobChecked::Refused(DbError::from(&refusal)),
-            Err(error) => return self.failure(error),
+        let (hash, emulated) = self.w.batch.job.as_ref().map_or_else(|| (JobTx::default().hash(), 0), |job| (job.hash(), job.emulated));
+        let checked = match stored_transaction_on(self.w.conn, key) {
+            Ok(None) => Ok(JobChecked::New),
+            Ok(Some(stored)) if stored.fresh => Ok(JobChecked::Fresh),
+            Ok(Some(stored)) => stored_key(self.w.conn, &Keyed::job_transaction(key, hash)).map(|answer| match answer {
+                None => JobChecked::New,
+                Some(Ok(_)) => JobChecked::Same(stored.result),
+                Some(Err(WriteError::KeyReused)) => JobChecked::Differs { conflict: emulated > 0 },
+                Some(Err(refusal)) => JobChecked::Refused(DbError::from(&refusal)),
+            }),
+            Err(error) => Err(error),
         };
-        TxReply::JobChecked(checked)
+        match checked {
+            Ok(checked) => TxReply::JobChecked(checked),
+            Err(error) => self.failure(error),
+        }
     }
 
-    /// `dispatch_in_time` of a request of an explicit transaction of a job run: its writes go into the hash of its key.
-    /// The requests of a hook (`outer` is set) are no writes of the job.
-    fn dispatch_of_job(&mut self, mut request: TxRequest, session: &mut dyn HookSession) -> TxReply {
-        if self.outer.is_some() || self.w.batch.job.is_none() {
+    /// `dispatch_in_time` of a request of an explicit transaction of a job run: its writes and the authority of its
+    /// reads go into the hash of its key. The requests of a hook (`outer` is set) are not the job's.
+    fn dispatch_of_job(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
+        if self.outer.is_some() {
             return self.dispatch_in_time(request, session);
         }
-        let written = job_tx::written(&request);
-        let raw = matches!(request, TxRequest::Sql { .. }).then_some(self.w.batch.raw_writes);
+        let (mut request, as_updates) = match request {
+            TxRequest::JobWrite { write, as_updates } => (*write, as_updates),
+            request => (request, Vec::new()),
+        };
+        // The hash is of the request as the code sent it.
+        let part = self.w.batch.job.is_some().then(|| job_tx::part(&request)).flatten();
+        if let TxRequest::Write { ops, .. } = &mut request {
+            for place in as_updates {
+                if let Some(op) = ops.get_mut(place) {
+                    op.create_as_update();
+                }
+            }
+        }
         if let Some(mut job) = self.w.batch.job.take() {
             job.adjust(self.w, &mut request);
             self.w.batch.job = Some(job);
         }
+        let raw = matches!(request, TxRequest::Sql { .. }).then_some(self.w.batch.raw_writes);
         let reply = self.dispatch_in_time(request, session);
         let read_only = raw.is_some_and(|before| before == self.w.batch.raw_writes);
-        if let (Some(job), Some(written)) = (self.w.batch.job.as_mut(), written)
-            && !read_only
-            && !matches!(reply, TxReply::Failed(_))
-        {
-            job.add(written);
+        if let (Some(job), Some(part)) = (self.w.batch.job.as_mut(), part) {
+            let part = if read_only { job_tx::raw_read() } else { part };
+            job.add(part, matches!(reply, TxReply::Failed(_)));
         }
         reply
     }
@@ -540,19 +556,22 @@ enum Stop {
 /// What the key of the transaction of a job run stores at its commit.
 struct JobStore {
     keyed: Keyed,
-    /// The JSON text of the result of the callback: the answer of the key.
-    result: String,
-    /// The creates, for a key at an order number (`job_answers_hold`).
+    /// The JSON text of the result of the callback: the answer of the key. `None` for a transaction at an order number
+    /// with no write, whose run again is as the first one.
+    result: Option<String>,
+    /// The creates and the deletes, for a key at an order number (`job_answers_hold`, `JobTx::adjust`).
     created: Option<String>,
 }
 
 /// The [`JobStore`] of `commit` with the writes `job`.
 fn job_store(commit: JobCommit, job: &JobTx) -> Result<Box<JobStore>, WriteError> {
-    let created = matches!(commit.key, JobWriteKey::Order { .. })
-        .then(|| serde_json::to_string(&job.created))
+    let ordered = commit.key.number().is_some();
+    let created = ordered
+        .then(|| serde_json::to_string(&job.touched.stored()))
         .transpose()
         .map_err(|error| write_storage(format!("the creates of a job write key: {error}")))?;
-    Ok(Box::new(JobStore { keyed: Keyed::job_transaction(&commit.key, job.hash()), result: commit.result, created }))
+    let result = (!ordered || job.wrote()).then_some(commit.result);
+    Ok(Box::new(JobStore { keyed: Keyed::job_transaction(&commit.key, job.hash()), result, created }))
 }
 
 /// Rolls `tx` back and logs a failure. The writer loop then checks that the connection has no open transaction.
@@ -668,7 +687,7 @@ pub(crate) fn serve_transaction(
     // Task 2B; the primitive looks it up at the begin first): a stored key rolls the transaction back and answers its
     // stored number, or its stored refusal.
     let stop = match stop {
-        Stop::Commit(reply, claim, Some(store)) => {
+        Stop::Commit(reply, claim, Some(store)) if !store.keyed.replace => {
             let stored = match stored_key(&tx, &store.keyed) {
                 Ok(None) => None,
                 Ok(Some(Ok(seq))) => Some(TxReply::Committed(seq)),
@@ -708,7 +727,7 @@ pub(crate) fn serve_transaction(
     };
     // The key of a job transaction stores the result of its callback: one that does not fit fails the transaction.
     let refused = match (&stop, refused) {
-        (Stop::Commit(_, _, Some(store)), None) => check_answer_size(Some(&store.result), store.created.as_deref()).err(),
+        (Stop::Commit(_, _, Some(store)), None) => check_answer_size(store.result.as_deref(), store.created.as_deref()).err(),
         (_, refused) => refused,
     };
     log_slow(&batch.clock, &limits, origin);
@@ -750,7 +769,7 @@ pub(crate) fn serve_transaction(
             match number {
                 Ok(seq) => {
                     if let Some(store) = keyed {
-                        store_unchanged(conn, &store.keyed, seq, Some(&store.result), at);
+                        store_unchanged(conn, &store.keyed, seq, store.result.as_deref(), at);
                     }
                     Ended::Unchanged { seq, reply }
                 }
@@ -765,7 +784,7 @@ pub(crate) fn serve_transaction(
             let stamp_end = Some((end, tools.timer.as_ref()));
             // A transaction stores its callback's result, and its creates.
             let stored = crate::database::StoredAnswer {
-                answer: keyed.as_ref().map(|store| store.result.as_str()),
+                answer: keyed.as_ref().and_then(|store| store.result.as_deref()),
                 created: keyed.as_ref().and_then(|store| store.created.as_deref()),
             };
             let key = keyed.as_ref().map(|store| &store.keyed);

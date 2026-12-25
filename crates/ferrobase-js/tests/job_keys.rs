@@ -653,6 +653,228 @@ fn a_rerun_with_some_same_and_some_new_transactions() {
     assert_eq!(diverged[0].field("place"), Some("2"));
 }
 
+/// G130 (I1): the authority of each read of a transaction is part of its hash. A run again that writes the same ops but
+/// reads as another user diverges and gets its own result. Mutation: reads are not hashed → it gets the result of run 1.
+#[test]
+fn a_run_again_that_reads_as_another_user_gets_its_own_result() {
+    let server = server(
+        "jobs.define('who', async ({ payload }) => {
+    const result = await db.transaction(async (tx) => {
+        await tx.as(payload.user).find('notes/notes')
+        await tx.create('notes/authors', { name: 'same' })
+        return payload.run
+    })
+    if (payload.run === 1) throw new Error('the run fails after its transaction')
+    return result
+})
+",
+    );
+    let bob = ferrobase_data::test_user(test_id("bob"), "member");
+    let payload = |user: &User, run: u8| format!("{{\"user\":{},\"run\":{run}}}", user_json(user));
+    assert!(matches!(server.run("who", &payload(&alice(), 1)), Err(CallError::Thrown { .. })));
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "who", &payload(&bob, 2)), Ok("2".to_string()));
+    assert_eq!(server.count(&authors()), 1, "the create of the run updates its row");
+    assert_eq!(events.named("job_replay_diverged").len(), 1, "{:?}", events.all());
+}
+
+/// G130 (I1): a transaction with no write stores no answer: a run again gets its own result. Mutation: the key of a
+/// transaction with no write stores its result → the run again gets the result of run 1.
+#[test]
+fn a_transaction_with_no_write_runs_fresh_in_a_run_again() {
+    let server = server(
+        "jobs.define('look', async ({ payload }) => {
+    const result = await db.transaction(async (tx) => {
+        await tx.find('notes/notes')
+        return payload.run
+    })
+    if (payload.run === 1) throw new Error('the run fails after its transaction')
+    return result
+})
+",
+    );
+    assert!(matches!(server.run("look", "{\"run\":1}"), Err(CallError::Thrown { .. })));
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "look", "{\"run\":2}"), Ok("2".to_string()));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+}
+
+/// G130 (I2): one create-as-update rule. A transaction of a run again creates a row with a `newId()` id that a record
+/// write of the run made: it updates that row. Mutation: a transaction converts only the creates of its own key →
+/// `conflict`.
+#[test]
+fn a_transaction_create_of_a_row_that_a_record_write_of_the_run_made_updates_it() {
+    let owner = id("alice");
+    let server = server(&format!(
+        "import {{ newId }} from 'ferrobase:server'
+jobs.define('move', async ({{ payload }}) => {{
+    const row = {{ id: newId(), owner: '{owner}', private: false, title: payload.title }}
+    if (payload.tx) await db.transaction(async (tx) => {{ await tx.create('notes/notes', row) }})
+    else await db.create('notes/notes', row)
+    return row.id
+}})
+"
+    ));
+    let first = server.run("move", "{\"tx\":false,\"title\":\"a\"}").unwrap();
+    assert_eq!(server.run("move", "{\"tx\":true,\"title\":\"b\"}"), Ok(first));
+    assert_eq!(server.count(&notes()), 1);
+}
+
+/// G130: a create with an id of the app is no create of the run (the rule of a record write): when the transaction of a
+/// run again writes other values, it fails with `conflict` and leaves the row.
+#[test]
+fn a_diverged_transaction_create_with_an_id_of_the_app_is_a_conflict() {
+    let (own, owner) = (id("own"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('own', async ({{ payload }}) => {{
+    await db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ id: '{own}', owner: '{owner}', private: false, title: payload.title }}) }})
+    return 'ok'
+}})
+"
+    ));
+    assert_eq!(server.run("own", "{\"title\":\"a\"}"), Ok("\"ok\"".to_string()));
+    match server.run("own", "{\"title\":\"b\"}") {
+        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
+        other => panic!("the create replaced the row: {other:?}"),
+    }
+    assert_eq!(server.title("own"), Some(Value::Text("a".to_string())));
+}
+
+/// G130 (M2): a replayed transaction drops only the deletes that the first run made: a delete of another row that is
+/// gone is `not_found`.
+#[test]
+fn a_run_again_drops_only_the_deletes_of_the_first_run() {
+    let server = server(
+        "jobs.define('drop', async ({ payload }) => {
+    await db.transaction(async (tx) => { await tx.delete('notes/notes', payload.id) })
+    return 'ok'
+})
+",
+    );
+    server.db.write_as(&Authority::Full, vec![note("one", "one")]).unwrap();
+    let payload = |name: &str| format!("{{\"id\":\"{}\"}}", id(name));
+    assert_eq!(server.run("drop", &payload("one")), Ok("\"ok\"".to_string()));
+    match server.run("drop", &payload("never")) {
+        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("not_found")),
+        other => panic!("a delete of a row that was never there succeeded: {other:?}"),
+    }
+}
+
+/// G130 (M1): a write that a read guards writes other ops in a run again, so it diverges: the other writes of the
+/// transaction commit again (here the enqueue, a second job).
+#[test]
+fn a_write_that_a_read_guards_makes_the_other_writes_again() {
+    let (n4, owner) = (id("n4"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('other', () => {{}})
+jobs.define('tx', async () => {{
+    await db.transaction(async (tx) => {{
+        if ((await tx.get('notes/notes', '{n4}')) === null) await tx.create('notes/notes', {{ id: '{n4}', owner: '{owner}', private: false, title: 'four' }})
+        await jobs.enqueue('other', {{}})
+    }})
+    return 'ok'
+}})
+"
+    ));
+    assert_eq!(server.run("tx", "null"), Ok("\"ok\"".to_string()));
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "tx", "null"), Ok("\"ok\"".to_string()));
+    assert_eq!(events.named("job_replay_diverged").len(), 1, "{:?}", events.all());
+    assert_eq!((server.count(&notes()), server.jobs()), (1, 2));
+}
+
+/// G130: the writes that a hook of a transaction makes are no writes of the job: a hook that writes another row in each
+/// run does not stop the replay.
+#[test]
+fn a_write_of_a_hook_is_no_write_of_the_job() {
+    let owner = id("alice");
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ db }}) => {{ await db.create('notes/authors', {{ name: 'hook' }}) }})
+hooks.before('notes/notes', 'update', async ({{ db }}) => {{ await db.create('notes/authors', {{ name: 'hook' }}) }})
+jobs.define('hooked', async () => {{
+    await db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ owner: '{owner}', private: false, title: 'h' }}) }})
+    return 'ok'
+}})
+"
+    ));
+    assert_eq!(server.run("hooked", "null"), Ok("\"ok\"".to_string()));
+    let after = server.seq();
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "hooked", "null"), Ok("\"ok\"".to_string()));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+    assert_eq!((server.seq(), server.count(&authors())), (after, 1));
+}
+
+/// G130 (I3): a diverged record write replaces the key at its place in its commit. A run that stops just after it, and
+/// runs again, replays it: no other commit and no `conflict`. Mutation: the diverged write has no key → run 3 writes
+/// again.
+#[test]
+fn a_diverged_record_write_replaces_the_key_at_its_place() {
+    let owner = id("alice");
+    let server = server(&format!(
+        "jobs.define('one', async ({{ payload }}) => {{
+    await db.create('notes/notes', {{ owner: '{owner}', private: false, title: payload.title }})
+    if (payload.fail) throw new Error('the run stops after its write')
+    return 'ok'
+}})
+"
+    ));
+    assert!(matches!(server.run("one", "{\"title\":\"a\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert!(matches!(server.run("one", "{\"title\":\"b\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let (after, keys) = (server.seq(), server.job_keys());
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "one", "{\"title\":\"b\",\"fail\":false}"), Ok("\"ok\"".to_string()));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+    assert_eq!((server.seq(), server.job_keys(), server.count(&notes())), (after, keys, 1));
+}
+
+/// G130 (I3): a diverged write that changes no row replaces its key too. Mutation: a commit with no change keeps the
+/// old key → run 3 diverges again.
+#[test]
+fn a_diverged_write_that_changes_nothing_replaces_the_key_at_its_place() {
+    let (n1, owner) = (id("n1"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('one', async ({{ payload }}) => {{
+    if (payload.make) await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'a' }})
+    else await db.update('notes/notes', '{n1}', {{ title: 'a' }})
+    if (payload.fail) throw new Error('the run stops after its write')
+    return 'ok'
+}})
+"
+    ));
+    assert!(matches!(server.run("one", "{\"make\":true,\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert!(matches!(server.run("one", "{\"make\":false,\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "one", "{\"make\":false,\"fail\":false}"), Ok("\"ok\"".to_string()));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+}
+
+/// G130 (I3): as above for a `db.transaction`: the run after the diverged one replays it, with no second enqueue.
+#[test]
+fn a_diverged_transaction_replaces_the_key_at_its_place() {
+    let owner = id("alice");
+    let server = server(&format!(
+        "jobs.define('other', () => {{}})
+jobs.define('one', async ({{ payload }}) => {{
+    await db.transaction(async (tx) => {{
+        await tx.create('notes/notes', {{ owner: '{owner}', private: false, title: payload.title }})
+        await jobs.enqueue('other', {{ title: payload.title }}, {{ delay: 60_000 }})
+    }})
+    if (payload.fail) throw new Error('the run stops after its transaction')
+    return 'ok'
+}})
+"
+    ));
+    assert!(matches!(server.run("one", "{\"title\":\"a\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert!(matches!(server.run("one", "{\"title\":\"b\",\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let (after, keys) = (server.seq(), server.job_keys());
+    assert_eq!(server.jobs(), 2);
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "one", "{\"title\":\"b\",\"fail\":false}"), Ok("\"ok\"".to_string()));
+    assert!(events.named("job_replay_diverged").is_empty(), "{:?}", events.all());
+    assert_eq!((server.jobs(), server.seq(), server.job_keys(), server.count(&notes())), (2, after, keys, 1));
+}
+
 /// P5 (review of Task 2B): the authority of a write is part of its hash. Run 1 writes n1 as alice; run 2 writes the same
 /// row with full authority: that is another write, so the replay stops, and the new write fails with `conflict`.
 /// Mutation: the hash has the ops only → run 2 replays the write of alice and returns `ok`.

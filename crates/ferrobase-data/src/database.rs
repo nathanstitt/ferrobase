@@ -39,6 +39,7 @@ use crate::{
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     guard::{AuthGuard, Denied, OwnerRole, ScopeFlag},
+    job_tx::Touched,
     keys::{KeyError, KeyField},
     names::{CollectionName, PackageName, RowId, UserId},
     offboard::{OffboardParties, OffboardPlan, OffboardReport},
@@ -1002,6 +1003,20 @@ pub enum Op {
         /// The `id` of the row.
         id: RowId,
     },
+}
+
+impl Op {
+    /// Makes an insert of a row with a text `id` an update of that row with the other values: the create of a job run
+    /// again whose row an earlier run made (spec 11.4). Each other op stays as it is.
+    pub fn create_as_update(&mut self) {
+        let Op::Insert { collection, row } = self else { return };
+        let Some(Value::Text(id)) = row.get("id") else { return };
+        let id = RowId::from(id.clone());
+        let mut set = std::mem::take(row);
+        set.remove("id");
+        let collection = collection.clone();
+        *self = Op::Update { collection, id, set };
+    }
 }
 
 /// Why a write failed. `code` gives the error code that a client sees.
@@ -3192,13 +3207,16 @@ pub(crate) struct Keyed {
     user: User,
     key: WriteKey,
     hash: PayloadHash,
+    /// The commit replaces the stored key (`JobWriteKey::Replace`): the writer does not take it as a replay.
+    pub(crate) replace: bool,
 }
 
 impl Keyed {
     /// The key of a job write (plan 2, Task 2B) with the payload hash `hash`: the user is the empty text, which no user
     /// id can be, so a job key is never a client key.
     fn job(key: &JobWriteKey, hash: PayloadHash) -> Keyed {
-        Keyed { user: User::server("".into(), String::new()), key: key.stored(), hash }
+        let replace = matches!(key, JobWriteKey::Replace { .. });
+        Keyed { user: User::server("".into(), String::new()), key: key.stored(), hash, replace }
     }
 
     /// The key of a record write of a job run: an own key is checked by the key only (`own_key_hash`); an order number
@@ -3207,6 +3225,7 @@ impl Keyed {
         let hash = match key {
             JobWriteKey::Own { .. } => own_key_hash(),
             JobWriteKey::Order { .. } => job_write_hash(authority, ops),
+            JobWriteKey::Replace { written, .. } => *written,
         };
         Keyed::job(key, hash)
     }
@@ -3216,7 +3235,7 @@ impl Keyed {
     pub(crate) fn job_transaction(key: &JobWriteKey, writes: PayloadHash) -> Keyed {
         let hash = match key {
             JobWriteKey::Own { .. } => own_key_hash(),
-            JobWriteKey::Order { .. } => writes,
+            JobWriteKey::Order { .. } | JobWriteKey::Replace { .. } => writes,
         };
         Keyed::job(key, hash)
     }
@@ -3227,6 +3246,7 @@ impl Keyed {
         let hash = match key {
             JobWriteKey::Own { .. } => own_key_hash(),
             JobWriteKey::Order { .. } => crate::write_key::job_events_hash(events),
+            JobWriteKey::Replace { written, .. } => *written,
         };
         Keyed::job(key, hash)
     }
@@ -3251,28 +3271,53 @@ pub(crate) fn stored_key(conn: &Connection, keyed: &Keyed) -> Result<Option<Resu
 
 /// What the key of a `db.transaction` of a job run at an order number holds, read on the writer.
 pub(crate) struct StoredTransaction {
-    /// The `(collection, id)` of each create of the run that committed it.
-    pub(crate) created: BTreeSet<(String, String)>,
+    /// What the run that committed it created and deleted.
+    pub(crate) touched: Touched,
     /// The JSON text of the result of its callback (`null` for none).
     pub(crate) result: String,
+    /// A transaction with no write: it stores no answer, and a run again is as the first one.
+    pub(crate) fresh: bool,
 }
 
 /// The [`StoredTransaction`] of the key `key`: `None` when the key is not stored.
 pub(crate) fn stored_transaction_on(conn: &Connection, key: &JobWriteKey) -> Result<Option<StoredTransaction>, WriteError> {
     let keyed = Keyed::job_transaction(key, PayloadHash::default());
-    let row: Option<(Option<String>, Option<String>)> = conn
-        .query_row("SELECT created, answer FROM _writes WHERE user = ?1 AND key = ?2", [keyed.user.id.as_str(), keyed.key.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    let Some(stored) = lookup_key(conn, &keyed.user, &keyed.key)? else { return Ok(None) };
+    let touched = Touched::parse(stored_created(conn, &keyed)?);
+    let fresh = stored.seq.is_some() && stored.answer.is_none() && crate::job_tx::is_transaction_hash(&stored.hash);
+    Ok(Some(StoredTransaction { touched, result: stored.answer.unwrap_or_else(|| "null".to_string()), fresh }))
+}
+
+/// `_writes.created` of the stored key `keyed`: empty when it stores none.
+fn stored_created(conn: &Connection, keyed: &Keyed) -> Result<Vec<(String, String)>, WriteError> {
+    let text: Option<Option<String>> = conn
+        .query_row("SELECT created FROM _writes WHERE user = ?1 AND key = ?2", [keyed.user.id.as_str(), keyed.key.as_str()], |r| r.get(0))
         .optional()
         .map_err(write_storage)?;
-    let Some((created, result)) = row else { return Ok(None) };
-    let created = match created {
-        Some(text) => ferrobase_json::from_str(&text)
-            .map_err(|error| write_storage(format!("the stored creates of a job write key do not parse: {error}")))?,
-        None => BTreeSet::new(),
-    };
-    Ok(Some(StoredTransaction { created, result: result.unwrap_or_else(|| "null".to_string()) }))
+    text.flatten().map_or_else(
+        || Ok(Vec::new()),
+        |text| {
+            ferrobase_json::from_str(&text)
+                .map_err(|error| write_storage(format!("the stored creates of a job write key do not parse: {error}")))
+        },
+    )
+}
+
+/// Removes the stored key that `keyed` replaces (`JobWriteKey::Replace`), in the transaction of the commit that stores
+/// the new one, and gives the new `_writes.created`: what both hold, so that the rows of the run stay its rows
+/// (`job_answers_hold`).
+fn replace_key(conn: &Connection, keyed: &Keyed, stored: StoredAnswer<'_>) -> Result<Option<String>, WriteError> {
+    let mut created: BTreeSet<(String, String)> = stored_created(conn, keyed)?.into_iter().collect();
+    if let Some(new) = stored.created {
+        let new: Vec<(String, String)> =
+            ferrobase_json::from_str(new).map_err(|error| write_storage(format!("the creates of a job write key: {error}")))?;
+        created.extend(new);
+    }
+    conn.execute("DELETE FROM _writes WHERE user = ?1 AND key = ?2", [keyed.user.id.as_str(), keyed.key.as_str()])
+        .map_err(write_storage)?;
+    let created = serde_json::to_string(&created).map_err(|error| write_storage(format!("the creates of a job write key: {error}")))?;
+    check_answer_size(stored.answer, Some(&created))?;
+    Ok(Some(created))
 }
 
 /// `store_refusal` of the key `keyed`.
@@ -3359,7 +3404,7 @@ pub(crate) fn begin_batch<'c>(conn: &'c mut Connection, key: Option<&Keyed>) -> 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     // A refused write of `audit` before this transaction (a closure of the writer) is not of this write.
     crate::audit::clear_refusal();
-    if let Some(Keyed { user, key, hash }) = key
+    if let Some(Keyed { user, key, hash, replace: false }) = key
         && let Some(stored) = lookup_key(&tx, user, key)?
     {
         return replay(stored, hash).map(Begun::Replayed);
@@ -3387,7 +3432,7 @@ fn write_batch(
     // writer is the only writer, so the key that this read finds is the key that `begin_batch` finds. A client key
     // gives the number only (`begin_batch`). A write that asks for no record gets none, whatever the key stores
     // (ruling R19): `records` is not in the hash of the key, so a run again can ask other than the first run.
-    if let Some(keyed) = key.filter(|keyed| keyed.is_job())
+    if let Some(keyed) = key.filter(|keyed| keyed.is_job() && !keyed.replace)
         && let Some(stored) = lookup_key(conn, &keyed.user, &keyed.key)?
     {
         let records = stored.answer.clone();
@@ -3605,10 +3650,12 @@ pub(crate) fn finish_batch(
     if stored != seq {
         return Err(WriteError::Storage(format!("the sequence number moved during the batch: it used {seq}, and stored {stored}")));
     }
-    if let Some(Keyed { user, key, hash }) = key {
+    if let Some(keyed @ Keyed { user, key, hash, replace }) = key {
+        let replaced = if *replace { replace_key(&tx, keyed, stored_answer)? } else { None };
+        let created = replaced.as_deref().or(stored_answer.created);
         tx.execute(
             "INSERT INTO _writes (user, key, hash, seq, answer, created, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, stored_answer.answer, stored_answer.created, at],
+            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, stored_answer.answer, created, at],
         )
         .map_err(write_storage)?;
     }
@@ -3945,15 +3992,18 @@ fn store_refusal(conn: &mut Connection, user: &User, key: &WriteKey, hash: &Payl
 /// this. A failure is logged and the answer still goes to the caller; a resend then runs the batch again, which has
 /// no net change again unless another write came in between.
 pub(crate) fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, answer: Option<&str>, at: i64) {
-    let Keyed { user, key, hash } = keyed;
+    let Keyed { user, key, hash, replace } = keyed;
     let stored = (|| {
-        let seq = i64::try_from(seq).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq = i64::try_from(seq).map_err(write_storage)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
+        // A key of a divergence replaces the stored one here too.
+        let created = if *replace { replace_key(&tx, keyed, StoredAnswer { answer, created: None })? } else { None };
         tx.execute(
-            "INSERT OR IGNORE INTO _writes (user, key, hash, seq, answer, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, answer, at],
-        )?;
-        tx.commit()
+            "INSERT OR IGNORE INTO _writes (user, key, hash, seq, answer, created, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, answer, created, at],
+        )
+        .map_err(write_storage)?;
+        tx.commit().map_err(write_storage)
     })();
     if let Err(failure) = stored {
         tracing::error!(error = %failure, "the answer of a batch with no change was not stored with its write key");
@@ -5632,7 +5682,7 @@ fn writer_loop(
                     }
                     Err(error) => {
                         capture.clear();
-                        if let (Some(Keyed { user, key, hash }), true) = (&key, error.is_decided()) {
+                        if let (Some(Keyed { user, key, hash, .. }), true) = (&key, error.is_decided()) {
                             store_refusal(&mut conn, user, key, hash, now, &error);
                         }
                         Err(error)
@@ -5768,7 +5818,7 @@ fn writer_loop(
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let Keyed { user, key, hash } = &keyed;
+                let Keyed { user, key, hash, .. } = &keyed;
                 store_refusal(&mut conn, user, key, hash, now, &error);
                 let answer = match lookup_key(&conn, user, key) {
                     Ok(Some(stored)) => match replay(stored, hash) {
@@ -10182,7 +10232,9 @@ impl Database {
         debug_assert!(key.is_none() || authority.user().is_some(), "write_keyed_with: a write key needs Authority::User");
         let keyed = match (key, authority) {
             (None, _) => None,
-            (Some(key), Authority::User(user)) => Some(Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops) }),
+            (Some(key), Authority::User(user)) => {
+                Some(Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops), replace: false })
+            }
             (Some(_), Authority::Full) => return Err(WriteError::ServerError("a write key needs a user: it is scoped to one".into())),
         };
         // The commit's origin carries the mark: its hooks, its `after` runs and its jobs take it from there (ruling 3 of
@@ -10496,8 +10548,8 @@ impl Database {
                 let result = stored.answer.clone().unwrap_or_else(|| "null".to_string());
                 Some(replay(stored, &keyed.hash).map(|_| result))
             }
-            JobWriteKey::Order { .. } if crate::job_tx::is_transaction_hash(&stored.hash) => None,
-            JobWriteKey::Order { .. } => Some(Err(WriteError::KeyReused)),
+            JobWriteKey::Order { .. } | JobWriteKey::Replace { .. } if crate::job_tx::is_transaction_hash(&stored.hash) => None,
+            JobWriteKey::Order { .. } | JobWriteKey::Replace { .. } => Some(Err(WriteError::KeyReused)),
         })
     }
 
@@ -10596,7 +10648,7 @@ impl Database {
     ///
     /// As [`Database::write`], and `KeyReused`.
     pub fn write_keyed(&self, user: &User, key: &WriteKey, ops: Vec<Op>) -> Result<u64, WriteError> {
-        let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops) };
+        let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops), replace: false };
         self.send_write(Authority::User(user.clone()), plain_origin(Some(user)), ops, Some(keyed), None, false).map(|written| written.seq)
     }
 
@@ -10608,7 +10660,7 @@ impl Database {
     /// As [`Database::write_keyed_marked_with`].
     pub fn write_keyed_marked(&self, user: &User, key: &WriteKey, ops: Vec<Op>, mark: Option<CommitMark>) -> Result<u64, WriteError> {
         let authority = Authority::User(user.clone());
-        let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops) };
+        let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops), replace: false };
         let answer = self.enqueue_write(authority, plain_origin(Some(user)), ops, Some(keyed), None, (false, mark))?;
         answer.recv().map_err(|_| writer_gone())?.map(|written| written.seq)
     }
@@ -10653,7 +10705,7 @@ impl Database {
                 Ok(None) | Err(_) => Err(error.clone()),
             };
         }
-        self.send_keyed_refusal(Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(ops) }, error)
+        self.send_keyed_refusal(Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(ops), replace: false }, error)
     }
 
     /// `store_refusal_for` of the key `keyed`.

@@ -4,7 +4,10 @@ use sha2::{Digest, Sha256};
 use crate::{
     authority::Authority,
     database::Op,
-    scalar::{Row, Value},
+    jobs::NewJob,
+    kv::KvOp,
+    raw_sql::SqlValue,
+    scalar::{Row, User, Value},
 };
 
 /// The fewest bytes of a write key.
@@ -84,9 +87,57 @@ pub enum JobWriteKey {
         /// The key that the job gave.
         key: WriteKey,
     },
+    /// The write with the order number `number` that replaces the key stored there, in its own commit: the write of a
+    /// divergence (spec 11.4), so that the key matches the last run that committed. `written` is the hash that the new
+    /// key stores for a record write or an event write (a transaction computes its own).
+    Replace {
+        /// The id of the job (`_jobs.id`).
+        job: String,
+        /// The order number of the write in the run, from 0.
+        number: u32,
+        /// The hash of what the code sent.
+        written: PayloadHash,
+    },
 }
 
 impl JobWriteKey {
+    /// The key that replaces this one with a record write of `ops` with `authority`, as the code sent them.
+    #[must_use]
+    pub fn replacing_write(&self, authority: &Authority, ops: &[Op]) -> JobWriteKey {
+        self.replacing(job_write_hash(authority, ops))
+    }
+
+    /// The key that replaces this one with an event write of `events`.
+    #[must_use]
+    pub fn replacing_events(&self, events: &[crate::audit::AuditEvent]) -> JobWriteKey {
+        self.replacing(job_events_hash(events))
+    }
+
+    /// The key that replaces this one with a transaction.
+    #[must_use]
+    pub fn replacing_transaction(&self) -> JobWriteKey {
+        self.replacing(PayloadHash::default())
+    }
+
+    /// An own key is checked by the key only, so it stays as it is.
+    fn replacing(&self, written: PayloadHash) -> JobWriteKey {
+        match self {
+            JobWriteKey::Own { .. } => self.clone(),
+            JobWriteKey::Order { job, number } | JobWriteKey::Replace { job, number, .. } => {
+                JobWriteKey::Replace { job: job.clone(), number: *number, written }
+            }
+        }
+    }
+
+    /// The order number of the write; `None` for an own key.
+    #[must_use]
+    pub fn number(&self) -> Option<u32> {
+        match self {
+            JobWriteKey::Own { .. } => None,
+            JobWriteKey::Order { number, .. } | JobWriteKey::Replace { number, .. } => Some(*number),
+        }
+    }
+
     /// The key that `_writes.key` stores: the SHA-256 of the text `j<job id>-<number>` or `j<job id>-k-<key>`, written
     /// as a `WriteKey` (the 32 bytes in base64url with no padding: 43 characters of `[A-Za-z0-9_-]`). The text can be
     /// longer than a write key (94 bytes); a hash keeps one key type for the key lookup, the stored refusal and the
@@ -94,7 +145,7 @@ impl JobWriteKey {
     #[must_use]
     pub fn stored(&self) -> WriteKey {
         let text = match self {
-            JobWriteKey::Order { job, number } => format!("j{job}-{number}"),
+            JobWriteKey::Order { job, number } | JobWriteKey::Replace { job, number, .. } => format!("j{job}-{number}"),
             JobWriteKey::Own { job, key } => format!("j{job}-k-{}", key.as_str()),
         };
         let hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
@@ -155,16 +206,104 @@ pub(crate) fn payload_hash(ops: &[Op]) -> PayloadHash {
 /// its ops (`payload_hash`). A run again that writes the same ops with another authority makes another write.
 pub(crate) fn job_write_hash(authority: &Authority, ops: &[Op]) -> PayloadHash {
     let mut hasher = Sha256::new();
-    match authority {
-        Authority::Full => hasher.update(b"F"),
-        Authority::User(user) => {
-            hasher.update(b"U");
-            put_text(&mut hasher, user.id.as_str());
-            put_text(&mut hasher, &user.role);
-        }
-    }
+    put_authority(&mut hasher, authority);
     hasher.update(payload_hash(ops));
     hasher.finalize().into()
+}
+
+/// Full authority, or the user's id and role.
+pub(crate) fn put_authority(hasher: &mut Sha256, authority: &Authority) {
+    match authority {
+        Authority::Full => hasher.update(b"F"),
+        Authority::User(user) => put_user(hasher, user),
+    }
+}
+
+/// The user's id and role, as a user authority.
+pub(crate) fn put_user(hasher: &mut Sha256, user: &User) {
+    hasher.update(b"U");
+    put_text(hasher, user.id.as_str());
+    put_text(hasher, &user.role);
+}
+
+/// The hash of a raw statement and its values.
+pub(crate) fn sql_hash(text: &str, params: &[SqlValue]) -> PayloadHash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferrobase job sql");
+    put_text(&mut hasher, text);
+    put_len(&mut hasher, params.len());
+    for param in params {
+        match param {
+            SqlValue::Null => hasher.update(b"n"),
+            SqlValue::Bool(flag) => hasher.update([b'b', u8::from(*flag)]),
+            SqlValue::Int(int) => {
+                hasher.update(b"i");
+                hasher.update(int.to_le_bytes());
+            }
+            SqlValue::Real(real) => {
+                hasher.update(b"r");
+                hasher.update(real.to_bits().to_le_bytes());
+            }
+            SqlValue::Text(text) => {
+                hasher.update(b"t");
+                put_text(&mut hasher, text);
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// The hash of an enqueue: the job, its payload, its dedupe key and its delay.
+pub(crate) fn enqueue_hash(job: &NewJob) -> PayloadHash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferrobase job enqueue");
+    put_text(&mut hasher, &job.package);
+    put_text(&mut hasher, &job.name);
+    put_text(&mut hasher, &job.payload);
+    put_option(&mut hasher, job.key.as_deref());
+    hasher.update(job.delay_ms.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// The hash of a KV operation that writes. A read has no hash of its own (`None`).
+pub(crate) fn kv_hash(op: &KvOp) -> Option<PayloadHash> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferrobase job kv");
+    match op {
+        KvOp::Set { package, key, value, ttl_ms, if_absent } => {
+            hasher.update(b"s");
+            put_text(&mut hasher, package);
+            put_text(&mut hasher, key);
+            put_text(&mut hasher, value);
+            put_option(&mut hasher, ttl_ms.map(|ttl| ttl.to_string()).as_deref());
+            hasher.update([u8::from(*if_absent)]);
+        }
+        KvOp::Delete { package, key } => {
+            hasher.update(b"d");
+            put_text(&mut hasher, package);
+            put_text(&mut hasher, key);
+        }
+        KvOp::Limit { package, key, max, window_ms, cost } => {
+            hasher.update(b"l");
+            put_text(&mut hasher, package);
+            put_text(&mut hasher, key);
+            for number in [max, window_ms, cost] {
+                hasher.update(number.to_le_bytes());
+            }
+        }
+        KvOp::Get { .. } | KvOp::List { .. } => return None,
+    }
+    Some(hasher.finalize().into())
+}
+
+fn put_option(hasher: &mut Sha256, text: Option<&str>) {
+    match text {
+        Some(text) => {
+            hasher.update(b"+");
+            put_text(hasher, text);
+        }
+        None => hasher.update(b"-"),
+    }
 }
 
 /// The hash of the events of a job run at an order number (`Database::write_job_events`): each event's package, kind,
