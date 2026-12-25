@@ -45,7 +45,7 @@ export function connectAs(server: TokenServer, userId: string, options: Omit<Con
             accessToken,
             expiresAt: Date.now() + 9 * 60_000,
             user: { id: userId, name: userId, email: null, username: null, role: 'member', superuser: false, emailVerified: false },
-            session: { id: sessionOf(accessToken), kind: 'user', mfa: false, provedAt: 0 },
+            session: { id: sessionOf(accessToken), kind: 'user', mfa: false, provedAt: 0, package: null, reason: null },
         }
         return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
     }

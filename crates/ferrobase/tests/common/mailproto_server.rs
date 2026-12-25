@@ -15,6 +15,7 @@ use std::{
 };
 
 use ferrobase_data::test_id;
+use ferrobase_pkg_mailproto::test_support::SmtpClient;
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use serde_json::{Value, json};
 
@@ -39,13 +40,55 @@ pub struct MailServerOptions {
     pub env: Vec<(String, String)>,
     /// The JSON of the test network file (`{"dns": …, "connect": …}`); `None` sets no file.
     pub net: Option<Value>,
+    /// The server code (`server/index.ts`) of the JS package `filterapp` of the app (plan mail-3, rulings T10-a and
+    /// T12-a): its entries of the mailproto registries write rows into its collection `filterapp/calls` (the fields
+    /// `kind` and `body`, which each signed-in user reads). `None`: the app has no such package.
+    pub js_server: Option<String>,
+    /// More start-time settings, each given as `--set <key>=<value>` (for example the `tls.*` keys). A value of
+    /// `http.publicUrl` replaces the public URL of the server in place of a `--set`.
+    pub set: Vec<(String, String)>,
 }
 
 impl Default for MailServerOptions {
     fn default() -> MailServerOptions {
-        MailServerOptions { name_mailproto: true, app_mail_package: false, active: true, binds: Vec::new(), env: Vec::new(), net: None }
+        MailServerOptions {
+            name_mailproto: true,
+            app_mail_package: false,
+            active: true,
+            binds: Vec::new(),
+            env: Vec::new(),
+            net: None,
+            js_server: None,
+            set: Vec::new(),
+        }
     }
 }
+
+/// The schema of the JS package `filterapp`: one collection `calls` that each signed-in user reads and no client writes.
+const FILTERAPP_SCHEMA: &str = "import { and, collection, defineSchema, or, text } from '@ferrobase/client/schema'
+export default defineSchema({
+    calls: collection({
+        fields: { kind: text({ required: true }), body: text({ required: true }) },
+        rules: { read: () => and(), create: () => or(), update: () => or(), delete: () => or() },
+    }),
+})
+";
+
+/// The migration of the JS package `filterapp`.
+const FILTERAPP_MIGRATION: &str = "-- ferrobase migration, format 1
+-- up
+CREATE TABLE \"filterapp_calls\" (
+    \"id\" TEXT PRIMARY KEY NOT NULL,
+    \"kind\" TEXT NOT NULL,
+    \"body\" TEXT NOT NULL,
+    \"_version\" INTEGER NOT NULL DEFAULT 1,
+    \"_seq\" INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX \"ix_filterapp_calls:_seq\" ON \"filterapp_calls\" (\"_seq\");
+-- down
+-- This step loses the data of: filterapp_calls
+DROP TABLE \"filterapp_calls\";
+";
 
 /// A session of a user: its access token.
 #[derive(Debug, Clone)]
@@ -113,6 +156,19 @@ fn mail_app(options: &MailServerOptions) -> tempfile::TempDir {
         )
         .unwrap();
     }
+    if let Some(code) = &options.js_server {
+        let dir = app.path().join("packages/filterapp");
+        std::fs::create_dir_all(dir.join("migrations")).unwrap();
+        std::fs::create_dir_all(dir.join("server")).unwrap();
+        std::fs::write(
+            dir.join("manifest.ts"),
+            "export default { name: 'filterapp', version: '1.0.0', description: 'The mail filters of the test app', peerVersions: { ferrobase: '*', mailproto: '*' }, server: 'server/index.ts' }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("schema.ts"), FILTERAPP_SCHEMA).unwrap();
+        std::fs::write(dir.join("migrations/0001_init.sql"), FILTERAPP_MIGRATION).unwrap();
+        std::fs::write(dir.join("server/index.ts"), code).unwrap();
+    }
     app
 }
 
@@ -121,6 +177,7 @@ impl MailServer {
     pub fn start(options: MailServerOptions) -> MailServer {
         let app = mail_app(&options);
         let data = ferrobase_testlog::private_tempdir();
+        let public_url = options.set.iter().find(|(key, _)| key == "http.publicUrl").map_or(PUBLIC_URL, |(_, value)| value.as_str());
         let mut command = ferrobase_test(&[
             "serve",
             "--app",
@@ -130,7 +187,7 @@ impl MailServer {
             "--port",
             "0",
             "--public-url",
-            PUBLIC_URL,
+            public_url,
             "--set",
             &format!("auth.roles={ROLES}"),
             "--set",
@@ -138,6 +195,9 @@ impl MailServer {
         ]);
         for bind in &options.binds {
             command.args(["--set", &format!("listeners.bind={bind}")]);
+        }
+        for (key, value) in options.set.iter().filter(|(key, _)| key != "http.publicUrl") {
+            command.args(["--set", &format!("{key}={value}")]);
         }
         command.env("RUST_LOG", "ferrobase=info");
         if options.active {
@@ -325,6 +385,77 @@ impl MailServer {
         assert!(written["error"].is_null(), "{written}");
     }
 
+    /// The ready line of the server.
+    pub fn ready(&self) -> &Value {
+        &self.ready
+    }
+
+    /// The data directory of the server.
+    pub fn data(&self) -> &Path {
+        self.data.path()
+    }
+
+    /// The domain `example.test` with `inbound` and the coverage `everyone`, written by the manager `manager` through
+    /// sync, then the reconcile route: each user who is not a guest gets a personal mailbox and the address
+    /// `<name>@example.test`.
+    pub fn add_inbound_domain(&self, manager: &Session) {
+        let row =
+            json!({ "id": test_id("dom-example"), "name": "example.test", "coverage": "everyone", "inbound": true, "outbound": true });
+        let written = self.sync_write(manager, json!([{ "op": "insert", "collection": "mailproto/domains", "row": row }]));
+        assert!(written["error"].is_null(), "{written}");
+        let answer = self.call("POST", "/api/mailproto/reconcile", &[("Authorization", &manager.bearer())], "");
+        assert_eq!(answer.status, 200, "{}", answer.body);
+    }
+
+    /// Sends `raw` to `rcpt` on the listener `smtp` in one plain session (the greeting, `EHLO`, one transaction, `QUIT`);
+    /// gives the reply to the end of the data.
+    pub fn send_mail(&self, rcpt: &str, raw: &str) -> (u16, String) {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], self.port("smtp")));
+        let (rcpt, raw) = (rcpt.to_string(), raw.to_string());
+        in_runtime(async move {
+            let mut client = SmtpClient::connect(address).await;
+            let (code, text) = client.reply().await;
+            assert_eq!(code, 220, "the greeting: {text}");
+            let reply = smtp_transaction(&mut client, &rcpt, &raw).await;
+            client.send(b"QUIT\r\n").await;
+            reply
+        })
+    }
+
+    /// Waits (test route `GET /api/mailproto/_test/after-commit`) until the after-commit runner ended at least `done`
+    /// rows and batched at least `batched` push rows, and the drains made at least `pushed` push calls; gives the counts.
+    pub fn after_commit(&self, done: u64, batched: u64, pushed: u64) -> Value {
+        let url = format!("{}/api/mailproto/_test/after-commit?done={done}&batched={batched}&pushed={pushed}", self.url());
+        let answer = answer_of(ureq::get(&url).timeout(HANG_GUARD).call(), &url);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        answer.json()
+    }
+
+    /// Drains the push batch now (test route `POST /api/mailproto/_test/drain`); gives the push calls of the drain.
+    pub fn drain(&self) -> u64 {
+        let answer = self.call("POST", "/api/mailproto/_test/drain", &[], "");
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        answer.json()["sent"].as_u64().unwrap_or_else(|| panic!("a count: {}", answer.body))
+    }
+
+    /// Gives the user of `session` one iOS device through the device route.
+    pub fn add_device(&self, session: &Session) {
+        let device = json!({ "platform": "ios", "token": "ab".repeat(32), "bundle": "org.example.app", "environment": "production" });
+        let answer = self.call(
+            "POST",
+            "/api/push/devices",
+            &[("Authorization", &session.bearer()), ("Content-Type", "application/json")],
+            &device.to_string(),
+        );
+        assert_eq!(answer.status, 200, "{}", answer.body);
+    }
+
+    /// The lines of the push capture file (`<data>/captured-push.jsonl`); none when the file does not exist.
+    pub fn captured_push(&self) -> Vec<Value> {
+        let text = std::fs::read_to_string(self.data.path().join("captured-push.jsonl")).unwrap_or_default();
+        text.lines().map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"))).collect()
+    }
+
     /// The port of the HTTP server.
     fn port_of_url(&self) -> u16 {
         self.url().rsplit(':').next().and_then(|port| port.parse().ok()).unwrap_or_else(|| panic!("a port in {}", self.url()))
@@ -349,6 +480,78 @@ fn answer_of(result: Result<ureq::Response, ureq::Error>, what: &str) -> Answer 
     let (content_type, csp, content_type_options) =
         (header("content-type"), header("content-security-policy"), header("x-content-type-options"));
     Answer { status, content_type, csp, content_type_options, body: response.into_string().unwrap() }
+}
+
+/// A server of inbound mail (plan mail-3, Task 13): the manager `mgr`, the member `ann`, and the domain `example.test`
+/// with `inbound` (each of the two has a personal mailbox and the address `<name>@example.test`).
+pub struct InboundScene {
+    /// The server.
+    pub server: MailServer,
+    /// The id of `ann`.
+    pub ann_id: String,
+    /// A session of `ann`.
+    pub ann: Session,
+}
+
+impl InboundScene {
+    /// The scene on a server of `options` (which must hold a `net`: the DNS of the package then has no real network).
+    pub fn start(options: MailServerOptions) -> InboundScene {
+        assert!(options.net.is_some(), "an inbound server needs the test network");
+        let server = MailServer::start(options);
+        let manager = server.make_user("mgr", "admin");
+        let ann_id = server.make_user("ann", "member");
+        let manager = server.sign_in(&manager);
+        server.add_inbound_domain(&manager);
+        let ann = server.sign_in(&ann_id);
+        InboundScene { server, ann_id, ann }
+    }
+
+    /// The rows of `collection` that `ann` reads.
+    pub fn rows(&self, collection: &str) -> Vec<Value> {
+        self.server.rows(&self.ann, collection)
+    }
+
+    /// The id of the folder `special` (for example `inbox`) of the mailbox `mailbox`, as `ann` reads it.
+    pub fn folder(&self, mailbox: &str, special: &str) -> String {
+        let folders = self.rows("mailproto/folders");
+        let found = folders.iter().find(|folder| folder["mailbox"] == mailbox && folder["special"] == special);
+        found
+            .and_then(|folder| folder["id"].as_str())
+            .unwrap_or_else(|| panic!("no folder {special} of {mailbox}: {folders:?}"))
+            .to_string()
+    }
+}
+
+/// The test network of an inbound server: an empty DNS table, so each lookup of the package has an answer of the table
+/// (no record) and none reaches the network.
+pub fn empty_net() -> Value {
+    json!({ "dns": {} })
+}
+
+/// A message from `bob@b.test` to `to` with the id `<id@b.test>`, `subject` and the one body line `body`, with its CRLF
+/// line ends; it has a `Date` and a `Message-ID`, so the built-in filter gives it no score.
+pub fn message(id: &str, to: &str, subject: &str, body: &str) -> String {
+    format!(
+        "Message-ID: <{id}@b.test>\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\nFrom: Bob Sender <bob@b.test>\r\nTo: <{to}>\r\nSubject: {subject}\r\n\r\n{body}\r\n"
+    )
+}
+
+/// One transaction on `client` after its greeting: `EHLO`, `MAIL FROM:<bob@b.test>`, `RCPT TO:<rcpt>`, `DATA` and `raw`
+/// (with its CRLF line ends and no line that starts with a dot); each step before the end of the data must pass. Gives
+/// the reply to the end of the data.
+pub async fn smtp_transaction(client: &mut SmtpClient, rcpt: &str, raw: &str) -> (u16, String) {
+    for (command, expected) in [
+        ("EHLO client.b.test".to_string(), 250),
+        ("MAIL FROM:<bob@b.test>".to_string(), 250),
+        (format!("RCPT TO:<{rcpt}>"), 250),
+        ("DATA".to_string(), 354),
+    ] {
+        client.send(format!("{command}\r\n").as_bytes()).await;
+        let (code, text) = client.reply().await;
+        assert_eq!(code, expected, "{command}: {text}");
+    }
+    client.send(format!("{raw}.\r\n").as_bytes()).await;
+    client.reply().await
 }
 
 /// The output of `step` in a runtime of its own; `HANG_GUARD` is a failure.

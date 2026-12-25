@@ -92,6 +92,17 @@ hickory-resolver = { version = "=0.26.4", default-features = false, features = [
 # The MIME parser of the mailproto package (spec 10.2, owner decision 9). `full_encoding` decodes the legacy charsets
 # (Shift_JIS, ISO-2022-JP, …) that the default leaves out.
 mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
+# SPF, DKIM, DMARC, ARC and iprev of the mailproto package (mail-3 rulings 2, 3). 0.17.3, not 0.17.2: from 0.14 the crate has
+# no `ring` feature; its crypto is `aws-lc-rs` (refused) or `rust-crypto`, and 0.17.3 is the first whose `rust-crypto` uses
+# the workspace's `rsa 0.10` (0.17.2 asks `rsa ^0.9.8`). No default features, so no `aws-lc-rs`. `dns-hickory` is necessary:
+# the crate does not compile with no DNS backend (`compile_error!` in its `lib.rs`), and its `MessageAuthenticator` holds a
+# `hickory-resolver` resolver (the workspace's `=0.26.4`, no second version). The package builds that resolver with no
+# name server and fills the caches of the crate from `Dns` (mail-3 Task 1, B1). `arc` turns on the ARC check. Apache-2.0
+# OR MIT.
+mail-auth = { version = "=0.17.3", default-features = false, features = ["rust-crypto", "dns-hickory", "arc"] }
+# The SMTP command parser and the reply writer of the mailproto session (mail-3 ruling 4). No default features: no `serde`
+# and no `rkyv`. Its one dependency is `memchr`. Apache-2.0 OR MIT.
+smtp-proto = { version = "=0.2.5", default-features = false }
 # The HTML sanitizer of the mailproto package (spec 10.5, ruling 18). It brings `cssparser` (MPL-2.0, owner-approved
 # 2026-12-21, used unchanged from crates.io).
 ammonia = "=4.2.6"
@@ -235,6 +246,9 @@ x509-parser = "=0.18.1"
 # host) and no `tracing` (it would log SMTP lines, which hold addresses). No `pool`: its connections outlive the permit
 # of the sender (it recycles them in a spawned task), so each send owns one connection and closes it.
 lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+# The RFC 2047 encoder of `lettre` (the same version it uses, so no new crate): a header text that holds `=?` is sent
+# as one encoded word (final fix S1).
+email-encoding = { version = "=0.4.4", default-features = false }
 # Mail templates (part 1e-3, ruling 3): no `multi_template` (no include, extends, import, block), no `macros`, no
 # `serde`, no loader. `fuel` bounds each render.
 minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "fuel"] }

@@ -188,6 +188,88 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["serverCode.afterHookConcurrency"], "4");
 }
 
+/// The exit status and the JSON of `ferrobase config show` with the `serverCode.*` values of `set` in a configuration
+/// file: the core's check of the settings of server code runs on them.
+fn core_show_of(set: &BTreeMap<String, String>) -> (bool, Value) {
+    let dir = private_dir();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut text = String::from("[serverCode]\n");
+    for (key, value) in set {
+        if let Some(name) = key.strip_prefix("serverCode.") {
+            text.push_str(&format!("{name} = {value}\n"));
+        }
+    }
+    let config = dir.path().join("set.toml");
+    private_file(&config, &text);
+    let output = std::process::Command::new(ferrobase_bin())
+        .args(["config", "show", "--json", "--public-url", "http://a.example.test", "--data"])
+        .arg(&data)
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    let shown = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    (output.status.success(), shown)
+}
+
+/// The value of `key` in the JSON of `ferrobase config show`, as text.
+fn shown_value(shown: &Value, key: &str) -> Option<String> {
+    let entry = shown["keys"].as_array()?.iter().find(|entry| entry["key"] == key)?;
+    Some(match &entry["value"] {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    })
+}
+
+/// The plans of O2c and O2d: `slow` raises the limits and gives no backstop; `given` gives the backstops too.
+const BACKSTOP_PLANS: &str = "[plans.slow]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.transactionHookLimitMs\" = \"8000\" }\n\n\
+                              [plans.given]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.callWallLimitMs\" = \"70000\", \
+                              \"serverCode.transactionHookLimitMs\" = \"8000\", \"serverCode.hookWallLimitMs\" = \"9000\" }\n";
+
+/// The set of the org `acme` on the plan `plan` of [`BACKSTOP_PLANS`].
+fn backstop_set(plan: &str) -> BTreeMap<String, String> {
+    let (_parent, _root, settings) = world("", BACKSTOP_PLANS);
+    OrgFiles::set_of(&row("acme", plan), &settings.plans[plan], &settings, &BTreeMap::new())
+}
+
+/// O2c (ruling 16 of g88): a `serverCode.callWallLimitMs` that the plan does not give is three times the effective
+/// `serverCode.callLimitMs` (the core's own default rule), and the core takes the pair (the org starts). A backstop that
+/// the plan gives wins. Mutation: a fixed ceiling of 30000 → 30000, and the core refuses the start.
+#[test]
+fn o2c_the_wall_limit_of_a_call_follows_the_call_limit_of_the_plan() {
+    let key = "serverCode.callWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("180000"), "three times the plan's call limit");
+    let (started, shown) = core_show_of(&set);
+    assert!(started, "the core refuses the set: {set:?}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("180000"), "{shown}");
+
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("70000"));
+    assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
+}
+
+/// O2d (ruling 5 of lane hook-limit-cpu): a `serverCode.hookWallLimitMs` that the plan does not give is the effective
+/// `serverCode.transactionHookLimitMs` (the core's own default rule), and the core takes the pair. A backstop that the
+/// plan gives wins. Mutation: a fixed ceiling of 5000 → 5000, and the core refuses the start.
+#[test]
+fn o2d_the_wall_limit_for_hooks_follows_the_transaction_limit_of_the_plan() {
+    let key = "serverCode.hookWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("8000"), "the plan's transaction limit for hooks");
+    let (started, shown) = core_show_of(&set);
+    assert!(started, "the core refuses the set: {set:?}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("8000"), "{shown}");
+
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("9000"));
+    assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
+}
+
 /// O2b (R-11-3): each S3 group gets its prefix when the plan or the env sources select S3 for it or give a key of it,
 /// and only then: the store value `s3`, a key of the group in the plan, a name of the group in the env. A store value
 /// `local` gives no prefix. The env case goes through the written files too.

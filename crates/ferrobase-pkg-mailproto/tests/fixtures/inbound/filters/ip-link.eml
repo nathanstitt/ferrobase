@@ -1,0 +1,11 @@
+Message-ID: <ip-1@b.test>
+Date: Wed, 23 Dec 2026 10:00:00 +0000
+From: Bob Sender <bob@b.test>
+To: Ann <ann@a.test>
+Subject: Open this
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+
+   http://192.0.2.7/login?id=7
+

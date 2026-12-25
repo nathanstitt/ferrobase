@@ -104,6 +104,7 @@ fn prepare(
         read,
         expect: Vec::new(),
         also: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(also)))),
+        events: Vec::new(),
         seat: crate::seat::SeatSlot::Absent,
         span: crate::TraceContext::capture(),
         reply,

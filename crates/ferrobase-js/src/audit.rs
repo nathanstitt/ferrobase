@@ -1,13 +1,13 @@
 //! The registry `ferrobase.audit` of the core (design `docs/specs/2026-12-22-audit-core-design.md`, section 3.2): a JS
 //! package registers a collection of its own for the audit log with
-//! `registries.provide('ferrobase.audit', { collection, fields, parent })`. The value check here sees the shape only;
+//! `registries.provide('ferrobase.audit', { collection, fields, redact, parent, readers })`. The value check here sees the shape only;
 //! the checks against the schema run after the registrations of a load (`Registrations::check_with`), so a refused entry
 //! refuses the bundle before a swap. The follower ([`follow`]) gives the entries of each new generation to the writer
 //! (`Database::install_audit`).
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ferrobase_data::{AuditRegistration, Database, DbError, PackageName};
+use ferrobase_data::{AuditInstall, AuditReaders, AuditRegistration, Database, DbError, PackageName};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -30,15 +30,30 @@ pub const AUDIT_DECL: RegistryDecl = RegistryDecl {
 };
 
 /// The members of a value.
-const MEMBERS: [&str; 3] = ["collection", "fields", "parent"];
+const MEMBERS: [&str; 5] = ["collection", "fields", "redact", "parent", "readers"];
 
-/// The shape of a value: `{ collection: string, fields: string[], parent?: string }`, with no other member.
+/// The shape of a value: `{ collection: string, fields: string[], redact?: string[], parent?: string, readers?: 'rule' |
+/// 'managers' }`, with no other member. `redact` is empty and `readers` is `rule` when it is not given.
 fn check_value(value: &Value) -> Result<(), ValueFault> {
     let Value::Object(members) = value else {
-        return Err(ValueFault::new("$", "is not an object with collection, fields and parent"));
+        return Err(ValueFault::new("$", "is not an object with collection, fields, redact, parent and readers"));
     };
     if let Some(other) = members.keys().find(|key| !MEMBERS.contains(&key.as_str())) {
-        return Err(ValueFault::new(format!("$.{other}"), "is not a member: an entry has collection, fields and parent"));
+        return Err(ValueFault::new(format!("$.{other}"), "is not a member: an entry has collection, fields, redact, parent and readers"));
+    }
+    match members.get("redact") {
+        None => {}
+        Some(Value::Array(redact)) => {
+            if let Some(index) = redact.iter().position(|field| !field.is_string()) {
+                return Err(ValueFault::new(format!("$.redact[{index}]"), "is not a text"));
+            }
+        }
+        Some(_) => return Err(ValueFault::new("$.redact", "is not a list")),
+    }
+    match members.get("readers") {
+        None => {}
+        Some(Value::String(text)) if AuditReaders::parse(text).is_some() => {}
+        Some(_) => return Err(ValueFault::new("$.readers", "is not 'rule' or 'managers'")),
     }
     match members.get("collection") {
         None => return Err(ValueFault::new("$.collection", "is missing")),
@@ -63,11 +78,19 @@ fn check_value(value: &Value) -> Result<(), ValueFault> {
 pub(crate) fn registration_of(package: &PackageName, value: &Value) -> Option<AuditRegistration> {
     let text = |value: &Value| value.as_str().map(str::to_string);
     let fields = value.get("fields")?.as_array()?.iter().map(text).collect::<Option<Vec<_>>>()?;
+    let redact = match value.get("redact") {
+        None => Vec::new(),
+        Some(redact) => redact.as_array()?.iter().map(text).collect::<Option<Vec<_>>>()?,
+    };
     let parent = match value.get("parent") {
         None => None,
         Some(parent) => Some(text(parent)?),
     };
-    Some(AuditRegistration { package: package.clone(), collection: text(value.get("collection")?)?, fields, parent })
+    let readers = match value.get("readers") {
+        None => AuditReaders::Rule,
+        Some(readers) => AuditReaders::parse(readers.as_str()?)?,
+    };
+    Some(AuditRegistration { package: package.clone(), collection: text(value.get("collection")?)?, fields, redact, parent, readers })
 }
 
 /// The entries of the registry in the current generation of `pool`: none when its catalogue does not declare it.
@@ -86,13 +109,14 @@ pub fn provided(pool: &Pool) -> Result<Vec<AuditRegistration>, RegistryError> {
 
 /// Gives the entries of the current generation of `pool` to the writer of `database`: each batch after the answer
 /// records them. `stamp` is the number of the live generation that serves `pool`; the writer ignores an install older
-/// than its set and answers `false` (`Database::install_audit`). It blocks on the writer.
+/// than its set (`AuditInstall::Stale`), and an install after its orderly stop changes nothing (`AuditInstall::Stopped`,
+/// `Database::install_audit`). It blocks on the writer.
 ///
 /// # Errors
 ///
 /// `registry_form` as for [`provided`]; `audit_registration` when the writer refuses an entry (its schema changed since
-/// the load); `server_busy` when the writer has stopped.
-pub fn install(pool: &Pool, database: &Database, stamp: u64) -> Result<bool, DbError> {
+/// the load); `server_busy` when the writer died.
+pub fn install(pool: &Pool, database: &Database, stamp: u64) -> Result<AuditInstall, DbError> {
     let provided = provided(pool).map_err(|error| DbError { code: error.code(), message: error.to_string(), field: None, reason: None })?;
     database.install_audit(provided, stamp)
 }
@@ -118,7 +142,8 @@ pub type CurrentPool = Arc<dyn Fn() -> Option<(u64, Arc<Pool>)> + Send + Sync>;
 /// pool), it installs the entries of the pool of `pool()` on the writer of `database`, with the number of its
 /// generation as the stamp. Between a swap and its install, a batch records the old set (plan risk R3). An install that
 /// an operation made old before the writer ran it changes nothing (`audit_install_stale`, debug). The task ends when
-/// `swaps` ends, `pool()` gives `None`, or the database is gone.
+/// `swaps` ends, `pool()` gives `None`, the database is gone, or an install finds the writer stopped in order
+/// (`audit_install_after_stop`, info: the server stops, and nothing is lost).
 ///
 /// # Errors
 ///
@@ -138,18 +163,29 @@ pub fn follow(pool: CurrentPool, mut swaps: watch::Receiver<u64>, database: Weak
             let context = crate::TraceContext::capture();
             let installed = ferrobase_log::spawn_blocking(move || context.run(|| install(&pool, &database, stamp))).await;
             match installed {
-                Ok(Ok(false)) => {
+                Ok(Ok(AuditInstall::Stale)) => {
                     tracing::debug!(
                         event = "audit_install_stale",
                         stamp,
                         "audit_install_stale: a newer generation installed its audit entries first; its set stays"
                     );
                 }
-                Ok(Ok(true)) => {
+                Ok(Ok(AuditInstall::Installed)) => {
                     tracing::info!(
                         event = "audit_installed",
                         "audit_installed: the writer records the audit entries of the current server code"
                     );
+                }
+                // The server stops (a swap can come just before its stop): no later batch reads a set, and no later
+                // install can run, so the follower ends.
+                Ok(Ok(AuditInstall::Stopped)) => {
+                    tracing::info!(
+                        event = "audit_install_after_stop",
+                        stamp,
+                        "audit_install_after_stop: the writer stopped before the install; no batch records audit entries any more"
+                    );
+                    sender.send_modify(|count| *count += 1);
+                    return;
                 }
                 Ok(Err(error)) => {
                     tracing::error!(event = "audit_install_failed", code = error.code, error = %error.message, "audit_install_failed: the audit entries of the new server code were not installed; the old set stays");

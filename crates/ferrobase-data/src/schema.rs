@@ -24,7 +24,8 @@ use crate::{
 /// The `formatVersion` of the compiled schema that this crate reads. Format 5 holds the additions of two
 /// parts; no release reads 5 yet, so neither changes the number: the `search` of a collection (1d), and a rule's
 /// `_in` whose left side is a user value, as the core's manager roles use it (1c, ruling R-a), and the session values
-/// `{"_session": "mfa"}` and `{"_session": "kind"}` of a rule (1c spec section 22a). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
+/// `{"_session": "mfa"}`, `{"_session": "kind"}`, `{"_session": "package"}` and `{"_session": "reason"}` of a rule (1c
+/// spec section 22a; the last two from the package-sessions plan). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
 /// `thumbs` (part 1e-2).
 pub const FORMAT_VERSION: u64 = 6;
@@ -1242,18 +1243,45 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             return Err(invalid(None, "an index needs at least one field".into()));
         }
         let mut seen = BTreeSet::new();
+        let mut after_seq = false;
         for (place, field_name) in index.fields.iter().enumerate() {
             // The unique index of `id` serves a read by `id`, and a unique index that holds `id` is always unique. A
             // plain index can end with `id`: a read with equalities on its other fields then reads in `id` order from
             // the index, with no sort and no read of the rows before a cursor (a read in pages by `id`).
             if field_name == "id" {
-                if place == 0 || place + 1 != index.fields.len() || index.unique {
+                // Right after `_seq`, `id` ends the keys of the full order, and covering fields can follow it.
+                let after_seq_now = place > 0 && index.fields.get(place - 1).is_some_and(|before| before == "_seq");
+                let last = place + 1 == index.fields.len();
+                if place == 0 || index.unique || !(after_seq_now || (last && !after_seq)) {
                     return Err(invalid(
                         Some(field_name),
-                        "an index names id only as the last field of a plain index of two or more fields: the primary key indexes it already"
+                        "an index names id only as the last field of a plain index of two or more fields, or right after _seq: the primary key indexes it already"
                             .into(),
                     ));
                 }
+                continue;
+            }
+            // `_seq` is the sequence number of the commit, a column but not a field: rows with equal values of the fields
+            // before it (the rows of one ms) then read in commit order from the index. Two rows of one commit share it,
+            // so a read that needs a full order ends with `id`. The rule of its place protects three things:
+            // - It is not the first field: the system index `ix_<table>:_seq` already reads by `_seq` alone.
+            // - The index is not unique: the rows of one commit share `_seq`, so a unique index would refuse the writes
+            //   of one commit, and a `conflict` on a column that no client reads would tell something about other rows.
+            // - No second `_seq`, and `id` only right after it: (`_seq`, `id`) ends the full order of the rows, and an
+            //   `id` after a covering field would not be a key of that order.
+            // Fields after `_seq` are allowed. `_seq` has a new value at each commit, so a field after it is never a key
+            // of a read or of the order: it only covers a term, which a read then takes from the index with no read of
+            // the row (`audit`: the collection of the rows of one actor). Such a field changes none of the three: the
+            // index stays plain (no `conflict`, so nothing to learn), and each field after `_seq` has the checks of each
+            // field of an index below.
+            if field_name == "_seq" {
+                if place == 0 || index.unique || after_seq {
+                    return Err(invalid(
+                        Some(field_name),
+                        "an index names _seq once, after another field, in a plain index; only id and fields can come after it".into(),
+                    ));
+                }
+                after_seq = true;
                 continue;
             }
             match collection.fields.get(field_name) {

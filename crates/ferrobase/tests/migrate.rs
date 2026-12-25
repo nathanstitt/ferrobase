@@ -597,7 +597,8 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
             "0005_groups.sql",
             "0006_app_passwords.sql",
             "0007_users_deleted.sql",
-            "0008_audit.sql"
+            "0008_audit.sql",
+            "0009_users_demo_package.sql"
         ]
     );
     // The example also has `calendar`, `contacts`, `drive` and their peer `dav`. The order is the subject of

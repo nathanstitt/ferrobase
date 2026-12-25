@@ -547,6 +547,44 @@ async fn a_redirect_target_that_does_not_resolve_fails() {
     }
 }
 
+/// Plan nb-nb5 (R5c): Metro's uniwind wrapper calls Metro's resolver, which falls back on an `exports` miss. When the
+/// `exports` of uniwind do not list `./components` (the target of a `react-native` import), the redirect resolves
+/// without `exports` (here to `components.js`) and gives one `exports_fallback` warning for each importer.
+#[tokio::test]
+async fn a_redirect_target_that_the_exports_miss_falls_back() {
+    let (_work, app) = fixture_app();
+    let uniwind = app.join("node_modules/uniwind");
+    let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(uniwind.join("package.json")).unwrap()).unwrap();
+    let exports = manifest["exports"].as_object_mut().expect("uniwind has `exports`");
+    assert!(exports.remove("./components").is_some(), "uniwind's `exports` have no `./components`");
+    std::fs::write(uniwind.join("package.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    std::fs::write(uniwind.join("components.js"), "export * from './src/components'\n").unwrap();
+    let fallback = " react-native -> node_modules/uniwind/components.js";
+    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Ios, ReactCompiler::FromApp)
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {error}"));
+    let lines: Vec<&String> = found.redirected.iter().filter(|line| line.contains(" react-native -> ")).collect();
+    let wrong: Vec<&&String> = lines.iter().filter(|line| !line.ends_with(fallback)).collect();
+    assert!(wrong.is_empty(), "redirects of react-native that did not fall back: {wrong:#?}");
+    let app_importers: std::collections::BTreeSet<String> =
+        lines.iter().filter(|line| line.starts_with("app/")).map(|line| line.trim_end_matches(fallback).to_string()).collect();
+    assert!(!app_importers.is_empty(), "no import of react-native in the app was redirected: {:#?}", found.redirected);
+    let out = ferrobase_testlog::private_tempdir();
+    let output = build_native(&app, &out.path().join("native"), &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {error}"));
+    let warnings: Vec<_> = output.warnings.iter().filter(|w| w.code == "exports_fallback").collect();
+    let root = app.display().to_string();
+    let bad: Vec<_> = warnings
+        .iter()
+        .filter(|w| !w.message.contains("`uniwind`") || !w.message.contains("`uniwind/components`") || w.message.contains(&root))
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    let warned: std::collections::BTreeSet<String> =
+        warnings.iter().filter_map(|w| w.file.clone()).filter(|file| file.starts_with("app/")).collect();
+    assert_eq!(warned, app_importers, "the warnings of the app's files are not the app's redirected imports");
+}
+
 /// An app that does not list uniwind resolves as before: `react-native` is React Native, also with uniwind installed.
 #[tokio::test]
 async fn app_without_uniwind_gets_react_natives_components() {

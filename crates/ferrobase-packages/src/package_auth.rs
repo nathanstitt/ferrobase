@@ -384,7 +384,7 @@ mod tests {
     }
 
     fn signed_in() -> User {
-        session_user(test_id("ann").into(), "member".to_owned(), SessionKind::User, false)
+        session_user(test_id("ann").into(), "member".to_owned(), SessionKind::User, false, None, None)
     }
 
     /// A caller with the session kind of server code is refused (500), never given to the route. The twin: a sign-in.

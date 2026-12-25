@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock, Weak},
 };
 
-use ferrobase_data::{Busy, Commit, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError, grants::Grants};
+use ferrobase_data::{Busy, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError, grants::Grants};
 use ferrobase_js::{Bundle, Pool};
 
 use crate::backend::{BackendInputs, Ledger};
@@ -257,51 +257,6 @@ impl Live {
     }
 }
 
-/// The per-instance cell that `on_commit` reads at each commit (ruling 16, row 74): the pool whose `after` listener gets
-/// the commit. The swap of an operation replaces it. It holds the pool weakly: the database holds this cell (through its
-/// `on_commit`), and the pool holds the database, so a strong hold would make a cycle that keeps both open.
-pub(crate) struct CommitCell {
-    pool: RwLock<Weak<Pool>>,
-    /// True after the first [`CommitCell::set`]: a pool that is gone from then on is a lost `after` run, which is logged.
-    was_set: std::sync::atomic::AtomicBool,
-}
-
-impl CommitCell {
-    /// A cell with no pool: a commit runs no `after` hook until [`CommitCell::set`].
-    pub(crate) fn new() -> Arc<CommitCell> {
-        Arc::new(CommitCell { pool: RwLock::new(Weak::new()), was_set: std::sync::atomic::AtomicBool::new(false) })
-    }
-
-    /// The pool of the next commits.
-    pub(crate) fn set(&self, pool: &Arc<Pool>) {
-        *self.pool.write().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(pool);
-        self.was_set.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// The pool now, when one is set and runs.
-    pub(crate) fn pool(&self) -> Option<Arc<Pool>> {
-        self.pool.read().unwrap_or_else(PoisonError::into_inner).upgrade()
-    }
-
-    /// The listener of `Options::on_commit`: the `after` listener of the pool of the cell at each commit. It never waits.
-    pub(crate) fn listener(self: &Arc<Self>) -> impl Fn(Arc<Commit>) + Send + 'static {
-        let cell = self.clone();
-        move |commit: Arc<Commit>| {
-            if let Some(pool) = cell.pool() {
-                (pool.after_listener())(commit);
-            } else if cell.was_set.load(std::sync::atomic::Ordering::SeqCst) {
-                // The generation holds the pool while it serves, so this is a stop or a defect: the `after` runs of the
-                // commit are lost, and the log says so.
-                tracing::warn!(
-                    event = "after_hooks_lost",
-                    seq = commit.seq,
-                    "after_hooks_lost: the pool of the commits is gone; no after hook runs for this commit"
-                );
-            }
-        }
-    }
-}
-
 /// The server code of the hub (fact C30, `hub.attach_server_code`): the pool of the current generation at each write.
 /// It holds the live value weakly: the hub is held by the start, and the live value holds the pool, which holds the
 /// database whose commits reach the hub.
@@ -353,6 +308,14 @@ impl ServerCode for LiveCode {
             None => Err(Busy),
         }
     }
+}
+
+/// The code source of the data handles over `live`: at each call, the pool of the current generation and its writer
+/// generation, read one time ([`LiveCode::pinned`]). The handles of the Rust packages and the record route of
+/// `test-server` both take it. It holds `live` weakly, as [`LiveCode`].
+pub(crate) fn pinned_code_of(live: &Arc<Live>) -> ferrobase_packages::package_data::CodeSource {
+    let code = LiveCode(Arc::downgrade(live));
+    crate::rust_runtime::pinned_code(move || code.pinned())
 }
 
 /// The test route `GET /_test/live` (feature `test-support`): the number, the build ids and the schema version of the

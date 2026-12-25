@@ -116,7 +116,18 @@ impl HookTimer for TestTimer {
 
 /// A bundle of the text `code`.
 pub fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
+    single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
+}
+
+/// `Bundle::single` of `code` after the fingerprint step of the server build (ruling B of g88): each `hooks.after` call
+/// gets the hash of its function, as a built bundle gives it. A test of the code with no hash calls `Bundle::single`.
+pub fn single(package: ferrobase_data::PackageName, code: impl Into<String>, map: Option<String>, build_id: &str) -> Bundle {
+    Bundle::single(package, fingerprinted(&code.into()), map, build_id)
+}
+
+/// The text `code` after the fingerprint step of the server build. A refusal of the step fails the test.
+pub fn fingerprinted(code: &str) -> String {
+    ferrobase_build::fingerprint_server_code(code).unwrap_or_else(|refusal| panic!("the build refuses the test code: {refusal}"))
 }
 
 /// The shared kind of the tests: 8 calls, 16 MiB for each call, a turn limit of 1 h, no idle runtime. A test names
@@ -665,6 +676,30 @@ pub fn pool_timed(body: &str, settings: PoolSettings) -> (Arc<Pool>, Arc<TestTim
     }
 }
 
+/// Starts the after runner of `pool` on `db` (ruling 8 of g88): it runs the `after` rows that the commits of `db` store,
+/// with `JobSettings::for_after` of the pool's settings. Call it in a tokio runtime.
+pub fn after_runner(pool: &Arc<Pool>, db: &Arc<ferrobase_data::Database>) -> Arc<ferrobase_js::Jobs> {
+    after_runner_with(pool, db, ferrobase_js::JobSettings::for_after(pool.settings()))
+}
+
+/// `after_runner` with `settings` (a test of the attempts or the backlog level gives its own).
+pub fn after_runner_with(
+    pool: &Arc<Pool>,
+    db: &Arc<ferrobase_data::Database>,
+    settings: ferrobase_js::JobSettings,
+) -> Arc<ferrobase_js::Jobs> {
+    ferrobase_js::Jobs::start(pool.clone(), db.clone(), settings)
+        .unwrap_or_else(|error| panic!("the after runner did not start: {error:?}"))
+}
+
+/// Waits until `after` has no `after` row that runs or is due (`server.hooks.settled()`); a wait past `HANG_GUARD`
+/// fails the test.
+pub async fn settle(after: &ferrobase_js::Jobs) {
+    if tokio::time::timeout(HANG_GUARD, after.idle()).await.is_err() {
+        panic!("the after runs did not settle in {HANG_GUARD:?}");
+    }
+}
+
 /// The collection `notes/notes`.
 pub fn notes() -> CollectionName {
     CollectionName::parse("notes/notes").unwrap()
@@ -940,8 +975,9 @@ jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
             client: None,
             body: None,
             request_id: format!("request-{package}-{path}"),
+            session_slot: None,
         };
-        let limits = ferrobase_js::RouteLimits { call: HOUR, stream_call: HOUR, wait };
+        let limits = ferrobase_js::RouteLimits { call: HOUR, call_wall: HOUR, stream_call: HOUR, wait };
         let pool = self.pool.clone();
         ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits).await })
     }
@@ -971,6 +1007,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
         origin: Origin::new(format!("job-{name}"), None),
         limit,
+        wall_limit: ferrobase_js::call_backstop(limit),
         job: None,
         route: None,
         seq: None,

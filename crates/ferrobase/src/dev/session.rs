@@ -1560,8 +1560,15 @@ impl DevSession {
         // holds the lock of the directory).
         crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&data, &app))?;
         let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&data))?;
-        let mut loaded =
-            BackendInputs::load(&app, &auth_inputs.settings.manager_roles, rust, Arc::default(), &operator, Some(&data)).await?;
+        let mut loaded = BackendInputs::load(
+            &app,
+            &crate::core_package::ManagerRoles::of(&auth_inputs.settings),
+            rust,
+            Arc::default(),
+            &operator,
+            Some(&data),
+        )
+        .await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
         let binds = crate::listener_settings::resolve(&package_layers, &registry)?;
         // The limits of the JS listeners, from the layers as for `serve` (plan 3c-2, ruling 4): the pool takes
@@ -1612,7 +1619,10 @@ impl DevSession {
         // start (plan 4d, ruling 21).
         let counts = ferrobase_js::EngineCounts::new();
         let in_place_env = match &seed_on {
-            Some(on) => crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts).await?,
+            Some(on) => {
+                let timer = crate::hook_timer(&settings);
+                crate::seed_snapshot::seed_at_start(&inputs, &data, on, &auth, &settings.server_code, &counts, &timer).await?.in_place
+            }
             None => None,
         };
         // One convert service for the whole session: a reload of the backend keeps its places. `dev` reads no `convert.*`
@@ -1641,7 +1651,7 @@ impl DevSession {
                 env,
                 start_ms: on.start_ms,
                 utc_offset_minutes: on.utc_offset_minutes,
-                limit: on.limit,
+                limit: crate::seed_run::SeedLimit::timer(on.limit),
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
             };
@@ -1949,7 +1959,12 @@ impl DevSession {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(shared.plain_http.clone())
-            .with_rust(shared.rust_source()),
+            .with_rust(shared.rust_source())
+            // A browser start of a route needs an origin of this listener, the list that its guard applies.
+            .with_origins({
+                let lists = lists.clone();
+                Box::new(move |origin| lists.origin(origin))
+            }),
         ));
         // The one value of the session: the listeners share its claim cache.
         let top_level = shared.top_level.clone();
@@ -2704,7 +2719,7 @@ impl DevSession {
                 BackendInputs::load_reading(
                     &self.app,
                     &mut read,
-                    &self.auth.settings.manager_roles,
+                    &crate::core_package::ManagerRoles::of(&self.auth.settings),
                     rust,
                     config,
                     &operator,

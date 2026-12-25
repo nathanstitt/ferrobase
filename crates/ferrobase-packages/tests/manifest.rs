@@ -88,12 +88,14 @@ fn the_compiled_form() {
     let manifest = run(&dir, &base()).expect("compiles");
     assert_eq!(
         manifest.to_json().expect("json"),
-        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"csp":{"connectSrc":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{},"publicRoutes":null},"nativeModules":[]}"#
+        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"csp":{"connectSrc":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{},"publicRoutes":null,"only":[]},"nativeModules":[]}"#
     );
     // A text that an older binary stored has no `publicRoutes`: it reads as none.
     let old = r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":null,"migrations":null,"server":null,"seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":"routes","nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{}},"nativeModules":[]}"#;
     let stored: CompiledManifest = serde_json::from_str(old).expect("an old stored text reads");
     assert_eq!((stored.client.routes.as_deref(), stored.client.public_routes), (Some("routes"), None));
+    // Nor `only` (ruling 11 of plan wrong-side-imports): it reads as no folder.
+    assert!(stored.client.only.is_empty(), "{:?}", stored.client.only);
 
     let bare = ok(&base());
     assert_eq!((bare.schema, bare.migrations, bare.server, bare.seed), (None, None, None, None));
@@ -114,7 +116,7 @@ fn the_client_directories_have_defaults() {
     assert_eq!(manifest.client.help.as_deref(), Some("help"));
     let json = manifest.to_json().expect("json");
     assert!(
-        json.contains(r#""client":{"routes":"routes","nav":null,"settings":[],"help":"help","helpTokens":{},"slotTypes":{},"slots":{},"publicRoutes":null}"#),
+        json.contains(r#""client":{"routes":"routes","nav":null,"settings":[],"help":"help","helpTokens":{},"slotTypes":{},"slots":{},"publicRoutes":null,"only":[]}"#),
         "{json}"
     );
 }
@@ -137,7 +139,7 @@ fn public_routes_is_a_path_with_no_default() {
     let (_tmp, dir) = package(&["public-routes/", "routes/"]);
     let named = run(&dir, &with(&[("client", json!({"publicRoutes": "public-routes"}))])).expect("compiles");
     assert_eq!(named.client.public_routes.as_deref(), Some("public-routes"));
-    assert!(named.to_json().expect("json").contains(r#""slots":{},"publicRoutes":"public-routes"}"#));
+    assert!(named.to_json().expect("json").contains(r#""slots":{},"publicRoutes":"public-routes","only":[]}"#));
 
     let unnamed = run(&dir, &base()).expect("compiles");
     assert_eq!((unnamed.client.routes.as_deref(), unnamed.client.public_routes), (Some("routes"), None));
@@ -180,6 +182,137 @@ fn a_link_cannot_make_the_public_routes_the_routes() {
     assert_eq!((error.code, error.field.as_str()), ("manifest_client", "client.publicRoutes"), "{error}");
 }
 
+/// Ruling 11 of plan wrong-side-imports: `client.only` names folders of the package, and the compiled form drops the one
+/// trailing `/`. No key is no folder (ruling 12).
+#[test]
+fn client_only_names_folders() {
+    let (_tmp, dir) = package(&["client/", "ui/"]);
+    let named = run(&dir, &with(&[("client", json!({"only": ["client/", "ui"]}))])).expect("compiles");
+    assert_eq!(named.client.only, ["client", "ui"]);
+    let json = named.to_json().expect("json");
+    assert!(json.contains(r#""publicRoutes":null,"only":["client","ui"]}"#), "{json}");
+
+    let unnamed = run(&dir, &base()).expect("compiles");
+    assert_eq!(unnamed.client.only, Vec::<String>::new());
+}
+
+/// One row of `client_only_refusals`: the files and links of the package, the other manifest keys, the value of
+/// `client.only`, and the code, field and a part of the message of the refusal.
+struct OnlyRow {
+    name: &'static str,
+    files: Vec<String>,
+    links: &'static [(&'static str, &'static str)],
+    extra: Vec<(&'static str, Value)>,
+    only: Value,
+    code: &'static str,
+    field: &'static str,
+    message: &'static str,
+}
+
+fn only_row(name: &'static str, files: &[&str], only: Value, code: &'static str, field: &'static str, message: &'static str) -> OnlyRow {
+    let files = files.iter().map(|file| (*file).to_string()).collect();
+    OnlyRow { name, files, links: &[], extra: Vec::new(), only, code, field, message }
+}
+
+/// Ruling 11 of plan wrong-side-imports: each bad value of `client.only` is refused (fail closed), and the server build
+/// never gets a start inside a client-only folder, by the text or by a link inside the package. The twin is
+/// `client_only_names_folders`.
+#[test]
+fn client_only_refusals() {
+    const NOT_RELATIVE: &str = "not a relative path";
+    const HIDDEN: &str = "must not start with . or be node_modules";
+    const SERVER: &str = "must not be server";
+    const ON_DISK: &str = "real directory";
+    let seventeen: Vec<String> = (0..17).map(|n| format!("d{n}/")).collect();
+    let seventeen_names: Vec<String> = (0..17).map(|n| format!("d{n}")).collect();
+    let rows = vec![
+        only_row("climbs out", &["client/"], json!(["../x"]), "manifest_path", "client.only[0]", NOT_RELATIVE),
+        only_row("no folder", &["client/"], json!(["x"]), "manifest_path", "client.only[0]", "does not exist"),
+        only_row("a file", &["schema.ts"], json!(["schema.ts"]), "manifest_path", "client.only[0]", "not a directory"),
+        only_row("hidden", &[".hidden/"], json!([".hidden"]), "manifest_client", "client.only[0]", HIDDEN),
+        only_row("node_modules", &["node_modules/x/"], json!(["node_modules/x"]), "manifest_client", "client.only[0]", HIDDEN),
+        only_row("twice", &["client/"], json!(["client", "client/"]), "manifest_client", "client.only[1]", "two times"),
+        only_row("nested", &["client/a/"], json!(["client", "client/a"]), "manifest_client", "client.only[1]", "inside another"),
+        only_row(
+            "nested, outer last",
+            &["client/a/"],
+            json!(["client/a", "client"]),
+            "manifest_client",
+            "client.only[1]",
+            "inside another",
+        ),
+        only_row("server", &["server/"], json!(["server"]), "manifest_client", "client.only[0]", SERVER),
+        only_row("inside server", &["server/ui/"], json!(["server/ui"]), "manifest_client", "client.only[0]", SERVER),
+        only_row("the package", &["client/"], json!(["."]), "manifest_path", "client.only[0]", NOT_RELATIVE),
+        OnlyRow {
+            extra: vec![("seed", json!("lib/seed.ts"))],
+            ..only_row("holds the seed", &["lib/seed.ts"], json!(["lib"]), "manifest_client", "client.only[0]", "the seed")
+        },
+        OnlyRow {
+            extra: vec![("schema", json!("lib/schema.ts"))],
+            ..only_row("holds the schema", &["lib/schema.ts"], json!(["lib"]), "manifest_client", "client.only[0]", "the schema")
+        },
+        OnlyRow {
+            extra: vec![("server", json!("api/index.ts"))],
+            ..only_row("holds the server entry", &["api/index.ts"], json!(["api"]), "manifest_client", "client.only[0]", "the server entry")
+        },
+        only_row("migrations", &["migrations/"], json!(["migrations"]), "manifest_client", "client.only[0]", "the migrations"),
+        OnlyRow {
+            files: seventeen,
+            ..only_row("17 entries", &[], json!(seventeen_names), "manifest_client", "client.only", "more than 16")
+        },
+        only_row("two slashes", &["client/"], json!(["client//"]), "manifest_path", "client.only[0]", NOT_RELATIVE),
+        OnlyRow {
+            links: &[("ui", "server")],
+            ..only_row("a link to server", &["server/"], json!(["ui"]), "manifest_client", "client.only[0]", ON_DISK)
+        },
+        OnlyRow {
+            links: &[("a", "client")],
+            ..only_row("one directory twice", &["client/"], json!(["client", "a"]), "manifest_client", "client.only[1]", ON_DISK)
+        },
+    ];
+    for row in rows {
+        let files: Vec<&str> = row.files.iter().map(String::as_str).collect();
+        let (_tmp, dir) = package(&files);
+        for (link, target) in row.links {
+            symlink(dir.join(target), dir.join(link)).expect("link");
+        }
+        let mut extra = row.extra.clone();
+        extra.push(("client", json!({ "only": row.only })));
+        let result = run(&dir, &with(&extra));
+        assert!(result.is_err(), "{}: expected Err({}), got Ok", row.name, row.code);
+        let Err(error) = result else { continue };
+        assert_eq!((error.code, error.field.as_str()), (row.code, row.field), "{}: {error}", row.name);
+        assert!(error.message.contains(row.message), "{}: {error}", row.name);
+        assert!(error.message.len() < 300, "{}: an unbounded text is not echoed", row.name);
+    }
+    // The twins: a sibling folder, a folder beside the starts of the server, and a link to a folder that no entry names.
+    let (_tmp, dir) = package(&["client/", "client-b/", "server/index.ts", "migrations/", "seed.ts", "schema.ts", "ui/"]);
+    symlink(dir.join("ui"), dir.join("view")).expect("link");
+    let twin = run(&dir, &with(&[("client", json!({"only": ["client", "client-b", "view"]}))])).expect("apart");
+    assert_eq!(twin.client.only, ["client", "client-b", "view"]);
+}
+
+/// Fix round 1 of Task 1 of plan wrong-side-imports: a path that a message repeats is escaped, so a control, line
+/// separator or bidi character of a manifest never reaches a terminal or a log raw. One rule for each path field.
+#[test]
+fn a_path_in_a_message_is_escaped() {
+    let (_tmp, dir) = package(&["client/"]);
+    for (raw, escaped) in [('\u{1b}', r"\u{1b}"), ('\u{2028}', r"\u{2028}"), ('\u{202e}', r"\u{202e}")] {
+        let text = format!("client{raw}x");
+        for (value, field) in
+            [(with(&[("client", json!({"only": [text.clone()]}))]), "client.only[0]"), (with(&[("schema", json!(text.clone()))]), "schema")]
+        {
+            let result = run(&dir, &value);
+            assert!(result.is_err(), "{field} {escaped}: expected Err(manifest_path), got Ok");
+            let Err(error) = result else { continue };
+            assert_eq!((error.code, error.field.as_str()), ("manifest_path", field), "{error}");
+            assert!(error.message.contains(&format!("client{escaped}x")), "{field}: the escaped form is in {:?}", error.message);
+            assert!(!error.message.contains(raw), "{field}: no raw {escaped} in {:?}", error.message);
+        }
+    }
+}
+
 #[test]
 fn help_tokens_name_a_string_setting() {
     let config = json!({
@@ -191,7 +324,10 @@ fn help_tokens_name_a_string_setting() {
     let tokens = |value: Value| with(&[("config", config.clone()), ("secrets", secrets.clone()), ("client", json!({"helpTokens": value}))]);
     let manifest = ok(&tokens(json!({"mail-host": {"setting": "mailHost"}})));
     let json = manifest.to_json().expect("json");
-    assert!(json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}},"slotTypes":{},"slots":{},"publicRoutes":null}"#), "{json}");
+    assert!(
+        json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}},"slotTypes":{},"slots":{},"publicRoutes":null,"only":[]}"#),
+        "{json}"
+    );
 
     let field = |value: Value| refused(&tokens(value), "manifest_client").field;
     assert_eq!(field(json!({"server-host": {"setting": "mailHost"}})), "client.helpTokens.server-host");

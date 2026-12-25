@@ -12,15 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, Decided, ExpandPlan, GUARD_ATTEMPTS, HookSession,
-    JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, Piece,
-    QueryError, ReadOptions, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, UserRead, Value as RowValue,
-    WriteClaim, WriteKey, Written, condition_from_str,
+    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, Decided, ExpandPlan,
+    GUARD_ATTEMPTS, HookSession, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess,
+    PackageGrants, PackageName, Piece, QueryError, ReadOptions, Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User,
+    UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::package_config::PackageSecretError;
+use crate::package_sessions::{AppSessions, CodeMail, EmailProof, MAX_PROOF_CODE_TTL_MS, MailCodeRequest, mail_problem};
 use crate::route_call::{CallerGone, RouteIdentity, RouteScope, RouteScopes, ScopeNeed};
 use crate::tokens::{self, SignRequest};
 use crate::user_reads::UserReads;
@@ -213,6 +214,14 @@ enum Request {
         /// The id of the row.
         id: RowId,
     },
+    /// `db.auditLog(query)`: a page of the audit log, on a reader. Full authority reads each row; a user reads as the
+    /// reader that the users row of that user gives, read in the read transaction of the page (`crate::audit_log`).
+    AuditLog {
+        /// Who reads.
+        authority: Authority,
+        /// The checked query.
+        query: AuditQuery,
+    },
     /// `channels.publish` (plan 2d-2, ruling 5): a message of server code to a channel of the package of the call.
     Publish {
         /// The text of the channel: `<package>.<name>`, then `:` and the key when the channel has one.
@@ -271,8 +280,8 @@ enum Secret {
     Sign { purpose: String, subject: String, data: String, ttl_ms: i64 },
     /// `tokens.verify`.
     Verify { text: Zeroizing<String>, purpose: String },
-    /// `codes.issue`.
-    Issue { purpose: String, subject: String, ttl_ms: i64, digits: usize },
+    /// `codes.issue`; `proof` is the mail of an email-proof code (`proof: 'email'`), which the server sends.
+    Issue { purpose: String, subject: String, ttl_ms: i64, digits: usize, proof: Option<CodeMail> },
     /// `codes.redeem`.
     Redeem { id: String, code: Zeroizing<String>, purpose: String },
 }
@@ -726,6 +735,26 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             data: serde_json::from_str(text_of(&message, "data", &name)?)
                 .map_err(|cause| invalid(&name, &format!("the data is not JSON: {cause}")))?,
         },
+        // `db.auditLog(query)`: on the global `db` (and `db.as(user)`), `ctx.db` of a route and `ctx.admin.db`; never on a
+        // transaction, a hook or a guard. Rust reads each field of the query again (`audit_log::query_of`).
+        "auditLog" => {
+            if !matches!(view, View::Global | View::Admin | View::Route) {
+                return Err(unavailable(&name, "the audit log is read on db, db.as(user), ctx.db and ctx.admin.db, not in a transaction"));
+            }
+            Request::AuditLog { authority, query: crate::audit_log::query_of(message.get("query"), &name)? }
+        }
+        // `db.audit.event(event)`: on the global `db`, `ctx.admin.db` (each also with `withActor`) and the handle of a
+        // transaction; never with `as`. The package is the package of the request, never a text of it; Rust checks each
+        // value again (`AuditEvent::new`), and the writer checks the collection against its schema.
+        "auditEvent" => {
+            if !matches!(view, View::Global | View::Admin | View::Transaction) || named.is_some() {
+                return Err(unavailable(
+                    &name,
+                    "an event is written by db, ctx.admin.db, db.withActor(userId) and the handle of a transaction",
+                ));
+            }
+            Request::Data(TxRequest::AuditEvent(event_of(&message, package, &name)?))
+        }
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
     let addressed = match &request {
@@ -785,7 +814,8 @@ fn authority_of(request: &mut Request) -> Option<&mut Authority> {
             | TxRequest::Aggregate { authority, .. }
             | TxRequest::Write { authority, .. },
         )
-        | Request::Read(ReadRequest { authority, .. }) => Some(authority),
+        | Request::Read(ReadRequest { authority, .. })
+        | Request::AuditLog { authority, .. } => Some(authority),
         _ => None,
     }
 }
@@ -806,19 +836,23 @@ fn caller_check(request: &mut Request, caller: &User) {
 /// that needs no check, and for a call with no caller.
 async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<RouteIdentity>, DbError> {
     let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
-    // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue, a
-    // KV write, and the issue or the use of a one-time code (each writes the table of the codes). A caller that is gone
+    // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue, an
+    // event of the audit log, a KV write, and the issue or the use of a one-time code (each writes the table of the codes). A caller that is gone
     // makes none of them, in any view that acts in the call of that caller. `tokens.sign` and `tokens.verify` write
+    // nothing.
+    // A read of the audit log reads the caller again too, as `ctx.auth.events` does: a caller whose session ended reads
     // nothing.
     let needs = matches!(
         parsed.request,
         Request::Begin
             | Request::Commit
+            | Request::AuditLog { .. }
             | Request::Secret(Secret::Issue { .. } | Secret::Redeem { .. })
             | Request::Data(
                 TxRequest::Write { .. }
                     | TxRequest::Sql { .. }
                     | TxRequest::Enqueue(_)
+                    | TxRequest::AuditEvent(_)
                     | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. } | KvOp::Limit { .. })
             )
     );
@@ -870,7 +904,18 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             &name,
             "the global db has no place in a route: use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority",
         )),
-        View::Admin if route.admin => Ok(()),
+        View::Admin if route.admin => {
+            // `ctx.admin.db.as(ctx.user)` names the caller: its read of the audit log has the checks of the caller on
+            // `ctx.db` (an API token or a session of the kind `server` is refused), as `can` and `authorize` check the
+            // caller's own id with its session.
+            let caller = fresh.or(route.caller.as_ref());
+            if matches!(parsed.request, Request::AuditLog { .. })
+                && let Some(identity) = caller.filter(|identity| parsed.named.as_ref().map(|user| &user.id) == Some(&identity.user.id))
+            {
+                crate::audit_log::caller_check(identity, &name)?;
+            }
+            Ok(())
+        }
         // A function rule of a channel acts only for its user (ruling 12 of plan 2d-2), also with an admin view that the
         // module kept from another call.
         View::Admin => Err(unavailable(&name, "a rule of a channel acts for its user: it has no ctx.admin.db")),
@@ -883,6 +928,9 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             };
             if parsed.named.as_ref().map(|user| &user.id) != Some(&identity.user.id) {
                 return Err(unavailable(&name, "ctx.db acts for the caller of the route, and for no other user"));
+            }
+            if matches!(parsed.request, Request::AuditLog { .. }) {
+                crate::audit_log::caller_check(identity, &name)?;
             }
             let writes = matches!(parsed.request, Request::Begin | Request::Data(TxRequest::Write { .. }));
             let needed = if writes { ScopeNeed::Write } else { ScopeNeed::Read };
@@ -909,6 +957,9 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             if matches!(parsed.request, Request::Data(TxRequest::Sql { .. })) {
                 return Err(unavailable(&name, "a transaction of ctx.db has no sql: it acts for the caller"));
             }
+            if matches!(parsed.request, Request::Data(TxRequest::AuditEvent(_))) {
+                return Err(unavailable(&name, "a transaction of ctx.db acts for the caller: write an event with ctx.admin.db"));
+            }
             let named = parsed.named.as_ref().map(|user| &user.id);
             if let Some(authority) = authority_of(&mut parsed.request) {
                 if named != Some(&caller.id) {
@@ -932,6 +983,29 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             Ok(())
         }
     }
+}
+
+/// The event of a request `{ op: 'auditEvent', event: { kind, collection, record, detail } }` of the package `package`.
+/// A field other than these four, and a value of the wrong type, are refused with `audit_event`, as each bad value is;
+/// `AuditEvent::new` checks the values.
+fn event_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Result<ferrobase_data::AuditEvent, DbError> {
+    let refuse = |why: String| error(ferrobase_data::AUDIT_EVENT, format!("{name}: {why}"));
+    let Some(Value::Object(event)) = message.get("event") else {
+        return Err(refuse("the event is an object: { kind, collection, record, detail }".to_string()));
+    };
+    if let Some(other) = event.keys().find(|key| !matches!(key.as_str(), "kind" | "collection" | "record" | "detail")) {
+        return Err(refuse(format!("an event has no field {other:?}")));
+    }
+    let text = |key: &str| match event.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(_) => Err(refuse(format!("the {key} of an event is text"))),
+    };
+    let kind = text("kind")?.unwrap_or_default();
+    let (collection, record) = (text("collection")?, text("record")?);
+    let detail = event.get("detail").cloned().unwrap_or(Value::Null);
+    ferrobase_data::AuditEvent::new(package, kind, collection, record, detail)
+        .map_err(|refusal| DbError { message: format!("{name}: {refusal}"), ..DbError::from(&refusal) })
 }
 
 fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<Option<String>, DbError> {
@@ -984,6 +1058,40 @@ fn take_text(message: &mut Map<String, Value>, key: &str, name: &str) -> Result<
     }
 }
 
+/// A refusal of an option of an email-proof code that the JS half checks too: `invalid_request` (the request came past
+/// the JS half).
+fn invalid_proof(name: &str, why: &str) -> DbError {
+    error("invalid_request", format!("{name}: {why}"))
+}
+
+/// The mail of an email-proof code of the request `{ …, proof: 'email', mail: { subject, text } }`; `None` when
+/// the request has no `proof` (or `proof` is null) and no `mail`. Each other form is `invalid_request`.
+fn proof_mail_of(message: &Map<String, Value>, name: &str) -> Result<Option<CodeMail>, DbError> {
+    let proof = message.get("proof").filter(|value| !value.is_null());
+    let mail = message.get("mail").filter(|value| !value.is_null());
+    match (proof, mail) {
+        (None, None) => Ok(None),
+        (Some(Value::String(kind)), Some(Value::Object(mail))) if kind == "email" => {
+            let text = |key: &str| match mail.get(key) {
+                Some(Value::String(text)) => Ok(text.clone()),
+                _ => Err(invalid_proof(name, &format!("mail.{key} must be a text"))),
+            };
+            // An HTML part could put the code in a URL that a remote image load or a link scanner opens.
+            if mail.contains_key("html") {
+                return Err(invalid_proof(name, "an email-proof mail is plain text: it has no html"));
+            }
+            if let Some(key) = mail.keys().find(|key| !matches!(key.as_str(), "subject" | "text")) {
+                let cut: String = key.chars().take(64).collect();
+                return Err(invalid_proof(name, &format!("{cut} is not a field of mail")));
+            }
+            Ok(Some(CodeMail { subject: text("subject")?, text: text("text")? }))
+        }
+        (Some(Value::String(kind)), _) if kind == "email" => Err(invalid_proof(name, "a code with proof 'email' needs mail")),
+        (Some(_), _) => Err(invalid_proof(name, "proof must be 'email'")),
+        (None, Some(_)) => Err(invalid_proof(name, "mail needs proof 'email'")),
+    }
+}
+
 /// The request of `tokens.sign`, `tokens.verify`, `codes.issue` or `codes.redeem`:
 /// `{ op, name, view, as, purpose, … }` with `subject`, `data` (JSON text) and `ttl` for a sign, `text` for a verify,
 /// `subject`, `ttl` and `digits` for an issue, and `id` and `code` for a redeem.
@@ -1003,6 +1111,7 @@ fn secret_of(op: &str, message: &mut Map<String, Value>, name: &str) -> Result<S
                 subject: text_of(message, "subject", name)?.to_string(),
                 ttl_ms: ttl_ms()?,
                 digits: digits.ok_or_else(|| invalid(name, "digits is a whole number"))?,
+                proof: proof_mail_of(message, name)?,
                 purpose,
             })
         }
@@ -1054,6 +1163,33 @@ fn token_value(pool: &Pool, package: &PackageName, name: &str, secret: &Secret) 
     }
 }
 
+/// What an email-proof issue needs after its checks: the service, the normal form of the email, and the mail.
+struct ProofIssue {
+    sessions: Arc<dyn AppSessions>,
+    email: String,
+    mail: CodeMail,
+}
+
+/// The checks of an email-proof code before it is made, in order: the ttl and the mail again (`invalid_request`; the JS
+/// half checks them first), a sessions service and a route call (`unavailable_here`), then the service's checks (the
+/// normal form of `subject`, class K).
+fn proof_issue(outside: &Outside, name: &str, ttl_ms: i64, subject: &str, mail: CodeMail) -> Result<ProofIssue, DbError> {
+    if ttl_ms > MAX_PROOF_CODE_TTL_MS {
+        return Err(invalid_proof(name, "the ttl of an email-proof code is at most 15 minutes"));
+    }
+    if let Some(problem) = mail_problem(&mail) {
+        return Err(invalid_proof(name, problem));
+    }
+    let sessions = outside.pool.sessions().ok_or_else(|| unavailable(name, "an email-proof code needs a server"))?;
+    let http = outside
+        .route
+        .as_ref()
+        .and_then(|route| route.http.as_ref())
+        .ok_or_else(|| unavailable(name, "an email-proof code works only in a route call"))?;
+    let email = sessions.code_check(&outside.package, http.client().ip, subject).map_err(|refusal| error(refusal.code, refusal.message))?;
+    Ok(ProofIssue { sessions, email, mail })
+}
+
 /// `codes.issue` or `codes.redeem`, outside a transaction: the keyed hash goes to the writer in its own small write
 /// transaction, with the claim of the request (a code of a call that ended before the writer reached it is not stored, and
 /// a redeem of such a call does not use the code).
@@ -1064,7 +1200,7 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
     #[cfg(feature = "test-support")]
     let pool = outside.pool.clone();
     match secret {
-        Secret::Issue { purpose, subject, ttl_ms, digits } => {
+        Secret::Issue { purpose, subject, ttl_ms, digits, proof } => {
             let limits_ok = tokens::purpose_ok(&purpose)
                 && tokens::subject_ok(&subject)
                 && (tokens::MIN_TTL_MS..=tokens::MAX_CODE_TTL_MS).contains(&ttl_ms)
@@ -1072,6 +1208,13 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             if !limits_ok {
                 return Err(invalid(name, "a purpose, a subject, a ttl or the digits are out of their limit"));
             }
+            // An email-proof code: the checks and the class K count come before the code is made, so a refused issue makes
+            // no row and sends no mail.
+            let proof = match proof {
+                None => None,
+                Some(mail) => Some(proof_issue(outside, name, ttl_ms, &subject, mail)?),
+            };
+            let subject = proof.as_ref().map_or(subject, |proof| proof.email.clone());
             let no_bytes = |cause: &dyn std::fmt::Display| error("server_error", format!("{name}: no random bytes: {cause}"));
             // The digits and the id come from the operating system also in a seeded pool, by design: the streams of a seed
             // are public, and a code protects an account.
@@ -1085,17 +1228,32 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             let stored_id = id.clone();
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
+            let kind = proof.as_ref().map(|_| "email");
             let stored = blocking(move || {
                 #[cfg(feature = "test-support")]
                 pool.note_for_tests("outside:code.issue");
-                database.code_issue(&package, &stored_id, &purpose, &subject, *mac, expires_at, Some(held))
+                database.code_issue(&package, &stored_id, &purpose, &subject, *mac, expires_at, kind, Some(held))
             })
             .await;
             drop(claim);
             stored?;
-            Ok(json!({ "id": id, "code": code.as_str() }))
+            let Some(ProofIssue { sessions, email, mail }) = proof else {
+                return Ok(json!({ "id": id, "code": code.as_str() }));
+            };
+            // The code goes only into the mail: the answer has the id alone. A mail that fails keeps the row, which
+            // expires; the caller gets the error of the mail.
+            let request = MailCodeRequest { package: outside.package.clone(), email, code, mail };
+            sessions.send_code(request).await.map_err(|refusal| error(refusal.code, refusal.message))?;
+            Ok(json!({ "id": id }))
         }
         Secret::Redeem { id, code, purpose } => {
+            // In a route call, class T of the client address comes first (decision D9): an address that failed too many
+            // email-proof redeems redeems no code now.
+            let http = outside.route.as_ref().and_then(|route| route.http.as_ref());
+            let guarded = http.and_then(|http| outside.pool.sessions().map(|sessions| (sessions, http.client().ip)));
+            if let Some((sessions, ip)) = &guarded {
+                sessions.proof_check(*ip).map_err(|refusal| error(refusal.code, refusal.message))?;
+            }
             // A text that is not a code of the right shape cannot match a row: no read, no try.
             if !ferrobase_data::is_ulid(&id) || !tokens::code_shape_ok(&code) || !tokens::purpose_ok(&purpose) {
                 return Err(tokens::invalid_code());
@@ -1112,8 +1270,20 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             .await;
             drop(claim);
             match answer? {
-                ferrobase_data::Redeemed::Subject(subject) => Ok(json!({ "subject": subject })),
-                ferrobase_data::Redeemed::Invalid => Err(tokens::invalid_code()),
+                ferrobase_data::Redeemed::Subject { subject, proof } => {
+                    // The stored subject of an email-proof code is the normal form of the email already. Only a route
+                    // call keeps the proof, in the slot of this attempt (R7).
+                    if proof && let Some(route) = outside.route.as_ref().filter(|route| route.http.is_some()) {
+                        route.proof.set(EmailProof { package: outside.package.clone(), email: subject.clone() });
+                    }
+                    Ok(json!({ "subject": subject }))
+                }
+                ferrobase_data::Redeemed::Invalid { proof } => {
+                    if proof && let Some((sessions, ip)) = &guarded {
+                        sessions.failed_proof(*ip);
+                    }
+                    Err(tokens::invalid_code())
+                }
             }
         }
         Secret::Sign { .. } | Secret::Verify { .. } => Err(invalid(name, "this is not a request of a code")),
@@ -1249,6 +1419,10 @@ pub(crate) fn hook_request(
             refuse(unavailable(name, "a guard, a hook or a data step reads no secret: secrets.get works in a route, a job or an after run"))
         }
         (_, _, Request::Seed { .. }) => refuse(unavailable(name, "only the transaction of a seed can send a seed request")),
+        (_, _, Request::AuditLog { .. }) => refuse(unavailable(
+            name,
+            "a guard, a hook or a data step does not read the audit log: read it in a route, a job or an after run",
+        )),
         // A guard, a hook and a data step read on the connection of their write (ruling 4 of plan user-sql-read).
         (_, _, Request::Read(_)) => refuse(unavailable(name, NO_READ_IN_A_LEASE)),
         // A guard, a `before` hook, a `beforeCommit` hook and a data step run inside a write that can still roll back, and
@@ -1399,12 +1573,16 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
             return Answer::Reply(serve_seed(outside, &name, view, in_transaction, (mark, collection, id)).await);
         }
         Request::Publish { channel, data } => return Answer::Reply(serve_publish(scope, outside, &name, &channel, data)),
+        Request::AuditLog { authority, query } => {
+            return Answer::Text(serve_audit_log(outside, &name, in_transaction.is_some(), authority, query).await);
+        }
         request => request,
     };
-    // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of
-    // a transaction. Each takes its order number when its request comes, also when the writer never runs it.
-    let keyed =
-        in_transaction.is_none() && view != View::Transaction && matches!(request, Request::Begin | Request::Data(TxRequest::Write { .. }));
+    // The writes of a job run that take a key (plan 2, Task 2B): a record write and an event outside a transaction, and
+    // the begin of a transaction. Each takes its order number when its request comes, also when the writer never runs it.
+    let keyed = in_transaction.is_none()
+        && view != View::Transaction
+        && matches!(request, Request::Begin | Request::Data(TxRequest::Write { .. } | TxRequest::AuditEvent(_)));
     if key.is_some() && !(keyed && outside.job.is_some()) {
         return Answer::Reply(TxReply::Failed(invalid(&name, "only a write or a transaction of a job run has a key")));
     }
@@ -1415,6 +1593,7 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         (_, _, Request::PackageSecret { .. }) => TxReply::Failed(invalid(&name, "a request of a secret was not served first")),
         (_, _, Request::Seed { .. }) => TxReply::Failed(invalid(&name, "a seed request was not served first")),
         (_, _, Request::Publish { .. }) => TxReply::Failed(invalid(&name, "a publish request was not served first")),
+        (_, _, Request::AuditLog { .. }) => TxReply::Failed(invalid(&name, "a read of the audit log was not served first")),
         (_, _, Request::Read(_)) => TxReply::Failed(invalid(&name, "a read request was not served first")),
         (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
         (Some(tx), View::Transaction, Request::Commit) => {
@@ -1457,6 +1636,28 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated, actor.as_ref()).await,
     };
     Answer::Reply(reply)
+}
+
+/// `db.auditLog(query)` outside a transaction, on a reader: full authority reads each row (`AuditReader::All`); a user
+/// reads as the reader of its users row, which the data layer reads in the read transaction of the page. While a
+/// transaction of the call is open the call holds the writer, and the read is refused, as each read of `db` is.
+async fn serve_audit_log(outside: &Outside, name: &str, in_transaction: bool, authority: Authority, query: AuditQuery) -> String {
+    if in_transaction {
+        return error_text(&unavailable(name, HOLDS_THE_WRITER));
+    }
+    let database = outside.database.clone();
+    let page = blocking(move || {
+        let page = match &authority {
+            Authority::Full => database.audit_log(AuditReader::All, &query),
+            Authority::User(user) => database.audit_log_as(user.id.as_str(), &query),
+        };
+        page.map_err(|refusal| DbError::from(&refusal))
+    })
+    .await;
+    match page.and_then(|page| serde_json::to_string(&page).map_err(|cause| error("server_error", format!("{name}: {cause}")))) {
+        Ok(text) => text,
+        Err(refusal) => error_text(&refusal),
+    }
 }
 
 /// The collections that the statements of `read` read so far, as their addresses.
@@ -1820,6 +2021,37 @@ async fn outside_request(
             .await;
             drop(claim);
             answered
+        }
+        TxRequest::AuditEvent(event) => {
+            // A commit of its own, with the claim of the request, as a record write has. In a job run it has the key of
+            // its order number, as a record write has (`serve_parsed`): a run again gets the stored number and writes
+            // nothing. A run again with another write at that place diverges (spec 11.4): the event goes out again as a
+            // new write with no key. An event in `db.transaction` has the key of the transaction.
+            let origin = write_origin(outside, actor);
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            let run = outside.job.clone();
+            // The stored answer is read before the writer, as `before_session` does for a record write: the claim
+            // begins once, so a divergence must be known before the first send.
+            let written = blocking(move || {
+                let events = vec![event];
+                let key = match key {
+                    Some(key) => match database.stored_job_events(&key, &events).map_err(|cause| DbError::from(&cause))? {
+                        Some(Err(refusal)) if run.as_ref().is_some_and(|run| run.diverges(&key, &DbError::from(&refusal))) => None,
+                        _ => Some(key),
+                    },
+                    None => None,
+                };
+                match key {
+                    Some(key) => database.write_job_events(origin, events, &key, held),
+                    None => database.write_events(origin, events, Some(held)),
+                }
+                .map_err(|cause| DbError::from(&cause))
+            })
+            .await;
+            drop(claim);
+            // `serve_outside` records the number of the commit for a call of `rpc.define`.
+            written.map(TxReply::Committed)
         }
         TxRequest::Commit { .. } | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
         // `parse` makes these only as `Request::Seed`, which `serve_parsed` serves on the handle of a seed's transaction.

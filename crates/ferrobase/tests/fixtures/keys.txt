@@ -22,6 +22,7 @@ auth.mfa.enrolMinutes Start Org false - dev
 auth.mfa.verifyMinutes Start Org false - dev
 auth.otp.enabled Start Org false - dev
 auth.otp.minutes Start Org false - dev
+auth.packageSessions.maxPerUser Start Org false - dev
 auth.passwordMinLength Start Org false - dev
 auth.refreshGraceSeconds Start Org false - dev
 auth.resetMinutes Start Org false - dev
@@ -34,6 +35,8 @@ auth.stepUpMinutes Start Org false - dev
 auth.throttle.accountFailures Start Org false - dev
 auth.throttle.addressFailures Start Org false - dev
 auth.throttle.mailsPerHour Start Org false - dev
+auth.throttle.packageCodesPerEmail Start Org false - dev
+auth.throttle.packageSessions Start Org false - dev
 auth.throttle.windowMinutes Start Org false - dev
 auth.urls.emailChange Start Org false - dev
 auth.urls.invite Start Org false - dev
@@ -102,6 +105,11 @@ log.sentry.environment Deployment Shard false - ignored
 log.sentry.sampleRate Deployment Shard false - ignored
 log.sqliteLevel Deployment Org false - ignored
 mail.from Deployment Org false - ignored
+mail.maxAttachmentBytes Deployment Org false - ignored
+mail.maxAttachments Deployment Org false - ignored
+mail.maxMessageBytes Deployment Org false - ignored
+mail.maxRecipients Deployment Org false - ignored
+mail.packageSendsPerMinute Deployment Org false - ignored
 mail.replyTo Deployment Org false - ignored
 mail.sendsPerMinute Deployment Org false - ignored
 mail.smtp.host Deployment Org false - ignored
@@ -141,6 +149,7 @@ serverCode.afterHookConcurrency Deployment Org false --after-hook-concurrency ig
 serverCode.beforeCommitLimitMs Deployment Org false --before-commit-limit-ms ignored
 serverCode.callLimitMs Deployment Org false --call-limit-ms ignored
 serverCode.callMemoryMaxMb Deployment Shard false --call-memory-max-mb ignored
+serverCode.callWallLimitMs Deployment Org false --call-wall-limit-ms ignored
 serverCode.failedJobRetentionDays Deployment Org false --failed-job-retention-days ignored
 serverCode.guardLimitMs Deployment Org false --guard-limit-ms ignored
 serverCode.hookDepth Deployment Org false --hook-depth ignored

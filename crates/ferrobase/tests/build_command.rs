@@ -388,6 +388,21 @@ fn a_server_module_error_reaches_the_command_in_json_and_in_text() {
     assert!(stderr(&text).lines().any(|l| l.starts_with("error: ") && l.contains("reads-fs")), "{}", stderr(&text));
 }
 
+/// Plan wrong-side-imports, Task 2: server code that reaches `react-dom/client` through an npm module fails with
+/// `client_code_imported`, and the message has the whole import chain.
+#[test]
+fn a_client_module_in_the_server_code_reaches_the_command_with_its_chain() {
+    let app = example_with_server_fixture("fixture-server-client-code");
+    let (result, _) = failure(app.path());
+    assert_eq!(result["error"]["code"], "client_code_imported", "{result}");
+    assert_eq!(result["error"]["file"], "node_modules/mailer/index.js", "{result}");
+    let message = result["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("import chain: packages/notes/server/index.ts > node_modules/mailer/index.js > react-dom/client"),
+        "{message}"
+    );
+}
+
 #[test]
 fn the_install_script_warning_of_the_server_module_reaches_the_command_in_json_and_in_text() {
     let app = example_with_server_fixture("fixture-server-install-script");
@@ -427,6 +442,7 @@ fn the_codes_of_the_server_module_are_in_the_readme() {
         "package_import_not_pure",
         "server_import_outside_package",
         "server_dir_removed",
+        "client_code_imported",
     ];
     for code in codes {
         let row = readme
