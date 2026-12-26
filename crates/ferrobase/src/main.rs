@@ -303,6 +303,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_kill_writer: bool,
+        /// A test setting (feature `test-support`): the first Yjs append waits for good before its commit.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_yjs_append: bool,
         /// A test setting (feature `test-support`): no limit of a hook, a call or the queue comes by real time.
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
@@ -1981,6 +1985,8 @@ async fn run(
             #[cfg(feature = "test-support")]
             test_kill_writer,
             #[cfg(feature = "test-support")]
+            test_hold_yjs_append,
+            #[cfg(feature = "test-support")]
             test_held_limits,
             #[cfg(feature = "test-support")]
             test_hold_job_ends,
@@ -2057,6 +2063,7 @@ async fn run(
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,
                     kill_writer: test_kill_writer,
+                    hold_yjs_append: test_hold_yjs_append,
                     held_limits: test_held_limits,
                     timer: None,
                     hold_job_ends: test_hold_job_ends,
