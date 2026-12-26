@@ -1,0 +1,9 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//Ferrobase//Example seed//EN
+UID:5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a855
+FN:Sam Shared
+N:Shared;Sam;;;
+EMAIL:sam@example.test
+REV:20260101T120000Z
+END:VCARD

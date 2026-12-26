@@ -28,6 +28,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
+    GuardedOp,
     after_rows::AfterSet,
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
     audit::{ActorKind, AuditActor, AuditEvent, AuditSet},
@@ -1087,6 +1088,16 @@ pub enum WriteError {
         /// The `id` of the row.
         id: RowId,
     },
+    /// A row that a guard of a user's write read changed after the guards and before the writer reached the write
+    /// ([`crate::Decided`]): nothing ran. It is not stored with the write key: the caller runs the guards again on the
+    /// new state and sends the write again ([`crate::with_guard_retries`]). Its code is `write_conflict`.
+    #[error("a row that a guard read changed before the write; send it again")]
+    WriteConflict {
+        /// The collection.
+        collection: CollectionName,
+        /// The `id` of the row.
+        id: RowId,
+    },
     /// A row with this `id` exists already.
     #[error("collection \"{collection}\": a row with id \"{id}\" exists already")]
     Conflict {
@@ -1230,6 +1241,7 @@ impl WriteError {
             WriteError::Busy => "server_busy",
             WriteError::NotFound { .. } => "not_found",
             WriteError::Stale { .. } => "stale",
+            WriteError::WriteConflict { .. } => "write_conflict",
             WriteError::Conflict { .. }
             | WriteError::Referenced { .. }
             | WriteError::Taken { .. }
@@ -1277,10 +1289,11 @@ impl WriteError {
     }
 
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
-    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy`, `read_only` and
-    /// `unknown_actor` (the user can be enabled) and `seat_check_failed` can pass on a retry, as `write_too_large` can
-    /// after the operator raises the cap, and `key_reused` and a stored answer are not new refusals, so none of them is
-    /// stored. `seat_refused` is the app's decision, as `rejected`
+    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy`, `read_only`,
+    /// `write_conflict` (the guards run again on the new state) and `unknown_actor` (the user can be enabled) and
+    /// `seat_check_failed` can pass on a retry, as `write_too_large` can after the operator raises the cap, and
+    /// `key_reused` and a stored answer are not new refusals, so none of them is stored. `seat_refused` is the app's
+    /// decision, as `rejected`
     /// is: it is stored, and a hook's write that gets it can catch it. An offboard error is not a decision about a
     /// payload: a package can decide otherwise on a retry.
     pub(crate) fn is_decided(&self) -> bool {
@@ -1291,6 +1304,7 @@ impl WriteError {
                 | WriteError::HookTimeout { .. }
                 | WriteError::Busy
                 | WriteError::ReadOnly
+                | WriteError::WriteConflict { .. }
                 | WriteError::UnknownActor(_)
                 | WriteError::KeyReused
                 | WriteError::Stored { .. }
@@ -2441,6 +2455,8 @@ pub(crate) struct Writing<'a, 'f> {
     /// The active ends of the progress handler of `conn` (`crate::progress`): one for each request of server code that
     /// the writer serves now, and one for a raw statement. Shared, so that a request holds its end while it runs.
     pub(crate) ends: std::rc::Rc<crate::progress::Ends>,
+    /// The write guards of the Rust packages: the guards of a user's op inside the transaction (`Place::guards_in_tx`).
+    pub(crate) guards: &'a crate::WriteGuards,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -2461,6 +2477,8 @@ pub(crate) struct Tools<'t> {
     pub(crate) after_wake: &'t tokio::sync::watch::Sender<u64>,
     /// Where a commit of server code writes the mark of its origin (`Origin::mark`); `None` with no guard.
     pub(crate) marks: MarksTable<'t>,
+    /// The write guards of the Rust packages (`Database::write_guards`).
+    pub(crate) guards: &'t crate::WriteGuards,
 }
 
 impl Tools<'_> {
@@ -2565,6 +2583,7 @@ impl<'t> Tools<'t> {
             seat: crate::seat::SeatSlot::Absent,
             seat_cause: None,
             ends: std::rc::Rc::default(),
+            guards: self.guards,
         }
     }
 }
@@ -2619,15 +2638,27 @@ pub(crate) fn apply(
     if crate::audit::is_audit(target) {
         return Err(WriteError::AuditReadOnly);
     }
-    let guard_user = authority.user().filter(|_| place.guards_in_tx && session.is_some()).cloned();
+    // The JS guards need a session; the guards of the Rust packages run with or without one, after the JS guards.
+    let guard_user = authority.user().filter(|_| place.guards_in_tx).cloned();
     // The time of this op's hooks and guards: the record limit covers their CPU time together.
     let mut time = OpTime::default();
     let hook_authority = HookAuthority::of(authority);
     match op {
         Op::Insert { collection, row } => {
             let spec = unknown(w.schema, &collection)?;
-            if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
+            if let Some(user) = &guard_user {
+                if let Some(session) = session.as_deref_mut() {
+                    run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
+                }
+                let guarded = GuardedOp {
+                    user,
+                    origin: place.origin,
+                    collection: &collection,
+                    operation: Operation::Create,
+                    values: Some(&row),
+                    old: None,
+                };
+                w.guards.check_op(&guarded)?;
             }
             let (sent, row) = prepare_insert(spec, row);
             // The rules see the new row after defaults and normalization, before the hook and before it is stored.
@@ -2662,8 +2693,19 @@ pub(crate) fn apply(
             let spec = unknown(w.schema, &collection)?;
             // A row that the user cannot read is no row, for the guards and for the answer (`visible_to`).
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
-            if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut time, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
+            if let Some(user) = &guard_user {
+                if let Some(session) = session.as_deref_mut() {
+                    run_guards(w, session, place, &mut time, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
+                }
+                let guarded = GuardedOp {
+                    user,
+                    origin: place.origin,
+                    collection: &collection,
+                    operation: Operation::Update,
+                    values: Some(&set),
+                    old: stored.as_ref(),
+                };
+                w.guards.check_op(&guarded)?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             check_version(&collection, &id, &old, expect)?;
@@ -2695,8 +2737,19 @@ pub(crate) fn apply(
         Op::Delete { collection, id } => {
             let spec = unknown(w.schema, &collection)?;
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
-            if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut time, &collection, Operation::Delete, user, None, stored.as_ref())?;
+            if let Some(user) = &guard_user {
+                if let Some(session) = session.as_deref_mut() {
+                    run_guards(w, session, place, &mut time, &collection, Operation::Delete, user, None, stored.as_ref())?;
+                }
+                let guarded = GuardedOp {
+                    user,
+                    origin: place.origin,
+                    collection: &collection,
+                    operation: Operation::Delete,
+                    values: None,
+                    old: stored.as_ref(),
+                };
+                w.guards.check_op(&guarded)?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             check_version(&collection, &id, &old, expect)?;
@@ -3062,6 +3115,8 @@ struct Run<'a> {
     ops: Vec<Op>,
     /// The `_version` that the caller read for each op: empty (no check) or one item for each op.
     expect: &'a [Option<i64>],
+    /// The rows that the guards read before the transaction (`WriteCommand::read`), checked before the first op.
+    read: &'a [crate::GuardedVersion],
     /// The time in milliseconds, for tombstones and for the stored key.
     at: i64,
     /// The write key, for a keyed write.
@@ -3073,7 +3128,7 @@ struct Run<'a> {
     /// The mark of an impersonation session's batch, with the marks table: one row of it in the transaction.
     mark: Option<MarkRow<'a>>,
     /// The statements that run after the ops and the `beforeCommit` hooks, in the same transaction.
-    also: Option<AlsoJob>,
+    also: Option<AlsoSlot>,
     /// The events of the commit: each joins the batch after the ops (`Batch::add_event`).
     events: Vec<crate::audit::AuditEvent>,
     /// The session of the seat check when the write has no session of its own (`crate::seat`).
@@ -3255,7 +3310,7 @@ fn write_batch(
     run: Run<'_>,
     mut session: Option<&mut (dyn HookSession + 'static)>,
 ) -> Result<(Applied, Vec<Row>), WriteError> {
-    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark, also, events, seat } = run;
+    let Run { authority, origin, ops, expect, read, at, key, records: wanted, claim, mark, also, events, seat } = run;
     let limits = tools.limits;
     // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
     // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
@@ -3276,6 +3331,10 @@ fn write_batch(
         Begun::Open(tx, seq) => (tx, seq),
         Begun::Replayed(applied) => return Ok((applied, Vec::new())),
     };
+    // After the key lookup (a twin that committed gets its stored answer) and before the first op (a `before` hook of
+    // an op can change the row of a later op): each row that the guards read has the version that they read.
+    crate::write_guard::check_guard_read(&tx, schema, authority, read)?;
+    let also = take_also(also);
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
     w.seat = seat;
     let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: wanted };
@@ -3644,6 +3703,37 @@ fn drain_alone(conn: &Connection, auth: Auth<'_>, after: Option<i64>, on_user_ch
 /// A system write's closure, with its value sent away: it runs on the writer thread.
 type AlsoJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send>;
 
+/// The slot of the `also` step of a record write: the writer takes the step out when it runs it, so a write that the
+/// writer refused before (`write_conflict`) leaves it for the next attempt.
+pub(crate) type AlsoSlot = Arc<Mutex<Option<AlsoJob>>>;
+
+/// The `also` step of [`Database::write_checked_also`], made one time for all attempts of a write: the writer takes it
+/// out only when the write gets past its check of the guarded rows, so the same step goes again with a retry after a
+/// `write_conflict`, and it runs at most one time.
+pub struct WriteAlso<T> {
+    job: AlsoSlot,
+    value: mpsc::Receiver<T>,
+}
+
+impl<T: Send + 'static> WriteAlso<T> {
+    /// The step `also`, which runs on the transaction of the write after its ops and its `beforeCommit` hooks. Not
+    /// `new`: the authority scan keys a function by its module and name, and its own key keeps the entry narrow.
+    pub fn step(also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static) -> WriteAlso<T> {
+        let (value_tx, value) = mpsc::channel();
+        let job: AlsoJob = Box::new(move |tx| {
+            let value = also(tx)?;
+            let _ = value_tx.send(value);
+            Ok(())
+        });
+        WriteAlso { job: Arc::new(Mutex::new(Some(job))), value }
+    }
+}
+
+/// The step of `slot`, taken out: `None` when it ran, or when no step was given.
+fn take_also(slot: Option<AlsoSlot>) -> Option<AlsoJob> {
+    slot.and_then(|slot| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
+}
+
 /// Runs a system write in one transaction (spec 5.4 of 1c): the check `first` (before each op), the ops with full
 /// authority and no session (so no rule and no hook other than the seat hooks), `also`, then `finish_batch` (the stamp
 /// and the commit). The caller sets the auth scope; the writer reads the changes table after it. Returns the number and
@@ -3947,11 +4037,15 @@ pub(crate) struct WriteCommand {
     /// The generation of the writer under which the sync hub decided the guards of the write (`Served::stamp`); `None`
     /// for a write that no guard decision of the hub precedes.
     decided: Option<u64>,
+    /// The rows that the guards of the write read before the transaction, with their versions (`crate::Decided::read`):
+    /// the writer checks them before the first op.
+    read: Vec<crate::GuardedVersion>,
     /// The `_version` that the caller read for each op (`Database::write_checked`): empty, or one item for each op.
     expect: Vec<Option<i64>>,
     /// Statements that run in the same transaction after the ops and the `beforeCommit` hooks
-    /// (`Database::write_checked_also`): an error of them rolls the whole batch back.
-    also: Option<AlsoJob>,
+    /// (`Database::write_checked_also`): an error of them rolls the whole batch back. The writer takes them out of the
+    /// slot only after the check of `read`, so that the caller can send them again after a `write_conflict`.
+    also: Option<AlsoSlot>,
     /// The events of the commit (`Database::write_events`), checked by the writer after the ops. A batch with events
     /// commits, also with no op.
     events: Vec<crate::audit::AuditEvent>,
@@ -3975,7 +4069,9 @@ impl WriteCommand {
 /// - The writer takes the claim when it begins the write (`begin`), and again at the commit step (`commit`), the last
 ///   step before SQLite's `COMMIT`.
 /// - The end of a call at its limit gives the claim up (`give_up`). When the writer has not begun the write, the write
-///   does not run. When it has, the end waits for the write's answer; the hook limits bound the wait.
+///   does not run. When it has, the end waits for the write's answer; the hook limits bound the wait. When the writer
+///   gives that write back with no op run (`unbegin`, after a `write_conflict`), the claim is gone, so the caller's
+///   retry does not run either.
 /// - The end of a call that cannot wait (its future is dropped) abandons the claim (`abandon`). When the writer has not
 ///   begun the write, the write does not run. When it has, the writer rolls the write back at its commit step.
 ///
@@ -3990,6 +4086,8 @@ const CLAIM_BEGUN: u8 = 1;
 const CLAIM_GONE: u8 = 2;
 const CLAIM_COMMITTING: u8 = 3;
 const CLAIM_ABANDONED: u8 = 4;
+/// Begun, and the caller gave it up after that (`give_up` waits for the write's answer).
+const CLAIM_BEGUN_GIVEN_UP: u8 = 5;
 
 impl WriteClaim {
     /// A claim that neither side took.
@@ -3998,21 +4096,30 @@ impl WriteClaim {
         Arc::new(WriteClaim(AtomicU8::new(CLAIM_WAITING)))
     }
 
-    /// The end of a call that can wait: true when the write will not run (the writer had not begun it, or it was
-    /// abandoned); false when the writer began it, so that the end must wait for its answer.
-    pub fn give_up(&self) -> bool {
-        match self.0.compare_exchange(CLAIM_WAITING, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => true,
-            Err(state) => state == CLAIM_GONE || state == CLAIM_ABANDONED,
+    /// Moves the claim by the first entry of `moves` whose start is the current state, and gives the state that it
+    /// moved from (or the current state when no entry starts there). A lost race reads the state again.
+    fn step(&self, moves: &[(u8, u8)]) -> u8 {
+        loop {
+            let now = self.0.load(Ordering::SeqCst);
+            let Some(&(_, to)) = moves.iter().find(|(from, _)| *from == now) else { return now };
+            if self.0.compare_exchange(now, to, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return now;
+            }
         }
+    }
+
+    /// The end of a call that can wait: true when the write will not run (the writer had not begun it, or it was
+    /// abandoned); false when the writer began it, so that the end must wait for its answer. A begun claim records the
+    /// end, so that a write that the writer gives back (`unbegin`, after a `write_conflict`) does not run again.
+    pub fn give_up(&self) -> bool {
+        let from = self.step(&[(CLAIM_WAITING, CLAIM_GONE), (CLAIM_BEGUN, CLAIM_BEGUN_GIVEN_UP)]);
+        matches!(from, CLAIM_WAITING | CLAIM_GONE | CLAIM_ABANDONED)
     }
 
     /// The end of a call that cannot wait: a write that the writer has not begun does not run, and a begun write that
     /// has not reached its commit step rolls back there.
     pub fn abandon(&self) {
-        if self.0.compare_exchange(CLAIM_WAITING, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            let _ = self.0.compare_exchange(CLAIM_BEGUN, CLAIM_ABANDONED, Ordering::SeqCst, Ordering::SeqCst);
-        }
+        self.step(&[(CLAIM_WAITING, CLAIM_GONE), (CLAIM_BEGUN, CLAIM_ABANDONED), (CLAIM_BEGUN_GIVEN_UP, CLAIM_ABANDONED)]);
     }
 
     /// True when the caller gave the claim up before the writer began: the write must not run.
@@ -4026,9 +4133,18 @@ impl WriteClaim {
         self.0.compare_exchange(CLAIM_WAITING, CLAIM_BEGUN, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     }
 
-    /// The writer, at the commit step: true when it may commit (the caller did not abandon the write).
+    /// The writer, after a write that it began ran no op (`write_conflict`): the claim goes back to "not begun", so that
+    /// the caller can send the write again with the same claim. A claim that the caller gave up or abandoned meanwhile
+    /// becomes gone, so the next attempt does not run.
+    pub(crate) fn unbegin(&self) {
+        self.step(&[(CLAIM_BEGUN, CLAIM_WAITING), (CLAIM_BEGUN_GIVEN_UP, CLAIM_GONE), (CLAIM_ABANDONED, CLAIM_GONE)]);
+    }
+
+    /// The writer, at the commit step: true when it may commit (the caller did not abandon the write). A claim that the
+    /// caller gave up after the writer began it still commits: the end waits for it.
     pub(crate) fn commit(&self) -> bool {
-        self.0.compare_exchange(CLAIM_BEGUN, CLAIM_COMMITTING, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        let from = self.step(&[(CLAIM_BEGUN, CLAIM_COMMITTING), (CLAIM_BEGUN_GIVEN_UP, CLAIM_COMMITTING)]);
+        matches!(from, CLAIM_BEGUN | CLAIM_BEGUN_GIVEN_UP)
     }
 }
 
@@ -4629,6 +4745,12 @@ pub struct Database {
     readers_opened: AtomicU64,
     /// The code source of the seat check (`Database::attach_seat_code`); `None` until the binary attaches one.
     seat_code: Mutex<Option<crate::seat::SeatCodeSource>>,
+    /// The write guards of the Rust packages (`Database::write_guards`); the writer thread holds the same table, for the
+    /// guards of a user's op inside a transaction.
+    pub(crate) write_guards: crate::WriteGuards,
+    /// The hold after the guards of a user's write (`Database::hold_after_guards_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) guard_hold: crate::write_guard::GuardHolds,
     /// The check of the reader of a user of the audit log (`Database::attach_audit_reader`); `None` until the auth service
     /// attaches one.
     pub(crate) audit_reader: Mutex<Option<crate::audit_read::AuditReaderCheck>>,
@@ -5260,6 +5382,8 @@ struct WriterSide {
     after_wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// The statistics generation (`Database::stats`): the writer raises it after an optimize that analyzed a table.
     stats: Arc<AtomicU64>,
+    /// The write guards of the Rust packages (`Database::write_guards`).
+    guards: crate::WriteGuards,
 }
 
 fn writer_loop(
@@ -5271,7 +5395,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, after_wake, stats } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, after_wake, stats, guards } = side;
     // The `after` hooks of the current generation and the stamp of their set (`Database::set_after_hooks`): none until
     // the pool publishes its set.
     let mut after_hooks: (u64, Arc<AfterSet>) = (0, Arc::new(AfterSet::default()));
@@ -5339,6 +5463,7 @@ fn writer_loop(
         wake,
         after_wake: &after_wake,
         marks: None,
+        guards: &guards,
     };
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
@@ -5400,6 +5525,7 @@ fn writer_loop(
                     claim,
                     mark,
                     decided,
+                    read,
                     expect,
                     also,
                     events,
@@ -5432,6 +5558,9 @@ fn writer_loop(
                     let _ = reply.send(Err(WriteError::ServerError("the caller ended before the writer reached its write".into())));
                     continue;
                 }
+                // A test can hold a batch here, after the writer took its claim and before its check and its ops.
+                #[cfg(any(test, feature = "test-support"))]
+                read_only.hold_if_armed("write_begun");
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
                 optimize_when_due(&conn, (&scope, &stats), &mut last_optimize, now);
@@ -5456,6 +5585,7 @@ fn writer_loop(
                     origin: &origin,
                     ops,
                     expect: &expect,
+                    read: &read,
                     at: now,
                     key: key.as_ref(),
                     records,
@@ -5502,6 +5632,11 @@ fn writer_loop(
                         capture.clear();
                         if let (Some(Keyed { user, key, hash }), true) = (&key, error.is_decided()) {
                             store_refusal(&mut conn, user, key, hash, now, &error);
+                        }
+                        // A conflict ran no op, and the caller sends the write again with the same claim: the next
+                        // attempt must be able to begin it (plan dav-4, Task 3d).
+                        if let (WriteError::WriteConflict { .. }, Some(claim)) = (&error, claim.as_deref()) {
+                            claim.unbegin();
                         }
                         Err(error)
                     }
@@ -7335,6 +7470,8 @@ impl Database {
         let writer_read_only = read_only.clone();
         let stats = Arc::new(AtomicU64::new(0));
         let writer_stats = stats.clone();
+        let write_guards = crate::WriteGuards::default();
+        let writer_guards = write_guards.clone();
         // The writer of this database runs in the span of its open: a line of a write goes to the org of the database.
         let writer_thread = ferrobase_spawn::thread("ferrobase-writer")
             .spawn(move || {
@@ -7377,6 +7514,7 @@ impl Database {
                                 read_only: writer_read_only,
                                 after_wake: writer_after_wake,
                                 stats: writer_stats,
+                                guards: writer_guards,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -7433,6 +7571,9 @@ impl Database {
             #[cfg(any(test, feature = "test-support"))]
             readers_opened: AtomicU64::new(0),
             seat_code: Mutex::new(None),
+            write_guards,
+            #[cfg(any(test, feature = "test-support"))]
+            guard_hold: crate::write_guard::GuardHolds::default(),
             audit_reader: Mutex::new(None),
         })
     }
@@ -7547,7 +7688,8 @@ impl Database {
     /// Holds the next write command on the writer thread, before it runs: the first receiver ends when the writer holds
     /// it, and the writer goes on when the test sends on (or drops) the sender. The commands after it wait in the queue.
     /// `kind` names the command: `write` (a batch), `transaction`, `sql`, `system`, `enqueue`, `jobs`, and so on
-    /// (`WriterCommand::kind`).
+    /// (`WriterCommand::kind`). `write_begun` holds a batch later: after the writer took its claim (`WriteClaim`), before
+    /// its check of the guarded rows and its ops.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn hold_next_write_for_tests(&self, kind: &'static str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
@@ -9812,13 +9954,14 @@ impl Database {
     /// A record write (as [`Database::write_keyed_with`] with no key) where `expect[i]` is the `_version` that the caller
     /// read for the update or delete at `i`. `expect` is empty (no check) or has one item for each op; an insert has `None`
     /// (an insert with a version is `invalid_row`).
-    /// `decided` is the generation of the server code whose session and guards the caller used (`ServerCode::pinned`), as
-    /// the hub gives it: when the writer's generation is another one, the write is refused as `server_busy` and nothing is
-    /// written. `None`: no check.
+    /// `decided` holds the generation of the server code whose session and guards the caller used (`ServerCode::pinned`),
+    /// as the hub gives it: when the writer's generation is another one, the write is refused as `server_busy` and
+    /// nothing is written (`None`: no check). It also holds the rows that the guards read ([`crate::Decided::read`]): when
+    /// one changed, the write is refused as `write_conflict` before its first op, and nothing is written.
     ///
     /// # Errors
     ///
-    /// As [`Database::write_keyed_with`].
+    /// As [`Database::write_keyed_with`], and `write_conflict`.
     pub fn write_checked(
         &self,
         authority: &Authority,
@@ -9826,7 +9969,7 @@ impl Database {
         ops: Vec<Op>,
         expect: Vec<Option<i64>>,
         session: Option<Box<dyn HookSession>>,
-        decided: Option<u64>,
+        decided: crate::Decided,
     ) -> Result<Written, WriteError> {
         self.write_checked_job(authority, origin, (ops, expect), session, decided, None)
     }
@@ -9837,6 +9980,9 @@ impl Database {
     /// caller must give it a scope (a Rust package: `PackageDb::scoped`, which holds it to the package's private tables).
     /// When only `also` changed a table (the ops had no net change), the transaction commits with no new number.
     ///
+    /// The step stays in `also` when the writer refuses the write before its ops (`write_conflict`, `server_busy`), so a
+    /// retry gives the same `also` again; it runs at most one time.
+    ///
     /// # Errors
     ///
     /// As [`Database::write_checked`], and the error of `also`.
@@ -9845,17 +9991,12 @@ impl Database {
         authority: &Authority,
         origin: Origin,
         (ops, expect): (Vec<Op>, Vec<Option<i64>>),
-        (session, decided): (Option<Box<dyn HookSession>>, Option<u64>),
-        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+        (session, decided): (Option<Box<dyn HookSession>>, crate::Decided),
+        also: &WriteAlso<T>,
     ) -> Result<(Written, T), WriteError> {
-        let (value_tx, value_rx) = mpsc::channel();
-        let also: AlsoJob = Box::new(move |tx| {
-            let value = also(tx)?;
-            let _ = value_tx.send(value);
-            Ok(())
-        });
-        let written = self.write_checked_job(authority, origin, (ops, expect), session, decided, Some(also))?;
-        let value = value_rx.recv().map_err(|_| WriteError::Storage("the write gave no value of its also step".into()))?;
+        let written = self.write_checked_job(authority, origin, (ops, expect), session, decided, Some(also.job.clone()))?;
+        // The step sends its value before the writer answers; a write whose step did not run has no value.
+        let value = also.value.try_recv().map_err(|_| WriteError::Storage("the write gave no value of its also step".into()))?;
         Ok((written, value))
     }
 
@@ -9866,8 +10007,8 @@ impl Database {
         origin: Origin,
         (ops, expect): (Vec<Op>, Vec<Option<i64>>),
         session: Option<Box<dyn HookSession>>,
-        decided: Option<u64>,
-        also: Option<AlsoJob>,
+        decided: crate::Decided,
+        also: Option<AlsoSlot>,
     ) -> Result<Written, WriteError> {
         if !expect.is_empty() && expect.len() != ops.len() {
             // An empty batch has no collection to name; the core `writes` name stands for the batch itself.
@@ -9901,7 +10042,8 @@ impl Database {
             records: true,
             claim: None,
             mark: None,
-            decided,
+            decided: decided.generation,
+            read: decided.read,
             expect,
             also,
             events: Vec::new(),
@@ -9931,7 +10073,7 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         mark: Option<CommitMark>,
     ) -> Result<Written, WriteError> {
-        self.write_keyed_marked_stamped(authority, origin, key, ops, session, mark, None)
+        self.write_keyed_marked_stamped(authority, origin, key, ops, session, mark, crate::Decided::default())
     }
 
     /// The number of the generation of the writer: 0 at the open, one more at each [`Database::operation`] that installed
@@ -9946,12 +10088,14 @@ impl Database {
     /// of the writer ([`Database::write_generation`]). When the writer reaches the write and its generation is another one
     /// (an operation installed a new schema and new server code since the decision), the write is refused with
     /// `server_busy`: it is not run and not stored under its key, and the client sends it again under the new generation.
-    /// With `None` there is no check.
+    /// With no generation there is no check. When a row that the guards read changed ([`crate::Decided::read`]), the write
+    /// is refused with `write_conflict` after the key lookup and before its first op, and it is not stored under its key.
     ///
     /// # Errors
     ///
-    /// As [`Database::write_keyed_with`], and `server_busy` for a write decided under another generation.
-    #[expect(clippy::too_many_arguments, reason = "the arguments of `write_keyed_marked_with` and the generation of the decision")]
+    /// As [`Database::write_keyed_with`], `server_busy` for a write decided under another generation, and
+    /// `write_conflict`.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of `write_keyed_marked_with` and the decision of the guards")]
     pub fn write_keyed_marked_stamped(
         &self,
         authority: &Authority,
@@ -9960,7 +10104,7 @@ impl Database {
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
         mark: Option<CommitMark>,
-        decided: Option<u64>,
+        decided: crate::Decided,
     ) -> Result<Written, WriteError> {
         // A caller's defect: server code has no write key (spec section 10.4). A release build refuses the write.
         debug_assert!(key.is_none() || authority.user().is_some(), "write_keyed_with: a write key needs Authority::User");
@@ -9999,10 +10143,11 @@ impl Database {
     /// it first, the write runs, and the caller's end waits for its answer (`WriteClaim`). A job whose call ended at its
     /// limit runs again later (spec section 8.9), so a write that committed after the end would be stored two times.
     /// With `records` false the answer has no record (`db.batch`, and `{ record: false }`).
+    /// `decided` is as for [`Database::write_checked`]: a write of a user whose guarded row changed is `write_conflict`.
     ///
     /// # Errors
     ///
-    /// As [`Database::write_keyed_with`], and `server_error` for a caller that had gone.
+    /// As [`Database::write_keyed_with`], `server_error` for a caller that had gone, and `write_conflict`.
     pub fn write_unless_gone(
         &self,
         authority: &Authority,
@@ -10010,7 +10155,7 @@ impl Database {
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
         records: bool,
-        claim: Arc<WriteClaim>,
+        (claim, decided): (Arc<WriteClaim>, crate::Decided),
     ) -> Result<Written, WriteError> {
         let authority = authority.clone();
         let answer = self.enqueue(|reply| WriteCommand {
@@ -10022,7 +10167,8 @@ impl Database {
             records,
             claim: Some(claim),
             mark: None,
-            decided: None,
+            decided: decided.generation,
+            read: decided.read,
             expect: Vec::new(),
             also: None,
             events: Vec::new(),
@@ -10062,6 +10208,7 @@ impl Database {
             claim,
             mark: None,
             decided: None,
+            read: Vec::new(),
             expect: Vec::new(),
             also: None,
             events,
@@ -10098,6 +10245,7 @@ impl Database {
             claim: Some(claim),
             mark: None,
             decided: None,
+            read: Vec::new(),
             expect: Vec::new(),
             also: None,
             events,
@@ -10109,8 +10257,8 @@ impl Database {
     }
 
     /// [`Database::write_unless_gone`] for the write of a user that a Rust function makes: the commit has the impersonation
-    /// `mark` of the session, and `decided` is the generation of the writer under which the guards of the write were decided
-    /// (`ServerCode::pinned`).
+    /// `mark` of the session, and `decided` holds the generation of the writer under which the guards of the write were
+    /// decided (`ServerCode::pinned`) and the rows that they read.
     ///
     /// # Errors
     ///
@@ -10121,7 +10269,7 @@ impl Database {
         origin: Origin,
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
-        (claim, mark, decided): (Arc<WriteClaim>, Option<CommitMark>, Option<u64>),
+        (claim, mark, decided): (Arc<WriteClaim>, Option<CommitMark>, crate::Decided),
     ) -> Result<Written, WriteError> {
         let origin = match &mark {
             Some(mark) => Origin { mark: Some(mark.clone()), ..origin },
@@ -10137,7 +10285,8 @@ impl Database {
             records: true,
             claim: Some(claim),
             mark,
-            decided,
+            decided: decided.generation,
+            read: decided.read,
             expect: Vec::new(),
             also: None,
             events: Vec::new(),
@@ -10158,7 +10307,8 @@ impl Database {
     /// # Errors
     ///
     /// As [`Database::write_unless_gone`], `KeyReused` when the order number is stored with another write (the job run
-    /// takes it as a divergence), and a stored refusal as [`WriteError::Stored`].
+    /// takes it as a divergence), and a stored refusal as [`WriteError::Stored`]. A `write_conflict` is not stored with
+    /// the key.
     #[expect(clippy::too_many_arguments, reason = "the arguments of `write_unless_gone` and the key of the job write")]
     pub fn write_job_unless_gone(
         &self,
@@ -10168,7 +10318,7 @@ impl Database {
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
         records: bool,
-        claim: Arc<WriteClaim>,
+        (claim, decided): (Arc<WriteClaim>, crate::Decided),
     ) -> Result<Written, WriteError> {
         let keyed = Keyed::job_write(key, authority, &ops);
         let authority = authority.clone();
@@ -10181,7 +10331,8 @@ impl Database {
             records,
             claim: Some(claim),
             mark: None,
-            decided: None,
+            decided: decided.generation,
+            read: decided.read,
             expect: Vec::new(),
             also: None,
             events: Vec::new(),
@@ -10307,10 +10458,11 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         (records, mark): (bool, Option<CommitMark>),
     ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
-        self.enqueue_decided(authority, origin, ops, key, session, (records, mark, None))
+        self.enqueue_decided(authority, origin, ops, key, session, (records, mark, crate::Decided::default()))
     }
 
-    /// [`Database::enqueue_write`] with the generation under which the sync hub decided the guards of the write.
+    /// [`Database::enqueue_write`] with the decision of the guards of the write: the generation under which the sync hub
+    /// decided them, and the rows that they read.
     fn enqueue_decided(
         &self,
         authority: Authority,
@@ -10318,7 +10470,7 @@ impl Database {
         ops: Vec<Op>,
         key: Option<Keyed>,
         session: Option<Box<dyn HookSession>>,
-        (records, mark, decided): (bool, Option<CommitMark>, Option<u64>),
+        (records, mark, decided): (bool, Option<CommitMark>, crate::Decided),
     ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
         self.enqueue(|reply| WriteCommand {
             authority,
@@ -10329,7 +10481,8 @@ impl Database {
             records,
             claim: None,
             mark,
-            decided,
+            decided: decided.generation,
+            read: decided.read,
             expect: Vec::new(),
             also: None,
             events: Vec::new(),

@@ -281,11 +281,11 @@ fn a_membership_cannot_move_to_another_calendar() {
     assert_owner_only(&write_error(&dav, &seeded.ann, moved));
 }
 
-/// Fix round 1, review I2: an insert and an update of one membership in one write give the guard no stored row. The
-/// guard fails closed: a change of `role` (or `calendar`, `user`) is refused, also for the owner. The twin: the same
-/// write with a change of `color` only passes.
+/// Fix round 1, review I2, with the ruling of dav-4 Task 3d on the guard input: for an insert and an update of one
+/// membership in one write, the guard gets the row that the insert left as `old`. So a change of `calendar` or `user`
+/// is refused, also for the owner; the owner of `Home` changes the `role` and the `color`.
 #[test]
-fn an_update_of_a_new_membership_in_the_same_write_fails_closed() {
+fn an_update_of_a_new_membership_in_the_same_write_is_guarded() {
     let dav = DavApp::start();
     let seeded = &dav.seeded;
     let write = |key: &str, set: Value| {
@@ -295,8 +295,10 @@ fn an_update_of_a_new_membership_in_the_same_write_fails_closed() {
             { "op": "update", "collection": "calendar/members", "id": test_id(key), "set": set },
         ])
     };
-    assert_owner_only(&write_error(&dav, &seeded.ann, write("carl-role", json!({ "role": "writer" }))));
-    assert_eq!(write_error(&dav, &seeded.ann, write("carl-color", json!({ "color": "#00ff00" }))), Value::Null);
+    assert_owner_only(&write_error(&dav, &seeded.ann, write("carl-moved", json!({ "calendar": seeded.work }))));
+    assert_owner_only(&write_error(&dav, &seeded.ann, write("carl-user", json!({ "user": seeded.bob }))));
+    // One write: a stored membership of Carl in `Home` makes a second insert of it a conflict of the unique fields.
+    assert_eq!(write_error(&dav, &seeded.ann, write("carl-role", json!({ "role": "writer", "color": "#00ff00" }))), Value::Null);
 }
 
 /// Fix round 1: a member cannot change the membership of another member. Bob, a `reader` of `Home`, updates the row of

@@ -1,0 +1,10 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:f01-zoe@example.test
+FN:Zoë Ångström
+N:Ångström;Zoë;;;
+NICKNAME:Zo
+EMAIL;TYPE=work:zoe.work@example.test
+EMAIL;TYPE=home:zoe@example.test
+EMAIL:zo@example.test
+END:VCARD

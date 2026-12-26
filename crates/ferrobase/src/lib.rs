@@ -691,6 +691,11 @@ pub struct TestSeams {
     /// of its row (`Jobs::hold_ends_for_tests`); the `info` event `job_end_held` says so, and a line on stdin (or its
     /// end) lets the runs go on.
     pub hold_job_ends: bool,
+    /// `--test-hold-after-guards`: after a line `arm` on stdin (the `info` event `guards_armed`), the next user's write
+    /// whose guards ran waits after its guards and before the writer (`Database::hold_after_guards_for_tests`); the
+    /// `info` event `guards_held` says so. Each other line lets the oldest held write go on, and the end of stdin lets
+    /// each go on.
+    pub hold_after_guards: bool,
     /// `--test-panic-at-stop`: at the stop signal, the main thread panics, as a defect of the stop would.
     pub panic_at_stop: bool,
     /// `--test-acme-root <path>`: the PEM roots of the ACME client, in place of the system roots (plan 1e-8, ruling 27).
@@ -718,6 +723,7 @@ impl std::fmt::Debug for TestSeams {
             .field("held_limits", &self.held_limits)
             .field("timer", &self.timer.is_some())
             .field("hold_job_ends", &self.hold_job_ends)
+            .field("hold_after_guards", &self.hold_after_guards)
             .field("panic_at_stop", &self.panic_at_stop)
             .field("acme_root", &self.acme_root)
             .field("without_rust", &self.without_rust)

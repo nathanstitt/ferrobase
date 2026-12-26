@@ -18,13 +18,16 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use calcard::icalendar::ICalendar;
-use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, PackageName, Row, Scalar};
+use calcard::vcard::VCard;
+use ferrobase_data::{Expr, PackageName, Row};
 use ferrobase_packages::package_data::PackageData;
 
-use crate::DavError;
 use crate::auth::server_error;
 use crate::caldav::entry::{CalendarEntryTyped, ObjectMap};
+use crate::carddav::entry::BookEntryTyped;
+use crate::parent::{by_id, eq, field};
 use crate::resolve::{read_error, text_of};
+use crate::{DavError, Precondition};
 
 pub use delete::delete_object;
 pub use put::put_object;
@@ -79,11 +82,13 @@ pub struct CodecCtx {
     pub subject: (String, String),
 }
 
-/// The parsed text of `check` (for iCalendar a `calcard::icalendar::ICalendar`).
+/// The parsed text of `check`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Parsed {
     /// An iCalendar text.
     ICal(ICalendar),
+    /// A vCard text.
+    VCard(VCard),
 }
 
 /// The outcome of a PUT.
@@ -139,10 +144,64 @@ impl ObjectEntry {
         }
     }
 
+    /// The object entry of the address-book entry `entry`, with the vCard codec (ruling 2: the keys of the mark are the
+    /// spec's keys of [`CardKey`](crate::carddav::entry::CardKey)). An address book serves no components.
+    #[must_use]
+    pub fn of_book(entry: &BookEntryTyped) -> ObjectEntry {
+        let objects = &entry.objects;
+        ObjectEntry {
+            name: entry.name.clone(),
+            package: entry.package.clone(),
+            map: ObjectMap {
+                collection: objects.collection.clone(),
+                parent: objects.parent.clone(),
+                raw: objects.raw.clone(),
+                mark: objects.mark.clone(),
+                href: objects.href.clone(),
+                deleted_at: objects.deleted_at.clone(),
+                modified: objects.modified.clone(),
+                index: objects.index.iter().map(|(key, column)| (key.spec_key(), column.clone())).collect(),
+            },
+            codec: Arc::new(crate::carddav::codec::VCardCodec { versions: entry.versions.clone() }),
+            components: Vec::new(),
+        }
+    }
+
+    /// True for an entry of cards (vCard texts).
+    #[must_use]
+    pub fn is_card(&self) -> bool {
+        self.codec.extension() == "vcf"
+    }
+
     /// The `kind` of the input of a hook of the entry (spec 9.5): `addressbooks` for vCard texts, else `calendars`.
     #[must_use]
     pub fn hook_kind(&self) -> &'static str {
-        if self.codec.extension() == "vcf" { crate::hooks::KIND_ADDRESSBOOKS } else { crate::hooks::KIND_CALENDARS }
+        if self.is_card() { crate::hooks::KIND_ADDRESSBOOKS } else { crate::hooks::KIND_CALENDARS }
+    }
+
+    /// The precondition `local` in the namespace of the entry: CardDAV for cards, else CalDAV.
+    fn precondition(&self, local: &'static str) -> Precondition {
+        if self.is_card() { Precondition::carddav(local) } else { Precondition::caldav(local) }
+    }
+
+    /// 415 `supported-calendar-data` or `supported-address-data` (`dav_unsupported_type`): a `Content-Type` that is not
+    /// the type of the entry's texts.
+    #[must_use]
+    pub fn unsupported_type(&self) -> DavError {
+        let local = if self.is_card() { "supported-address-data" } else { "supported-calendar-data" };
+        DavError::Status { status: 415, precondition: Some(self.precondition(local)), code: "dav_unsupported_type" }
+    }
+
+    /// 413 `max-resource-size` in the namespace of the entry.
+    #[must_use]
+    pub fn too_large(&self) -> DavError {
+        DavError::Status { status: 413, precondition: Some(self.precondition("max-resource-size")), code: "dav_too_large" }
+    }
+
+    /// 400 `valid-calendar-data` or `valid-address-data`: a body that is not a text of the entry (not UTF-8).
+    #[must_use]
+    pub fn invalid_data(&self) -> DavError {
+        if self.is_card() { crate::carddav::scan::invalid_card() } else { crate::caldav::series::invalid_data() }
     }
 
     /// The spec keys that the entry maps: the keys of the mark (ruling 6).
@@ -184,18 +243,6 @@ pub(crate) const PAGE_ROWS: usize = 50;
 
 /// The most stored bytes of one page of an object read (plan ruling P7): 64 MiB.
 pub(crate) const PAGE_BYTES: u64 = 64 * 1024 * 1024;
-
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
-fn eq(name: &str, text: &str) -> Expr {
-    Expr::Eq(field(name), Box::new(Expr::Value(Scalar::Text(text.to_string()))))
-}
-
-fn by_id() -> [OrderTerm; 1] {
-    [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
-}
 
 /// 507 `dav_row_too_large`: a row whose stored bytes alone are above one page (P7). Only the web app can write one.
 pub(crate) fn row_too_large() -> DavError {

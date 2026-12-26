@@ -1,0 +1,11 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:f05-render@example.test
+FN:Rita Render
+N:Render;Rita;;;
+EMAIL;TYPE=work:rita.work@example.test
+TEL:+1 555 0199
+item1.EMAIL;PREF=1:rita@example.test
+NOTE:A long note of more than seventy-five octets, so that the line is folde
+ d at the end.
+END:VCARD

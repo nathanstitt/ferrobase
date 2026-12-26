@@ -61,8 +61,8 @@ hooks.before('calendar/events', 'update', ({ record }) => {
 //   calendar and then move it to a calendar of another user, where the update rule passes on both rows (`user` is the
 //   writer).
 // - Only the owner of the calendar changes `role`. Else a `reader` could make itself a `writer`.
-// - With no stored row (an insert and an update of the row in one write) the guard cannot find the calendar: it refuses
-//   each of the three values.
+// - For an insert and an update of the row in one write, `old` is the row that the insert left, so the same checks
+//   apply to it. With no row at all the guard cannot find the calendar: it refuses each of the three values.
 const refuseMemberChange = (field: string) =>
     reject('calendar_member_owner_only', 'Only the owner of the calendar changes the role of a membership; its calendar and user stay', { field })
 

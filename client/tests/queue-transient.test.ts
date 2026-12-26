@@ -106,7 +106,9 @@ describe('a transient refusal of a queued write', () => {
         })
     })
 
-    it.each(['storage', 'hook_timeout', 'server_busy'])('%s keeps the entry and sends it again with the same key', async (code) => {
+    // `write_conflict` (plan dav-4, Task 3e): a row that a guard read changed in each attempt of the server; the server
+    // did not run the write and did not keep the answer with the key.
+    it.each(['storage', 'hook_timeout', 'server_busy', 'write_conflict'])('%s keeps the entry and sends it again with the same key', async (code) => {
         const { queue, socket, write, frame, faults } = await oneOnTheWire()
         refuse(socket, frame, code)
         expect(queue.status().entries).toBe(1)

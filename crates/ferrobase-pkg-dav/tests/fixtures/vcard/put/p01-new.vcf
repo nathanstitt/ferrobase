@@ -1,0 +1,12 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//Example//Test//EN
+UID:put-1@example.test
+FN:Pia Put
+N:Put;Pia;;;
+EMAIL;TYPE=work:pia.work@example.test
+EMAIL;PREF=1;TYPE=home:Pia@Example.test
+TEL;TYPE=cell:+1 555 0101
+KIND:individual
+X-FERROBASE-TEST:kept as sent
+END:VCARD

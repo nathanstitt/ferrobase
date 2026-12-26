@@ -127,7 +127,10 @@ fn mapped_columns(mapping: &Mapping, input: &Value, target: HookTarget) -> Optio
             HookTarget::Objects => raw_of(&entry.raw.raw),
             HookTarget::Parent => Some((entry.parent_columns(), entry.parent.collection.clone())),
         }),
-        Some(KIND_ADDRESSBOOKS) => mapping.books.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
+        Some(KIND_ADDRESSBOOKS) => mapping.book(name).and_then(|entry| match target {
+            HookTarget::Objects => raw_of(&entry.raw.raw),
+            HookTarget::Parent => Some((entry.parent_columns(), entry.parent.collection.clone())),
+        }),
         _ => None,
     }
 }
@@ -246,10 +249,15 @@ fn read_answer(event: HookEvent, value: &Value) -> Result<HookAnswer, Unusable> 
 
 /// The cause of a failure when the `index` of a `read` result (S8) has a key that is not an index key of the entry kind
 /// `kind`, or a value of another type than its index column: a text (or null), a date in ms (`start` and `end` never
-/// null), a bool, or a component name. An empty `index` has no fault. Only calendar entries have index keys here: dav-4
-/// adds the keys of the address books (`KIND_ADDRESSBOOKS`), and until then each `index` of a contact hook is a fault.
+/// null), a bool, a component name, or a card kind (`individual` or `group`). An empty `index` has no fault. A file entry
+/// has no index keys.
 fn index_fault(kind: Option<&str>, index: &Map<String, Value>) -> Option<String> {
     let fits = |key: &str, value: &Value| match (kind, key) {
+        (Some(KIND_ADDRESSBOOKS), "uid") => value.is_string(),
+        (Some(KIND_ADDRESSBOOKS), "kind") => matches!(value.as_str(), Some("individual" | "group")),
+        (Some(KIND_ADDRESSBOOKS), "fullName" | "givenName" | "familyName" | "email" | "phone" | "org" | "title" | "note") => {
+            value.is_string() || value.is_null()
+        }
         (Some(KIND_CALENDARS), "uid") => value.is_string(),
         (Some(KIND_CALENDARS), "component") => matches!(value.as_str(), Some("VEVENT" | "VTODO")),
         (Some(KIND_CALENDARS), "summary" | "description" | "location" | "tz" | "rrule" | "status" | "transp" | "organizer") => {
@@ -335,6 +343,22 @@ mod tests {
             assert!(index_fault(Some(KIND_CALENDARS), &of(bad.clone())).is_some(), "{bad}");
         }
         assert!(index_fault(Some(KIND_FILES), &of(json!({ "summary": "x" }))).is_some(), "a file entry has no index");
+    }
+
+    /// dav-4 Task 3: the index keys of a card have the types of their columns; a calendar key, a kind that is not
+    /// `individual` or `group`, and a value of another type are a failure. The twin, a value of each key, passes.
+    #[test]
+    fn card_index_values_are_checked_by_type() {
+        let of = |value: Value| value.as_object().cloned().unwrap();
+        let good = of(json!({
+            "uid": "u", "kind": "group", "fullName": "Busy", "givenName": null, "familyName": "F", "email": "e@x.test",
+            "phone": null, "org": "O", "title": null, "note": "n",
+        }));
+        assert_eq!(index_fault(Some(KIND_ADDRESSBOOKS), &good), None);
+        for bad in [json!({ "kind": "robot" }), json!({ "summary": "x" }), json!({ "fullName": 1 }), json!({ "uid": null })] {
+            assert!(index_fault(Some(KIND_ADDRESSBOOKS), &of(bad.clone())).is_some(), "{bad}");
+        }
+        assert!(index_fault(Some(KIND_CALENDARS), &of(json!({ "fullName": "x" }))).is_some(), "a calendar has no fullName");
     }
 
     /// Spec 9.5 (fix round 1, M4): a `set` key must be a column of the object collection; the twin is a column.

@@ -1,0 +1,6 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:scan-2@example.test
+FN:Begin With No End
+BEGIN:VCARD
+END:VCARD

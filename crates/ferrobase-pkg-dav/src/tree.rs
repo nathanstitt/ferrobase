@@ -258,9 +258,10 @@ impl From<ferrobase_data::QueryError> for Fault {
 }
 
 /// True for an error of a row write that is a fault of the server, not of the row: the step runs again. The read-only
-/// mode is one too: it ends, and the row is not refused.
+/// mode is one too: it ends, and the row is not refused. So is `write_conflict` (plan dav-4, Task 3e): a row that a
+/// guard read changed in each attempt of the server, and a later attempt can pass.
 fn is_fault(error: &DataError) -> bool {
-    matches!(error, DataError::Busy | DataError::Storage(_) | DataError::ReadOnly)
+    matches!(error, DataError::Busy | DataError::Storage(_) | DataError::ReadOnly | DataError::WriteConflict)
 }
 
 /// Runs the steps of `walk` until it is done or the server stops it. A step that faults runs again after a growing wait;
@@ -754,5 +755,14 @@ mod tests {
         walks.stop().await;
         assert!(!walks.running("walk:a"), "stop ends the waiting task");
         assert!(!walks.start("walk:c", async {}), "no task starts after stop");
+    }
+
+    /// Plan dav-4, Task 3e: a row write of a walk whose guarded row changed in each attempt of the server
+    /// (`write_conflict`) is a fault: the step runs again, and the row is not refused. The twin: `conflict` is a fault of
+    /// the row.
+    #[test]
+    fn a_write_conflict_of_a_row_is_a_fault_and_a_conflict_is_not() {
+        assert!(is_fault(&DataError::WriteConflict));
+        assert!(!is_fault(&DataError::Conflict));
     }
 }
