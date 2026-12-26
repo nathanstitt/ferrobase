@@ -67,8 +67,14 @@ pub fn free_with_cgroup(meminfo: &str, root: &Path, proc_cgroup: &str) -> Option
 /// org of a shard.
 #[must_use]
 pub fn pool_need_bytes(settings: &ferrobase_js::PoolSettings) -> u64 {
+    pool_need_bytes_at(settings, settings.counts.loaded_bytes())
+}
+
+/// [`pool_need_bytes`] with runtimes of a loaded size of `loaded` bytes: a shard counts the most loaded size of a runtime
+/// (G148), so that its count holds for each app that an org can load.
+pub(crate) fn pool_need_bytes_at(settings: &ferrobase_js::PoolSettings, loaded: usize) -> u64 {
     let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
-    let place = |call_memory: usize| wide(ferrobase_js::place_bytes(settings.counts.loaded_bytes(), call_memory));
+    let place = |call_memory: usize| wide(ferrobase_js::place_bytes(loaded, call_memory));
     let runtimes = wide(settings.write_runtimes).saturating_mul(place(settings.runtime.memory_bytes));
     let places = settings.kept_runtimes().min(settings.places_of_a_thread()).max(1);
     let calls = wide(settings.shared_threads).saturating_mul(wide(places)).saturating_mul(place(settings.shared_call_memory_bytes));

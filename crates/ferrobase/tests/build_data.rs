@@ -423,6 +423,30 @@ fn build_with_data_checks_the_load_with_the_loaded_memory_max_of_the_org() {
     assert!(run.stdout.contains("serverCode.loadedMemoryMaxMb"), "{}", run.stdout);
 }
 
+/// `build --loaded-memory-max-mb` is the limit of its check load, with `--data` (above the value of the org) and
+/// without it (G148). The twins are the builds with no flag, which the default refuses.
+#[test]
+fn build_checks_the_load_with_its_loaded_memory_max_flag() {
+    let fixture = Fixture::new();
+    common::keep_80_mib_at_load(&fixture.app().join("packages/demo/server/index.ts"));
+    let data = ferrobase_testlog::private_tempdir();
+    let app = fixture.app();
+    let raised = ["--loaded-memory-max-mb", "128"];
+
+    let out = ferrobase_testlog::private_tempdir();
+    let args = ["build", "--app", path_text(&app), "--out", path_text(out.path()), "--json"];
+    let refused = Run::of(&mut ferrobase(&args));
+    assert_eq!(refused.code, Some(1), "{}\nstderr: {}", refused.stdout, refused.stderr);
+    assert!(refused.stdout.contains("serverCode.loadedMemoryMaxMb"), "{}", refused.stdout);
+    let passed = Run::of(ferrobase(&args).args(raised));
+    assert_eq!(passed.code, Some(0), "{}\nstderr: {}", passed.stdout, passed.stderr);
+
+    let out = ferrobase_testlog::private_tempdir();
+    let refused = build_data(&app, data.path(), out.path(), &[]);
+    assert_eq!(refused.code, Some(1), "{}\nstderr: {}", refused.stdout, refused.stderr);
+    built(&app, data.path(), out.path(), &raised);
+}
+
 /// D2 (ruling 2b): two orgs with the same set open with one prebuilt build and write no build of their own: after the
 /// opens, a request to each and the closes, neither data directory has `build` and the prebuilt directory is as it was.
 /// (The twin, a `serve` of the app source that writes `<data>/build`, is D1.)

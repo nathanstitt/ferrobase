@@ -1603,6 +1603,10 @@ impl DevSession {
         // holds the lock of the directory).
         crate::seed_run::off_the_workers(|| crate::operation::steps::tree_of_the_lock(&data, &app))?;
         let operator = crate::seed_run::off_the_workers(|| crate::operation::record::operator_rows(&data))?;
+        // The one key of server code that `dev` takes from the layers (G148): an app that `serve` loads with a raised value
+        // loads here too. The check load and each pool of the session have it.
+        settings.server_code.loaded_memory_max_mb = crate::serve_settings::loaded_memory_max_mb_of(&package_layers, &registry)?;
+        settings.server_code.check_place(&Default::default())?;
         let mut loaded = BackendInputs::load(
             &app,
             &crate::core_package::ManagerRoles::of(&auth_inputs.settings),
@@ -1610,6 +1614,7 @@ impl DevSession {
             Arc::default(),
             &operator,
             Some(&data),
+            settings.server_code.pool().runtime.loaded_memory_max_bytes,
         )
         .await?;
         crate::rust_runtime::check_paths(&loaded.app)?;
@@ -2799,6 +2804,7 @@ impl DevSession {
                     config,
                     &operator,
                     Some(&self.data),
+                    self.settings.server_code.pool().runtime.loaded_memory_max_bytes,
                 )
                 .await
             }

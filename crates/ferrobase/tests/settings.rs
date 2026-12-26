@@ -202,9 +202,11 @@ fn a_default_follows_the_flags_that_are_given() {
     assert_eq!(four.write_runtimes, cores().saturating_sub(4).max(2));
     assert_eq!(settings_of(&["--shared-threads", "4", "--job-concurrency", "3"]).job_concurrency, 3);
     // Two places for each thread: half of the 8 places (4) is below two for each thread (8).
-    assert_eq!(settings_of(&["--shared-threads", "4", "--shared-thread-memory-mb", "40"]).after_hook_concurrency, 4 * 2 / 2);
+    let two = settings_of(&["--shared-threads", "4", "--shared-thread-memory-mb", "40", "--loaded-memory-max-mb", "1"]);
+    assert_eq!(two.after_hook_concurrency, 4 * 2 / 2);
     // One place on one thread: at least 1.
-    assert_eq!(settings_of(&["--shared-threads", "1", "--shared-thread-memory-mb", "16"]).after_hook_concurrency, 1);
+    let one = settings_of(&["--shared-threads", "1", "--shared-thread-memory-mb", "21", "--loaded-memory-max-mb", "1"]);
+    assert_eq!(one.after_hook_concurrency, 1);
     assert_eq!(settings_of(&["--write-runtimes", "9"]).server_sessions, 4);
 }
 
@@ -431,8 +433,20 @@ fn a_thread_total_below_the_memory_of_a_call_is_refused() {
     let flags = parse(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "8"]).unwrap();
     let error = format!("{:#}", flags.settings().unwrap_err());
     assert!(error.contains("--shared-thread-memory-mb") && error.contains("--shared-call-memory-mb"), "{error}");
-    let one_place = settings_of(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "16"]);
+    let one_place = settings_of(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "21", "--loaded-memory-max-mb", "1"]);
     assert_eq!(one_place.pool().places_of_a_thread(), 1);
+}
+
+/// A start refuses when one place of a shared thread (the most loaded size, the call memory and a quarter of it) is
+/// above the memory of the thread (G148).
+#[test]
+fn a_place_that_does_not_fit_the_shared_thread_is_refused() {
+    let sizes = |thread| ["--shared-call-memory-mb", "16", "--loaded-memory-max-mb", "64", "--shared-thread-memory-mb", thread];
+    let error = format!("{:#}", parse(&sizes("83")).unwrap().settings().unwrap_err());
+    for name in ["--shared-thread-memory-mb", "serverCode.sharedThreadMemoryMb", "--loaded-memory-max-mb", "serverCode.loadedMemoryMaxMb"] {
+        assert!(error.contains(name), "no {name} in: {error}");
+    }
+    assert_eq!(settings_of(&sizes("84")).pool().places_of_a_thread(), 4);
 }
 
 /// The ruling after review 5 of 3a: a first retry delay above the largest is refused at start, with a message that
@@ -856,7 +870,8 @@ fn the_pool_settings_come_from_the_server_code_settings() {
 /// value; a given value is the setting of the pool.
 #[test]
 fn the_default_route_calls_follow_the_places() {
-    let two = settings_of(&["--shared-threads", "2", "--shared-call-memory-mb", "9", "--shared-thread-memory-mb", "63"]);
+    let sizes = ["--shared-threads", "2", "--shared-call-memory-mb", "9", "--shared-thread-memory-mb", "63"];
+    let two = settings_of(&[&sizes[..], &["--loaded-memory-max-mb", "1"]].concat());
     // 2 shared threads of 5 places: half of 10.
     assert_eq!((two.route_calls, two.pool().route_calls), (5, 5));
     let derived = settings_of(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]);

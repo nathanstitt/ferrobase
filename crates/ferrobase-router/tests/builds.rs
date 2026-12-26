@@ -200,8 +200,8 @@ impl World {
             shards.push_str(&format!("uidBase = {UID_BASE}\nuidRange = {UID_RANGE}\n"));
         }
         if let Some(cgroup) = setup.cgroup_root {
-            // 90% of 700 MiB is 630 MiB: 3 orgs of 200 MiB, the `cap = 3` above.
-            shards.push_str(&format!("cgroupRoot = \"{}\"\nmemoryMb = 700\npids = 256\ncpu = 50\n", cgroup.display()));
+            // 90% of 1500 MiB is 1350 MiB: 3 orgs of 440 MiB, the `cap = 3` above.
+            shards.push_str(&format!("cgroupRoot = \"{}\"\nmemoryMb = 1500\npids = 256\ncpu = 50\n", cgroup.display()));
         }
         let text = format!(
             "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[apps]\none = \"{}\"\n\n[plans.basic]\n\n[shards]\n{shards}\n[builds]\n{}\n",

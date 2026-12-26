@@ -141,8 +141,8 @@ impl World {
             }
         }
         if let Some(cgroup) = setup.cgroup_root {
-            // 90% of 700 MiB is 630 MiB: 3 orgs of 200 MiB, the `cap = 3` of `settings_text`.
-            shards_toml.push_str(&format!("\ncgroupRoot = \"{}\"\nmemoryMb = 700\npids = 256\ncpu = 50\n", cgroup.display()));
+            // 90% of 1500 MiB is 1350 MiB: 3 orgs of 440 MiB, the `cap = 3` of `settings_text`.
+            shards_toml.push_str(&format!("\ncgroupRoot = \"{}\"\nmemoryMb = 1500\npids = 256\ncpu = 50\n", cgroup.display()));
         }
         let text = settings_text(&bin, setup.router_extra, &shards_toml);
         let settings = RouterSettings::parse(root.clone(), &text).unwrap();
@@ -929,18 +929,18 @@ async fn u7_the_cgroup_files_and_their_order() {
         std::fs::read_dir(cgroups.path()).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_dir()).collect();
     let [cgroup] = made.as_slice() else { panic!("one cgroup: {made:?}") };
     let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).unwrap();
-    assert_eq!(read("memory.max"), (700u64 * 1024 * 1024).to_string());
+    assert_eq!(read("memory.max"), (1500u64 * 1024 * 1024).to_string());
     assert_eq!(read("pids.max"), "256");
     assert_eq!(read("cpu.max"), "50000 100000");
     assert_eq!(read("cgroup.procs"), handle.pid.to_string(), "the pid is in cgroup.procs when the start ends");
     let SpawnForm::Shard { set, limits, .. } = &world.shards.sent_forms()[0] else { panic!("a shard form") };
-    assert_eq!(set.get("shard.memoryMb").map(String::as_str), Some("630"), "90% of 700");
+    assert_eq!(set.get("shard.memoryMb").map(String::as_str), Some("1350"), "90% of 1500");
     assert!(limits.is_some());
     std::fs::write(cgroup.join("cgroup.events"), "populated 0\n").unwrap();
     world.shards.stop_all(STOP_GRACE).await;
     world.exit().await;
     let seen: Vec<String> = capture.named("shard output").iter().filter_map(|event| event.field("text").map(str::to_string)).collect();
-    assert!(seen.contains(&format!("limits={} 256", 700u64 * 1024 * 1024)), "the child saw the limits at its start: {seen:?}");
+    assert!(seen.contains(&format!("limits={} 256", 1500u64 * 1024 * 1024)), "the child saw the limits at its start: {seen:?}");
 }
 
 /// U7: a cgroup write that fails stops the start: no shard runs, and its directories are gone (the twin: the test
@@ -961,7 +961,7 @@ async fn u7_a_failed_cgroup_write_stops_the_start() {
 /// with all three passes. In `Direct` mode a `cgroup.subtree_control` with no `pids` is a start error that names it.
 #[tokio::test]
 async fn u7b_a_cgroup_root_needs_its_limits() {
-    let all = "cgroupRoot = \"/sys/fs/cgroup/router\"\nmemoryMb = 700\npids = 256\ncpu = 50\n";
+    let all = "cgroupRoot = \"/sys/fs/cgroup/router\"\nmemoryMb = 1500\npids = 256\ncpu = 50\n";
     for missing in ["memoryMb", "pids", "cpu"] {
         let text: String = all.lines().filter(|line| !line.starts_with(missing)).map(|line| format!("{line}\n")).collect();
         let error =
@@ -972,7 +972,7 @@ async fn u7b_a_cgroup_root_needs_its_limits() {
 
     let cgroups = fake_cgroup_root("cpu memory io");
     let parent = private_dir();
-    let text = format!("cgroupRoot = \"{}\"\nmemoryMb = 700\npids = 256\ncpu = 50\n", cgroups.path().display());
+    let text = format!("cgroupRoot = \"{}\"\nmemoryMb = 1500\npids = 256\ncpu = 50\n", cgroups.path().display());
     let settings = RouterSettings::parse(parent.path().to_path_buf(), &settings_text(Path::new("/bin/f"), "", &text)).unwrap();
     let timer: Arc<dyn Timer> = Arc::new(TestClock::at(0));
     let direct =
@@ -994,7 +994,7 @@ async fn u7b_no_cgroup_root_warns_once() {
 }
 
 /// Fix round 1 of g105: with no `shards.cap`, the cap is the largest that fits, and the start logs it once at `info`
-/// (90% of a `shards.memoryMb` of 8192 MiB holds 36 orgs of 200 MiB). The twin: a cap that is given logs no such line.
+/// (90% of a `shards.memoryMb` of 8192 MiB holds 16 orgs of 440 MiB). The twin: a cap that is given logs no such line.
 #[tokio::test]
 async fn a_derived_cap_is_logged_once_at_the_start() {
     let start = |shards: &str| {
@@ -1012,11 +1012,11 @@ async fn a_derived_cap_is_logged_once_at_the_start() {
     };
     let capture = ferrobase_testlog::Capturing::start();
     let (_parent, settings, _shards) = start("memoryMb = 8192\n");
-    assert_eq!(settings.shards.cap, 36);
+    assert_eq!(settings.shards.cap, 16);
     let derived = capture.named("shards_cap_derived");
     assert_eq!(derived.len(), 1, "one line at the start: {:?}", capture.all());
     assert_eq!(derived[0].level, tracing::Level::INFO);
-    assert_eq!(derived[0].fields.get("cap").map(String::as_str), Some("36"), "{:?}", derived[0]);
+    assert_eq!(derived[0].fields.get("cap").map(String::as_str), Some("16"), "{:?}", derived[0]);
     let capture = ferrobase_testlog::Capturing::start();
     let (_parent, _settings, _shards) = start("cap = 3\nmemoryMb = 8192\n");
     assert!(capture.named("shards_cap_derived").is_empty(), "a given cap is not derived");

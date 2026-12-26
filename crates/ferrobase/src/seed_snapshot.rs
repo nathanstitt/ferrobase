@@ -877,7 +877,9 @@ pub async fn snapshot_for_tests(args: SnapshotForTests) -> anyhow::Result<String
     let loaded = App::load_in(&app, &data, &roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
-    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&data)).await?;
+    settings.server_code.loaded_memory_max_mb = crate::serve_settings::loaded_memory_max_mb_of(&layers, &registry)?;
+    let loaded_memory_max = settings.server_code.pool().runtime.loaded_memory_max_bytes;
+    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&data), loaded_memory_max).await?;
     let auth = crate::seed_run::auth_inputs_of(&data, auth_settings, env_values, secret_keys)?;
     let on = on_start_of(env.as_deref(), &app, &layers, &registry, "test")?;
     // The hidden command of the tests is one start of its own.
@@ -898,6 +900,9 @@ mod tests {
 
     /// The operator rows of these tests: they load an app with no data directory, so there are none.
     const NO_DATA: &[ferrobase_data::PackageRow] = &[];
+
+    /// The most loaded size of the check load of these tests: the default.
+    const LOADED: usize = crate::server_code_settings::DEFAULT_LOADED_MEMORY_MAX_MB << 20;
 
     use super::*;
 
@@ -932,7 +937,8 @@ mod tests {
 
     /// As [`key_of`], with the offset `offset` of `seed.utcOffsetMinutes`.
     async fn key_at(dir: &Path, env: &str, start: i64, offset: i16, binary: &str) -> String {
-        let inputs = BackendInputs::load(dir, &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
+        let inputs =
+            BackendInputs::load(dir, &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None, LOADED).await.unwrap();
         snapshot_key(&inputs, &SeedEnv::parse(env).unwrap(), start, offset, binary).unwrap()
     }
 
@@ -1147,16 +1153,18 @@ mod tests {
         let cycle = app();
         let assets = cycle.path().join("packages/demo/seed-assets");
         std::os::unix::fs::symlink(&assets, assets.join("again")).unwrap();
-        let inputs =
-            BackendInputs::load(cycle.path(), &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
+        let inputs = BackendInputs::load(cycle.path(), &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None, LOADED)
+            .await
+            .unwrap();
         assert!(snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, 0, "b").is_ok(), "a cycle is no error");
 
         let out = app();
         let outside = ferrobase_testlog::private_tempdir();
         std::fs::write(outside.path().join("secret.txt"), b"x").unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), out.path().join("packages/demo/seed-assets/leak.txt")).unwrap();
-        let inputs =
-            BackendInputs::load(out.path(), &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
+        let inputs = BackendInputs::load(out.path(), &ManagerRoles::NONE, RustPackages::default(), Arc::default(), NO_DATA, None, LOADED)
+            .await
+            .unwrap();
         let error = snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, 0, "b").unwrap_err();
         assert!(error.to_string().contains("leak.txt"), "{error:#}");
     }
@@ -1233,7 +1241,8 @@ mod tests {
     async fn inputs_with(dir: &Path, rust: Vec<Arc<dyn ferrobase_packages::rust_package::RustPackage>>) -> BackendInputs {
         let names: Vec<&str> = rust.iter().map(|package| package.decl().name).collect();
         std::fs::write(dir.join("package.json"), serde_json::json!({"ferrobase": {"packages": names}}).to_string()).unwrap();
-        BackendInputs::load(dir, &ManagerRoles::NONE, RustPackages::new(rust).unwrap(), Arc::default(), NO_DATA, None).await.unwrap()
+        let rust = RustPackages::new(rust).unwrap();
+        BackendInputs::load(dir, &ManagerRoles::NONE, rust, Arc::default(), NO_DATA, None, LOADED).await.unwrap()
     }
 
     /// U3: the key covers a Rust package and its version, and an installed Rust package whose decl says `has_seed` is a seed.

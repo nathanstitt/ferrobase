@@ -155,6 +155,7 @@ fn a_load_above_the_most_loaded_size_is_refused_and_names_the_key() {
     let started = Pool::start_with_timer(packages(&[("notes", code)], &[]), Arc::new(pool_schema()), settings, TestTimer::held());
     let error = started.err().map_or_else(|| panic!("the pool started"), |error| error.to_string());
     assert!(error.contains("serverCode.loadedMemoryMaxMb") && error.contains("--loaded-memory-max-mb"), "{error}");
+    assert!(error.contains("shard.org.loadedMemoryMaxMb"), "the key of an org of a shard: {error}");
 }
 
 #[test]

@@ -98,6 +98,11 @@ async fn build_and_run(
     signals: &mut Signals,
 ) -> anyhow::Result<Outcome> {
     let web = dir.join("web");
+    // The test servers of the run read `serverCode.loadedMemoryMaxMb` from the environment and the `package.json` of the
+    // app, so the check load of the build has it too (G148). `dir` holds no configuration of its own.
+    let auth = crate::AuthStart { no_config: true, ..crate::AuthStart::default() };
+    let layers = crate::serve_settings::layers(dir, Some(app), None, &auth)?;
+    let loaded_mb = crate::serve_settings::loaded_memory_max_mb_of(&layers, &crate::serve_settings::registry()?)?;
     // The options of `ferrobase build --app <app> --out <web>`, as the global setup of the fixture runs it.
     let build_args = BuildArgs {
         app: app.to_path_buf(),
@@ -111,6 +116,7 @@ async fn build_and_run(
         react_compiler: true,
         cache: None,
         runtime_load_limit: None,
+        loaded_memory_max: Some(loaded_mb.saturating_mul(1024 * 1024)),
     };
     let (stop, interrupt) = Interrupt::manual();
     let build = build_command::build_with(&build_args, Some(interrupt), TypesFirst::Check);

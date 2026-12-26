@@ -197,9 +197,18 @@ const fn size_key(key: &'static str) -> KeySpec {
     KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
 }
 
+/// The one key of server code that `dev` reads from its layers (G148); it is also in [`ServerCodeSettings::KEYS`].
+pub(crate) const DEV_KEYS: &[KeySpec] = &[size_key("serverCode.loadedMemoryMaxMb")];
+
 /// The places of a thread of `thread` MiB with calls of `call` MiB (`ferrobase_js::places_in`).
 fn places_of_thread(thread: usize, call: usize) -> usize {
     ferrobase_js::places_in(thread.saturating_mul(MIB), call.saturating_mul(MIB))
+}
+
+/// The memory of one place of a shared thread for runtimes of `loaded` MiB and calls of `call` MiB
+/// (`ferrobase_js::place_bytes`), in MiB, rounded up.
+pub(crate) fn place_mb(loaded: usize, call: usize) -> usize {
+    ferrobase_js::place_bytes(loaded.saturating_mul(MIB), call.saturating_mul(MIB)).div_ceil(MIB)
 }
 
 /// The memory of the whole places of a thread of `thread` MiB, in calls of `call` MiB.
@@ -286,6 +295,27 @@ impl ServerCodeSettings {
     #[must_use]
     pub fn whole_places_mb(&self) -> usize {
         whole_places(self.shared_thread_memory_mb, self.shared_call_memory_mb)
+    }
+
+    /// Refuses a shared thread that does not hold one place at the most loaded size of a runtime (G148).
+    ///
+    /// # Errors
+    /// The refusal names the two keys and their flags.
+    pub(crate) fn check_place(&self, filled: &FilledFrom) -> anyhow::Result<()> {
+        let place = place_mb(self.loaded_memory_max_mb, self.shared_call_memory_mb);
+        if self.shared_thread_memory_mb < place {
+            bail!(
+                "{} (serverCode.sharedThreadMemoryMb, {}) is below the {place} MiB of one call place: {} \
+                 (serverCode.loadedMemoryMaxMb, {}) and a call of serverCode.sharedCallMemoryMb ({}) with a quarter of it. Raise \
+                 the first or lower the second",
+                filled.named("--shared-thread-memory-mb"),
+                self.shared_thread_memory_mb,
+                filled.named("--loaded-memory-max-mb"),
+                self.loaded_memory_max_mb,
+                self.shared_call_memory_mb
+            );
+        }
+        Ok(())
     }
 
     /// The settings of the pool. They do not depend on the packages of the app: the idle runtimes are
@@ -880,6 +910,7 @@ impl ServerCodeFlags {
     /// # Errors
     ///
     /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call. A
+    /// `--shared-thread-memory-mb` below one place at `--loaded-memory-max-mb` ([`ServerCodeSettings::check_place`]). A
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
     /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
     /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`. A given `--hook-wall-limit-ms` below
@@ -896,6 +927,7 @@ impl ServerCodeFlags {
                 settings.shared_call_memory_mb
             );
         }
+        settings.check_place(filled)?;
         // A raised call takes places of its thread by its memory (ruling 16 of user-sql-read): below the memory of one
         // call the maximum means nothing, and above the memory of the whole places of a thread no thread could run the
         // call (the check below).

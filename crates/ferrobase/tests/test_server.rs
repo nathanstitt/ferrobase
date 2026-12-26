@@ -310,6 +310,21 @@ fn without_prebuilt_the_generated_types_are_written_before_the_build() {
     assert!(status.success(), "{status}");
 }
 
+/// The one build of `test-server` checks the load under `serverCode.loadedMemoryMaxMb` of its layers (G148), as the
+/// server that it starts then loads it.
+#[test]
+fn without_prebuilt_the_build_has_the_loaded_memory_max_of_the_layers() {
+    let app = common::example_copy();
+    common::keep_80_mib_at_load(&app.path().join("packages/notes/server/index.ts"));
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut command = ferrobase(&["test-server", "--app", app.path().to_str().unwrap()]);
+    command.env("TMPDIR", tmp.path()).env("FERROBASE_SERVER_CODE_LOADED_MEMORY_MAX_MB", "128").stderr(Stdio::inherit());
+    let mut server = ready_server(command);
+    // The ready line comes after the build and the start of the server on it.
+    let status = server.end_stdin();
+    assert!(status.success(), "{status}");
+}
+
 /// Ruling 1c and the durability item: a stop that comes during the one build (here a SIGTERM while the hook holds the
 /// evaluation of a schema in the build) stops the build in order (`build_stopped`: its task ended before the build
 /// directory was removed), and the exit is in order with no directory left.

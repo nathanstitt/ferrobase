@@ -30,7 +30,8 @@ pub enum LoadError {
     /// (`RuntimeSettings::loaded_memory_max_bytes`). A thrown `null` also reads as this, as for `OutOfMemory`.
     #[error(
         "the load of the server code ran past the most loaded size of a runtime, {bytes} bytes \
-         (serverCode.loadedMemoryMaxMb, --loaded-memory-max-mb; a thrown null also reads as this)"
+         (serverCode.loadedMemoryMaxMb, --loaded-memory-max-mb; in a shard: shard.org.loadedMemoryMaxMb; a thrown null also \
+         reads as this)"
     )]
     MemoryLimit {
         /// The most loaded size of a runtime, in bytes.

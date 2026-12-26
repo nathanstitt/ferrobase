@@ -316,6 +316,16 @@ fn a_seed_rerun_without_demo_clears_its_own_marker() {
     assert_eq!(demo_cleared_events(&db).len(), 1, "a rerun with no marker writes no event");
 }
 
+/// A seed run loads the server code under `serverCode.loadedMemoryMaxMb` of its layers (G148).
+#[test]
+fn a_seed_run_loads_under_the_loaded_memory_max_of_its_layers() {
+    let app = fixture_app();
+    crate::common::keep_80_mib_at_load(&app.path().join(DEMO_SERVER));
+    let dir = ferrobase_testlog::private_tempdir();
+    let mut command = seed_command(app.path(), dir.path(), "test", &[]);
+    report_of(&run(command.env("FERROBASE_SERVER_CODE_LOADED_MEMORY_MAX_MB", "128")));
+}
+
 /// The pool of a fresh run and the pool of an in-place run each have a public URL (the fixed one of this command): a
 /// `before` hook of the seeded notes writes `publicUrl()` into the title.
 #[test]

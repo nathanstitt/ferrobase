@@ -132,6 +132,18 @@ fn dev_resolves_the_defaults_of_idle_runtimes_and_after_runs() {
     }
 }
 
+/// `dev` checks and runs the server code under `serverCode.loadedMemoryMaxMb` of its layers (G148), as `serve` does.
+#[test]
+fn dev_loads_server_code_under_the_loaded_memory_max_of_its_layers() {
+    let (_dir, app, data) = dev_copy();
+    common::keep_80_mib_at_load(&app.join("packages/notes/server/index.ts"));
+    let mut command = dev_command(&app, &data);
+    // This test changes no file, so it needs no event of the file system.
+    command.arg("--watch-poll").env("FERROBASE_SERVER_CODE_LOADED_MEMORY_MAX_MB", "128");
+    let server = start_dev_command(command);
+    assert_eq!(server.ready["state"], "ok", "{}", server.ready);
+}
+
 #[test]
 fn the_ready_line_has_the_fields_of_the_spec() {
     let (_dir, app, data) = dev_copy();

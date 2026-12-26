@@ -618,7 +618,8 @@ async fn serve_bound(
         Web::Prebuilt(dir) => dir.as_path(),
         Web::Build(dir) => {
             let (interrupt, interrupted) = crate::build_command::Interrupt::manual();
-            let build = build_once(app, dir.path(), interrupted);
+            let loaded_memory_max = settings.server_code.pool().runtime.loaded_memory_max_bytes;
+            let build = build_once(app, dir.path(), interrupted, loaded_memory_max);
             tokio::pin!(build);
             built = tokio::select! {
                 built = &mut build => built?,
@@ -776,8 +777,14 @@ fn same_listener_ports(settings: &mut Settings, ports: &serde_json::Map<String, 
 /// server code are written first (a step of the build, so the interrupt stops it too); a write that fails is a warning,
 /// unless the server code then needs the field module (`server_fields_stale`, with the command to run). The output has no
 /// schema-version define, which the test server does not check (F9). `interrupt` stops it in order: when this returns,
-/// the task of the build has ended and its staging directory is deleted.
-async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command::Interrupt) -> anyhow::Result<PathBuf> {
+/// the task of the build has ended and its staging directory is deleted. The check load runs under `loaded_memory_max`
+/// bytes, the most loaded size of the server that the test server starts (G148).
+async fn build_once(
+    app_dir: &Path,
+    dir: &Path,
+    interrupt: crate::build_command::Interrupt,
+    loaded_memory_max: usize,
+) -> anyhow::Result<PathBuf> {
     let out = dir.join("web");
     let args = crate::build_command::BuildArgs {
         app: app_dir.to_path_buf(),
@@ -791,6 +798,7 @@ async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command:
         react_compiler: true,
         cache: Some(dir.join("cache")),
         runtime_load_limit: None,
+        loaded_memory_max: Some(loaded_memory_max),
     };
     match crate::build_command::build_with(&args, Some(interrupt), crate::build_command::TypesFirst::Write).await {
         Ok(report) => {

@@ -60,6 +60,9 @@ pub struct BuildArgs {
     /// The limit of the check load of the server code in one runtime (`--runtime-load-limit-ms`, as `serve`); none
     /// means the default of `serverCode.runtimeLoadLimitMs`.
     pub runtime_load_limit: Option<Duration>,
+    /// The most loaded size of the check load of the server code, in bytes (`--loaded-memory-max-mb`, as `serve`); none
+    /// means `serverCode.loadedMemoryMaxMb` of the layers with `data`, else its default.
+    pub loaded_memory_max: Option<usize>,
 }
 
 /// The data directory of `ferrobase build --data` and the layers of its org, as the open of the org in a shard gets them
@@ -558,7 +561,7 @@ async fn steps(
     let fields_modules = crate::types_command::fields_modules(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    let loaded_memory_max = loaded.as_ref().map(|loaded| loaded.loaded_memory_max_bytes);
+    let loaded_memory_max = args.loaded_memory_max.or_else(|| loaded.as_ref().map(|loaded| loaded.loaded_memory_max_bytes));
     let server_bundle =
         check_server_code(&app, &fields_modules, &app_argument, args.runtime_load_limit, loaded_memory_max).await.map_err(&types_note)?;
     // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
@@ -856,6 +859,7 @@ mod tests {
                 react_compiler: true,
                 cache: None,
                 runtime_load_limit: None,
+                loaded_memory_max: None,
             };
             // The app does not exist: the build fails by its own error, not by a panic and not by a limit.
             let failure = build(&args).await.unwrap_err();

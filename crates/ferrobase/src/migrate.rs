@@ -674,9 +674,13 @@ pub(crate) async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::s
     let app =
         crate::app::App::load_in(app, data, &crate::core_package::ManagerRoles::NONE, crate::rust_packages::compiled_in()?, &operator)
             .await?;
+    // The most loaded size of the layers of the data directory, as `serve` on it loads the code (G148).
+    let layers = crate::serve_settings::layers(data, Some(&app.dir), None, &crate::AuthStart::default())?;
+    let loaded_mb = crate::serve_settings::loaded_memory_max_mb_of(&layers, &crate::serve_settings::registry()?)?;
+    let mut settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
+    settings.runtime.loaded_memory_max_bytes = loaded_mb.saturating_mul(1024 * 1024);
     let mut read = BTreeSet::new();
-    let bundle = crate::backend::build_server(&app, &mut read).await?;
-    let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
+    let bundle = crate::backend::build_server(&app, &mut read, settings.runtime.loaded_memory_max_bytes).await?;
     // The catalogue only: a data step loads against it; the settings of the packages are not needed. `migrate down` runs
     // with no server, so its pool has counts of its own.
     let settings = app.pool_settings(settings, Default::default(), &ferrobase_js::EngineCounts::new())?;
