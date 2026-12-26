@@ -132,8 +132,12 @@ fn a_parse_after_the_budget_throws_at_once() {
 #[test]
 fn each_input_sized_native_checks_the_budget() {
     // (name, what the hook makes before the budget passes, the work after it)
+    // The `digest` row and the other calls of `crypto.subtle` stringify first, so the wrapper refuses them;
+    // `a_digest_of_8_mib_checks_the_budget_each_mib` counts the checks of `subtle` itself.
     let rows = [
         ("digest", "const buf = new Uint8Array(64)", "crypto.subtle.digest('SHA-256', buf)"),
+        // The shared native with no `JSON` call before it: only the check of the native refuses it.
+        ("request bytes", "const buf = new Uint8Array(64)", "void __test.sharedRequestBytes('{\"op\":\"timer\"}', buf)"),
         ("utf8 encode", "const s = 'x'.repeat(64)", "new TextEncoder().encode(s)"),
         ("utf8 decode", "const buf = new Uint8Array(64)", "new TextDecoder().decode(buf)"),
         ("form", "const s = 'a=1&b=2'", "new URLSearchParams(s).toString()"),
@@ -168,17 +172,20 @@ fn each_input_sized_native_checks_the_budget() {
     assert_eq!(outcomes, expected);
 }
 
-#[test]
-fn a_digest_of_8_mib_checks_the_budget_each_mib() {
+/// The budget checks of the natives during `work`, in a hook with no CPU budget.
+fn checks_of(work: &str) -> u64 {
     let timer = TestTimer::new();
     let counts = EngineCounts::new();
-    let body = "async () => {
-        const buf = new Uint8Array(8 * 1024 * 1024)
+    let body = format!(
+        "async () => {{
+        const one = new Uint8Array(1)
+        const large = new Uint8Array(8 * 1024 * 1024)
         __test.block('a')
-        await crypto.subtle.digest('SHA-256', buf)
+        {work}
         __test.block('b')
-    }";
-    let thread = support::start_counted(&hook(body), RuntimeKind::Write, timer.clone(), Arc::clone(&counts));
+    }}"
+    );
+    let thread = support::start_counted(&hook(&body), RuntimeKind::Write, timer.clone(), Arc::clone(&counts));
     let before_gate = Gate::new(&thread, "a");
     let after_gate = Gate::new(&thread, "b");
     let mut driver = Driver::new(timer);
@@ -189,7 +196,18 @@ fn a_digest_of_8_mib_checks_the_budget_each_mib() {
     assert_eq!(driver.request(1).1, "block:b");
     let checks = counts.native_budget_checks() - before;
     after_gate.open();
-    assert!(checks >= 8, "the digest of 8 MiB made {checks} checks");
+    checks
+}
+
+/// `crypto.subtle.digest` stringifies its request and parses the answer, so the checks of the wrappers are the
+/// baseline. Above it, the native checks before, at each MiB and after.
+#[test]
+fn a_digest_of_8_mib_checks_the_budget_each_mib() {
+    let json = checks_of("JSON.parse(JSON.stringify({}))");
+    let one_byte = checks_of("await crypto.subtle.digest('SHA-256', one)");
+    let large = checks_of("await crypto.subtle.digest('SHA-256', large)");
+    assert!(one_byte >= json + 3, "a digest of 1 byte made {one_byte} checks, the JSON calls {json}");
+    assert!(large >= one_byte + 7, "a digest of 8 MiB made {large} checks, of 1 byte {one_byte}");
 }
 
 /// The wrappers of `JSON.stringify` and `JSON.parse` give what the native gives, and have its shape. The literals are
