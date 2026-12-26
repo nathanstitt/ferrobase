@@ -204,8 +204,8 @@ impl SystemView for FakeSystem {
 }
 
 /// The numbers of the memory count parse as the core parses a setting: the text with no space at its ends (g105 fix
-/// wave, item 2). The default sizes: an org counts 2 × (60 + 80) + 1 × 1 × (60 + 20) = 360 MiB. A shared thread keeps
-/// at most `floor(thread / place)` runtimes, and it counts at most its memory and one load.
+/// wave, item 2). The default sizes: an org counts 2 × (60 + 80) + 1 × 1 × (60 + 20) = 360 MiB. A shared thread counts
+/// one place for each idle runtime, at most its memory, and at least one place.
 #[test]
 fn the_numbers_of_the_memory_count_parse_as_the_core_parses_them() {
     let plan = |idle: &str, thread: u64| {
@@ -216,8 +216,9 @@ fn the_numbers_of_the_memory_count_parse_as_the_core_parses_them() {
         settings.shards.plan_org_memory_mb(&settings.plans["p"])
     };
     assert_eq!(plan(" 3", 320), 520, "the plan's 3 idle runtimes count");
-    assert_eq!(plan("3", 80), 360, "a thread of one place keeps one runtime");
-    assert_eq!(plan("9", 200), 440, "a part of a place holds no runtime");
+    assert_eq!(plan("3", 80), 360, "a thread of one place counts one place");
+    assert_eq!(plan("4", 150), 430, "4 idle runtimes of a size below the most one");
+    assert_eq!(plan("9", 200), 480, "at most the memory of the thread");
     let settings = with_shards("set = { \"shard.org.sharedThreads\" = \" 2\" }");
     assert_eq!(settings.shards.org_memory_mb(), 440, "the 2 shared threads count");
     let settings = with_shards("set = { \"shard.org.loadedMemoryMaxMb\" = \" 20\" }");

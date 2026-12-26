@@ -1480,15 +1480,16 @@ mod tests {
     }
 
     /// Ruling 12 and g105: the need of an org of the default sizes: 2 write runtimes of 64 MiB, and on its one shared
-    /// thread one call place for each idle runtime that it keeps, at least 1. Each runtime also counts the growth cap, a
-    /// quarter of its call memory (G125), and the most loaded size of a runtime, 60 MiB (G148): 140 and 80 MiB. A thread
-    /// holds `floor(thread / place)` places at this size, at least 1, and it keeps no more runtimes than that. The kept
-    /// count is `serverCode.sharedIdleRuntimes` of the supervisor's `set` (the router pins 2), else the core's default 2.
+    /// thread one call place for each idle runtime that it keeps, at most the memory of the thread, and at least one
+    /// place. Each runtime also counts the growth cap, a quarter of its call memory (G125), and the most loaded size of a
+    /// runtime, 60 MiB (G148): 140 and 80 MiB. A loaded size below the most one gives smaller places, so the count does
+    /// not stop at the places of this size. The kept count is `serverCode.sharedIdleRuntimes` of the supervisor's `set`
+    /// (the router pins 2), else the core's default 2.
     #[test]
     fn the_need_of_an_org_counts_its_idle_runtimes() {
         let set = |value: &str| BTreeMap::from([("serverCode.sharedIdleRuntimes".to_string(), value.to_string())]);
         let sizes = OrgSizes::default();
-        // The 80 MiB thread holds one place of 80 MiB.
+        // The 80 MiB thread is one place of 80 MiB.
         assert_eq!(need_mb(&sizes, &BTreeMap::new()), 2 * 140 + 80, "no value in set: the core's default of 2");
         assert_eq!(need_mb(&sizes, &set("9")), 2 * 140 + 80, "no more than the one place of the thread");
         // A thread of 320 MiB holds 4 places.
@@ -1499,8 +1500,11 @@ mod tests {
         assert_eq!(need_mb(&wide, &set("3")), 2 * 140 + 3 * 80);
         assert_eq!(need_mb(&wide, &set("9")), 2 * 140 + 4 * 80, "no more than the 4 places of the thread");
         assert_eq!(need_mb(&wide, &set("x")), 2 * 140 + 2 * 80, "a value that is not a number (the boot refuses it): the default");
+        // Runtimes of 8 MiB have places of 28 MiB, so a thread of 150 MiB keeps all 4.
+        let low = OrgSizes { shared_thread_memory_mb: 150, ..OrgSizes::default() };
+        assert_eq!(need_mb(&low, &set("4")), 2 * 140 + 150, "4 idle runtimes of a size below the most one");
         let part = OrgSizes { shared_thread_memory_mb: 200, ..OrgSizes::default() };
-        assert_eq!(need_mb(&part, &set("9")), 2 * 140 + 2 * 80, "a part of a place holds no runtime");
+        assert_eq!(need_mb(&part, &set("9")), 2 * 140 + 200, "at most the memory of the thread");
         let smaller = OrgSizes { loaded_memory_max_mb: 20, ..OrgSizes::default() };
         assert_eq!(need_mb(&smaller, &set("2")), 2 * 100 + 2 * 40, "a smaller most loaded size counts less");
         // A place of 40 MiB above a thread of 16 MiB (a start refuses it): the thread and one load, 36 MiB.

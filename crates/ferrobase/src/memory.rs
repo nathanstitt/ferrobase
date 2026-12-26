@@ -62,9 +62,10 @@ pub fn free_with_cgroup(meminfo: &str, root: &Path, proc_cgroup: &str) -> Option
 /// one call place for each runtime that the thread keeps (`PoolSettings::kept_runtimes`; g105), at least one (a call).
 /// It is not a cap of the calls.
 ///
-/// A thread keeps no more runtimes than it holds places at the loaded size, `floor(thread / place)` and at least 1, as
-/// the pool decides (`capacity` of `ferrobase_js`). A thread counts at most its memory and one loaded size: the load
-/// that is in progress.
+/// The places of the idle runtimes of a thread count at most the memory of the thread. The count does not stop at
+/// `floor(thread / place)` places: `loaded` can be above the size of the runtimes (the most loaded size of a shard), and
+/// the pool then keeps more runtimes of smaller places. A thread counts at least one place, at most its memory and one
+/// loaded size: the load that is in progress.
 ///
 /// Each runtime counts its call memory, the growth cap and the loaded size (`ferrobase_js::place_bytes`; G125). The
 /// loaded size is the largest one of the runtimes that this start loaded: 0 before the first load, as at the open of an
@@ -82,9 +83,9 @@ pub(crate) fn pool_need_bytes_at(settings: &ferrobase_js::PoolSettings, loaded: 
     let runtimes = wide(settings.write_runtimes).saturating_mul(place(settings.runtime.memory_bytes));
     let call_place = place(settings.shared_call_memory_bytes);
     let thread = wide(settings.shared_thread_memory_bytes);
-    let places = thread.checked_div(call_place).unwrap_or(0).max(1);
-    let kept = wide(settings.kept_runtimes()).min(places).max(1);
-    let of_a_thread = kept.saturating_mul(call_place).min(thread.saturating_add(wide(loaded)));
+    let idle = wide(settings.kept_runtimes()).saturating_mul(call_place).min(thread);
+    let one = call_place.min(thread.saturating_add(wide(loaded)));
+    let of_a_thread = idle.max(one);
     let calls = wide(settings.shared_threads).saturating_mul(of_a_thread);
     runtimes.saturating_add(calls)
 }
