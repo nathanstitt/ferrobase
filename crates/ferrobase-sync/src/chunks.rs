@@ -190,12 +190,15 @@ impl Reassembly {
             return Err(ChunkError::Order);
         }
         // The buffer grows by doubling up to the total, so a sender that names a large total and stops after a small
-        // chunk holds little memory; the budget still counts the whole total.
+        // chunk holds little memory; the budget still counts the whole total. `with_capacity` gives exactly the capacity
+        // that it is asked for (`reserve_exact` may give more), so the buffer never holds more than the total.
         let needed = usize::try_from(received).map_err(|_| ChunkError::Order)?;
         if self.buffer.capacity() < needed {
             let total = usize::try_from(first.total_bytes).map_err(|_| ChunkError::Order)?;
             let target = self.buffer.capacity().saturating_mul(2).max(needed).min(total);
-            self.buffer.reserve_exact(target.saturating_sub(self.buffer.len()));
+            let mut grown = Vec::with_capacity(target);
+            grown.extend_from_slice(&self.buffer);
+            self.buffer = grown;
         }
         self.buffer.extend_from_slice(data);
         self.received = received;
@@ -226,10 +229,12 @@ impl Reassembly {
         self.reserved
     }
 
-    /// The bytes of the transfer that did not come yet.
+    /// The bytes of the transfer that its buffer has no room for yet. The buffer grows by doubling, so its capacity can
+    /// be more than the bytes that came: the room that it holds already is not counted again (re-review 3 M2).
     #[must_use]
     pub fn remaining(&self) -> u64 {
-        self.reserved.saturating_sub(self.received)
+        let held = u64::try_from(self.buffer.capacity()).unwrap_or(u64::MAX).max(self.received);
+        self.reserved.saturating_sub(held)
     }
 
     /// The time of the start or of the last chunk: the transfer is stalled at this time plus `yjs.transferIdleMs`.

@@ -217,6 +217,23 @@ fn a_chunked_transfer_reassembles() {
     assert_eq!(budget.used(), 0);
 }
 
+/// Re-review 3 M2: the bytes that did not come yet leave out the room that the buffer already holds. The buffer grows by
+/// doubling to the total (4, 8, 16, 32, 64, 100 bytes): after 17 chunks of 4 bytes it holds the whole total.
+#[test]
+fn the_remaining_bytes_count_the_capacity_of_the_buffer() {
+    let limits = small_limits();
+    let budget = budget(&limits);
+    let mut transfer = Reassembly::start(&header(1, 0, 25, 100), &limits, &budget, at(0)).unwrap();
+    assert_eq!(transfer.remaining(), 100);
+    let mut remaining = Vec::new();
+    for index in 0..17 {
+        assert_eq!(transfer.push(&header(1, index, 25, 100), b"abcd", at(0)), Ok(None));
+        remaining.push(transfer.remaining());
+    }
+    assert_eq!(&remaining[..4], [96, 92, 84, 84], "the capacity of 4, 8, 16 and 16 bytes");
+    assert_eq!(remaining[16], 0, "68 bytes came, and the buffer holds 100");
+}
+
 /// X4: `total_bytes` over `yjs.maxTransferBytes` is `transfer_too_large`; exactly the limit starts. A refused start holds
 /// none of the budget.
 #[test]

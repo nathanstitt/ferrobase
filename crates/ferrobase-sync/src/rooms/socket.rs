@@ -118,6 +118,9 @@ pub(crate) struct ConnYjs {
     /// The frames of each document whose update runs, in the order of arrival (at most `RATE_BURST`): the updates of a
     /// document keep their order.
     behind: HashMap<[u8; 16], VecDeque<YjsFrame>>,
+    /// The frames of the line that drains now (`Connection::run_waited`) and that did not run yet, in order: they count
+    /// against the inbound bound until they run or move to a new line (re-review 3 I1). All are of one document.
+    replay: VecDeque<YjsFrame>,
     /// The room frames of each document that came before its `state_reply` went out whole (the open runs, or the reply
     /// goes as chunks): they go after the reply (Task 9 review M2; ruling 49).
     held: HashMap<[u8; 16], Held>,
@@ -249,6 +252,7 @@ impl ConnYjs {
             updates: FuturesUnordered::new(),
             applying: 0,
             behind: HashMap::new(),
+            replay: VecDeque::new(),
             held: HashMap::new(),
             held_bound: queue.max(1),
             awareness: HashMap::new(),
@@ -263,13 +267,21 @@ impl ConnYjs {
         self.behind.get_mut(&document)
     }
 
-    /// The bytes that count against the inbound bound: the client frames that wait in `waiting` and `behind`, the
-    /// updates being applied, and the transfers that come in.
+    /// The bytes that count against the inbound bound: the client frames that wait in `waiting`, `behind` and `replay`,
+    /// the updates being applied, and the transfers that come in.
     fn inbound_bytes(&self) -> u64 {
-        let lines = self.waiting.iter().chain(self.behind.iter());
-        let lines = lines.map(|(document, line)| {
-            let mut declared = self.declared(*document);
-            line.iter().map(|frame| self.line_cost(frame, &mut declared)).fold(0, u64::saturating_add)
+        // The frames of `replay` came after the ones that it moved to the line of its document (`line_of`), so they
+        // follow them there, one time only.
+        let replaying = self.replay.front().map(|frame| frame.document);
+        let empty = VecDeque::new();
+        let waiting = self.waiting.iter().map(|(document, line)| (*document, line, true));
+        let behind = self.behind.iter().map(|(document, line)| (*document, line, !self.waiting.contains_key(document)));
+        let replay_alone = replaying.filter(|document| !self.waiting.contains_key(document) && !self.behind.contains_key(document));
+        let lines = waiting.chain(behind).chain(replay_alone.map(|document| (document, &empty, true)));
+        let lines = lines.map(|(document, line, first)| {
+            let mut declared = self.declared(document);
+            let after = if first && replaying == Some(document) { &self.replay } else { &empty };
+            line.iter().chain(after).map(|frame| self.line_cost(frame, &mut declared)).fold(0, u64::saturating_add)
         });
         lines.fold(self.applying.saturating_add(self.held()), u64::saturating_add)
     }
@@ -333,6 +345,7 @@ impl ConnYjs {
         self.updates.clear();
         self.applying = 0;
         self.behind.clear();
+        self.replay.clear();
         self.held.clear();
         self.awareness.clear();
         self.open.clear();
@@ -628,8 +641,10 @@ impl Connection {
     /// The frames that waited for an open or an update, in order. A frame after one that started an open or an update
     /// waits for that one.
     async fn run_waited(&mut self, waited: VecDeque<YjsFrame>) -> Vec<ServerMessage> {
+        // The frames that did not run yet stay counted (`ConnYjs::replay`): a chunk 0 among them sees them in the bound.
+        self.yjs.replay = waited;
         let mut answers = Vec::new();
-        for frame in waited {
+        while let Some(frame) = self.yjs.replay.pop_front() {
             if let Some(line) = self.yjs.line_of(frame.document) {
                 line.push_back(frame);
                 continue;
@@ -1023,9 +1038,11 @@ impl Connection {
                 refuse(&mut self.yjs, "server_busy", "the transfers of this connection hold the most bytes that one connection may hold");
                 return Vec::new();
             }
-            // The whole transfer counts against the inbound bound from its first chunk (ruling 87).
+            // The whole transfer counts against the inbound bound from its first chunk (ruling 87). A transfer over the
+            // limit goes on to its own refusal (`transfer_too_large`), which a retry does not help.
             let used = self.yjs.inbound_bytes();
-            if used > 0 && used.saturating_add(header.total_bytes) > limits.max_transfer_bytes {
+            let fits = header.total_bytes <= limits.max_transfer_bytes;
+            if fits && used > 0 && used.saturating_add(header.total_bytes) > limits.max_transfer_bytes {
                 refuse(&mut self.yjs, "rate_limited", INBOUND_FULL);
                 return Vec::new();
             }

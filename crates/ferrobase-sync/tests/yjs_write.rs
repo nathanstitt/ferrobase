@@ -15,7 +15,10 @@ use ferrobase_sync::{
     limits::{HubConfig, Limits, YjsLimits},
     rooms::{AppendOptions, ServerAppendError},
     test_support::{Client, Frame, TestClock, TestServer, start_with_config_and_clock, test_id},
-    yjs_wire::{ChunkHeader, FrameKind, YjsFrame, chunk_ack_payload, read_ack, read_chunk_ack, read_state_reply, ulid_bytes, ulid_text},
+    yjs_wire::{
+        ChunkHeader, FrameKind, HEADER_BYTES, YjsFrame, chunk_ack_payload, read_ack, read_chunk_ack, read_state_reply, ulid_bytes,
+        ulid_text,
+    },
 };
 use ferrobase_yjs::{YDoc, server_client_id};
 use serde_json::{Value, json};
@@ -1408,6 +1411,71 @@ async fn a_waiting_chunk_of_a_running_transfer_counts_one_time() {
     let frames = settle(&mut b, &document).await;
     let kinds: Vec<FrameKind> = frames.iter().map(|frame| frame.kind).collect();
     assert_eq!(kinds, [FrameKind::ChunkAck], "{frames:?}");
+}
+
+/// Re-review 3 I1: the frames of a line that drains at the end of its open stay counted until they run. A chunk 0 in the
+/// line, followed by updates, gets `rate_limited` when the updates after it and its declared bytes pass the bound.
+#[tokio::test]
+async fn a_chunk_0_of_a_draining_line_counts_the_frames_after_it() {
+    let data = item(21, 0, None, &"g".repeat(200));
+    let half = data.len().div_ceil(2);
+    let total = u64::try_from(data.len()).unwrap();
+    let header = ChunkHeader { inner: FrameKind::Update, transfer: 1, index: 0, count: 2, total_bytes: total };
+    let cost = |frame: &YjsFrame| u64::try_from(frame.payload.len() + HEADER_BYTES).unwrap();
+    let document = document_of("d1");
+    let chunk = frame(FrameKind::Chunk, &document, 1, header.write(&data[..half]));
+    let updates = [2, 3].map(|seq| frame(FrameKind::Update, &document, seq, item(20 + seq, 0, None, &"h".repeat(200))));
+    let after = updates.iter().map(cost).sum::<u64>();
+    // The line fits the bound exactly; the updates after the chunk and its declared bytes do not.
+    let line = cost(&chunk) + after;
+    assert!(after + total > line);
+    let (server, _clock) = server_with(|limits| limits.max_transfer_bytes = line).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    let answer = server.hub.rooms().hold_next_open_answer();
+    b.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    answer.reached().await;
+    b.send_yjs(&chunk).await;
+    for update in &updates {
+        b.send_yjs(update).await;
+    }
+    let refused = before_pong(&mut b).await;
+    assert!(refused.is_empty(), "the line fits: {refused:?}");
+    answer.release();
+    assert_eq!(next_yjs(&mut b).await.kind, FrameKind::StateReply);
+    let frames = settle(&mut b, &document).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(error_code(&frames[0], 1), "rate_limited");
+}
+
+/// Re-review 3 M1: a transfer over `yjs.maxTransferBytes` is `transfer_too_large`, also while other bytes count against
+/// the inbound bound. The twin: with nothing counted, the same code.
+#[tokio::test]
+async fn an_oversize_transfer_is_too_large_at_any_inbound_bytes() {
+    let (server, _clock) = server_with(|limits| limits.max_transfer_bytes = 240).await;
+    insert(&server, "docs", &["d1"], "alice");
+    insert(&server, "docs", &["d2"], "alice");
+    let (first, second) = (document_of("d1"), document_of("d2"));
+    let rooms = server.hub.rooms().clone();
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut b, &first).await;
+    open(&mut b, &second).await;
+    let oversize = ChunkHeader { inner: FrameKind::Update, transfer: 1, index: 0, count: 1, total_bytes: 241 };
+    let chunk = frame(FrameKind::Chunk, &first, 2, oversize.write(&[0; 10]));
+    b.send_yjs(&chunk).await;
+    let frames = before_pong(&mut b).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(error_code(&frames[0], 2), "transfer_too_large", "with nothing counted");
+    // The held apply of `d2` counts against the bound.
+    let apply = rooms.hold_next_apply();
+    b.send_yjs(&frame(FrameKind::Update, &second, 1, item(20, 0, None, &"g".repeat(200)))).await;
+    apply.reached().await;
+    b.send_yjs(&chunk).await;
+    let frames = before_pong(&mut b).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(error_code(&frames[0], 2), "transfer_too_large", "with an apply counted");
+    apply.release();
+    assert!(settle(&mut b, &second).await.is_empty());
 }
 
 /// Ruling 87: an apply that ends with an error gives its bytes back too.
