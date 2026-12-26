@@ -5655,6 +5655,8 @@ const { file } = await convert.file(docx, { from: 'docx', to: 'pdf', store: { na
 
 `file` is the answer of `files.put`. The write has the authority, the size limit, the upload slots and the error codes of `files.put` (see "Files"). `name` is optional. The server must have the files service: without it, the call is `unavailable_here`, and no conversion runs.
 
+The server takes the upload slot after the conversion. So `limit_exceeded` for no free upload slot can come after the full time of the conversion.
+
 ### The degradations list
 
 `warnings` is the list of the parts of the document that the output does not keep: each WARN or ERROR event of omnidoc in the worker, as `{ target, message }`. The list has at most 20 entries. When there are more, a last entry `{ target: "ferrobase_convert", message: "<n> more" }` gives the count of the rest. Each text is at most 256 characters; a longer text is cut and ends with `...`.
@@ -7306,6 +7308,10 @@ The offline queue's limits and constants (exported by `@ferrobase/client`; see "
 ### Out of memory
 
 A call that asks for more memory than its limit ends `out_of_memory`. The script cannot catch this: whatever it returns or catches, the call ends `out_of_memory`, and its transaction rolls back. A job fails with the code `out_of_memory`, a hook fails the write, and a route answers 500 `server_error`. The runtime is not used again. A write that committed before stays. The one exception is a record that a committed write cannot send back (`written_not_sent`), which the script can catch.
+
+**The garbage collector before this end.** The engine runs a full garbage collection (GC) at safe points, so that garbage does not end a call. A safe point is each `JSON.stringify` and `JSON.parse`, thus also each request and each answer. Each native function that grows with its input is also a safe point. At a safe point, the GC runs when the memory count passed half the way to the limit. The way starts at the count after the last GC, or at the start of the call. No GC runs when that half is less than 1 MiB.
+
+**The gap.** A synchronous stretch of JS with no `JSON` call, no request and no such native function has only the GC of QuickJS. QuickJS runs it when its count passes 1.5 times its count after its last GC. That can be far past the limit of the call. Such a call can still end `out_of_memory` while it holds garbage. The owner has not decided how to close this gap.
 
 ### What the memory limit counts
 
