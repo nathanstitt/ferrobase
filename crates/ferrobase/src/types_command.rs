@@ -59,10 +59,10 @@ const TSCONFIG_TAIL: &str = "    \"include\": [\".\"]
 ";
 
 /// The `tsconfig.json` of the package whose server code is in `server`, of the app in `app`. A test there runs in Node,
-/// so with a test file the types of Node follow the `types` of the app's `tsconfig.json`. An app that names no `types`
-/// loads each installed type package already, and a `tsconfig.json` that is not plain JSON is left out of account.
+/// so with a test file, and with `@types/node` installed, the types of Node follow the `types` of the app's
+/// `tsconfig.json`. An app that names no `types` is left as it is.
 fn tsconfig_text(app: &Path, server: &Path) -> anyhow::Result<String> {
-    let types = if holds_a_test(server)? { app_types(app) } else { None };
+    let types = if holds_a_test(server)? && has_node_types(server)? { app_types(app) } else { None };
     let options = match types {
         Some(mut types) if !types.iter().any(|name| name == "node") => {
             types.push("node".to_string());
@@ -74,12 +74,56 @@ fn tsconfig_text(app: &Path, server: &Path) -> anyhow::Result<String> {
     Ok(format!("{TSCONFIG_HEAD}{options}{TSCONFIG_TAIL}"))
 }
 
-/// `compilerOptions.types` of the `tsconfig.json` of the app in `app`, when that file is plain JSON and names them.
+/// True when `@types/node` is in a `node_modules` of `dir` or of a directory above it, where TypeScript looks. With
+/// `node` in `types` and no such package, `tsc` fails (TS2688).
+fn has_node_types(dir: &Path) -> anyhow::Result<bool> {
+    let dir = dir.canonicalize().with_context(|| format!("cannot read {}", dir.display()))?;
+    Ok(dir.ancestors().any(|above| above.join("node_modules/@types/node/package.json").is_file()))
+}
+
+/// The longest `extends` chain that is read. A cycle ends here.
+const MAX_EXTENDS: usize = 16;
+
+/// `compilerOptions.types` of the `tsconfig.json` of the app in `app`, when its chain of files names them.
 fn app_types(app: &Path) -> Option<Vec<String>> {
-    let text = std::fs::read(app.join("tsconfig.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&text).ok()?;
-    let types = json.pointer("/compilerOptions/types")?.as_array()?;
-    types.iter().map(|name| name.as_str().map(str::to_string)).collect()
+    tsconfig_types(&app.canonicalize().ok()?.join("tsconfig.json"), MAX_EXTENDS)
+}
+
+/// `compilerOptions.types` of the tsconfig `file`: its own, else that of the last base of its `extends` that names them.
+/// A tsconfig is JSON with comments and trailing commas. A file that cannot be read or parsed names none (`tsc` reports
+/// it).
+fn tsconfig_types(file: &Path, depth: usize) -> Option<Vec<String>> {
+    let depth = depth.checked_sub(1)?;
+    let mut text = std::fs::read_to_string(file).ok()?;
+    json_strip_comments::strip(&mut text).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if let Some(types) = json.pointer("/compilerOptions/types") {
+        return types.as_array()?.iter().map(|name| name.as_str().map(str::to_string)).collect();
+    }
+    let bases: Vec<&str> = match json.get("extends") {
+        Some(serde_json::Value::String(base)) => vec![base.as_str()],
+        Some(serde_json::Value::Array(bases)) => bases.iter().filter_map(serde_json::Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let dir = file.parent()?;
+    bases.into_iter().rev().find_map(|base| tsconfig_types(&base_file(dir, base)?, depth))
+}
+
+/// The file that `extends` names in a tsconfig of `dir`: a path, or a package in a `node_modules` of `dir` or above.
+/// Each can be the file, the name of the file without `.json`, or a directory with a `tsconfig.json`. A package that
+/// names its file only in its `package.json` is not found.
+fn base_file(dir: &Path, base: &str) -> Option<PathBuf> {
+    let forms = |path: PathBuf| {
+        let mut with_json = path.clone().into_os_string();
+        with_json.push(".json");
+        [path.join("tsconfig.json"), PathBuf::from(with_json), path]
+    };
+    let found = if base.starts_with('.') || Path::new(base).is_absolute() {
+        forms(dir.join(base)).into_iter().find(|path| path.is_file())
+    } else {
+        dir.ancestors().flat_map(|above| forms(above.join("node_modules").join(base))).find(|path| path.is_file())
+    };
+    found?.canonicalize().ok()
 }
 
 /// True when `dir`, or a directory in it, holds a file `*.test.ts` or `*.test.tsx`. A link to a directory is not

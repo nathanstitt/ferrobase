@@ -309,6 +309,15 @@ describe('the files of a document', () => {
         expect(await seqOf(item)).toBe(0)
     })
 
+    it('F12 an upload of bytes that are not docx is 422', async () => {
+        const item = await newItem()
+        const tag = await tagNow(item)
+        const answer = await put(item, new TextEncoder().encode('not a zip file'), tag)
+        expect(answer.status).toBe(422)
+        expect(await json(answer)).toEqual({ error: { code: 'invalid_file' } })
+        expect(await seqOf(item)).toBe(0)
+    })
+
     // Many items: the job of an item must wait while the next items are read, and the runner claims the first jobs at once.
     it('F10 new items that are read together each get an export', async () => {
         const first = await newItem()
@@ -399,6 +408,7 @@ describe('F7 a partial import', () => {
         expect(logged).toEqual([['the second apply of an upload failed', { cause: 'storage', code: 'server_busy' }]])
         expect(calls).toEqual([first, again])
         expect(answer.status).toBe(503)
+        expect(answer.headers.get('Retry-After')).toBe('5')
         expect(answer.headers.get('ETag')).toBe('"7.old"')
         expect(sources).toEqual([])
     })
@@ -430,10 +440,12 @@ describe('F7 a partial import', () => {
         ['document_too_large', 413, null],
         ['some_new_code', 500, null],
     ])('a failure of the first slice with %s is %i', async (code, status, tag) => {
-        const { answer, calls, sources } = await upload([failure(code)])
+        const { answer, calls, sources, logged } = await upload([failure(code)])
         expect(calls).toHaveLength(1)
         expect(answer.status).toBe(status)
         expect(answer.headers.get('ETag')).toBe(tag)
+        expect(answer.headers.get('Retry-After')).toBe(status === 503 ? '5' : null)
+        expect(logged).toEqual(status === 412 ? [] : [['the first apply of an upload failed', { code }]])
         expect(sources).toEqual([])
     })
 
@@ -472,7 +484,7 @@ it.each([
     ['a newer export', 5, 'a', 'drop'],
     ['no row', undefined, 'a', 'drop'],
     ['another source', 4, 'b', 'drop'],
-])('F9 an export of sequence 4 and source a, with %s: %i %s %s', async (_name, held, source, action) => {
+])('F9 an export of sequence 4 and source a, with %s (the row holds %s, source %s): %s', async(_name, held, source, action) => {
     const { store, done } = storeDouble(held, source)
     await publishExport(store, 4, 'a')
     expect(done).toEqual([action])

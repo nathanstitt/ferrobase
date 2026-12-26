@@ -76,6 +76,8 @@ serde.workspace = true
 # The source maps that `/symbolicate` reads (the version that `ferrobase-build` pins).
 oxc_sourcemap.workspace = true
 serde_json.workspace = true
+# The comments and trailing commas of a tsconfig (`types_command`). The version of `ferrobase-build`.
+json-strip-comments = "=3.1.3"
 ferrobase-data = { path = "../ferrobase-data" }
 # `files_http`: the name of an upload in the header `X-File-Name`.
 percent-encoding.workspace = true

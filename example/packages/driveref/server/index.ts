@@ -4,14 +4,12 @@ import { type AdminDb, files, jobs, log, type Rec, routes, yjs } from 'ferrobase
 import { fileOf, paragraphsOfFile } from './docx.ts'
 import { paragraphsOf, updateTo } from './layout.ts'
 import { publishExport } from './publish.ts'
-import { applyUpload } from './upload.ts'
+import { applyUpload, memberOf, RETRY_AFTER_SECONDS } from './upload.ts'
 
 const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
 /** A new number here makes each export stale: the input of the fingerprint that is the code. */
 const CONVERTER_VERSION = 1
-
-const RETRY_AFTER_SECONDS = 5
 
 type Item = Rec<'driveref/items'>
 
@@ -73,7 +71,17 @@ yjs.onAppend(
     { delayMs: 30_000 }
 )
 
-const notFound = () => Response.json({ error: { code: 'not_found' } }, { status: 404 })
+/** `paragraphsOfFile`, or `undefined` for bytes that are no docx file. Another failure (`server_busy`) is thrown. */
+async function readUpload(bytes: Uint8Array): Promise<string[] | null | undefined> {
+    try {
+        return await paragraphsOfFile(bytes)
+    } catch (error) {
+        if (memberOf(error, 'code') !== 'convert_failed') throw error
+        return undefined
+    }
+}
+
+const notFound = () =>Response.json({ error: { code: 'not_found' } }, { status: 404 })
 
 /** True when `header` (`If-None-Match`) names `tag`: a list, with a weak form of each tag, or `*`. */
 function namesTag(header: string | null, tag: string): boolean {
@@ -115,7 +123,8 @@ routes.put(
         const bytes = new Uint8Array(await request.arrayBuffer())
         const target = documentOf(item.id)
         const { state } = await yjs.state(target)
-        const paragraphs = await paragraphsOfFile(bytes)
+        const paragraphs = await readUpload(bytes)
+        if (paragraphs === undefined) return Response.json({ error: { code: 'invalid_file' } }, { status: 422 })
         // A file that the document cannot hold as edits (spec 2d section 16.4).
         if (paragraphs === null) return Response.json({ error: { code: 'unsupported_content' } }, { status: 409 })
         const update = updateTo(state, paragraphs)

@@ -21,6 +21,9 @@ export interface Upload {
     warn(message: string, extra: Record<string, string>): void
 }
 
+/** The `Retry-After` of each 503 of the files of a document. */
+export const RETRY_AFTER_SECONDS = 5
+
 /** The causes of a `partial_apply` that can pass later (spec 15.1). Each other cause is permanent. */
 const TRANSIENT: ReadonlySet<string> = new Set(['storage', 'server_busy', 'hook_timeout', 'server_error', 'read_only'])
 
@@ -33,7 +36,7 @@ const PERMANENT: Readonly<Record<string, number>> = {
 }
 
 /** The member `name` of a thrown value, when it is a text. */
-function memberOf(error: unknown, name: 'code' | 'cause'): string {
+export function memberOf(error: unknown, name: 'code' | 'cause'): string {
     if (typeof error !== 'object' || error === null || !(name in error)) return ''
     const value: unknown = Reflect.get(error, name)
     return typeof value === 'string' ? value : ''
@@ -43,6 +46,7 @@ export async function applyUpload(documents: Documents, upload: Upload): Promise
     const { target, update, expectSeq, source } = upload
     const refused = async (status: number, code: string, withTag: boolean) => {
         const headers: Record<string, string> = withTag ? { ETag: await upload.tagOf((await documents.state(target)).seq, source) } : {}
+        if (status === 503) headers['Retry-After'] = String(RETRY_AFTER_SECONDS)
         return Response.json({ error: { code } }, { status, headers })
     }
     let seq: number
@@ -55,6 +59,7 @@ export async function applyUpload(documents: Documents, upload: Upload): Promise
         if (code === 'stale_revision') return refused(412, code, true)
         // A failure of the first slice: nothing of the upload is in the document, so the client can send it again.
         if (code !== 'partial_apply') {
+            upload.warn('the first apply of an upload failed', { code })
             if (TRANSIENT.has(code)) return refused(503, code, true)
             return refused(PERMANENT[code] ?? 500, code, false)
         }

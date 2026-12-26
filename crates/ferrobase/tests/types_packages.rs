@@ -86,8 +86,93 @@ fn each_package_gets_the_schemas_of_itself_and_its_peers() {
     }
 }
 
+/// Runs `types` for `app` with a test in `solo`, and gives the `tsconfig.json` of `solo`.
+fn solo_tsconfig(app: &Path) -> String {
+    write(app, "packages/solo/server/a.test.ts", "export {}\n");
+    run_types(app);
+    read(app, "packages/solo/server/tsconfig.json")
+}
+
+/// The `tsconfig.json` of a package with these `types`.
+fn with_types(types: &str) -> String {
+    TSCONFIG.replace("    \"include\"", &format!("    \"compilerOptions\": {{ \"types\": [{types}] }},\n    \"include\""))
+}
+
+/// `node` is in the `types` of the app already: the file names none, so TypeScript takes the list of the app.
+#[test]
+fn types_that_hold_node_already_stay() {
+    let app = three_packages();
+    write(app.path(), "tsconfig.json", "{ \"compilerOptions\": { \"types\": [\"node\"] } }\n");
+    assert_eq!(solo_tsconfig(app.path()), TSCONFIG);
+}
+
+#[test]
+fn an_app_with_no_tsconfig_gets_no_types() {
+    let app = three_packages();
+    std::fs::remove_file(app.path().join("tsconfig.json")).unwrap();
+    assert_eq!(solo_tsconfig(app.path()), TSCONFIG);
+}
+
+/// A `tsconfig.json` is JSON with comments and trailing commas.
+#[test]
+fn a_tsconfig_with_comments_is_read() {
+    let app = three_packages();
+    write(
+        app.path(),
+        "tsconfig.json",
+        "// The app.\n{\n    \"compilerOptions\": {\n        /* one */ \"types\": [\"react\",],\n    },\n}\n",
+    );
+    assert_eq!(solo_tsconfig(app.path()), with_types("\"react\", \"node\""));
+}
+
+/// The `types` can come from a base: a path (with or without `.json`), a package, or a list, in which a later base
+/// wins. A `types` of the file itself wins over each base.
+#[test]
+fn the_types_of_a_base_are_read() {
+    let app = three_packages();
+    write(app.path(), "config/base.json", "{ \"compilerOptions\": { \"types\": [\"base\"] } }\n");
+    write(app.path(), "config/other.json", "{ \"extends\": \"./base\" }\n");
+    write(app.path(), "config/last.json", "{ \"compilerOptions\": { \"types\": [\"last\"] } }\n");
+    // The `node_modules` of the copy is a link to the example's: a package of this test goes above the app's file.
+    write(app.path(), "config/node_modules/shared/tsconfig.json", "{ \"compilerOptions\": { \"types\": [\"shared\"] } }\n");
+    write(app.path(), "config/package.json", "{ \"extends\": \"shared\" }\n");
+    for (tsconfig, types) in [
+        ("{ \"extends\": \"./config/base.json\" }", "\"base\", \"node\""),
+        ("{ \"extends\": \"./config/other\" }", "\"base\", \"node\""),
+        ("{ \"extends\": \"./config/package.json\" }", "\"shared\", \"node\""),
+        ("{ \"extends\": [\"./config/base\", \"./config/last\"] }", "\"last\", \"node\""),
+        ("{ \"extends\": \"./config/base\", \"compilerOptions\": { \"types\": [\"own\"] } }", "\"own\", \"node\""),
+    ] {
+        write(app.path(), "tsconfig.json", tsconfig);
+        assert_eq!(solo_tsconfig(app.path()), with_types(types), "{tsconfig}");
+    }
+}
+
+/// With no `@types/node` installed, `node` in `types` is an error of `tsc` (TS2688), so the file names none.
+#[test]
+fn an_app_without_the_node_types_gets_none() {
+    let app = three_packages();
+    write(app.path(), "tsconfig.json", "{ \"compilerOptions\": { \"types\": [\"react\"] } }\n");
+    // The same `node_modules` without `@types/node`.
+    let linked = app.path().join("node_modules");
+    let installed = std::fs::canonicalize(&linked).unwrap();
+    std::fs::remove_file(&linked).unwrap();
+    let link_all = |from: &Path, to: &Path, without: &str| {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != without {
+                std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    };
+    link_all(&installed, &linked, "@types");
+    link_all(&installed.join("@types"), &linked.join("@types"), "node");
+    assert_eq!(solo_tsconfig(app.path()), TSCONFIG);
+}
+
 /// A package whose `server` holds a test gets the types of Node after the `types` of the app, because a test runs in
-/// Node. With no `types` in the app, TypeScript loads each installed type package, so the file names none.
+/// Node. An app that names no `types` is left as it is.
 #[test]
 fn a_package_with_a_test_gets_the_types_of_node() {
     let app = three_packages();

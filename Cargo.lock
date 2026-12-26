@@ -2040,6 +2040,7 @@ dependencies = [
  "hyper-util",
  "image",
  "ipnet",
+ "json-strip-comments",
  "nix 0.30.1",
  "omnidoc-docx",
  "omnidoc-xlsx",
