@@ -644,7 +644,7 @@ const token = await yjs.shareToken({ document: target, role: 'read', share: { co
 | `yjs.onAppend('<collection>.<field>', handler, { delayMs })` | The after-append trigger (section 15.3) |
 | `yjs.shareToken(...)` | Section 14.5 |
 
-- `target` is `{ collection, id, field }` of a `yjs` field. A field of another package is refused unless the package names the owner as a required peer (packages-4 section 7.2).
+- `target` is `{ collection, id, field }` of a `yjs` field. The field can be of another package (ruling 66; the owner dropped the refusal G102, 2026-12-23): a `yjs` call, and a share token, for a document of another package are allowed, and the server logs the two packages. `onAppend` is the exception: it takes only a field of its own package (ruling 70).
 - In a route or a function, `yjs` calls check the row rules of the caller (read for `state` and `versions`; update for `apply`, `restore` and versions that write). In a job, a hook, an `onAppend` handler or a registry entry, they have full authority. A share connection never reaches server code.
 - `apply` and `restore` inside `db.transaction` join that transaction: the append commits or rolls back with the rows of the transaction. This lets a package write its own rows (an export record, a version file) in the same commit as the edit.
 - **A large `apply` is applied as slices** (section 20 row S3, controller ruling of 2026-12-22). The slice size is `min(yjs.maxUpdateBytes, 262,144)` (the second value is the constant `SLICE_BYTES` of `ferrobase-yjs`). Outside `db.transaction`, an `apply` update of more than the slice size is split by the server into slices of at most the slice size each (`ferrobase_yjs::split_update`: whole structs in wire order, the delete set in the last slice). A single struct that is larger than the slice size, or a delete set that is larger than it, is a slice alone and is not refused, because a large image or a long insert is valid content; such a slice is not bounded by the slice size, and it can stall typing as a one-update import does. Each slice is its own append: the room applies it under its lock and commits it as its own batch, and the lock is free between two slices, so client batches commit between them. Only the first slice has `expectSeq` and `version`; the later slices have none, because client appends move the document sequence. The returned sequence is that of the last slice. Each slice goes through the same checks as one `apply` update (section 24, `invalid_update`), with the same caller: a slice of a user's call is checked against that user's update rule.
@@ -667,7 +667,7 @@ const token = await yjs.shareToken({ document: target, role: 'read', share: { co
 - After an append, when no append comes for `delayMs` (default `yjs.appendDelayMs`, 30 s; at least 1 s), and before a park, the server enqueues one job of 3b with `{ target, seq, fromSeq }`. `fromSeq` is `notified_seq`; `seq` is the sequence at the enqueue.
 - One job at a time for each document. Appends during the job make one more job after it ends.
 - When the job ends with no error, the server sets `notified_seq` to its `seq`. So a restart, or a job that failed for good, still leaves the document with `seq` > `notified_seq`, and the server enqueues a job again at the next start and at each start after that, until one succeeds. The trigger is at least once.
-- The handler reads the state itself (`yjs.state`). It may call `yjs.apply`; its own append does not trigger it again when the append is from the handler's job (the server sets `notified_seq` past it).
+- The handler reads the state itself (`yjs.state`). It may call `yjs.apply`; its own append does not trigger it again when the append is from the handler's job (the run records its own appends and marks them notified only when the job ends with no error).
 
 ## 16. Files of a document: reference design for packages
 
@@ -701,7 +701,7 @@ versions: collection({ fields: { item: relation('items', { onDelete: 'cascade' }
 - **Inputs.** The fingerprint is a SHA-256 over the document sequence, the source file id, the asset file ids, the highest `_seq` of the comment rows of the item, and the converter version of the package. It is the package's choice which inputs count.
 - **Convert.** The job reads `yjs.state`, maps the Yjs layout to omnidoc's model (package code, section 18.4), and calls `convert.write(model, { format, source })`. With `source`, the service patches the source in place (section 18.3).
 - **One job for each revision.** The package keeps the running job for each fingerprint (for example in `kv` or in a job key) so that two readers of one revision share it.
-- **Publish.** In one `ctx.admin.db` transaction: read `export_seq`; if the job's sequence is lower, drop the result (a slow export never overwrites a newer one); else write `file`, `export_seq` and `export_inputs`.
+- **Publish.** In one `ctx.admin.db` transaction: read `export_seq`; if the job's sequence is lower, drop the result (a slow export never overwrites a newer one); else write `file`, `export_seq` and `export_inputs`. Drop the result also when the `source` of the row is not the one that the job read: an upload changed it, and the export holds the parts of the old file.
 - The `file` field changes only at a publish, not on each edit (record problem P6).
 
 ### 16.3 The stable URL
@@ -719,6 +719,7 @@ versions: collection({ fields: { item: relation('items', { onDelete: 'cascade' }
 - **During a large upload,** the document holds the old content plus a part of the upload until the last slice commits (the delete set is in the last slice). Other users see it, and the `onAppend` export can publish it: a partial file can be exported (an open item of the plan ledger).
 - **A partial import.** `partial_apply` (a failure after the first slice) means that the document holds the first `applied` slices of the upload and the version `Before upload`. When its `cause` is transient (`storage`, `server_busy`, `hook_timeout`, `server_error`, `read_only`; section 15.1), the package calls `yjs.apply` again with the same update and no `expectSeq` (the If-Match check passed at the first slice; the committed slices are duplicates and pass). When that succeeds, the upload answers as a success with the new tag. When it fails too, the package answers 503 with the current tag and does not set `source`. When the `cause` is permanent, the package does not call `yjs.apply` again: it answers with the error of the cause (`not_allowed` 403, `unknown_document` 404, `document_too_large` 413, `invalid_update` 422, any other cause 500) and does not set `source`. In each failed case the document keeps the part of the upload, and a user who may restore can restore `Before upload`.
 - **The call limit during a large upload.** When the call limit of the handler ends during the slices, the call ends with `timeout` (not `partial_apply`), and the committed slices stay. The next call of the upload handler (the client sends the upload again, with the tag it has) cannot pass its `If-Match` when slices committed; it gets 412 with the current tag, and the client sends the upload again with that tag, which applies the rest (the committed slices are duplicates and pass).
+- Bytes that are not a file of the format give 422. Each 503 of an upload has `Retry-After`. A failure of the first slice is logged.
 - A file that the package cannot express as edits gives 409. The caller then asks for a **conflict copy** (a new item, so a new document) or an **explicit replacement** (a new item that takes the old item's place; the old item and its document stay as a version or in the trash). The document id of a row never changes (ruling 12), so old offline work of the old document stays on its row or as recoverable (section 13.4).
 - The uploaded bytes become the current export only when the export of the new state gives the same model (they then represent the accepted revision, record 9.2).
 
@@ -951,7 +952,20 @@ Built (plan `docs/plans/2026-12-17-sync-2d-2-channels.md`). The plan rulings 3-2
 - `ferrobase-js`: the `yjs` module (state, apply with `expectSeq`, versions, restore, `onAppend`, `shareToken`); the trigger jobs and `notified_seq`.
 - Client: the provider, the local Yjs store in IndexedDB and SQLite, recoverable work, `useYjsDocument`.
 - Tests: the write path (ack after commit, rollback rebuild), protected keys, read-only drop, chunk limits and order, awareness leave on a socket cut, compaction during constant typing, `expectSeq` and `stale_revision`, `apply` inside a transaction, restore as forward edits, the trigger (debounce, one job at a time, again after a restart), offline creation, reconnect after server restart with offline edits (the record 9.1 test end to end), backup and restore (S2 as a test).
-- A reference package in `example/` that exports a file and takes an upload with `If-Match` through sections 15, 16 and 18. It proves the API; it is not core.
+- A reference package in `example/` that exports a file and takes an upload with `If-Match` through sections 15, 16 and 18. It proves the API; it is not core. The package is `example/packages/driveref` (a package name has `a-z` and `0-9` only).
+
+Built (plans `docs/plans/2026-12-18-sync-2d-3-yjs.md` and `-part2.md`). The plan rulings 3-30, in short:
+
+- Spikes (rulings 3-6): the spike code stays in `spike/`; S1 and S2 are kill and restore tests; timed numbers come from Linux only; S5 reads a closed copy.
+- Engine (rulings 7, 8, 26, 27): y-octo with patches (a) and (b), named only by `ferrobase-yjs`; no change (c) or (d); an apply error poisons the document and the room loads it again.
+- Server client id (rulings 9, 31): one for each database id; an old id is accepted, a new block or a delete of the current one is refused.
+- Store (rulings 10-14): the tables are core tables; the append transaction takes no commit sequence; `yjs.apply` and `yjs.restore` in `db.transaction` join it.
+- Access and shares (rulings 15-17): a recompute on the commit feed; a share connection refuses by default; the share token is a token of the package.
+- Trigger and text (rulings 18, 19, 23): a job for each document with `notified_seq`; the text write is a row write. Ruling 19 is replaced: the job run records its own appends.
+- Rust packages, client and reference (rulings 20-22): `PackageContext::yjs` and `yjs_triggers`; `yjs` and `y-protocols` are optional peers; `useYjsDocument` is in `@ferrobase/client/yjs/react`.
+- Rooms and limits (rulings 24, 25, 32): the room table belongs to the hub; the decode limits are constants; `yjs.applyBudgetBytes` bounds the applies.
+- Refused for good (ruling 28): section 13.4.
+- Performance (rulings 29, 30): a large `apply` goes in slices; a checkpoint task runs the WAL checkpoints.
 
 ### 22.4 2d-4 Convert
 

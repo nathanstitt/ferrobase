@@ -8,6 +8,8 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 |---|---|
 | `@ferrobase/client` | `connect`, `ferrobaseCollection`, `createFerrobaseCollection`, `ferrobaseAggregate`, `newId`, `FerrobaseError`: the connection and the collections of TanStack DB. Also the types of channels (`ChannelHandle`, `ChannelHandlers`, `ChannelMessage`) and `MAX_CHANNEL_MESSAGE_BYTES` (see "Channels: `channel()`" below) |
 | `@ferrobase/client/schema` | `defineSchema`, `collection`, the field types and the rule builders: the `schema.ts` of a package. Also `extendUsers`, `userOrManager` and `isUsersExtension`: the `users.ts` of an app (see "Extra fields of users: `extendUsers`" below) |
+| `@ferrobase/client/yjs` | `connection.yjs` and `openDocument`: the Yjs documents (see "Yjs documents" below). Needs `yjs` and `y-protocols` |
+| `@ferrobase/client/yjs/react` | `useYjsDocument`. Needs React also |
 | `@ferrobase/client/filter` | The builder functions of a filter (`and`, `or`, `not`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `isNull`, `inList`) and the field references. Server code uses them for `where` of `db.find` |
 | `@ferrobase/client/testing` | `startServer`: starts `ferrobase test-server` for the tests of an app (see "Tests" below) |
 | `@ferrobase/client/manifest` | `defineManifest` and the types of a manifest: the `manifest.ts` of a package (see "The manifest" below) |
@@ -161,6 +163,73 @@ const connection = connect({
 ```
 
 An update id that the store does not know (the embedded bundle of a store binary) is not stale.
+
+## Yjs documents: `@ferrobase/client/yjs`
+
+The value of a `yjs` field in a row is a document id. Import `@ferrobase/client/yjs` to open the document. The main README ("Collaborative documents") has the server side.
+
+```ts
+import '@ferrobase/client/yjs'
+import { Awareness } from 'y-protocols/awareness'
+import * as Y from 'yjs'
+
+const doc = new Y.Doc()
+const provider = connection.yjs.open(row.body, doc, { awareness: new Awareness(doc) })
+
+await provider.synced
+provider.status    // 'loading' | 'synced' | 'offline' | 'readOnly' | 'refused' | 'closed'
+provider.reason    // 'reopen' | 'too_large' | null
+provider.pending   // local updates with no ack
+provider.on('status', (status, reason) => {})
+provider.on('closed', (error) => {})
+provider.close()
+```
+
+- **Peer dependencies.** `yjs` 13.6.33 and `y-protocols` 1.0.6. Only an app that imports this path needs them. An app must import it at run time, not only its types. `openDocument(connection, id, doc, options)` is the same as `connection.yjs.open`.
+- **One provider for each document.** A second `open` of an open document throws `id_in_use`.
+- **Status.** `readOnly` with `reason` `reopen`: the server refused an update; close the provider and open the document again. `too_large`: the local changes are larger than one transfer. They stay in the doc and in the local store.
+- **Offline.** With a `queue` on the connection, the provider keeps the state in the local store (IndexedDB or SQLite) and shows it offline. With no queue, documents are kept in memory only.
+
+### `useYjsDocument`
+
+`@ferrobase/client/yjs/react` has the React hook. It needs `react` and a `FerrobaseProvider`. `@ferrobase/client/yjs` needs no React.
+
+```ts
+import { useYjsDocument } from '@ferrobase/client/yjs/react'
+
+const { doc, status, reason, error } = useYjsDocument(row.body)   // null opens nothing
+```
+
+One component at a time can use it for a document.
+
+### Recoverable work
+
+```ts
+const lost = await connection.yjs.recoverable()   // [{ id, state, kind: 'gone' | 'refused' }]
+await connection.yjs.discard(lost[0].id)
+```
+
+- `gone`: the server holds no such document. `refused`: the server refused an update for good (`invalid_update`).
+- The entry holds the only copy of the local state. `discard` deletes it.
+
+### A document that is refused for good
+
+The server can refuse an update with `invalid_update` (see "The limits of Yjs documents" in the main README). The update can be honest. Then:
+
+1. The provider sends nothing more of the document, also after a reload of the app (a mark in the local store; with no `queue`, the mark and the work are lost at a reload).
+2. It keeps the doc and each later edit as recoverable work.
+3. Its status is `refused`.
+
+Before the discard, an `open` with the same doc gives the status `refused`. After `discard`, an `open` with that doc throws `refused_state`: open the document with a new `Y.Doc`.
+
+**Export or merge before you discard.** To merge, read the content of the exported state and make **new edits** with it in the new doc. Do not apply the refused state to the new doc with `Y.applyUpdate`: it holds the same items, and the server refuses them again.
+
+### Limits of the local store
+
+- The store has no limit on the number or the size of the documents.
+- A change of the user of the connection, or a sign-out, deletes the documents of the earlier user, also recoverable work. There is no notice.
+- Each save writes the whole state, so the bytes of a save grow with the document.
+- A second tab that has the document open does not learn of a refusal.
 
 ## Packages with client code
 

@@ -4104,6 +4104,107 @@ export async function saveCover(id: string, png: Uint8Array): Promise<string> {
 - `files.url(id, { minutes })` gives a signed URL for 1 to 10 080 minutes (default `files.urlMinutes`). A file in a `public` field gets its plain URL, with no end, also when you give `minutes`.
 - `files.delete(id)` gives `true` for a file that no record holds. It gives `conflict` for an attached file and `not_found` for no file.
 
+## Collaborative documents
+
+A `yjs` field of a collection holds one Yjs document for each row. The server stores it, syncs it between the connections that open it, and keeps versions of it. The client API is `@ferrobase/client/yjs` (see `client/README.md`). The design is in [spec 2d](docs/specs/2026-12-17-sync-2d-design.md), sections 10 to 17.
+
+### The field and the derived text
+
+```ts
+docs: collection({
+    fields: {
+        title: text({ required: true }),
+        owner: relation('users', { required: true }),
+        body: yjs({ protectedKeys: ['clientAuthors'], text: { field: 'body_text', from: 'xmlFragment:prosemirror' } }),
+        body_text: text({ derived: true }),
+    },
+    rules: {
+        read: (doc) => eq(doc.owner, user.id),
+        update: (doc) => eq(doc.owner, user.id),
+    },
+    search: { fields: ['title', 'body_text'] },
+}),
+```
+
+- The value of the field in a row is the document id (a ULID). It does not change while the row exists. An insert can give it; else the server makes it. An id that a document has already is `conflict`.
+- The insert of a row makes its document. The delete of a row deletes its documents and their versions, in the same transaction.
+- A `yjs` field has no field rule and is in no index.
+- `protectedKeys` are root names that only server code changes (at most 32).
+- `text` names a `derived` text field and a root (`text:<root>`, `xmlFragment:<root>` or `map:<root>`). When no update comes for `yjs.textDelayMs`, the server writes the text of the root into that field. Full-text search indexes it. Clients cannot write a derived field, and rows do not carry it. The write of the text changes the `_version` of the row and sends a `change`.
+- A change of the type of a field to or from `yjs` is refused: remove the field and add a new one. A migration that adds a `yjs` field gives each row a new, empty document.
+
+### Rooms
+
+- A room holds one open document in memory. The server makes it at the first open and removes it (parks it) `yjs.parkAfterMs` after the last connection leaves. At most `yjs.maxOpenDocuments` rooms are in memory.
+- The updates of one batch window (`yjs.batchWindowMs`) are one append. One transaction can hold the appends of many documents. A batch in which a user lost the update right is refused for that user only: the other users send their updates again.
+- A room compacts when its log is large (`yjs.compactLogBytes`, `yjs.compactRatio`, `yjs.compactMaxRows`).
+- Awareness (cursors and presence) is not stored. One user or one share link can bind at most 32 awareness client ids in a room. For a share link, the count is for each connection, and one link binds at most 1,024 ids in total. A room binds at most 4,096. When a connection leaves, the server tells the others that its states ended.
+
+### Offline
+
+- With a `queue` on the connection, the client keeps each document that it opened in a local store, on web and on native. The store belongs to one user: a sign-out or a change of user deletes it.
+- At reconnect the client sends its state vector and then its diff. Offline edits merge.
+- A client can insert a row with a `yjs` field offline, with an id that it makes. It can edit the document before the server has the row.
+- Convergence does not mean that each offline edit stays visible. An edit in a paragraph that another user replaced goes out of view.
+
+### Versions and restore
+
+A version is a full copy of the document state, with a label. Server code makes, lists, deletes and restores versions (`yjs` in `ferrobase:server`). A restore does not load the old state. It writes new edits that make each root equal to its content in the version, after it makes a version of kind `before_restore`. A restore is one append, also when it is large (see "Large updates").
+
+### Access
+
+- **Open** needs the read rule of the row. **Edit** needs the update rule. A connection that can read and cannot edit is read-only: `state_reply` says so, and the server drops its updates.
+- After each commit that can change a rule, the server checks the open connections again, and holds the frames of the room until the check ends. A connection that lost the read right gets `closed` `not_allowed` and no later content.
+- The server checks the update rule again in the transaction of each append.
+- There is no access control inside a document. For parts with other access, use more fields or more rows.
+
+### Share links
+
+Server code makes a share token with `yjs.shareToken({ document, role, share, expiresAt })`. `role` is `read` or `edit`. `share` names a row of the package: a delete of that row revokes the token. `expiresAt` is from 1 s to 30 days from now. A `hello` with `share` in place of `token` makes a share connection. It has no user (`ready.user` is `null`, `ready.auth.kind` is `share`). It can only open that one document, with that role. It cannot `sub`, `agg`, `write`, `call` or `chsub`. All connections of one link count as one user for `--max-connections-per-user`.
+
+A package can share, read and write a document of another package. The server then writes a log line with the two packages.
+
+### Durability
+
+Commits use `synchronous = NORMAL`. A crash of the server process loses no acknowledged update. A power loss or a crash of the operating system can lose the last acknowledged commits. In the spike measurement on Linux (virtual disk), `synchronous = FULL` made the writer commit 2.5 times slower at p50 and 4.1 to 4.4 times slower at p99.
+
+- After such a stop, the next start gives the database a new id and a new server client id. The clients that hold the lost edits send them again.
+- At each reconnect, a client sends what its document holds and the server does not, also edits that got an `ack`. A lost edit that no client holds stays lost.
+- After a restore of a stopped database by hand (a copy of the files), run `ferrobase data new-id`. This is necessary for Yjs documents also: such a restore keeps the database id, and thus the server client id. Without a new id, a new edit of the server can have the same id as a lost one, and then the clients and the server do not converge.
+
+The writer does no WAL checkpoint in a commit. A checkpoint task with its own connection runs `PASSIVE` from 1,000 WAL frames and `RESTART` from 4,000. The writer waits behind a `RESTART` (about 100 ms was measured at a large compaction). A long read can hold a `RESTART`, and the writer behind it, for up to 5 s; a write whose own wait of 5 s ends first fails. In the spike, under mixed load, the p99 append latency was below 10 ms. The bounds are p99 100 ms and maximum 250 ms on Linux.
+
+### Large updates
+
+An update of server code (`yjs.apply`) over the slice size (`min(yjs.maxUpdateBytes, 262,144)` bytes) is applied as slices. Each slice is its own append, so client edits commit between them.
+
+- **The import is not atomic.** The delete set is in the last slice. Between the slices, and after a `partial_apply`, the document holds the old content plus a part of the new content. Other users see it, and an `onAppend` export can publish it.
+- One struct, or one delete set, that is larger than the slice size is a slice alone. It is not refused and not bounded by 256 KiB, and it can stall typing.
+- Only the first slice has the `expectSeq` check.
+- A failure of the first slice is the error of one `apply`: nothing is in the document.
+- A failure after it throws `partial_apply` with `cause`, `seq`, `applied` and `slices`. The committed slices stay, and so does the `before_apply` version. To finish the import, call `apply` again with the same update and no `expectSeq`. To undo it, restore the `before_apply` version.
+- The causes are a closed list. Transient: `storage`, `server_busy`, `hook_timeout`, `server_error`, `read_only` (call `apply` again later). Permanent: `not_allowed`, `invalid_update`, `document_too_large`, `unknown_document` and each other code (do not call `apply` again with this update).
+- When the call limit of the caller ends during the slices, the error is `timeout` (not `partial_apply`), and the committed slices stay.
+- In `db.transaction`, such an update is `update_too_large`.
+- A `restore` is not sliced. The time of a large restore was not measured: it can stall typing, as an import of one update did.
+
+### Rust packages
+
+A Rust package uses `PackageContext::yjs()` (`state`, `apply`, `create_version`, `versions`, `delete_version`, `restore`, `share_token`), with full authority. It gives its after-append triggers with `RustPackage::yjs_triggers`.
+
+### The engine
+
+The engine is y-octo 0.5.0 with y-octo-core 0.2.0, vendored in `vendor/` with approved patches (see each `VENDORED.md`). Patch (a) reads an integer of up to 53 bits, and patch (b) reads the numbers of `arbitrary_precision`. A wide integer that the server writes back is a float64 (JavaScript reads the same number). A third patch, (e), only widens a version bound of a dependency. Only the crate `ferrobase-yjs` names the engine.
+
+### Known limits
+
+- The server has no total limit on the documents that it stores, and no automatic removal of old versions.
+- The reassembly budget bounds bytes. The frames that the server holds for one connection while it sends chunks or checks access are bounded by a count of frames, not by bytes.
+- The memory budget of the applies (`yjs.applyBudgetBytes`) does not count the slice vectors of a large `apply` during the apply.
+- A `yjs.apply` inside `db.transaction` and a client append in the same round of the writer: one server `apply` in that moment can get `invalid_update`. The next round is correct.
+- The server keeps in memory the sequence that a trigger run tried, so that a failed run does not repeat with no end. A restart forgets it, so one more job can run for a document.
+- The trigger runs at least one time for each append. A handler must be safe to run two times.
+
 ## Email
 
 The server sends two kinds of mail: the mail of auth (sign-in codes, resets, invites, notices) and the mail that server code sends with `mail.send`. Both use one transport. The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 7.
@@ -4880,7 +4981,7 @@ The tests do not order from the real Let's Encrypt, validate from the internet (
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 8. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). Version 8 adds server functions that a client calls by name: the frames `call` and `callResult`, the field `seq` of an error in a `callResult`, and the keys `callLimitMs` and `maxCallsInFlight` of `ready.limits` (see "Calls of server functions" below). Version 8 also adds channels: the frames `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`, and the keys `maxChannels` and `maxChannelBytes` of `ready.limits` (see "Channels" below). The server refuses a `hello` with protocol 1 to 7: it sends `unsupported_protocol` ("this server speaks protocol 8 to 8; the client sent protocol 7") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 8. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). Version 7 adds three fields to `hello`: `schemaVersion` (the schema version that the client was built for), `build` (the web build id, or the native update id) and `platform` (`web`, `ios` or `android`). It removes `bundleId`. The server closes a socket with 4005 (`generation_changed`) when a given `schemaVersion` or `build` is not the current one (see "Packages: operations"). Version 8 adds server functions that a client calls by name: the frames `call` and `callResult`, the field `seq` of an error in a `callResult`, and the keys `callLimitMs` and `maxCallsInFlight` of `ready.limits` (see "Calls of server functions" below). Version 8 also adds channels: the frames `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`, and the keys `maxChannels` and `maxChannelBytes` of `ready.limits` (see "Channels" below). Version 8 also adds Yjs documents: the binary frame (see "The binary Yjs frame" below), the `share` field of `hello`, `ready.auth.kind` `share`, and the keys `maxDocuments`, `maxUpdateBytes`, `chunkBytes`, `chunkWindow`, `maxTransferBytes`, `yjsRatePerSecond` and `yjsRateBurst` of `ready.limits` (see "Collaborative documents"). The server refuses a `hello` with protocol 1 to 7: it sends `unsupported_protocol` ("this server speaks protocol 8 to 8; the client sent protocol 7") and closes the socket with 4001. Upgrade the server and the clients together.
 
 Upgrade notes for a wrapper of a client `Connection`:
 
@@ -4891,7 +4992,7 @@ The compiled schema has `formatVersion` 7. Format 7 adds the field type `yjs` an
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (8), `userId`, `resume` (the session of an earlier `ready`), and `schemaVersion`, `build` and `platform` (each can be `null`) |
+| `hello` | Starts the connection: `protocol` (8), `userId`, exactly one of `token` and `share` (the share token of one Yjs document), `resume` (the session of an earlier `ready`), and `schemaVersion`, `build` and `platform` (each can be `null`) |
 | `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch; `search` (`text`, and optional `prefix`, `fields`, `snippets`), with `where`, `orderBy` and `limit` and with no `keys`, `expand` or `until` |
 | `keys` | Changes the set of a key subscription: `sub`, `n` (larger for each `keys`), `add` and `remove` (values), `since` (for `add`) |
 | `unsub` | Ends a subscription or an aggregate |
@@ -4969,6 +5070,38 @@ A channel sends messages between the clients that subscribe to it, and from serv
 - **Delivery.** A message goes to each subscription of the channel and key on each connection, except to the subscription that published it. The other connections of the same user get it. Messages of one publisher to one channel and key arrive in order. No order holds across publishers. A message comes after the `commit` frames that the connection has already queued, so a message that server code publishes after a write comes after the `commit` frame of that write.
 - **The queue.** A connection has one queue of `channels.queueMessages` (256) messages for all its channel subscriptions. When the queue is full, the server drops the oldest message, and before the next `chmsg` of that subscription it sends one `chgap` with the count. A slow client never closes the socket and never slows the commit feed.
 - **No replay.** A reconnect does not replay messages. The client sends `chsub` again for each live channel subscription.
+
+### The binary Yjs frame
+
+Yjs documents use binary messages on the same socket. All integers are big-endian.
+
+```
+offset  size  field
+0       1     kind
+1       16    document id (the 128 bits of the ULID)
+17      8     seq (u64; the meaning depends on the kind)
+25      ...   payload
+```
+
+| Kind | Name | Direction | `seq` | Payload |
+|---|---|---|---|---|
+| `0x01` | `update` | client to server | The client's counter for this document on this connection, from 1 | One Yjs v1 update, at most `yjs.maxUpdateBytes` |
+| `0x01` | `update` | server to client | The document sequence of the batch | The merged updates of the batch |
+| `0x02` | `state_request` | client to server | The last document sequence that the client applied, or 0 | The state vector of the client (v1). It opens the document for this connection |
+| `0x03` | `state_reply` | server to client | The document sequence that the reply covers | `flags` (u8; bit 0 is read-only), `sv_len` (u32), the state vector of the server, then the diff (v1 update) |
+| `0x04` | `awareness` | both | 0 | One y-protocols awareness update, at most `yjs.awarenessBytes` |
+| `0x05` | `chunk` | both | The `seq` of the frame that the chunks make | `inner_kind` (u8), `transfer` (u32), `index` (u32), `count` (u32), `total_bytes` (u64), then at most `yjs.chunkBytes` of the inner payload |
+| `0x06` | `ack` | server to client | The client counter of the update | `doc_seq` (u64): the document sequence that holds it |
+| `0x07` | `chunk_ack` | both | 0 | `transfer` (u32), `index` (u32): the highest chunk received in order |
+| `0x08` | `error` | server to client | The client counter of the update, or 0 | JSON `{"code": "...", "message": "..."}` |
+| `0x09` | `close` | client to server | 0 | Empty. The connection leaves the document |
+| `0x09` | `closed` | server to client | 0 | JSON `{"code": "...", "message": "..."}`. The server removed the connection from the document |
+
+- **Open.** The client sends `state_request`. The server answers with `state_reply`. The client applies the diff, then sends its own diff against the state vector of the server as `update` frames. After the reply, the connection gets each committed `update`, in sequence order.
+- **Ack.** The `ack` and the frames to the other connections go out after the commit. A `state_reply` holds committed content only.
+- **Chunks.** A payload larger than `yjs.chunkBytes` goes as `chunk` frames (an `update` or a `state_reply`). The receiver sends `chunk_ack`. The sender keeps at most `yjs.chunkWindow` chunks with no ack. An update of a client larger than `yjs.maxUpdateBytes` is allowed only in chunks, and only as the first update after a `state_reply`.
+- **Bad frames.** A frame shorter than 25 bytes or with an unknown kind gets a JSON `error` `invalid_message`. A frame for a document that the connection did not open (except `state_request`) gets the same, and a share connection gets a binary `error` `not_allowed`. The server drops the frame. The socket stays open.
+- **Rate.** Binary frames have their own bucket for each connection (`yjs.ratePerSecond`, `yjs.rateBurst`). A refused `update` gets `rate_limited` with its counter. Each chunk and each chunk ack takes one token.
 
 ## Server code
 
@@ -5193,6 +5326,39 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 - **The rules.** A rule is `'signedIn'` (each connection with a user; any key, or none), `{ row: '<package>/<collection>', can: 'read' | 'update' }` (the key is a row id, and the user passes when the rule of that operation passes on the row; it is checked again after each commit that can change it), or a function `async ({ user, key, db }) => boolean`. `key` is the text after the `:`, or `null`. `db` acts for the user, with the rules of the user, as `ctx.db` of a function; a rule has no `admin`. A function rule runs on a place of the shared threads under `--call-limit-ms`, as a function does. A throw, a result that is not a boolean, and a run past the limit refuse (`not_allowed`), with a log line. A function rule is not checked again.
 - **`channels.publish`** returns when the message is in the queues of the connections. `from` is `null`. It throws `unknown_channel`, `channel_name_package` (a channel of another package), `invalid_channel_key` (a key that a `chsub` cannot have; a channel with a row rule needs a row id) and `message_too_large` (over the `maxBytes` of the channel). It works in an `after` hook, a job, a route, a function and a channel rule. At the load, in a guard, in a `before` or a `beforeCommit` hook, in a data step and in a seed it throws `unavailable_here`: a guard, a `before` or a `beforeCommit` hook and a data step run inside a write that can roll back.
 - **In a transaction.** Inside `db.transaction`, a publish waits for the commit and is dropped on a rollback. This holds only for a publish that the callback awaits: a publish that runs after the callback ended (a promise that the callback did not await) goes out at once. One transaction holds at most `channels.queueMessages` publishes (256 by default). One more throws `rate_limited`; the publishes that the transaction holds still go out at its commit.
+
+`yjs` reads and changes the documents of the `yjs` fields (see "Collaborative documents").
+
+```ts
+import { yjs } from 'ferrobase:server'
+
+const target = { collection: 'docs/docs', id: row.id, field: 'body' }
+
+const { state, seq } = await yjs.state(target)
+const next = await yjs.apply(target, update, { expectSeq: seq, version: 'Before upload' })
+const version = await yjs.createVersion(target, { label: 'Before review' })
+await yjs.restore(target, version.id, { expectSeq: next })
+
+yjs.onAppend('docs/docs.body', async ({ target, seq, fromSeq }) => {}, { delayMs: 30_000 })
+
+const token = await yjs.shareToken({ document: target, role: 'read', share: { collection: 'docs/links', id: link.id }, expiresAt })
+```
+
+| Function | What it does |
+|---|---|
+| `yjs.state(target, { seq? })` | The full state (`Uint8Array`) and its sequence. With `seq`, the state at that sequence, when a checkpoint, the log or a version holds it; else `not_retained` |
+| `yjs.apply(target, update, { expectSeq?, version? })` | Appends one Yjs v1 update as new edits, and returns the new sequence. With `expectSeq`, it commits only at that sequence, else `stale_revision` with `seq`. With `version`, it keeps the state before the update as a version. It can change protected keys |
+| `yjs.createVersion(target, { label?, kind? })` | Keeps the current state as a version (`manual` or `auto`) and returns `{ id, seq }` |
+| `yjs.versions(target)`, `yjs.deleteVersion(target, id)` | Lists and deletes versions |
+| `yjs.restore(target, versionId, { expectSeq? })` | Makes the content equal to the version with new edits |
+| `yjs.shareToken(...)` | A share token (see "Share links"). The caller must have the right of the role |
+| `yjs.onAppend(field, handler, { delayMs? })` | The one after-append trigger of a `yjs` field of this package. It registers while the entry loads |
+
+In a route or a function, a call checks the row rules of the caller. In a job, a hook and through `ctx.admin`, it has full authority. A guard and a hook of a write refuse it (`unavailable_here`). `apply` and `restore` inside `db.transaction` commit with the rows of the transaction.
+
+`onAppend` runs the handler as a job when no append comes for `delayMs` (at least 1,000; default `yjs.appendDelayMs`), and before the document parks. One job runs at a time for each document. The appends of the handler do not start it again. It takes only a field of its own package.
+
+Server code makes updates with the `yjs` npm package from the state that `yjs.state` gives.
 
 ### The four hook kinds
 
@@ -5479,7 +5645,7 @@ What an app author can see differently on the two kinds:
 
 ### The writer and the disk
 
-A commit does not wait for the disk (`synchronous = NORMAL` in WAL mode). A commit whose answer went out survives a crash of the server process. A power loss can lose the last commits, at most about 1,000 pages of the WAL. The database is not damaged: it has the state of an earlier commit.
+No commit runs a WAL checkpoint: a checkpoint task runs it (see "Collaborative documents", "Durability"). A commit does not wait for the disk (`synchronous = NORMAL` in WAL mode). A commit whose answer went out survives a crash of the server process. A power loss can lose the last commits, at most about 1,000 pages of the WAL. The database is not damaged: it has the state of an earlier commit.
 
 After a stop that was not clean (a kill, a crash, a power loss), the next start gives the database a new id, and each client takes new snapshots of its subscriptions. A write whose answer the client got is not sent again, so a write that a lost commit held is lost. A write with no answer is sent again with its key.
 
@@ -5576,6 +5742,41 @@ The offline queue's limits and constants (exported by `@ferrobase/client`; see "
 | `MAX_WRITE_WAIT_MS` | 60 000, only without a queue |
 
 `serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the app (not with `--prebuilt`), it writes the output to `<data>/build` and keeps the React Compiler cache in `<data>/cache`. The next start, and each reload build of `SIGHUP`, reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private. When the build refuses `<data>/cache` (`cache_dir_invalid`: for example, a file has that name, or the app directory is `<data>/cache`), the server starts all the same: the log has one line at the level `warn` with `code=cache_dir_invalid` and the reason, and the build runs with no cache.
+
+### The limits of Yjs documents
+
+Each is a deployment key `yjs.<name>` of the configuration, with a flag of `serve` `--yjs-<name in kebab case>`.
+
+| Key | Default | Range | What it bounds |
+|---|---|---|---|
+| `yjs.maxDocumentsPerConnection` | 32 | 1 to 320 | Open documents of one connection (`closed` `too_many_documents`) |
+| `yjs.maxOpenDocuments` | 1,000 | 1 to 10,000 | Rooms in memory (`server_busy` when none is idle) |
+| `yjs.applyBudgetBytes` | 1,073,741,824 | 536,870,912 to 68,719,476,736 | The estimated memory of all applies that run at one time: structs x 400 bytes plus delete ranges x 48 bytes. Over it: `server_busy` at once, with no wait |
+| `yjs.maxUpdateBytes` | 262,144 | 1 to 1,048,551 | One update of a client |
+| `yjs.chunkBytes` | 262,144 | 1 to 1,048,530 | The data of one chunk |
+| `yjs.chunkWindow` | 8 | 1 to 80 | Chunks with no ack |
+| `yjs.maxTransferBytes` | 67,108,864 | 1 to 134,217,728 | One reassembled transfer (`transfer_too_large`) |
+| `yjs.reassemblyBytes` | 536,870,912 | 1 to 5,368,709,120, at least `yjs.maxTransferBytes` | All reassembly buffers (`server_busy`) |
+| `yjs.transferIdleMs` | 30,000 | 1 to 300,000 | A transfer with no progress is dropped |
+| `yjs.maxStateBytes` | 134,217,728 | 1 to 134,217,728 | The encoded state of one document (`document_too_large`) |
+| `yjs.awarenessBytes` | 16,384 | 1 to 163,840 | One awareness update |
+| `yjs.awarenessPerSecond` | 20 | 1 to 200 | Awareness frames of one connection for one document. More are dropped |
+| `yjs.ratePerSecond`, `yjs.rateBurst` | 100, 400 | 1 to 1,000, 1 to 4,000 | The binary bucket of one connection |
+| `yjs.batchWindowMs` | 20 | 1 to 200 | The time that a batch stays open |
+| `yjs.batchMaxBytes` | 1,048,576 | 1 to 10,485,760 | The size at which a batch closes |
+| `yjs.compactLogBytes` | 1,048,576 | 1 to 10,485,760 | No compaction below this log size |
+| `yjs.compactRatio` | 0.25 | 0.01 to 1.0 | Compaction when the log passes this part of the checkpoint |
+| `yjs.compactMaxRows` | 2,000 | 1 to 20,000 | Compaction by log rows |
+| `yjs.parkAfterMs` | 1,800,000 | 1 to 18,000,000 | Idle time before a room parks |
+| `yjs.appendDelayMs` | 30,000 | 0 to 300,000 | The default delay of `onAppend` |
+| `yjs.textDelayMs` | 10,000 | 0 to 100,000 | The delay of the derived text |
+
+The decode limits are constants, not keys. Each update, state and version passes them: 1,000,000 structs; 2,000,000 collection entries (struct counts, content counts, and the entries of each array and map); 10,000 clients; 128 MiB of input and of content; a depth of 128. The integration has a step budget of 32,000,000 steps. So the server refuses:
+
+- a document of more than 1,000,000 structs;
+- an update that splits long items too often, also a small and honest one, for example 1,000 edits in one item of 100 MB.
+
+The refusal is `invalid_update`. For a client it is permanent for that document (see `client/README.md`).
 
 ### The memory limit of server code is not exact
 
@@ -6215,6 +6416,8 @@ ferrobase data new-id --data <dir>
 
 To restore from a set of `ferrobase backup`, use `ferrobase backup restore`: it checks each hash and gives the new id itself (see "Backups"). Run `data new-id` after you restore a data directory by hand (a copy of the files), before the server starts again. The command writes a new random database id. It keeps the backup owner id, so the deployment keeps its backup targets. A copy of a data directory keeps the backup owner id too, so give a copy that runs as a second deployment another `backup.dir` or `backup.s3.prefix`, and never run the copy and the original on one target. Every session then changes, and every client takes full snapshots at its next connect.
 
+The command is also necessary for Yjs documents. A restore by hand of the files of a cleanly stopped database keeps the database id, and thus the server client id of the documents. Without a new id, a new edit of the server can have the same id as an edit that the restore lost, and the clients and the server then do not converge.
+
 Without it, the commit numbers of the restored database go back, and a client that reconnects can get a delta that misses changes: it keeps stale rows, and it does not learn that they are stale. The command refuses a data directory that a server holds. `--json` prints the old and the new id as one JSON document.
 
 A restored data directory also holds `<data>/cache`, the React Compiler cache. It is trusted input: who wrote it can put any code into the next build. If you restore from a copy that you do not trust, delete `<data>/cache` before the server starts. The next start compiles each file again.
@@ -6302,6 +6505,29 @@ A refusal of a `chsub` or a `chpub` is an `error` frame with the id of the subsc
 | `unavailable_here` | `channels.publish` | A publish at the load, in a guard, a `before` or a `beforeCommit` hook, a data step or a seed |
 | `channel_name_taken`, `channel_name_package` | The load of the server code, or the start of a Rust package; `channels.publish` | Two channels have one name; a name does not start with its package, or a publish names a channel of another package |
 | `registration` | The load of the server code, or the start of a Rust package | A bad option of `channels.define` (a bad bound, a bad rule, an unknown key, a row collection that the package cannot address) |
+
+### Errors of a Yjs document
+
+A client gets an error as a binary `error` or `closed` frame. Server code gets it from a `yjs` call.
+
+| Code | Where | Meaning |
+|---|---|---|
+| `unknown_document` | `closed`; server code | No document has the id |
+| `too_many_documents` | `closed` | `yjs.maxDocumentsPerConnection` |
+| `not_allowed` | `closed`, `error`; server code | The read or update rule refused, or a share connection sent a frame for another document |
+| `read_only` | `error` | The connection can read and cannot edit. The server drops the update |
+| `refused_read_only` | `error` | The server refused an update of this connection with `not_allowed`. The connection is read-only for the document until it opens the document again |
+| `protected_key` | `error` | A client update changes a protected root key |
+| `invalid_update` | `error`; server code | The update does not decode, passes a decode limit or the step budget, or does not integrate. Also: a client id of 2^53 or more; a new block of the current server client id; a delete set that names clocks of the current server client id past the state of the document. Also the content that the engines read differently: JSON content, `XmlHook`, two groups of one client. For a client it is permanent |
+| `update_too_large` | `error`; `yjs.apply` in `db.transaction` | A client update over `yjs.maxUpdateBytes` that is not the first diff; a server update over the slice size in a transaction |
+| `partial_apply` | `yjs.apply` | A sliced update failed after its first slice, with `cause`, `seq`, `applied` and `slices` (see "Large updates") |
+| `transfer_too_large` | `error` | The transfer passes `yjs.maxTransferBytes` |
+| `transfer_order` | `error` | A chunk out of order, a changed header, a second transfer, or a stalled transfer |
+| `document_too_large` | `error`; server code | The state would pass `yjs.maxStateBytes` |
+| `slow_client` | `closed` | The client did not acknowledge chunks in time |
+| `stale_revision` | `yjs.apply`, `yjs.restore` | The sequence of the document is not `expectSeq` (`seq` gives the current one) |
+| `not_retained` | `yjs.state` with `seq` | Nothing holds that sequence |
+| `server_busy`, `storage` | `error`, `closed`; server code | A temporary fault. The client tries again |
 
 ## Dependencies
 
