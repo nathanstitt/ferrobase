@@ -35,6 +35,13 @@ const MAX_FORMAT_BYTES: usize = 16;
 /// service refuses a format that it does not know.
 pub const UNSUPPORTED_MESSAGE: &str = "the format, or the pair of formats, is not supported";
 
+/// The `store` option of `convert.file`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct FileStore {
+    /// The name of the stored file; `None` gives the name of `files.put` with no name.
+    pub name: Option<String>,
+}
+
 /// One conversion of server code. Each format name is 1 to 16 ASCII lower-case letters. `Debug` prints the kind, the
 /// formats and the sizes only: no input byte and no part of the model.
 #[derive(Clone, PartialEq)]
@@ -47,6 +54,9 @@ pub enum ConvertCall {
         to: String,
         /// The input file: at most `MAX_INPUT_BYTES`.
         bytes: Vec<u8>,
+        /// With `store`, the output goes to the files service and not to the call. The runtime takes it before the call
+        /// reaches the convert service, which gets `None`.
+        store: Option<FileStore>,
     },
     /// `convert.read`: the model of the file `bytes` of the format `format`.
     Read {
@@ -77,9 +87,14 @@ pub enum ConvertCall {
 impl fmt::Debug for ConvertCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConvertCall::File { from, to, bytes } => {
-                f.debug_struct("ConvertCall::File").field("from", from).field("to", to).field("bytes", &bytes.len()).finish()
-            }
+            // The name of a stored file goes into no log line.
+            ConvertCall::File { from, to, bytes, store } => f
+                .debug_struct("ConvertCall::File")
+                .field("from", from)
+                .field("to", to)
+                .field("bytes", &bytes.len())
+                .field("store", &store.is_some())
+                .finish(),
             ConvertCall::Read { format, bytes } => {
                 f.debug_struct("ConvertCall::Read").field("format", format).field("bytes", &bytes.len()).finish()
             }
@@ -232,6 +247,19 @@ fn format_field(json: &serde_json::Map<String, Value>, field: &str) -> Result<St
     }
 }
 
+/// The `store` and `name` fields of `convert.file`.
+fn store_field(json: &serde_json::Map<String, Value>) -> Result<Option<FileStore>, String> {
+    match json.get("store") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => match json.get("name") {
+            None | Some(Value::Null) => Ok(Some(FileStore { name: None })),
+            Some(Value::String(name)) => Ok(Some(FileStore { name: Some(name.clone()) })),
+            Some(_) => Err(invalid("name is a text")),
+        },
+        Some(_) => Err(invalid("store is a boolean")),
+    }
+}
+
 /// The bytes of the buffer of the request, at most `limit`: no buffer is a file of no bytes.
 fn input(bytes: Option<Bytes>, what: &str, limit: u64) -> Result<Vec<u8>, String> {
     let bytes = bytes.unwrap_or_default();
@@ -291,7 +319,8 @@ fn read_call(kind: SideKind, text: &str, bytes: Option<Bytes>, limits: Limits) -
         SideKind::ConvertFile => {
             let from = format_field(&json, "from")?;
             let to = format_field(&json, "to")?;
-            Ok(ConvertCall::File { from, to, bytes: input(bytes, "the input", limits.input)? })
+            let store = store_field(&json)?;
+            Ok(ConvertCall::File { from, to, bytes: input(bytes, "the input", limits.input)?, store })
         }
         SideKind::ConvertRead => {
             Ok(ConvertCall::Read { format: format_field(&json, "format")?, bytes: input(bytes, "the input", limits.input)? })
@@ -308,14 +337,17 @@ fn read_call(kind: SideKind, text: &str, bytes: Option<Bytes>, limits: Limits) -
     }
 }
 
+/// The warnings of an answer, as server code gets them.
+fn warnings_json(warnings: Vec<(String, String)>) -> Value {
+    warnings.into_iter().map(|(target, message)| json!({ "target": target, "message": message })).collect()
+}
+
 /// The answer of a conversion: `file` and `write` give the output as the buffer of the answer; `read` gives the model
 /// and `text` the text in the JSON text. The model text of `read` goes into the answer as it is, with no parse: a model
 /// over `model_limit` bytes (`MAX_JS_MODEL_BYTES`; a unit test gives a small one) is `convert_failed` with a fixed
 /// message, and a text that is not one JSON value within `MAX_MODEL_DEPTH` is `convert_failed`.
 fn reply_answer(kind: SideKind, reply: ConvertReply, model_limit: u64) -> (String, Option<Bytes>) {
-    let warnings: Vec<Value> =
-        reply.warnings.into_iter().map(|(target, message)| json!({ "target": target, "message": message })).collect();
-    let warnings = Value::Array(warnings).to_string();
+    let warnings = warnings_json(reply.warnings).to_string();
     match kind {
         SideKind::ConvertRead => {
             let model = reply.model.unwrap_or_else(|| "null".to_string());
@@ -339,7 +371,17 @@ fn reply_answer(kind: SideKind, reply: ConvertReply, model_limit: u64) -> (Strin
 /// answer of a refusal.
 pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(convert) = context.convert.clone() else { return Err(unavailable_here("convert needs a server".to_string())) };
-    let call = read_call(kind, text, bytes, LIMITS)?;
+    let mut call = read_call(kind, text, bytes, LIMITS)?;
+    // With `store`, the output goes to the files service as `files.put` sends bytes, so it never comes into the call. A
+    // server with no files service refuses before the conversion runs.
+    let store = match &mut call {
+        ConvertCall::File { store, .. } => store.take(),
+        _ => None,
+    };
+    let store = match store {
+        Some(store) => Some((context.files.clone().ok_or_else(crate::files::unavailable)?, store)),
+        None => None,
+    };
     // A call has as many conversions in flight as it has fetches (the same permits, taken when the JS made the request): a
     // conversion can wait for a place of the service, so one past the cap is refused at once, and its input is not parked
     // in Rust outside the memory limit of the call.
@@ -352,7 +394,14 @@ pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context:
     Ok(Box::pin(async move {
         let _held = permit;
         match convert.convert(call).await {
-            Ok(reply) => reply_answer(kind, reply, LIMITS.model),
+            Ok(reply) => match store {
+                Some((files, store)) => {
+                    let output = Bytes::from(reply.bytes.unwrap_or_default());
+                    let answer = crate::files::store_output(&files, store.name.as_deref(), output, warnings_json(reply.warnings));
+                    (answer.await, None)
+                }
+                None => reply_answer(kind, reply, LIMITS.model),
+            },
             Err((code, message)) => (error_message(code, &message), None),
         }
     }))
@@ -513,7 +562,7 @@ mod tests {
         let text = format!("{call:?}");
         assert!(!text.contains("secret") && !text.contains("words") && !text.contains("hidden"), "{text}");
         assert!(text.contains("docx") && text.contains('6'), "{text}");
-        let file = ConvertCall::File { from: "docx".into(), to: "pdf".into(), bytes: b"hidden".to_vec() };
+        let file = ConvertCall::File { from: "docx".into(), to: "pdf".into(), bytes: b"hidden".to_vec(), store: None };
         assert!(!format!("{file:?}").contains("hidden"));
         let reply = ConvertReply {
             bytes: Some(b"hidden".to_vec()),

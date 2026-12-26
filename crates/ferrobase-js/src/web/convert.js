@@ -105,9 +105,18 @@ function convertFile(P, bytes, options) {
 
 async function fileConverted(P, bytes, options) {
     const input = convertBytes('convert.file', bytes, 'the input')
-    convertOptions('convert.file', options, ['from', 'to'])
-    const fields = { from: convertFormat('convert.file', options, 'from'), to: convertFormat('convert.file', options, 'to') }
-    const { answer, bytes: output } = await convertAsk(P, 'convert.file', fields, input)
+    convertOptions('convert.file', options, ['from', 'to', 'store'])
+    const from = convertFormat('convert.file', options, 'from')
+    const to = convertFormat('convert.file', options, 'to')
+    const store = ownOption('convert.file', options, 'store')
+    let name = null
+    if (store !== undefined) {
+        if (!isPlainObject(store)) throw typeError('convert.file', 'store must be an object')
+        convertOptions('convert.file', store, ['name'])
+        if (ownOption('convert.file', store, 'name') !== undefined) name = convertFormat('convert.file', store, 'name')
+    }
+    const { answer, bytes: output } = await convertAsk(P, 'convert.file', { from, to, store: store !== undefined, name }, input)
+    if (store !== undefined) return { file: answer.file, warnings: answer.warnings }
     return { bytes: output, warnings: answer.warnings }
 }
 

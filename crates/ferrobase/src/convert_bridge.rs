@@ -42,7 +42,7 @@ fn warnings(degradations: Vec<Degradation>) -> Vec<(String, String)> {
 
 async fn run(convert: &Convert, call: ConvertCall) -> Result<ConvertReply, ConvertError> {
     match call {
-        ConvertCall::File { from, to, bytes } => {
+        ConvertCall::File { from, to, bytes, store: _ } => {
             let converted = convert.file(bytes, &from, &to).await?;
             Ok(ConvertReply { bytes: Some(converted.bytes), warnings: warnings(converted.warnings), ..ConvertReply::default() })
         }

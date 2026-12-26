@@ -44,7 +44,7 @@ fn schema() -> Schema {
 
 /// A key whose MAC depends on each byte of each part (and on the count of parts), so that a changed id or end gives
 /// another MAC.
-struct TestKey;
+pub(crate) struct TestKey;
 
 impl FileUrlKey for TestKey {
     fn file_url_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {

@@ -5629,7 +5629,7 @@ export async function toPdf(docx: Uint8Array): Promise<Uint8Array> {
 
 | Function | Options | Answer |
 |---|---|---|
-| `convert.file(bytes, { from, to })` | `from` and `to`: format names | `{ bytes, warnings }`: the file in the format `to` |
+| `convert.file(bytes, { from, to, store? })` | `from` and `to`: format names; `store`: `{ name? }` | `{ bytes, warnings }`: the file in the format `to`. With `store`, `{ file, warnings }`: the stored file |
 | `convert.text(bytes, { format })` | `format`: the format of the input | `{ text, warnings }`: the text of the document |
 | `convert.read(bytes, { format })` | `format`: `docx` or `xlsx` | `{ model, warnings }`: the model of the document, in the JSON form of omnidoc |
 | `convert.write(model, { format, source? })` | `format`: `docx` or `xlsx`; `source`: an optional file | `{ bytes, warnings }`: the model as a file. With `source`, the model is written into that file, and each part that the model does not change keeps its bytes |
@@ -5637,6 +5637,16 @@ export async function toPdf(docx: Uint8Array): Promise<Uint8Array> {
 - A format name is 1 to 16 lower-case letters, such as `docx`, `xlsx`, `xls`, `pptx`, `pdf`, `rtf`, `html`, `md`, `csv`, `tsv`, `epub`, `png` or `jpeg`. The pairs are the pairs of omnidoc.
 - `read` and `write` support `docx` and `xlsx` only. Another format is `unsupported_format`.
 - The model of a docx keeps the XML that omnidoc does not read, so that `write` into the source gives it back. A caller can so put any XML into its own output file.
+
+### Store the output of a conversion
+
+With `store`, the server writes the output to the files service and the call does not get the bytes. So the output does not count against the memory limit of the call. Use it for a large output.
+
+```ts
+const { file } = await convert.file(docx, { from: 'docx', to: 'pdf', store: { name: 'report.pdf' } })
+```
+
+`file` is the answer of `files.put`. The write has the authority, the size limit, the upload slots and the error codes of `files.put` (see "Files"). `name` is optional. The server must have the files service: without it, the call is `unavailable_here`, and no conversion runs.
 
 ### The degradations list
 
@@ -6465,7 +6475,7 @@ routes.post('/upload', async (request, ctx) => {
 - **In a transaction.** In a hook or in `db.transaction`, a hit is part of the transaction. A rollback takes the hit back. For an abuse limit, call `kv.limit` outside `db.transaction`, so that a failed write still counts.
 - **The storage.** The counters are in the table `_kv_limits`, not in `_kv`: `kv.get`, `kv.list` and `kv.set` do not see them. A counter survives a restart. The trim of the writer deletes a counter whose window ended. An uninstall of the package deletes its counters.
 
-`convert` converts a file to another format, gives the text of a document, and reads and writes the model of a docx or an xlsx file: `convert.file`, `convert.text`, `convert.read` and `convert.write`. Each call runs in a worker process with limits. It does not work in a guard, a `before` or `beforeCommit` hook, a migration step or a transaction (see "Convert").
+`convert` converts a file to another format, gives the text of a document, and reads and writes the model of a docx or an xlsx file: `convert.file`, `convert.text`, `convert.read` and `convert.write`. With the option `store`, `convert.file` writes its output to the files service. Each call runs in a worker process with limits. It does not work in a guard, a `before` or `beforeCommit` hook, a migration step or a transaction (see "Convert").
 
 `rpc.define(name, handler, options?)` registers a function that a client calls by name over the sync socket (`connection.call`). Like `hooks` and `routes`, it works only while the entry module loads. It gives a frozen handle `{ name }` of the type `RpcFunction<Name, Args, Result>`: export it from `server/rpc.ts` of the package, and `ferrobase types` gives the client typed arguments and a typed result.
 
