@@ -297,3 +297,43 @@ jobs.define('garbage', () => { const a = { text: 'x'.repeat(3 << 20) }; a.self =
     assert_eq!(counts, ["1", "2", "3", "4", "5"].map(|count| Ok(count.to_string())));
     assert!(events.named("runtime_retired_memory").is_empty());
 }
+
+/// A bundle whose load holds 12 MiB, and the settings of a call memory of 4 MiB (G149). QuickJS runs its own GC only
+/// when its count passes 1.5 times its count after its last GC, here about 18 MiB: far past the limit of a call, which
+/// is the loaded size plus 4 MiB. Each job makes 16 MiB of cycles, which only the GC frees, and calls `JSON.stringify`
+/// for each one; `garbage` keeps none of them and `kept` keeps each one.
+fn garbage_pool() -> (Arc<Pool>, tokio::runtime::Runtime, Events) {
+    let code = "import { jobs } from 'ferrobase:server'
+const base = 'b'.repeat(12 << 20)
+const shapes = []
+for (let i = 0; i < 1000; i++) shapes.push({ i })
+const cycles = (keep) => {
+    const kept = []
+    for (let i = 0; i < 8192; i++) {
+        const cycle = { text: 'g'.repeat(2048 + (i % 8)) }
+        cycle.self = cycle
+        if (keep) kept.push(cycle)
+        JSON.stringify(i)
+    }
+    return base.length + shapes.length + kept.length
+}
+jobs.define('garbage', () => cycles(false))
+jobs.define('kept', () => cycles(true))
+";
+    let settings = PoolSettings { shared_call_memory_bytes: 4 * MIB, shared_thread_memory_bytes: 64 * MIB, ..shared_settings(1, 1) };
+    start(packages(&[("notes", code)], &[]), settings)
+}
+
+#[test]
+fn a_call_whose_garbage_passes_the_call_memory_is_collected_and_ends() {
+    let (pool, runtime, _events) = garbage_pool();
+    let garbage = spawn_job(&runtime, &pool, "garbage", HOUR);
+    assert_eq!(job_result(&garbage, "garbage"), Ok((12 * MIB + 1000).to_string()));
+}
+
+#[test]
+fn a_call_whose_live_set_passes_the_call_memory_ends_out_of_memory() {
+    let (pool, runtime, _events) = garbage_pool();
+    let kept = spawn_job(&runtime, &pool, "kept", HOUR);
+    assert_eq!(job_result(&kept, "kept"), Err(ferrobase_js::CallError::OutOfMemory));
+}
