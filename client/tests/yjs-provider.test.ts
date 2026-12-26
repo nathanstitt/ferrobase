@@ -524,6 +524,46 @@ describe('a Yjs document on a fake socket', () => {
         expect(ofKind(socket(0), Kind.stateRequest).length).toBe(1)
     })
 
+    it('CP18 an_error_of_another_update_does_not_stop_a_chunked_transfer', () => {
+        const doc = makeDoc(1)
+        const { socket } = open(doc, undefined, { ...SMALL, maxUpdateBytes: 1000, maxTransferBytes: 2000 })
+        reply(socket(0), makeDoc(SERVER_ID))
+        // One batch: a small update (1), then one over the chunk size, which goes as chunks (2).
+        type(doc, 'a')
+        type(doc, 'b'.repeat(980))
+        batch()
+        expect(kinds(socket(0))).toEqual([Kind.stateRequest, Kind.update, Kind.chunk, Kind.chunk])
+        fail(socket(0), 1, 'invalid_update')
+        const first = decodeChunk((ofKind(socket(0), Kind.chunk)[0] as Frame).payload)
+        serve(socket(0), Kind.chunkAck, 0, encodeChunkAck(first?.header.transfer ?? 0, 0))
+        expect(ofKind(socket(0), Kind.chunk).length).toBe(3)
+    })
+
+    it('CP19 the_batch_that_waited_for_a_refused_transfer_goes_out', () => {
+        const doc = makeDoc(1, 'z'.repeat(400))
+        const { socket, provider } = open(doc, undefined, { ...SMALL, maxTransferBytes: 1000 })
+        reply(socket(0), makeDoc(SERVER_ID))
+        type(doc, 'late')
+        batch()
+        expect(ofKind(socket(0), Kind.update)).toEqual([])
+        fail(socket(0), 1, 'invalid_update')
+        expect(ofKind(socket(0), Kind.update).map((frame) => frame.seq)).toEqual([2n])
+        expect(provider.pending).toBe(2)
+    })
+
+    it('CP20 a_diff_over_the_transfer_limit_is_reported_and_the_status_is_not_synced', () => {
+        const doc = makeDoc(1, 'z'.repeat(400))
+        const { socket, provider } = open(doc, undefined, SMALL)
+        reply(socket(0), makeDoc(SERVER_ID))
+        expect(reports.map((report) => report.code)).toEqual(['transfer_too_large'])
+        expect([provider.status, provider.reason, provider.pending]).toEqual(['readOnly', 'too_large', 1])
+        // A later update depends on the refused content: it stays here.
+        type(doc, 'more')
+        batch()
+        expect(kinds(socket(0))).toEqual([Kind.stateRequest])
+        expect(provider.pending).toBe(2)
+    })
+
     it('CP7 a_client_id_in_the_server_range_is_refused', () => {
         const { connection, socket } = connectFake()
         expect(() => openDocument(connection, DOC, makeDoc(2 ** 32))).toThrow(expect.objectContaining({ code: 'invalid_client_id' }))

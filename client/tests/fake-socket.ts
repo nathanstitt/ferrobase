@@ -42,6 +42,7 @@ export class FakeSocket {
     binaryType = 'blob'
     /** The binary frames the client sent, in order; `sent` holds the text frames only. */
     readonly sentBinary: Uint8Array[] = []
+    private readonly binaryWaiters = new Set<{ from: number; match: (bytes: Uint8Array) => boolean; resolve: (bytes: Uint8Array) => void }>()
     private readonly listeners = new Map<string, Listener[]>()
     private readonly sendWaiters = new Set<{ from: number; match: (frame: Record<string, unknown>) => boolean; resolve: (frame: Record<string, unknown>) => void }>()
 
@@ -52,6 +53,12 @@ export class FakeSocket {
     send(data: string | Uint8Array): void {
         if (typeof data !== 'string') {
             this.sentBinary.push(data.slice())
+            for (const waiter of [...this.binaryWaiters]) {
+                if (this.sentBinary.length - 1 >= waiter.from && waiter.match(data)) {
+                    this.binaryWaiters.delete(waiter)
+                    waiter.resolve(data.slice())
+                }
+            }
             return
         }
         this.sent.push(data)
@@ -79,6 +86,17 @@ export class FakeSocket {
         }
         return new Promise((resolve) => {
             this.sendWaiters.add({ from, match, resolve })
+        })
+    }
+
+    /** `sentFrame` for the binary frames: the first at index `from` of `sentBinary` or later for which `match` is true. */
+    sentBinaryFrame(match: (bytes: Uint8Array) => boolean, from = 0): Promise<Uint8Array> {
+        const found = this.sentBinary.slice(from).find(match)
+        if (found !== undefined) {
+            return Promise.resolve(found)
+        }
+        return new Promise((resolve) => {
+            this.binaryWaiters.add({ from, match, resolve })
         })
     }
 

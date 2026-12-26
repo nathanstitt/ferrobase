@@ -15,6 +15,8 @@ import { RATE_RETRY_MAX_MS } from '../queue.ts'
 import type { YjsPort, YjsSink } from '../yjs-link.ts'
 import { TokenBucket } from './bucket.ts'
 import { ChunkSender, Reassembly, takesTransfer } from './chunks.ts'
+import { memoryDocuments } from '../memory-queue.ts'
+import { createYjsStore, type LocalDocument, type RecoverableDocument, type YjsStore } from './store.ts'
 import {
     decodeAck,
     decodeChunk,
@@ -35,6 +37,9 @@ export const UPDATE_BATCH_MS = 30
 /** The least time between two awareness frames of a document (spec 12.5). */
 export const AWARENESS_MS = 100
 
+/** How long changes are collected before the local store gets the state of the document. */
+export const SAVE_MS = 200
+
 /** The first client id of the server's range: JavaScript Yjs makes its ids below it (plan 2d-3, ruling 9). */
 const SERVER_CLIENT_IDS = 2 ** 32
 
@@ -48,11 +53,17 @@ const RETRY_CLOSED: ReadonlySet<string> = new Set(['storage', 'server_busy', 'ho
 /**
  * `loading`: no `state_reply` yet. `synced`: the doc follows the room. `offline`: the socket is down. `readOnly`: the
  * server takes no update of this connection; the provider keeps them. `closed`: the provider is over.
+ *
+ * A document that the server does not hold, and that a queued insert creates, stays `loading` until the insert has its
+ * answer.
  */
 export type ProviderStatus = 'loading' | 'synced' | 'offline' | 'readOnly' | 'closed'
 
-/** `reopen`: the server refused an update for good; the app closes the provider and opens the document again. */
-export type ReadOnlyReason = 'reopen' | null
+/**
+ * `reopen`: the server refused an update for good; the app closes the provider and opens the document again.
+ * `too_large`: the local changes are larger than a transfer can be; they stay in the doc.
+ */
+export type ReadOnlyReason = 'reopen' | 'too_large' | null
 
 export interface YjsProvider {
     readonly status: ProviderStatus
@@ -82,6 +93,10 @@ export interface YjsDocuments {
      * for a document that is open already, and the error of a connection that is closed for good.
      */
     open(documentId: string, doc: Y.Doc, options?: OpenOptions): YjsProvider
+    /** The documents that the server no longer holds, with their local state (spec section 13.4). */
+    recoverable(): Promise<RecoverableDocument[]>
+    /** Deletes the recoverable entry of `documentId`: the only copy of its local state. */
+    discard(documentId: string): Promise<void>
 }
 
 /** True when `diff` holds content, or a deletion, that the diff of the server does not tell it has. */
@@ -102,8 +117,14 @@ function hasNews(diff: Uint8Array, serverDiff: Uint8Array): boolean {
     return false
 }
 
+/** A state or an update with no struct and no delete is 2 bytes. */
+const hasContent = (update: Uint8Array) => update.length > 2
+
 /** The Yjs documents of the connection of `port`. */
 export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocuments } {
+    // With no queue there is no store: a gone document is kept in memory only.
+    const table = port.documents()
+    const store = createYjsStore(table ?? memoryDocuments(new Map()))
     const providers = new Map<string, DocumentProvider>()
     let transfer = 0
     // One bucket for all documents: the server has one for each socket, so each `ready` starts a new one.
@@ -114,6 +135,12 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
     }
     const host: Host = {
         port,
+        store,
+        persistent: table !== null,
+        keepFailed: (cause) => {
+            const detail = cause instanceof Error ? cause.message : String(cause)
+            port.report(new FerrobaseError('queue_storage', `A Yjs document could not use the local store: ${detail}`))
+        },
         send: (frame) => {
             bucket?.spend(port.now())
             port.send(frame)
@@ -149,6 +176,8 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
             stopped: (error) => all((provider) => provider.finish(error)),
         },
         api: {
+            recoverable: () => store.recoverable(),
+            discard: (documentId) => store.discard(documentId),
             open(documentId, doc, options) {
                 const failure = port.failure()
                 if (failure !== null) {
@@ -169,7 +198,7 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
                 }
                 const provider = new DocumentProvider(host, documentId, doc, options?.awareness)
                 providers.set(documentId, provider)
-                provider.socketReady()
+                provider.start()
                 return provider
             },
         },
@@ -179,6 +208,10 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
 /** What a provider needs of the documents of its connection. */
 interface Host {
     port: YjsPort
+    store: YjsStore
+    /** The store is on the queue: each document is loaded from it and saved to it. */
+    persistent: boolean
+    keepFailed(cause: unknown): void
     /** Sends a frame at once, and counts it in the bucket. */
     send(frame: Uint8Array<ArrayBuffer>): void
     /** Takes a token of the bucket and gives 0; with none, the milliseconds until there is one. */
@@ -221,8 +254,19 @@ class DocumentProvider implements YjsProvider {
     // The last document sequence that the client applied, and the client's counter of its updates.
     private lastSeq = 0
     private counter = 0
-    // The counters of the updates with no `ack` (spec 13.2); the doc holds their content.
-    private readonly unacked = new Set<number>()
+    // The updates with no `ack`, by their counter (spec 13.2); the doc holds their content too.
+    private readonly unacked = new Map<number, Uint8Array>()
+    // The local state is loaded: before it, no `state_request` goes out.
+    private loaded: boolean
+    // The stored entry is recoverable work: the server did not hold the document.
+    private gone = false
+    private dirty = false
+    private saveTimer: Timer | null = null
+    // The queued insert of the document that waited at the last `state_request`, and the one that the provider waits for.
+    private insertAtJoin: Promise<void> | null = null
+    private waiting: Promise<void> | null = null
+    // The diff is over the limit of a transfer: later updates depend on it, so none goes out.
+    private tooLarge = false
     // The local updates of the running batch, one for each transaction.
     private batch: Uint8Array[] = []
     private batchTimer: Timer | null = null
@@ -248,6 +292,7 @@ class DocumentProvider implements YjsProvider {
         this.documentId = documentId
         this.doc = doc
         this.awareness = awareness
+        this.loaded = !host.persistent
         this.synced = new Promise((resolve, reject) => {
             this.settleSynced = { resolve, reject }
         })
@@ -298,10 +343,42 @@ class DocumentProvider implements YjsProvider {
         }
     }
 
+    /** Loads the local state, so that the document shows offline, then asks for the document. */
+    start(): void {
+        if (this.loaded) {
+            this.socketReady()
+            return
+        }
+        this.host.store.load(this.documentId).then(
+            (found) => this.loadedState(found),
+            (cause) => {
+                this.host.keepFailed(cause)
+                this.loadedState(null)
+            }
+        )
+    }
+
+    private loadedState(found: LocalDocument | null): void {
+        if (this.status === 'closed') {
+            return
+        }
+        if (found !== null) {
+            this.gone = found.kind === 'gone'
+            this.apply(found.state)
+            if (hasContent(found.unacked)) {
+                this.apply(found.unacked)
+                this.counter += 1
+                this.unacked.set(this.counter, found.unacked)
+            }
+        }
+        this.loaded = true
+        this.socketReady()
+    }
+
     /** A `ready` socket is there (or none yet): the document is asked for again. */
     socketReady(): void {
         const ready = this.host.port.ready()
-        if (ready === null) {
+        if (ready === null || !this.loaded) {
             return
         }
         if (this.user !== null && this.user !== ready.user.id) {
@@ -315,6 +392,7 @@ class DocumentProvider implements YjsProvider {
     socketClosed(): void {
         this.leave()
         this.readOnly = false
+        this.tooLarge = false
         this.setStatus('offline', null)
     }
 
@@ -352,6 +430,7 @@ class DocumentProvider implements YjsProvider {
             case Kind.ack:
                 if (decodeAck(payload) !== null && this.unacked.delete(seq)) {
                     this.retries = 0
+                    this.changed()
                 }
                 break
             case Kind.awareness:
@@ -369,6 +448,8 @@ class DocumentProvider implements YjsProvider {
     // Sends `state_request`: it opens the room, or opens it again, and its reply starts the sync from the doc.
     private join(): void {
         this.clearRetry()
+        this.waiting = null
+        this.insertAtJoin = this.host.port.pendingInsert(this.documentId)
         this.joined = true
         this.awaiting = true
         this.outbound = null
@@ -383,6 +464,7 @@ class DocumentProvider implements YjsProvider {
         this.clearTimer('ackTimer')
         this.clearTimer('paceTimer')
         this.clearTimer('awarenessTimer')
+        this.waiting = null
         this.joined = false
         this.awaiting = false
         this.outbound = null
@@ -416,7 +498,12 @@ class DocumentProvider implements YjsProvider {
         this.clearRetry()
         this.lastSeq = seq
         this.readOnly = reply.readOnly
+        this.tooLarge = false
         this.outbound = null
+        if (this.gone) {
+            this.gone = false
+            this.host.store.revive(this.documentId).catch(this.host.keepFailed)
+        }
         if (!reply.readOnly) {
             // The diff holds each update of the batch and each one with no `ack`. It is the first update after the
             // reply, so the server takes it also when it is larger than `maxUpdateBytes`.
@@ -429,7 +516,12 @@ class DocumentProvider implements YjsProvider {
                 this.sendUpdate(outgoing)
             }
         }
-        this.setStatus(reply.readOnly ? 'readOnly' : 'synced', reply.readOnly ? this.reason : null)
+        if (reply.readOnly) {
+            this.setStatus('readOnly', this.reason === 'reopen' ? 'reopen' : null)
+        } else if (!this.tooLarge) {
+            this.setStatus('synced', null)
+        }
+        this.changed()
         this.settleSynced.resolve()
         if (first) {
             this.announce()
@@ -526,23 +618,29 @@ class DocumentProvider implements YjsProvider {
             }
             return
         }
+        // A transfer of the refused update ends here, so the later updates do not wait for its acks.
+        if (this.outbound?.counter === seq) {
+            this.outbound = null
+        }
         if (code === 'read_only') {
             this.readOnly = true
-            this.outbound = null
             this.setStatus('readOnly', this.reason)
+            this.flush()
         } else if (RETRY_UPDATE.has(code)) {
-            this.outbound = null
             this.retry()
         } else {
-            // The update stays in the list: a later `state_request` sends the diff that holds it. A transfer of it ends
-            // here, so the later updates do not wait for its acks.
-            this.outbound = null
+            // The update stays in the list: a later `state_request` sends the diff that holds it.
             this.host.port.report(new FerrobaseError(code, message))
+            this.flush()
         }
     }
 
     private closedByServer(payload: Uint8Array): void {
         const error = decodeError(payload) ?? { code: 'invalid_message', message: 'The server closed the document' }
+        if (error.code === 'unknown_document') {
+            this.unknownDocument(new FerrobaseError(error.code, error.message))
+            return
+        }
         if (!RETRY_CLOSED.has(error.code)) {
             this.finish(new FerrobaseError(error.code, error.message))
             return
@@ -550,6 +648,63 @@ class DocumentProvider implements YjsProvider {
         this.leave()
         this.setStatus('loading', null)
         this.retry()
+    }
+
+    // Offline creation (spec section 13.3): with a queued insert of the document, the provider waits for its answer and
+    // asks again. Else the document is gone, and its content is the only copy (spec section 13.4).
+    private unknownDocument(error: FerrobaseError): void {
+        const insert = this.host.port.pendingInsert(this.documentId) ?? this.insertAtJoin
+        if (insert === null) {
+            this.keepGone()
+            this.finish(error)
+            return
+        }
+        this.leave()
+        this.setStatus('loading', null)
+        this.waiting = insert
+        insert.then(() => {
+            if (this.waiting === insert) {
+                this.join()
+            }
+        })
+    }
+
+    private keepGone(): void {
+        const state = Y.encodeStateAsUpdate(this.doc)
+        if (!hasContent(state)) {
+            return
+        }
+        this.dirty = false
+        this.host.store.markGone(this.documentId, state, this.unackedUpdate()).catch(this.host.keepFailed)
+    }
+
+    // The updates that the server has not acknowledged, merged; empty with none.
+    private unackedUpdate(): Uint8Array {
+        const updates = [...this.unacked.values(), ...this.batch]
+        return updates.length === 0 ? new Uint8Array(0) : Y.mergeUpdates(updates)
+    }
+
+    // The store gets the state after `SAVE_MS`, and at the end of the provider.
+    private changed(): void {
+        if (!this.host.persistent || this.status === 'closed') {
+            return
+        }
+        this.dirty = true
+        this.saveTimer ??= setTimeout(() => {
+            this.saveTimer = null
+            this.save()
+        }, SAVE_MS)
+    }
+
+    private save(): void {
+        if (!this.dirty) {
+            return
+        }
+        this.dirty = false
+        const state = Y.encodeStateAsUpdate(this.doc)
+        if (hasContent(state)) {
+            this.host.store.save(this.documentId, state, this.unackedUpdate()).catch(this.host.keepFailed)
+        }
     }
 
     // A new `state_request` after a wait that doubles with each refusal in a row.
@@ -566,6 +721,7 @@ class DocumentProvider implements YjsProvider {
     }
 
     private readonly onUpdate = (update: Uint8Array, origin: unknown): void => {
+        this.changed()
         if (origin === this) {
             return
         }
@@ -590,11 +746,11 @@ class DocumentProvider implements YjsProvider {
         this.clearTimer('batchTimer')
         const updates = this.batch.splice(0)
         const ready = this.host.port.ready()
-        const open = ready !== null && this.joined && !this.awaiting && !this.readOnly && this.retryTimer === null
+        const open = ready !== null && this.joined && !this.awaiting && !this.readOnly && !this.tooLarge && this.retryTimer === null
         const limit = ready?.limits.maxUpdateBytes ?? 0
         if (!open || updates.some((update) => update.length > limit)) {
             this.counter += 1
-            this.unacked.add(this.counter)
+            this.unacked.set(this.counter, Y.mergeUpdates(updates))
             // One change over the limit can go only as the first update after a `state_reply` (spec 12.4).
             if (open) {
                 this.join()
@@ -623,7 +779,7 @@ class DocumentProvider implements YjsProvider {
             return
         }
         this.counter += 1
-        this.unacked.add(this.counter)
+        this.unacked.set(this.counter, update)
         if (update.length <= Math.min(limits.chunkBytes, limits.maxUpdateBytes)) {
             this.send(Kind.update, this.counter, update)
             return
@@ -632,6 +788,8 @@ class DocumentProvider implements YjsProvider {
         if (update.length > limits.maxTransferBytes) {
             const detail = `An update of ${update.length} bytes is over the limit of a transfer, ${limits.maxTransferBytes}`
             this.host.port.report(new FerrobaseError('transfer_too_large', detail))
+            this.tooLarge = true
+            this.setStatus('readOnly', 'too_large')
             return
         }
         const sender = new ChunkSender(Kind.update, update, this.host.nextTransfer(), limits.chunkBytes, limits.chunkWindow)
@@ -747,6 +905,9 @@ class DocumentProvider implements YjsProvider {
         this.doc.off('destroy', this.onDestroy)
         this.awareness?.off('update', this.onAwareness)
         this.clearTimer('batchTimer')
+        this.clearTimer('saveTimer')
+        // Before `closed`, and now: a sign-out deletes the store after this save, not before it.
+        this.save()
         this.batch = []
         this.leave()
         this.host.forget(this.documentId)
@@ -787,7 +948,7 @@ class DocumentProvider implements YjsProvider {
         this.clearTimer('retryTimer')
     }
 
-    private clearTimer(name: 'batchTimer' | 'retryTimer' | 'ackTimer' | 'paceTimer' | 'awarenessTimer'): void {
+    private clearTimer(name: 'batchTimer' | 'retryTimer' | 'ackTimer' | 'paceTimer' | 'awarenessTimer' | 'saveTimer'): void {
         const timer = this[name]
         if (timer !== null) {
             clearTimeout(timer)

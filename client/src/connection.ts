@@ -859,7 +859,41 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         },
         now,
         report,
+        documents: () => core?.documents ?? null,
+        pendingInsert,
     })
+
+    // The Yjs documents that wait for the write that creates them (offline creation, 2d spec section 13.3).
+    const insertWaiters = new Set<{ documentId: string; resolve: () => void }>()
+
+    function insertWaits(documentId: string): boolean {
+        return [...writes.values()].some((write) => {
+            if (write.seq !== null) {
+                return false
+            }
+            const ops: WriteOp[] = write.ops ?? JSON.parse(write.entry?.ops ?? '[]')
+            return ops.some((op) => op.op === 'insert' && Object.values(op.row).includes(documentId))
+        })
+    }
+
+    function pendingInsert(documentId: string): Promise<void> | null {
+        if (loaded && !insertWaits(documentId)) {
+            return null
+        }
+        return new Promise((resolve) => {
+            insertWaiters.add({ documentId, resolve })
+        })
+    }
+
+    // Called after each step that can answer or end a write, and after the load of the queue.
+    function notifyInserts() {
+        for (const waiter of [...insertWaiters]) {
+            if (loaded && !insertWaits(waiter.documentId)) {
+                insertWaiters.delete(waiter)
+                waiter.resolve()
+            }
+        }
+    }
 
     function newId(prefix: string): string {
         return `${prefix}${nextId++}`
@@ -2589,6 +2623,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         settleRemoveOnlyFrames(message)
         handleMessage(message)
+        notifyInserts()
     }
 
     // The key of `unanswered` that a server frame answers, or null.
@@ -3143,6 +3178,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                         resendRefusedWrites()
                         flushOutbox()
                         drain()
+                        notifyInserts()
                         return
                     }
                 }
@@ -3176,6 +3212,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             for (const pending of beforeLoad.splice(0)) {
                 pending.run()
             }
+            notifyInserts()
             // A `ready` that came during the load sent no subscription: they go now, before the writes.
             if (isReady) {
                 sendSubscriptions()
@@ -3410,7 +3447,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     return
                 }
                 writes.set(wireId, write)
-                write.timer = setTimeout(() => lapse(wireId, write), maxWriteWaitMs)
+                write.timer = setTimeout(() => {
+                    lapse(wireId, write)
+                    notifyInserts()
+                }, maxWriteWaitMs)
                 if (isReady) {
                     sendWrite(wireId, write)
                 }

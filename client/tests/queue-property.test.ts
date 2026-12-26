@@ -79,6 +79,9 @@ function wrapStore(store: QueueStore, overrides: Partial<Pick<QueueStore, 'load'
         get notices() {
             return store.notices
         },
+        get documents() {
+            return store.documents
+        },
         durable: () => store.durable(),
         load: overrides.load ?? (() => store.load()),
         add: overrides.add ?? ((entry) => store.add(entry)),

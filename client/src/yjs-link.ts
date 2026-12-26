@@ -2,6 +2,7 @@
 // ruling 21): the subpath installs the Yjs documents here, and `connection.yjs` gives them. This module imports no `yjs`.
 
 import type { FerrobaseError, ReadyUser, WireLimits } from './protocol.ts'
+import type { DocumentTable } from './queue-storage.ts'
 
 /** What the Yjs documents use of their connection. */
 export interface YjsPort {
@@ -13,6 +14,13 @@ export interface YjsPort {
     send(frame: Uint8Array<ArrayBuffer>): void
     now(): number
     report(error: FerrobaseError): void
+    /** The documents of the offline queue's store; null for a connection with no queue. */
+    documents(): DocumentTable | null
+    /**
+     * For offline creation: resolves when the queue has loaded and no write that inserts a row with the value
+     * `documentId` waits for its answer. Null when that holds already.
+     */
+    pendingInsert(documentId: string): Promise<void> | null
 }
 
 /** What the connection tells the Yjs documents. */

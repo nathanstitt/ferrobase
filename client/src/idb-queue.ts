@@ -9,6 +9,7 @@ import { memoryQueue } from './memory-queue.ts'
 import type { WriteOp } from './protocol.ts'
 import {
     MAX_REFUSED,
+    type DocumentTable,
     type NewEntry,
     QUEUE_FORMAT,
     type QueueNotice,
@@ -19,6 +20,10 @@ import {
     type StoredEntry,
     type StoredLimits,
 } from './queue-storage.ts'
+import { DOCUMENT_STORE, idbDocuments } from './yjs/idb-store.ts'
+
+// Version 2 added the object store of the Yjs documents.
+const DATABASE_VERSION = 2
 
 const PREFIX = 'ferrobase-queue'
 const databaseName = (format: number, scope: QueueScope) => `${PREFIX}-v${format}:${scope.server}:${scope.user}`
@@ -68,15 +73,18 @@ async function inTransaction<T>(db: IDBDatabase, stores: string[], mode: IDBTran
 
 function openDatabase(name: string, make: boolean): Promise<IDBDatabase> {
     return new Promise((resolve, reject) => {
-        const req = make ? indexedDB.open(name, 1) : indexedDB.open(name)
-        req.onupgradeneeded = () => {
+        const req = make ? indexedDB.open(name, DATABASE_VERSION) : indexedDB.open(name)
+        req.onupgradeneeded = (event) => {
             if (!make) return
             const db = req.result
-            const entries = db.createObjectStore('entries', { keyPath: 'n', autoIncrement: true })
-            entries.createIndex('owner', 'owner')
-            const refused = db.createObjectStore('refused', { keyPath: 'key' })
-            refused.createIndex('refusedAt', 'refusedAt')
-            db.createObjectStore('meta')
+            if (event.oldVersion < 1) {
+                const entries = db.createObjectStore('entries', { keyPath: 'n', autoIncrement: true })
+                entries.createIndex('owner', 'owner')
+                const refused = db.createObjectStore('refused', { keyPath: 'key' })
+                refused.createIndex('refusedAt', 'refusedAt')
+                db.createObjectStore('meta')
+            }
+            db.createObjectStore(DOCUMENT_STORE, { keyPath: 'id' })
         }
         req.onsuccess = () => {
             const db = req.result
@@ -218,6 +226,10 @@ function asMessage(data: unknown): Message | null {
 
 class IdbStore implements QueueStore {
     readonly mode = 'persistent'
+    readonly documents: DocumentTable = idbDocuments(async (mode, body) => {
+        this.guard()
+        return inTransaction(this.db, [DOCUMENT_STORE], mode, (tx) => body(tx.objectStore(DOCUMENT_STORE)))
+    })
     private closed = false
     private channel: BroadcastChannel | null = null
     private readonly listeners = new Set<(entries: StoredEntry[]) => void>()
@@ -614,6 +626,10 @@ class Unavailable implements QueueStore {
     readonly notices: readonly QueueNotice[] = [{ code: 'queue_unavailable', entries: 0 }]
 
     constructor(private readonly inner: QueueStore) {}
+
+    get documents() {
+        return this.inner.documents
+    }
 
     durable() {
         return this.inner.durable()

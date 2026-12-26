@@ -90,8 +90,34 @@ export interface QueueStorage {
     close?(): Promise<void>
 }
 
+/** A local Yjs document as a store keeps it (2d spec section 13.1). */
+export interface StoredDocument {
+    /** The document id. */
+    id: string
+    /** The merged state: a Yjs update of version 1. */
+    state: Uint8Array
+    /** The local updates that the server has not acknowledged, merged; empty when there are none. */
+    unacked: Uint8Array
+    /** True when the server holds no such document: the entry is the only copy (spec section 13.4). */
+    recoverable: boolean
+}
+
+/** The documents of one scope. `deleteDatabase`, the file delete of a sign-out and a change of user take them too. */
+export interface DocumentTable {
+    get(id: string): Promise<StoredDocument | null>
+    /**
+     * Reads the entry `id` and writes what `next` gives for it, in one transaction, so that no other writer comes
+     * between. Null deletes the entry. `next` is synchronous and has no side effect.
+     */
+    change(id: string, next: (old: StoredDocument | null) => StoredDocument | null): Promise<void>
+    /** The entries with `recoverable`, by id. */
+    recoverable(): Promise<StoredDocument[]>
+}
+
 export interface QueueStore {
     readonly mode: 'persistent' | 'memory'
+    /** The local Yjs documents of the scope. */
+    readonly documents: DocumentTable
     /** What the open found: a store of another format or of another user that it deleted (only with entries), or no usable storage. */
     readonly notices: readonly QueueNotice[]
     /** False when the platform can delete the store under storage pressure; null when unknown. */

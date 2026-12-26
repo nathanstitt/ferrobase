@@ -5,8 +5,10 @@ import type { Connection } from '../connection.ts'
 import { installYjs } from '../yjs-link.ts'
 import { createYjsDocuments, type OpenOptions, type YjsDocuments, type YjsProvider } from './provider.ts'
 
-export { AWARENESS_MS, UPDATE_BATCH_MS } from './provider.ts'
+export { AWARENESS_MS, SAVE_MS, UPDATE_BATCH_MS } from './provider.ts'
 export type { OpenOptions, ProviderStatus, ReadOnlyReason, YjsDocuments, YjsProvider } from './provider.ts'
+export { useYjsDocument, type YjsDocumentState } from './react.ts'
+export type { RecoverableDocument } from './store.ts'
 export { decodeFrame, encodeFrame, Kind } from './wire.ts'
 export type { Frame, FrameKind } from './wire.ts'
 

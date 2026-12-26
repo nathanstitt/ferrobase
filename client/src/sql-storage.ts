@@ -13,6 +13,7 @@
 import type { WriteOp } from './protocol.ts'
 import {
     MAX_REFUSED,
+    type DocumentTable,
     type NewEntry,
     type QueueNotice,
     type QueueScope,
@@ -22,8 +23,9 @@ import {
     type StoredEntry,
     type StoredLimits,
 } from './queue-storage.ts'
+import { DOCUMENT_TABLE, sqlDocuments } from './yjs/sql-store.ts'
 
-export type SqlValue = string | number | null
+export type SqlValue = string | number | Uint8Array | null
 
 export interface SqlRunner {
     /** Runs one statement. `rows`: the result rows by column name. `insertId`: the row id of an INSERT, else null. */
@@ -54,6 +56,7 @@ const SCOPE_SETUP = [
     'CREATE TABLE IF NOT EXISTS entries (n INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, mutations TEXT NOT NULL, created_at INTEGER NOT NULL, sent_under INTEGER, bytes INTEGER NOT NULL, held_for TEXT)',
     'CREATE TABLE IF NOT EXISTS refused (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, code TEXT NOT NULL, message TEXT NOT NULL, field TEXT, reason TEXT, created_at INTEGER NOT NULL, refused_at INTEGER NOT NULL)',
     'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+    DOCUMENT_TABLE,
 ]
 
 // The index file: held in exclusive locking mode for the life of the storage object's claim, so that no other process
@@ -364,6 +367,7 @@ function give(waiter: Waiter, moved: StoredEntry[]): void {
 
 class SqlStore implements QueueStore {
     readonly mode = 'persistent'
+    readonly documents: DocumentTable = sqlDocuments((work) => this.step(work))
     private closed = false
     private readonly listeners = new Set<(entries: StoredEntry[]) => void>()
     private readonly storage: SqlStorage
