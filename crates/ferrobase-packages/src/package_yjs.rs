@@ -151,6 +151,23 @@ impl PackageYjs {
     }
 }
 
+/// A handler passes a failure of [`PackageContext::yjs`] on with `?`: the code stays, so the job runner still knows
+/// `read_only`. A large `apply` that stopped after its first slices keeps `partial_apply`.
+impl From<YjsCallError> for PackageError {
+    fn from(error: YjsCallError) -> PackageError {
+        match error {
+            YjsCallError::Refused { code, message, .. } => PackageError { code, message: message.to_string() },
+            YjsCallError::PartialApply { cause, seq, applied, slices } => PackageError {
+                code: "partial_apply",
+                message: format!(
+                    "{applied} of {slices} slices are committed, up to sequence {seq}; the next one failed with {}",
+                    cause.as_str()
+                ),
+            },
+        }
+    }
+}
+
 /// The function of a trigger.
 pub type RustYjsHandler = Arc<dyn Fn(RustTriggerCall) -> PackageFuture<'static, Result<(), PackageError>> + Send + Sync>;
 

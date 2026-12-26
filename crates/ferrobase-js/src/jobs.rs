@@ -411,6 +411,9 @@ async fn run_loop(inner: Arc<Inner>) {
         ends.borrow_and_update();
         // Before the place: a runner that holds the only place of a serial pool would keep the `after` runs from theirs.
         inner.wait_for_after().await;
+        // The number of the server code, read before the place: the run of a trigger then never records what it tried
+        // for code that came after its place (ruling 72).
+        let mut epoch = trigger_epoch_of(&inner);
         let Some((place, key)) = place_of(&inner).await else { return };
         #[cfg(feature = "test-support")]
         inner.hold_at(&inner.places).await;
@@ -455,6 +458,7 @@ async fn run_loop(inner: Arc<Inner>) {
                         break;
                     }
                     drop((place, pool));
+                    epoch = trigger_epoch_of(&inner);
                     let Some((next, next_key)) = place_of(&inner).await else { return };
                     (place, key) = (next, next_key);
                 }
@@ -462,7 +466,7 @@ async fn run_loop(inner: Arc<Inner>) {
                 // The path form, as in `start_with_source`: `tracing::Instrument` is in scope.
                 ferrobase_log::spawn_in(
                     &mut runs,
-                    crate::TraceContext::instrument(&inner.trace, run_job(inner.clone(), job, place, permit, claim)),
+                    crate::TraceContext::instrument(&inner.trace, run_job(inner.clone(), job, place, permit, claim, epoch)),
                 );
                 continue;
             }
@@ -632,9 +636,14 @@ impl Inner {
     }
 }
 
+/// The number of the server code of the `yjs` triggers now; 0 with no `yjs` service.
+fn trigger_epoch_of(inner: &Inner) -> u64 {
+    inner.pool().yjs().map_or(0, |service| service.trigger_epoch())
+}
+
 /// One run of a claimed job on `place`, then the end of its row. The permit and the claim (with the count of its pool) go
-/// at the end.
-async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
+/// at the end. `epoch` is [`trigger_epoch_of`] from before the place.
+async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim, epoch: u64) {
     let request_id = request_id(inner.clock.now_ms());
     // The generation of the place runs the job (spec 11.5): its build id, and its table below.
     let span = span_of(&job, &request_id, place.build_id(), claim.pool);
@@ -647,8 +656,6 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     };
     // An earlier attempt of the job covered its own appends: this one goes on from there.
     let tried_of = job.key.as_deref().filter(|_| trigger.is_some()).map(DocumentId::from);
-    // Read at the start: a swap of the server code during the run drops what this run tried.
-    let epoch = tried_of.as_ref().and_then(|_| inner.pool().yjs()).map_or(0, |service| service.trigger_epoch());
     if let Some(run) = &trigger
         && let (Some(document), Some(service)) = (&tried_of, inner.pool().yjs())
     {

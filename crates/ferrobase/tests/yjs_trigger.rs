@@ -181,6 +181,22 @@ impl Scene {
     }
 }
 
+/// A swap of the server code while the runner holds the place of a run: the runner read the number of the code before
+/// the place, so the run records nothing for the new code.
+#[tokio::test]
+async fn a_run_whose_place_is_from_before_a_swap_records_nothing() {
+    let scene = scene("").await;
+    scene.built.jobs.hold_places_for_tests();
+    scene.append(7).await;
+    scene.due(1).await;
+    guard("the place", scene.built.jobs.held_places_for_tests(1)).await;
+    scene.built.server.hub.forget_trigger_runs();
+    scene.built.jobs.release_places_for_tests();
+    scene.ended(1).await;
+    assert_eq!(scene.runs(), vec![(1, 0)]);
+    assert_eq!(scene.built.server.hub.rooms().trigger_tried(&document("d1")), 0);
+}
+
 /// G1: three appends inside the delay make one job, with `fromSeq` 0 and `seq` 3.
 #[tokio::test]
 async fn the_trigger_runs_after_the_delay_once() {

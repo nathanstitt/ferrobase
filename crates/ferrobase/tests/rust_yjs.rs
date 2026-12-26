@@ -25,7 +25,7 @@ use ferrobase_data::{
 use ferrobase_js::{JobSettings, PackageSecretError, PackageSecrets, PoolSettings, YjsCallError, YjsErrorCode};
 use ferrobase_packages::{
     package_yjs::{NewVersionKind, RustYjsTrigger, ShareRole, YjsServices, check_yjs_triggers},
-    rust_package::{PackageContext, RustPackage as _},
+    rust_package::{PackageContext, PackageError, RustPackage as _},
 };
 use ferrobase_pkg_fbtest::{DECL, Fbtest, TRIGGER_DELAY, TRIGGER_RAN};
 use ferrobase_sync::{
@@ -316,6 +316,34 @@ async fn a_package_that_is_off_has_no_trigger() {
     let failure = guard("the run", run(native_run())).await.unwrap_err();
     assert_eq!((failure.code, failure.permanent), ("package_inactive", true));
     assert_eq!(scene.runs(), Vec::new());
+}
+
+/// A process that starts no Rust package (a seed run) keeps a waiting job of a trigger for a later start: the failure is
+/// not for good.
+#[tokio::test]
+async fn a_process_that_starts_no_package_does_not_fail_a_job_for_good() {
+    let scene = scene_of(Start { installed: false, ..USUAL }, "").await;
+    scene.apply(first(7, "a")).await;
+    let triggers = RustYjsTriggers::default();
+    let schema = scene.built.server.database.schema();
+    triggers.declare(check_yjs_triggers("fbtest", &Fbtest::default().yjs_triggers(), &schema).unwrap(), false);
+    let run = triggers.job("fbtest", "yjs:fbtest/docs.body").expect("the job is declared");
+    let failure = guard("the run", run(native_run())).await.unwrap_err();
+    assert_eq!((failure.code, failure.permanent), ("package_inactive", false));
+    assert_eq!(scene.runs(), Vec::new());
+}
+
+/// A handler that passes a failure of `yjs` on with `?` keeps its code: the runner counts no attempt for `read_only`.
+#[test]
+fn a_yjs_failure_keeps_its_code_as_a_package_error() {
+    for code in ["read_only", "unknown_document", "server_busy", "storage"] {
+        let error = PackageError::from(YjsCallError::new(code, "what failed"));
+        assert_eq!((error.code, error.message.as_str()), (code, "what failed"));
+    }
+    let partial = YjsCallError::PartialApply { cause: YjsErrorCode::ReadOnly, seq: 4, applied: 1, slices: 3 };
+    let error = PackageError::from(partial);
+    assert_eq!(error.code, "partial_apply");
+    assert_eq!(error.message, "1 of 3 slices are committed, up to sequence 4; the next one failed with read_only");
 }
 
 /// U3 (ruling 66, inverted): a field of a package that is not a peer is allowed, and the call is logged once.

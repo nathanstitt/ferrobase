@@ -52,7 +52,7 @@ use crate::{
     types_command,
     yjs_triggers::RustYjsTriggers,
 };
-use ferrobase_packages::package_yjs::check_yjs_triggers;
+use ferrobase_packages::package_yjs::{CheckedTrigger, check_yjs_triggers};
 
 /// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
 /// settings, the `FERROBASE_` values (the master key reads them), the master key of the start, and the clock and the
@@ -779,6 +779,8 @@ pub(crate) struct OpenedBackend {
     pub(crate) source: Option<ferrobase_js::JobsPoolSource>,
     /// The delivery of a server publish to `hub`, with the bound `channels.maxMessageBytes`.
     pub(crate) channels: Arc<HubChannels>,
+    /// The triggers of the Rust packages, checked before the database opened.
+    rust_triggers: Vec<CheckedTrigger>,
 }
 
 /// The services of a backend that a pool gets (ruling 41 of plan 4c): the start attaches them to its pool, and a live
@@ -965,6 +967,8 @@ pub(crate) fn open_backend_checking(
         ferrobase_migrate::refuse_old_builtin_ledger(&conn)
             .map_err(|error| StartFailure::Unchanged(anyhow::anyhow!("{}: {error}", error.code())))?;
     }
+    // Before the database opens: a wrong trigger of a Rust package leaves it as it was.
+    let rust_triggers = rust_triggers_of(&inputs.app).map_err(StartFailure::Unchanged)?;
     let db_dir = data.join("db");
     // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
@@ -985,7 +989,20 @@ pub(crate) fn open_backend_checking(
         dev_mark: seed.is_some(),
         commit,
         source: None,
+        rust_triggers,
     })
+}
+
+/// The checked triggers of each installed Rust package, active or not (ruling 70).
+fn rust_triggers_of(app: &App) -> anyhow::Result<Vec<CheckedTrigger>> {
+    let mut triggers = Vec::new();
+    for package in &app.packages {
+        let Some(rust) = package.rust() else { continue };
+        let checked = check_yjs_triggers(rust.decl().name, &rust.yjs_triggers(), &app.schema)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+        triggers.extend(checked);
+    }
+    Ok(triggers)
 }
 
 /// What [`finish_backend`] opens the services with: the settings of files, mail and push, and the one convert service
@@ -1014,7 +1031,21 @@ pub(crate) fn finish_backend(
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
     let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert } = *with;
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source, channels } = opened;
+    let OpenedBackend {
+        hub,
+        database,
+        pool,
+        db_dir,
+        jobs,
+        step_limit,
+        user_changes,
+        seeded,
+        dev_mark,
+        commit,
+        source,
+        channels,
+        rust_triggers,
+    } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     let yjs_triggers = RustYjsTriggers::default();
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
@@ -1066,14 +1097,9 @@ pub(crate) fn finish_backend(
             yjs_triggers: yjs_triggers.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
-        // The triggers of each installed Rust package, active or not (ruling 70), before the job runner: a job of one
-        // waits for the start of its package. A seed run starts no package.
-        for package in &inputs.app.packages {
-            let Some(rust) = package.rust() else { continue };
-            let checked = check_yjs_triggers(rust.decl().name, &rust.yjs_triggers(), &inputs.app.schema)
-                .map_err(|error| StartFailure::After(anyhow::anyhow!("{}: {}", error.code, error.message)))?;
-            yjs_triggers.declare(checked, !seeded);
-        }
+        // The triggers of the Rust packages, before the job runner: a job of one waits for the start of its package. A
+        // seed run starts no package.
+        yjs_triggers.declare(rust_triggers, !seeded);
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
         // operation replaces (ruling 16 of plan 4c).
         let source: ferrobase_js::JobsPoolSource = match source {
@@ -1936,6 +1962,28 @@ mod tests {
         let backend = started(inputs, data);
         let token = user_token(&backend).await;
         (backend, token)
+    }
+
+    /// A wrong trigger of a Rust package stops the start before the database opens, so no migration is committed.
+    #[cfg(feature = "pkg-fbtest")]
+    #[tokio::test]
+    async fn a_wrong_rust_trigger_stops_the_start_before_the_database_opens() {
+        let (dir, app) = example_app();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/package.json"), app.join("package.json")).unwrap();
+        replace(&app.join("package.json"), "\"ferrobase\": {", "\"ferrobase\": {\n        \"packages\": [\"fbtest\"],");
+        write_types(&app).await;
+        let mut inputs = load(&app).await.unwrap();
+        // The field of the trigger of `fbtest` is not in the schema.
+        let docs = ferrobase_data::CollectionName::parse("fbtest/docs").unwrap();
+        assert!(inputs.app.schema.collections.remove(&docs).is_some());
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        match start_backend(&inputs, &data, &auth_inputs(&data), &crate::Settings::default()) {
+            Err(StartFailure::Unchanged(error)) => assert!(format!("{error:#}").contains("yjs_trigger_field"), "{error:#}"),
+            Err(failure) => panic!("the start failed late: {:#}", failure.into_error()),
+            Ok(_) => panic!("the backend started"),
+        }
+        assert!(!data.join("db").exists(), "the database did not open");
     }
 
     #[tokio::test]
