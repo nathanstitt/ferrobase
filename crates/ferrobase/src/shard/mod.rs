@@ -407,6 +407,10 @@ pub struct ShardSeams {
     /// ([`Shard::snapshots_held_for_tests`]).
     #[cfg(feature = "test-support")]
     pub hold_snapshots: bool,
+    /// The config socket holds each answer of `/shard/close` until the stop of the shard ended, and a moment more: a
+    /// shard that does not wait for its answers then exits before the answer is written.
+    #[cfg(feature = "test-support")]
+    pub late_close_answer: bool,
 }
 
 /// The kept runtimes of one org that the total of the shard has counted. The total only grows: a kept runtime is never
@@ -439,6 +443,8 @@ struct Inner {
     kept_over: tokio::sync::watch::Sender<bool>,
     /// True when the stop of an org failed or the writer of an org died (ruling 10).
     failed: tokio::sync::watch::Sender<bool>,
+    /// True when [`Shard::stop`] ended.
+    stopped: tokio::sync::watch::Sender<bool>,
     /// The timer of the drains and of the limits of the shard.
     timer: Arc<dyn ferrobase_sync::time::Timer>,
     /// The one convert service of the shard, from `settings.convert`: each org converts with it, so `convert.workers`
@@ -501,6 +507,7 @@ impl Shard {
                 kept_total: Arc::new(AtomicUsize::new(0)),
                 kept_over: tokio::sync::watch::Sender::new(false),
                 failed: tokio::sync::watch::Sender::new(false),
+                stopped: tokio::sync::watch::Sender::new(false),
                 timer,
                 convert,
                 #[cfg(feature = "test-support")]
@@ -687,6 +694,14 @@ impl Shard {
         }
     }
 
+    /// Resolves when [`Shard::stop`] ended.
+    pub(super) async fn stopped(&self) {
+        let mut stopped = self.inner.stopped.subscribe();
+        if stopped.wait_for(|stopped| *stopped).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// The stop of the shard (ruling 23): each open is refused from now on, and the stop waits for each boot that runs
     /// for up to the default drain (10 s). Then each org closes as `close` does, with the default drain, all in parallel;
     /// a close that runs already is awaited. The sync sockets get 1012 ("service restart"), so that their clients
@@ -738,6 +753,7 @@ impl Shard {
         }
         self.inner.check_kept();
         self.inner.table.lock().unwrap_or_else(PoisonError::into_inner).slots.clear();
+        self.inner.stopped.send_replace(true);
         if failed.is_empty() { Ok(()) } else { Err(ShardError::new(ShardCode::StopFailed, failed.join("; "))) }
     }
 }
@@ -1142,9 +1158,14 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
     // Workers of the whole process: detached, with no span of an org.
     let config_router =
         ferrobase_tls::linger::lingering(config::router(shard.clone())).into_make_service_with_connect_info::<config::ConfigPeer>();
-    let config = ferrobase_log::spawn_detached(axum::serve(config_listener, config_router).into_future());
-    let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard)));
-    let listen = ferrobase_log::spawn_detached(listen::serve(listen_listener, Arc::clone(&shard)));
+    // With a graceful shutdown: the end of the task then tells that each answer of the socket went out.
+    let (stop_config, config_stops) = tokio::sync::oneshot::channel::<()>();
+    let serving = axum::serve(config_listener, config_router).with_graceful_shutdown(async move {
+        let _ = config_stops.await;
+    });
+    let config = ferrobase_log::spawn_detached(serving.into_future());
+    let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard), euid, args.supervisor));
+    let listen = ferrobase_log::spawn_detached(listen::serve(listen_listener, Arc::clone(&shard), euid, args.supervisor));
     let ready = protocol::Ready {
         event: protocol::READY_EVENT.to_string(),
         config_socket: args.config_socket.clone(),
@@ -1170,17 +1191,26 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
         () = shard.kept_past_bound() => {}
         () = shard.failed() => tracing::error!(event = "shard_stop", "the stop of an org failed or its writer died; the shard stops (ruling 10)"),
     }
-    // The shard stops accepting on its three sockets, and their files go. A connection of the config socket that is
-    // open already is not cut (axum serves each connection on its own task): an open on it gets `stopping`. A connection
-    // of the HTTP socket that is open already is not cut either (each one has its own task): its requests in flight end
-    // in the drain of the stop, and a new request gets 503 `closing`, then 421 when its org has closed.
-    for task in [config.abort_handle(), http.abort_handle(), listen.abort_handle()] {
+    // The shard stops accepting on its three sockets, and their files go. A connection of the config socket ends after
+    // the answer of its request that runs: an open that runs gets `stopping`, and an idle connection closes. A
+    // connection of the HTTP socket that is open already is not cut (each one has its own task): its requests in flight
+    // end in the drain of the stop, and a new request gets 503 `closing`, then 421 when its org has closed.
+    let _ = stop_config.send(());
+    for task in [http.abort_handle(), listen.abort_handle()] {
         task.abort();
     }
     drop(bound);
     let stopped = shard.stop().await;
     if let Err(error) = &stopped {
         tracing::error!(event = "shard_stop_failed", %error, "the stop of the shard did not end in order");
+    }
+    // Ruling 10: each answer of the config socket (the `stop_failed` of the close that stops the shard) goes out before
+    // the process ends. A client that does not take its answer holds the exit for this bound only.
+    tokio::select! {
+        _ = config => {}
+        () = shard.inner.timer.sleep(std::time::Duration::from_millis(protocol::DEFAULT_DRAIN_MS)) => {
+            tracing::warn!(event = "shard_answers_cut", "a connection of the config socket did not end; the shard exits");
+        }
     }
     Ok(if shard.kept_is_over() || shard.has_failed() || stopped.is_err() { EXIT_STOP_FAILED } else { 0 })
 }
@@ -1360,6 +1390,23 @@ fn bind_socket(
         bail!("the socket directory {} changed during the bind of {}", dir.path.display(), path.display());
     }
     Ok(listener)
+}
+
+/// The uid of the peer of `stream`, a connection of a socket of the shard, when it is the uid `own` of the shard or the
+/// uid of `supervisor` ([`supervisor_peer_ok`]). Else `None` and one `warn` line with the event `event` and the uid (or
+/// the error of the read of the uid), and the caller drops the stream with no byte read or written.
+fn peer_ok(stream: &tokio::net::UnixStream, event: &'static str, own: u32, supervisor: Option<Supervisor>) -> Option<u32> {
+    match stream.peer_cred() {
+        Ok(peer) if supervisor_peer_ok(peer.uid(), own, supervisor) => Some(peer.uid()),
+        Ok(peer) => {
+            tracing::warn!(event, uid = peer.uid(), "a connection of a socket of the shard from another uid is closed");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(event, %error, "the uid of a connection of a socket of the shard cannot be read; the connection is closed");
+            None
+        }
+    }
 }
 
 /// The accept loop of the socket `socket`: `serve` takes each connection.

@@ -26,6 +26,7 @@ use ferrobase_js::seed::{
     SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
 };
 use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings, RegistryDecl};
+use ferrobase_packages::Supervisor;
 use ferrobase_packages::offboard::rust_offboard_steps;
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
@@ -237,7 +238,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn start_with_managers(settings: &[(&str, &str)], managers: &[&str]) -> MailHarness {
-        MailHarness::build(settings, managers, None, None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, managers, None, None, None, HarnessSecrets::of(&[])).await
     }
 
     /// As [`MailHarness::start`], with the secrets `secrets` (key and value; each other secret has no value).
@@ -245,7 +246,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_secrets(settings: &[(&str, &str)], secrets: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, None, HarnessSecrets::of(secrets)).await
+        MailHarness::build(settings, MANAGER_ROLES, None, None, None, HarnessSecrets::of(secrets)).await
     }
 
     /// As [`MailHarness::start`], with a secret store whose each read fails (`secret_unavailable`).
@@ -254,7 +255,7 @@ impl MailHarness {
     /// When a part does not start: this is a test helper.
     pub async fn with_failing_secrets(settings: &[(&str, &str)]) -> MailHarness {
         let secrets = HarnessSecrets { values: BTreeMap::new(), fail: true, threads: Arc::default() };
-        MailHarness::build(settings, MANAGER_ROLES, None, None, secrets).await
+        MailHarness::build(settings, MANAGER_ROLES, None, None, None, secrets).await
     }
 
     /// As [`MailHarness::start`], with a JS pool whose bundle is the package `crm` with the code `code` (plain JS that
@@ -273,7 +274,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_registry_catalogue(settings: &[(&str, &str)], code: &str, catalogue: &[RegistryDecl]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, false, catalogue)), None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, false, catalogue)), None, None, HarnessSecrets::of(&[])).await
     }
 
     /// As [`MailHarness::with_registry`], with one place for the registry calls and no wait for it: a call while another
@@ -283,7 +284,7 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_one_registry_place(settings: &[(&str, &str)], code: &str) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, Some((code, true, &DEFAULT_CATALOGUE)), None, HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, Some((code, true, &DEFAULT_CATALOGUE)), None, None, HarnessSecrets::of(&[])).await
     }
 
     /// The harness with the crash seam of the after-commit work (plan mail-3, Task 12): each instance of
@@ -350,7 +351,15 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_convert(settings: &[(&str, &str)]) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), BTreeMap::new())), HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), BTreeMap::new())), None, HarnessSecrets::of(&[])).await
+    }
+
+    /// As [`MailHarness::start`], with no settings and with `supervisor` as the supervisor of the context.
+    ///
+    /// # Panics
+    /// When a part does not start: this is a test helper.
+    pub async fn start_with_supervisor(supervisor: Arc<dyn Supervisor>) -> MailHarness {
+        MailHarness::build(&[], MANAGER_ROLES, None, None, Some(supervisor), HarnessSecrets::of(&[])).await
     }
 
     /// As [`MailHarness::with_convert`], with the bound listeners `bound` in the context, so that the start of the
@@ -359,18 +368,19 @@ impl MailHarness {
     /// # Panics
     /// When a part does not start: this is a test helper.
     pub async fn with_bound(settings: &[(&str, &str)], bound: BTreeMap<String, BoundListener>) -> MailHarness {
-        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), bound)), HarnessSecrets::of(&[])).await
+        MailHarness::build(settings, MANAGER_ROLES, None, Some((test_convert(), bound)), None, HarnessSecrets::of(&[])).await
     }
 
     /// The harness of each constructor.
     /// `registry`: the code of the JS pool, whether the registry calls have one place and no wait, and the registries of
-    /// the catalogue. `convert`: the convert service and the bound listeners of a context that starts. `secrets`: the
-    /// secret store of the context.
+    /// the catalogue. `convert`: the convert service and the bound listeners of a context that starts. `supervisor`: the
+    /// supervisor of the context. `secrets`: the secret store of the context.
     async fn build(
         settings: &[(&str, &str)],
         managers: &[&str],
         registry: Option<(&str, bool, &[RegistryDecl])>,
         convert: Option<(PackageConvert, BTreeMap<String, BoundListener>)>,
+        supervisor: Option<Arc<dyn Supervisor>>,
         secrets: HarnessSecrets,
     ) -> MailHarness {
         let compiled = DECL.schema.expect("the decl has a schema");
@@ -431,8 +441,12 @@ impl MailHarness {
             entries: Arc::new(|| None),
             files: Some(Arc::clone(&files)),
         });
-        let cx = Arc::new(match convert {
+        let cx = match convert {
             Some((convert, bound)) => cx.with_convert(convert).with_bound(bound),
+            None => cx,
+        };
+        let cx = Arc::new(match supervisor {
+            Some(supervisor) => cx.with_supervisor(supervisor),
             None => cx,
         });
         register_offboard(&auth, &cx, offboard_scope);

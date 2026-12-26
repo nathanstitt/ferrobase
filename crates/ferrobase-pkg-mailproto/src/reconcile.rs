@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferrobase_data::{Expr, Row, Value};
+use ferrobase_packages::SupervisorEvent;
 use ferrobase_packages::package_data::{DataError, DataOp, PackageData};
 use ferrobase_packages::rust_package::PackageError;
 use tokio::sync::{Mutex, watch};
@@ -193,6 +194,9 @@ pub struct ReconcileGate {
     runs: Arc<Mutex<Covered>>,
     /// The number of requests so far.
     requested: watch::Sender<u64>,
+    /// The domain names that the supervisor got a `Claim` for and no `Release` since (plan 9-3, ruling 34). It is in
+    /// memory: the first run after an open claims each `active` name again.
+    claimed: std::sync::Mutex<BTreeSet<String>>,
     /// The request number of the last [`ReconcileReason::Route`] request. It changes only while the write lock of
     /// `requested` is held, so a run that reads the two under the read lock sees a pair that agrees.
     route: AtomicU64,
@@ -219,6 +223,7 @@ impl Default for ReconcileGate {
         let (requested, _) = watch::channel(0);
         ReconcileGate {
             runs: Arc::default(),
+            claimed: std::sync::Mutex::default(),
             requested,
             route: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
@@ -307,9 +312,50 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
     run.await.unwrap_or_else(|_| Err(PackageError { code: "mail_reconcile_failed", message: "the run ended with a panic".to_string() }))
 }
 
-/// Blocking. One run of the reconciler; `counters` computes the counters of each mailbox again. The stop of the instance
-/// is read before each step: a stopped run ends with `mail_reconcile_stopped`.
+/// Blocking. One run of the reconciler, then the events of the domain names ([`claim_domains`]), also after a run that
+/// failed in another part.
 fn run_blocking(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileCount, PackageError> {
+    let answer = run_steps(inst, counters_wanted);
+    claim_domains(inst);
+    answer
+}
+
+/// The kind of the events of a mail domain.
+const CLAIM_KIND: &str = "mail-domain";
+
+/// Blocking. Tells the supervisor the `active` domain names that changed since the last call (plan 9-3, ruling 34): a
+/// `Release` for each name that left, then a `Claim` for each new name. The releases come first, so a supervisor that
+/// sees two names as one does not remove the name that it just got. A name is in lower case with no last dot, so two
+/// rows that differ in that only are one name. A failed read and a stopped instance send nothing and keep the set.
+/// Only one run at a time calls it (the run lock), so the events keep the order of the runs.
+fn claim_domains(inst: &MailInstance) {
+    if inst.stopped() {
+        return;
+    }
+    let Some(data) = inst.cx.system() else { return };
+    let rows = match find_all(&data, DOMAINS, eq("status", "active")) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(event = "mail_claim_failed", code = error.code(), "the active domains cannot be read");
+            return;
+        }
+    };
+    let active: BTreeSet<String> =
+        rows.iter().filter_map(|row| text(row, "name")).map(|name| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()).collect();
+    let supervisor = inst.cx.supervisor();
+    let mut claimed = inst.reconcile.claimed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for name in claimed.difference(&active) {
+        supervisor.send(SupervisorEvent::Release { kind: CLAIM_KIND.to_string(), value: name.clone() });
+    }
+    for name in active.difference(&claimed) {
+        supervisor.send(SupervisorEvent::Claim { kind: CLAIM_KIND.to_string(), value: name.clone() });
+    }
+    *claimed = active;
+}
+
+/// Blocking. The steps of one run; `counters` computes the counters of each mailbox again. The stop of the instance is
+/// read before each step: a stopped run ends with `mail_reconcile_stopped`.
+fn run_steps(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileCount, PackageError> {
     #[cfg(feature = "test-support")]
     if let Some(hook) = inst.reconcile.hook() {
         hook()?;

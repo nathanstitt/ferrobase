@@ -386,6 +386,7 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/state", get(state))
             .route("/api/fbtest/tokens", axum::routing::post(add_token))
             .route("/api/fbtest/claim", axum::routing::post(claim))
+            .route("/api/fbtest/verify-name", get(verify_name))
             .route("/api/fbtest/echo", get(echo))
             .route("/api/fbtest/labels", get(labels))
             .route("/api/fbtest/convert-text", axum::routing::post(convert_text))
@@ -820,6 +821,12 @@ async fn claim(State(cx): State<Arc<PackageContext>>, body: String) -> Response 
     };
     cx.supervisor().send(SupervisorEvent::Claim { kind: kind.to_string(), value: value.to_string() });
     Json(json!({ "sent": true })).into_response()
+}
+
+/// `GET /api/fbtest/verify-name`: `{verifyName}`, the value of the core key `supervisor.verifyName` that the package sees
+/// (plan 9-3, Q9), or `null`.
+async fn verify_name(State(cx): State<Arc<PackageContext>>) -> Response {
+    Json(json!({ "verifyName": cx.verify_name() })).into_response()
 }
 
 fn failure(status: StatusCode, code: &str, message: &str) -> Response {

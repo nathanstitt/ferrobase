@@ -107,10 +107,14 @@ const DIRECT: &[Entry] = &[
     router_dir("control", 0o700, true),
     router_dir("control/orgs", 0o700, true),
     router_dir("control/deploy", 0o700, true),
+    // The spool of the MX front (9-3 ruling 22, checklist 28).
+    router_dir("control/spool", 0o700, true),
     router_dir("orgs", 0o700, true),
     router_dir("builds", 0o700, true),
     router_dir("run", 0o700, true),
     router_dir("shards", 0o700, true),
+    // The binaries of a rollout (plan 9-3, ruling 29): in `Direct` mode of the router's uid.
+    router_dir("bin", 0o700, true),
     router_file("router.toml", true),
     env_file("operator.env"),
 ];
@@ -120,9 +124,12 @@ const HELPER: &[Entry] = &[
     root_dir(""),
     root_dir("helper"),
     root_dir("builds"),
+    // The binaries of a rollout (plan 9-3, ruling 29): only root adds one; each child uid reads and runs them.
+    Entry { mode: 0o755, ..root_dir("bin") },
     router_dir("control", 0o700, false),
     router_dir("control/orgs", 0o700, true),
     router_dir("control/deploy", 0o700, true),
+    router_dir("control/spool", 0o700, true),
     router_dir("orgs", 0o711, false),
     router_dir("run", 0o711, false),
     router_dir("shards", 0o711, false),

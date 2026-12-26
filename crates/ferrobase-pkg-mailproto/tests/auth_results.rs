@@ -696,6 +696,19 @@ async fn a_held_spf_lookup_keeps_the_policy() {
     assert_eq!((results.dmarc.result, results.dmarc.policy_unknown), (AuthResult::TempError, true), "{results:?}");
 }
 
+/// Behind the router (plan 9-3, ruling 22b) a relay says the client's own HELO name, so SPF of a null sender checks
+/// that name against the client's address, not the name of the router (`mx.example.test`, whose record refuses all).
+#[tokio::test]
+async fn a_null_sender_checks_the_helo_name_that_it_gets() {
+    let mut table = table();
+    table["txt"]["client.b.test"] = json!(["v=spf1 ip4:192.0.2.1 -all"]);
+    table["txt"]["mx.example.test"] = json!(["v=spf1 -all"]);
+    let (results, queries) = check(&table, BODY, &envelope_helo(GOOD, "client.b.test", "")).await;
+    assert_eq!(results.spf.result, AuthResult::Pass, "{results:?}");
+    let asked = txt_names(&queries);
+    assert!(asked.contains("client.b.test") && !asked.contains("mx.example.test"), "{asked:?}");
+}
+
 /// The deadline and a slow lookup that the sender chooses: the SPF record of the HELO name `helo.evil.test` names
 /// `slow.evil.test`, whose A lookup does not end. The lookups of the From domain `a.test` come first, so at the
 /// deadline DMARC, SPF and DKIM of `a.test` pass; the lookups after the slow one (iprev) are not sent, and iprev is

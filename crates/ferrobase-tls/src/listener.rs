@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ferrobase_sync::head_timeout::{HEAD_TIMEOUT, HeadTimeoutIo};
+use ferrobase_sync::time::{SystemTimer, Timer};
 use rustls::ServerConfig;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -236,6 +237,14 @@ impl TlsListener {
     /// and the close of a validation run with no server); each task ends when the listener is dropped.
     #[must_use]
     pub fn new(tcp: Vec<TcpListener>, config: Arc<ServerConfig>, limits: ListenerLimits) -> TlsListener {
+        TlsListener::with_timer(tcp, config, limits, Arc::new(SystemTimer))
+    }
+
+    /// As [`TlsListener::new`], with the handshake limit (and the limit of the close of a validation) measured by
+    /// `timer`. A caller whose limits run on its own timer gives it here, and a test moves that timer's clock: no test
+    /// pauses tokio's clock while it waits for a kernel socket.
+    #[must_use]
+    pub fn with_timer(tcp: Vec<TcpListener>, config: Arc<ServerConfig>, limits: ListenerLimits, timer: Arc<dyn Timer>) -> TlsListener {
         let (sender, ready) = mpsc::channel(limits.pending.max(1));
         let addr = tcp.first().and_then(|listener| listener.local_addr().ok());
         let handshakes = Arc::new(AtomicUsize::new(0));
@@ -246,6 +255,7 @@ impl TlsListener {
             let accepting = Accepting {
                 acceptor: TlsAcceptor::from(config.clone()),
                 limits,
+                timer: Arc::clone(&timer),
                 handshakes: handshakes.clone(),
                 cap: cap.clone(),
                 #[cfg(feature = "test-support")]
@@ -323,6 +333,8 @@ pub fn keep_socket(_: &mut TlsIo) {}
 struct Accepting {
     acceptor: TlsAcceptor,
     limits: ListenerLimits,
+    /// The timer of the handshake limit.
+    timer: Arc<dyn Timer>,
     handshakes: Arc<AtomicUsize>,
     cap: ConnCap,
     #[cfg(feature = "test-support")]
@@ -380,39 +392,50 @@ async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::S
         let _ = count;
         let acceptor = accepting.acceptor.clone();
         let limits = accepting.limits;
+        let timer = Arc::clone(&accepting.timer);
         let closed = sender.clone();
         ferrobase_spawn::spawn(async move {
             tokio::select! {
                 () = closed.closed() => {}
-                () = handshake(acceptor, stream, peer, limits, permit, held) => {}
+                () = handshake(acceptor, stream, peer, limits, &*timer, permit, held) => {}
             }
         });
     }
 }
 
-/// One handshake with its limit, then the ALPN rule and the head guard.
+/// The output of `work`, or `None` when `timer` measures `limit` first.
+async fn within<F: Future>(timer: &dyn Timer, limit: Duration, work: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        output = work => Some(output),
+        () = timer.sleep(limit) => None,
+    }
+}
+
+/// One handshake with its limit on `timer`, then the ALPN rule and the head guard.
 async fn handshake(
     acceptor: TlsAcceptor,
     stream: TcpStream,
     peer: SocketAddr,
     limits: ListenerLimits,
+    timer: &dyn Timer,
     permit: mpsc::OwnedPermit<Ready>,
     held: ConnPermit,
 ) {
-    match tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await {
-        Ok(Ok(mut tls)) => {
+    match within(timer, limits.handshake, acceptor.accept(stream)).await {
+        Some(Ok(mut tls)) => {
             // A validation of TLS-ALPN-01 (RFC 8737, section 3) ends with the handshake: no byte of HTTP follows.
             if tls.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN) {
-                match tokio::time::timeout(limits.handshake, tls.shutdown()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) | Err(_) => tracing::debug!(%peer, "the close of a validation connection failed"),
+                match within(timer, limits.handshake, tls.shutdown()).await {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) | None => tracing::debug!(%peer, "the close of a validation connection failed"),
                 }
                 return;
             }
             permit.send((Held::new(HeadTimeoutIo::new(tls, limits.head), held), peer));
         }
-        Ok(Err(_)) => tracing::debug!(%peer, "a TLS handshake failed"),
-        Err(_) => tracing::debug!(%peer, "a TLS handshake did not end within the limit"),
+        Some(Err(_)) => tracing::debug!(%peer, "a TLS handshake failed"),
+        None => tracing::debug!(%peer, "a TLS handshake did not end within the limit"),
     }
 }
 

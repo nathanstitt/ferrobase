@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{
+    binaries::BinaryHash,
     build_key::{BuildKey, BuildName},
     child::Sig,
     forms::SpawnForm,
@@ -72,6 +73,8 @@ pub enum Request {
     },
     /// Lists `builds/`.
     ListBuilds {},
+    /// Lists the binaries of `bin/` that pass their checks (plan 9-3, ruling 32).
+    ListBinaries {},
     /// The first frame of a child connection: starts one child.
     Spawn {
         /// The session of the `Hello`.
@@ -93,6 +96,7 @@ impl Request {
             Request::SealBuild { .. } => "sealBuild",
             Request::DeleteBuild { .. } => "deleteBuild",
             Request::ListBuilds {} => "listBuilds",
+            Request::ListBinaries {} => "listBinaries",
             Request::Spawn { .. } => "spawn",
         }
     }
@@ -136,6 +140,11 @@ pub enum Answer {
         build_id: String,
         /// The inputs.
         inputs: Value,
+    },
+    /// The answer of `ListBinaries`: at most 64 names.
+    Binaries {
+        /// The hashes.
+        names: Vec<BinaryHash>,
     },
     /// The answer of `ListBuilds`.
     Builds {
@@ -191,6 +200,7 @@ impl Answer {
             Answer::Done {} => "done",
             Answer::Sealed { .. } => "sealed",
             Answer::Builds { .. } => "builds",
+            Answer::Binaries { .. } => "binaries",
             Answer::Spawned { .. } => "spawned",
             Answer::Line { .. } => "line",
             Answer::Dropped { .. } => "dropped",

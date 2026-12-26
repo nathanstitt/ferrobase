@@ -18,6 +18,7 @@ use super::{
     ShardKey, SuperviseError, lock, logs, socket_paths,
 };
 use crate::{
+    binaries::BinaryHash,
     child::{ChildExit, Sig},
     forms::SpawnForm,
     lines::{ChildLine, Stream},
@@ -185,7 +186,14 @@ fn shard_set(inner: &Inner, cap: usize) -> std::collections::BTreeMap<String, St
 
 /// Gives the directories of a start to the slot (or, in `Direct` mode, checks them with the router's own uid), and
 /// spawns the shard. The slot holds `shards/<name>/` from before its give.
-async fn give_and_spawn(inner: &Inner, name: &str, generation: u64, slot: Option<Slot>, cap: usize) -> Result<ChildHandle, PrivError> {
+async fn give_and_spawn(
+    inner: &Inner,
+    name: &str,
+    generation: u64,
+    slot: Option<Slot>,
+    cap: usize,
+    file: Option<&BinaryHash>,
+) -> Result<ChildHandle, PrivError> {
     #[cfg(feature = "test-support")]
     {
         let gate = inner.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -207,6 +215,7 @@ async fn give_and_spawn(inner: &Inner, name: &str, generation: u64, slot: Option
         set: shard_set(inner, cap),
         sentry_dsn: inner.sentry_dsn.clone(),
         limits: inner.limits,
+        binary: file.cloned(),
     };
     #[cfg(feature = "test-support")]
     inner.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(form.clone());
@@ -267,7 +276,12 @@ fn drop_reservation(inner: &Inner, name: &str, slot: Option<Slot>) {
 /// The start of a shard: the reservation, the directories, the gives and the spawn, the pid file, and the ready line.
 /// A slot that the helper calls `busy` rests ([`BUSY_REST`]) and the start takes the next free slot: each slot is tried
 /// at most once, so a range of busy slots ends in [`SuperviseError::NoSlot`], with no loop that does not end.
-pub(super) async fn start(inner: &std::sync::Arc<Inner>, key: &ShardKey, cap: usize) -> Result<ShardHandle, SuperviseError> {
+pub(super) async fn start(
+    inner: &std::sync::Arc<Inner>,
+    key: &ShardKey,
+    cap: usize,
+    file: Option<BinaryHash>,
+) -> Result<ShardHandle, SuperviseError> {
     let Reserved { name, generation, mut slot, ended } = reserve(inner, key)?;
     let paths = Paths::of(&inner.root, &name, generation);
     let dirs_made = make_dirs(inner, &name, &paths).await;
@@ -277,7 +291,7 @@ pub(super) async fn start(inner: &std::sync::Arc<Inner>, key: &ShardKey, cap: us
         return Err(error);
     }
     let handle = loop {
-        let error = match give_and_spawn(inner, &name, generation, slot, cap).await {
+        let error = match give_and_spawn(inner, &name, generation, slot, cap, file.as_ref()).await {
             Ok(handle) => break handle,
             Err(error) => error,
         };
