@@ -440,6 +440,29 @@ async fn a_package_directory_that_is_added_restarts_and_reloads() {
     assert_eq!(frame["build"], build, "{frame}");
 }
 
+/// A package that gets its first migration: the new schema is `pending` once. The empty `migrations/` directory that
+/// comes before the file runs no backend procedure, so the next backend event is the restart of the file.
+#[tokio::test]
+async fn a_first_migration_gives_one_pending() {
+    let mut h = start().await;
+    common::manifest::write_manifest(&h.app, "tags", &[]);
+    let schema = h.write(
+        "packages/tags/schema.ts",
+        "import { and, collection, defineSchema, text } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    tags: collection({\n        fields: { name: text({ required: true }) },\n        rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n    }),\n})\n",
+    );
+    types(&h).await;
+    h.send_one(schema);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Pending, "{message:?}");
+    std::fs::create_dir_all(h.path("packages/tags/migrations")).unwrap();
+    h.send_one(FileChange { path: h.path("packages/tags/migrations"), kind: ChangeKind::Create });
+    let outcome = ferrobase::migrate::generate(&generate_args(&h, "tags", "init")).await.unwrap();
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    h.send_one(FileChange { path: h.path("packages/tags/migrations/0001_init.sql"), kind: ChangeKind::Create });
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+}
+
 /// A manifest of `crm` that declares the int setting `syncDays` (no schema: the package has settings only).
 fn crm_with_setting(h: &Harness) -> FileChange {
     h.write(
