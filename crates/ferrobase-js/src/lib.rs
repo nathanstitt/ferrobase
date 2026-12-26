@@ -80,7 +80,7 @@ mod web_natives;
 pub use bundle::{Bundle, BundleModule, BundlePackage, instance_of, module_of};
 pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
-pub use cron::Cron;
+pub use cron::{Cron, CronRefusal, CronWaits};
 pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
 pub use engine::load_backstop;
 pub use error::{LoadError, RegistryRefusal};

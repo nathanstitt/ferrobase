@@ -1718,10 +1718,12 @@ async fn start(
     // a directory with data (an in-place run on the first backend) is never `Some` here.
     let seeded = settings.seed_on_start.as_ref().filter(|_| seed_snapshot::has_seed(&inputs.app));
     // Plan test-e2e, ruling 7: at each open of the test server (its start and each reset) the shifted clock goes to the
-    // start of the seed clock, so that it agrees with the rows of the snapshot; with no seed, to the real time. Nothing of
-    // this open has read the clock yet: the pool, the writer, the files and the jobs start below (F22).
+    // start of the seed clock, so that it agrees with the rows of the snapshot; with no seed, or with `seed.clock = now`,
+    // to the real time. Nothing of this open has read the clock yet: the pool, the writer, the files and the jobs start
+    // below (F22).
     if let Some(harness) = &settings.harness {
-        harness.clock.set(seeded.map_or_else(|| ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock), |on| on.start_ms));
+        let start = seeded.filter(|on| !on.real_time).map(|on| on.start_ms);
+        harness.clock.set(start.unwrap_or_else(|| ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock)));
     }
     let mut seed = None;
     if let Some(on) = seeded {

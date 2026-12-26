@@ -1094,6 +1094,7 @@ impl RuntimeThread {
             events,
             trace,
             clock,
+            date_clock,
             permits,
             turn_limit,
             memory_bytes,
@@ -1110,7 +1111,8 @@ impl RuntimeThread {
             state.answer_limits.insert(id, memory);
         }
         drop(state);
-        let begun = Begun { id, parent, target, input, deadline, run_limit, cpu, trace, clock, turn_limit, memory_bytes, ahead };
+        let begun =
+            Begun { id, parent, target, input, deadline, run_limit, cpu, trace, clock, date_clock, turn_limit, memory_bytes, ahead };
         let sent = self.message(Message::Begin(begun));
         if sent.is_err() {
             self.control.forget(id);
@@ -1600,6 +1602,8 @@ pub(crate) struct State {
     descriptor: RefCell<Option<Persistent<Function<'static>>>>,
     /// The clock of the call whose JS runs now (`CallStart::clock`), for `native.nowMs()`.
     pub(crate) clock: RefCell<Option<Arc<dyn ferrobase_data::Clock>>>,
+    /// The `CallStart::date_clock` of the same call, for `Date` when the call has no `clock`.
+    pub(crate) date_clock: RefCell<Option<Arc<dyn ferrobase_data::Clock>>>,
     /// The maker of the ids of `newId()`: they go up within the runtime.
     ids: RefCell<ferrobase_data::UlidMaker>,
     /// The `CryptoKey`s of `crypto.subtle`. The key bytes stay here; it is dropped with the runtime.
@@ -1728,6 +1732,7 @@ impl State {
             views: RefCell::default(),
             descriptor: RefCell::default(),
             clock: RefCell::default(),
+            date_clock: RefCell::default(),
             ids: RefCell::default(),
             keys: RefCell::default(),
             compressors: RefCell::default(),
@@ -2493,7 +2498,8 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
         })?,
     )?;
     // The time of `Date.now()` and of `new Date()` with no argument: the clock of the call when it drives `Date` (the
-    // shifted clock of `test-server`), else the time of the system, as `Date` gives it without this function.
+    // shifted clock of `test-server`), else the time of the system, as `Date` gives it without this function. A call
+    // with no clock (a hook of a write runtime) reads its `date_clock` the same way.
     let dates = state.clone();
     natives.set(
         "dateNow",
@@ -2501,7 +2507,8 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
             if let Some(seed) = dates.seed_of_call() {
                 return seed.source.clock().tick();
             }
-            match dates.clock.borrow().as_ref() {
+            let (clock, date_clock) = (dates.clock.borrow(), dates.date_clock.borrow());
+            match clock.as_ref().or(date_clock.as_ref()) {
                 Some(clock) if clock.drives_date() => clock.now_ms(),
                 _ => ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock),
             }

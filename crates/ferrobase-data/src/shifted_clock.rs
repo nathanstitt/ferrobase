@@ -23,7 +23,8 @@ pub struct ShiftedClock(Arc<Shift>);
 struct Shift {
     /// The milliseconds that the clock is ahead of the system time.
     offset: AtomicI64,
-    /// The offset again, sent at each advance: it wakes the waiters.
+    /// The time that the last move of the clock reached (at the start, the time of its making). A send at each move
+    /// wakes the waiters.
     moved: watch::Sender<i64>,
 }
 
@@ -37,7 +38,7 @@ impl ShiftedClock {
     /// A clock with no offset.
     #[must_use]
     pub fn new() -> ShiftedClock {
-        ShiftedClock(Arc::new(Shift { offset: AtomicI64::new(0), moved: watch::Sender::new(0) }))
+        ShiftedClock(Arc::new(Shift { offset: AtomicI64::new(0), moved: watch::Sender::new(SystemClock.now_ms()) }))
     }
 
     /// Moves the clock forward by `by_ms` (a negative number moves nothing) and returns the time now, in milliseconds
@@ -52,9 +53,30 @@ impl ShiftedClock {
             system.checked_add(next)?;
             Some(next)
         });
-        let before = moved.ok()?;
-        self.0.moved.send_replace(before.saturating_add(by));
+        moved.ok()?;
+        // An advance of 0 is a read of the time, not a move.
+        if by > 0 {
+            // The time is read under the lock of the channel, so two advances at once never send an older time last.
+            self.0.moved.send_modify(|reached| *reached = self.0.now_ms());
+        }
         Some(self.0.now_ms())
+    }
+
+    /// The time that the last move of the clock reached: [`ShiftedClock::advance`] by more than 0, or
+    /// [`ShiftedClock::set`]. The time that passed since then is not in it.
+    #[must_use]
+    pub fn advanced_to(&self) -> i64 {
+        *self.0.moved.borrow()
+    }
+
+    /// As [`Clock::sleep_until`], but only a move of the clock ends the wait: the time that passes does not.
+    pub fn sleep_until_advance(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let shift = self.0.clone();
+        let mut moves = shift.moved.subscribe();
+        Box::pin(async move {
+            // The sender lives in `shift`, which this future holds: the wait cannot fail.
+            while *moves.borrow_and_update() < at_ms && moves.changed().await.is_ok() {}
+        })
     }
 
     /// Sets the clock to `now_ms` (milliseconds since the Unix epoch), also to a time before now: the one move back.
@@ -63,7 +85,8 @@ impl ShiftedClock {
     pub fn set(&self, now_ms: i64) -> i64 {
         let offset = now_ms.saturating_sub(SystemClock.now_ms());
         self.0.offset.store(offset, Ordering::SeqCst);
-        self.0.moved.send_replace(offset);
+        // The move reaches the time that it was given, not the time of this line.
+        self.0.moved.send_replace(now_ms);
         self.0.now_ms()
     }
 }

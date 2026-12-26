@@ -46,6 +46,8 @@ pub struct SeedOnStart {
     pub cache: PathBuf,
     /// The start of the seed clock in ms (`seed.clock`, ruling 18).
     pub start_ms: i64,
+    /// True for `seed.clock = now`: the clock of `test-server` is then the system time at each open, not `start_ms`.
+    pub real_time: bool,
     /// The minutes that the seed's local midnight comes before UTC midnight (`seed.utcOffsetMinutes`).
     pub utc_offset_minutes: i16,
     /// The call limit and the turn limit of a seed (ruling 46).
@@ -128,9 +130,17 @@ pub(crate) fn on_start_of(
 ) -> anyhow::Result<SeedOnStart> {
     let env = crate::seed_settings::seed_env_of(flag, layers, registry, default)?;
     let limit = crate::seed_settings::seed_limit_of(None, layers, registry)?;
-    let start_ms = crate::seed_settings::seed_start_of(layers, registry)?.start_ms(now_ms());
+    let start = crate::seed_settings::seed_start_of(layers, registry)?;
     let utc_offset_minutes = crate::seed_settings::seed_utc_offset_of(layers, registry)?;
-    Ok(SeedOnStart { env, cache: app.join(".ferrobase").join("cache"), start_ms, utc_offset_minutes, limit, binary: BinaryId::default() })
+    Ok(SeedOnStart {
+        env,
+        cache: app.join(".ferrobase").join("cache"),
+        start_ms: start.start_ms(now_ms()),
+        real_time: start == ferrobase_data::seed::SeedStart::Now,
+        utc_offset_minutes,
+        limit,
+        binary: BinaryId::default(),
+    })
 }
 
 /// The system time in ms.
@@ -1004,6 +1014,7 @@ mod tests {
             env: SeedEnv::parse("test").unwrap(),
             cache: PathBuf::from("/nowhere"),
             start_ms: 1_773_576_000_000,
+            real_time: false,
             utc_offset_minutes: -300,
             limit: Duration::from_secs(1),
             binary: BinaryId::default(),

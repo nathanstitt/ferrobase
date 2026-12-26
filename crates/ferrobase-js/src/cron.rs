@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ferrobase_data::{Clock, CronRow, Database, DbError, Origin, PackageName, UlidMaker};
-use tokio::sync::watch;
+use ferrobase_data::{Clock, CronRow, Database, DbError, Origin, PackageName, ShiftedClock, UlidMaker};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{CronSpec, Pool};
 
@@ -21,6 +21,37 @@ const NEVER: i64 = i64::MAX;
 
 /// The wait of the scheduler after a failed write.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// What ends the wait of the scheduler for the next schedule.
+#[derive(Debug, Clone)]
+pub enum CronWaits {
+    /// The clock of the database reaches the time of the schedule.
+    Real,
+    /// A move of this clock reaches it (`test.cron = held` of `test-server`): the time that passes fires nothing. It is
+    /// the clock of the database of the scheduler.
+    Held(ShiftedClock),
+}
+
+/// Why [`Cron::run_now`] fired nothing.
+#[derive(Debug)]
+pub enum CronRefusal {
+    /// No schedule of this package has this name.
+    UnknownSchedule,
+    /// The scheduler stopped.
+    Stopped,
+    /// The job of the run could not be enqueued.
+    Failed(DbError),
+}
+
+/// The most calls of [`Cron::run_now`] that wait for the task; a later call waits for a place.
+const RUNS_QUEUED: usize = 8;
+
+/// One call of [`Cron::run_now`] for the task.
+struct RunNow {
+    package: String,
+    name: String,
+    reply: oneshot::Sender<Result<(), CronRefusal>>,
+}
 
 /// The scheduler: one task that waits on the clock for the earliest `next_at`, fires each due schedule, and syncs the
 /// table at a swap. Its drop stops the task.
@@ -39,6 +70,9 @@ struct Inner {
     synced_pool: Mutex<Option<crate::PoolKey>>,
     database: Arc<Database>,
     clock: Arc<dyn Clock>,
+    waits: CronWaits,
+    /// The sender of the calls of [`Cron::run_now`]: only the task fires a schedule.
+    runs: mpsc::Sender<RunNow>,
     /// Goes up at each pass of the task, so that `idle` checks again.
     state: watch::Sender<u64>,
     /// The package, the name and the `next_at` of each schedule, as the table holds them.
@@ -66,7 +100,22 @@ impl Cron {
     ///
     /// The sync failed (`storage`, `server_busy`); `server_error` when no tokio runtime runs.
     pub fn start(pool: Arc<Pool>, database: Arc<Database>) -> Result<Arc<Cron>, DbError> {
-        Cron::start_with_source(Arc::new(move || pool.clone()), database)
+        Cron::start_with_source(Arc::new(move || pool.clone()), database, CronWaits::Real)
+    }
+
+    /// Fires the schedule `name` of `package` one time, as a run at the clock's time. Its next run stays.
+    ///
+    /// # Errors
+    ///
+    /// [`CronRefusal`].
+    pub fn run_now(&self, package: &str, name: &str) -> impl Future<Output = Result<(), CronRefusal>> + Send + 'static {
+        let runs = self.inner.runs.clone();
+        let (reply, answer) = oneshot::channel();
+        let run = RunNow { package: package.to_string(), name: name.to_string(), reply };
+        async move {
+            runs.send(run).await.map_err(|_| CronRefusal::Stopped)?;
+            answer.await.unwrap_or(Err(CronRefusal::Stopped))
+        }
     }
 
     /// As [`Cron::start`], with the pool `source()`, read at each sync and fire (ruling 16 of plan 4c). The caller calls
@@ -75,7 +124,7 @@ impl Cron {
     /// # Errors
     ///
     /// As [`Cron::start`].
-    pub fn start_with_source(source: crate::JobsPoolSource, database: Arc<Database>) -> Result<Arc<Cron>, DbError> {
+    pub fn start_with_source(source: crate::JobsPoolSource, database: Arc<Database>, waits: CronWaits) -> Result<Arc<Cron>, DbError> {
         let handle = tokio::runtime::Handle::try_current().map_err(|error| DbError {
             code: "server_error",
             message: format!("the scheduler needs a tokio runtime: {error}"),
@@ -83,8 +132,11 @@ impl Cron {
             reason: None,
         })?;
         let swaps = source().swapped();
+        let (runs, asked) = mpsc::channel(RUNS_QUEUED);
         let inner = Arc::new(Inner {
             clock: database.clock(),
+            waits,
+            runs,
             source,
             replaced: watch::Sender::new(0),
             synced_pool: Mutex::new(None),
@@ -101,8 +153,8 @@ impl Cron {
         inner.sync()?;
         // The path form: `tracing::Instrument` is implemented for every type, so with it in scope (an import added later)
         // `inner.trace.instrument(..)` would be its by-value method, not the method of `TraceContext`.
-        let task =
-            ferrobase_log::spawn_on(&handle, crate::TraceContext::instrument(&inner.trace, run_loop(inner.clone(), swaps))).abort_handle();
+        let task = ferrobase_log::spawn_on(&handle, crate::TraceContext::instrument(&inner.trace, run_loop(inner.clone(), swaps, asked)))
+            .abort_handle();
         Ok(Arc::new(Cron { inner, task }))
     }
 
@@ -196,8 +248,41 @@ impl Inner {
         (self.source)()
     }
 
+    /// The time by which a schedule is due: the time of the clock, or, when the scheduler is held, the time that the
+    /// last move of the clock reached. The plan, the fire and `idle` read the same one.
+    fn now(&self) -> i64 {
+        match &self.waits {
+            CronWaits::Real => self.clock.now_ms(),
+            CronWaits::Held(clock) => clock.advanced_to(),
+        }
+    }
+
+    /// Resolves when a schedule of `at` is due.
+    async fn sleep_until(&self, at: i64) {
+        match &self.waits {
+            CronWaits::Real => self.clock.sleep_until(at).await,
+            CronWaits::Held(clock) => clock.sleep_until_advance(at).await,
+        }
+    }
+
+    /// The fire of [`Cron::run_now`].
+    async fn run(self: &Arc<Self>, package: String, name: String) -> Result<(), CronRefusal> {
+        let registrations = self.pool().registrations();
+        if PackageName::parse(&package).ok().and_then(|owner| registrations.cron_of(&owner, &name)).is_none() {
+            return Err(CronRefusal::UnknownSchedule);
+        }
+        let at = self.clock.now_ms();
+        let origin = self.origin(at);
+        let database = self.database.clone();
+        match blocking(move || database.cron_run(&package, &name, at, &origin)).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(CronRefusal::UnknownSchedule),
+            Err(error) => Err(CronRefusal::Failed(error)),
+        }
+    }
+
     fn quiet(&self) -> bool {
-        let now = self.clock.now_ms();
+        let now = self.now();
         let pool = self.pool();
         self.firing.load(Ordering::SeqCst) == 0
             && self.synced.load(Ordering::SeqCst) == pool.generation().0
@@ -219,7 +304,7 @@ impl Inner {
         let (registrations, access) = pool.schedules_snapshot();
         let key = pool.key();
         drop(pool);
-        let now = self.clock.now_ms();
+        let now = self.now();
         let mut rows = Vec::new();
         for package in access.installed() {
             let schedules = registrations
@@ -265,7 +350,7 @@ impl Inner {
 
     /// Fires each schedule that is due. Gives true when a write failed.
     async fn fire_due(self: &Arc<Self>) -> bool {
-        let now = self.clock.now_ms();
+        let now = self.now();
         let registrations = self.pool().registrations();
         let due: Vec<(String, String, i64)> =
             self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(_, _, at)| *at <= now).cloned().collect();
@@ -375,8 +460,10 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 }
 
 /// The loop of the task.
-async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
+async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>, mut runs: mpsc::Receiver<RunNow>) {
     let mut failed = false;
+    // The call of `run_now` that ended the last wait.
+    let mut asked: Option<RunNow> = None;
     // True from a swap until a sync of the table succeeds. A swap that happens while a pass runs is seen by the check at
     // the top (`has_changed`); one that ends a wait is seen by the arm of `changed`.
     let mut needs_sync = false;
@@ -415,19 +502,23 @@ async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
             }
         }
         failed |= inner.fire_due().await;
+        if let Some(RunNow { package, name, reply }) = asked.take() {
+            // A caller that went away gets no answer; the run is enqueued anyway.
+            let _ = reply.send(inner.run(package, name).await);
+        }
         let retry = failed || needs_sync;
         failed = false;
         // The target of the wait is read before the pass is announced: a test that sees a failure and then moves the clock
         // moves it past this target, never before it is read.
         let at = if retry {
-            Some(inner.clock.now_ms().saturating_add(i64::try_from(RETRY_AFTER.as_millis()).unwrap_or(i64::MAX)))
+            Some(inner.now().saturating_add(i64::try_from(RETRY_AFTER.as_millis()).unwrap_or(i64::MAX)))
         } else {
             inner.earliest()
         };
         inner.bump();
         let wait = async {
             match at {
-                Some(at) => inner.clock.sleep_until(at).await,
+                Some(at) => inner.sleep_until(at).await,
                 None => std::future::pending().await,
             }
         };
@@ -448,6 +539,8 @@ async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
                 swaps = inner.pool().swapped();
                 needs_sync = true;
             }
+            // `inner` holds a sender, so the channel does not close.
+            Some(run) = runs.recv() => asked = Some(run),
             () = wait => {}
         }
     }

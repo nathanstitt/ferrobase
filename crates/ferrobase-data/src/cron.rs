@@ -48,6 +48,7 @@ pub(crate) enum CronOp {
     Sync { package: String, schedules: Vec<(CronRow, i64)> },
     // Boxed: the origin is much larger than a sync.
     Fire { package: String, name: String, due: i64, next: i64, origin: Box<Origin> },
+    Run { package: String, name: String, at: i64, origin: Box<Origin> },
 }
 
 /// The answer of a [`CronOp`].
@@ -68,6 +69,10 @@ pub(crate) fn apply_on(
         CronOp::Sync { package, schedules } => sync_on(conn, package, schedules, now_ms).map(CronAnswer::Rows),
         CronOp::Fire { package, name, due, next, origin } => {
             fire_on(conn, package, name, *due, *next, origin, Stamp { now_ms, seed, next_job }).map(CronAnswer::Fired)
+        }
+        CronOp::Run { package, name, at, origin } => {
+            let found = enqueue_run(conn, package, name, *at, origin, Stamp { now_ms, seed, next_job })?.is_some();
+            Ok(CronAnswer::Fired(found))
         }
     }
 }
@@ -145,7 +150,7 @@ pub(crate) fn fire_on(
     origin: &Origin,
     stamp: Stamp<'_>,
 ) -> Result<bool, DbError> {
-    let Stamp { now_ms, seed, next_job } = stamp;
+    let now_ms = stamp.now_ms;
     let moved = conn
         .execute(
             "UPDATE _cron SET next_at = ?1, updated_at = ?2 WHERE package = ?3 AND name = ?4 AND next_at = ?5",
@@ -155,24 +160,31 @@ pub(crate) fn fire_on(
     if moved == 0 {
         return Ok(false);
     }
-    let (job, payload): (String, String) = conn
+    enqueue_run(conn, package, name, due, origin, stamp)?.ok_or_else(|| DbError {
+        code: "storage",
+        message: "the schedule row is gone after its update".into(),
+        field: None,
+        reason: None,
+    })
+}
+
+/// Enqueues the job of the schedule `name` with the key `cron:<name>:<at>`. `None` when the table has no such row;
+/// `Some(false)` when a waiting job already has the key.
+fn enqueue_run(conn: &Connection, package: &str, name: &str, at: i64, origin: &Origin, stamp: Stamp<'_>) -> Result<Option<bool>, DbError> {
+    let Stamp { now_ms, seed, next_job } = stamp;
+    let row: Option<(String, String)> = conn
         .query_row("SELECT job, payload FROM _cron WHERE package = ?1 AND name = ?2", params![package, name], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .optional()
-        .map_err(|error| storage(&error))?
-        .ok_or_else(|| DbError {
-            code: "storage",
-            message: "the schedule row is gone after its update".into(),
-            field: None,
-            reason: None,
-        })?;
-    let new = NewJob { package: package.to_string(), name: job, payload, key: Some(format!("cron:{name}:{due}")), delay_ms: 0 };
+        .map_err(|error| storage(&error))?;
+    let Some((job, payload)) = row else { return Ok(None) };
+    let new = NewJob { package: package.to_string(), name: job, payload, key: Some(format!("cron:{name}:{at}")), delay_ms: 0 };
     let enqueued = crate::jobs::enqueue_on(conn, &new, origin, now_ms, &crate::jobs::new_job_id(now_ms, seed, next_job))?;
     if !enqueued.added {
-        // The row moved, so this due time passes with no job of its own: a waiting job already has the key (app code can
-        // enqueue `cron:<name>:<due>` itself).
-        tracing::warn!(package, schedule = name, due, "cron_run_skipped: a waiting job already has the key of this run");
+        // This run has no job of its own: a waiting job already has the key (app code can enqueue `cron:<name>:<at>`
+        // itself).
+        tracing::warn!(package, schedule = name, due = at, "cron_run_skipped: a waiting job already has the key of this run");
     }
-    Ok(enqueued.added)
+    Ok(Some(enqueued.added))
 }

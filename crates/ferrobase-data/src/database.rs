@@ -8135,6 +8135,21 @@ impl Database {
         }
     }
 
+    /// Enqueues one run of the schedule `name` outside its plan, with the key `cron:<name>:<at>`; its `next_at` stays.
+    /// Gives false when the table has no such schedule.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::cron_fire`].
+    pub fn cron_run(&self, package: &str, name: &str, at: i64, origin: &Origin) -> Result<bool, DbError> {
+        let (package, name, origin) = (package.to_string(), name.to_string(), Box::new(origin.clone()));
+        let op = crate::cron::CronOp::Run { package, name, at, origin };
+        match self.cron_command(op)? {
+            crate::cron::CronAnswer::Fired(found) => Ok(found),
+            other => Err(DbError::from(&write_storage(format!("a schedule run got the answer {other:?}")))),
+        }
+    }
+
     /// One operation on the private tables of files (`_files`, `_file_refs`, `_file_trash`, `_file_thumbs`, `_file_store`). A write op is its own small
     /// write transaction with no sequence number and no `Commit`; a read op runs on a reader.
     ///

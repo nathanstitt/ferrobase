@@ -25,7 +25,7 @@ use axum::{
 };
 use ferrobase_auth::{Actor, Auth, AuthError, mail::Mail, ops, ops::UserCreate, random, service::SessionAnswer, throttle::Throttles};
 use ferrobase_data::{Authority, CollectionName, Database, Op, Origin, Row, RowId, ShiftedClock};
-use ferrobase_js::{Cron, Jobs};
+use ferrobase_js::{Cron, CronRefusal, CronWaits, Jobs};
 use ferrobase_sync::server::Hub;
 use futures_util::FutureExt;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -183,6 +183,9 @@ pub trait Control: Send + Sync {
     /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch; `None` (and the clock does not
     /// move) when the time would overflow.
     fn advance(&self, by_ms: i64) -> Option<i64>;
+    /// Fires the schedule `name` of `package` one time, at the time of the clock; its next run stays. Refused with 404
+    /// `unknown_schedule`. The scheduler has enqueued the job when this resolves.
+    fn cron_run(&self, package: String, name: String) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>>;
     /// The time of the clock of the instance (the clock of auth), in milliseconds since the Unix epoch: the clock of the
     /// claim codes.
     fn now_ms(&self) -> i64;
@@ -309,9 +312,16 @@ pub struct Harness {
     /// Whether auth counts the limits of spec 14.2 (plan test-e2e, Task 5c): held unless `--set test.throttles=on`; a reset
     /// with `"throttles"` sets it for its new instance.
     pub(crate) throttles: Throttles,
+    /// `--set test.cron=held`: only a move of the clock fires a schedule. A reset keeps it.
+    pub(crate) cron_held: bool,
 }
 
 impl Harness {
+    /// What ends the waits of the scheduler of each instance of the test server.
+    pub(crate) fn cron_waits(&self) -> CronWaits {
+        if self.cron_held { CronWaits::Held(self.clock.as_ref().clone()) } else { CronWaits::Real }
+    }
+
     /// The parts of auth of each instance of the test server (plan test-e2e, Task 5b): auth reads the shifted clock, so
     /// `/_test/clock` moves the end of a session, of an access token and of a link, and a reset sets it for auth too.
     fn auth(&self) -> crate::AuthServe {
@@ -384,8 +394,31 @@ fn throttles_of(set: Vec<(String, String)>) -> anyhow::Result<(Throttles, Vec<(S
     Ok((throttles, rest))
 }
 
+/// The key of the hold of the schedules (G146): `--set test.cron=held` fires a schedule only at a move of the clock,
+/// `real` (the default) by the time of the clock. A key of test-server only, as [`THROTTLES_KEY`].
+pub const CRON_KEY: &str = "test.cron";
+
+/// True when the value of [`CRON_KEY`] in `set` is `held` (the last one wins), and the other pairs.
+fn cron_of(set: Vec<(String, String)>) -> anyhow::Result<(bool, Vec<(String, String)>)> {
+    let mut held = false;
+    let mut rest = Vec::with_capacity(set.len());
+    for (key, value) in set {
+        if key != CRON_KEY {
+            rest.push((key, value));
+            continue;
+        }
+        held = match value.as_str() {
+            "held" => true,
+            "real" => false,
+            _ => anyhow::bail!("invalid_config: --set {CRON_KEY} takes held or real, not {value:?}"),
+        };
+    }
+    Ok((held, rest))
+}
+
 /// The `--set` pairs as the layers take them: a key that test-server owns is refused, and a leading [`ORIGIN`] in the value
-/// of a link template becomes `origin`. [`THROTTLES_KEY`] is taken out before ([`throttles_of`]).
+/// of a link template becomes `origin`. [`THROTTLES_KEY`] and [`CRON_KEY`] are taken out before ([`throttles_of`],
+/// [`cron_of`]).
 fn set_flags(set: Vec<(String, String)>, origin: &str) -> anyhow::Result<Vec<(String, String)>> {
     set.into_iter()
         .map(|(key, value)| {
@@ -467,6 +500,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     flags.extend(args.trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
     crate::serve_settings::refuse_doubled(&crate::serve_settings::ServeGiven::default(), &args.server_code, &args.set)?;
     let (throttles, set) = throttles_of(args.set)?;
+    let (cron_held, set) = cron_of(set)?;
     let set = set_flags(set, &origin)?;
     let auth = crate::AuthStart { flags, set, no_config: true, ..crate::AuthStart::default() };
     // The environment of the seed (ruling 20): `--env`, else `seed.env`, else `test`. The start seeds only an app that a
@@ -484,7 +518,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     only_ipv4_loopback(&crate::listener_settings::resolve(&layers, &registry)?)?;
     let settings = Settings {
         // The clock of the writer and of the JS listeners (their idle and frame limits; plan 3c-2, ruling 17, fact B4).
-        harness: Some(Harness { clock: Arc::new(ShiftedClock::new()), control, throttles }),
+        harness: Some(Harness { clock: Arc::new(ShiftedClock::new()), control, throttles, cron_held }),
         js_listener_defaults: true,
         server_code,
         auth,
@@ -1274,6 +1308,23 @@ impl Control for Running {
         self.clock.advance(by_ms)
     }
 
+    fn cron_run(&self, package: String, name: String) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>> {
+        let cron = self.cron.clone();
+        Box::pin(async move {
+            // The scheduler is held until it has answered.
+            let cron = cron.as_ref().and_then(Weak::upgrade).ok_or_else(stopped)?;
+            cron.run_now(&package, &name).await.map_err(|refusal| match refusal {
+                CronRefusal::UnknownSchedule => UserRefusal {
+                    status: StatusCode::NOT_FOUND,
+                    code: "unknown_schedule".to_string(),
+                    message: format!("the package {package} has no schedule {name}"),
+                },
+                CronRefusal::Stopped => stopped(),
+                CronRefusal::Failed(error) => record_refusal(error.code, error.message),
+            })
+        })
+    }
+
     fn now_ms(&self) -> i64 {
         ferrobase_data::Clock::now_ms(self.clock.as_ref())
     }
@@ -1642,7 +1693,8 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// (n of 0 to 30 days) answers `{"now", "rounds"}` (409 `drain_limit` past 1,000 moves of the clock), `/_test/jobs-list`
 /// `{}` answers `{"jobs": [...], "more"}`. `jobs-idle` and `jobs-drain` answer 500 `job_end_failed` when the end of a job
 /// run since the start was not stored.
-/// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
+/// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/cron-run` `{"package": p, "name": n}`
+/// fires that schedule one time and answers `{}` (404 `unknown_schedule`), `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
 /// for the user that has the email (404 `not_found` for none; with `"cookie": true` the refresh cookie too). Plan test-e2e,
 /// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...], "dropped": [...]}`, `/_test/push` `{}` answers
@@ -1674,13 +1726,14 @@ pub fn control_paths() -> Vec<&'static str> {
 }
 
 /// The one list of the control routes, which [`control_router`] and [`control_paths`] both read.
-fn control_routes() -> [(&'static str, axum::routing::MethodRouter<Arc<dyn Control>>); 11] {
+fn control_routes() -> [(&'static str, axum::routing::MethodRouter<Arc<dyn Control>>); 12] {
     [
         ("/_test/settled", post(settled)),
         ("/_test/jobs-idle", post(jobs_idle)),
         ("/_test/jobs-drain", post(jobs_drain)),
         ("/_test/jobs-list", post(jobs_list)),
         ("/_test/clock", post(clock)),
+        ("/_test/cron-run", post(cron_run)),
         ("/_test/user", post(user)),
         ("/_test/session", post(session)),
         ("/_test/mail", post(mail)),
@@ -1818,6 +1871,21 @@ async fn clock(State(control): State<Arc<dyn Control>>, JsonOf(body): JsonOf<Clo
             let error = json!({"error": {"code": "bad_request", "message": "advanceMs would overflow the clock: it did not move"}});
             (StatusCode::BAD_REQUEST, Json(error)).into_response()
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CronRunBody {
+    package: String,
+    name: String,
+}
+
+/// `{"package": "notes", "name": "nightly"}`: one run of that schedule now ([`Control::cron_run`]).
+async fn cron_run(State(control): State<Arc<dyn Control>>, Body(body): Body<CronRunBody>) -> Response {
+    match control.cron_run(body.package, body.name).await {
+        Ok(()) => Json(json!({})).into_response(),
+        Err(refusal) => refused(refusal),
     }
 }
 
@@ -2165,6 +2233,20 @@ mod tests {
         }
     }
 
+    /// G146: `test.cron` is taken out of the `--set` pairs: absent or `real` runs the schedules by the time of the clock,
+    /// `held` holds them, the last pair wins, and another value is `invalid_config`.
+    #[test]
+    fn an_unknown_test_cron_value_refuses_the_start() {
+        let (held, rest) = super::cron_of(vec![pair("seed.clock", "fixed")]).unwrap();
+        assert_eq!((held, rest), (false, vec![pair("seed.clock", "fixed")]));
+        let (held, rest) = super::cron_of(vec![pair("test.cron", "held"), pair("seed.clock", "fixed")]).unwrap();
+        assert_eq!((held, rest), (true, vec![pair("seed.clock", "fixed")]));
+        let (held, _) = super::cron_of(vec![pair("test.cron", "held"), pair("test.cron", "real")]).unwrap();
+        assert!(!held);
+        let refused = super::cron_of(vec![pair("test.cron", "off")]).unwrap_err().to_string();
+        assert!(refused.starts_with("invalid_config:") && refused.contains("test.cron"), "{refused}");
+    }
+
     /// Task 5c of plan test-e2e: `test.throttles` is taken out of the `--set` pairs: absent or `off` holds the throttles,
     /// `on` counts them, the last pair wins, and another value is `invalid_config`. The other pairs stay in their order.
     #[test]
@@ -2191,6 +2273,7 @@ mod tests {
                 clock: std::sync::Arc::new(ferrobase_data::ShiftedClock::new()),
                 control: super::ControlToken::generate().unwrap(),
                 throttles: ferrobase_auth::throttle::Throttles::Held,
+                cron_held: false,
             }),
             ..crate::Settings::default()
         };

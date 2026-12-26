@@ -45,51 +45,69 @@ fn run_ok(args: &[&str]) {
 
 fn harness() -> &'static Harness {
     static HARNESS: OnceLock<Harness> = OnceLock::new();
-    HARNESS.get_or_init(|| {
-        let root = ferrobase_testlog::private_tempdir();
-        let app = root.path().join("app");
-        for entry in std::fs::read_dir(EXAMPLE).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            if name == "node_modules" || name == "dist" || name == "vite.config.ts" {
-                continue;
-            }
-            if entry.path().is_dir() {
-                copy_dir(&entry.path(), &app.join(&name));
-            } else {
-                std::fs::create_dir_all(&app).unwrap();
-                std::fs::copy(entry.path(), app.join(&name)).unwrap();
-            }
+    HARNESS.get_or_init(|| harness_with(""))
+}
+
+/// The server code of the cron tests: a schedule of each minute, whose job counts its runs in `mark:tick`.
+const CRON_CODE: &str = "\
+import { cron } from 'ferrobase:server'
+jobs.define('tick', async () => {
+    await kv.set('mark:tick', String(Number((await kv.get('mark:tick')) ?? 0) + 1))
+})
+cron.schedule('every-minute', '* * * * *', 'tick')
+";
+
+/// The app of `harness` with `CRON_CODE`: its own app, so that no other test has a job of each minute.
+fn cron_harness() -> &'static Harness {
+    static HARNESS: OnceLock<Harness> = OnceLock::new();
+    HARNESS.get_or_init(|| harness_with(CRON_CODE))
+}
+
+/// The app of `harness` with `more_code` at the end of the server code of `notes`, and its web build.
+fn harness_with(more_code: &str) -> Harness {
+    let root = ferrobase_testlog::private_tempdir();
+    let app = root.path().join("app");
+    for entry in std::fs::read_dir(EXAMPLE).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "node_modules" || name == "dist" || name == "vite.config.ts" {
+            continue;
         }
-        std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
-        common::manifest::write_manifest(&app, "kinds", &[]);
-        // The example's seeds (of `notes`, `drive`, `calendar` and `contacts`) are left out, as
-        // `client/tests/global-setup.ts` does: with one, each start makes or restores a seed snapshot.
-        std::fs::remove_file(app.join("packages/notes/seed.ts")).unwrap();
-        std::fs::remove_file(app.join("packages/drive/seed.ts")).unwrap();
-        std::fs::remove_file(app.join("packages/calendar/seed.ts")).unwrap();
-        std::fs::remove_file(app.join("packages/contacts/seed.ts")).unwrap();
-        std::fs::copy(client_fixtures().join("kinds/schema.ts"), app.join("packages/kinds/schema.ts")).unwrap();
-        std::fs::copy(client_fixtures().join("harness/packages/notes/server/index.ts"), app.join("packages/notes/server/index.ts"))
-            .unwrap();
-        // The harness code hooks `kinds/words`, so `notes` needs `kinds` as a peer: a hook reaches only the collections of
-        // its peers.
-        // The manifest below has no client part, so the example's help goes too: it uses the token `notes-host` and the
-        // setting `hideTips`, which only the client part of the example's manifest declares.
-        std::fs::remove_dir_all(app.join("packages/notes/help")).unwrap();
-        std::fs::write(
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &app.join(&name));
+        } else {
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::copy(entry.path(), app.join(&name)).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
+    common::manifest::write_manifest(&app, "kinds", &[]);
+    // The example's seeds (of `notes`, `drive`, `calendar` and `contacts`) are left out, as
+    // `client/tests/global-setup.ts` does: with one, each start makes or restores a seed snapshot.
+    std::fs::remove_file(app.join("packages/notes/seed.ts")).unwrap();
+    std::fs::remove_file(app.join("packages/drive/seed.ts")).unwrap();
+    std::fs::remove_file(app.join("packages/calendar/seed.ts")).unwrap();
+    std::fs::remove_file(app.join("packages/contacts/seed.ts")).unwrap();
+    std::fs::copy(client_fixtures().join("kinds/schema.ts"), app.join("packages/kinds/schema.ts")).unwrap();
+    let code = std::fs::read_to_string(client_fixtures().join("harness/packages/notes/server/index.ts")).unwrap();
+    std::fs::write(app.join("packages/notes/server/index.ts"), format!("{code}\n{more_code}")).unwrap();
+    // The harness code hooks `kinds/words`, so `notes` needs `kinds` as a peer: a hook reaches only the collections of
+    // its peers.
+    // The manifest below has no client part, so the example's help goes too: it uses the token `notes-host` and the
+    // setting `hideTips`, which only the client part of the example's manifest declares.
+    std::fs::remove_dir_all(app.join("packages/notes/help")).unwrap();
+    std::fs::write(
             app.join("packages/notes/manifest.ts"),
             "export default { name: 'notes', version: '1.0.0', description: 'Notes of the harness', peerVersions: { ferrobase: '*', kinds: '*' }, server: 'server/index.ts' }\n",
         )
         .unwrap();
-        common::remove_drive_slot_entry(&app);
-        let app_arg = app.to_str().unwrap();
-        run_ok(&["migrate", "generate", "--app", app_arg, "--package", "kinds", "--name", "init"]);
-        run_ok(&["types", "--app", app_arg]);
-        let web = root.path().join("web");
-        run_ok(&["build", "--app", app_arg, "--out", web.to_str().unwrap()]);
-        Harness { _root: root, app, web }
-    })
+    common::remove_drive_slot_entry(&app);
+    let app_arg = app.to_str().unwrap();
+    run_ok(&["migrate", "generate", "--app", app_arg, "--package", "kinds", "--name", "init"]);
+    run_ok(&["types", "--app", app_arg]);
+    let web = root.path().join("web");
+    run_ok(&["build", "--app", app_arg, "--out", web.to_str().unwrap()]);
+    Harness { _root: root, app, web }
 }
 
 fn json_of(response: ureq::Response) -> Value {
@@ -872,6 +890,10 @@ impl Control for Stub {
         (by_ms != i64::MAX).then(|| 1_000 + by_ms)
     }
 
+    fn cron_run(&self, _package: String, _name: String) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn now_ms(&self) -> i64 {
         self.now.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -947,7 +969,8 @@ fn a_refused_end_fails_jobs_idle_of_a_test_server() {
 
 /// Each route of `control_router` with a body that it takes. `RESET_PATH` is on the outer router of test-server.
 /// `CLAIM_PATH` is not here: it has its own guard (no control token), which the guard test checks after these.
-const CONTROL_ROUTES: [(&str, &str); 13] = [
+const CONTROL_ROUTES: [(&str, &str); 14] = [
+    ("/_test/cron-run", "{\"package\":\"notes\",\"name\":\"nightly\"}"),
     ("/_test/settled", "{}"),
     ("/_test/jobs-idle", "{}"),
     ("/_test/jobs-drain", "{\"withinMs\":5}"),
@@ -2616,4 +2639,184 @@ fn the_auth_rows_of_an_in_place_seed_run_are_on_the_server_clock() {
         "the run set the password at {newest}, not on the server clock {before}..={after}: {times:?}\n{}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+/// The system time in ms.
+fn system_ms() -> i64 {
+    i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap()
+}
+
+/// G142 (a): a `before` hook and a guard of a client write read the clock of the test server as `Date`, as a route does,
+/// also after an advance.
+#[test]
+fn a_hook_reads_the_shifted_clock_as_date() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let day = 86_400_000;
+    let moved = server.control("/_test/clock", &json!({"advanceMs": day}))["now"].as_i64().unwrap();
+    // The user is made after the advance: its access token is one of the shifted day.
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let owner = member["id"].as_str().unwrap().to_string();
+    let token = member["token"].as_str().unwrap().to_string();
+    let rt = runtime();
+    let (mut client, _) = rt.block_on(ferrobase_sync::test_support::Client::connect_with_token(port_of(&server), &token));
+    let id = ferrobase_sync::test_support::test_id("clock card");
+    let row = json!({"id": id, "title": format!("clock:{moved}"), "owner": owner});
+    let written = rt.block_on(client.write("w1", json!([{"op": "insert", "collection": "kinds/cards", "row": row}])));
+    assert_eq!(written["ok"], true, "the guard reads the shifted time: {written}");
+    let got = server.control("/_test/record", &json!({"op": "get", "collection": "kinds/cards", "id": id}));
+    let note: i64 = got["record"]["note"].as_str().unwrap_or_else(|| panic!("no note: {got}")).parse().unwrap();
+    assert!((moved..moved + hang_guard_ms()).contains(&note), "the hook reads {note}, not the shifted time {moved}");
+    let other = ferrobase_sync::test_support::test_id("far card");
+    let row = json!({"id": other, "title": "clock:0", "owner": owner});
+    let refused = rt.block_on(client.write("w2", json!([{"op": "insert", "collection": "kinds/cards", "row": row}])));
+    assert_eq!(refused["ok"], false, "the guard runs: {refused}");
+}
+
+/// G142 (b): with `seed.clock = now` the seed starts at the real time, and the clock of the test server is the real time
+/// at the start and after each reset.
+#[test]
+fn seed_clock_now_keeps_real_time() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let before = system_ms();
+    let server = start_seeded(app.path(), tmp.path(), &["--set", "seed.clock=now"], &logs.path().join("one.log"));
+    let near = |at: i64| (before..system_ms() + hang_guard_ms()).contains(&at);
+    let start_ms = server.ready["seed"]["startMs"].as_i64().unwrap();
+    assert!(near(start_ms), "seed.startMs {start_ms} is the real time {before}");
+    let now = now_of(&server);
+    assert!(near(now), "the clock {now} is the real time {before}");
+
+    advance(&server, 86_400_000);
+    let (status, answer) = reset_of(&server);
+    assert_eq!((status, &answer["seed"]), (200, &server.ready["seed"]), "{answer}");
+    let now = now_of(&server);
+    assert!(near(now), "after the reset the clock is the real time again: {now}");
+}
+
+/// The status of `GET /api/auth/me` with `token`.
+fn me_status(server: &TestServer, token: &str) -> u16 {
+    get_with(&format!("{}/api/auth/me", server.url), Some(token)).0
+}
+
+/// A browser session of `email`: its access token and the pair of its refresh cookie.
+fn cookie_session(server: &TestServer, email: &str) -> (String, String) {
+    let response = server
+        .control_post("/_test/session")
+        .send_string(&json!({"email": email, "cookie": true}).to_string())
+        .unwrap_or_else(|error| panic!("/_test/session: {error}"));
+    let pair = refresh_pair(&response);
+    let token = json_of(response)["token"].as_str().unwrap().to_string();
+    (token, pair)
+}
+
+/// G142 (c): a reset ends each session of the instance before it, also of a user that the seed snapshot brings back:
+/// the access token and the refresh token are both refused.
+#[test]
+fn a_reset_ends_an_earlier_session() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
+    let (token, pair) = cookie_session(&server, "ann@example.test");
+    assert_eq!(me_status(&server, &token), 200);
+    let (status, answer) = reset_of(&server);
+    assert_eq!(status, 200, "{answer}");
+    let me = me_status(&server, &token);
+    let (refresh, body, _) = refresh_with(&server, &pair);
+    assert_eq!((me, refresh), (401, 401), "the access and the refresh token of the instance before the reset: {body}");
+    let (fresh, _) = cookie_session(&server, "ann@example.test");
+    assert_eq!(me_status(&server, &fresh), 200, "the twin: a session of the new instance");
+}
+
+/// G142 (c): an advance past `auth.accessTokenSeconds` (600) ends the access token, and the refresh token gives a new one.
+#[test]
+fn a_refresh_after_an_advance_past_the_access_token() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let email = format!("{}@example.test", member["id"].as_str().unwrap().to_ascii_lowercase());
+    let (token, pair) = cookie_session(&server, &email);
+    assert_eq!(me_status(&server, &token), 200);
+    advance(&server, 601_000);
+    assert_eq!(me_status(&server, &token), 401, "the access token has ended");
+    let (status, body, _) = refresh_with(&server, &pair);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(me_status(&server, body["accessToken"].as_str().unwrap()), 200);
+}
+
+const HELD_CRON: [&str; 2] = ["--set", "test.cron=held"];
+
+fn start_cron_server(tmp: &Path, more: &[&str]) -> TestServer {
+    let harness = cron_harness();
+    start_test_server_with(&harness.app, &harness.web, tmp, &[], more, Stdio::inherit())
+}
+
+/// The runs of the schedule `every-minute` so far, after the schedules and the jobs are idle.
+fn ticks(server: &TestServer) -> u64 {
+    assert_eq!(server.control("/_test/jobs-idle", &json!({})), json!({}));
+    let value = server.get("/api/notes/mark/tick");
+    value["value"].as_str().map_or(0, |count| count.parse().unwrap())
+}
+
+/// Moves the clock to just before a minute boundary (a move of the clock, which fires what was due before), then asks
+/// for the time until the real time has passed the boundary. Gives the runs before and after the boundary. No move of
+/// the clock crosses the boundary: only the real time does.
+fn pass_a_minute_by_real_time(server: &TestServer) -> (u64, u64) {
+    const MINUTE: i64 = 60_000;
+    let boundary = loop {
+        let now = server_now(server);
+        let boundary = (now / MINUTE + 2) * MINUTE;
+        let moved = server.control("/_test/clock", &json!({"advanceMs": boundary - now - 500}))["now"].as_i64().unwrap();
+        // A slow request can carry the move over the boundary: then take the next one.
+        if moved < boundary {
+            break boundary;
+        }
+    };
+    let before = ticks(server);
+    while server_now(server) <= boundary {
+        std::thread::yield_now();
+    }
+    (before, ticks(server))
+}
+
+/// G146: with `test.cron=held` no schedule fires by real time, also after a reset; an advance fires it.
+#[test]
+fn a_held_cron_waits_for_an_advance() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_cron_server(tmp.path(), &HELD_CRON);
+    for instance in ["the start", "the reset"] {
+        assert_eq!(ticks(&server), 0, "{instance}: nothing is due");
+        advance(&server, 60_000);
+        assert_eq!(ticks(&server), 1, "{instance}: the advance fires the schedule");
+        let (before, after) = pass_a_minute_by_real_time(&server);
+        assert_eq!(after, before, "{instance}: a held schedule does not fire by real time");
+        advance(&server, 60_000);
+        assert_eq!(ticks(&server), after + 1, "{instance}: the advance fires the due schedule");
+        let (status, answer) = reset_of(&server);
+        assert_eq!(status, 200, "{answer}");
+    }
+}
+
+/// The twin of [`a_held_cron_waits_for_an_advance`]: by default the schedules run by real time.
+#[test]
+fn the_default_cron_runs_by_real_time() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_cron_server(tmp.path(), &[]);
+    let (before, after) = pass_a_minute_by_real_time(&server);
+    assert_eq!(after, before + 1, "the schedule fires when the real time passes its minute");
+}
+
+/// `/_test/cron-run` fires one schedule now and answers 404 `unknown_schedule` for a name that no package has.
+#[test]
+fn cron_run_fires_one_schedule() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_cron_server(tmp.path(), &HELD_CRON);
+    for runs in 1..=2 {
+        assert_eq!(server.control("/_test/cron-run", &json!({"package": "notes", "name": "every-minute"})), json!({}));
+        assert_eq!(ticks(&server), runs);
+    }
+    for (package, name) in [("notes", "nightly"), ("kinds", "every-minute"), ("nope", "every-minute")] {
+        let body = json!({"package": package, "name": name}).to_string();
+        let (status, answer) = answer_of(server.control_post("/_test/cron-run").send_string(&body));
+        assert_eq!((status, &answer["error"]["code"]), (404, &json!("unknown_schedule")), "{package}/{name}: {answer}");
+    }
+    assert_eq!(ticks(&server), 2);
 }

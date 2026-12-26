@@ -1739,6 +1739,7 @@ impl Engine {
         let package = self.calls.get(&id).and_then(|call| unit.state.packages.borrow().get(call.begun.target.parts().1).cloned());
         *unit.state.call_package.borrow_mut() = package;
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
+        *unit.state.date_clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.date_clock.clone());
         self.control.set_running(Some((id, running_end(deadline, turn_end, timer.now()))));
         let ran = unit.run(id, action).await;
         // A call of a refused heap is judged by its refusal alone: no more JS of it runs.

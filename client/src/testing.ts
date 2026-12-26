@@ -35,9 +35,10 @@ export interface TestServer {
     /**
      * The seed of the server, when the app has a seed (else `undefined`): `day` is the UTC day `YYYY-MM-DD` of the seed
      * clock and `startMs` the time where `Date` of the seed starts (UTC noon of the day for `seed.clock` `today` or a day;
-     * midnight of `2026-01-01` for `fixed`); `utcOffsetMinutes` is `seed.utcOffsetMinutes` (0 by default); `env` is the
-     * seed environment and `key` the key of the snapshot. The clock of the server starts at `startMs`. A test anchors its
-     * expected dates on it.
+     * midnight of `2026-01-01` for `fixed`; the time of the start of the server for `now`); `utcOffsetMinutes` is
+     * `seed.utcOffsetMinutes` (0 by default); `env` is the seed environment and `key` the key of the snapshot. The clock
+     * of the server starts at `startMs`, except with `seed.clock` `now`: the clock is then the real time, also after a
+     * `reset()`. A test anchors its expected dates on `seed`.
      */
     readonly seed?: SeedStart
     /**
@@ -49,9 +50,11 @@ export interface TestServer {
     /**
      * Puts the server back at its start under the same URL: the seed snapshot (or an empty database), the clock at the seed
      * start (or the real time), a new setup token. Open sync sockets close with 1012. The result is the seed and the setup
-     * token of the new database, which `seed` and `setupToken` give from then on. `throttles: true` makes the new database
-     * count the auth throttles (spec 14.2), `false` holds them; left out, they are as `startServer` set them (held by
-     * default). A test of a limit resets with `{ throttles: true }`; the next `reset()` holds them again.
+     * token of the new database, which `seed` and `setupToken` give from then on. Each session of before the reset ends:
+     * its access token and its refresh token are refused, so a test signs in again. `throttles: true` makes the new
+     * database count the auth throttles (spec 14.2), `false` holds them; left out, they are as `startServer` set them
+     * (held by default). A test of a limit resets with `{ throttles: true }`; the next `reset()` holds them again. A
+     * `cron: 'held'` of `startServer` stays.
      */
     reset(options?: { throttles?: boolean }): Promise<ResetAnswer>
     /**
@@ -101,10 +104,19 @@ export interface TestServer {
          */
         settled(): Promise<HooksSettled>
     }
+    readonly cron: {
+        /**
+         * Fires the schedule `name` of the package `packageName` one time, at the clock's time; its next run stays. It
+         * resolves when the job is queued: `jobs.idle()` waits for its run. Rejects with `unknown_schedule` when the
+         * package has no such schedule.
+         */
+        run(packageName: string, name: string): Promise<void>
+    }
     readonly clock: {
         /**
          * Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since
-         * the Unix epoch.
+         * the Unix epoch. An access token ends after `auth.accessTokenSeconds` of this clock (600 by default): a move past
+         * it ends the token, and its refresh token gives a new one.
          */
         advance(ms: number): Promise<number>
         /**
@@ -870,7 +882,9 @@ function recordOf(answer: unknown): StoredRecord {
  * (`auth.urls.reset`, `verify`, `emailChange`, `invite`, `setup`, `oauthReturn`) a leading `{origin}` is the origin of the
  * server, whose port is not known before the start: `{ 'auth.urls.invite': '{origin}/invite#token={token}' }`. The auth
  * throttles (spec 14.2) are held by default, since one test worker is one client address; `throttles: true` counts them
- * as `serve` does (`--set test.throttles=on`), for the tests of a limit. `trustProxy` (`--trusted-proxy 127.0.0.1/32`)
+ * as `serve` does (`--set test.throttles=on`), for the tests of a limit. The schedules of `cron.schedule` run by the
+ * time of the server (`cron: 'real'`, the default); with `cron: 'held'` (`--set test.cron=held`) a schedule fires only
+ * when `clock.advance` or `jobs.drain` moves the clock to its time, or at `cron.run`. A reset keeps it. `trustProxy` (`--trusted-proxy 127.0.0.1/32`)
  * makes the loopback address a trusted proxy: the server then reads `X-Forwarded-For` of the test's own requests, so
  * that `fetchFrom` can set the client address of a request. A reset keeps it.
  * `sharedIdleRuntimes` and `afterHookConcurrency` go to the child as `FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES` and
@@ -887,6 +901,7 @@ export async function startServer(options: {
     env?: string
     settings?: Readonly<Record<string, string>>
     throttles?: boolean
+    cron?: 'held' | 'real'
     trustProxy?: boolean
     binary?: string
     sharedIdleRuntimes?: number
@@ -903,6 +918,7 @@ export async function startServer(options: {
     if (options.alwaysReuseRuntimes === true) args.push('--always-reuse-runtimes')
     for (const [key, value] of Object.entries(options.settings ?? {})) args.push('--set', `${key}=${value}`)
     if (options.throttles !== undefined) args.push('--set', `test.throttles=${options.throttles ? 'on' : 'off'}`)
+    if (options.cron !== undefined) args.push('--set', `test.cron=${options.cron}`)
     const launched = await launch(binary, args, childEnv)
     const { child, url, listeners, exited, stderr } = launched
     // A child that printed its ready line was spawned, so it has a pid.
@@ -948,6 +964,11 @@ export async function startServer(options: {
         hooks: {
             async settled() {
                 return hooksSettled(await control(target, '/_test/settled', {}))
+            },
+        },
+        cron: {
+            async run(packageName, name) {
+                await control(target, '/_test/cron-run', { package: packageName, name })
             },
         },
         clock: {

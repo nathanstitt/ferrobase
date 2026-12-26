@@ -788,6 +788,8 @@ pub(crate) struct OpenedBackend {
     /// True for the backend of a fresh seed run (`Settings::seed`) and of `ferrobase seed` on a database: it starts no
     /// scheduler.
     pub(crate) seeded: bool,
+    /// What ends the waits of the scheduler: the clock of `test-server` with `test.cron = held` is held, each other is not.
+    cron_waits: ferrobase_js::CronWaits,
     /// True when `finish_backend` writes the mark `_meta('dev', 1)` after the migrations: a fresh seed run and each backend
     /// start of `dev` (ruling 17).
     pub(crate) dev_mark: bool,
@@ -974,6 +976,7 @@ pub(crate) fn open_backend_checking(
     };
     // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers; the limits of the hooks
     // stay on the timer (ruling 27).
+    let cron_waits = harness.as_ref().map_or(ferrobase_js::CronWaits::Real, crate::test_server::Harness::cron_waits);
     if let Some(harness) = harness {
         options.clock = harness.clock.clone();
     }
@@ -1006,6 +1009,7 @@ pub(crate) fn open_backend_checking(
         step_limit: server_code.migration_step_limit,
         user_changes,
         seeded: seed.is_some(),
+        cron_waits,
         dev_mark: seed.is_some(),
         source: None,
     })
@@ -1040,7 +1044,8 @@ pub(crate) fn finish_backend(
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
     let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, thumbs, keep_mail } = *with;
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, source, channels } = opened;
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, cron_waits, dev_mark, source, channels } =
+        opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
     // review of Task 13).
@@ -1143,7 +1148,7 @@ pub(crate) fn finish_backend(
             None
         } else {
             Some(
-                Cron::start_with_source(source, database.clone())
+                Cron::start_with_source(source, database.clone(), cron_waits)
                     .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?,
             )
         };

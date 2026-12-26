@@ -1,8 +1,9 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { CLAIM_PATH, startServer, type TestServer } from '../src/testing.ts'
 import { startServer as startServe } from './server.ts'
@@ -169,21 +170,14 @@ it('a server that the test leaves running gets SIGTERM at the exit of the test p
             stdio: ['pipe', 'pipe', 'inherit'],
         })
         await once(script.stdout, 'data')
-        // The server has made its data directory in `tmp`. The watch starts before the script ends, so that no event is lost.
+        // The server has made its data directory in `tmp`.
         expect(readdirSync(tmp).length).toBeGreaterThan(0)
-        const emptied = new Promise<void>((resolveEmptied) => {
-            const watcher = watch(tmp, () => {
-                if (readdirSync(tmp).length === 0) {
-                    watcher.close()
-                    resolveEmptied()
-                }
-            })
-        })
         const ended = once(script, 'exit')
         script.stdin.end('go\n')
         await ended
-        // The server is an orphan now: its removal of the directory is the only event that says it ended its work.
-        await emptied
+        // The server is an orphan now: only the removal of its directory says that it ended its work. `fs.watch` of macOS
+        // loses events, so the test reads the directory until it is empty; the time limit of the test is its one bound.
+        while (readdirSync(tmp).length > 0) await setImmediate()
         expect(readdirSync(tmp)).toEqual([])
     } finally {
         rmSync(tmp, { recursive: true, force: true })
@@ -284,6 +278,22 @@ it('settings, setupToken, clock.now and reset', async () => {
         }),
     })
     expect(made.status, await made.clone().text()).toBe(200)
+})
+
+// G146: `cron: 'held'` and `cron: 'real'` reach the child as `--set test.cron`.
+it('the cron option reaches the child as its setting', async () => {
+    for (const cron of ['held', 'real'] as const) {
+        const out = join(root, `cron-option-${cron}.txt`)
+        const server = await startServer({ app, binary: recordingStub(`cron-${cron}.sh`, out), cron })
+        await server.stop()
+        expect(readFileSync(out, 'utf8').trim()).toBe(`test-server --app ${app} --set test.cron=${cron}`)
+    }
+})
+
+it('cron.run asks the server, which refuses a schedule that no package has', async () => {
+    const server = await startServer({ app, prebuilt: web, binary, cron: 'held' })
+    started.push(server)
+    await expect(server.cron.run('notes', 'nightly')).rejects.toThrow(/\/_test\/cron-run answered 404: .*unknown_schedule/)
 })
 
 // A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.
