@@ -672,6 +672,24 @@ function parseName(name: string): { format: number; server: string; user: string
     return { format, server: rest.slice(first + 1, last), user: rest.slice(last + 1) }
 }
 
+/**
+ * Deletes each queue database of `user` for a server on the host of `base`, in each format: after an account delete no
+ * id of the user stays, also with no open connection (G147). A store of another tab that is open closes itself at the
+ * delete. Where `indexedDB.databases()` is missing, the databases cannot be found, and they stay.
+ */
+export async function deleteQueuesOf(user: string, base: string): Promise<void> {
+    if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') return
+    const host = new URL(base).host
+    const deletes: Promise<void>[] = []
+    for (const { name } of await indexedDB.databases()) {
+        if (name === undefined) continue
+        const parsed = parseName(name)
+        // The server of a queue is the sync URL (`ws:` or `wss:`), which a page can give relative to its own.
+        if (parsed !== null && parsed.user === user && new URL(parsed.server, base).host === host) deletes.push(deleteDatabase(name))
+    }
+    await Promise.all(deletes)
+}
+
 /** Deletes the stores of this scope in another format, and the stores of other users of the server that no store holds. */
 async function cleanUp(scope: QueueScope, format: number): Promise<QueueNotice[]> {
     const notices: QueueNotice[] = []

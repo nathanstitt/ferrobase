@@ -8,6 +8,7 @@
 
 import type { Connection } from '../connection.ts'
 import { forgetInflightWritesOf } from '../generation.ts'
+import { deleteQueuesOf } from '../idb-queue.ts'
 import { FerrobaseError } from '../protocol.ts'
 import { type AccountHelpers, accountHelpers } from './account.ts'
 import { type AdminHelpers, adminHelpers, deleteResultOf } from './admin.ts'
@@ -448,10 +449,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // The session is gone on the server: `signedOut`, with `lastUserId` kept and no listener (ruling R-d). The state
     // changes first; a store that cannot remove the token is reported.
     async function ended(): Promise<void> {
+        const had = queueUserNow()
         access = null
         acting.drop()
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
         await inOrder(() => storage.set(keys.refresh, null)).catch((error: unknown) => globalThis.reportError?.(error))
+        await dropKeptWritesAfterDelete(had)
+    }
+
+    const forgetKeptWrites = (user: string | null) => forgetInflightWritesOf(user, (cause) => globalThis.reportError?.(cause))
+
+    // A `1` mark is what a delete in another tab leaves: the writes that this tab kept for `user` go (G147).
+    async function dropKeptWritesAfterDelete(user: string | null): Promise<void> {
+        if ((await plainStorage.get(signedOutKey).catch(() => null)) === '1') forgetKeptWrites(user)
     }
 
     // The user that a refresh which starts now is for, or null when none is known. At a cold start the id comes from the
@@ -479,6 +489,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 globalThis.reportError?.(error)
             }
         }
+        // The user can be gone (a delete in another tab, then a sign-in): their id does not stay in this tab (G147).
+        const had = queueUserNow()
+        if (had !== null) forgetKeptWrites(had)
         await ended()
     }
 
@@ -688,9 +701,11 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return { server, storage: stored }
     }
 
-    // Takes back the mark of a sign-out that found the cookie of another user: the stores are shared with their tab.
+    // Takes back the mark of a sign-out that found the cookie of another user: the stores are shared with their tab. A
+    // `1` goes too, which `markSignOut` kept: it would stop the next refresh of that user.
     async function unmark(user: Promise<string | null>): Promise<void> {
-        if ((await plainStorage.get(signedOutKey)) === ((await user) ?? '1')) await plainStorage.set(signedOutKey, null)
+        const mark = await plainStorage.get(signedOutKey)
+        if (mark !== null && (mark === '1' || mark === (await user))) await plainStorage.set(signedOutKey, null)
     }
 
     // A sign-out after `loseUser`: the local part only. No request goes with the cookie of the other user, and the shared
@@ -714,9 +729,18 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // no `1`, which would stop their refresh, and only a mark of the deleted user goes.
     async function markDelete(user: Promise<string | null>): Promise<void> {
         const own = await user
-        const kept = await plainStorage.get(keys.user).catch(() => null)
-        if (own === null || kept === null || kept === own) await plainStorage.set(signedOutKey, '1')
-        else if ((await plainStorage.get(signedOutKey)) === own) await plainStorage.set(signedOutKey, null)
+        const otherSignedIn = async () => {
+            const kept = await plainStorage.get(keys.user).catch(() => null)
+            return own !== null && kept !== null && kept !== own
+        }
+        if (await otherSignedIn()) {
+            if ((await plainStorage.get(signedOutKey)) === own) await plainStorage.set(signedOutKey, null)
+            return
+        }
+        await plainStorage.set(signedOutKey, '1')
+        // A sign-in in another tab can land between the read and the `1`. It names its user before it takes the mark
+        // back (`signedInWith`), so a second read finds it.
+        if (await otherSignedIn()) await plainStorage.set(signedOutKey, null)
     }
 
     // The writes of a sign-out to the stores. Each step runs also when one before it failed; the first failure is the
@@ -828,7 +852,11 @@ export function createAuth(options: CreateAuthOptions): Auth {
         generation += 1
         const mine = generation
         await inOrder(async () => {
-            if (mine === generation) await plainStorage.set(signedOutKey, null)
+            if (mine !== generation) return
+            // The user first, then the mark: a delete in another tab reads the user again after its `1` (`markDelete`).
+            lastUserSet = true
+            await plainStorage.set(keys.user, session.user.id)
+            await plainStorage.set(signedOutKey, null)
         })
         if (mine !== generation) throw dropped()
         markedSignedOut = false
@@ -884,6 +912,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 // reports as a console error), so the state is `signedOut` with no request.
                 if (store.fields.lastUserId === null && (await storage.get(keys.refresh)) === null) {
                     if (store.fields.state === 'unknown') store.update({ state: 'signedOut' })
+                    // A reload of a tab of a deleted user knows no user any more.
+                    await dropKeptWritesAfterDelete(null)
                     return
                 }
                 try {
@@ -992,11 +1022,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
             // The server ended each session of the user: the local session goes too, with no call to the server.
             if (!result.dryRun) {
                 const deleted = queueUserNow()
-                if (deleted !== null) forgetInflightWritesOf(deleted, (cause) => globalThis.reportError?.(cause))
+                if (deleted !== null) forgetKeptWrites(deleted)
                 await signedOut(
                     async () => null,
                     (user) => inOrder(() => writeSignedOut(user, markDelete))
                 )
+                // The sign-out listeners deleted the queues of the open connections; this takes the others. No wait: a
+                // database that another tab holds must not hold the call.
+                if (deleted !== null) void deleteQueuesOf(deleted, base).catch((error: unknown) => globalThis.reportError?.(error))
             }
             return result
         },
