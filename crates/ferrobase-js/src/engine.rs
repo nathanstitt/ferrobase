@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -341,10 +341,19 @@ pub(crate) struct Unit {
     /// True when a job of this runtime failed: `rquickjs` then holds the exception, and the exception holds the
     /// context, so the object count of the runtime cannot tell a leftover (facts file, section 13.1, J10).
     job_failed: Cell<bool>,
-    /// The memory limit, in bytes.
+    /// The call memory, in bytes: the memory limit is this much above the size of the runtime after its load, or after
+    /// its last call. During the load the limit is this value itself.
     memory: usize,
     /// The count, the limit and the refusal of the heap of the runtime.
     heap: Arc<Heap>,
+    /// The size that does not count against the growth cap: the size after the load, or after the last call that loaded
+    /// a chunk.
+    loaded: Cell<usize>,
+    /// The chunks that the loader of this runtime declared, and that count at `loaded`.
+    chunks: Arc<AtomicUsize>,
+    chunks_at_loaded: Cell<usize>,
+    /// True when the runtime can serve a second call. Only then the GC runs after its load.
+    reusable: bool,
     /// The places of a shared thread that the runtime holds (`call::places_of` of `memory`); 1 for a write runtime.
     places: usize,
 }
@@ -386,8 +395,60 @@ impl Unit {
             job_failed: Cell::new(false),
             memory,
             heap,
+            loaded: Cell::new(0),
+            chunks: Arc::new(AtomicUsize::new(0)),
+            chunks_at_loaded: Cell::new(0),
+            reusable: match start.kind {
+                RuntimeKind::Write => true,
+                RuntimeKind::Shared { idle_runtimes, .. } => idle_runtimes > 0,
+            },
             places,
         })
+    }
+
+    /// Takes the size of the runtime now as its loaded size, and gives the next call its call memory above it (G125).
+    /// With `collect`, the GC runs first.
+    async fn measure_loaded(&self, collect: bool) {
+        if collect {
+            self.runtime.run_gc().await;
+        }
+        let used = self.heap.used();
+        self.loaded.set(used);
+        self.chunks_at_loaded.set(self.chunks.load(Ordering::SeqCst));
+        self.heap.set_limit(used.saturating_add(self.memory));
+    }
+
+    /// At the end of a call, for a runtime that would serve another one (G125): true when the next call can have it. Its
+    /// call memory is then above what the runtime holds now. False when the runtime keeps more than the growth cap (a
+    /// quarter of the call memory) above its loaded size. The GC runs only above half of that cap, or after a call that
+    /// loaded a chunk. A chunk is code, which the runtime keeps for good, so it moves the loaded size.
+    async fn keep_after_call(&self) -> bool {
+        if self.heap.refused() {
+            return false;
+        }
+        let cap = self.memory / 4;
+        let chunks = self.chunks.load(Ordering::SeqCst);
+        let chunk_loaded = chunks != self.chunks_at_loaded.get();
+        if chunk_loaded || self.heap.used() > self.loaded.get().saturating_add(cap / 2) {
+            self.runtime.run_gc().await;
+        }
+        let used = self.heap.used();
+        if chunk_loaded {
+            self.chunks_at_loaded.set(chunks);
+            self.loaded.set(used);
+        }
+        let loaded = self.loaded.get();
+        if used > loaded.saturating_add(cap) {
+            tracing::warn!(
+                used,
+                loaded,
+                cap,
+                "runtime_retired_memory: a runtime kept more than a quarter of the call memory and is not used again"
+            );
+            return false;
+        }
+        self.heap.set_limit(used.saturating_add(self.memory));
+        true
     }
 
     fn ends(&self) -> MutexGuard<'_, Ends> {
@@ -447,7 +508,7 @@ impl Unit {
         let result = async {
             // The resolver and the loader come before the first module: QuickJS asks the resolver at each declare.
             self.state.refusals.clear();
-            let (resolver, loader) = crate::resolver::for_table(imports, self.state.refusals.clone());
+            let (resolver, loader) = crate::resolver::for_table(imports, self.state.refusals.clone(), self.chunks.clone());
             self.runtime.set_loader(resolver, loader).await;
             let (loading, stage) = self.start_runtime(&bundle.build.to_json()).await?;
             let mut stage = Some(stage);
@@ -501,6 +562,7 @@ impl Unit {
         *self.state.call_package.borrow_mut() = None;
         let raw = self.state.raw.take();
         *self.state.packages.borrow_mut() = raw.iter().map(|registration| registration.package.clone()).collect();
+        self.measure_loaded(self.reusable).await;
         Ok(raw)
     }
 
@@ -835,7 +897,7 @@ impl Unit {
 /// of a call (`Action` and `Ran` hold none). A value that is left beside a pending or a failed job is not seen, and the
 /// drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
-    let Unit { runtime, context, state, ends: _, job_failed, memory: _, heap: _, places } = unit;
+    let Unit { runtime, context, state, job_failed, places, .. } = unit;
     state.clear_values();
     drop(state);
     drop(ManuallyDrop::into_inner(context));
@@ -1109,6 +1171,15 @@ impl Engine {
                 return Err(error);
             }
         };
+        // The line of the log gives the size after the GC, also when this load did not run it.
+        if !unit.reusable {
+            unit.measure_loaded(true).await;
+        }
+        tracing::info!(
+            bytes = unit.loaded.get(),
+            packages = start.bundle.packages.len(),
+            "runtime_memory_loaded: the size of a runtime after the load of the server code; the memory of a call is above it"
+        );
         let mut engine = Engine {
             start: start.clone(),
             control,
@@ -1787,14 +1858,13 @@ impl Engine {
         match self.start.kind {
             RuntimeKind::Shared { idle_runtimes, .. } => {
                 if let Some(unit) = call.unit.take() {
-                    // A runtime goes to the idle list only with at most half of its memory limit in use, so that the
-                    // next call does not start near the limit (a call that caught the `null` form of the limit ends
-                    // with its heap full).
+                    // A runtime goes to the idle list only within its growth cap (`keep_after_call`). The GC there can
+                    // queue a job of a `FinalizationRegistry`, so the test for a pending job comes after it.
                     let clean = matches!(end, CallEnd::Done { .. })
                         && !unit.job_failed.get()
                         && self.idle.len() < idle_runtimes
-                        && !unit.runtime.is_job_pending().await
-                        && usize::try_from(unit.runtime.memory_usage().await.malloc_size).is_ok_and(|used| used <= unit.memory / 2);
+                        && unit.keep_after_call().await
+                        && !unit.runtime.is_job_pending().await;
                     if clean {
                         self.idle.push(unit);
                     } else {
@@ -1807,10 +1877,14 @@ impl Engine {
                     let (first, calls) = self.dirty.unwrap_or((reason, 0));
                     self.dirty = Some((first, calls + 1));
                 }
-                if self.calls.is_empty()
-                    && let Some((reason, calls)) = self.dirty.take()
-                {
-                    self.recreate(reason, calls).await;
+                if self.calls.is_empty() {
+                    if let Some((reason, calls)) = self.dirty.take() {
+                        self.recreate(reason, calls).await;
+                    } else if let Some(unit) = &self.write
+                        && !unit.keep_after_call().await
+                    {
+                        self.recreate("memory", 1).await;
+                    }
                 }
                 // A runtime that stays loaded settles before the end goes out: the next session finds its slot ready.
                 if self.calls.is_empty() && self.write.is_some() {

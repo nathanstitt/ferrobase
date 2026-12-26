@@ -211,7 +211,8 @@ pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64, p
 /// The limits of one runtime (spec section 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeSettings {
-    /// The memory limit of the runtime, in bytes: 128 MiB by default.
+    /// The memory of one call of a write runtime, in bytes: 128 MiB by default. It is the memory limit of the load, and
+    /// after the load the limit is this much above the size of the runtime (G125).
     pub memory_bytes: usize,
     /// The CPU time of the runtime thread that the load of the bundle can take, from the start of the entry module of
     /// the first package: 5 s by default. A wall backstop of two times this limit counts from the same point.

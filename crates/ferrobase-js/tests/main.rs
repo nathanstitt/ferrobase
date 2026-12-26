@@ -10,6 +10,7 @@ mod auth_events;
 mod batch_records;
 mod build_hook;
 mod call_limits;
+mod call_memory;
 mod capabilities;
 mod change_cap;
 mod channels;

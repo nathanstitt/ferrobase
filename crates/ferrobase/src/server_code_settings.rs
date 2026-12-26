@@ -62,9 +62,9 @@ pub struct ServerCodeSettings {
     pub write_runtimes: usize,
     /// `--shared-threads`: a quarter of the CPU cores, at least 1.
     pub shared_threads: usize,
-    /// `--runtime-memory-mb`: the memory of one write runtime, 128.
+    /// `--runtime-memory-mb`: the memory of one call on a write runtime, above the loaded size of the runtime, 128.
     pub runtime_memory_mb: usize,
-    /// `--shared-call-memory-mb`: the memory of the runtime of one call on a shared thread, 16.
+    /// `--shared-call-memory-mb`: the memory of one call on a shared thread, above the loaded size of its runtime, 16.
     pub shared_call_memory_mb: usize,
     /// `--shared-thread-memory-mb`: the memory of the call runtimes of one shared thread, 2,048 (128 places).
     pub shared_thread_memory_mb: usize,
@@ -416,10 +416,10 @@ pub struct ServerCodeFlags {
     /// The shared threads, which run `after` hooks and jobs (default: a quarter of the CPU cores, at least 1).
     #[arg(long, value_name = "N", value_parser = count())]
     pub shared_threads: Option<usize>,
-    /// The memory of one write runtime, in MiB (default 128).
+    /// The memory of one call on a write runtime, above the size of the loaded server code, in MiB (default 128).
     #[arg(long, value_name = "MB", value_parser = count())]
     pub runtime_memory_mb: Option<usize>,
-    /// The memory of the runtime of one call on a shared thread, in MiB (default 16).
+    /// The memory of one call on a shared thread, above the size of the loaded server code, in MiB (default 16).
     #[arg(long, value_name = "MB", value_parser = count())]
     pub shared_call_memory_mb: Option<usize>,
     /// The memory of the call runtimes of one shared thread, in MiB (default 2048). Divided by

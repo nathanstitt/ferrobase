@@ -92,7 +92,7 @@ pub struct PoolSettings {
     pub shared_threads: usize,
     /// The limits of a write runtime (128 MiB), and the load limit of each runtime, also of a call runtime (5 s).
     pub runtime: RuntimeSettings,
-    /// The memory limit of the runtime of one call on a shared thread: 16 MiB.
+    /// The memory of one call on a shared thread, above the loaded size of its runtime: 16 MiB.
     pub shared_call_memory_bytes: usize,
     /// The total of the call runtimes of one shared thread: 2 GiB.
     pub shared_thread_memory_bytes: usize,
