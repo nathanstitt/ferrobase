@@ -1319,6 +1319,25 @@ fn a_signed_url_of_the_test_server_has_the_port_of_its_listener() {
     assert_eq!(response.into_string().unwrap(), "hello");
 }
 
+/// G142(d): over a real socket, a HEAD of a file has the `Content-Length` of its GET.
+#[test]
+fn a_head_of_a_file_has_the_length_of_its_get() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let bearer = format!("Bearer {}", member["token"].as_str().unwrap());
+    let (status, uploaded) =
+        answer_of(ureq::post(&format!("{}/api/files", server.url)).set("Authorization", &bearer).send_bytes(b"0123456789"));
+    assert_eq!(status, 200, "{uploaded}");
+    let id = uploaded["id"].as_str().unwrap();
+    for path in [format!("/api/files/{id}"), format!("/api/ferrobase/v1/files/{id}")] {
+        let url = format!("{}{path}", server.url);
+        let head = ureq::head(&url).set("Authorization", &bearer).call().unwrap();
+        let get = ureq::get(&url).set("Authorization", &bearer).call().unwrap();
+        assert_eq!((head.header("content-length"), get.header("content-length")), (Some("10"), Some("10")), "{path}");
+    }
+}
+
 /// `/_test/mail` gives a mail of server code with the fields of its capture line, in camelCase: the bcc only under
 /// `recipients.bcc`, the headers (`Auto-Submitted`, the origin, the app header), the name of the From, and the SHA-256 of
 /// each attachment (never its content).
