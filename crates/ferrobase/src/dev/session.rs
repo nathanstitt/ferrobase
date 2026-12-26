@@ -850,7 +850,8 @@ struct Shared {
 /// hub.
 fn api_backend_of(backend: &Backend) -> crate::data_http::ApiBackend {
     let code: Arc<dyn ferrobase_data::ServerCode> = backend.pool.clone();
-    crate::data_http::ApiBackend { database: backend.database.clone(), code, calls: backend.calls.clone() }
+    let build = backend.pool.current_build();
+    crate::data_http::ApiBackend { database: backend.database.clone(), code, calls: backend.calls.clone(), build }
 }
 
 /// The routes of the Rust packages in `rust` at each call.
@@ -2005,7 +2006,12 @@ impl DevSession {
             caller: shared.callers.clone(),
             plain_http: shared.plain_http.clone(),
         }));
-        // The v1 data API: the backend that runs, the same caller source and rule of plain HTTP as the other routes.
+        // The v1 data API: the backend that runs, the same caller source and rule of plain HTTP as the other routes. The
+        // operator routes read the auth service of the backend that runs, as the push routes do.
+        let operator_auth: crate::operator_http::AuthSource = {
+            let callers = shared.callers.clone();
+            Arc::new(move || callers.auth())
+        };
         let data_routes = crate::data_http::router(Arc::new(
             crate::data_http::DataApi::new(
                 shared.data_source(),
@@ -2013,7 +2019,9 @@ impl DevSession {
                 shared.plain_http.clone(),
                 Arc::new(ferrobase_data::SystemClock),
             )
-            .with_files(file_service),
+            .with_files(file_service)
+            // `dev` runs no long work, so it has a notifier and no marking of runs.
+            .with_operator(Arc::new(crate::operator_http::OperatorService::new(operator_auth))),
         ));
         let lists = Arc::new(lists);
         let router = Router::new()

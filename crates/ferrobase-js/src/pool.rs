@@ -1135,6 +1135,12 @@ impl Pool {
         self.shared.current().bundle.clone()
     }
 
+    /// The build identity of the current generation.
+    #[must_use]
+    pub fn current_build(&self) -> ferrobase_data::BuildIdentity {
+        self.shared.current().bundle.build.clone()
+    }
+
     /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
     /// 0, or each slot empty) it waits. The limit of the call that `Place::run` runs on the place starts at the
     /// start of `run`, not at this request.

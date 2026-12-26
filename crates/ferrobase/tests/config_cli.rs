@@ -76,6 +76,48 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.lines().any(|line| line == "log.sqliteLevel = \"info\"  # the default"), "{stdout}");
 }
 
+/// The settings and secrets of each installed package are listed, as `GET operator/settings` lists them. A setting that
+/// no layer gives has the default of its manifest.
+#[test]
+fn show_lists_the_package_settings() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (app, data) = (dir.path().join("app"), dir.path().join("data"));
+    crate::common::copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys"), &app.join("packages/withkeys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let extra = ["--app", app.to_str().unwrap()];
+    let shown = |data: &Path| {
+        let output = show_with(data, &extra, &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let package_lines = |stdout: &str| stdout.lines().filter(|line| line.starts_with("pkg.")).map(str::to_string).collect::<Vec<_>>();
+    let stdout = shown(&data);
+    assert_eq!(package_lines(&stdout), ["pkg.withkeys.apiKey: not set", "pkg.withkeys.color = \"blue\"  # the default"], "{stdout}");
+
+    let path = config(&data, "[pkg.withkeys]\ncolor = \"red\"\n");
+    let stdout = shown(&data);
+    let color = format!("pkg.withkeys.color = \"red\"  # {} (the configuration file)", path.display());
+    assert_eq!(package_lines(&stdout), ["pkg.withkeys.apiKey: not set".to_string(), color], "{stdout}");
+}
+
+/// An app that does not load gives the core settings and one warning, and no key of a package.
+#[test]
+fn show_warns_and_lists_the_core_settings_when_the_app_does_not_load() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (app, data) = (dir.path().join("app"), dir.path().join("data"));
+    let package = app.join("packages/withkeys");
+    crate::common::copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys"), &package);
+    std::fs::write(package.join("manifest.ts"), "not a manifest").unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let output = show_with(&data, &["--app", app.to_str().unwrap()], &[]);
+    let (stdout, stderr) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.lines().any(|line| line == "backup.keep = 7  # the default"), "{stdout}");
+    assert!(!stdout.lines().any(|line| line.starts_with("pkg.")), "{stdout}");
+    assert_eq!(stderr.matches("the keys of the packages are not listed, as the app does not load").count(), 1, "{stderr}");
+}
+
 /// S1: `ferrobase config show` lists the six keys of the convert service with their defaults, and a value of the file
 /// shows with its source (LL4: `convert.requireLandlock` too).
 #[test]

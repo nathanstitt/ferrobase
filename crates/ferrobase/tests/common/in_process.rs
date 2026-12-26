@@ -37,7 +37,9 @@ pub fn prebuilt_of(app: &Path) -> tempfile::TempDir {
     let (app_text, data_text, out_text) = (app.to_str().unwrap(), data.path().to_str().unwrap(), out.path().to_str().unwrap());
     let mut build = super::ferrobase(&["build", "--app", app_text, "--data", data_text, "--out", out_text]);
     let output = super::guarded_output(&mut build);
-    assert!(output.status.success(), "the build of {}: {}", app.display(), String::from_utf8_lossy(&output.stderr));
+    let (status, stderr) = (output.status, String::from_utf8_lossy(&output.stderr));
+    // The status names a signal: a build that a signal ends writes no error line.
+    assert!(status.success(), "the build of {} ended with {status}: {stderr}", app.display());
     out
 }
 
