@@ -13,8 +13,8 @@ use std::sync::{
 };
 
 use ferrobase_data::{
-    Authority, Clock, CollectionName, Commit, Database, HookCall, HookReply, HookSession, HookTable, JobKind, MAX_JOB_PAYLOAD, NewJob, Op,
-    Operation, Options, Origin, PackageName, Row, Schema, TxHandle, TxReply, TxRequest, TxServer, Value, test_id,
+    Authority, Clock, CollectionName, Commit, Database, HookCall, HookReply, HookSession, HookTable, JobEnd, JobKind, MAX_JOB_PAYLOAD,
+    NewJob, Op, Operation, Options, Origin, PackageName, Row, Schema, TxHandle, TxReply, TxRequest, TxServer, Value, test_id,
 };
 use scripted::{Script, Scripted};
 
@@ -528,4 +528,92 @@ fn the_trim_deletes_failed_after_rows_after_the_retention() {
     insert_after(&fx, "after-new", "failed", 5, 0, NOW);
     fx.db.trim_now().unwrap();
     assert_eq!(kinds(&fx), [triple("after-new", "after", "failed")].into());
+}
+
+const REDACTED: &str = "{\"redacted\":true}";
+const PRIVATE: &str = "{\"email\":\"a@example.com\"}";
+
+/// Inserts a row `id` of `kind` in `state` with the payload [`PRIVATE`] and, for an `after` row, one row of its values.
+fn insert_private(fx: &Fx, id: &str, kind: &str, state: &str) {
+    let (id, kind, state) = (id.to_string(), kind.to_string(), state.to_string());
+    fx.db
+        .with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO _jobs (id, kind, package, name, payload, state, attempts, run_at, error, created_at, updated_at) \
+                 VALUES (?1, ?2, 'app', 'notes:delete:0', ?3, ?4, 1, 0, 'broken', 0, ?5)",
+                rusqlite::params![id, kind, PRIVATE, state, NOW],
+            )?;
+            if kind == "after" {
+                conn.execute(
+                    "INSERT INTO _jobs_after_values (job, part, piece, text) VALUES (?1, 'record', 0, ?2)",
+                    [id.as_str(), PRIVATE],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap()
+        .unwrap();
+}
+
+/// The payload, the count of the value rows, and the error of the row `id`.
+fn kept(db: &Database, id: &str) -> (String, i64, Option<String>) {
+    let id = id.to_string();
+    db.read_for_tests(move |conn| {
+        conn.query_row(
+            "SELECT payload, (SELECT count(*) FROM _jobs_after_values WHERE job = _jobs.id), error FROM _jobs WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    })
+    .unwrap()
+}
+
+fn row_of(payload: &str, values: i64, error: &str) -> (String, i64, Option<String>) {
+    (payload.to_string(), values, Some(error.to_string()))
+}
+
+/// G144: an end `Failed` redacts an `after` row in its transaction. The twins: a retry keeps the context of an `after`
+/// row, and a failed job keeps its payload.
+#[test]
+fn an_end_failed_redacts_an_after_row_only() {
+    let fx = open();
+    insert_private(&fx, "after-end", "after", "running");
+    insert_private(&fx, "after-retry", "after", "running");
+    insert_private(&fx, "job-end", "job", "running");
+    fx.db.end_job("after-end", JobEnd::Failed { error: "boom".to_string() }).unwrap();
+    fx.db.end_job("after-retry", JobEnd::Retry { run_at_ms: NOW, error: "again".to_string() }).unwrap();
+    fx.db.end_job("job-end", JobEnd::Failed { error: "boom".to_string() }).unwrap();
+    assert_eq!(kept(&fx.db, "after-end"), row_of(REDACTED, 0, "boom"));
+    assert_eq!(kept(&fx.db, "after-retry"), row_of(PRIVATE, 1, "again"));
+    assert_eq!(kept(&fx.db, "job-end"), row_of(PRIVATE, 0, "boom"));
+}
+
+/// G144: the recovery redacts a cut `after` row that it fails at its limit, and keeps one that waits again.
+#[test]
+fn the_recovery_redacts_an_after_row_at_its_limit() {
+    let fx = open();
+    insert_private(&fx, "after-last", "after", "running");
+    fx.db.recover_jobs(JobKind::After, &|_, _| 1).unwrap();
+    let (payload, values, _) = kept(&fx.db, "after-last");
+    assert_eq!((payload.as_str(), values), (REDACTED, 0));
+    insert_private(&fx, "after-cut", "after", "running");
+    fx.db.recover_jobs(JobKind::After, &|_, _| 5).unwrap();
+    assert_eq!(kept(&fx.db, "after-cut"), row_of(PRIVATE, 1, "broken"));
+}
+
+/// G144: a start redacts the `failed` `after` rows of an older run, and no other row.
+#[test]
+fn a_start_redacts_an_older_failed_after_row() {
+    let fx = open();
+    insert_private(&fx, "after-old", "after", "failed");
+    insert_private(&fx, "after-waiting", "after", "waiting");
+    insert_private(&fx, "job-old", "job", "failed");
+    let Fx { db, _dir: dir, commits: _ } = fx;
+    db.shutdown().unwrap();
+    drop(db);
+    let options = Options { durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    assert_eq!(kept(&db, "after-old"), row_of(REDACTED, 0, "broken"));
+    assert_eq!(kept(&db, "after-waiting"), row_of(PRIVATE, 1, "broken"));
+    assert_eq!(kept(&db, "job-old"), row_of(PRIVATE, 0, "broken"));
 }

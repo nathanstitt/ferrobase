@@ -5190,6 +5190,10 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    let redacted = crate::jobs::redact_failed_after(&conn).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    if redacted > 0 {
+        tracing::info!(redacted, "the start removed the records of failed after runs");
+    }
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;

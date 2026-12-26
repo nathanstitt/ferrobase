@@ -638,11 +638,13 @@ declare module 'ferrobase:server' {
     /**
      * The stored run of an `after` hook. A run happens at least one time and can happen more than one time. `id` is the
      * same at each attempt of the run: use it as the key of an effect outside the database (a mail, a `fetch`). `attempt`
-     * is 1 for the first attempt.
+     * is 1 for the first attempt. `committedAt` is the time of the commit of the write, in milliseconds since 1970: the
+     * same at each attempt.
      */
     export interface AfterRun {
         readonly id: string
         readonly attempt: number
+        readonly committedAt: number
     }
     /**
      * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:

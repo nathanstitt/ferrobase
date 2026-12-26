@@ -295,7 +295,8 @@ hooks.after('notes/notes', 'create', async ({ record, seq, run, db }: AfterCreat
     await full.transaction(async (tx: Tx) => tx.get('notes/notes', record.id))
     const key: string = run.id
     const attempt: number = run.attempt
-    log.info('notes.after', 'made', { seq, key, attempt })
+    const committedAt: number = run.committedAt
+    log.info('notes.after', 'made', { seq, key, attempt, committedAt })
 })
 hooks.after('notes/notes', 'update', ({ record, old, origin, run }: AfterUpdateContext<'notes/notes'>) => {
     // A user delete reassigns rows: no message for each of them.

@@ -202,12 +202,12 @@ impl AfterRun {
     }
 
     /// The context of the attempt `attempt` (1 for the first run) of the run of the row `id` as JSON text: the stored
-    /// context and `run: { id, attempt }` (ruling 7 of g88); the engine adds `db`. `created_at_ms` is the time of the
-    /// row: the field [`IDS_FIELD`] holds the ULID that the run makes its ids from (`after_run_ulid`), and the engine
-    /// removes the field before the hook runs.
+    /// context and `run: { id, attempt, committedAt }` (ruling 7 of g88, G145); the engine adds `db`. `created_at_ms`
+    /// is the time of the row, which is the time of its commit: `committedAt`. The field [`IDS_FIELD`] holds the ULID
+    /// that the run makes its ids from (`after_run_ulid`), and the engine removes the field before the hook runs.
     pub(crate) fn input_text(&self, id: &str, attempt: u32, created_at_ms: i64) -> String {
         let mut context = self.context.clone();
-        context.insert("run".to_string(), json!({ "id": id, "attempt": attempt }));
+        context.insert("run".to_string(), json!({ "id": id, "attempt": attempt, "committedAt": created_at_ms }));
         context.insert(IDS_FIELD.to_string(), json!(ferrobase_data::after_run_ulid(id, created_at_ms)));
         Value::Object(context).to_string()
     }

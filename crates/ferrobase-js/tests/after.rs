@@ -681,6 +681,36 @@ hooks.after('notes/notes', 'create', (context) => {
     seen(&server.pool, &format!("mark:run:{id}:2:false"));
 }
 
+/// G145: `run.committedAt` is the time of the commit (`_jobs.created_at`, the writer's clock), and it is the same at
+/// each attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_has_the_commit_time() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ run }) => {
+    if (run.attempt === 1) throw new Error(`at:${run.committedAt}`)
+    await db.create('notes/authors', { name: `${run.attempt}:${run.committedAt}` })
+})
+",
+    );
+    server.clock.advance(Duration::from_secs(5));
+    let committed = START_MS + 5_000;
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    server.settle().await;
+    let (created, error): (i64, String) = server
+        .db
+        .read_for_tests(|conn| {
+            conn.query_row("SELECT created_at, error FROM _jobs WHERE kind = 'after'", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
+        .unwrap();
+    assert_eq!(created, committed);
+    assert!(error.contains(&format!("at:{committed}")), "{error}");
+    server.clock.advance(JobSettings::for_after(&settings()).retry_base);
+    server.settle().await;
+    assert_eq!(server.names(), [format!("2:{committed}")]);
+}
+
 /// Ruling 11 of g88: `settled` holds only for a row that runs or is due; a row that waits for a later retry does not hold
 /// it. Mutation: `idle` counts each `waiting` row → the wait fails at its hang guard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
