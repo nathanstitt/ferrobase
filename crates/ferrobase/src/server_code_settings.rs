@@ -306,8 +306,8 @@ impl ServerCodeSettings {
         if self.shared_thread_memory_mb < place {
             bail!(
                 "{} (serverCode.sharedThreadMemoryMb, {}) is below the {place} MiB of one call place: {} \
-                 (serverCode.loadedMemoryMaxMb, {}) and a call of serverCode.sharedCallMemoryMb ({}) with a quarter of it. Raise \
-                 the first or lower the second",
+                 (serverCode.loadedMemoryMaxMb, {}) and a call of serverCode.sharedCallMemoryMb ({}) with a quarter of it; \
+                 raise serverCode.sharedThreadMemoryMb or lower serverCode.loadedMemoryMaxMb",
                 filled.named("--shared-thread-memory-mb"),
                 self.shared_thread_memory_mb,
                 filled.named("--loaded-memory-max-mb"),

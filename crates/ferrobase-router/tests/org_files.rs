@@ -179,7 +179,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     }
 
     // The default scheme and port, and other shard sizes.
-    // An org of two shared threads counts 2 × 140 + 2 × 2 × 80 = 600 MiB: 8192 MiB fits 13, below the default cap.
+    // An org of two shared threads counts 2 × 140 + 2 × 80 = 440 MiB: 8192 MiB fits 18, so `cap = 13` is allowed.
     let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 13\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();

@@ -141,7 +141,7 @@ impl World {
             }
         }
         if let Some(cgroup) = setup.cgroup_root {
-            // 90% of 1500 MiB is 1350 MiB: 3 orgs of 440 MiB, the `cap = 3` of `settings_text`.
+            // 90% of 1500 MiB is 1350 MiB: 3 orgs of 360 MiB, the `cap = 3` of `settings_text`.
             shards_toml.push_str(&format!("\ncgroupRoot = \"{}\"\nmemoryMb = 1500\npids = 256\ncpu = 50\n", cgroup.display()));
         }
         let text = settings_text(&bin, setup.router_extra, &shards_toml);
@@ -994,7 +994,7 @@ async fn u7b_no_cgroup_root_warns_once() {
 }
 
 /// Fix round 1 of g105: with no `shards.cap`, the cap is the largest that fits, and the start logs it once at `info`
-/// (90% of a `shards.memoryMb` of 8192 MiB holds 16 orgs of 440 MiB). The twin: a cap that is given logs no such line.
+/// (90% of a `shards.memoryMb` of 8192 MiB holds 20 orgs of 360 MiB). The twin: a cap that is given logs no such line.
 #[tokio::test]
 async fn a_derived_cap_is_logged_once_at_the_start() {
     let start = |shards: &str| {
@@ -1012,11 +1012,11 @@ async fn a_derived_cap_is_logged_once_at_the_start() {
     };
     let capture = ferrobase_testlog::Capturing::start();
     let (_parent, settings, _shards) = start("memoryMb = 8192\n");
-    assert_eq!(settings.shards.cap, 16);
+    assert_eq!(settings.shards.cap, 20);
     let derived = capture.named("shards_cap_derived");
     assert_eq!(derived.len(), 1, "one line at the start: {:?}", capture.all());
     assert_eq!(derived[0].level, tracing::Level::INFO);
-    assert_eq!(derived[0].fields.get("cap").map(String::as_str), Some("16"), "{:?}", derived[0]);
+    assert_eq!(derived[0].fields.get("cap").map(String::as_str), Some("20"), "{:?}", derived[0]);
     let capture = ferrobase_testlog::Capturing::start();
     let (_parent, _settings, _shards) = start("cap = 3\nmemoryMb = 8192\n");
     assert!(capture.named("shards_cap_derived").is_empty(), "a given cap is not derived");

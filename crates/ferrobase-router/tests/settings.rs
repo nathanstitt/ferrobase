@@ -101,9 +101,9 @@ fn the_settings_parse_and_check() {
 
     // `shards.cap` above `floor(shard.memoryMb / org memory)` is a start error that names the cap, the MiB of one org and
     // the largest cap that fits (ruling 17). An org counts what the core counts (g105): 2 × 64 MiB of write runtimes and
-    // 2 call places of 16 MiB, one for each idle runtime of the default (the router's pin), each with its growth cap of a
-    // quarter (G125) and the most loaded size of 60 MiB (G148), so 2 × 140 + 2 × 80 = 440 MiB, and the default 8192 MiB
-    // fits 18 orgs.
+    // one call place of 16 MiB (the 80 MiB thread holds one place of 80 MiB, so it keeps one of the 2 idle runtimes of
+    // the router's pin), each with its growth cap of a quarter (G125) and the most loaded size of 60 MiB (G148), so
+    // 2 × 140 + 80 = 360 MiB, and the default 8192 MiB fits 22 orgs.
     let refused = |extra: &str, cap: &str, org: &str, most: &str| {
         let result = parse(extra);
         assert!(result.is_err(), "shards.cap {cap} must not fit: {extra}");
@@ -113,26 +113,26 @@ fn the_settings_parse_and_check() {
         }
         assert!(text.contains(&format!("{org} MiB for each org")) && text.contains(&format!("at most {most} orgs")), "{text}");
     };
-    for cap in ["19", "41", "52"] {
-        refused(&format!("[shards]\ncap = {cap}\n"), cap, "440", "18");
+    for cap in ["23", "41", "52"] {
+        refused(&format!("[shards]\ncap = {cap}\n"), cap, "360", "22");
     }
-    assert_eq!(parse("[shards]\ncap = 18\n").unwrap().shards.cap, 18);
-    // With no `shards.cap`, the cap is the largest that fits (fix round 1 of g105): 18 orgs of 440 MiB in the default
-    // 8192 MiB, 16 in 90% of a `shards.memoryMb` of 8192, 22 with smaller write runtimes. A cap that is given is checked.
-    assert_eq!(parse("").unwrap().shards.cap, 18);
-    assert_eq!(parse("[shards]\nmemoryMb = 8192\n").unwrap().shards.cap, 16);
-    assert_eq!(parse("[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").unwrap().shards.cap, 22);
+    assert_eq!(parse("[shards]\ncap = 22\n").unwrap().shards.cap, 22);
+    // With no `shards.cap`, the cap is the largest that fits (fix round 1 of g105): 22 orgs of 360 MiB in the default
+    // 8192 MiB, 20 in 90% of a `shards.memoryMb` of 8192, 29 with smaller write runtimes. A cap that is given is checked.
+    assert_eq!(parse("").unwrap().shards.cap, 22);
+    assert_eq!(parse("[shards]\nmemoryMb = 8192\n").unwrap().shards.cap, 20);
+    assert_eq!(parse("[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").unwrap().shards.cap, 29);
     // The pids of the cgroup bound it too: 64 + 12 × 16 = 256.
     assert_eq!(parse("[shards]\nmemoryMb = 8192\npids = 256\ncpu = 50\n").unwrap().shards.cap, 16);
     // No org fits: a start error that names the MiB of one org.
     let none = error_text("[shards]\nmemoryMb = 100\n");
-    assert!(none.contains("shards.cap") && none.contains("440"), "{none}");
-    // 90% of a `shards.memoryMb` of 8192 is 7372 MiB: 16 orgs.
-    refused("[shards]\ncap = 17\nmemoryMb = 8192\n", "17", "440", "16");
-    assert!(parse("[shards]\ncap = 16\nmemoryMb = 8192\n").is_ok());
-    // Smaller sizes of an org hold more orgs: 2 × 100 + 2 × 80 = 360 MiB, so 8192 MiB holds 22.
-    assert!(parse("[shards]\ncap = 22\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").is_ok());
-    refused("[shards]\ncap = 23\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n", "23", "360", "22");
+    assert!(none.contains("shards.cap") && none.contains("360"), "{none}");
+    // 90% of a `shards.memoryMb` of 8192 is 7372 MiB: 20 orgs.
+    refused("[shards]\ncap = 21\nmemoryMb = 8192\n", "21", "360", "20");
+    assert!(parse("[shards]\ncap = 20\nmemoryMb = 8192\n").is_ok());
+    // Smaller sizes of an org hold more orgs: 2 × 100 + 80 = 280 MiB, so 8192 MiB holds 29.
+    assert!(parse("[shards]\ncap = 29\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").is_ok());
+    refused("[shards]\ncap = 30\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n", "30", "280", "29");
     // A thread of one place keeps at most one runtime, and a smaller most loaded size counts less: 2 × 90 + 30 = 210
     // MiB, so 8192 MiB holds 39.
     let one = "[shards.set]\n\"shard.org.sharedThreadMemoryMb\" = 30\n\"shard.org.loadedMemoryMaxMb\" = 10\n";
@@ -204,24 +204,35 @@ impl SystemView for FakeSystem {
 }
 
 /// The numbers of the memory count parse as the core parses a setting: the text with no space at its ends (g105 fix
-/// wave, item 2). The default sizes: an org counts 2 × (60 + 80) + 1 × 2 × (60 + 20) = 440 MiB.
+/// wave, item 2). The default sizes: an org counts 2 × (60 + 80) + 1 × 1 × (60 + 20) = 360 MiB. A shared thread keeps
+/// at most `floor(thread / place)` runtimes, and it counts at most its memory and one load.
 #[test]
 fn the_numbers_of_the_memory_count_parse_as_the_core_parses_them() {
-    let settings = parse("[plans.p.set]\n\"serverCode.sharedIdleRuntimes\" = \" 3\"\n").unwrap();
-    assert_eq!(settings.shards.plan_org_memory_mb(&settings.plans["p"]), 520, "the plan's 3 idle runtimes count");
+    let plan = |idle: &str, thread: u64| {
+        let text = format!(
+            "[plans.p.set]\n\"serverCode.sharedIdleRuntimes\" = \"{idle}\"\n[shards]\nset = {{ \"shard.org.sharedThreadMemoryMb\" = \"{thread}\" }}\n"
+        );
+        let settings = parse(&text).unwrap();
+        settings.shards.plan_org_memory_mb(&settings.plans["p"])
+    };
+    assert_eq!(plan(" 3", 320), 520, "the plan's 3 idle runtimes count");
+    assert_eq!(plan("3", 80), 360, "a thread of one place keeps one runtime");
+    assert_eq!(plan("9", 200), 440, "a part of a place holds no runtime");
     let settings = with_shards("set = { \"shard.org.sharedThreads\" = \" 2\" }");
-    assert_eq!(settings.shards.org_memory_mb(), 600, "the 2 shared threads count");
+    assert_eq!(settings.shards.org_memory_mb(), 440, "the 2 shared threads count");
     let settings = with_shards("set = { \"shard.org.loadedMemoryMaxMb\" = \" 20\" }");
     assert_eq!(settings.shards.org_memory_mb(), 280, "the most loaded size counts");
+    let settings = with_shards("set = { \"shard.org.sharedThreadMemoryMb\" = \"16\", \"shard.org.loadedMemoryMaxMb\" = \"20\" }");
+    assert_eq!(settings.shards.org_memory_mb(), 236, "at most the thread and one load: 2 × 100 + 36");
 }
 
 /// A plan whose org needs more than `shard.memoryMb` is a start error that names the plan, its org MiB and the
-/// `shard.memoryMb` (g105 fix wave, item 3). An org of the default sizes has 4 places on its one shared thread (80 MiB
-/// of 20 MiB places). With `shard.memoryMb` 500, 4 idle runtimes count 2 × 140 + 4 × 80 = 600 MiB; the twin with
-/// 1 idle runtime (360 MiB) starts, and the default org (440 MiB) fits too.
+/// `shard.memoryMb` (g105 fix wave, item 3). A shared thread of 320 MiB holds 4 places of 80 MiB. With
+/// `shard.memoryMb` 500, 4 idle runtimes count 2 × 140 + 4 × 80 = 600 MiB; the twin with 1 idle runtime (360 MiB)
+/// starts, and the default org (2 idle runtimes, 440 MiB) fits too.
 #[test]
 fn a_plan_whose_org_does_not_fit_a_shard_is_a_start_error() {
-    let shards = "[shards]\nset = { \"shard.memoryMb\" = \"500\" }\n";
+    let shards = "[shards]\nset = { \"shard.memoryMb\" = \"500\", \"shard.org.sharedThreadMemoryMb\" = \"320\" }\n";
     let plan = |idle: u64| format!("[plans.big.set]\n\"serverCode.sharedIdleRuntimes\" = \"{idle}\"\n{shards}");
     assert!(parse(&plan(1)).is_ok(), "an org of 360 MiB fits a shard of 500 MiB");
     let error = parse(&plan(4)).unwrap_err();

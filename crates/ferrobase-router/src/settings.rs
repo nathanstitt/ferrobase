@@ -333,12 +333,12 @@ impl ShardsSettings {
     }
 
     /// The memory that one org counts in a shard, in MiB, with the `shard.org.*` sizes in force, by the rule of the
-    /// core's `need_mb` (`crates/ferrobase/src/shard/mod.rs`): `writeRuntimes × runtimeMemoryMb + sharedThreads × kept ×
-    /// sharedCallMemoryMb`, where `kept` is the idle runtimes of the router's pin (`CORE_IDLE_RUNTIMES`, the core's
-    /// default), at least 1 and at most the places of a thread (`org_files::places_of_a_thread`). Each runtime also
-    /// counts the growth cap, a quarter of its call memory, and `shard.org.loadedMemoryMaxMb`; the sum is rounded up to a
-    /// whole MiB. With the defaults: 2 × (60 + 80) + 1 × 2 × (60 + 20) = 440 MiB. The count follows the idle default
-    /// through `CORE_IDLE_RUNTIMES`.
+    /// core's `need_mb` (`crates/ferrobase/src/shard/mod.rs`): `writeRuntimes × writePlace + sharedThreads × ofAThread`.
+    /// A place is `shard.org.loadedMemoryMaxMb`, the call memory and the growth cap, a quarter of the call memory.
+    /// `ofAThread` is `kept × place`, at most `sharedThreadMemoryMb + loadedMemoryMaxMb` (one load in progress). `kept`
+    /// is the idle runtimes of the router's pin (`CORE_IDLE_RUNTIMES`, the core's default), at least 1 and at most
+    /// `floor(sharedThreadMemoryMb / place)`. The sum is rounded up to a whole MiB. With the defaults:
+    /// 2 × (60 + 80) + 1 × 1 × (60 + 20) = 360 MiB. The count follows the idle default through `CORE_IDLE_RUNTIMES`.
     #[must_use]
     pub fn org_memory_mb(&self) -> u64 {
         self.org_memory_mb_with(org_files::CORE_IDLE_RUNTIMES)
@@ -363,11 +363,14 @@ impl ShardsSettings {
         let call = size("shard.org.sharedCallMemoryMb", org_files::CORE_SHARED_CALL_MEMORY_MB);
         let thread = size("shard.org.sharedThreadMemoryMb", org_files::CORE_SHARED_THREAD_MEMORY_MB);
         let loaded = size("shard.org.loadedMemoryMaxMb", CORE_LOADED_MEMORY_MAX_MB);
-        let kept = idle.min(org_files::places_of_a_thread(thread, call)).max(1);
         // In quarters of a MiB, as the core counts in bytes.
         let place = |call_memory: u64| loaded.saturating_mul(4).saturating_add(call_memory.saturating_mul(5));
-        let calls = write.saturating_mul(place(runtime)).saturating_add(threads.saturating_mul(kept).saturating_mul(place(call)));
-        calls.div_ceil(4)
+        let call_place = place(call);
+        let places = thread.saturating_mul(4).checked_div(call_place).unwrap_or(0).max(1);
+        let kept = idle.min(places).max(1);
+        let of_a_thread = kept.saturating_mul(call_place).min(thread.saturating_add(loaded).saturating_mul(4));
+        let quarters = write.saturating_mul(place(runtime)).saturating_add(threads.saturating_mul(of_a_thread));
+        quarters.div_ceil(4)
     }
 
     /// The most orgs that `shard.memoryMb` holds: `floor(shard.memoryMb / org memory)`.

@@ -51,8 +51,8 @@ pub const DEFAULT_ORG_LOADED_MEMORY_MAX_MB: usize = 60;
 /// The default of `shard.maxOrgs`, from the measurement of Task 11 of plan 9-1 (`tests/shard_measure.rs`, macOS, a
 /// release build): an org of the example app adds about 10.6 MiB of resident memory and 10 threads to a shard, so the
 /// resident size reaches 75% of the default `shard.memoryMb` (6144 MiB) at about 556 orgs, rounded down to a multiple
-/// of 10. With the default sizes of an org and its 2 idle runtimes (440 MiB of loaded sizes, limits and growth caps), the
-/// memory check of `shard.memoryMb` stops the opens first, at 18 orgs: this cap binds only when an operator sets a higher
+/// of 10. With the default sizes of an org (360 MiB of loaded sizes, limits and growth caps; its shared thread keeps one
+/// runtime), the memory check of `shard.memoryMb` stops the opens first, at 22 orgs: this cap binds only when an operator sets a higher
 /// `shard.memoryMb` or smaller sizes.
 pub const DEFAULT_MAX_ORGS: usize = 550;
 
@@ -185,7 +185,7 @@ impl ShardSettings {
         let place = crate::server_code_settings::place_mb(org.loaded_memory_max_mb, org.shared_call_memory_mb);
         if org.shared_thread_memory_mb < place {
             bail!(
-                "the setting shard.org.sharedThreadMemoryMb ({}) is below the {place} MiB of one call place: shard.org.loadedMemoryMaxMb ({}) and a call of shard.org.sharedCallMemoryMb ({}) with a quarter of it; raise the first or lower the second",
+                "the setting shard.org.sharedThreadMemoryMb ({}) is below the {place} MiB of one call place: shard.org.loadedMemoryMaxMb ({}) and a call of shard.org.sharedCallMemoryMb ({}) with a quarter of it; raise shard.org.sharedThreadMemoryMb or lower shard.org.loadedMemoryMaxMb",
                 org.shared_thread_memory_mb,
                 org.loaded_memory_max_mb,
                 org.shared_call_memory_mb

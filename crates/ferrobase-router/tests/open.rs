@@ -427,11 +427,13 @@ async fn p2_a_shared_plan_fills_a_shard_then_starts_a_second() {
 }
 
 /// P2 (fix round 1 of g105): an org counts its own MiB in the room of a shard. A `shard.memoryMb` of 1400 MiB holds 3
-/// orgs of 440 MiB (`cap = 3`). An org of a plan with 4 idle runtimes counts 2 × 140 + 4 × 80 = 600 MiB: `a` (440) and
-/// `b` (600) use 1040 MiB, so `c` (600) does not fit, and the placement starts a second shard for it before any open.
+/// orgs of 440 MiB (`cap = 3`; a shared thread of 320 MiB holds 4 places of 80 MiB, and the org keeps 2 runtimes). An
+/// org of a plan with 4 idle runtimes counts 2 × 140 + 4 × 80 = 600 MiB: `a` (440) and `b` (600) use 1040 MiB, so `c`
+/// (600) does not fit, and the placement starts a second shard for it before any open.
 #[tokio::test]
 async fn p2_an_org_with_more_idle_runtimes_counts_its_larger_memory() {
-    let world = World::start(Mode::Direct, "cap = 3\n[shards.set]\n\"shard.memoryMb\" = \"1400\"\n", false).await;
+    let shards = "cap = 3\n[shards.set]\n\"shard.memoryMb\" = \"1400\"\n\"shard.org.sharedThreadMemoryMb\" = \"320\"\n";
+    let world = World::start(Mode::Direct, shards, false).await;
     for (n, (slug, plan)) in [("a", "shared"), ("b", "idle4"), ("c", "idle4")].into_iter().enumerate() {
         world.ready(slug, plan, u8::try_from(n).unwrap() + 1).await;
         world.get(slug).await.unwrap();

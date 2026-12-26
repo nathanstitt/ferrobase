@@ -98,8 +98,8 @@ async fn build_and_run(
     signals: &mut Signals,
 ) -> anyhow::Result<Outcome> {
     let web = dir.join("web");
-    // The test servers of the run read `serverCode.loadedMemoryMaxMb` from the environment and the `package.json` of the
-    // app, so the check load of the build has it too (G148). `dir` holds no configuration of its own.
+    // The test servers of the run read `serverCode.loadedMemoryMaxMb` from the environment, so the check load of the build
+    // reads it there too (G148). `dir` holds no configuration of its own.
     let auth = crate::AuthStart { no_config: true, ..crate::AuthStart::default() };
     let layers = crate::serve_settings::layers(dir, Some(app), None, &auth)?;
     let loaded_mb = crate::serve_settings::loaded_memory_max_mb_of(&layers, &crate::serve_settings::registry()?)?;
