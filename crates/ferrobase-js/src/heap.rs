@@ -70,7 +70,8 @@ impl Heap {
 /// The allocator of one runtime: `RustAllocator` (the global allocator of Rust), with the count and the limit of `Heap`.
 pub(crate) struct CountingAllocator(pub(crate) Arc<Heap>);
 
-// SAFETY: unsafe approved by the owner 2026-12-25 for G125. It is the one `unsafe` of this file. The type does no memory
+// SAFETY: unsafe approved by the owner 2026-12-25 for G125. It is the one `unsafe impl` of this file, and each
+// `unsafe` below is in it. The type does no memory
 // operation of its own: `RustAllocator` does each one, and this type only counts and refuses. So the invariants of the
 // trait are those of `RustAllocator`, which this type keeps:
 // - Size and alignment: each size goes to `RustAllocator` unchanged, and each block that it gives goes to QuickJS

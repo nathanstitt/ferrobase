@@ -878,11 +878,17 @@ pub fn shared_settings(threads: usize, places: usize) -> PoolSettings {
         server_sessions: 1,
         shared_threads: threads,
         shared_call_memory_bytes: CALL_MEMORY,
-        shared_thread_memory_bytes: places * CALL_MEMORY,
+        shared_thread_memory_bytes: thread_memory(places),
         turn_limit: Duration::from_secs(3600),
         after_calls: 1000,
         ..PoolSettings::default()
     }
+}
+
+/// The memory of a shared thread with room for `places` runtimes of `CALL_MEMORY` that have a loaded size of at most
+/// 2 MiB (G125). Up to 9 places, the settings give the same count of places.
+pub fn thread_memory(places: usize) -> usize {
+    places * ferrobase_js::place_bytes(0, CALL_MEMORY) + (places * 2 * 1024 * 1024).min(CALL_MEMORY)
 }
 
 /// The tokio runtime of a test of the shared threads: the calls run on it, and the test thread waits on their results.

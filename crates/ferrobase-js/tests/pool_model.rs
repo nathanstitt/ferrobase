@@ -156,7 +156,7 @@ fn settings() -> PoolSettings {
         server_sessions: 2,
         shared_threads: 1,
         shared_call_memory_bytes: CALL_MEMORY,
-        shared_thread_memory_bytes: 8 * CALL_MEMORY,
+        shared_thread_memory_bytes: support::thread_memory(8),
         turn_limit: Duration::from_millis(30),
         after_calls: 8,
         ..PoolSettings::default()

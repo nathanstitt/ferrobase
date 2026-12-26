@@ -623,8 +623,10 @@ pub(crate) struct Threads {
     /// Wakes the limits of the calls that the test holds (feature `test-support`).
     #[cfg(feature = "test-support")]
     limits: tokio::sync::Notify,
-    /// The places of one thread.
+    /// The places of one thread, before the loaded size of its runtimes (`Threads::capacity`).
     places: usize,
+    /// The memory of the call runtimes of one thread.
+    thread_memory: usize,
     /// The memory of one place: the memory limit of a call runtime of the thread (`RuntimeKind::Shared`).
     call_memory: usize,
     /// The places that `after` runs take at most.
@@ -657,7 +659,7 @@ impl Threads {
     pub(crate) fn new(
         threads: Vec<RuntimeThread>,
         generation: &Arc<Generation>,
-        places: usize,
+        (places, thread_memory): (usize, usize),
         (after_calls, route_calls, stream_calls, registry_calls, listener_calls): (usize, usize, usize, usize, usize),
         serial: bool,
         start: ThreadStart,
@@ -696,6 +698,7 @@ impl Threads {
             #[cfg(feature = "test-support")]
             limits: tokio::sync::Notify::new(),
             places,
+            thread_memory,
             call_memory,
             after_calls,
             route_calls,
@@ -813,6 +816,12 @@ impl Threads {
         crate::call::places_of(memory.unwrap_or(self.call_memory), self.call_memory)
     }
 
+    /// The places that a thread whose runtimes have `loaded` bytes gives at one time: each place holds the loaded size,
+    /// the growth cap and the call memory (`pool::place_bytes`, G125). At least 1, and at most `places`.
+    fn capacity(&self, loaded: usize) -> usize {
+        (self.thread_memory / crate::pool::place_bytes(loaded, self.call_memory).max(1)).clamp(1, self.places.max(1))
+    }
+
     /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the
     /// generation `only` (old or not), or with `None` a slot of the current generation. Each cap counts places.
     fn choose(&self, state: &State, class: Class, only: Option<u64>, weight: usize) -> Option<usize> {
@@ -855,7 +864,9 @@ impl Threads {
             // The kept places of a thread only grow: a kept runtime is never dropped, so its places come free only with
             // a new thread in the slot, and each path that ends or adds a thread wakes the waiters.
             let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept_places);
-            if slot.places.saturating_add(kept).saturating_add(weight) > self.places {
+            // A call that needs more places than the thread has takes them all, so that it does not wait for ever.
+            let capacity = thread.runtime().as_ref().map_or(0, |runtime| self.capacity(runtime.loaded_bytes()));
+            if slot.places.saturating_add(kept).saturating_add(weight.min(capacity)) > capacity {
                 continue;
             }
             if best.is_none_or(|(_, places)| slot.places < places) {

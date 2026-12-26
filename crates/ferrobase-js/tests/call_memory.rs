@@ -65,21 +65,89 @@ fn assert_retired_at_the_cap(events: &Events) {
     }
 }
 
+/// Package B is about 4.9 MiB of code, as the core of TinyCld is (measured on macOS before G125: a route call that does
+/// nothing took 1,117 KiB with the engine alone and 6,106 KiB with TinyCld core). Package A reads 12 MiB of the 16 MiB of
+/// its call: with the code of B in the limit, that does not fit.
 #[test]
 fn a_large_module_of_package_b_does_not_lower_the_rows_of_package_a() {
     let reads = "import { jobs } from 'ferrobase:server'
-jobs.define('read', () => { const rows = []; for (let i = 0; i < 10; i++) rows.push('r'.repeat(1 << 20)); return rows.length })
+jobs.define('read', () => { const rows = []; for (let i = 0; i < 12; i++) rows.push('r'.repeat(1 << 20)); return rows.length })
 ";
-    let large = "const table = 'b'.repeat(8 << 20)
-export const size = () => table.length
-";
-    let (pool, runtime, events) = start(packages(&[("notes", reads), ("crm", large)], &[]), shared_settings(1, 1));
+    let filler = "x".repeat(1000);
+    let large: String = (0..5000).map(|i| format!("export const f{i} = () => '{filler}{i}'\n")).collect();
+    let (pool, runtime, events) = start(packages(&[("notes", reads), ("crm", &large)], &[]), shared_settings(1, 1));
     let read = spawn_job(&runtime, &pool, "read", HOUR);
-    assert_eq!(job_result(&read, "the read"), Ok("10".to_string()));
+    assert_eq!(job_result(&read, "the read"), Ok("12".to_string()));
     let loaded = events.named("runtime_memory_loaded");
     let first = loaded.first().unwrap_or_else(|| panic!("no runtime_memory_loaded"));
     assert_eq!(number(first, "packages"), 2);
-    assert!(number(first, "bytes") > 8 * MIB, "{first:?}");
+    assert!(number(first, "bytes") > 9 * MIB / 2, "{first:?}");
+}
+
+/// A place of a thread holds the loaded size of a runtime, the growth cap and the call memory. A thread of 4 times the
+/// call memory and the cap, with a bundle of about 11 MiB, has room for 2 runtimes. A raised call that needs more places
+/// than that runs alone.
+#[test]
+fn a_place_of_a_thread_holds_the_loaded_size_and_the_growth_cap() {
+    let settings =
+        PoolSettings { idle_runtimes: 0, shared_thread_memory_bytes: 4 * (CALL_MEMORY + CALL_MEMORY / 4), ..shared_settings(1, 4) };
+    // Each package has the body, so the bundle holds it two times.
+    let body = "const big = 'b'.repeat(9 << 19)\n";
+    let routes = RoutePool::start_with(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], settings, body);
+    let calls: Vec<_> = ["a", "b", "c"].iter().map(|gate| routes.spawn_route("crm", &format!("/big/{gate}"))).collect();
+    routes.pool.wait_for_counts(|counts| counts.shared_calls + counts.waiting_calls == 3 && counts.shared_calls >= 2);
+    assert_eq!((routes.pool.counts().shared_calls, routes.pool.counts().waiting_calls), (2, 1));
+    let raised = routes.spawn_route("notes", "/big/raised");
+    for gate in ["a", "b", "c", "raised"] {
+        routes.pool.open_for_tests(gate);
+    }
+    for call in calls.into_iter().chain([raised]) {
+        assert_eq!(routes.status(call), 200);
+    }
+}
+
+/// Each chunk that a call loads moves the loaded size, so that data can follow it. That rise is at most one call memory
+/// above the first loaded size: 8 chunks with 3 MiB of data each pass it at the sixth call.
+#[test]
+fn a_runtime_whose_chunks_raise_the_loaded_size_past_one_call_memory_is_retired() {
+    let imports: String = (0..8).map(|i| format!("() => import('./notes_c{i}.js'),\n")).collect();
+    let code = format!(
+        "import {{ routes }} from 'ferrobase:server'
+const chunks = [
+{imports}]
+const kept = []
+let calls = 0
+routes.get('/chunk', async () => {{
+    await chunks[calls++]()
+    kept.push('d'.repeat(3 << 20))
+    return new Response(null, {{ status: 200 + calls }})
+}}, {{ public: true }})
+"
+    );
+    let names: Vec<String> = (0..8).map(|i| format!("server/notes_c{i}.js")).collect();
+    let chunks: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "export const part = 1\n")).collect();
+    let settings = PoolSettings { idle_runtimes: 1, ..shared_settings(1, 2) };
+    let (pool, runtime, events) = start(packages(&[("notes", &code)], &chunks), settings);
+    let routes = RoutePool { pool, runtime, events };
+    let statuses: Vec<u16> = (0..7).map(|_| routes.status(routes.spawn_route("notes", "/chunk"))).collect();
+    assert_eq!(statuses, [201, 202, 203, 204, 205, 206, 201]);
+    assert_eq!(routes.events.named("runtime_retired_memory").len(), 1);
+}
+
+#[test]
+fn a_kept_runtime_that_ran_out_of_memory_is_not_used_again() {
+    let code = "import { jobs } from 'ferrobase:server'
+let calls = 0
+jobs.define('count', () => ++calls)
+jobs.define('many', () => { const a = []; for (;;) a.push({ i: a.length }) })
+";
+    let settings = PoolSettings { idle_runtimes: 1, ..shared_settings(1, 2) };
+    let (pool, runtime, _events) = start(packages(&[("notes", code)], &[]), settings);
+    let run = |name: &str| job_result(&spawn_job(&runtime, &pool, name, HOUR), name);
+    assert_eq!(run("count"), Ok("1".to_string()));
+    assert_eq!(run("count"), Ok("2".to_string()));
+    assert_eq!(run("many"), Err(ferrobase_js::CallError::OutOfMemory));
+    assert_eq!(run("count"), Ok("1".to_string()));
 }
 
 /// The loaded size of a runtime of a package whose seed chunk is `chunk`, in a pool with `seed`.

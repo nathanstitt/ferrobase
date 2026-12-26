@@ -123,8 +123,8 @@ fn dev_resolves_the_defaults_of_idle_runtimes_and_after_runs() {
         let server = start_dev_command(command);
         let line = settings_line(&server);
         let threads: usize = field_of(&line, "shared_threads").parse().unwrap();
-        let places = field_of(&line, "shared_thread_memory_mb").parse::<usize>().unwrap()
-            / field_of(&line, "shared_call_memory_mb").parse::<usize>().unwrap();
+        let bytes = |field: &str| field_of(&line, field).parse::<usize>().unwrap() * 1024 * 1024;
+        let places = ferrobase_js::places_in(bytes("shared_thread_memory_mb"), bytes("shared_call_memory_mb"));
         let after = (2 * threads).min(threads * places / 2).max(1).to_string();
         assert_eq!(field_of(&line, "shared_idle_runtimes"), "2", "{args:?}: {line}");
         assert_eq!(field_of(&line, "after_hook_concurrency"), after, "{args:?}: {line}");

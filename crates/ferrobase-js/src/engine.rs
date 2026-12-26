@@ -234,12 +234,13 @@ fn interrupt(ends: &Mutex<Ends>, heap: &Heap, control: &Control, timer: &dyn Hoo
     if ends.fired.is_some() {
         return true;
     }
-    if heap.refused() {
-        ends.fired = Some(Fired::Memory);
-        return true;
-    }
+    // The halt comes first: a stop of the thread wins over a refusal of the same turn.
     if let Some(halt) = control.halt() {
         ends.fired = Some(halt);
+        return true;
+    }
+    if heap.refused() {
+        ends.fired = Some(Fired::Memory);
         return true;
     }
     if ends.earliest().is_none() && ends.cpu.is_none() {
@@ -349,6 +350,8 @@ pub(crate) struct Unit {
     /// The size that does not count against the growth cap: the size after the load, or after the last call that loaded
     /// a chunk.
     loaded: Cell<usize>,
+    /// The size after the load. `loaded` never counts as more than one call memory above it.
+    first_loaded: Cell<usize>,
     /// The chunks that the loader of this runtime declared, and that count at `loaded`.
     chunks: Arc<AtomicUsize>,
     chunks_at_loaded: Cell<usize>,
@@ -396,6 +399,7 @@ impl Unit {
             memory,
             heap,
             loaded: Cell::new(0),
+            first_loaded: Cell::new(0),
             chunks: Arc::new(AtomicUsize::new(0)),
             chunks_at_loaded: Cell::new(0),
             reusable: match start.kind {
@@ -414,6 +418,7 @@ impl Unit {
         }
         let used = self.heap.used();
         self.loaded.set(used);
+        self.first_loaded.set(used);
         self.chunks_at_loaded.set(self.chunks.load(Ordering::SeqCst));
         self.heap.set_limit(used.saturating_add(self.memory));
     }
@@ -421,7 +426,9 @@ impl Unit {
     /// At the end of a call, for a runtime that would serve another one (G125): true when the next call can have it. Its
     /// call memory is then above what the runtime holds now. False when the runtime keeps more than the growth cap (a
     /// quarter of the call memory) above its loaded size. The GC runs only above half of that cap, or after a call that
-    /// loaded a chunk. A chunk is code, which the runtime keeps for good, so it moves the loaded size.
+    /// loaded a chunk. A chunk is code, which the runtime keeps for good, so it moves the loaded size. The loaded size
+    /// takes the data of that call with it, so it also retires the runtime when it is more than one call memory above the
+    /// size after the load.
     async fn keep_after_call(&self) -> bool {
         if self.heap.refused() {
             return false;
@@ -431,6 +438,10 @@ impl Unit {
         let chunk_loaded = chunks != self.chunks_at_loaded.get();
         if chunk_loaded || self.heap.used() > self.loaded.get().saturating_add(cap / 2) {
             self.runtime.run_gc().await;
+            // A refusal in the GC: the runtime is not used again.
+            if self.heap.refused() {
+                return false;
+            }
         }
         let used = self.heap.used();
         if chunk_loaded {
@@ -438,12 +449,13 @@ impl Unit {
             self.loaded.set(used);
         }
         let loaded = self.loaded.get();
-        if used > loaded.saturating_add(cap) {
+        if used > loaded.saturating_add(cap) || loaded > self.first_loaded.get().saturating_add(self.memory) {
             tracing::warn!(
                 used,
                 loaded,
                 cap,
-                "runtime_retired_memory: a runtime kept more than a quarter of the call memory and is not used again"
+                first_loaded = self.first_loaded.get(),
+                "runtime_retired_memory: a runtime kept too much memory above its load and is not used again"
             );
             return false;
         }
@@ -1175,6 +1187,7 @@ impl Engine {
         if !unit.reusable {
             unit.measure_loaded(true).await;
         }
+        control.note_loaded(unit.loaded.get());
         tracing::info!(
             bytes = unit.loaded.get(),
             packages = start.bundle.packages.len(),
@@ -2110,6 +2123,32 @@ mod table_key_tests {
         assert_eq!(canonical(&base), canonical(&route()));
         let nan = RawRegistration { public: Some(f64::NAN), ..route() };
         assert_eq!(canonical(&nan), canonical(&nan.clone()));
+    }
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use std::sync::{Arc, Mutex};
+
+    use rquickjs::allocator::Allocator;
+
+    use super::{Ends, Fired, interrupt};
+    use crate::heap::{CountingAllocator, Heap};
+    use crate::runtime::{Control, EngineCounts};
+
+    /// A stop of the thread and a refusal of the heap in one turn: the stop wins, so the call does not end as an
+    /// out-of-memory call and the thread ends.
+    #[test]
+    fn a_stop_wins_over_a_refusal() {
+        let heap = Heap::new();
+        heap.set_limit(0);
+        assert!(CountingAllocator(heap.clone()).alloc(1).is_null());
+        assert!(heap.refused());
+        let control: Arc<Control> = Arc::new(Control::new(1, EngineCounts::new()));
+        control.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ends = Mutex::new(Ends::default());
+        assert!(interrupt(&ends, &heap, &control, &ferrobase_data::SystemTimer));
+        assert_eq!(ends.into_inner().unwrap().fired, Some(Fired::Stop));
     }
 }
 

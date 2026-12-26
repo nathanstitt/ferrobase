@@ -146,7 +146,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["files.maxUploadMb"], "5", "the plan's value of a ceiling wins");
     assert_eq!(set["mail.from"], "a@example.test");
     assert_eq!(set["sync.maxConnections"], "10000");
-    assert_eq!(set["routes.calls"], "2", "half of the 4 places of one shared thread");
+    assert_eq!(set["routes.calls"], "1", "half of the 3 places of one shared thread");
     assert_eq!(set["serverCode.jobConcurrency"], "4");
     assert_eq!(set.get("serverCode.sharedIdleRuntimes").map(String::as_str), Some("2"), "pinned to the core's default (g105)");
     assert!(set.keys().all(|key| !key.starts_with("shard.")), "no shard.* key: {set:?}");
@@ -176,26 +176,26 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     }
 
     // The default scheme and port, and other shard sizes.
-    // An org of two shared threads counts 2 × 64 + 2 × 2 × 16 = 192 MiB: 8192 MiB fits 42, below the default cap.
-    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 42\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
+    // An org of two shared threads counts (2 × 64 + 2 × 2 × 16) × 5/4 = 240 MiB: 8192 MiB fits 34, below the default cap.
+    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 34\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
     let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
     assert_eq!(set.get("http.publicUrl").map(String::as_str), Some("https://acme.example.test"));
     assert_eq!(set.get(BACKUP_PREFIX_KEY), None, "a local store: no prefix");
     assert_eq!(set.get(FILES_PREFIX_KEY), None, "a local store: no prefix");
-    assert_eq!(set["routes.calls"], "4", "half of the 8 places of two shared threads");
+    assert_eq!(set["routes.calls"], "3", "half of the 6 places of two shared threads");
     assert_eq!(set["serverCode.jobConcurrency"], "8");
-    assert_eq!(set["serverCode.afterHookConcurrency"], "4");
+    assert_eq!(set["serverCode.afterHookConcurrency"], "3", "not more than half of the places");
 
-    // Two shared threads of 128 places: the route calls are half of the places, the `after` runs two for each thread
+    // Two shared threads of 102 places: the route calls are half of the places, the `after` runs two for each thread
     // (the core's rule of g105, `AFTER_RUNS_PER_THREAD`).
-    let sizes = "[plans.basic]\n\n[shards]\ncap = 42\nset = { \"shard.org.sharedThreads\" = \"2\", \"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
+    let sizes = "[plans.basic]\n\n[shards]\ncap = 34\nset = { \"shard.org.sharedThreads\" = \"2\",\"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
     let (_parent, root, settings) = world("", sizes);
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
     let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
-    assert_eq!(set["routes.calls"], "128", "half of the 256 places of two shared threads");
+    assert_eq!(set["routes.calls"], "102", "half of the 204 places of two shared threads");
     assert_eq!(set["serverCode.afterHookConcurrency"], "4", "two for each shared thread");
     assert_eq!(set["serverCode.sharedIdleRuntimes"], "2");
 }

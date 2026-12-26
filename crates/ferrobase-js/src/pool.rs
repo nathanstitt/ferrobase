@@ -253,11 +253,11 @@ impl PoolSettings {
         (self.shared_threads.saturating_mul(self.places_of_a_thread()) / 2).max(1)
     }
 
-    /// The calls at one time on one shared thread: `shared_thread_memory_bytes / shared_call_memory_bytes`
-    /// (128 with the defaults). 0 when the total is below the memory of one call: `Pool::start` refuses that.
+    /// The places of one shared thread (`places_in`; 102 with the defaults). A thread gives fewer places at one time
+    /// when the loaded size of its runtimes does not leave room for them.
     #[must_use]
     pub fn places_of_a_thread(&self) -> usize {
-        self.shared_thread_memory_bytes.checked_div(self.shared_call_memory_bytes).unwrap_or(0)
+        places_in(self.shared_thread_memory_bytes, self.shared_call_memory_bytes)
     }
 
     /// The idle runtimes that each shared thread keeps: every place with `always_reuse_runtimes`, else `idle_runtimes`.
@@ -660,6 +660,23 @@ struct Loaded {
     generation: Arc<Generation>,
 }
 
+/// The memory that one runtime of a call can hold: its loaded size, the call memory, and the growth cap (a quarter of
+/// the call memory; G125).
+#[must_use]
+pub fn place_bytes(loaded: usize, call_memory: usize) -> usize {
+    loaded.saturating_add(call_memory).saturating_add(call_memory / 4)
+}
+
+/// The places of a shared thread of `thread_memory` bytes before the loaded size is known: one for each
+/// `place_bytes(0, call_memory)`, and at least 1 when the thread holds the memory of one call. 0 when it does not.
+#[must_use]
+pub fn places_in(thread_memory: usize, call_memory: usize) -> usize {
+    if call_memory == 0 || thread_memory < call_memory {
+        return 0;
+    }
+    (thread_memory / place_bytes(0, call_memory)).max(1)
+}
+
 /// The first load of a shared thread runs under the limit of a call.
 fn shared_start(settings: &PoolSettings) -> ThreadStart {
     ThreadStart {
@@ -940,7 +957,7 @@ impl Pool {
             threads: Threads::new(
                 shared_threads,
                 &generation,
-                settings.places_of_a_thread(),
+                (settings.places_of_a_thread(), settings.shared_thread_memory_bytes),
                 (
                     settings.after_calls,
                     settings.route_calls,

@@ -144,7 +144,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!((public_url, development), (None, false), "the start sets them, not a flag");
     assert_eq!(max_change_bytes, 256 * 1024 * 1024);
     assert_eq!(listeners, ferrobase::listener_settings::ListenerSettings::default());
-    assert_eq!(settings.pool().listener_calls, (shared_threads * 128 / 4).max(1), "a quarter of the places");
+    assert_eq!(settings.pool().listener_calls, (shared_threads * 102 / 4).max(1), "a quarter of the places");
     assert_eq!(got_write_runtimes, write_runtimes);
     assert_eq!(got_shared_threads, shared_threads);
     assert_eq!(runtime_memory_mb, 128);
@@ -177,7 +177,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(job_retry_base, ms(10_000));
     assert_eq!(job_retry_max, ms(3_600_000));
     assert_eq!(failed_job_retention, 7 * day);
-    assert_eq!(route_calls, (shared_threads * 128 / 2).max(1));
+    assert_eq!(route_calls, (shared_threads * 102 / 2).max(1));
     assert_eq!(route_wait, ms(5000));
     assert_eq!(route_body_limit_mb, 1);
     assert_eq!(route_stream_limit_mb, 1024);
@@ -185,7 +185,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert!(fetch_allow_cidr.is_empty());
     assert_eq!(fetch_calls, 8);
     assert_eq!(fetch_connections, 256);
-    assert_eq!(settings.pool().places_of_a_thread(), 128);
+    assert_eq!(settings.pool().places_of_a_thread(), 102);
     assert!(write_runtimes + shared_threads >= 3);
     // No flag gives the defaults.
     assert_eq!(settings_of(&[]), settings);
@@ -199,7 +199,7 @@ fn a_default_follows_the_flags_that_are_given() {
     assert_eq!(four.write_runtimes, cores().saturating_sub(4).max(2));
     assert_eq!(settings_of(&["--shared-threads", "4", "--job-concurrency", "3"]).job_concurrency, 3);
     // Two places for each thread: half of the 8 places (4) is below two for each thread (8).
-    assert_eq!(settings_of(&["--shared-threads", "4", "--shared-thread-memory-mb", "32"]).after_hook_concurrency, 4 * 2 / 2);
+    assert_eq!(settings_of(&["--shared-threads", "4", "--shared-thread-memory-mb", "40"]).after_hook_concurrency, 4 * 2 / 2);
     // One place on one thread: at least 1.
     assert_eq!(settings_of(&["--shared-threads", "1", "--shared-thread-memory-mb", "16"]).after_hook_concurrency, 1);
     assert_eq!(settings_of(&["--write-runtimes", "9"]).server_sessions, 4);
@@ -356,8 +356,9 @@ fn read_hold_max_defaults_to_600000() {
 
 /// `--call-memory-max-mb` / `serverCode.callMemoryMaxMb` (plan user-sql-read, ruling 16): the most memory that a package
 /// can give the call of one of its routes (`routeMemoryMb`), 256 MiB by default. It reaches the pool in bytes. A value
-/// below `--shared-call-memory-mb`, or above the whole places of a thread (`floor(--shared-thread-memory-mb /
-/// --shared-call-memory-mb) * --shared-call-memory-mb`), refuses the start with the names; the equal values pass.
+/// below `--shared-call-memory-mb`, or above the call memory of the whole places of a thread
+/// (`floor(--shared-thread-memory-mb / (1.25 * --shared-call-memory-mb)) * --shared-call-memory-mb`), refuses the start
+/// with the names; the equal values pass.
 #[test]
 fn call_memory_max_defaults_to_256_and_is_checked() {
     let default = settings_of(&[]);
@@ -377,28 +378,29 @@ fn call_memory_max_defaults_to_256_and_is_checked() {
     assert!(from_file.contains("--call-memory-max-mb") && from_file.contains("ferrobase.toml"), "{from_file}");
     let low_end = settings_of(&["--call-memory-max-mb", "16"]);
     assert_eq!(low_end.call_memory_max_mb, 16);
-    let high_end = settings_of(&["--shared-thread-memory-mb", "128", "--call-memory-max-mb", "128"]);
-    assert_eq!(high_end.call_memory_max_mb, 128);
+    // 6 places of 20 MiB.
+    let high_end = settings_of(&["--shared-thread-memory-mb", "128", "--call-memory-max-mb", "96"]);
+    assert_eq!(high_end.call_memory_max_mb, 96);
     let error = parse(&["--call-memory-max-mb", "0"]).unwrap_err();
     assert!(error.to_string().contains("--call-memory-max-mb"), "{error}");
     // The default follows the sizes that are given: it stays between the memory of a call and of the whole places of a
     // thread.
-    assert_eq!(settings_of(&["--shared-thread-memory-mb", "128"]).call_memory_max_mb, 128);
+    assert_eq!(settings_of(&["--shared-thread-memory-mb", "128"]).call_memory_max_mb, 96);
     assert_eq!(settings_of(&["--shared-call-memory-mb", "512"]).call_memory_max_mb, 512);
 }
 
-/// A thread memory that is not a whole number of places: the most memory of a call is the memory of the whole places
-/// of a thread, `floor(thread / call) * call`. A thread of 100 MiB has 6 places of 16 MiB, so 96 MiB at most.
+/// A thread memory that is not a whole number of places: the most memory of a call is the call memory of the whole
+/// places of a thread. A thread of 100 MiB has 5 places of 20 MiB, so calls of 16 MiB have 80 MiB at most.
 #[test]
 fn call_memory_max_is_a_whole_number_of_places() {
     let sizes = ["--shared-thread-memory-mb", "100", "--shared-call-memory-mb", "16"];
-    assert_eq!(settings_of(&sizes).call_memory_max_mb, 96, "the default is clamped to the whole places of a thread");
-    let whole = settings_of(&[&sizes[..], &["--call-memory-max-mb", "96"]].concat());
-    assert_eq!(whole.call_memory_max_mb, 96);
+    assert_eq!(settings_of(&sizes).call_memory_max_mb, 80, "the default is clamped to the whole places of a thread");
+    let whole = settings_of(&[&sizes[..], &["--call-memory-max-mb", "80"]].concat());
+    assert_eq!(whole.call_memory_max_mb, 80);
     let above = parse(&[&sizes[..], &["--call-memory-max-mb", "100"]].concat()).unwrap();
     let error = format!("{:#}", above.settings().unwrap_err());
     assert!(
-        error.contains("--call-memory-max-mb (100)") && error.contains("--shared-thread-memory-mb (100)") && error.contains("96"),
+        error.contains("--call-memory-max-mb (100)") && error.contains("--shared-thread-memory-mb (100)") && error.contains("80"),
         "{error}"
     );
 }
@@ -736,7 +738,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         ..ServerCodeSettings::default()
     };
     let pool = settings.pool();
-    assert_eq!(pool.places_of_a_thread(), 7);
+    assert_eq!(pool.places_of_a_thread(), 5);
     let PoolSettings {
         write_runtimes,
         shared_threads,
@@ -783,11 +785,11 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert!(!settings.jobs().wait_for_after);
     assert!(registries.decls().is_empty());
     assert_eq!(*package_config, ferrobase_js::PackageConfig::default());
-    // A quarter of 2 threads of 7 places.
-    assert_eq!(registry_calls, 3);
+    // A quarter of 2 threads of 5 places.
+    assert_eq!(registry_calls, 2);
     assert_eq!(registry_wait, Duration::from_secs(5));
     // A quarter of the places too (plan 3c-2, ruling 11).
-    assert_eq!(listener_calls, 3);
+    assert_eq!(listener_calls, 2);
     assert_eq!(listener_wait, Duration::from_secs(5));
     assert_eq!(write_runtimes, 3);
     assert_eq!(shared_threads, 2);
@@ -827,8 +829,8 @@ fn the_pool_settings_come_from_the_server_code_settings() {
 #[test]
 fn the_default_route_calls_follow_the_places() {
     let two = settings_of(&["--shared-threads", "2", "--shared-call-memory-mb", "9", "--shared-thread-memory-mb", "63"]);
-    // 2 shared threads of 7 places: half of 14.
-    assert_eq!((two.route_calls, two.pool().route_calls), (7, 7));
+    // 2 shared threads of 5 places: half of 10.
+    assert_eq!((two.route_calls, two.pool().route_calls), (5, 5));
     let derived = settings_of(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]);
     assert_eq!(derived.route_calls, ferrobase::MAX_ROUTE_CALLS);
     assert_eq!(settings_of(&["--route-calls", "5"]).pool().route_calls, 5);

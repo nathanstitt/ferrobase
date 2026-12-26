@@ -596,8 +596,8 @@ fn the_live_idle_runtimes_are_the_effective_count() {
         server.end_stdin();
         let line = std::fs::read_to_string(&log).unwrap();
         let line = line.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {line}"));
-        let places = field_of(line, "shared_thread_memory_mb").parse::<u64>().unwrap()
-            / field_of(line, "shared_call_memory_mb").parse::<u64>().unwrap();
+        let bytes = |field: &str| field_of(line, field).parse::<usize>().unwrap() * 1024 * 1024;
+        let places = ferrobase_js::places_in(bytes("shared_thread_memory_mb"), bytes("shared_call_memory_mb"));
         let expected = match case {
             "default" => 2,
             "given" => 3,

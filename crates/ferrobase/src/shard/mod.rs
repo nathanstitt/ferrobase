@@ -1431,18 +1431,19 @@ mod tests {
     }
 
     /// Ruling 12 and g105: the need of an org of the default sizes: 2 write runtimes of 64 MiB, and on its one shared
-    /// thread (4 places of 16 MiB) one call place for each idle runtime that it keeps, at least 1 and at most 4. The kept
+    /// thread (3 places of 16 MiB) one call place for each idle runtime that it keeps, at least 1 and at most 3. Each
+    /// runtime also counts the growth cap, a quarter of its call memory (G125): 80 and 20 MiB. The kept
     /// count is `serverCode.sharedIdleRuntimes` of the supervisor's `set` (the router pins 2), else the core's default 2.
     #[test]
     fn the_need_of_an_org_counts_its_idle_runtimes() {
         let set = |value: &str| BTreeMap::from([("serverCode.sharedIdleRuntimes".to_string(), value.to_string())]);
         let sizes = OrgSizes::default();
-        assert_eq!(need_mb(&sizes, &BTreeMap::new()), 2 * 64 + 2 * 16, "no value in set: the core's default of 2");
-        assert_eq!(need_mb(&sizes, &set("2")), 2 * 64 + 2 * 16, "the router's pin");
-        assert_eq!(need_mb(&sizes, &set("0")), 2 * 64 + 16, "no idle runtime: still the place of one call");
-        assert_eq!(need_mb(&sizes, &set("3")), 2 * 64 + 3 * 16);
-        assert_eq!(need_mb(&sizes, &set("9")), 2 * 64 + 4 * 16, "no more than the 4 places of the thread");
-        assert_eq!(need_mb(&sizes, &set("x")), 2 * 64 + 2 * 16, "a value that is not a number (the boot refuses it): the default");
+        assert_eq!(need_mb(&sizes, &BTreeMap::new()), 2 * 80 + 2 * 20, "no value in set: the core's default of 2");
+        assert_eq!(need_mb(&sizes, &set("2")), 2 * 80 + 2 * 20, "the router's pin");
+        assert_eq!(need_mb(&sizes, &set("0")), 2 * 80 + 20, "no idle runtime: still the place of one call");
+        assert_eq!(need_mb(&sizes, &set("3")), 2 * 80 + 3 * 20);
+        assert_eq!(need_mb(&sizes, &set("9")), 2 * 80 + 3 * 20, "no more than the 3 places of the thread");
+        assert_eq!(need_mb(&sizes, &set("x")), 2 * 80 + 2 * 20, "a value that is not a number (the boot refuses it): the default");
     }
 
     /// The Task 5 ruling I2: the total only grows, and a flush that comes late adds nothing twice.

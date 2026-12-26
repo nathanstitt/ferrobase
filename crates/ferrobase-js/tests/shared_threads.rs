@@ -47,7 +47,8 @@ fn a_call_that_waits_on_a_shared_thread_holds_no_os_thread() {
             server_sessions: 1,
             shared_threads: 4,
             shared_call_memory_bytes: CALL_MEMORY,
-            shared_thread_memory_bytes: 128 * CALL_MEMORY,
+            // 140 places of the settings: with the loaded size, each thread still has room for 128 of the 512 calls.
+            shared_thread_memory_bytes: support::thread_memory(140),
             turn_limit: Duration::from_secs(3600),
             after_calls: 1000,
             ..PoolSettings::default()

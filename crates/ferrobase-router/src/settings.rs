@@ -29,7 +29,7 @@ pub const DEFAULT_IDLE_MINUTES: u64 = 30;
 
 /// The largest `shard.maxOrgs` of the core (`ferrobase_shard_protocol::MAX_ORGS`, the one value that the shard reads): a derived
 /// `shards.cap` is never above it. With no `shards.cap` in the file, the cap is the largest that fits: the orgs that
-/// `shard.memoryMb` holds (`ShardsSettings::most_orgs`; 51 orgs of 160 MiB in the default 8192 MiB, 46 in 90% of an
+/// `shard.memoryMb` holds (`ShardsSettings::most_orgs`; 40 orgs of 200 MiB in the default 8192 MiB, 36 in 90% of an
 /// 8 GiB `shards.memoryMb`; the numbers follow the default sizes and idle runtimes), the orgs that `shards.pids` holds,
 /// and this bound.
 const CORE_MOST_ORGS: u64 = ferrobase_shard_protocol::MAX_ORGS;
@@ -201,8 +201,9 @@ impl ShardsSettings {
     /// The memory that one org counts in a shard, in MiB, with the `shard.org.*` sizes in force, by the rule of the
     /// core's `need_mb` (`crates/ferrobase/src/shard/mod.rs`): `writeRuntimes × runtimeMemoryMb + sharedThreads × kept ×
     /// sharedCallMemoryMb`, where `kept` is the idle runtimes of the router's pin (`CORE_IDLE_RUNTIMES`, the core's
-    /// default), at least 1 and at most the places of a thread (`sharedThreadMemoryMb / sharedCallMemoryMb`). With the
-    /// defaults: 2 × 64 + 1 × 2 × 16 = 160 MiB. The count follows the idle default through `CORE_IDLE_RUNTIMES`.
+    /// default), at least 1 and at most the places of a thread (`org_files::places_of_a_thread`). Each runtime also
+    /// counts the growth cap, a quarter of its call memory, and the sum is rounded up to a whole MiB. With the
+    /// defaults: (2 × 64 + 1 × 2 × 16) × 5/4 = 200 MiB. The count follows the idle default through `CORE_IDLE_RUNTIMES`.
     #[must_use]
     pub fn org_memory_mb(&self) -> u64 {
         self.org_memory_mb_with(org_files::CORE_IDLE_RUNTIMES)
@@ -225,9 +226,10 @@ impl ShardsSettings {
         let runtime = size("shard.org.runtimeMemoryMb", CORE_RUNTIME_MEMORY_MB);
         let threads = size("shard.org.sharedThreads", org_files::CORE_SHARED_THREADS);
         let call = size("shard.org.sharedCallMemoryMb", org_files::CORE_SHARED_CALL_MEMORY_MB);
-        let places = size("shard.org.sharedThreadMemoryMb", org_files::CORE_SHARED_THREAD_MEMORY_MB).checked_div(call).unwrap_or(0);
-        let kept = idle.min(places).max(1);
-        write.saturating_mul(runtime).saturating_add(threads.saturating_mul(kept).saturating_mul(call))
+        let thread = size("shard.org.sharedThreadMemoryMb", org_files::CORE_SHARED_THREAD_MEMORY_MB);
+        let kept = idle.min(org_files::places_of_a_thread(thread, call)).max(1);
+        let calls = write.saturating_mul(runtime).saturating_add(threads.saturating_mul(kept).saturating_mul(call));
+        calls.saturating_mul(5).div_ceil(4)
     }
 
     /// The most orgs that `shard.memoryMb` holds: `floor(shard.memoryMb / org memory)`.

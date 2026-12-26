@@ -102,9 +102,13 @@ fn a_write_session_gets_its_runtime_while_each_place_is_taken() {
 #[test]
 fn the_places_of_a_thread_come_from_the_two_memory_settings() {
     let four =
-        PoolSettings { shared_call_memory_bytes: CALL_MEMORY, shared_thread_memory_bytes: 4 * CALL_MEMORY, ..PoolSettings::default() };
+        PoolSettings { shared_call_memory_bytes: CALL_MEMORY, shared_thread_memory_bytes: 5 * CALL_MEMORY, ..PoolSettings::default() };
+    // A place holds the call memory and the growth cap (G125).
     assert_eq!(four.places_of_a_thread(), 4);
-    assert_eq!(PoolSettings::default().places_of_a_thread(), 128);
+    assert_eq!(PoolSettings::default().places_of_a_thread(), 102);
+    // A thread of the memory of one call has one place.
+    let one = PoolSettings { shared_thread_memory_bytes: CALL_MEMORY, ..four };
+    assert_eq!(one.places_of_a_thread(), 1);
     let none = PoolSettings { shared_thread_memory_bytes: CALL_MEMORY - 1, ..shared_settings(1, 1) };
     match Pool::start(support::bundle(""), Arc::new(pool_schema()), none) {
         Err(PoolError::Settings(text)) => {

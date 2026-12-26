@@ -101,7 +101,7 @@ pub use pages::FrameAncestors;
 pub use pool::OutgoingEvent;
 pub use pool::{
     AFTER_RUNS_PER_THREAD, DEFAULT_IDLE_RUNTIMES, Pool, PoolCounts, PoolError, PoolId, PoolKey, PoolSettings, RouteHold, SeedTimers,
-    SessionFor, WAIT_GUARD, default_after_calls, default_server_sessions,
+    SessionFor, WAIT_GUARD, default_after_calls, default_server_sessions, place_bytes, places_in,
 };
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;

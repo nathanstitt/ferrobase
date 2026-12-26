@@ -552,7 +552,7 @@ async fn ru1_shards_starts_a_shard_with_the_slot_uid() {
     world.router_dir("shards");
     let bin = &world.bin;
     let text = format!(
-        "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[shards]\ncap = 3\nuidBase = {RANGE_UID}\nuidRange = {RANGE_COUNT}\ncgroupRoot = \"{}\"\nmemoryMb = 640\npids = 256\ncpu = 100\n",
+        "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[shards]\ncap = 3\nuidBase = {RANGE_UID}\nuidRange = {RANGE_COUNT}\ncgroupRoot = \"{}\"\nmemoryMb = 700\npids = 256\ncpu = 100\n",
         bin.display(),
         world.cgroup.display()
     );
@@ -717,7 +717,7 @@ impl LifecycleChild {
         std::fs::create_dir(&app).unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         let text = format!(
-            "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[apps]\none = \"{}\"\n\n[plans.solo]\nshared = false\n\n[shards]\ncap = 3\nuidBase = {RANGE_UID}\nuidRange = {RANGE_COUNT}\ncgroupRoot = \"{}\"\nmemoryMb = 640\npids = 256\ncpu = 100\n",
+            "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[apps]\none = \"{}\"\n\n[plans.solo]\nshared = false\n\n[shards]\ncap = 3\nuidBase = {RANGE_UID}\nuidRange = {RANGE_COUNT}\ncgroupRoot = \"{}\"\nmemoryMb = 700\npids = 256\ncpu = 100\n",
             world.bin.display(),
             app.display(),
             world.cgroup.display()

@@ -92,6 +92,8 @@ pub struct EngineCounts {
     /// The reads of the thread CPU clock in the interrupt handlers (see [`EngineCounts::interrupt_cpu_reads`]).
     #[cfg(feature = "test-support")]
     interrupt_cpu_reads: AtomicU64,
+    /// The largest loaded size of the runtimes of this start (see [`EngineCounts::loaded_bytes`]).
+    loaded_bytes: AtomicUsize,
 }
 
 impl EngineCounts {
@@ -108,7 +110,15 @@ impl EngineCounts {
             interrupt_polls: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             interrupt_cpu_reads: AtomicU64::new(0),
+            loaded_bytes: AtomicUsize::new(0),
         })
+    }
+
+    /// The largest size of a runtime after the load of the server code, of the threads that this start loaded; 0 before
+    /// the first load. The memory need of a pool counts it for each runtime (G125).
+    #[must_use]
+    pub fn loaded_bytes(&self) -> usize {
+        self.loaded_bytes.load(Ordering::SeqCst)
     }
 
     /// The reads of the thread CPU clock that the interrupt handlers of the runtimes of this start made, so far (feature
@@ -347,6 +357,8 @@ pub(crate) struct Control {
     /// The places of a shared thread that its kept runtimes hold: each one holds the places of its memory
     /// (`call::places_of`), as a call of that memory does.
     pub(crate) kept_places: AtomicUsize,
+    /// The size of a runtime of the thread after its first load; 0 before it.
+    loaded_bytes: AtomicUsize,
     /// The most memory that the runtimes of a shared thread held at one time, by their memory limits (feature
     /// `test-support`).
     #[cfg(feature = "test-support")]
@@ -488,12 +500,13 @@ impl ControlState {
 }
 
 impl Control {
-    fn new(answer_limit: usize, counts: Arc<EngineCounts>) -> Control {
+    pub(crate) fn new(answer_limit: usize, counts: Arc<EngineCounts>) -> Control {
         Control {
             stop: AtomicBool::new(false),
             recreations: AtomicU64::new(0),
             kept: AtomicUsize::new(0),
             kept_places: AtomicUsize::new(0),
+            loaded_bytes: AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             memory_peak: AtomicUsize::new(0),
             counts,
@@ -740,6 +753,12 @@ impl Control {
     #[cfg(feature = "test-support")]
     pub(crate) fn note_interrupt_cpu_read(&self) {
         self.counts.interrupt_cpu_reads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Takes the loaded size of the first load of the thread, for the thread and for the counts of the start.
+    pub(crate) fn note_loaded(&self, bytes: usize) {
+        self.loaded_bytes.store(bytes, Ordering::SeqCst);
+        self.counts.loaded_bytes.fetch_max(bytes, Ordering::SeqCst);
     }
 
     /// `Stop` when the stop flag is set, `Cut` when the owner cut the call whose JS runs now.
@@ -1240,6 +1259,11 @@ impl RuntimeThread {
     /// The thread ended (`reply` is dropped).
     pub(crate) fn prepare(&self, reply: PrepareReply) -> Result<(), ThreadGone> {
         self.message(Message::Prepare { reply })
+    }
+
+    /// The size of a runtime of this thread after its first load.
+    pub(crate) fn loaded_bytes(&self) -> usize {
+        self.control.loaded_bytes.load(Ordering::SeqCst)
     }
 
     /// The places of this shared thread that its kept runtimes hold.
@@ -2693,6 +2717,9 @@ pub(crate) type Deadline = Arc<Mutex<Option<Instant>>>;
 
 /// A runtime with the memory limit of `evaluate_pure`, and an interrupt handler that stops a script
 /// at the deadline and sets the flag, so that a timeout is told apart from a thrown error.
+///
+/// Its limit is the one of QuickJS, not of a `heap::Heap`, so a script of it can catch an out of memory (G125 does not
+/// cover it). Such a script writes nothing: it only gives a value.
 pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), LoadError> {
     let runtime = Runtime::new()?;
     runtime.set_memory_limit(MEMORY_LIMIT);

@@ -130,7 +130,7 @@ fn settings() -> PoolSettings {
         server_sessions: 1,
         shared_threads: 1,
         shared_call_memory_bytes: support::CALL_MEMORY,
-        shared_thread_memory_bytes: 4 * support::CALL_MEMORY,
+        shared_thread_memory_bytes: support::thread_memory(4),
         after_calls: 4,
         ..PoolSettings::default()
     }

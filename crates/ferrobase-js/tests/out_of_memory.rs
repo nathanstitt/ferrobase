@@ -227,6 +227,7 @@ async fn oom_in_a_hook_fails_the_write() {
         outcomes.push((form.to_string(), end, kept, !server.events.named("caught-ran").is_empty()));
     }
     assert_eq!(outcomes, all("out of memory"));
+    assert_eq!(server.pool.counts().write_recreations, FORMS.len() as u64, "a write runtime stayed after its refusal");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

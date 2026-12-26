@@ -494,13 +494,23 @@ pub fn org_env_source(root: &Path, slug: &str) -> PathBuf {
     root.join("control").join("orgs").join(format!("{slug}.env"))
 }
 
+/// The places of a shared thread of `thread` MiB for calls of `call` MiB, by the rule of the core's
+/// `ferrobase_js::places_in`: a place holds the call memory and the growth cap (a quarter of it), and a thread that
+/// holds the memory of one call has at least 1 place.
+pub(crate) fn places_of_a_thread(thread: u64, call: u64) -> u64 {
+    if call == 0 || thread < call {
+        return 0;
+    }
+    (thread.saturating_mul(4) / call.saturating_mul(5)).max(1)
+}
+
 /// The value of each ceiling for the shard sizes of `shards`, before the plan's values.
 #[must_use]
 pub fn ceiling_defaults(shards: &ShardsSettings) -> BTreeMap<&'static str, String> {
     let size = |key: &str, default: u64| shards.set.get(key).and_then(|value| value.parse::<u64>().ok()).unwrap_or(default);
     let threads = size("shard.org.sharedThreads", CORE_SHARED_THREADS);
     let call = size("shard.org.sharedCallMemoryMb", CORE_SHARED_CALL_MEMORY_MB).max(1);
-    let places = size("shard.org.sharedThreadMemoryMb", CORE_SHARED_THREAD_MEMORY_MB) / call;
+    let places = places_of_a_thread(size("shard.org.sharedThreadMemoryMb", CORE_SHARED_THREAD_MEMORY_MB), call);
     let half_of_the_places = threads.saturating_mul(places) / 2;
     let calls = half_of_the_places.clamp(1, MOST_CALLS);
     let after = CORE_AFTER_RUNS_PER_THREAD.saturating_mul(threads).min(half_of_the_places).clamp(1, MOST_CALLS);

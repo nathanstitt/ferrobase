@@ -637,7 +637,8 @@ struct ThreePlaces {
 }
 
 async fn three_places(log: Arc<Capturing>, then: &str) -> ThreePlaces {
-    let pool = PoolSettings { shared_call_memory_bytes: 16 * MIB, shared_thread_memory_bytes: 48 * MIB, ..settings() };
+    // Three places of 16 MiB, each with its growth cap and a loaded size of at most 3 MiB (G125).
+    let pool = PoolSettings { shared_call_memory_bytes: 16 * MIB, shared_thread_memory_bytes: 70 * MIB, ..settings() };
     let jobs = JobSettings { concurrency: 3, ..JobSettings::for_pool(&pool) };
     let built = start_with_jobs(pool, jobs).await;
     let ids = BTreeMap::from([
