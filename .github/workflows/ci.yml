@@ -837,6 +837,10 @@ jobs:
             # `@ferrobase/playwright` (e2e links it) links the client from its own node_modules.
             - run: pnpm install --frozen-lockfile
               working-directory: playwright
+            # The client's own packages: e2e/yjs.spec.ts loads client/tests/e2e-yjs-kit.ts, whose `yjs` resolves from
+            # client/node_modules (a linked package gets no install of its dependencies).
+            - run: pnpm install --frozen-lockfile
+              working-directory: client
             # Flashwright (the npm alias of `@playwright/test`).
             - run: pnpm install --frozen-lockfile
               working-directory: e2e

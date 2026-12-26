@@ -51,6 +51,7 @@ function countingStored(storage: QueueStorage, onStored: () => void): QueueStora
             const store = await storage.open(scope, owner)
             const counted: QueueStore = {
                 mode: store.mode,
+                documents: store.documents,
                 notices: store.notices,
                 durable: () => store.durable(),
                 load: () => store.load(),
