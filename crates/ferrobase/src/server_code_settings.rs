@@ -910,7 +910,7 @@ impl ServerCodeFlags {
     /// # Errors
     ///
     /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call. A
-    /// `--shared-thread-memory-mb` below one place at `--loaded-memory-max-mb` ([`ServerCodeSettings::check_place`]). A
+    /// `--shared-thread-memory-mb` below one place at `--loaded-memory-max-mb` (`ServerCodeSettings::check_place`). A
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
     /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
     /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`. A given `--hook-wall-limit-ms` below
