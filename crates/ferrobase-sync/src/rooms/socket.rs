@@ -17,7 +17,8 @@
 //! - A connection has two byte budgets (ruling 85, [`super::ByteBound`]). A room frame past the frame budget closes the
 //!   connection with `fell_behind`. A chunked transfer that does not fit in the transfer budget waits, in order: for a
 //!   `state_reply` the connection leaves the room, and the open runs again; a room `update` stays held. One
-//!   `state_reply` is built at a time.
+//!   `state_reply` is built at a time. The client frames that wait for opens and updates hold at most
+//!   `yjs.maxTransferBytes` together; a frame past that gets `rate_limited`.
 //! - An `awareness` frame (spec 12.5) goes to the room, which sends it to the other connections, at most
 //!   `yjs.awarenessPerSecond` for each document in each second of the hub's clock; over it, the newest waits for the end
 //!   of the second and the others are dropped with no error. Over the bound of the frames that wait for an open or an
@@ -220,7 +221,10 @@ impl ConnYjs {
             next_transfer: 1,
             out_tx,
             out_rx,
-            out_bytes: ByteBound::new(limits.max_transfer_bytes.saturating_mul(2)),
+            // Two room updates of the largest size, with their headers, and a margin for the small frames held with them.
+            out_bytes: ByteBound::new(
+                limits.max_transfer_bytes.saturating_add(HEADER_BYTES as u64).saturating_mul(2).saturating_add(MAX_FRAME_BYTES as u64),
+            ),
             transfer_bytes: ByteBound::of_transfers(limits.max_state_bytes),
             pending: Vec::new(),
             sending: Vec::new(),
@@ -243,6 +247,12 @@ impl ConnYjs {
             return self.waiting.get_mut(&document);
         }
         self.behind.get_mut(&document)
+    }
+
+    /// The bytes of the client frames that wait in `waiting` and `behind`.
+    fn line_bytes(&self) -> u64 {
+        let frames = self.waiting.values().chain(self.behind.values()).flatten();
+        frames.map(|frame| len_of(&frame.payload).saturating_add(HEADER_BYTES as u64)).fold(0, u64::saturating_add)
     }
 
     /// The earliest time, in milliseconds on the hub's clock, at which a transfer stalls, a sender waits too long for its
@@ -293,7 +303,8 @@ impl ConnYjs {
     fn first_deferred_fits(&self) -> bool {
         match self.deferred.front() {
             Some(Deferred::Reply { need, .. }) => self.opens.is_empty() && self.transfer_bytes.fits(*need),
-            Some(Deferred::Update { need, .. }) => self.transfer_bytes.fits(*need),
+            // A reply that waited runs again: no update takes its room before it does.
+            Some(Deferred::Update { need, .. }) => self.resuming.is_none() && self.transfer_bytes.fits(*need),
             None => false,
         }
     }
@@ -392,12 +403,16 @@ impl Connection {
             return Vec::new();
         }
         // The open of the document runs, or one of its updates: its frames wait in order (spec 12.3), at most
-        // `RATE_BURST`.
+        // `RATE_BURST` for the document and `yjs.maxTransferBytes` for all documents of the connection together: a reply
+        // can wait for as long as the client leaves the transfer budget full.
         let bound = usize::try_from(self.hub.limits.rate_burst).unwrap_or(usize::MAX).max(1);
+        let most_bytes = self.hub.rooms().limits().max_transfer_bytes;
+        let full = self.yjs.line_bytes().saturating_add(len_of(&bytes)) > most_bytes;
         if let Some(waiting) = self.yjs.line_of(frame.document) {
-            if waiting.len() >= bound && frame.kind == FrameKind::Awareness {
+            let full = full || waiting.len() >= bound;
+            if full && frame.kind == FrameKind::Awareness {
                 // Over the bound an awareness frame is dropped with no error, as over the rate (spec 12.5; Task 9 N2).
-            } else if waiting.len() >= bound {
+            } else if full {
                 tracing::debug!(code = "rate_limited", "refused");
                 let message = "the frames that wait for the state reply or an update of this document are at their bound; send fewer";
                 self.yjs.pending.push(coded(FrameKind::Error, frame.document, frame.seq, "rate_limited", message));
@@ -871,12 +886,13 @@ impl Connection {
     }
 
     /// Sends a large `update` of a room as chunks, and its payload moves from the frame budget to the transfer budget.
-    /// Without room there, or behind a transfer that waits (unless it has its `turn`), the frame stays held, first of its
-    /// document.
+    /// Without room there, or behind a transfer that waits or a reply that runs again (unless it has its `turn`), the
+    /// frame stays held, first of its document.
     fn send_large_update(&mut self, large: RoomFrame, turn: bool) {
         let Ok(frame) = decode_frame(large.bytes()) else { return };
         let need = len_of(&frame.payload);
-        let charge = if turn || self.yjs.deferred.is_empty() { self.yjs.transfer_bytes.charge(need) } else { None };
+        let free = self.yjs.deferred.is_empty() && self.yjs.resuming.is_none();
+        let charge = if turn || free { self.yjs.transfer_bytes.charge(need) } else { None };
         match charge {
             Some(charge) => self.send_chunked(FrameKind::Update, frame.document, frame.seq, frame.payload, charge),
             None => {

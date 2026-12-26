@@ -913,36 +913,40 @@ async fn a_gone_document_closes_with_unknown_document() {
 /// The text of one update of [`big`]: 1,000 bytes.
 const BIG: usize = 1_000;
 
-/// The update `index` of a chain of updates of the client 9, each of `BIG` bytes of text.
-fn big(index: u64) -> Vec<u8> {
-    let origin = index.checked_sub(1).map(|last| (9, last * BIG as u64 + BIG as u64 - 1));
-    item(9, index * BIG as u64, origin, &"f".repeat(BIG))
+/// The size of the text of each update of the frame budget tests: three fit in the margin of the budget, four do not.
+const HUGE: usize = 300_000;
+
+/// The update `index` of a chain of updates of the client 9, each of [`HUGE`] bytes of text.
+fn huge(index: u64) -> Vec<u8> {
+    let origin = index.checked_sub(1).map(|last| (9, last * HUGE as u64 + HUGE as u64 - 1));
+    item(9, index * HUGE as u64, origin, &"f".repeat(HUGE))
 }
 
-/// The limits of a frame budget of 4,000 bytes (2 x `yjs.maxTransferBytes`).
-fn frames_of_4000(limits: &mut YjsLimits) {
+/// The limits of a frame budget a little over 1 MiB, with each update of [`huge`] in one frame.
+fn small_frame_budget(limits: &mut YjsLimits) {
     limits.max_transfer_bytes = 2_000;
+    limits.chunk_bytes = 400_000;
 }
 
 /// A server with that budget, the row `d1`, and two connections of alice that have its document open.
 async fn small_bound() -> (TestServer, String, Client, Client) {
-    let (server, _clock, document, a, b) = two_clients("docs", frames_of_4000).await;
+    let (server, _clock, document, a, b) = two_clients("docs", small_frame_budget).await;
     (server, document, a, b)
 }
 
-/// Appends the updates `range` of the chain of [`big`] to `d1` as server code.
+/// Appends the updates `range` of the chain of [`huge`] to `d1` as server code.
 async fn append_range(server: &TestServer, range: std::ops::Range<u64>) {
     let rooms = server.hub.rooms().clone();
     for index in range {
-        assert_eq!(rooms.server_append(&target(server, "d1"), big(index), server_options()).await, Ok(index + 1));
+        assert_eq!(rooms.server_append(&target(server, "d1"), huge(index), server_options()).await, Ok(index + 1));
     }
 }
 
-/// Appends the first `count` updates of the chain of [`big`] to `d1` as server code, then one small update; `reader` gets
+/// Appends the first `count` updates of the chain of [`huge`] to `d1` as server code, then one small update; `reader` gets
 /// each one. The writer commits one after the other, so at the answer of the small one the frames of the others are sent.
 async fn append_big(server: &TestServer, reader: &mut Client, count: u64) {
     let rooms = server.hub.rooms().clone();
-    let updates = (0..count).map(big).chain([item(11, 0, None, "p")]);
+    let updates = (0..count).map(huge).chain([item(11, 0, None, "p")]);
     for (seq, update) in (1..).zip(updates) {
         assert_eq!(rooms.server_append(&target(server, "d1"), update, server_options()).await, Ok(seq));
         assert_eq!(broadcast(reader).await, seq);
@@ -1111,7 +1115,7 @@ async fn one_state_reply_is_built_at_a_time() {
 #[tokio::test]
 async fn frames_on_their_way_to_the_socket_count_against_the_byte_bound() {
     for (count, kept) in [(3, true), (4, false)] {
-        let (server, _clock) = server_with(frames_of_4000).await;
+        let (server, _clock) = server_with(small_frame_budget).await;
         insert(&server, "docs", &["d1"], "alice");
         let mut b = Client::connect(server.port, &test_id("alice")).await;
         open(&mut b, &document_of("d1")).await;
@@ -1148,7 +1152,8 @@ fn large_documents(server: &TestServer, count: usize) -> Vec<String> {
         .collect()
 }
 
-/// The limits of chunked state replies, one chunk at a time, under a byte bound of `state` + 2 x `transfer`.
+/// The limits of chunked state replies, one chunk at a time, with a transfer budget of `state` bytes and
+/// `yjs.maxTransferBytes` of `transfer`.
 fn chunked_replies(limits: &mut YjsLimits, state: u64, transfer: u64) {
     limits.max_state_bytes = state;
     limits.max_transfer_bytes = transfer;
@@ -1171,7 +1176,7 @@ async fn acknowledge(client: &mut Client, chunk: &YjsFrame) -> (u64, bool) {
 /// waits, the connection is not closed, and each one goes out as the client acknowledges.
 #[tokio::test]
 async fn large_state_replies_of_a_slow_client_hold_at_most_the_byte_bound() {
-    const BOUND: u64 = 5_000;
+    const BOUND: u64 = 2_000;
     let (server, _clock) = server_with(|limits| chunked_replies(limits, 2_000, 1_500)).await;
     let documents = large_documents(&server, 32);
     let mut b = Client::connect(server.port, &test_id("alice")).await;
@@ -1238,6 +1243,197 @@ async fn a_second_transfer_waits_for_the_first_one() {
     }
     assert_eq!(started, [bits(&documents[1]), bits(&small)]);
     probe(&mut b).await;
+}
+
+/// Final re-review 2 (I1): the client frames that wait for the opens and the updates of a connection hold at most
+/// `yjs.maxTransferBytes` in all. A frame past it gets `rate_limited` and is not kept. The twin: under the bound each one
+/// is applied, in order.
+#[tokio::test]
+async fn the_client_frames_that_wait_hold_at_most_max_transfer_bytes() {
+    for (transfer, kept) in [(1_000, true), (500, false)] {
+        let (server, clock) = server_with(|limits| chunked_replies(limits, 1_500, transfer)).await;
+        let documents = large_documents(&server, 3);
+        let mut b = Client::connect(server.port, &test_id("alice")).await;
+        b.send_yjs(&frame(FrameKind::StateRequest, &documents[0], 0, vec![0])).await;
+        let first = next_yjs(&mut b).await;
+        for (document, answered) in [(&documents[1], 2), (&documents[2], 3)] {
+            b.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+            server.hub.rooms().until("the open is answered", |rooms| rooms.answered_opens() >= answered).await;
+        }
+        // The two replies wait for the transfer budget. Each update frame is about 135 bytes: the four are over 500.
+        for (client, document, seq) in [(20, 1, 1), (21, 2, 1), (22, 1, 2), (23, 2, 2)] {
+            let update = item(client, 0, None, &"g".repeat(100));
+            b.send_yjs(&frame(FrameKind::Update, &documents[document], seq, update)).await;
+        }
+        let refused = before_pong(&mut b).await;
+        assert_eq!(refused.len(), usize::from(!kept), "{refused:?}");
+        for error in &refused {
+            assert_eq!((error.document, error_code(error, 2)), (bits(&documents[2]), "rate_limited".to_string()));
+        }
+        let (mut replies, mut chunk) = (0, first);
+        loop {
+            replies += usize::from(acknowledge(&mut b, &chunk).await.1);
+            if replies == 3 {
+                break;
+            }
+            chunk = next_yjs(&mut b).await;
+        }
+        for document in &documents[1..] {
+            assert!(settle(&mut b, document).await.is_empty());
+        }
+        clock.advance(WINDOW);
+        let mut applied: HashMap<[u8; 16], Vec<u64>> = HashMap::new();
+        for _ in 0..3 + usize::from(kept) {
+            let ack = next_yjs(&mut b).await;
+            assert_eq!(ack.kind, FrameKind::Ack, "{ack:?}");
+            applied.entry(ack.document).or_default().push(ack.seq);
+        }
+        assert_eq!(applied[&bits(&documents[1])], [1, 2]);
+        assert_eq!(applied[&bits(&documents[2])], if kept { vec![1, 2] } else { vec![1] });
+        probe(&mut b).await;
+    }
+}
+
+/// Final re-review 2 (Item 2): two room updates of `yjs.maxTransferBytes` fit in the frame budget.
+#[tokio::test]
+async fn two_maximal_room_updates_fit_in_the_frame_budget() {
+    let text = "g".repeat(100_000);
+    let updates = [item(12, 0, None, &text), item(13, 0, None, &text)];
+    let most = u64::try_from(updates[0].len()).unwrap();
+    let (server, _clock) = server_with(|limits| limits.max_transfer_bytes = most).await;
+    insert(&server, "docs", &["small"], "alice");
+    let small = document_of("small");
+    let rooms = server.hub.rooms().clone();
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    let gate = rooms.hold_next_open_answer();
+    b.send_yjs(&frame(FrameKind::StateRequest, &small, 0, vec![0])).await;
+    gate.reached().await;
+    let target = target(&server, "small");
+    for (seq, update) in (1..).zip(updates) {
+        assert_eq!(rooms.server_append(&target, update, server_options()).await, Ok(seq));
+    }
+    gate.release();
+    assert_eq!(next_yjs(&mut b).await.kind, FrameKind::StateReply);
+    assert_eq!(broadcast(&mut b).await, 1);
+    assert_eq!(broadcast(&mut b).await, 2);
+}
+
+/// Final re-review 2 (M1): a large room `update` does not take the transfer budget from a reply that waited and runs
+/// again, neither one that comes then nor one that waited behind the reply.
+#[tokio::test]
+async fn a_large_update_does_not_take_the_budget_of_a_resumed_reply() {
+    for waits_before in [false, true] {
+        let (server, _clock) = server_with(|limits| chunked_replies(limits, 1_500, 1_100)).await;
+        let documents = large_documents(&server, 2);
+        insert(&server, "docs", &["small"], "alice");
+        let small = document_of("small");
+        let rooms = server.hub.rooms().clone();
+        let mut b = Client::connect(server.port, &test_id("alice")).await;
+        open(&mut b, &small).await;
+        b.send_yjs(&frame(FrameKind::StateRequest, &documents[0], 0, vec![0])).await;
+        let mut chunk = next_yjs(&mut b).await;
+        b.send_yjs(&frame(FrameKind::StateRequest, &documents[1], 0, vec![0])).await;
+        rooms.until("the open is answered", |rooms| rooms.answered_opens() >= 3).await;
+        probe(&mut b).await;
+        let target = target(&server, "small");
+        let update = item(12, 0, None, &"g".repeat(1_000));
+        if waits_before {
+            assert_eq!(rooms.server_append(&target, update.clone(), server_options()).await, Ok(1));
+            probe(&mut b).await;
+        }
+        // The resumed open of the second document waits before it takes the budget.
+        let gate = rooms.hold_next_join();
+        while !acknowledge(&mut b, &chunk).await.1 {
+            chunk = next_yjs(&mut b).await;
+        }
+        gate.reached().await;
+        if !waits_before {
+            assert_eq!(rooms.server_append(&target, update, server_options()).await, Ok(1));
+        }
+        probe(&mut b).await;
+        probe(&mut b).await;
+        gate.release();
+        let mut reply = next_yjs(&mut b).await;
+        assert_eq!(reply.document, bits(&documents[1]), "{reply:?}");
+        while !acknowledge(&mut b, &reply).await.1 {
+            reply = next_yjs(&mut b).await;
+        }
+        assert_eq!(chunked_broadcast(&mut b, &small).await, 1);
+    }
+}
+
+/// A `close` of a document whose large `update` waits drops the update, and nothing waits behind it: the next reply that
+/// fits goes at once.
+#[tokio::test]
+async fn a_close_drops_the_room_update_that_waits() {
+    let (server, _clock) = server_with(|limits| chunked_replies(limits, 2_500, 1_100)).await;
+    let documents = large_documents(&server, 2);
+    insert(&server, "docs", &["small"], "alice");
+    let small = document_of("small");
+    let rooms = server.hub.rooms().clone();
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut b, &small).await;
+    b.send_yjs(&frame(FrameKind::StateRequest, &documents[0], 0, vec![0])).await;
+    let mut first = next_yjs(&mut b).await;
+    let target = target(&server, "small");
+    assert_eq!(rooms.server_append(&target, item(12, 0, None, &"g".repeat(1_800)), server_options()).await, Ok(1));
+    probe(&mut b).await;
+    b.send_yjs(&frame(FrameKind::Close, &small, 0, Vec::new())).await;
+    b.send_yjs(&frame(FrameKind::StateRequest, &documents[1], 0, vec![0])).await;
+    rooms.until("the open is answered", |rooms| rooms.answered_opens() >= 3).await;
+    let frames = before_pong(&mut b).await;
+    let [second] = frames.as_slice() else { panic!("the first chunk of the second reply: {frames:?}") };
+    assert_eq!((second.kind, second.document), (FrameKind::Chunk, bits(&documents[1])), "{second:?}");
+    let mut second = second.clone();
+    for chunk in [&mut first, &mut second] {
+        while !acknowledge(&mut b, chunk).await.1 {
+            *chunk = next_yjs(&mut b).await;
+        }
+    }
+    probe(&mut b).await;
+}
+
+/// A reply that waited and does not fit when it runs again (its document grew) goes back to the front: the ones behind it
+/// stay behind.
+#[tokio::test]
+async fn a_resumed_reply_that_does_not_fit_again_stays_first() {
+    let (server, _clock) = server_with(|limits| chunked_replies(limits, 2_500, 1_100)).await;
+    let documents = large_documents(&server, 3);
+    insert(&server, "docs", &["small"], "alice");
+    let small = document_of("small");
+    store_append(&server, &small, item(11, 0, None, &"f".repeat(300)));
+    let rooms = server.hub.rooms().clone();
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    // Two transfers of 1,000 bytes leave 500; the third reply and the small one behind it wait.
+    for document in &documents[..2] {
+        b.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+    }
+    let mut chunks = vec![next_yjs(&mut b).await, next_yjs(&mut b).await];
+    for (document, answered) in [(&documents[2], 3), (&small, 4)] {
+        b.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+        rooms.until("the open is answered", |rooms| rooms.answered_opens() >= answered).await;
+    }
+    probe(&mut b).await;
+    store_append(&server, &documents[2], item(30, 0, None, &"f".repeat(900)));
+    // The first transfer ends: the third reply runs again, is larger than the 1,500 bytes that are free, and waits.
+    while !chunks.is_empty() && chunks[0].document == bits(&documents[0]) {
+        if acknowledge(&mut b, &chunks[0]).await.1 {
+            chunks.remove(0);
+        } else {
+            chunks[0] = next_yjs(&mut b).await;
+        }
+    }
+    rooms.until("the open ran again", |rooms| rooms.answered_opens() >= 5).await;
+    probe(&mut b).await;
+    let mut chunk = chunks.remove(0);
+    while !acknowledge(&mut b, &chunk).await.1 {
+        chunk = next_yjs(&mut b).await;
+    }
+    let mut next = next_yjs(&mut b).await;
+    assert_eq!(next.document, bits(&documents[2]), "{next:?}");
+    while !acknowledge(&mut b, &next).await.1 {
+        next = next_yjs(&mut b).await;
+    }
 }
 
 /// A reply that waits counts against `yjs.maxDocumentsPerConnection`: with the most documents open or waiting, the next

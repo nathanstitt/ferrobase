@@ -138,9 +138,9 @@ impl std::fmt::Debug for Closer {
     }
 }
 
-/// The bytes that one connection holds, and their bound. A connection has two (ruling 85): the frame budget, 2 x
-/// `yjs.maxTransferBytes`, of the room frames that did not go out; and the transfer budget, `yjs.maxStateBytes`, of the
-/// payloads of the chunked transfers that the server sends, each until its last `chunk_ack`.
+/// The bytes that one connection holds, and their bound. A connection has two (ruling 85): the frame budget, of the room
+/// frames that did not go out (two of `yjs.maxTransferBytes` with their headers, and 1 MiB); and the transfer budget,
+/// `yjs.maxStateBytes`, of the payloads of the chunked transfers that the server sends, each until its last `chunk_ack`.
 #[derive(Debug)]
 pub struct ByteBound {
     used: AtomicU64,

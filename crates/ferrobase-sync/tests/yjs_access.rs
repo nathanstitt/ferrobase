@@ -174,10 +174,16 @@ async fn committed(rooms: &Rooms, name: &str) {
 }
 
 /// Waits until the room of `document` has sent (or held) the frames of each batch whose end started before: a new
-/// connection joins the room under its work lock, which the end of a batch holds while it sends.
+/// connection joins the room under its work lock, which the end of a batch holds while it sends. The connection leaves
+/// the room before this returns, so that a count of the room's connections does not have it.
 async fn sent(server: &TestServer, document: &str) {
     let mut probe = Client::connect(server.port, &test_id("alice")).await;
-    open(&mut probe, document).await;
+    probe.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+    // The reply, or its first chunk: the join ran.
+    next_yjs(&mut probe).await;
+    probe.send_yjs(&frame(FrameKind::Close, document, 0, Vec::new())).await;
+    probe.send(json!({"t": "ping"})).await;
+    while !matches!(probe.next_frame().await, Frame::Json(message) if message == json!({"t": "pong"})) {}
 }
 
 /// Puts 20,000 characters into the document of the row `name` as the server: its `state_reply` needs more than one
@@ -739,12 +745,16 @@ async fn held_frames_over_the_queue_bound_close_with_fell_behind() {
 }
 
 /// Ruling 83: the frames that a room holds for a connection count against its frame budget (2 x
-/// `yjs.maxTransferBytes`, 4,000 bytes here). Over it the connection closes with `fell_behind`. The twin: under the
-/// budget it gets all of them after the recheck.
+/// `yjs.maxTransferBytes` and a margin of 1 MiB, a little over 1 MiB here). Over it the connection closes with
+/// `fell_behind`. The twin: under the budget it gets all of them after the recheck.
 #[tokio::test]
 async fn held_frames_over_the_byte_bound_close_with_fell_behind() {
     for (updates, kept) in [(3_u64, true), (5, false)] {
-        let (server, _clock) = server_with(|limits| limits.yjs.max_transfer_bytes = 2_000).await;
+        let (server, _clock) = server_with(|limits| {
+            limits.yjs.max_transfer_bytes = 2_000;
+            limits.yjs.chunk_bytes = 1_000_000;
+        })
+        .await;
         insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
         let document = document_of("d1");
         let rooms = server.hub.rooms().clone();
@@ -757,7 +767,7 @@ async fn held_frames_over_the_byte_bound_close_with_fell_behind() {
         let target = server.database.yjs_target(&DocumentId::from(document.as_str())).unwrap();
         for index in 0..updates {
             let options = AppendOptions { expect_seq: None, version_label: None, check_server_id: true, source: BatchSource::Server };
-            let update = item(W_ID, index * 1_000, &"f".repeat(1_000));
+            let update = item(W_ID, index * 300_000, &"f".repeat(300_000));
             assert_eq!(rooms.server_append(&target, update, options).await, Ok(index + 1));
         }
         sent(&server, &document).await;
@@ -768,7 +778,7 @@ async fn held_frames_over_the_byte_bound_close_with_fell_behind() {
             let seqs: Vec<_> = before_mark(&mut bob).await.iter().map(|frame| (frame.kind, frame.seq)).collect();
             assert_eq!(seqs, (1..=updates).map(|seq| (FrameKind::Update, seq)).collect::<Vec<_>>());
         } else {
-            assert_eq!(bob.close_before_pong().await, Some(1013), "bob holds over 4,000 bytes and fell behind");
+            assert_eq!(bob.close_before_pong().await, Some(1013), "bob holds over the frame budget and fell behind");
             gate.release();
         }
     }
