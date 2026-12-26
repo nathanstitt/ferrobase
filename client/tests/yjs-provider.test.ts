@@ -448,7 +448,7 @@ describe('a Yjs document on a fake socket', () => {
     it('CP5d a_chunk_ack_over_the_rate_goes_again', () => {
         const { socket } = open(makeDoc(1), undefined, SMALL)
         const server = makeDoc(SERVER_ID, 's'.repeat(300))
-        const header = { inner: Kind.stateReply, transfer: 7, index: 0, count: 9, totalBytes: 500 }
+        const header = { inner: Kind.stateReply, transfer: 7, index: 0, count: 8, totalBytes: 500 }
         serve(socket(0), Kind.chunk, 1, encodeChunk(header, replyPayload(socket(0), server).subarray(0, 64)))
         fail(socket(0), 0, 'rate_limited')
         vi.advanceTimersByTime(RATE_RETRY_MS)
@@ -669,12 +669,13 @@ describe('a Yjs document on a fake socket', () => {
     })
 
     it.each([
-        [4096, 10_000, 1],
-        [4097, 10_000, 0],
-        [64, 64, 1],
-        [65, 64, 0],
-    ])('CP16 a_transfer_of_%s_chunks_for_%s_bytes_takes_%s_ack', (count, totalBytes, acks) => {
-        const { socket } = open(makeDoc(1), undefined, SMALL)
+        [16_384, 8192, MAX_STATE_BYTES, 1],
+        [16_384, 8193, MAX_STATE_BYTES, 0],
+        [64, 2, 65, 1],
+        [64, 64, 64, 0],
+        [1, 65, 64, 0],
+    ])('CP16 with_chunks_of_%s_bytes_%s_chunks_for_%s_bytes_take_%s_ack', (chunkBytes, count, totalBytes, acks) => {
+        const { socket } = open(makeDoc(1), undefined, { ...SMALL, chunkBytes })
         serve(socket(0), Kind.chunk, 1, encodeChunk({ inner: Kind.stateReply, transfer: 1, index: 0, count, totalBytes }, new Uint8Array(1)))
         expect(ofKind(socket(0), Kind.chunkAck).length).toBe(acks)
         expect(reports.map((report) => report.code)).toEqual(acks === 0 ? ['transfer_too_large'] : [])

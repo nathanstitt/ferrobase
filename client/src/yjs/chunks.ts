@@ -11,15 +11,14 @@ export const MAX_STATE_BYTES = 134_217_728
  */
 export const MAX_INBOUND_BYTES = MAX_STATE_BYTES + 1_048_576
 
-// The most chunks of one transfer of the server: each one is an array that the reassembly holds.
-const MAX_INBOUND_CHUNKS = 4096
-
 /**
- * True when the first chunk of a transfer names a size that the client takes: at most `MAX_INBOUND_BYTES`, in at most
- * 4096 chunks, and no more chunks than bytes.
+ * True when the first chunk of a transfer names a size that the client takes: at most `MAX_INBOUND_BYTES`, in no more
+ * chunks than the server's `chunkBytes` gives, and no more chunks than bytes. Each chunk is an array that the
+ * reassembly holds, so a transfer of many small ones would cost far more memory than its bytes.
  */
-export function takesTransfer(header: ChunkHeader): boolean {
-    return header.totalBytes <= MAX_INBOUND_BYTES && header.count <= MAX_INBOUND_CHUNKS && header.count <= header.totalBytes
+export function takesTransfer(header: ChunkHeader, chunkBytes: number): boolean {
+    const most = Math.min(Math.ceil(header.totalBytes / chunkBytes), header.totalBytes)
+    return header.totalBytes <= MAX_INBOUND_BYTES && header.count <= most
 }
 
 /** The reassembly of one transfer of the server. */

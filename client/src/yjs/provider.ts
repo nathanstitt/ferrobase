@@ -455,7 +455,8 @@ class DocumentProvider implements YjsProvider {
         }
         const { header, data } = decoded
         if (header.index === 0) {
-            if (!takesTransfer(header)) {
+            const chunkBytes = this.host.port.ready()?.limits.chunkBytes
+            if (chunkBytes === undefined || !takesTransfer(header, chunkBytes)) {
                 this.inbound = null
                 const size = `${header.totalBytes} bytes in ${header.count} chunks`
                 this.host.port.report(new FerrobaseError('transfer_too_large', `The server sent a transfer of ${size}`))
