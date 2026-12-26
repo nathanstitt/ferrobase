@@ -651,8 +651,8 @@ const server = await startServer({ app, settings: { 'auth.urls.invite': '{origin
 
 The clocks:
 
-- At the start and at each reset, the clock of the server is at `server.seed.startMs`. With no seed, it is at the real time. With `settings: { 'seed.clock': 'now' }`, it is also at the real time: the seed starts at the time of the start of the server, and each reset restores that snapshot and sets the clock to the real time of the reset.
-- A reset ends each session of before it: the access token and the refresh token are refused (401), also for a user that the seed snapshot brings back. Sign in again after a reset.
+- At the start and at each reset, the clock of the server is at `server.seed.startMs`. With no seed, it is at the real time. With `settings: { 'seed.clock': 'now' }`, it is also at the real time. The seed starts at the time of the start of the server. Each reset restores that snapshot and sets the clock to the real time of the reset.
+- A reset ends each session of before it: the access token and the refresh token are refused (401). This is also true for a user that the seed snapshot brings back. Sign in again after a reset.
 - A move of the clock past `auth.accessTokenSeconds` (600 by default) ends each access token: the server refuses it (401). The refresh token of the session still works, and gives a new access token. The auth writes of a seed use the clock that auth reads in that process: the users, keys and tokens of a snapshot have seed-clock times, near `startMs`, and an in-place seed run (`ferrobase seed` against a running test server) writes on the server clock, with each advance.
 - A snapshot with `seed.clock` `fixed` keeps its day for ever. With `today`, the day is in the key, so a new day makes a new snapshot. With `now`, the time is in the key, so each start of the server makes a new snapshot.
 - Auth reads the clock of the server too. `server.clock.advance(ms)` moves the end of sessions (`auth.sessionMaxDays`, `auth.sessionIdleDays`), of access tokens (`auth.accessTokenSeconds`), and of invite, reset and other links. A reset sets the clock for auth as for the rest of the server.
