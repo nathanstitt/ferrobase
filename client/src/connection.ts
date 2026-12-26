@@ -324,10 +324,14 @@ export interface Connection<R extends UnknownRpc = UnknownRpc> {
     readonly queue?: WriteQueue
     /**
      * The user of the connection and the role that the last `ready` gave (1c spec section 25); null before the first
-     * `ready`. Optional, so that a wrapper of a connection can leave it out.
+     * `ready`, and from a change of the user (an impersonation starts or ends) until the next `ready`. Optional, so
+     * that a wrapper of a connection can leave it out.
      */
     readonly user?: ReadyUser | null
-    /** The kind of the session, its MFA state and the scopes of an API token, from the last `ready`; null before it. */
+    /**
+     * The kind of the session, its MFA state and the scopes of an API token, from the last `ready`; null before it, and
+     * from a change of the user until the next `ready`, as `user` is.
+     */
     readonly auth?: ReadyAuth | null
     /**
      * Asks the server for a new access token of the connection's session (the `token` frame, 1c spec section 9.2): it
@@ -2357,6 +2361,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         // Before the next `ready`, the connection has no user: a Yjs document that opens now must not take the user
         // before, or the `ready` of the new user ends it.
         readyUser = null
+        readyAuth = null
         // Before the next `ready`: the app must not read the local documents of the user before in between.
         yjs.sink()?.userChanged()
         const ws = socket

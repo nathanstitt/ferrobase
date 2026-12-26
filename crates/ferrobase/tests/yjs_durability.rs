@@ -8,11 +8,11 @@
 //!
 //! No sleep, no poll, no bound on elapsed time, a free port, fixed client ids.
 use std::{
-    io::{BufRead as _, BufReader},
+    io::{BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        OnceLock,
+        Arc, Mutex, PoisonError, Weak,
         mpsc::{Receiver, channel},
     },
 };
@@ -55,7 +55,8 @@ routes.post('/version', async (request) => {
 })
 ";
 
-/// A copy of `e2e/fixture-yjs` with the route, its migration and its web build, made once for each test process.
+/// A copy of `e2e/fixture-yjs` with the route, its migration and its web build. The tests that run at one time in one
+/// process share it, and the last one removes it.
 struct App {
     _root: tempfile::TempDir,
     app: PathBuf,
@@ -67,9 +68,13 @@ fn run_ok(args: &[&str]) {
     assert!(output.status.success(), "ferrobase {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-fn app() -> &'static App {
-    static APP: OnceLock<App> = OnceLock::new();
-    APP.get_or_init(|| {
+fn app() -> Arc<App> {
+    static APP: Mutex<Weak<App>> = Mutex::new(Weak::new());
+    let mut shared = APP.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(app) = shared.upgrade() {
+        return app;
+    }
+    let made = Arc::new({
         let root = ferrobase_testlog::private_tempdir();
         let app = root.path().join("app");
         copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e/fixture-yjs"), &app);
@@ -87,18 +92,19 @@ fn app() -> &'static App {
         let web = root.path().join("web");
         run_ok(&["build", "--app", app_arg, "--out", web.to_str().unwrap()]);
         App { _root: root, app, web }
-    })
+    });
+    *shared = Arc::downgrade(&made);
+    made
 }
 
-fn serve(data: &Path) -> Command {
-    let app = app();
+fn serve(app: &App, data: &Path) -> Command {
     let mut command = serve_command(&app.app, data);
     command.arg("--prebuilt").arg(&app.web);
     command
 }
 
-fn start(data: &Path) -> Server {
-    start_command(&mut serve(data))
+fn start(app: &App, data: &Path) -> Server {
+    start_command(&mut serve(app, data))
 }
 
 /// SIGKILL, and the end of the process.
@@ -300,36 +306,50 @@ async fn assert_converged(peer: &Peer, server: &Server, data: &Path, words: &[&s
     }
 }
 
-/// S1: the update of an ack is in the state after a SIGKILL.
+/// A server whose first Yjs append waits just before its commit, until a line on its stdin; and the lines of its stderr.
+fn start_held(app: &App, data: &Path) -> (Server, Receiver<String>) {
+    let mut command = serve(app, data);
+    // A stdin that the test holds: the end of stdin would release the append too.
+    command.arg("--test-hold-yjs-append").stdin(Stdio::piped()).stderr(Stdio::piped());
+    let mut server = start_command(&mut command);
+    let lines = lines_of(server.child.stderr.take().unwrap());
+    (server, lines)
+}
+
+/// S1: an ack comes only after the commit, and the update of an ack is in the state after a SIGKILL.
 #[tokio::test]
 async fn an_acked_update_survives_a_kill() {
+    let app = app();
     let data = ferrobase_testlog::private_tempdir();
-    let server = start(data.path());
+    let (mut server, lines) = start_held(&app, data.path());
     let (mut peer, mut socket) = Peer::create(&server, data.path()).await;
-    peer.type_acked(&mut socket, "kept").await;
+    let edit = peer.words("kept");
+    let seq = peer.send(&mut socket, edit).await;
+    wait_for(&lines, "yjs_append_held");
+    // An ack would come before this pong: the server sends one socket's messages in order.
+    socket.0.expect_nothing_before_pong().await;
+    server.child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+    socket.ack(seq).await;
     crash(server);
-    let server = start(data.path());
+    let server = start(&app, data.path());
     let (doc, _) = stored(&server, data.path()).await;
     assert_eq!(text(&doc), "kept");
 }
 
-/// S1b: a kill while the append is held sends no ack; the client sends the update again and gets one ack.
+/// S1b: after a kill before the commit the update is not in the state; the client sends it again and gets one ack.
 #[tokio::test]
 async fn an_unacked_update_is_sent_again() {
+    let app = app();
     let data = ferrobase_testlog::private_tempdir();
-    let mut command = serve(data.path());
-    command.arg("--test-hold-yjs-append").stderr(Stdio::piped());
-    let mut server = start_command(&mut command);
-    let lines = lines_of(server.child.stderr.take().unwrap());
+    let (server, lines) = start_held(&app, data.path());
     let (mut peer, mut socket) = Peer::create(&server, data.path()).await;
     let edit = peer.words("held");
     peer.send(&mut socket, edit.clone()).await;
     wait_for(&lines, "yjs_append_held");
-    // An ack would come before this pong: the server sends one socket's messages in order.
     socket.0.expect_nothing_before_pong().await;
     crash(server);
 
-    let server = start(data.path());
+    let server = start(&app, data.path());
     let (doc, _) = stored(&server, data.path()).await;
     assert_eq!(text(&doc), "", "an update with no ack was committed");
     let mut socket = Socket::open(&server, data.path()).await;
@@ -364,8 +384,9 @@ fn wait_for(lines: &Receiver<String>, needle: &str) {
 /// S2 (spike S2 case 1): after a restore of an older backup, the client's diff gives the server each edit back.
 #[tokio::test]
 async fn backup_restore_then_newer_clients_merge() {
+    let app = app();
     let data = ferrobase_testlog::private_tempdir();
-    let server = start(data.path());
+    let server = start(&app, data.path());
     let (mut peer, mut socket) = Peer::create(&server, data.path()).await;
     peer.type_acked(&mut socket, "one").await;
     let set = backup(data.path(), &["now"])["set"].as_str().unwrap().to_string();
@@ -375,7 +396,7 @@ async fn backup_restore_then_newer_clients_merge() {
     drop(server);
     backup(data.path(), &["restore", &set, "--replace"]);
 
-    let server = start(data.path());
+    let server = start(&app, data.path());
     let (doc, _) = stored(&server, data.path()).await;
     assert_eq!(text(&doc), "one", "the restore lost the later edits");
     peer.reconnect(&server, data.path()).await;
@@ -386,8 +407,9 @@ async fn backup_restore_then_newer_clients_merge() {
 /// so the client's diff gives the lost edit back and both get the next server edit.
 #[tokio::test]
 async fn a_restore_gives_a_new_server_id_and_a_lost_server_edit_converges() {
+    let app = app();
     let data = ferrobase_testlog::private_tempdir();
-    let server = start(data.path());
+    let server = start(&app, data.path());
     let (mut peer, mut socket) = Peer::create(&server, data.path()).await;
     let (older, newer) = two_versions(&mut peer, &mut socket, &server, data.path()).await;
     let set = backup(data.path(), &["now"])["set"].as_str().unwrap().to_string();
@@ -400,7 +422,7 @@ async fn a_restore_gives_a_new_server_id_and_a_lost_server_edit_converges() {
     drop(server);
     backup(data.path(), &["restore", &set, "--replace"]);
 
-    let server = start(data.path());
+    let server = start(&app, data.path());
     let new_id = server_id(data.path());
     let (doc, _) = stored(&server, data.path()).await;
     assert_eq!(text(&doc), "", "the restore lost the server edit");
@@ -435,8 +457,9 @@ fn image_of(server: &Server, data: &Path) -> tempfile::TempDir {
 /// client id, and the client's diff gives each of its edits back.
 #[tokio::test]
 async fn a_power_loss_gives_a_new_server_id_and_converges() {
+    let app = app();
     let data = ferrobase_testlog::private_tempdir();
-    let server = start(data.path());
+    let server = start(&app, data.path());
     let (mut peer, mut socket) = Peer::create(&server, data.path()).await;
     let (older, newer) = two_versions(&mut peer, &mut socket, &server, data.path()).await;
     let old_id = server_id(data.path());
@@ -451,7 +474,7 @@ async fn a_power_loss_gives_a_new_server_id_and_converges() {
         std::fs::copy(image.path().join(name), data.path().join("db").join(name)).unwrap();
     }
 
-    let server = start(data.path());
+    let server = start(&app, data.path());
     let new_id = server_id(data.path());
     let (doc, _) = stored(&server, data.path()).await;
     assert_eq!(text(&doc), "", "the image lost the later commits");

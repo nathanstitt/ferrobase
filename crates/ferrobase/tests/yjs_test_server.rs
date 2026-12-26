@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
-    sync::OnceLock,
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use ferrobase_sync::{
@@ -18,7 +18,8 @@ use crate::{
     yjs_api::{At, update},
 };
 
-/// A copy of `e2e/fixture-yjs` with its migration and its web build, made once for each test process.
+/// A copy of `e2e/fixture-yjs` with its migration and its web build. The tests that run at one time in one process share
+/// it, and the last one removes it.
 struct App {
     _root: tempfile::TempDir,
     app: PathBuf,
@@ -30,9 +31,13 @@ fn run_ok(args: &[&str]) {
     assert!(output.status.success(), "ferrobase {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-fn app() -> &'static App {
-    static APP: OnceLock<App> = OnceLock::new();
-    APP.get_or_init(|| {
+fn app() -> Arc<App> {
+    static APP: Mutex<Weak<App>> = Mutex::new(Weak::new());
+    let mut shared = APP.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(app) = shared.upgrade() {
+        return app;
+    }
+    let made = Arc::new({
         let root = ferrobase_testlog::private_tempdir();
         let app = root.path().join("app");
         copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e/fixture-yjs"), &app);
@@ -42,13 +47,17 @@ fn app() -> &'static App {
         let web = root.path().join("web");
         run_ok(&["build", "--app", app_arg, "--out", web.to_str().unwrap()]);
         App { _root: root, app, web }
-    })
+    });
+    *shared = Arc::downgrade(&made);
+    made
 }
 
 struct Running {
     child: Child,
     stdin: Option<ChildStdin>,
     url: String,
+    /// The app of the server: it stays until the child has ended.
+    _app: Arc<App>,
 }
 
 /// `test-server` on the app, after its ready line; `max_structs` is the value of the option, if any.
@@ -64,7 +73,7 @@ fn start(max_structs: Option<&str>) -> Running {
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
     assert_eq!(ready["event"], "ready", "{ready}");
-    Running { child, stdin, url: ready["url"].as_str().unwrap().to_string() }
+    Running { child, stdin, url: ready["url"].as_str().unwrap().to_string(), _app: app }
 }
 
 impl Drop for Running {
@@ -89,8 +98,9 @@ fn refused_start(args: &[&str]) -> String {
 /// T1: `serve` and `dev` do not know the option.
 #[test]
 fn serve_and_dev_refuse_the_test_yjs_option() {
+    let app = app();
     for command in ["serve", "dev"] {
-        let stderr = refused_start(&[command, "--app", app().app.to_str().unwrap(), "--test-yjs-max-structs", "10"]);
+        let stderr = refused_start(&[command, "--app", app.app.to_str().unwrap(), "--test-yjs-max-structs", "10"]);
         assert!(stderr.contains("unexpected argument '--test-yjs-max-structs'"), "{command}: {stderr}");
     }
 }
@@ -98,8 +108,9 @@ fn serve_and_dev_refuse_the_test_yjs_option() {
 /// T3: the value is from 1 to the limit of production. The twins are the two bounds.
 #[test]
 fn the_test_yjs_option_is_bounded() {
+    let app = app();
     for value in ["0", "1000001"] {
-        let stderr = refused_start(&["test-server", "--app", app().app.to_str().unwrap(), "--test-yjs-max-structs", value]);
+        let stderr = refused_start(&["test-server", "--app", app.app.to_str().unwrap(), "--test-yjs-max-structs", value]);
         assert!(stderr.contains("invalid_config"), "{value}: {stderr}");
     }
     for value in ["1", "1000000"] {

@@ -302,8 +302,15 @@ impl From<StoreError> for rusqlite::Error {
 }
 
 /// The small write transaction of a store write on the writer. `fault` (test-support) rolls the transaction back with
-/// `storage` after its work.
-pub(crate) fn yjs_alone(conn: &mut Connection, schema: &Schema, op: YjsOp, now_ms: i64, fault: bool) -> Result<YjsAnswer, StoreError> {
+/// `storage` after its work. `hold` (test-support) runs just before the commit (`Options::yjs_append_hold`).
+pub(crate) fn yjs_alone(
+    conn: &mut Connection,
+    schema: &Schema,
+    op: YjsOp,
+    now_ms: i64,
+    fault: bool,
+    hold: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<YjsAnswer, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
     let answer = match op {
         YjsOp::Append(batches) => {
@@ -381,6 +388,9 @@ pub(crate) fn yjs_alone(conn: &mut Connection, schema: &Schema, op: YjsOp, now_m
     if fault {
         // The transaction is dropped: it rolls back.
         return Err(StoreError::Storage("the injected fault of yjs_append rolled the transaction back".into()));
+    }
+    if let Some(hold) = hold {
+        hold();
     }
     tx.commit().map_err(storage)?;
     Ok(answer)

@@ -303,7 +303,7 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_kill_writer: bool,
-        /// A test setting (feature `test-support`): the first Yjs append waits for good before its commit.
+        /// A test setting (feature `test-support`): the first Yjs append waits before its commit for a line on stdin.
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_hold_yjs_append: bool,

@@ -158,6 +158,7 @@ describe('a change of the user of a connection with no queue', () => {
         await online(0, 'A')
         await auth.impersonate('B')
         await socketAt(1)
+        expect([connection.user, connection.auth]).toEqual([null, null])
         const provider = openDocument(connection, DOC, new Y.Doc())
         const closed: string[] = []
         provider.on('closed', (error) => closed.push(error.code))

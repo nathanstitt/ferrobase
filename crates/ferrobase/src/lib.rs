@@ -674,8 +674,8 @@ pub struct TestSeams {
     pub hold_start: bool,
     /// `--test-kill-writer`: after the ready line, a line on stdin makes the writer thread panic.
     pub kill_writer: bool,
-    /// `--test-hold-yjs-append`: the first Yjs append call of the writer waits for good before it commits, and the
-    /// `info` event `yjs_append_held` says so (plan 2d-3, Task 20: a kill before the commit).
+    /// `--test-hold-yjs-append`: the first Yjs append of the writer waits just before its commit for a line on stdin, and
+    /// the `info` event `yjs_append_held` says so (plan 2d-3, Task 20: no ack before the commit).
     pub hold_yjs_append: bool,
     /// `--test-held-limits`: the pool and the writer get one frozen timer (`FrozenTimer`), so that no hook limit, call
     /// limit, turn limit or wait of the queue comes by real time, and a test of the server does not depend on the
@@ -1396,18 +1396,6 @@ pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
     Arc::new(SystemTimer)
 }
 
-/// `--test-hold-yjs-append`: the writer of the rooms waits at the gate with its first batches, before their commit.
-/// The task holds the gate for good, so only the end of the process ends the wait.
-#[cfg(feature = "test-support")]
-fn hold_first_yjs_append(hub: &ferrobase_sync::server::Hub) {
-    let gate = hub.rooms().hold_next_append();
-    ferrobase_log::spawn(async move {
-        gate.reached().await;
-        tracing::info!(event = "yjs_append_held", "yjs_append_held");
-        std::future::pending::<()>().await;
-    });
-}
-
 /// The throttle of the new connections of the package listeners of `serve` (mail-1a, ruling 9): class L of the auth
 /// throttle. With the feature `test-support`, the seam `--test-listen-limit <n>` gives a throttle of its own, on the timer
 /// of auth, with the limit `n` for class L, so that a test reaches the limit with a few connections.
@@ -1747,10 +1735,6 @@ async fn start(
         .map_err(StartFailure::into_error)?;
     opened.source = Some(live.pool_source());
     let seeded = opened.seeded;
-    #[cfg(feature = "test-support")]
-    if settings.test.hold_yjs_append {
-        hold_first_yjs_append(&opened.hub);
-    }
     #[cfg(feature = "test-support")]
     if settings.test.hold_start {
         tracing::info!("the start waits for a line on stdin (--test-hold-start)");

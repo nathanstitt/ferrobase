@@ -862,6 +862,15 @@ pub(crate) fn open_backend(
     open_backend_checking(inputs, data, settings, pool, timer, false)
 }
 
+/// `--test-hold-yjs-append`: the writer waits in its first Yjs append, just before the commit, for a line on stdin (or
+/// the end of stdin).
+#[cfg(feature = "test-support")]
+fn wait_for_stdin_in_yjs_append() {
+    tracing::info!(event = "yjs_append_held", "yjs_append_held");
+    // A failed read ends the wait too.
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
 /// The limits of the hub from the settings of the start: the connections, the calls, the times, the rows and the keys
 /// `channels.*` and `yjs.*`.
 fn hub_limits(settings: &Settings) -> Limits {
@@ -950,6 +959,10 @@ pub(crate) fn open_backend_checking(
         hook_timer: timer,
         ..Options::default()
     };
+    #[cfg(feature = "test-support")]
+    if settings.test.hold_yjs_append {
+        options.yjs_append_hold = Some(Box::new(wait_for_stdin_in_yjs_append));
+    }
     // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers; the limits of the hooks
     // stay on the timer (ruling 27).
     if let Some(harness) = harness {

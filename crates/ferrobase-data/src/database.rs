@@ -329,6 +329,11 @@ pub struct Options {
     /// `storage`, one time. Only in a build with the feature `test-support`.
     #[cfg(any(test, feature = "test-support"))]
     pub yjs_append_fault: Option<crate::yjs::YjsAppendFault>,
+    /// A hold point for tests: the writer calls it once, in its first `yjs_append` transaction, after the writes and just
+    /// before the commit. It can block the writer for as long as it must. Only in a build with the feature
+    /// `test-support`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub yjs_append_hold: Option<Box<dyn FnOnce() + Send>>,
     /// Gets each checkpoint of the checkpoint task (test-support).
     #[cfg(any(test, feature = "test-support"))]
     pub on_checkpoint: Option<crate::checkpoint::OnCheckpoint>,
@@ -496,6 +501,8 @@ impl Default for Options {
             on_yjs_append: Box::new(|_| {}),
             #[cfg(any(test, feature = "test-support"))]
             yjs_append_fault: None,
+            #[cfg(any(test, feature = "test-support"))]
+            yjs_append_hold: None,
             #[cfg(any(test, feature = "test-support"))]
             on_checkpoint: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -4636,6 +4643,7 @@ fn writer_loop(
         seed,
         on_yjs_append,
         yjs_append_fault,
+        mut yjs_append_hold,
         on_checkpoint: _,
         checkpoint_gate: _,
         checkpoint: _,
@@ -4929,8 +4937,13 @@ fn writer_loop(
             WriterCommand::Yjs { op, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let fault = matches!(*op, crate::yjs::YjsOp::Append(_)) && yjs_fault_hit();
-                let answer = crate::yjs::yjs_alone(&mut conn, &schema, *op, now, fault);
+                let append = matches!(*op, crate::yjs::YjsOp::Append(_));
+                let fault = append && yjs_fault_hit();
+                #[cfg(any(test, feature = "test-support"))]
+                let hold = if append { yjs_append_hold.take() } else { None };
+                #[cfg(not(any(test, feature = "test-support")))]
+                let hold = None;
+                let answer = crate::yjs::yjs_alone(&mut conn, &schema, *op, now, fault, hold);
                 // The store writes only `_yjs_` tables: no change of a record to send.
                 capture.clear();
                 if let Err(problem) = close_open_transaction(&conn, "yjs") {

@@ -33,7 +33,6 @@ test-support = [
     "ferrobase-pkg-mailproto?/test-support",
     # The test operations of the hidden `convert-worker` command.
     "ferrobase-convert/test-support",
-    "ferrobase-sync/test-support",
     "pkg-fbtest",
 ]
 
