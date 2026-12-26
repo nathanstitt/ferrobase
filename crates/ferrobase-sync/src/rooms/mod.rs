@@ -34,6 +34,8 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
+use compact::len_of;
 use ferrobase_data::{
     Clock, CollectionName, Database, SystemClock, User,
     yjs::{DocumentId, StoreError},
@@ -124,6 +126,44 @@ impl std::fmt::Debug for Closer {
     }
 }
 
+/// The bytes of the room frames that wait for one connection, and their bound (ruling 83): 2 x
+/// `yjs.maxTransferBytes`.
+#[derive(Debug)]
+pub struct ByteBound {
+    used: AtomicU64,
+    max: u64,
+}
+
+impl ByteBound {
+    /// A bound of `max` bytes with nothing that waits.
+    #[must_use]
+    pub fn new(max: u64) -> Arc<ByteBound> {
+        Arc::new(ByteBound { used: AtomicU64::new(0), max })
+    }
+}
+
+/// A frame of a room that waits for one connection: in its queue, in the hold of its room, or behind a `state_reply`.
+/// Its bytes are shared by the members of the room, and count against the [`ByteBound`] of its connection until the drop.
+#[derive(Debug)]
+pub struct RoomFrame {
+    bytes: Bytes,
+    bound: Arc<ByteBound>,
+}
+
+impl RoomFrame {
+    /// The encoded frame.
+    #[must_use]
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+}
+
+impl Drop for RoomFrame {
+    fn drop(&mut self) {
+        self.bound.used.fetch_sub(len_of(&self.bytes), Ordering::SeqCst);
+    }
+}
+
 /// A connection as a room knows it.
 #[derive(Debug, Clone)]
 pub struct RoomConn {
@@ -138,7 +178,9 @@ pub struct RoomConn {
     /// says.
     pub may_write: bool,
     /// The binary frames that the room sends to the connection: acks, updates, errors and `closed`.
-    pub out: mpsc::Sender<Vec<u8>>,
+    pub out: mpsc::Sender<RoomFrame>,
+    /// The bytes of the frames that wait for the connection.
+    pub waiting: Arc<ByteBound>,
     /// Closes the connection when its queue is full.
     pub closer: Closer,
 }
@@ -157,10 +199,31 @@ impl RoomConn {
 
     /// Sends `frame` to the connection. A full queue loses no frame in silence (ruling 44): the connection is closed with
     /// `fell_behind`, and its client syncs again after it connects.
-    pub(crate) fn send(&self, frame: Vec<u8>) {
+    pub(crate) fn send(&self, frame: Bytes) {
+        if let Some(frame) = self.count(frame) {
+            self.queue(frame);
+        }
+    }
+
+    /// Puts a frame that [`RoomConn::count`] counted in the queue of the connection.
+    pub(crate) fn queue(&self, frame: RoomFrame) {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.out.try_send(frame) {
             self.fell_behind();
         }
+    }
+
+    /// Counts `bytes` against the byte bound of the connection. Past the bound it gives `None` and closes the connection
+    /// with `fell_behind` (ruling 83).
+    pub(crate) fn count(&self, bytes: Bytes) -> Option<RoomFrame> {
+        let len = len_of(&bytes);
+        let max = self.waiting.max;
+        let counted =
+            self.waiting.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(len).filter(|used| *used <= max));
+        if counted.is_err() {
+            self.fell_behind();
+            return None;
+        }
+        Some(RoomFrame { bytes, bound: self.waiting.clone() })
     }
 
     /// Closes the connection with `fell_behind`: the frames of a room for it fill its queue (ruling 44).
@@ -233,6 +296,8 @@ struct Hooks {
     stale_scan_fails: std::sync::atomic::AtomicUsize,
     /// The next load of the appended rows of a room fails (`fail_next_sent_load`).
     sent_load_fails: std::sync::atomic::AtomicBool,
+    /// The next load of the appended rows of a room finds no document (`lose_next_sent_load`).
+    sent_load_gone: std::sync::atomic::AtomicBool,
     /// The park checkpoints that the writer task started.
     parks_on_writer: std::sync::atomic::AtomicUsize,
     /// The room frames that came to a connection before its `state_reply` went out whole.
@@ -905,6 +970,14 @@ impl Rooms {
         false
     }
 
+    /// True once after `lose_next_sent_load`; false in production.
+    fn take_sent_load_gone(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        return self.hooks.sent_load_gone.swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(feature = "test-support"))]
+        false
+    }
+
     /// The failure of `fail_next_trigger_read`, once; `None` in production.
     pub(crate) fn take_trigger_read_fault(&self) -> Option<StoreError> {
         #[cfg(feature = "test-support")]
@@ -1150,6 +1223,11 @@ impl Rooms {
     /// The next row write of a text pass is busy, as when no hook runtime is free (a test hook).
     pub fn fail_next_text_write(&self) {
         self.hooks.text_write_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next load of the appended rows of a room finds that the document is gone (a test hook).
+    pub fn lose_next_sent_load(&self) {
+        self.hooks.sent_load_gone.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The next load that gets the appended rows of a row transaction for the members of a room fails (a test hook).

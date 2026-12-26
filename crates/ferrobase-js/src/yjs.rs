@@ -441,12 +441,20 @@ impl Request<'_> {
     }
 }
 
+/// True for a request of a route that has full authority: it is in a transaction that is not bound to the caller, which
+/// is one of `ctx.admin.db`, and its call may use that view (`admin`).
+fn in_admin_transaction(admin: bool, view: &str, scope_unbound: bool) -> bool {
+    admin && view == "tx" && scope_unbound
+}
+
 /// Who the request acts for. A route or an RPC function acts for its caller; a transaction of `ctx.admin.db` and each
 /// other call have full authority. A caller that writes is read again, and its token needs the scope.
 async fn caller_of(scope: &CallScope, outside: &Outside, name: &str, view: &str, writes: bool) -> Result<YjsCaller, YjsCallError> {
     let Some(route) = &outside.route else { return Ok(YjsCaller::Full) };
+    if in_admin_transaction(route.admin, view, matches!(scope, CallScope::InTransaction { bound: None, .. })) {
+        return Ok(YjsCaller::Full);
+    }
     match (view, scope) {
-        ("tx", CallScope::InTransaction { bound: None, .. }) => return Ok(YjsCaller::Full),
         ("tx" | "ctx", _) => {}
         _ => return Err(unavailable(name, "a route calls yjs for its caller, or in a transaction of ctx.admin.db").into()),
     }
@@ -763,4 +771,18 @@ async fn share_token_of(
     let asked = ShareRequest { caller, target, share: (collection, id), edit, expires_at_ms };
     let now_ms = outside.database.clock().now_ms();
     Ok(json!(share_token(service, outside.pool.token_key(), &outside.package, now_ms, asked).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_admin_transaction;
+
+    /// Server code cannot make an unbound transaction without the view `admin`, so the decision is tested here.
+    #[test]
+    fn only_a_call_with_the_admin_view_gets_full_authority_in_a_transaction() {
+        assert!(in_admin_transaction(true, "tx", true));
+        assert!(!in_admin_transaction(false, "tx", true), "a call with no view admin acts for its caller");
+        assert!(!in_admin_transaction(true, "tx", false), "a transaction of ctx.db acts for the caller");
+        assert!(!in_admin_transaction(true, "ctx", true));
+    }
 }

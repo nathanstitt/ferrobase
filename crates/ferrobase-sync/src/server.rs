@@ -372,7 +372,7 @@ async fn wait_at_frame(hub: &Hub) {
 /// The next frame that the rooms sent to a connection. With the test hooks it holds a read guard of the gate of
 /// `Hub::hold_room_frames` while it waits. The receive is cancel safe, so a frame is never lost when another arm of
 /// the select wins.
-async fn next_room_frame(hub: &Hub, out: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Option<Vec<u8>> {
+async fn next_room_frame(hub: &Hub, out: &mut tokio::sync::mpsc::Receiver<crate::rooms::RoomFrame>) -> Option<crate::rooms::RoomFrame> {
     #[cfg(feature = "test-support")]
     let _open = hub.slots.probe.room_frames.read().await;
     #[cfg(not(feature = "test-support"))]
@@ -5731,7 +5731,7 @@ async fn read_until_client_close(socket: &mut Socket, hub: &Hub) {
 async fn send_all(
     socket: &mut Socket,
     messages: Vec<ServerMessage>,
-    binary: Vec<Vec<u8>>,
+    binary: Vec<bytes::Bytes>,
     patience: std::time::Duration,
     dropped: Option<&AtomicBool>,
 ) -> bool {

@@ -249,13 +249,13 @@ pub(crate) fn message_of(code: &str) -> &'static str {
 }
 
 /// A frame of the server for `document` (`None` for an id that is not a ULID: a document id always is).
-pub(crate) fn frame_for(document: &DocumentId, kind: FrameKind, seq: u64, payload: Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn frame_for(document: &DocumentId, kind: FrameKind, seq: u64, payload: Vec<u8>) -> Option<Bytes> {
     let document = ulid_bytes(document)?;
-    Some(encode_frame(&YjsFrame { kind, document, seq, payload: Bytes::from(payload) }))
+    Some(encode_frame(&YjsFrame { kind, document, seq, payload: Bytes::from(payload) }).into())
 }
 
 /// The `error` frame of a refused client update of `document`, with its counter.
-pub(crate) fn error_frame(document: &DocumentId, counter: u64, code: &str) -> Option<Vec<u8>> {
+pub(crate) fn error_frame(document: &DocumentId, counter: u64, code: &str) -> Option<Bytes> {
     frame_for(document, FrameKind::Error, counter, crate::yjs_wire::error_payload(code, message_of(code)))
 }
 
@@ -596,7 +596,7 @@ impl Rooms {
 
     /// Sends `frame` to the connection `conn_id` of `room`, when it is still in the room with the join `joined` (through
     /// the hold of ruling 50).
-    pub(crate) fn send_to(&self, room: &Room, conn_id: u64, joined: u64, frame: Option<Vec<u8>>) {
+    pub(crate) fn send_to(&self, room: &Room, conn_id: u64, joined: u64, frame: Option<Bytes>) {
         let Some(frame) = frame else { return };
         let conn = room.lock().conns.get(&conn_id).filter(|member| member.joined == joined).map(|member| member.conn.clone());
         if let Some(conn) = conn {

@@ -50,9 +50,9 @@ const EMPTY_DIFF: [u8; 2] = [0, 0];
 
 /// The `state_reply` of a role change of `document`: the flag, the committed state vector of `work` and an empty diff,
 /// with the committed sequence (ruling 47).
-fn role_frame(document: [u8; 16], work: &Work, read_only: bool) -> Vec<u8> {
+fn role_frame(document: [u8; 16], work: &Work, read_only: bool) -> Bytes {
     let payload = state_reply_payload(read_only, &work.committed_vector(), &EMPTY_DIFF);
-    encode_frame(&YjsFrame { kind: FrameKind::StateReply, document, seq: work.seq, payload: Bytes::from(payload) })
+    encode_frame(&YjsFrame { kind: FrameKind::StateReply, document, seq: work.seq, payload: Bytes::from(payload) }).into()
 }
 
 /// One entry of the queue of the recheck task.

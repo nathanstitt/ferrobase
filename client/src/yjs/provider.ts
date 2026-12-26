@@ -49,6 +49,9 @@ const SERVER_CLIENT_IDS = 2 ** 32
 // The codes of an `error` of an update after which a new `state_request` can pass.
 const RETRY_UPDATE: ReadonlySet<string> = new Set(['rate_limited', 'server_busy', 'transfer_order', 'storage'])
 
+// The codes of an `error` of an update that the same content gets each time, so it is never sent again.
+const REFUSED_UPDATE: ReadonlySet<string> = new Set(['protected_key', 'document_too_large'])
+
 // The codes of a `closed` after which the provider opens the document again: the room could not send content that was
 // appended outside it (ruling 69), it broke, or the server could not do its work for a while.
 const RETRY_CLOSED: ReadonlySet<string> = new Set(['storage', 'server_busy', 'hook_timeout', 'server_error', 'read_only'])
@@ -762,7 +765,8 @@ class DocumentProvider implements YjsProvider {
             this.flush()
         } else if (RETRY_UPDATE.has(code)) {
             this.retry()
-        } else if (code === 'invalid_update' && !this.behind) {
+        } else if (REFUSED_UPDATE.has(code) || (code === 'invalid_update' && !this.behind)) {
+            // After an earlier refusal an `invalid_update` can come from the missing content, so it says nothing then.
             this.host.port.report(new FerrobaseError(code, message))
             this.refuse()
         } else {

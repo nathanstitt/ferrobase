@@ -209,12 +209,12 @@ const lost = await connection.yjs.recoverable()   // [{ id, state, kind: 'gone' 
 await connection.yjs.discard(lost[0].id)
 ```
 
-- `gone`: the server holds no such document. `refused`: the server refused an update for good (`invalid_update`).
+- `gone`: the server holds no such document. `refused`: the server refused an update for good (`invalid_update`, `protected_key` or `document_too_large`).
 - The entry holds the only copy of the local state. `discard` deletes it.
 
 ### A document that is refused for good
 
-The server can refuse an update with `invalid_update` (see "The limits of Yjs documents" in the main README). The update can be honest. Then:
+The server can refuse an update with `invalid_update` (see "The limits of Yjs documents" in the main README), `protected_key` or `document_too_large`. The update can be honest. Then:
 
 1. The provider sends nothing more of the document, also after a reload of the app (a mark in the local store; with no `queue`, the mark and the work are lost at a reload).
 2. It keeps the doc and each later edit as recoverable work.

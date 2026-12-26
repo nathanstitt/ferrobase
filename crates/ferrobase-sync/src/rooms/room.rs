@@ -30,7 +30,7 @@ use ferrobase_data::yjs::{DocTarget, DocumentId};
 use ferrobase_yjs::{Awareness, DocError, MAX_BOUND_IDS, Relayed, YDoc};
 use tokio::sync::watch;
 
-use super::{OpenRefusal, RoomConn, batch::Work};
+use super::{OpenRefusal, RoomConn, RoomFrame, batch::Work};
 use crate::{
     limits::MAX_FRAME_BYTES,
     yjs_wire::{FrameKind, HEADER_BYTES, YjsFrame, decode_frame, encode_frame, ulid_bytes},
@@ -122,7 +122,7 @@ struct Hold {
     /// when the frames go, so it is current and does not count against the bound of the held frames.
     snapshots: Vec<(RoomConn, u64)>,
     /// The frames that wait, in order: the connection, the number of its join, the frame.
-    frames: Vec<(RoomConn, u64, Vec<u8>)>,
+    frames: Vec<(RoomConn, u64, RoomFrame)>,
     /// The count of the frames that wait for each connection, bounded by its queue.
     counts: HashMap<u64, usize>,
 }
@@ -223,7 +223,7 @@ impl Room {
 
     /// Sends `frame` to the connection `conn` of the join `joined`, or keeps it in the hold while a recheck of the room
     /// is due (ruling 50). A connection whose held frames fill its queue is closed with `fell_behind` (ruling 44).
-    pub(crate) fn deliver(&self, conn: &RoomConn, joined: u64, frame: Vec<u8>) {
+    pub(crate) fn deliver(&self, conn: &RoomConn, joined: u64, frame: Bytes) {
         let mut hold = self.hold();
         // The send under the hold lock: a frame never passes the held frames of a release that runs.
         if !hold.due() {
@@ -236,6 +236,7 @@ impl Room {
             return;
         }
         *count = count.saturating_add(1);
+        let Some(frame) = conn.count(frame) else { return };
         hold.frames.push((conn.clone(), joined, frame));
     }
 
@@ -274,7 +275,7 @@ impl Room {
         let current = |conn: &RoomConn, joined: u64| joins.get(&conn.id) == Some(&joined);
         let snapshots: Vec<(RoomConn, u64)> = snapshots.into_iter().filter(|(conn, joined)| current(conn, *joined)).collect();
         if !snapshots.is_empty() {
-            let parts: Vec<Vec<u8>> = awareness
+            let parts: Vec<Bytes> = awareness
                 .snapshot_parts(MAX_FRAME_BYTES - HEADER_BYTES)
                 .into_iter()
                 .filter_map(|part| self.awareness_frame(part))
@@ -287,10 +288,10 @@ impl Room {
         }
         let has_snapshot = |conn: &RoomConn| snapshots.iter().any(|(held, _)| held.id == conn.id);
         for (conn, joined, frame) in frames {
-            if !current(&conn, joined) || (has_snapshot(&conn) && is_awareness(&frame)) {
+            if !current(&conn, joined) || (has_snapshot(&conn) && is_awareness(frame.bytes())) {
                 continue;
             }
-            conn.send(frame);
+            conn.queue(frame);
         }
         drop(hold);
     }
@@ -302,9 +303,9 @@ impl Room {
 
     /// The `awareness` frame of the room with `update`, or None when the id of the room is not a ULID (the open checks
     /// the id, so it does not occur).
-    fn awareness_frame(&self, update: Vec<u8>) -> Option<Vec<u8>> {
+    fn awareness_frame(&self, update: Vec<u8>) -> Option<Bytes> {
         let document = ulid_bytes(&self.document)?;
-        Some(encode_frame(&YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(update) }))
+        Some(encode_frame(&YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(update) }).into())
     }
 
     /// The awareness snapshot of the join `joined` of `conn` is due when the held frames go (ruling 50): it goes only to

@@ -311,6 +311,8 @@ impl Rooms {
         let mut compact = false;
         match outcome {
             Outcome::Committed(seq) => {
+                // A sequence past the next one: a row transaction appended and its notice has not come.
+                let skipped = seq > work.seq.saturating_add(1);
                 work.seq = work.seq.max(seq);
                 if let Ok(scan) = scan_update(merged, &self.limits().read_limits) {
                     for (client, _, end) in scan.groups {
@@ -324,7 +326,7 @@ impl Rooms {
                 self.arm_room_text(room);
                 self.arm_room_trigger(room);
                 self.send_commit(room, batch, seq, merged);
-                if std::mem::take(&mut work.flight_dropped) {
+                if std::mem::take(&mut work.flight_dropped) || skipped {
                     self.rebuild(room, &mut work);
                 }
                 compact = compaction_due(self.limits(), work.log_bytes, work.log_rows, work.checkpoint_bytes);
@@ -541,19 +543,21 @@ impl Rooms {
             return;
         }
         let fails = self.take_sent_load_fail();
+        let gone = self.take_sent_load_gone();
         let loaded = match self.database() {
+            _ if gone => Err(ServerAppendError::Gone),
             Ok(database) if !fails => database.yjs_load(room.document()).map_err(|failure| ServerAppendError::of_store(&failure)),
             _ => Err(ServerAppendError::Storage),
         };
         let loaded = match loaded {
             Ok(loaded) => loaded,
-            Err(failure) => return self.close_members(room, failure.code()),
+            Err(failure) => return self.close_members(room, failure),
         };
         for seq in appended {
             let row = loaded.log.iter().find(|(at, _)| at == seq).map(|(_, update)| update.clone());
             let payload = match row.map_or_else(|| self.copy_state(&loaded), Ok) {
                 Ok(payload) => payload,
-                Err(failure) => return self.close_members(room, failure.code()),
+                Err(failure) => return self.close_members(room, failure),
             };
             let Some(frame) = frame_for(room.document(), FrameKind::Update, *seq, payload) else { return };
             for (conn, joined) in room.members() {
@@ -564,7 +568,12 @@ impl Rooms {
 
     /// Takes each member out of `room` and sends it `closed` with `code`: the connection keeps its socket and opens
     /// the document again.
-    fn close_members(&self, room: &Arc<Room>, code: &str) {
+    fn close_members(&self, room: &Arc<Room>, failure: ServerAppendError) {
+        // A client keeps its recoverable work of a gone document only for `unknown_document`.
+        let code = match failure {
+            ServerAppendError::Gone => "unknown_document",
+            other => other.code(),
+        };
         tracing::warn!(code, "the members did not get the content of a transaction; the document closes for them");
         let Some(document) = ulid_bytes(room.document()) else { return };
         let message = "the server could not send the new content; open the document again";
@@ -614,7 +623,7 @@ impl Rooms {
 
     /// Loads the room again first when the store holds a later sequence than the room (M-2): a row transaction committed
     /// and its store notice has not come yet.
-    fn reload_if_behind(&self, room: &Arc<Room>, work: &mut super::batch::Work) -> Result<(), ServerAppendError> {
+    pub(super) fn reload_if_behind(&self, room: &Arc<Room>, work: &mut super::batch::Work) -> Result<(), ServerAppendError> {
         let database = self.database().map_err(|_| ServerAppendError::Storage)?;
         let stored = database.yjs_seq(room.document()).map_err(|failure| ServerAppendError::of_store(&failure))?;
         if stored > work.seq {

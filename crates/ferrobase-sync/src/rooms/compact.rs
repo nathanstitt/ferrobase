@@ -7,6 +7,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use ferrobase_data::{
@@ -117,9 +118,9 @@ pub(crate) fn load_document(
 /// True when the compaction rule of spec 11.3 says that a log of `log_bytes` and `log_rows` over a checkpoint of
 /// `checkpoint_bytes` compacts now.
 pub(crate) fn compaction_due(limits: &YjsLimits, log_bytes: u64, log_rows: u64, checkpoint_bytes: u64) -> bool {
-    // The ratio is at most 1.0 (spec 19), so the product of a u64 size fits in an f64 with no loss that matters here.
-    #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a size estimate")]
-    let ratio_bytes = (limits.compact_ratio * checkpoint_bytes as f64) as u64;
+    // The ratio in millionths: a `Duration` of that many seconds gives it with no float cast.
+    let millionths = Duration::try_from_secs_f64(limits.compact_ratio).map_or(0, |ratio| ratio.as_micros());
+    let ratio_bytes = u64::try_from(u128::from(checkpoint_bytes).saturating_mul(millionths) / 1_000_000).unwrap_or(u64::MAX);
     log_bytes > limits.compact_log_bytes.max(ratio_bytes) || log_rows > limits.compact_max_rows
 }
 
@@ -206,5 +207,22 @@ impl Drop for Weight {
     fn drop(&mut self) {
         let mut used = self.budget.used.lock().unwrap_or_else(PoisonError::into_inner);
         *used = used.saturating_sub(self.weight);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compaction_due;
+    use crate::limits::YjsLimits;
+
+    #[test]
+    fn a_log_compacts_past_the_ratio_of_its_checkpoint() {
+        let limits = YjsLimits { compact_log_bytes: 10, compact_ratio: 0.25, compact_max_rows: 5, ..YjsLimits::default() };
+        assert!(!compaction_due(&limits, 1_000, 1, 4_000));
+        assert!(compaction_due(&limits, 1_001, 1, 4_000));
+        // Under the floor of the log bytes, and at the row bound.
+        assert!(!compaction_due(&limits, 10, 5, 0));
+        assert!(compaction_due(&limits, 11, 5, 0));
+        assert!(compaction_due(&limits, 0, 6, 0));
     }
 }

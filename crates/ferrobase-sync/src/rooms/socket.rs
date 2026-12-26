@@ -20,6 +20,7 @@
 //!   update it is dropped with no error too (Task 9 N2). The snapshot of the room follows the `state_reply`.
 use std::{
     collections::{HashMap, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 
@@ -29,7 +30,7 @@ use ferrobase_yjs::AwarenessMerge;
 use futures_util::{FutureExt as _, future::BoxFuture, stream::FuturesUnordered};
 use tokio::sync::mpsc;
 
-use super::{Joined, OpenRefusal, RoomConn, UpdateAnswer, batch::message_of};
+use super::{ByteBound, Joined, OpenRefusal, RoomConn, RoomFrame, UpdateAnswer, batch::message_of};
 use crate::{
     chunks::{ChunkSender, Reassembly},
     limits::{MAX_FRAME_BYTES, TokenBucket, YjsLimits},
@@ -68,11 +69,13 @@ pub(crate) struct ConnYjs {
     /// The number of the next outbound transfer.
     next_transfer: u32,
     /// The sender of the frames that the rooms send to this connection (`RoomConn::out`).
-    out_tx: mpsc::Sender<Vec<u8>>,
+    out_tx: mpsc::Sender<RoomFrame>,
     /// Their receiver; the task loop drains it.
-    pub(crate) out_rx: mpsc::Receiver<Vec<u8>>,
+    pub(crate) out_rx: mpsc::Receiver<RoomFrame>,
+    /// The bytes of the room frames that wait in `out_rx`, in the hold of a room or in `held` (ruling 83).
+    out_bytes: Arc<ByteBound>,
     /// The binary frames that go out after the text frames of this turn, in order.
-    pub(crate) pending: Vec<Vec<u8>>,
+    pub(crate) pending: Vec<Bytes>,
     /// The opens that run (spec 12.3): pending work of the connection, polled by its task loop, so that text frames,
     /// commits and the frames of other documents go on during a load.
     pub(crate) opens: FuturesUnordered<BoxFuture<'static, OpenDone>>,
@@ -99,17 +102,17 @@ pub(crate) struct ConnYjs {
 #[derive(Default)]
 struct Held {
     /// The `update` frames with their document sequences, in order. They count against `ConnYjs::held_bound`.
-    updates: VecDeque<(u64, Vec<u8>)>,
+    updates: VecDeque<(u64, RoomFrame)>,
     /// The awareness snapshot and the `awareness` frames, merged into the newest entry of each client id: bounded by
     /// the entries of the room.
     awareness: AwarenessMerge,
     /// The newest `state_reply` of a role change (spec 14.1), with the `refused_read_only` error that comes with it
     /// (ruling 48): they go last, so that the flag of the newest role is the one that the client keeps. A newer role
     /// replaces them: at most two frames.
-    role: Vec<Vec<u8>>,
+    role: Vec<RoomFrame>,
     /// The `closed` of a recheck that came while the open runs: the open's answer is this `closed`, not its reply, when
     /// the room no longer has the connection (else it is of an old entry, and is dropped).
-    closed: Option<Vec<u8>>,
+    closed: Option<RoomFrame>,
 }
 
 /// The awareness frames of one connection for one document in the second that started at `start` (the hub's clock).
@@ -150,8 +153,8 @@ fn invalid(document: [u8; 16], message: &str) -> ServerMessage {
 }
 
 /// A frame of the server with a JSON `{code, message}` payload: an `error` or a `closed`.
-pub(crate) fn coded(kind: FrameKind, document: [u8; 16], seq: u64, code: &str, message: &str) -> Vec<u8> {
-    encode_frame(&YjsFrame { kind, document, seq, payload: Bytes::from(error_payload(code, message)) })
+pub(crate) fn coded(kind: FrameKind, document: [u8; 16], seq: u64, code: &str, message: &str) -> Bytes {
+    encode_frame(&YjsFrame { kind, document, seq, payload: Bytes::from(error_payload(code, message)) }).into()
 }
 
 /// True for the payload of the `refused_read_only` error of ruling 48, which goes with the `state_reply` before it.
@@ -189,6 +192,7 @@ impl ConnYjs {
             next_transfer: 1,
             out_tx,
             out_rx,
+            out_bytes: ByteBound::new(limits.max_transfer_bytes.saturating_mul(2)),
             pending: Vec::new(),
             opens: FuturesUnordered::new(),
             waiting: HashMap::new(),
@@ -256,7 +260,7 @@ impl ConnYjs {
     fn send_window(&mut self, document: [u8; 16]) -> bool {
         let Some(outbound) = self.outbound.get_mut(&document) else { return false };
         while let Some(frame) = outbound.sender.next_frame() {
-            self.pending.push(encode_frame(&frame));
+            self.pending.push(encode_frame(&frame).into());
         }
         if !outbound.sender.is_done() {
             return false;
@@ -271,19 +275,20 @@ impl ConnYjs {
     /// the document, before an open again) is dropped, so the flag that the client keeps is the room's.
     ///
     /// An `update` over `chunk_bytes` is given back to send as chunks; the frames after it stay held.
-    fn release_held(&mut self, document: [u8; 16], role: Option<(bool, bool)>, chunk_bytes: usize) -> Option<Vec<u8>> {
+    fn release_held(&mut self, document: [u8; 16], role: Option<(bool, bool)>, chunk_bytes: usize) -> Option<RoomFrame> {
         let mut held = self.held.remove(&document)?;
         for part in std::mem::take(&mut held.awareness).parts(MAX_FRAME_BYTES - HEADER_BYTES) {
-            self.pending.push(encode_frame(&YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(part) }));
+            let frame = YjsFrame { kind: FrameKind::Awareness, document, seq: 0, payload: Bytes::from(part) };
+            self.pending.push(encode_frame(&frame).into());
         }
         while let Some((_, frame)) = held.updates.pop_front() {
-            if frame.len() > HEADER_BYTES.saturating_add(chunk_bytes) {
+            if frame.bytes().len() > HEADER_BYTES.saturating_add(chunk_bytes) {
                 self.held.insert(document, held);
                 return Some(frame);
             }
-            self.pending.push(frame);
+            self.pending.push(frame.bytes().clone());
         }
-        self.pending.extend(held.role.into_iter().filter(|frame| agrees_with(frame, role)));
+        self.pending.extend(held.role.into_iter().map(|frame| frame.bytes().clone()).filter(|frame| agrees_with(frame, role)));
         None
     }
 
@@ -499,7 +504,8 @@ impl Connection {
         // The scopes of an API token; a share has none. The role of a share is the edit right of `share_rights`, which
         // is the role of its claims, at the open and at each recheck (fix round 1: a second copy of it here had no effect).
         let may_write = scopes.is_none_or(|scopes| scopes.write);
-        let conn = RoomConn { id: self.id, user, share, may_write, out: self.yjs.out_tx.clone(), closer: self.hub.closer(self.id) };
+        let (out, waiting) = (self.yjs.out_tx.clone(), self.yjs.out_bytes.clone());
+        let conn = RoomConn { id: self.id, user, share, may_write, out, waiting, closer: self.hub.closer(self.id) };
         // A document is data: an API token with no `read` scope opens none.
         if scopes.is_some_and(|scopes| !scopes.read) {
             self.answer_open(OpenDone { document: frame.document, id: document, result: Err(OpenRefusal::NotAllowed) });
@@ -548,7 +554,7 @@ impl Connection {
         {
             self.yjs.forget(done.document);
             self.hub.rooms().leave(self.id, &done.id);
-            self.yjs.pending.push(closed);
+            self.yjs.pending.push(closed.bytes().clone());
             return;
         }
         match done.result {
@@ -585,9 +591,9 @@ impl Connection {
     /// review M2; spec 12.5: the awareness of a new connection starts after its reply), bounded (ruling 49): an
     /// `awareness` frame merges into the newest entry of each client id, and an `update` past the bound of the queue
     /// of the rooms closes the connection with `fell_behind`, as a full queue does (ruling 44).
-    pub(crate) fn yjs_room_frame(&mut self, frame: Vec<u8>) {
-        let Ok(decoded) = decode_frame(&frame) else {
-            self.yjs.pending.push(frame);
+    pub(crate) fn yjs_room_frame(&mut self, frame: RoomFrame) {
+        let Ok(decoded) = decode_frame(frame.bytes()) else {
+            self.yjs.pending.push(frame.bytes().clone());
             return;
         };
         let opening = self.yjs.waiting.contains_key(&decoded.document);
@@ -647,7 +653,7 @@ impl Connection {
             }
             _ => {}
         }
-        self.yjs.pending.push(frame);
+        self.yjs.pending.push(frame.bytes().clone());
     }
 
     /// Queues a `state_reply` or an `update`: one frame when its payload fits in `yjs.chunkBytes`, else the chunks of the
@@ -656,7 +662,7 @@ impl Connection {
         let limits = self.hub.rooms().limits();
         if payload.len() <= limits.chunk_bytes {
             let frame = YjsFrame { kind, document, seq, payload };
-            self.yjs.pending.push(encode_frame(&frame));
+            self.yjs.pending.push(encode_frame(&frame).into());
             return;
         }
         let transfer = self.yjs.next_transfer;
@@ -690,7 +696,7 @@ impl Connection {
         let role = self.yjs.open.get(&document).and_then(|id| self.hub.rooms().role_of(self.id, id));
         let chunk_bytes = self.hub.rooms().limits().chunk_bytes;
         let Some(large) = self.yjs.release_held(document, role, chunk_bytes) else { return };
-        if let Ok(frame) = decode_frame(&large) {
+        if let Ok(frame) = decode_frame(large.bytes()) {
             self.send_payload(FrameKind::Update, document, frame.seq, frame.payload);
         }
     }
@@ -775,7 +781,7 @@ impl Connection {
                     seq: 0,
                     payload: Bytes::copy_from_slice(&chunk_ack_payload(header.transfer, header.index)),
                 };
-                self.yjs.pending.push(encode_frame(&ack));
+                self.yjs.pending.push(encode_frame(&ack).into());
                 if let Some(whole) = whole {
                     self.yjs.inbound.remove(&document);
                     return self.yjs_update(document, frame.seq, whole, true).await;

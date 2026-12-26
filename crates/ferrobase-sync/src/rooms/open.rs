@@ -15,7 +15,7 @@ use ferrobase_data::{
 };
 
 use super::{
-    Joined, OpenRefusal, RoomConn, RoomState, Rooms,
+    Joined, OpenRefusal, RoomConn, RoomState, Rooms, ServerAppendError,
     compact::{load_document, store_refusal},
     room::{Member, Opened, Room},
 };
@@ -165,13 +165,12 @@ impl Rooms {
     /// the join reads the rules again here, as the recheck of that commit can have run before the connection was in the
     /// room. When one more commit comes during this read, the room is queued for a recheck.
     fn join(&self, room: &Arc<Room>, conn: RoomConn, read_only: bool, client_sv: &[u8], epoch: u64) -> Result<Joined, OpenRefusal> {
-        let work = room.work();
+        let mut work = room.work();
         #[cfg(feature = "test-support")]
         self.hold_join();
         if matches!(room.state(), RoomState::Broken | RoomState::Parking | RoomState::Loading) {
             return Err(OpenRefusal::Storage);
         }
-        let opened = room.opened()?;
         let seen = self.access_epoch();
         let read_only = if seen == epoch {
             read_only
@@ -185,6 +184,12 @@ impl Rooms {
                 (true, writable) => !(writable && conn.may_write),
             }
         };
+        // The reply can come from the store: the room must hold all that the reply holds, or it refuses a delete of it.
+        self.reload_if_behind(room, &mut work).map_err(|failure| match failure {
+            ServerAppendError::Gone => OpenRefusal::UnknownDocument,
+            _ => OpenRefusal::Storage,
+        })?;
+        let opened = room.opened()?;
         // Ruling 47: no connection gets content before its commit. With no batch in progress the room's document is the
         // committed state; else the reply is built on a copy of the committed state from the store, with the room's
         // server id and the apply weight of its parts, and the joiner gets the edits in progress with their commit's

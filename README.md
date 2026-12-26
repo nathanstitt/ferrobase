@@ -1235,7 +1235,7 @@ export default {
 - `ferrobase-fields.ts`: the field references of each collection of those schemas, and of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
 - `tsconfig.json`: the TypeScript project of the package. It extends the `tsconfig.json` of the app and includes the directory `server/`. `tsc -p packages/<p>/server` then checks the package with only its own schemas. A call on a collection that the package cannot address, such as `db.find('notes/notes')` in a package that does not have `notes` as a peer, is a type error. The `tsc` of the app (`tsc` in the app directory) reads each package and sees every schema, so it is a wider check.
 
-The `tsconfig.json` is the same for each package. The other two files of a package differ from the files of another package when their peers differ.
+The `tsconfig.json` is the same for each package, except for `compilerOptions.types`. A test in `server/` runs in Node, so a package with a `*.test.ts` or `*.test.tsx` file, in an app with `@types/node`, gets `node` after the `types` of the app. When the app names no `types`, it gets `node` alone with TypeScript 6 or later, and no `compilerOptions` with an earlier one. `ferrobase types` reads the `extends` chain of the app's `tsconfig.json` as paths and as files of a package in `node_modules`; it does not read the `exports` of a base package. When it cannot find a base, it names no `types`: then add `node` to the `types` of the app. The other two files of a package differ from the files of another package when their peers differ.
 
 A package that has `server/rpc.ts` gets a fourth file, `packages/<p>/ferrobase-rpc.ts`, at the package root (not in `server/`). It has the type `Rpc`, which maps each function name to its arguments and its result. The file imports the types of the exported handles of `server/rpc.ts` of the package, and of `server/rpc.ts` of each required peer that has one. A required peer that is a Rust package has no `server/rpc.ts`: its functions are written as a literal type from the TypeScript text that the package gives (`{ 'dav.listCalendars': { args: …; result: … } }`). An optional peer adds nothing. A package with no `server/rpc.ts` and no Rust peer function gets no file, and `ferrobase types` removes a stale file that has the generated first line. The file is a source file: commit it, and do not format or edit it. The client types its calls with it (see `client/README.md`, "Server functions: `call()`"). The handler code is never read: the types are a help, and the server does not check the arguments against them.
 
@@ -4199,7 +4199,7 @@ The engine is y-octo 0.5.0 with y-octo-core 0.2.0, vendored in `vendor/` with ap
 ### Known limits
 
 - The server has no total limit on the documents that it stores, and no automatic removal of old versions.
-- The reassembly budget bounds bytes. The frames that the server holds for one connection while it sends chunks or checks access are bounded by a count of frames, not by bytes.
+- The frames of the rooms that wait for one connection (in its queue, while an access check runs, and behind a `state_reply`) are at most 2 x `yjs.maxTransferBytes` (128 MiB at the defaults), and at most 1,024 frames in each of these places. Past a bound the server closes the connection with 1013 `fell_behind`, and the client connects again. The byte bound does not count the frames that are on their way to the socket, or the payload of a chunked frame that the server sends.
 - The memory budget of the applies (`yjs.applyBudgetBytes`) does not count the slice vectors of a large `apply` during the apply.
 - A `yjs.apply` inside `db.transaction` and a client append in the same round of the writer: one server `apply` in that moment can get `invalid_update`. The next round is correct.
 - The server keeps in memory the sequence that a trigger run tried, so that a failed run does not repeat with no end. A restart forgets it, so one more job can run for a document.
@@ -5332,16 +5332,16 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 ```ts
 import { yjs } from 'ferrobase:server'
 
-const target = { collection: 'docs/docs', id: row.id, field: 'body' }
-
-const { state, seq } = await yjs.state(target)
-const next = await yjs.apply(target, update, { expectSeq: seq, version: 'Before upload' })
-const version = await yjs.createVersion(target, { label: 'Before review' })
-await yjs.restore(target, version.id, { expectSeq: next })
-
 yjs.onAppend('docs/docs.body', async ({ target, seq, fromSeq }) => {}, { delayMs: 30_000 })
 
-const token = await yjs.shareToken({ document: target, role: 'read', share: { collection: 'docs/links', id: link.id }, expiresAt })
+export async function replace(docId: string, update: Uint8Array, linkId: string, expiresAt: number) {
+    const target = { collection: 'docs/docs', id: docId, field: 'body' }
+    const { state, seq } = await yjs.state(target)
+    const next = await yjs.apply(target, update, { expectSeq: seq, version: 'Before upload' })
+    const version = await yjs.createVersion(target, { label: 'Before review' })
+    await yjs.restore(target, version.id, { expectSeq: next })
+    return yjs.shareToken({ document: target, role: 'read', share: { collection: 'docs/links', id: linkId }, expiresAt })
+}
 ```
 
 | Function | What it does |
@@ -5354,7 +5354,7 @@ const token = await yjs.shareToken({ document: target, role: 'read', share: { co
 | `yjs.shareToken(...)` | A share token (see "Share links"). The caller must have the right of the role |
 | `yjs.onAppend(field, handler, { delayMs? })` | The one after-append trigger of a `yjs` field of this package. It registers while the entry loads |
 
-In a route or a function, a call checks the row rules of the caller. In a job, a hook and through `ctx.admin`, it has full authority. A guard and a hook of a write refuse it (`unavailable_here`). `apply` and `restore` inside `db.transaction` commit with the rows of the transaction.
+In a route or a function, a call checks the row rules of the caller. In a job (also an `onAppend` handler), a `hooks.after` handler, a registry entry and through `ctx.admin`, it has full authority. `hooks.guard`, `hooks.before`, `hooks.beforeCommit` and `hooks.beforeSeat` refuse it (`unavailable_here`). `apply` and `restore` inside `db.transaction` commit with the rows of the transaction.
 
 `onAppend` runs the handler as a job when no append comes for `delayMs` (at least 1,000; default `yjs.appendDelayMs`), and before the document parks. One job runs at a time for each document. The appends of the handler do not start it again. It takes only a field of its own package.
 
@@ -5776,7 +5776,7 @@ The decode limits are constants, not keys. Each update, state and version passes
 - a document of more than 1,000,000 structs;
 - an update that splits long items too often, also a small and honest one, for example 1,000 edits in one item of 100 MB.
 
-The refusal is `invalid_update`. For a client it is permanent for that document (see `client/README.md`).
+The refusal is `invalid_update`. For a client it is permanent for that document, as `protected_key` and `document_too_large` are (see `client/README.md`).
 
 ### The memory limit of server code is not exact
 
@@ -6517,13 +6517,13 @@ A client gets an error as a binary `error` or `closed` frame. Server code gets i
 | `not_allowed` | `closed`, `error`; server code | The read or update rule refused, or a share connection sent a frame for another document |
 | `read_only` | `error` | The connection can read and cannot edit. The server drops the update |
 | `refused_read_only` | `error` | The server refused an update of this connection with `not_allowed`. The connection is read-only for the document until it opens the document again |
-| `protected_key` | `error` | A client update changes a protected root key |
+| `protected_key` | `error` | A client update changes a protected root key. For a client it is permanent |
 | `invalid_update` | `error`; server code | The update does not decode, passes a decode limit or the step budget, or does not integrate. Also: a client id of 2^53 or more; a new block of the current server client id; a delete set that names clocks of the current server client id past the state of the document. Also the content that the engines read differently: JSON content, `XmlHook`, two groups of one client. For a client it is permanent |
 | `update_too_large` | `error`; `yjs.apply` in `db.transaction` | A client update over `yjs.maxUpdateBytes` that is not the first diff; a server update over the slice size in a transaction |
 | `partial_apply` | `yjs.apply` | A sliced update failed after its first slice, with `cause`, `seq`, `applied` and `slices` (see "Large updates") |
 | `transfer_too_large` | `error` | The transfer passes `yjs.maxTransferBytes` |
 | `transfer_order` | `error` | A chunk out of order, a changed header, a second transfer, or a stalled transfer |
-| `document_too_large` | `error`; server code | The state would pass `yjs.maxStateBytes` |
+| `document_too_large` | `error`; server code | The state would pass `yjs.maxStateBytes`. For a client it is permanent |
 | `slow_client` | `closed` | The client did not acknowledge chunks in time |
 | `stale_revision` | `yjs.apply`, `yjs.restore` | The sequence of the document is not `expectSeq` (`seq` gives the current one) |
 | `not_retained` | `yjs.state` with `seq` | Nothing holds that sequence |

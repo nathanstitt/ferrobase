@@ -60,9 +60,18 @@ const TSCONFIG_TAIL: &str = "    \"include\": [\".\"]
 
 /// The `tsconfig.json` of the package whose server code is in `server`, of the app in `app`. A test there runs in Node,
 /// so with a test file, and with `@types/node` installed, the types of Node follow the `types` of the app's
-/// `tsconfig.json`. An app that names no `types` is left as it is.
+/// `tsconfig.json`. An app that names no `types` is left as it is before TypeScript 6, which takes every `@types`
+/// package then; from TypeScript 6 the default is none, so the file names `node`.
 fn tsconfig_text(app: &Path, server: &Path) -> anyhow::Result<String> {
-    let types = if holds_a_test(server)? && has_node_types(server)? { app_types(app) } else { None };
+    let types = if holds_a_test(server)? && has_node_types(server)? {
+        match app_types(app) {
+            Types::Named(types) => Some(types),
+            Types::Absent if typescript_major(server)?.is_some_and(|major| major >= 6) => Some(Vec::new()),
+            Types::Absent | Types::Unknown => None,
+        }
+    } else {
+        None
+    };
     let options = match types {
         Some(mut types) if !types.iter().any(|name| name == "node") => {
             types.push("node".to_string());
@@ -81,32 +90,62 @@ fn has_node_types(dir: &Path) -> anyhow::Result<bool> {
     Ok(dir.ancestors().any(|above| above.join("node_modules/@types/node/package.json").is_file()))
 }
 
+/// The major version of the TypeScript that checks `dir`: that of the nearest `node_modules/typescript`.
+fn typescript_major(dir: &Path) -> anyhow::Result<Option<u64>> {
+    let dir = dir.canonicalize().with_context(|| format!("cannot read {}", dir.display()))?;
+    let found = dir.ancestors().map(|above| above.join("node_modules/typescript/package.json")).find(|path| path.is_file());
+    let Some(file) = found else { return Ok(None) };
+    let text = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
+    let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("cannot read {}", file.display()))?;
+    Ok(json.get("version").and_then(|version| version.as_str()?.split('.').next()?.parse().ok()))
+}
+
 /// The longest `extends` chain that is read. A cycle ends here.
 const MAX_EXTENDS: usize = 16;
 
-/// `compilerOptions.types` of the `tsconfig.json` of the app in `app`, when its chain of files names them.
-fn app_types(app: &Path) -> Option<Vec<String>> {
-    tsconfig_types(&app.canonicalize().ok()?.join("tsconfig.json"), MAX_EXTENDS)
+/// What a chain of tsconfig files says of `compilerOptions.types`.
+enum Types {
+    /// The list that applies.
+    Named(Vec<String>),
+    /// Each file of the chain was read, and none names it.
+    Absent,
+    /// A file of the chain was not found or not read, so the list is not known (`tsc` reports a broken file).
+    Unknown,
+}
+
+/// `compilerOptions.types` of the `tsconfig.json` of the app in `app`.
+fn app_types(app: &Path) -> Types {
+    app.canonicalize().map_or(Types::Unknown, |app| tsconfig_types(&app.join("tsconfig.json"), MAX_EXTENDS))
+}
+
+/// The JSON of the tsconfig `file`. A tsconfig is JSON with comments and trailing commas.
+fn tsconfig_json(file: &Path) -> Option<serde_json::Value> {
+    let mut text = std::fs::read_to_string(file).ok()?;
+    json_strip_comments::strip(&mut text).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 /// `compilerOptions.types` of the tsconfig `file`: its own, else that of the last base of its `extends` that names them.
-/// A tsconfig is JSON with comments and trailing commas. A file that cannot be read or parsed names none (`tsc` reports
-/// it).
-fn tsconfig_types(file: &Path, depth: usize) -> Option<Vec<String>> {
-    let depth = depth.checked_sub(1)?;
-    let mut text = std::fs::read_to_string(file).ok()?;
-    json_strip_comments::strip(&mut text).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+fn tsconfig_types(file: &Path, depth: usize) -> Types {
+    let (Some(depth), Some(json), Some(dir)) = (depth.checked_sub(1), tsconfig_json(file), file.parent()) else {
+        return Types::Unknown;
+    };
     if let Some(types) = json.pointer("/compilerOptions/types") {
-        return types.as_array()?.iter().map(|name| name.as_str().map(str::to_string)).collect();
+        let names = types.as_array().and_then(|types| types.iter().map(|name| name.as_str().map(str::to_string)).collect());
+        return names.map_or(Types::Unknown, Types::Named);
     }
     let bases: Vec<&str> = match json.get("extends") {
         Some(serde_json::Value::String(base)) => vec![base.as_str()],
         Some(serde_json::Value::Array(bases)) => bases.iter().filter_map(serde_json::Value::as_str).collect(),
         _ => Vec::new(),
     };
-    let dir = file.parent()?;
-    bases.into_iter().rev().find_map(|base| tsconfig_types(&base_file(dir, base)?, depth))
+    for base in bases.into_iter().rev() {
+        match base_file(dir, base).map_or(Types::Unknown, |base| tsconfig_types(&base, depth)) {
+            Types::Absent => {}
+            found => return found,
+        }
+    }
+    Types::Absent
 }
 
 /// The file that `extends` names in a tsconfig of `dir`: a path, or a package in a `node_modules` of `dir` or above.

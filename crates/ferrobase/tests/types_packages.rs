@@ -148,6 +148,23 @@ fn the_types_of_a_base_are_read() {
     }
 }
 
+/// From TypeScript 6 the default of `types` is no types, so an app that names none gets `node` alone. When a base of its
+/// `extends` cannot be read, its `types` are not known, and the file names none.
+#[test]
+fn typescript_6_and_no_types_gets_the_types_of_node() {
+    let app = three_packages();
+    // The `node_modules` of the copy is a link to the example's: this one is nearer to the package.
+    write(app.path(), "packages/solo/server/node_modules/typescript/package.json", "{ \"version\": \"6.0.2\" }\n");
+    write(app.path(), "tsconfig.json", "{ \"compilerOptions\": {} }\n");
+    assert_eq!(solo_tsconfig(app.path()), with_types("\"node\""));
+    // A base that only the `exports` of its package name is not read.
+    write(app.path(), "config/node_modules/shared/package.json", "{ \"name\": \"shared\", \"exports\": { \"./strict\": \"./s.json\" } }\n");
+    write(app.path(), "config/node_modules/shared/s.json", "{ \"compilerOptions\": { \"types\": [\"react\"] } }\n");
+    write(app.path(), "config/base.json", "{ \"extends\": \"shared/strict\" }\n");
+    write(app.path(), "tsconfig.json", "{ \"extends\": \"./config/base\" }\n");
+    assert_eq!(solo_tsconfig(app.path()), TSCONFIG);
+}
+
 /// With no `@types/node` installed, `node` in `types` is an error of `tsc` (TS2688), so the file names none.
 #[test]
 fn an_app_without_the_node_types_gets_none() {

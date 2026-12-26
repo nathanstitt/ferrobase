@@ -738,6 +738,42 @@ async fn held_frames_over_the_queue_bound_close_with_fell_behind() {
     assert_eq!(seqs, [(FrameKind::Update, 3), (FrameKind::Update, 4)], "alice holds 2 and gets them: {frames:?}");
 }
 
+/// Ruling 83: the frames that a room holds for a connection count against its byte bound (2 x `yjs.maxTransferBytes`,
+/// 4,000 bytes here). Over it the connection closes with `fell_behind`. The twin: under the bound it gets all of them
+/// after the recheck.
+#[tokio::test]
+async fn held_frames_over_the_byte_bound_close_with_fell_behind() {
+    for (updates, kept) in [(3_u64, true), (5, false)] {
+        let (server, _clock) = server_with(|limits| limits.yjs.max_transfer_bytes = 2_000).await;
+        insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
+        let document = document_of("d1");
+        let rooms = server.hub.rooms().clone();
+        let mut pad = Pad::of(&server);
+        let mut bob = client(&server, "bob").await;
+        open(&mut bob, &document).await;
+        let gate = rooms.hold_next_recheck();
+        let seq = server.write_full(json!([link_op("editors", "d1", "carol")])).unwrap();
+        gate.reached().await;
+        let target = server.database.yjs_target(&DocumentId::from(document.as_str())).unwrap();
+        for index in 0..updates {
+            let options = AppendOptions { expect_seq: None, version_label: None, check_server_id: true, source: BatchSource::Server };
+            let update = item(W_ID, index * 1_000, &"f".repeat(1_000));
+            assert_eq!(rooms.server_append(&target, update, options).await, Ok(index + 1));
+        }
+        sent(&server, &document).await;
+        if kept {
+            gate.release();
+            rooms.until("the recheck of the commit", |rooms| rooms.rechecked_through() >= seq).await;
+            pad.mark(&server).await;
+            let seqs: Vec<_> = before_mark(&mut bob).await.iter().map(|frame| (frame.kind, frame.seq)).collect();
+            assert_eq!(seqs, (1..=updates).map(|seq| (FrameKind::Update, seq)).collect::<Vec<_>>());
+        } else {
+            assert_eq!(bob.close_before_pong().await, Some(1013), "bob holds over 4,000 bytes and fell behind");
+            gate.release();
+        }
+    }
+}
+
 /// Ruling 50: the frames that a room holds for a join go only to that join. A connection that opens the document again
 /// during the hold gets none of the frames of its old join: its new reply holds their content.
 #[tokio::test]

@@ -667,6 +667,19 @@ describe('a Yjs document on a fake socket', () => {
         expect([provider.status, await recovered(connection)]).toEqual(['synced', []])
     })
 
+    it.each(['protected_key', 'document_too_large'])('CP8f a_%s_refusal_is_for_good', async (code) => {
+        const doc = makeDoc(1)
+        const { connection, socket, reconnect, provider } = open(doc)
+        reply(socket(0), makeDoc(SERVER_ID))
+        type(doc, 'a')
+        batch()
+        fail(socket(0), 1, code)
+        expect(provider.status).toBe('refused')
+        reconnect(1)
+        expect([kinds(socket(1)), provider.status]).toEqual([[], 'refused'])
+        expect(await recovered(connection)).toEqual([[DOC, 'refused', 'a']])
+    })
+
     it.each(['read_only', 'not_allowed'])('CP8m an_invalid_update_after_a_%s_refusal_does_not_mark', async (code) => {
         const doc = makeDoc(1)
         const { connection, socket, provider } = open(doc)
