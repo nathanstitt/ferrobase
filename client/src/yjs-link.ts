@@ -8,9 +8,12 @@ import type { DocumentTable } from './queue-storage.ts'
 export interface YjsPort {
     /** The limits and the user of the `ready` of the current socket, or null with no ready socket. */
     ready(): { limits: WireLimits; user: ReadyUser } | null
-    /** Why the connection stopped for good, or null. */
-    /** The user of the last `ready`, also while the socket is closed; null before the first one. */
+    /**
+     * The user of the last `ready`, also while the socket is closed; null before the first one, and from a change of the
+     * user until the next `ready`.
+     */
     user(): string | null
+    /** Why the connection stopped for good, or null. */
     failure(): FerrobaseError | null
     /** Sends a binary frame on the ready socket; does nothing with none. */
     send(frame: Uint8Array<ArrayBuffer>): void

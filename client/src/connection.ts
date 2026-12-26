@@ -2354,6 +2354,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 write.reject(new FerrobaseError('closed', 'The user of the connection changed (an impersonation started or ended); the write was not sent again'))
             }
         }
+        // Before the next `ready`, the connection has no user: a Yjs document that opens now must not take the user
+        // before, or the `ready` of the new user ends it.
+        readyUser = null
         // Before the next `ready`: the app must not read the local documents of the user before in between.
         yjs.sink()?.userChanged()
         const ws = socket

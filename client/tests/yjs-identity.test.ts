@@ -152,6 +152,20 @@ describe('a change of the user of a connection with no queue', () => {
         expect([closed, server.getText('t').toString()]).toEqual([[], 'offline of A'])
     })
 
+    // The first open of the connection is between the switch and the `ready`: it must not take the user before.
+    it('a_document_of_the_new_user_opened_before_its_ready_stays_open', async () => {
+        const { auth, connection, online, socketAt } = await connected()
+        await online(0, 'A')
+        await auth.impersonate('B')
+        await socketAt(1)
+        const provider = openDocument(connection, DOC, new Y.Doc())
+        const closed: string[] = []
+        provider.on('closed', (error) => closed.push(error.code))
+        const socket = await online(1, 'B')
+        expect([closed, provider.status]).toEqual([[], 'loading'])
+        await sent(socket, Kind.stateRequest)
+    })
+
     it('the_new_user_sees_nothing_before_the_ready_of_its_socket', async () => {
         const { auth, connection } = await workOfA()
         await auth.impersonate('B')
