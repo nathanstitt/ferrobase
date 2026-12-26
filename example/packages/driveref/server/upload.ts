@@ -17,12 +17,14 @@ export interface Upload {
     setSource(): Promise<string>
     /** The `ETag` of the item at the sequence `seq` with the source file `source`. */
     tagOf(seq: number, source: string | null): Promise<string>
+    /** Logs a failure that the answer does not show. */
+    warn(message: string, extra: Record<string, string>): void
 }
 
 /** The causes of a `partial_apply` that can pass later (spec 15.1). Each other cause is permanent. */
 const TRANSIENT: ReadonlySet<string> = new Set(['storage', 'server_busy', 'hook_timeout', 'server_error', 'read_only'])
 
-/** The status of the answer for a permanent cause; each cause that is not here is a 500. */
+/** The status of the answer for a permanent cause or code; each one that is not here is a 500. */
 const PERMANENT: Readonly<Record<string, number>> = {
     not_allowed: 403,
     unknown_document: 404,
@@ -47,16 +49,23 @@ export async function applyUpload(documents: Documents, upload: Upload): Promise
     try {
         seq = await documents.apply(target, update, { expectSeq, version: 'Before upload' })
     } catch (error) {
-        if (memberOf(error, 'code') === 'stale_revision') return refused(412, 'stale_revision', true)
-        // A failure of the first slice: nothing of the upload is in the document.
-        if (memberOf(error, 'code') !== 'partial_apply') throw error
+        const code = memberOf(error, 'code')
+        // With no code, it is a defect and not an answer of `yjs`.
+        if (code === '') throw error
+        if (code === 'stale_revision') return refused(412, code, true)
+        // A failure of the first slice: nothing of the upload is in the document, so the client can send it again.
+        if (code !== 'partial_apply') {
+            if (TRANSIENT.has(code)) return refused(503, code, true)
+            return refused(PERMANENT[code] ?? 500, code, false)
+        }
         const cause = memberOf(error, 'cause')
         if (!TRANSIENT.has(cause)) return refused(PERMANENT[cause] ?? 500, cause, false)
         // The same update again: the committed slices are duplicates and pass. No `expectSeq`: the check of `If-Match`
         // passed at the first slice.
         try {
             seq = await documents.apply(target, update)
-        } catch {
+        } catch (second) {
+            upload.warn('the second apply of an upload failed', { cause, code: memberOf(second, 'code') })
             return refused(503, cause, true)
         }
     }

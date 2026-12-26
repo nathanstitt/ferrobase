@@ -81,9 +81,28 @@ fn each_package_gets_the_schemas_of_itself_and_its_peers() {
     let notes = env("notes");
     assert!(notes.contains("import type notes from") && !notes.contains("crm") && !notes.contains("solo"), "{notes}");
 
-    for name in ["notes", "crm", "solo"] {
+    for name in ["crm", "solo"] {
         assert_eq!(read(app.path(), &format!("packages/{name}/server/tsconfig.json")), TSCONFIG, "{name}");
     }
+}
+
+/// A package whose `server` holds a test gets the types of Node after the `types` of the app, because a test runs in
+/// Node. With no `types` in the app, TypeScript loads each installed type package, so the file names none.
+#[test]
+fn a_package_with_a_test_gets_the_types_of_node() {
+    let app = three_packages();
+    write(app.path(), "packages/solo/server/deep/a.test.tsx", "export {}\n");
+    write(app.path(), "tsconfig.json", "{ \"compilerOptions\": { \"types\": [\"react\"] } }\n");
+    let types = || {
+        let output = exit_output(&mut ferrobase(&["types", "--app", app.path().to_str().unwrap()]));
+        assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+        (read(app.path(), "packages/solo/server/tsconfig.json"), read(app.path(), "packages/crm/server/tsconfig.json"))
+    };
+    let with_node = TSCONFIG.replace("    \"include\"", "    \"compilerOptions\": { \"types\": [\"react\", \"node\"] },\n    \"include\"");
+    assert_eq!(types(), (with_node, TSCONFIG.to_string()));
+
+    write(app.path(), "tsconfig.json", "{ \"compilerOptions\": {} }\n");
+    assert_eq!(types(), (TSCONFIG.to_string(), TSCONFIG.to_string()));
 }
 
 /// P8: a Rust peer has no types yet (ruling 22). `ferrobase types` leaves it out of the files of its dependant, with one

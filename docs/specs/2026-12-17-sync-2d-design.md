@@ -707,7 +707,7 @@ versions: collection({ fields: { item: relation('items', { onDelete: 'cascade' }
 ### 16.3 The stable URL
 
 - The package serves a route of its own, for example `routes.get('/items/:id/file', …)` at `/api/drive/items/:id/file`, as tinycld does (`drive/server/register.go:224-226`). The URL does not change while the row exists (record problem P7). A raw `/api/files/<id>` URL changes at each export.
-- The route checks the row's read rule (or a share token of section 14.5), and serves the export when its fingerprint equals the fingerprint of now; else it waits for the shared job for a bounded time, then answers 503 with `Retry-After`.
+- The route checks the row's read rule (or a share token of section 14.5), and serves the export when its fingerprint equals the fingerprint of now; else it asks for the shared job and answers 503 with `Retry-After`, until the export exists. It does not wait for the job (ruling 81). The key of the job has the row id and the fingerprint.
 - It sends `ETag: "<doc id>.<seq>.<first 16 hex of the fingerprint>"` (a strong validator) and answers `If-None-Match` with 304.
 
 ### 16.4 Uploads with `If-Match`

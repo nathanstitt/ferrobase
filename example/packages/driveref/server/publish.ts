@@ -4,6 +4,8 @@
 export interface ExportRow {
     /** The sequence of the export that the row holds: `null` with no export, `undefined` with no row. */
     exportSeq(): Promise<number | null | undefined>
+    /** The source file of the row now; `null` with none. */
+    source(): Promise<string | null>
     /** Makes the new file the export of the row. */
     write(): Promise<void>
 }
@@ -14,12 +16,16 @@ export interface ExportStore {
     drop(): Promise<void>
 }
 
-/** Publishes the new export of the document sequence `seq`, or drops it. */
-export async function publishExport(store: ExportStore, seq: number): Promise<void> {
+/**
+ * Publishes the new export of the document sequence `seq`, made with the source file `source`, or drops it: when the row
+ * holds a newer export, or has another source now.
+ */
+export async function publishExport(store: ExportStore, seq: number, source: string | null): Promise<void> {
     // One transaction, so that no other export publishes between the read and the write.
     const written = await store.transaction(async (row) => {
         const held = await row.exportSeq()
         if (held === undefined || (held !== null && held > seq)) return false
+        if ((await row.source()) !== source) return false
         await row.write()
         return true
     })

@@ -1,6 +1,6 @@
 // The files of a document (spec 2d section 16): the export after an edit, its stable URL and the upload with
 // `If-Match`. Below `/api/driveref`.
-import { type AdminDb, files, jobs, type Rec, routes, yjs } from 'ferrobase:server'
+import { type AdminDb, files, jobs, log, type Rec, routes, yjs } from 'ferrobase:server'
 import { fileOf, paragraphsOfFile } from './docx.ts'
 import { paragraphsOf, updateTo } from './layout.ts'
 import { publishExport } from './publish.ts'
@@ -46,6 +46,7 @@ async function exportItem(db: AdminDb, id: string): Promise<void> {
                 db.transaction((tx) =>
                     run({
                         exportSeq: async () => (await tx.get('driveref/items', id))?.export_seq,
+                        source: async () => (await tx.get('driveref/items', id))?.source ?? null,
                         write: async () => {
                             await tx.update('driveref/items', id, { file: made.id, export_seq: seq, export_inputs: inputs })
                         },
@@ -55,7 +56,8 @@ async function exportItem(db: AdminDb, id: string): Promise<void> {
                 await files.delete(made.id)
             },
         },
-        seq
+        seq,
+        item.source
     )
 }
 
@@ -73,18 +75,24 @@ yjs.onAppend(
 
 const notFound = () => Response.json({ error: { code: 'not_found' } }, { status: 404 })
 
+/** True when `header` (`If-None-Match`) names `tag`: a list, with a weak form of each tag, or `*`. */
+function namesTag(header: string | null, tag: string): boolean {
+    const names = (header ?? '').split(',').map((name) => name.trim().replace(/^W\//, ''))
+    return names.includes(tag) || names.includes('*')
+}
+
 routes.get('/items/:id/file', async (request, ctx) => {
     const item = await ctx.db.get('driveref/items', ctx.params.id ?? '')
     if (item === null) return notFound()
     const { seq } = await yjs.state(documentOf(item.id))
     const inputs = await fingerprint(seq, item.source)
     if (item.file === null || item.export_inputs !== inputs) {
-        // One job for each revision: two readers of it share the job.
-        await jobs.enqueue('driveref-export', { id: item.id }, { key: inputs })
+        // One job for each revision of an item: two readers of it share the job. The fingerprint has no id of the item.
+        await jobs.enqueue('driveref-export', { id: item.id }, { key: `${item.id}.${inputs}` })
         return new Response(null, { status: 503, headers: { 'Retry-After': String(RETRY_AFTER_SECONDS) } })
     }
     const tag = await tagOf(item, seq, item.source)
-    if (request.headers.get('If-None-Match') === tag) return new Response(null, { status: 304, headers: { ETag: tag } })
+    if (namesTag(request.headers.get('If-None-Match'), tag)) return new Response(null, { status: 304, headers: { ETag: tag } })
     const { body } = await files.get(item.file)
     return new Response(body, { headers: { ETag: tag, 'Content-Type': DOCX } })
 })
@@ -124,6 +132,7 @@ routes.put(
                 return stored.id
             },
             tagOf: (seq, source) => tagOf(item, seq, source),
+            warn: (message, extra) => log.warn('driveref.upload', message, extra),
         })
     },
     { stream: true }

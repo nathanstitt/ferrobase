@@ -44,7 +44,13 @@ export interface TestServer {
         settled(): Promise<void>
     }
     readonly clock: {
-        /** Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since the Unix epoch. */
+        /**
+         * Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since
+         * the Unix epoch. Channels and Yjs documents read this clock too: the `at` of each `chmsg`, the publish limits, the
+         * delay of `yjs.onAppend`, and the times of parks, batches and transfers. An append of `db.transaction` starts its
+         * `yjs.onAppend` delay a moment after the commit: to end that delay, first wait for something that shows the
+         * append, for example its update on a connected document.
+         */
         advance(ms: number): Promise<number>
     }
     /**
@@ -238,7 +244,8 @@ async function fetchFrom(url: string, trustProxy: boolean, address: string, path
     if (!trustProxy) throw new Error('fetchFrom needs startServer({ trustProxy: true }): without a trusted proxy the server ignores X-Forwarded-For')
     if (isIP(address) === 0) throw new TypeError(`fetchFrom: the address must be an IPv4 or IPv6 address, not ${JSON.stringify(address)}`)
     const headers = new Headers(init?.headers)
-    for (const [name, value] of more ?? []) headers.set(name, value)
+    // `forEach`, not `for of`: an app whose `lib` has no `dom.iterable` type-checks this file too.
+    more?.forEach((value, name) => headers.set(name, value))
     headers.set('X-Forwarded-For', address)
     return fetch(new URL(path, url), { ...init, headers })
 }

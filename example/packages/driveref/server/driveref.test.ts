@@ -100,7 +100,10 @@ async function json(response: Response): Promise<Record<string, unknown>> {
 async function newItem(): Promise<Item> {
     const server = await startServer({ app, prebuilt: web, binary })
     started.push(server)
-    const user = await server.signIn()
+    return itemOn(server, await server.signIn())
+}
+
+async function itemOn(server: TestServer, user: SignedIn): Promise<Item> {
     const answer = await user.fetch('/api/driveref/test-item', { method: 'POST' })
     expect(answer.status).toBe(200)
     const { id, doc } = await json(answer)
@@ -108,11 +111,17 @@ async function newItem(): Promise<Item> {
     return { server, user, id, doc, path: `/api/driveref/items/${id}` }
 }
 
-/** A connected provider of the document of `item`, with its own connection and the client id `clientID`. */
-async function provider(item: Item, clientID: number): Promise<Y.Doc> {
+/** A connection of the user of `item`; it closes after the test. */
+function connected(item: Item): Connection {
     const url = `${item.server.url.replace('http:', 'ws:')}/ws`
     const connection = connect({ url, auth: async () => item.user.token })
     connections.push(connection)
+    return connection
+}
+
+/** A connected provider of the document of `item`, with its own connection and the client id `clientID`. */
+async function provider(item: Item, clientID: number): Promise<Y.Doc> {
+    const connection = connected(item)
     const doc = new Y.Doc()
     doc.clientID = clientID
     await openDocument(connection, item.doc, doc).synced
@@ -209,6 +218,11 @@ describe('the files of a document', () => {
         const same = await item.user.fetch(`${item.path}/file`, { headers: { 'If-None-Match': tag } })
         expect(same.status).toBe(304)
         expect((await item.user.fetch(`${item.path}/file`, { headers: { 'If-None-Match': '"other"' } })).status).toBe(200)
+
+        for (const header of [`W/${tag}`, `"other", ${tag}`, `"other",W/${tag}`, '*']) {
+            const answer = await item.user.fetch(`${item.path}/file`, { headers: { 'If-None-Match': header } })
+            expect([header, answer.status]).toEqual([header, 304])
+        }
     })
 
     it('F3 an upload with the current tag changes the document', async () => {
@@ -258,10 +272,13 @@ describe('the files of a document', () => {
         const watcher = await provider(item, 1)
         const lines = Array.from({ length: 400 }, (_, line) => `Line ${line} ${'word '.repeat(600)}end`)
         const bytes = await docx(item, `${lines.join('\n\n')}\n`)
+        const old = await tagNow(item)
+        const writer = await provider(item, 2)
+        await type(writer, watcher, 'An edit after the first tag')
         const tag = await tagNow(item)
         const before = await seqOf(item)
 
-        const stale = await put(item, bytes, tag.replace(`.${before}.`, `.${before + 1}.`))
+        const stale = await put(item, bytes, old)
         expect(stale.status).toBe(412)
         expect(await seqOf(item)).toBe(before)
 
@@ -291,6 +308,34 @@ describe('the files of a document', () => {
         expect(answer.status).toBe(409)
         expect(await seqOf(item)).toBe(0)
     })
+
+    // Many items: the job of an item must wait while the next items are read, and the runner claims the first jobs at once.
+    it('F10 new items that are read together each get an export', async () => {
+        const first = await newItem()
+        const items = [first]
+        while (items.length < 16) items.push(await itemOn(first.server, first.user))
+        const read = (item: Item) => item.user.fetch(`${item.path}/file`)
+        const statuses = async () => (await Promise.all(items.map(read))).map((answer) => answer.status)
+        expect(await statuses()).toEqual(items.map(() => 503))
+        await first.server.jobs.idle()
+        expect(await statuses()).toEqual(items.map(() => 200))
+    })
+
+    it('F11 a user cannot write a field of the export', async () => {
+        const item = await newItem()
+        const connection = connected(item)
+        const update = (set: Record<string, string | number>) => connection.write([{ op: 'update', collection: 'driveref/items', id: item.id, set }])
+        await update({ name: 'Renamed' })
+        const serverOnly: Record<string, string | number>[] = [
+            { file: item.doc },
+            { source: item.doc },
+            { export_seq: 9 },
+            { export_inputs: 'mine' },
+        ]
+        for (const set of serverOnly) {
+            await expect(update(set), Object.keys(set).join()).rejects.toMatchObject({ code: 'rule_denied' })
+        }
+    })
 })
 
 /** An error of `yjs.apply` as server code gets it. */
@@ -316,7 +361,11 @@ function documentsDouble(failures: (Error | null)[]) {
 async function upload(failures: (Error | null)[]) {
     const { documents, calls } = documentsDouble(failures)
     const sources: string[] = []
+    const logged: unknown[] = []
     const given: Upload = {
+        warn(message, extra) {
+            logged.push([message, extra])
+        },
         target: { collection: 'driveref/items', id: 'item', field: 'doc' },
         update: new Uint8Array([1, 2, 3]),
         expectSeq: 4,
@@ -330,7 +379,7 @@ async function upload(failures: (Error | null)[]) {
         },
     }
     const answer = await applyUpload(documents, given)
-    return { answer, calls, sources }
+    return { answer, calls, sources, logged }
 }
 
 describe('F7 a partial import', () => {
@@ -346,7 +395,8 @@ describe('F7 a partial import', () => {
     })
 
     it('(a) a second failure is 503 with the current tag', async () => {
-        const { answer, calls, sources } = await upload([failure('partial_apply', 'storage'), failure('storage')])
+        const { answer, calls, sources, logged } = await upload([failure('partial_apply', 'storage'), failure('server_busy')])
+        expect(logged).toEqual([['the second apply of an upload failed', { cause: 'storage', code: 'server_busy' }]])
         expect(calls).toEqual([first, again])
         expect(answer.status).toBe(503)
         expect(answer.headers.get('ETag')).toBe('"7.old"')
@@ -373,23 +423,36 @@ describe('F7 a partial import', () => {
         expect(sources).toEqual([])
     })
 
-    it('a failure of the first slice: stale is 412, another goes to the server', async () => {
-        const { answer, sources } = await upload([failure('stale_revision')])
-        expect(answer.status).toBe(412)
-        expect(answer.headers.get('ETag')).toBe('"7.old"')
+    it.each([
+        ['stale_revision', 412, '"7.old"'],
+        ['server_busy', 503, '"7.old"'],
+        ['not_allowed', 403, null],
+        ['document_too_large', 413, null],
+        ['some_new_code', 500, null],
+    ])('a failure of the first slice with %s is %i', async (code, status, tag) => {
+        const { answer, calls, sources } = await upload([failure(code)])
+        expect(calls).toHaveLength(1)
+        expect(answer.status).toBe(status)
+        expect(answer.headers.get('ETag')).toBe(tag)
         expect(sources).toEqual([])
-        await expect(upload([failure('server_busy')])).rejects.toThrow('server_busy')
+    })
+
+    it('an error with no code goes to the server', async () => {
+        await expect(upload([new TypeError('a defect')])).rejects.toThrow('a defect')
     })
 })
 
 /** An export store whose row holds the export of the sequence `held`. */
-function storeDouble(held: number | null | undefined) {
+function storeDouble(held: number | null | undefined, source: string | null) {
     const done: string[] = []
     const store: ExportStore = {
         transaction: (run) =>
             run({
                 async exportSeq() {
                     return held
+                },
+                async source() {
+                    return source
                 },
                 async write() {
                     done.push('write')
@@ -403,13 +466,14 @@ function storeDouble(held: number | null | undefined) {
 }
 
 it.each([
-    ['no export', null, 'write'],
-    ['an older export', 3, 'write'],
-    ['the same sequence', 4, 'write'],
-    ['a newer export', 5, 'drop'],
-    ['no row', undefined, 'drop'],
-])('F9 an export of sequence 4 and %s: %s', async (_name, held, action) => {
-    const { store, done } = storeDouble(held)
-    await publishExport(store, 4)
+    ['no export', null, 'a', 'write'],
+    ['an older export', 3, 'a', 'write'],
+    ['the same sequence', 4, 'a', 'write'],
+    ['a newer export', 5, 'a', 'drop'],
+    ['no row', undefined, 'a', 'drop'],
+    ['another source', 4, 'b', 'drop'],
+])('F9 an export of sequence 4 and source a, with %s: %i %s %s', async (_name, held, source, action) => {
+    const { store, done } = storeDouble(held, source)
+    await publishExport(store, 4, 'a')
     expect(done).toEqual([action])
 })

@@ -143,6 +143,9 @@ impl Rooms {
 
     /// Resolves when no trigger is due at the time of the rooms' clock: no timer that has ended has its pass still to
     /// do. A job that the pass enqueued is the job runner's. `ferrobase test-server` waits for this.
+    ///
+    /// Limit: it does not wait for a store notice that the writer task has not handled. The append of a row transaction
+    /// starts its timer only there, so a caller that moves the clock just after such a commit can be before the timer.
     pub async fn triggers_idle(&self) {
         let mut moved = self.triggers.moved.subscribe();
         loop {
