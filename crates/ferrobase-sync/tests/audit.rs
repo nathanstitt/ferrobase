@@ -8,8 +8,9 @@
 //!
 //! Test rules: no sleep, no time bound but `HANG_GUARD`. A count of the hub (`FeedCounts::full_queries`) shows the full
 //! queries of the change feed.
-use ferrobase_data::{AuditRegistration, PackageName, User};
-use ferrobase_sync::test_support::{Client, Held, TestServer, start, test_id};
+use ferrobase_data::{AuditInstall, AuditRegistration, PackageName, User};
+use ferrobase_sync::auth::SessionKind;
+use ferrobase_sync::test_support::{Client, Held, TestAuthenticator, TestServer, start, start_with_managers, test_id};
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
@@ -53,7 +54,9 @@ fn registration(collection: &str, parent: Option<&str>) -> AuditRegistration {
         package: PackageName::parse("notes").unwrap(),
         collection: collection.to_string(),
         fields: vec!["title".to_string()],
+        redact: Vec::new(),
         parent: parent.map(str::to_string),
+        readers: ferrobase_data::AuditReaders::Rule,
     }
 }
 
@@ -67,7 +70,7 @@ fn registrations(loose: bool) -> Vec<AuditRegistration> {
 }
 
 fn install(server: &TestServer, set: Vec<AuditRegistration>, stamp: u64) {
-    assert!(server.database.install_audit(set, stamp).unwrap(), "the install of stamp {stamp}");
+    assert_eq!(server.database.install_audit(set, stamp).unwrap(), AuditInstall::Installed, "the install of stamp {stamp}");
 }
 
 fn commit(server: &TestServer, user: &User, ops: Value) -> u64 {
@@ -441,4 +444,82 @@ async fn a_client_write_of_audit_is_refused() {
         }
     }
     assert_eq!(rows(&subscribe(&mut carol, &mut held, "c", &of(SHARED)).await), [row("create", "s1")]);
+}
+
+/// Audit-read Task 5: a live `sub` on `audit` of a collection gets the event row of that collection from a commit that
+/// holds only events (`Database::write_events`), with no change of a record. The test server has no manager roles, so
+/// the reader is the superuser; the hub sends the row by the same path for each reader.
+#[tokio::test]
+async fn a_commit_of_events_only_reaches_a_live_sub() {
+    let server = serve().await;
+    let mut held = Held::default();
+    let mut dave = Client::connect(server.port, &test_id("dave")).await;
+    assert_eq!(rows(&subscribe(&mut dave, &mut held, "d", &of("notes/memo")).await), Vec::new());
+    let notes = PackageName::parse("notes").unwrap();
+    let record = test_id("o9");
+    let event = ferrobase_data::AuditEvent::new(&notes, "memo.seen", Some("memo"), Some(&record), json!({})).unwrap();
+    let seq = server.database.write_events(ferrobase_data::Origin::new("events".to_string(), None), vec![event], None).unwrap();
+    dave.apply_until_commit(&mut held, seq).await;
+    assert_eq!(held_rows(&held, "d"), [row("event", "o9")]);
+}
+
+/// The server of the session-kind tests: the manager role `admin`; `shared` registered with `readers: managers`; erin
+/// has the role `admin` and is in no group; dave is a superuser in no group; carol is in `g1` and made `s1`; an event of
+/// `shared` names `s1`.
+async fn serve_managed() -> TestServer {
+    let server = start_with_managers(SCHEMA, &["admin"]).await;
+    server.add_users(&[test_id("carol"), test_id("dave"), test_id("erin")]);
+    let shared = AuditRegistration { readers: ferrobase_data::AuditReaders::Managers, ..registration("shared", Some("group_id")) };
+    install(&server, vec![shared, registration("memo", None)], 1);
+    full(
+        &server,
+        json!([
+            {"op": "update", "collection": "users", "id": test_id("dave"), "set": {"superuser": true}},
+            {"op": "update", "collection": "users", "id": test_id("erin"), "set": {"role": "admin"}},
+            insert("user_groups", "g1", json!({"name": "one"})),
+            insert("group_members", "m1", json!({"group_id": test_id("g1"), "user": test_id("carol")}))
+        ]),
+    );
+    commit(&server, &user("carol"), json!([insert(SHARED, "s1", json!({"title": "one", "group_id": test_id("g1")}))]));
+    let notes = PackageName::parse("notes").unwrap();
+    let record = test_id("s1");
+    let event = ferrobase_data::AuditEvent::new(&notes, "shared.seen", Some("shared"), Some(&record), json!({})).unwrap();
+    server.database.write_events(ferrobase_data::Origin::new("events".to_string(), None), vec![event], None).unwrap();
+    server
+}
+
+/// The rows of `notes/shared` that the session `token` reads by a `sub` on `audit`.
+async fn shared_rows_of(server: &TestServer, token: &str) -> Vec<(String, String)> {
+    let mut held = Held::default();
+    let (mut client, _) = Client::connect_with_token(server.port, token).await;
+    rows(&subscribe(&mut client, &mut held, "s", &of(SHARED)).await)
+}
+
+/// The token of `who` in a session of `kind`.
+fn token_of(who: &str, kind: SessionKind) -> String {
+    TestAuthenticator::token_with(&test_id(who), kind, false, &format!("{who}-{}", kind.as_str()))
+}
+
+/// Final review I1: the manager branch of `_auditTarget` reads the session kind. A manager reads each row of a
+/// `managers` collection in a sign-in session and in an impersonation session. An API token of the same manager reads
+/// none, as `db.auditLog` refuses it. A user who is not a manager reads none either.
+#[tokio::test]
+async fn an_api_token_of_a_manager_reads_no_row_of_a_managers_collection() {
+    let server = serve_managed().await;
+    let manager_view = vec![row("create", "s1"), row("event", "s1")];
+    assert_eq!(shared_rows_of(&server, &token_of("erin", SessionKind::User)).await, manager_view, "a manager in a sign-in session");
+    assert_eq!(shared_rows_of(&server, &token_of("erin", SessionKind::Impersonation)).await, manager_view, "an impersonation session");
+    assert_eq!(shared_rows_of(&server, &token_of("erin", SessionKind::ApiToken)).await, Vec::new(), "an API token of the manager");
+    assert_eq!(shared_rows_of(&server, &token_of("bob", SessionKind::User)).await, Vec::new(), "a user who is not a manager");
+    assert_eq!(shared_rows_of(&server, &token_of("carol", SessionKind::ApiToken)).await, [row("create", "s1")], "the record rule");
+}
+
+/// Final review I1 (the superuser branch, ruled into this PR): a superuser reads each row in a sign-in session. An API
+/// token of the same superuser reads only what the record rule gives it, as `db.auditLog` refuses it.
+#[tokio::test]
+async fn an_api_token_of_a_superuser_reads_no_row_by_the_superuser_branch() {
+    let server = serve_managed().await;
+    let all = vec![row("create", "s1"), row("event", "s1")];
+    assert_eq!(shared_rows_of(&server, &token_of("dave", SessionKind::User)).await, all, "a superuser in a sign-in session");
+    assert_eq!(shared_rows_of(&server, &token_of("dave", SessionKind::ApiToken)).await, Vec::new(), "an API token of the superuser");
 }

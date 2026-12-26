@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::seed::{SeedSource, seed_row_id};
-use ferrobase_data::{Clock, CollectionName, Database, PackageName, User, WriteError};
+use ferrobase_data::{Clock, CollectionName, Database, OffboardCounts, OffboardError, PackageName, User, WriteError};
 use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs};
 use ferrobase_js::{PackageSecretError, PackageSecrets, Pool, RegistryAnswer, RegistryError, RegistryValue};
 use zeroize::Zeroizing;
@@ -19,6 +19,7 @@ use ferrobase_listen::{Accept, ConnThrottle, Handler, ListenError, ListenLimits,
 use crate::supervisor::{NoSupervisor, Supervisor};
 
 use crate::manifest::ManifestError;
+use crate::offboard::OffboardContext;
 use crate::package_auth::{BearerCaller, PackageAuth};
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_convert::PackageConvert;
@@ -141,6 +142,20 @@ impl PackagePool {
         self.pool.call_registry(name, input, caller).await
     }
 
+    /// Calls the entries of the function registry `name`; the log line of a failed entry holds no text that the entry
+    /// made (`Pool::call_registry_withheld`). For a registry whose input holds private data.
+    ///
+    /// # Errors
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a data registry.
+    pub async fn call_registry_withheld(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        caller: Option<&User>,
+    ) -> Result<Vec<RegistryAnswer>, RegistryError> {
+        self.pool.call_registry_withheld(name, input, caller).await
+    }
+
     /// Calls the entries of the function registry `name` that `package` gave (`Pool::call_registry_of`).
     ///
     /// # Errors
@@ -196,6 +211,8 @@ pub struct PackageContext {
     yjs: Option<YjsServices>,
     /// The supervisor of the server: the events of the package go to it (plan 9-1, ruling 22).
     supervisor: Arc<dyn Supervisor>,
+    /// The value of the core key `supervisor.verifyName` (plan 9-3, Q9), when the settings set it.
+    verify_name: Option<String>,
 }
 
 /// A bound listener: its sources of connections, its mode, its TLS configuration and its throttle. A listener that the
@@ -275,6 +292,7 @@ impl PackageContext {
             convert: None,
             yjs: None,
             supervisor: Arc::new(NoSupervisor),
+            verify_name: None,
         }
     }
 
@@ -290,6 +308,22 @@ impl PackageContext {
     #[must_use]
     pub fn supervisor(&self) -> Arc<dyn Supervisor> {
         Arc::clone(&self.supervisor)
+    }
+
+    /// The same context with the value `name` of the core key `supervisor.verifyName` (plan 9-3, Q9).
+    #[must_use]
+    pub fn with_verify_name(mut self, name: Option<String>) -> PackageContext {
+        self.verify_name = name;
+        self
+    }
+
+    /// The name that a DNS proof of a custom name must point to (the core key `supervisor.verifyName`, plan 9-3, Q9): a
+    /// CNAME to it, or the TXT text `ferrobase-verify=<it>` at `_ferrobase.<name>`. In a shard the supervisor (the
+    /// router) sets the key, and a plan cannot set it. In plain `serve` it comes from the settings like each other key
+    /// (an env variable or a settings file of the operator can set it); `None` when nothing sets it.
+    #[must_use]
+    pub fn verify_name(&self) -> Option<&str> {
+        self.verify_name.as_deref()
     }
 
     /// The same context with the bound listeners, by short name.
@@ -403,14 +437,19 @@ pub struct SeedContext {
     files: Option<PackageFiles>,
     /// Set by the run when the seed ends.
     ended: Arc<AtomicBool>,
-    /// One sender for each clone: the run's [`SeedEnd::stopped`] ends when the last clone drops. It never sends.
+    /// One sender for each clone: the run's [`SeedEnd::wait_stopped`] ends when the last clone drops. It never sends.
     _live: mpsc::Sender<()>,
+    /// The test seam of the limit: [`SeedContext::at_limit_for_tests`] fires it.
+    #[cfg(feature = "test-support")]
+    at_limit: Arc<tokio::sync::Notify>,
 }
 
 /// The run's side of a [`SeedContext`]: it ends the seed and waits for the clones of the context.
 pub struct SeedEnd {
     ended: Arc<AtomicBool>,
     live: mpsc::Receiver<()>,
+    #[cfg(feature = "test-support")]
+    at_limit: Arc<tokio::sync::Notify>,
 }
 
 impl SeedEnd {
@@ -423,6 +462,14 @@ impl SeedEnd {
     pub fn wait_stopped(self) {
         // `recv` fails only when each sender (each clone) is gone; no clone sends.
         while self.live.recv().is_ok() {}
+    }
+
+    /// A future that ends when a clone of the context calls [`SeedContext::at_limit_for_tests`], also when that call came
+    /// first (feature `test-support`). It holds no borrow of the end, whose receiver is not `Sync`.
+    #[cfg(feature = "test-support")]
+    pub fn at_limit_for_tests(&self) -> impl Future<Output = ()> + Send + 'static {
+        let at_limit = self.at_limit.clone();
+        async move { at_limit.notified().await }
     }
 }
 
@@ -439,8 +486,37 @@ impl SeedContext {
     ) -> (SeedContext, SeedEnd) {
         let ended = Arc::new(AtomicBool::new(false));
         let (live, receiver) = mpsc::channel();
-        let cx = SeedContext { package, db, database, run, seed, services, files: None, ended: ended.clone(), _live: live };
-        (cx, SeedEnd { ended, live: receiver })
+        #[cfg(feature = "test-support")]
+        let at_limit = Arc::new(tokio::sync::Notify::new());
+        let cx = SeedContext {
+            package,
+            db,
+            database,
+            run,
+            seed,
+            services,
+            files: None,
+            ended: ended.clone(),
+            _live: live,
+            #[cfg(feature = "test-support")]
+            at_limit: at_limit.clone(),
+        };
+        let end = SeedEnd {
+            ended,
+            live: receiver,
+            #[cfg(feature = "test-support")]
+            at_limit,
+        };
+        (cx, end)
+    }
+
+    /// Tells the run that this seed meets its limit now, when the run waits on this seam in place of the timer of
+    /// `seed.limitMs` (`ferrobase-test seed-run --test-seed-limit-on-signal`; feature `test-support`). A run on the timer
+    /// does not read it.
+    #[cfg(feature = "test-support")]
+    pub fn at_limit_for_tests(&self) {
+        // A permit: a call before the run waits is not lost.
+        self.at_limit.notify_one();
     }
 
     /// The context with the files service of the run (plan mail-2, ruling 32).
@@ -654,6 +730,45 @@ pub trait RustPackage: Send + Sync + 'static {
     fn handles(&self, _cx: &Arc<PackageContext>) -> PackageHandles {
         PackageHandles::default()
     }
+
+    /// The write guard of this package (plan dav-4, Task 3c; [`crate::package_guard`]): it checks a user's writes of the
+    /// collections that it covers, where and after the JS guards run, and refuses them as a JS guard does. The binary
+    /// calls it one time, after a successful `start`, with the context of that start, and takes the guard away before
+    /// the package stops. The core calls the guard only for a collection that the package may address. The default
+    /// gives none.
+    fn guard(&self, _cx: &Arc<PackageContext>) -> Option<Arc<dyn crate::package_guard::RustGuard>> {
+        None
+    }
+
+    /// The `before` offboard step of a user delete (plan offboard, ruling C3): it runs in the transaction of the delete,
+    /// before the core rewrites the declared reassign fields, so it sees the rows as they were. The rules of
+    /// [`RustPackage::offboard`] apply. The default does nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`RustPackage::offboard`].
+    fn offboard_before(&self, _cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
+        Ok(OffboardCounts::new())
+    }
+
+    /// The main offboard step of a user delete (plan offboard, D3): it runs in the transaction of the delete, after the
+    /// core reassign and before the users row changes, for an active package that started. The steps of all packages run
+    /// in package-name order. It gives counts for the answer of the delete (at most 32 keys `^[a-z][a-zA-Z0-9_]{0,31}$`;
+    /// core checks them). The default does nothing.
+    ///
+    /// The step runs on the writer thread. It must use only `cx` for data: each other handle (`PackageData`, `PackageDb`,
+    /// `Database`, `PackageContext::system`) sends a command to the writer and waits for it, so the call waits for itself
+    /// and the writer stops forever. It must cause no effect outside the transaction (a mail, a request, a file): a dry
+    /// run and a failed delete roll the transaction back.
+    ///
+    /// # Errors
+    ///
+    /// [`OffboardError::Refused`] refuses the delete (`offboard_refused` with the code and the message);
+    /// [`OffboardError::Failed`] fails it (`offboard_failed`; the cause goes to the log only). Each refused read or write
+    /// of `cx` also fails the delete. Nothing of the delete commits.
+    fn offboard(&self, _cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
+        Ok(OffboardCounts::new())
+    }
 }
 
 /// The line that opens the module augmentation of a registry types text.
@@ -816,7 +931,7 @@ impl PackageContext {
     #[must_use]
     pub fn as_caller(&self, caller: &BearerCaller) -> Option<PackageData> {
         let may_write = caller.scopes().is_none_or(|scopes| scopes.write);
-        self.as_user(caller.user().clone())?.for_caller(caller.mark().cloned(), may_write)
+        self.as_user(caller.user().clone())?.for_caller(caller.mark().cloned(), may_write, caller.scopes().is_some())
     }
 
     /// A handle with full authority: no rule and no guard runs; the hooks run (rulings 2, 4 and 10). Use it only where the

@@ -36,7 +36,7 @@ pub trait TokenKey: Send + Sync {
     fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError>;
 }
 
-/// A source of random bytes: [`SystemBytes`] in production, a fixed list in a test.
+/// A source of random bytes: `SystemBytes` in production, a fixed list in a test.
 pub trait ByteSource {
     /// The next byte.
     ///
@@ -196,7 +196,7 @@ pub fn claimed_subject(text: &str) -> Option<String> {
         return None;
     };
     let bytes = BASE64URL_NOPAD.decode(payload.as_bytes()).ok()?;
-    let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(&bytes) else { return None };
+    let Ok(Value::Object(mut fields)) = ferrobase_json::from_slice::<Value>(&bytes) else { return None };
     match fields.remove("s") {
         Some(Value::String(subject)) if subject_ok(&subject) => Some(subject),
         _ => None,
@@ -215,7 +215,7 @@ pub(crate) fn sign(key: &dyn TokenKey, package: &str, request: &SignRequest<'_>,
     if !(MIN_TTL_MS..=MAX_TOKEN_TTL_MS).contains(&request.ttl_ms) {
         return Err(malformed("a ttl is 1 second to 30 days"));
     }
-    let data: Value = serde_json::from_str(request.data).map_err(|_| malformed("the data is not JSON"))?;
+    let data: Value = ferrobase_json::from_str(request.data).map_err(|_| malformed("the data is not JSON"))?;
     let expires_at = now_ms.checked_add(request.ttl_ms).ok_or_else(|| malformed("the clock is at its end"))?;
     let text = |value: &str| serde_json::to_string(value).map_err(|_| malformed("a text cannot be written"));
     let payload = format!(
@@ -254,7 +254,7 @@ pub fn verify(key: &dyn TokenKey, package: &str, text: &str, purpose: &str, now_
         return Err(invalid_token());
     }
     let bytes = BASE64URL_NOPAD.decode(payload.as_bytes()).map_err(|_| invalid_token())?;
-    let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(&bytes) else { return Err(invalid_token()) };
+    let Ok(Value::Object(mut fields)) = ferrobase_json::from_slice::<Value>(&bytes) else { return Err(invalid_token()) };
     let (Some(Value::String(made_for)), Some(Value::String(subject)), Some(data), Some(expires_at)) =
         (fields.remove("p"), fields.remove("s"), fields.remove("d"), fields.remove("e").and_then(|value| Value::as_i64(&value)))
     else {

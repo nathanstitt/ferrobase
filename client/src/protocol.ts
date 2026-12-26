@@ -25,11 +25,12 @@ import type { Condition } from './wire.ts'
  * build is not the one that it serves now.
  * Version 8: `call` and `callResult` (2d-1); `ready.limits` has `callLimitMs` and `maxCallsInFlight`, and the error of a
  * `callResult` can have `seq`. Channels (2d-2): `chsub`, `chunsub`, `chpub`, `chready`, `chmsg`, `chgap` and `chclosed`;
- * `ready.limits` has `maxChannels` and `maxChannelBytes`. Yjs documents (2d-3): `hello.share` (a `hello` has exactly one of
- * `token` and `share`), and `ready.limits` has `maxDocuments`, `maxUpdateBytes`, `chunkBytes`, `chunkWindow`,
- * `maxTransferBytes`, `yjsRatePerSecond` and `yjsRateBurst`.
+ * `ready.limits` has `maxChannels` and `maxChannelBytes`.
+ * Version 9: change signals: `watch`, `unwatch`, `watching` and `changed`. Yjs documents (2d-3): `hello.share` (a `hello`
+ * has exactly one of `token` and `share`), and `ready.limits` has `maxDocuments`, `maxUpdateBytes`, `chunkBytes`,
+ * `chunkWindow`, `maxTransferBytes`, `yjsRatePerSecond` and `yjsRateBurst`.
  */
-export const PROTOCOL_VERSION = 8
+export const PROTOCOL_VERSION = 9
 
 /** The platform that a client names in `hello`. The server checks a `web` build against the web build id, and a native one against its update store. */
 export type ClientPlatform = 'web' | 'ios' | 'android'
@@ -213,6 +214,10 @@ export type ClientMessage =
     | { t: 'chunsub'; id: string }
     /** Publishes `data` (any JSON value, also null) to the channel of the live subscription `id`. */
     | { t: 'chpub'; id: string; data: unknown }
+    /** Watches 1 to 64 collections for commits (protocol 9). The id shares the space of `sub`. */
+    | { t: 'watch'; id: string; collections: string[] }
+    /** Ends a watch. It has no answer and takes no token of the rate. */
+    | { t: 'unwatch'; id: string }
 
 /** The user of a connection, from `ready` (1c spec section 9.2). */
 export interface ReadyUser {
@@ -220,12 +225,24 @@ export interface ReadyUser {
     role: string
 }
 
-/** The session of a connection, from `ready` (1c spec section 9.2). `scopes` is null for a session. */
+/**
+ * The session of a connection, from `ready` (1c spec section 9.2). `scopes` is null for a session. `package` and
+ * `reason` are those of a session of kind `package`; null for each other kind.
+ */
 export interface ReadyAuth {
     /** `share` for a share connection (2d spec section 14.5), whose `ready.user` is null. */
-    kind: 'user' | 'api_token' | 'impersonation' | 'share'
+    kind: 'user' | 'api_token' | 'impersonation' | 'package' | 'share'
     mfa: boolean
     scopes: string[] | null
+    package: string | null
+    reason: string | null
+}
+
+/** A name of a watch that the server does not watch, and why (`unknown_collection`, `not_allowed`). */
+export interface RefusedWatch {
+    collection: string
+    code: string
+    message: string
 }
 
 export interface ErrorBody {
@@ -349,6 +366,10 @@ export type ServerMessage =
     | { t: 'chgap'; id: string; dropped: number }
     /** The server ended the channel subscription `id`. `code`: such as `not_allowed` or `not_found`. */
     | { t: 'chclosed'; id: string; code: string; message: string }
+    /** The watch `id` is live for each name that `refused` does not have (protocol 9). */
+    | { t: 'watching'; id: string; refused: RefusedWatch[] }
+    /** A commit changed these collections of the watch `id`. */
+    | { t: 'changed'; id: string; collections: string[] }
     /**
      * `id`: the id of the message that failed. For a `keys` it is the subscription's id, and `n` is the `n` of
      * that `keys`; an error with a key subscription's id and no `n` is about the `sub` (it ended).
@@ -385,12 +406,16 @@ export type ServerMessage =
  * runtime of server code was free in time). The client sends a `sub`, a `keys` frame, an `agg` or a `write` again, 5
  * times at most in a row, and then the app gets the error. A write of the offline queue stays in the queue and goes
  * again until it gets an answer that it can keep (`TRANSIENT_CODES`).
+ * `write_too_large`: the old and new values of the rows that the write changes are over the server's
+ * `writes.maxChangeBytes`; nothing is written. The client does not send the write again.
  * `rejected`: server code refused the write (`reject(code, message, { field })`): `reason` is the app's code, the
  * message is the app's, and `field` names the field at fault when there is one. The write key keeps the answer.
- * `hook_timeout`: a hook of the write ran past its limit. The server does not keep it with the write key: the client
- * sends the write again with its key, as for `server_busy`. `server_error`: server code failed (a throw, the memory
- * limit); the message is fixed text. The server does not keep it either, but the client does not send the write again
- * (a hook that throws throws again): the app gets the error.
+ * `hook_timeout`: a hook of the write ran past its limit; `reason` is the name of that limit (`record`, `commit`,
+ * `transaction`, `guard`, `hook_wall`, ...). The server does not keep it with the write key, but the client does not
+ * send the write again: the hook limits count CPU time, so the same write runs past the same limit again. The app gets
+ * the error at once, and a write of the offline queue goes to the refused list. `server_error`: server code failed (a
+ * throw, the memory limit); the message is fixed text. The server does not keep it either, and the client does not send
+ * the write again (a hook that throws throws again): the app gets the error.
  * `invalid_search` (protocol 6): the server refuses the `search` of a `sub`: the collection has no search index; the sub
  * has `keys`, `expand` or `until`, or lacks `orderBy` or `limit`; the text is longer than 256 bytes, has a NUL or more
  * than 16 pieces; a name of `fields` or `snippets` is not a field of the index or is there two times; `fields` is
@@ -409,9 +434,14 @@ export type ServerErrorCode =
     // A subscription or an aggregate of the built-in collection `audit` with no `collection _eq` in its filter.
     | 'audit_collection_required'
     | 'invalid_row'
+    // A row above the store limit of 16 MiB; `field` is its largest field, when one is known.
+    | 'row_too_large'
+    // The answer that the key of a job write stores is above the store limit.
+    | 'answer_too_large'
     | 'rejected'
     | 'server_error'
     | 'hook_timeout'
+    | 'write_too_large'
     | 'not_found'
     | 'conflict'
     | 'storage'
@@ -468,6 +498,7 @@ export class FerrobaseError extends Error {
      * The codes of the offline write queue (`connect({ queue })`): `queue_full` (the queue holds `MAX_QUEUE_ENTRIES`
      * writes or `MAX_QUEUE_BYTES`), `queue_storage` (the storage refused the write, or the open, the load, a removal or
      * the close failed; also reported one time), `signed_out` (`signOut()` ended the write before the server answered),
+     * `user_changed` (an auth refresh gave the session of another user: nothing is sent with that token),
      * `discarded` (the app called `queue.discard`), `closed` (`close()` ended the connection before the server answered;
      * the write stays in the store; a subscription that waits for its first answer gets it too, and the adapters then
      * end its load with no rows and no error), `discard_refused` (`queue.discard` of a write that is on the wire), `not_queued`
@@ -484,12 +515,20 @@ export class FerrobaseError extends Error {
     readonly limit?: ErrorLimit
     /** The field at fault of a failed write, when one field is: a form puts the error on that field. */
     readonly field?: string
-    /** The app's code of a `rejected` write. */
+    /** The app's code of a `rejected` write, or why a step-up grant of an operator call does not pass. */
     readonly reason?: string
     /** The last commit of a `call` that failed after it wrote: the changes up to this number are stored. */
     readonly seq?: number
+    /** The `detail` object of an auth route's error answer, when it has one: for example `{ package, reason, message }`
+     * of an `offboard_refused`. */
+    readonly detail?: Record<string, unknown>
 
-    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string; seq?: number }) {
+    constructor(
+        code: string,
+        message: string,
+        limit?: ErrorLimit,
+        detail?: { field?: string; reason?: string; seq?: number; detail?: Record<string, unknown> }
+    ) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
@@ -504,6 +543,9 @@ export class FerrobaseError extends Error {
         }
         if (detail?.seq !== undefined) {
             this.seq = detail.seq
+        }
+        if (detail?.detail !== undefined) {
+            this.detail = detail.detail
         }
     }
 }
@@ -617,6 +659,13 @@ function isRows(value: unknown): value is Row[] {
 
 function isStrings(value: unknown): value is string[] {
     return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string')
+}
+
+function isRefused(value: unknown): value is RefusedWatch[] {
+    return (
+        Array.isArray(value) &&
+        value.every((item: unknown) => isObj(item) && typeof item.collection === 'string' && typeof item.code === 'string' && typeof item.message === 'string')
+    )
 }
 
 function isScalars(value: unknown): value is Scalar[] {
@@ -761,6 +810,10 @@ export function parseServerMessage(text: string): ServerMessage | null {
             return typeof json.id === 'string' && typeof json.code === 'string' && typeof json.message === 'string'
                 ? { t: 'chclosed', id: json.id, code: json.code, message: json.message }
                 : null
+        case 'watching':
+            return typeof json.id === 'string' && isRefused(json.refused) ? { t: 'watching', id: json.id, refused: json.refused } : null
+        case 'changed':
+            return typeof json.id === 'string' && isStrings(json.collections) ? { t: 'changed', id: json.id, collections: json.collections } : null
         case 'error':
             if (typeof json.code !== 'string' || typeof json.message !== 'string') {
                 return null
@@ -778,7 +831,11 @@ function parseReadyUser(value: unknown): ReadyUser | null {
     return { id: value.id, role: value.role }
 }
 
-const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation', 'share'])
+const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation', 'package', 'share'])
+
+function isTextOrNull(value: unknown): value is string | null {
+    return value === null || typeof value === 'string'
+}
 
 function isSessionKind(value: unknown): value is ReadyAuth['kind'] {
     return SESSION_KINDS.has(value)
@@ -792,7 +849,10 @@ function parseReadyAuth(value: unknown): ReadyAuth | null {
     if (scopes !== null && !isStrings(scopes)) {
         return null
     }
-    return { kind: value.kind, mfa: value.mfa, scopes }
+    if (!isTextOrNull(value.package) || !isTextOrNull(value.reason)) {
+        return null
+    }
+    return { kind: value.kind, mfa: value.mfa, scopes, package: value.package, reason: value.reason }
 }
 
 /** The seven Yjs limits of `ready.limits` (2d spec section 19). Each is required and a positive safe integer, as each

@@ -275,7 +275,7 @@ pub fn parse_client_frame(text: &str) -> Result<ClientFrame, FrameError> {
     if text.len() > MAX_CLIENT_FRAME {
         return Err(FrameError::TooLong(text.len()));
     }
-    let frame: ClientFrame = serde_json::from_str(text)?;
+    let frame: ClientFrame = ferrobase_json::from_str(text)?;
     match &frame {
         ClientFrame::Log { message, .. } if message.len() > MAX_LOG_MESSAGE => Err(FrameError::LogTooLong(message.len())),
         ClientFrame::Hello { fingerprint: Some(fingerprint), .. } if fingerprint.len() > MAX_FINGERPRINT => {
@@ -294,7 +294,7 @@ pub fn is_log_frame(text: &str) -> bool {
     struct Kind {
         t: String,
     }
-    text.len() <= MAX_CLIENT_FRAME && serde_json::from_str::<Kind>(text).is_ok_and(|kind| kind.t == "log")
+    text.len() <= MAX_CLIENT_FRAME && ferrobase_json::from_str::<Kind>(text).is_ok_and(|kind| kind.t == "log")
 }
 
 /// The errors for a page (at most `MAX_ERRORS`). The source lines are read only for a file that is inside `app`

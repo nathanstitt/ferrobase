@@ -6,7 +6,7 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. The limits of the pool and of the hooks are
 //! held by `LimitTimer`, which only the test moves; the jobs have a `TestClock`. A test ends on an event: a frame, a
-//! gate, `Pool::settled()`, `Jobs::idle()` or a count of the pool. `HANG_GUARD` is a failure path only: a test whose
+//! gate, `Jobs::idle()` of the job runner or of the after runner, or a count of the pool. `HANG_GUARD` is a failure path only: a test whose
 //! mutation (named in its comment) hangs ends there.
 //!
 //! The `__test` gates of server code: a gate of a hook on a write runtime is shut by `Pool::gate_hooks_for_tests`, and a
@@ -145,19 +145,47 @@ fn job_states(built: &Built) -> Vec<(String, String, i64)> {
         .unwrap()
 }
 
-/// The rows of `_jobs`.
+/// The job rows of `_jobs` (the kind `job`: the `after` rows of the commits are not jobs).
 fn job_rows(built: &Built) -> i64 {
-    built.server.database.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _jobs", [], |row| row.get(0))).unwrap()
+    built
+        .server
+        .database
+        .read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _jobs WHERE kind = 'job'", [], |row| row.get(0)))
+        .unwrap()
+}
+
+/// The wait of a helper of this module that runs now, for the line of the watchdog of the F11 child: without it, the
+/// line does not say which wait hung. A static, as in `crates/ferrobase-js/tests/support/mod.rs`: the child runs one
+/// test (`--test-threads 1`), so the label is the wait of that test. In the parent nothing reads it.
+static WAITING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The record of a wait in [`WAITING`]; its drop puts back the wait around it.
+#[must_use]
+struct Waiting {
+    around: Option<String>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        *WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.around.take();
+    }
+}
+
+/// Records the wait `what` until the drop of the value.
+fn waiting(what: String) -> Waiting {
+    Waiting { around: WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(what) }
 }
 
 /// Blocks on the blocking pool until `done` is true for the counts of `pool`.
 async fn counts(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
+    let _waiting = waiting("counts (the counts of the pool)".to_string());
     let pool = pool.clone();
     ferrobase_log::spawn_blocking(move || pool.wait_for_counts(done)).await.unwrap();
 }
 
 /// Blocks on the blocking pool until a call made the request `text` `count` times in all.
 async fn requested(pool: &Arc<Pool>, text: &'static str, count: usize) {
+    let _waiting = waiting(format!("requested ({text} {count} times)"));
     let pool = pool.clone();
     ferrobase_log::spawn_blocking(move || pool.wait_for_requests_for_tests(text, count)).await.unwrap();
 }
@@ -169,12 +197,13 @@ fn marks(pool: &Arc<Pool>, text: &str) -> usize {
 
 /// `Jobs::idle()`, with the hang guard as its failure path.
 async fn idle(built: &Built) {
+    let _waiting = waiting("idle (the jobs)".to_string());
     tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
 }
 
-/// `Pool::settled()`, with the hang guard as its failure path.
+/// `Jobs::idle()` of the after runner (`server.hooks.settled()`), with the hang guard as its failure path.
 async fn settled(built: &Built) {
-    tokio::time::timeout(HANG_GUARD, built.pool.settled()).await.expect("the after hooks did not settle");
+    tokio::time::timeout(HANG_GUARD, built.after.idle()).await.expect("the after hooks did not settle");
 }
 
 /// The events named `name`: the message starts with it, or the field `event` is it.
@@ -237,7 +266,11 @@ fn f1_a_hook_that_never_ends() {
         let built = start(settings()).await;
         let mut alice = connect(&built, "alice").await;
         let looped = write_that_loops(&built, &mut alice, "w1", "k1k1k1k1k1k1k1k1", one("n1", "loop"), "mark:loop", 1).await;
-        assert_eq!(looped["error"], json!({"code": "hook_timeout", "message": "the server could not do this write in time"}), "{looped}");
+        assert_eq!(
+            looped["error"],
+            json!({"code": "hook_timeout", "message": "the server could not do this write in time", "reason": "record"}),
+            "{looped}"
+        );
         let next = alice.write("w2", one("n2", "fine")).await;
         assert_eq!(next["ok"], true, "the writer serves the next write: {next}");
         assert_eq!(note_ids(&built), [test_id("n2")], "the transaction of the first write was rolled back");
@@ -360,14 +393,16 @@ fn enqueue_work(built: &Built, spec: serde_json::Value) -> String {
     built.server.database.enqueue_job(&origin(), job, None).unwrap()
 }
 
-/// F4 (spec 16.4): a stop between the commit and an `after` hook. The `after` hook waits at a gate and would write a
-/// `ran` row; a `before` hook of the same write enqueues a job that writes a `job-ran` row. After the commit, the server
-/// stops with the gate still closed and starts again: the note is there, the `ran` row never comes, and the job ran
+/// F4 (spec 16.4, with ruling 8 of g88): a stop between the commit and an `after` hook. The `after` hook waits at a gate
+/// and would write a `ran` row; a `before` hook of the same write enqueues a job that writes a `job-ran` row. After the
+/// commit, the server stops with the gate still closed and starts again: the note is there, the `after` row of the commit
+/// runs again after the start (the test opens the gate of the new pool), its `ran` row comes one time, and the job ran
 /// exactly one time. The twin has no stop and opens the gate: it has the `ran` row, and a write that a later hook
 /// rejected left no job.
 /// Ends by: `settled()` and `idle()`.
 /// Mutation: the `before` hook's enqueue is made outside the transaction of the write (a separate small write) → the
-/// rejected write of the twin leaves a second `job-ran` row.
+/// rejected write of the twin leaves a second `job-ran` row. Mutation: no recovery of the `after` rows at the start → the
+/// run waits at no gate, and `requested` fails at its hang guard.
 #[test]
 fn f4_a_stop_between_the_commit_and_an_after_hook() {
     run(|_| async {
@@ -380,10 +415,12 @@ fn f4_a_stop_between_the_commit_and_an_after_hook() {
         let database_id = built.server.database.database_id().unwrap();
         let built = built.restart().await;
         assert_eq!(built.server.database.database_id().unwrap(), database_id, "an orderly stop keeps the id of the database");
+        requested(&built.pool, "wait:f4-after", 1).await;
+        built.pool.open_for_tests("f4-after");
         idle(&built).await;
         settled(&built).await;
         assert_eq!(note_ids(&built), [test_id("n1")], "the commit is there");
-        assert_eq!(runs_of(&built, "ran"), 0, "the after run is not made again");
+        assert_eq!(runs_of(&built, "ran"), 1, "the after run ran again after the start, one time");
         assert_eq!(runs_of(&built, "job-ran"), 1, "the job of the same transaction ran one time");
         assert_eq!(job_rows(&built), 0);
         drop(built);
@@ -508,13 +545,12 @@ async fn result_of(client: &mut Client, id: &str) -> serde_json::Value {
 /// F8 (spec 16.4): a pool swap with calls in flight. A `before` hook of bundle 1 holds a client write at a gate; the pool
 /// swaps to bundle 2; a second client's write runs the hook of bundle 2. The gate opens, and the two writes commit: the
 /// first row has the title of bundle 1, the second the title of bundle 2.
-/// The `after` run of the first write was queued after the swap, and it runs the `after` hook of bundle 1: an `after` run
-/// keeps the generation of its commit (spec 7.6, the ruling after review 6 of 3a). The brief of this task says that such a
-/// run starts on the current generation and runs bundle 2's hook; that is the rule that the ruling replaced, and the spec
-/// wins.
+/// The `after` run of the first write is stored at its commit, after the swap, and it runs on the current generation
+/// (ruling 3 of g88): the hook of bundle 2 with the same fingerprint (`VERSION` is outside the function, so the source text
+/// of the hook is the same in the two bundles). So the two runs write `after-v2`.
 /// Ends by: the frames and `settled()`.
-/// Mutation: the `after` listener gives each run the current generation, not the generation of its commit → the run of
-/// the write that began under bundle 1 writes `after-v2`.
+/// Mutation: a run keeps the generation of its commit's session (the old rule) → the run of the first write writes
+/// `after-v1`.
 #[test]
 fn f8_a_pool_swap_with_calls_in_flight() {
     run(|_| async {
@@ -541,8 +577,8 @@ fn f8_a_pool_swap_with_calls_in_flight() {
         let after: BTreeMap<String, String> =
             stored(&built, "notes/results").values().map(|row| (text_of(row, "tag"), text_of(row, "name"))).collect();
         let expected: BTreeMap<String, String> =
-            [("f8-hold-v1".to_string(), "after-v1".to_string()), ("f8-v2".to_string(), "after-v2".to_string())].into();
-        assert_eq!(after, expected, "each after run ran the hook of the generation of its commit");
+            [("f8-hold-v1".to_string(), "after-v2".to_string()), ("f8-v2".to_string(), "after-v2".to_string())].into();
+        assert_eq!(after, expected, "each after run ran the hook of the current generation");
     });
 }
 
@@ -601,7 +637,8 @@ struct ThreePlaces {
 }
 
 async fn three_places(log: Arc<Capturing>, then: &str) -> ThreePlaces {
-    let pool = PoolSettings { shared_call_memory_bytes: 16 * MIB, shared_thread_memory_bytes: 48 * MIB, ..settings() };
+    // Three places of 16 MiB, each with its growth cap and a loaded size of at most 3 MiB (G125).
+    let pool = PoolSettings { shared_call_memory_bytes: 16 * MIB, shared_thread_memory_bytes: 70 * MIB, ..settings() };
     let jobs = JobSettings { concurrency: 3, ..JobSettings::for_pool(&pool) };
     let built = start_with_jobs(pool, jobs).await;
     let ids = BTreeMap::from([
@@ -623,11 +660,12 @@ async fn three_places(log: Arc<Capturing>, then: &str) -> ThreePlaces {
 
 /// F10 (spec 16.4): a job that uses all memory of its runtime. B fills its 16 MiB: one `job_attempt_failed` with the
 /// outcome `out_of_memory`; C takes the place of B and runs one time. The held client write commits. The other calls of
-/// the thread end as they would alone: the `after` run and A finish with no `after_hook_lost` event and with the attempt 1.
+/// the thread end as they would alone: the `after` run and A finish with no failed attempt and with the attempt 1.
 /// After 10 s of the clock, B runs again with the attempt 2. No shared thread was made again.
 /// Ends by: `idle()`, `settled()`, the count of ended runs and the frame.
 /// Mutation: the memory limit ends each started call of the thread (the rule of the first plan) → A has the attempt 2 and
-/// the log has `after_hook_lost`.
+/// the log has `after_hook_attempt_failed`. Mutation: the after runner takes a place with no due row → its turn holds the
+/// place of B while its claim waits for the writer, and C never gets a place.
 #[test]
 fn f10_a_job_that_uses_all_memory_of_its_runtime() {
     run(|log| async move {
@@ -653,7 +691,7 @@ fn f10_a_job_that_uses_all_memory_of_its_runtime() {
         tokio::time::timeout(HANG_GUARD, built.jobs.ended_for_tests(3))
             .await
             .unwrap_or_else(|_| panic!("A did not end: {:?} {:?}", loud(&log), job_states(&built)));
-        assert!(events(&log, "after_hook_lost").is_empty(), "{:?}", loud(&log));
+        assert!(events(&log, "after_hook_attempt_failed").is_empty(), "{:?}", loud(&log));
         assert_eq!(attempts_of(&built, "a"), [1]);
         assert_eq!(attempts_of(&built, "after-f10"), [1]);
         built.clock.advance(Duration::from_secs(10));
@@ -665,9 +703,10 @@ fn f10_a_job_that_uses_all_memory_of_its_runtime() {
 
 /// F10b (spec 16.4): a panic in a primitive of a job. The set-up of F10, and B panics in the place of the fill. The thread
 /// ends with each call that started on it: B and A have one `job_attempt_failed` each, with the outcome `recreated` and the
-/// reason `panic`, and the `after` run has the `after_hook_lost` event with the reason `panic`. C, which waited for a place
-/// and had not started, runs one time on the new thread with the attempt 1. The client write commits. After 10 s of the
-/// clock, A and B run again with the attempt 2. One shared thread was made again.
+/// reason `panic`, and the `after` run has one `after_hook_attempt_failed` event with the reason `panic` (g88: a durable
+/// run is not lost). C, which waited for a place and had not started, runs one time on the new thread with the attempt 1.
+/// The client write commits. After 10 s of the clock, A, B and the `after` run run again. One shared thread was made
+/// again.
 /// Ends by: `idle()`, `settled()` and the frame.
 /// Mutation: the end of a thread fails each call that has a place or waits for one → C has the attempt 2.
 #[test]
@@ -695,11 +734,15 @@ fn f10b_a_panic_in_a_primitive_of_a_job() {
         assert_eq!(by_job, expected, "{:?}", loud(&log));
         assert_eq!(attempts_of(&built, "c"), [1], "C did not start on the thread that ended");
         settled(&built).await;
-        let lost = events(&log, "after_hook_lost");
-        assert_eq!((lost.len(), lost[0].field("reason")), (1, Some("panic")), "{:?}", loud(&log));
+        let again = events(&log, "after_hook_attempt_failed");
+        assert_eq!((again.len(), again[0].field("reason")), (1, Some("panic")), "{:?}", loud(&log));
+        assert!(attempts_of(&built, "after-f10").is_empty(), "the run did not end before the panic");
+        built.pool.open_for_tests("f10-after");
         built.clock.advance(Duration::from_secs(10));
         idle(&built).await;
+        settled(&built).await;
         assert_eq!((attempts_of(&built, "a"), attempts_of(&built, "b")), (vec![2], vec![2]));
+        assert_eq!(attempts_of(&built, "after-f10"), [1], "the after run ran again at its retry, one time");
         assert_eq!(built.pool.counts().shared_recreations, 1);
     });
 }
@@ -715,18 +758,24 @@ fn f10b_a_panic_in_a_primitive_of_a_job() {
 fn f12_the_end_of_a_thread_while_a_job_has_a_transaction_open() {
     run(|log| async move {
         let built = start(settings()).await;
-        enqueue_work(&built, json!({ "name": "a", "then": "tx", "note": test_id("n1"), "gate": "a" }));
+        enqueue_work(&built, json!({ "name": "a", "then": "tx", "note": test_id("n1"), "before": "a-begin", "gate": "a" }));
         enqueue_work(&built, json!({ "name": "b", "gate": "b", "then": "panic" }));
-        requested(&built.pool, "wait:a", 1).await;
+        // B must be in its run before A has its transaction: the claim of B needs the writer, and a transaction holds
+        // the starts of its thread back (G107) for a bound that the held clock never ends.
+        requested(&built.pool, "wait:a-begin", 1).await;
         requested(&built.pool, "wait:b", 1).await;
+        built.pool.open_for_tests("a-begin");
+        requested(&built.pool, "wait:a", 1).await;
         let mut alice = connect(&built, "alice").await;
         alice.send(json!({"t": "write", "id": "w1", "key": fresh_key(), "ops": one("n2", "fine")})).await;
         built.pool.open_for_tests("b");
         let written = result_of(&mut alice, "w1").await;
         assert_eq!(written["ok"], true, "{written}");
         assert_eq!(note_ids(&built), [test_id("n2")], "the transaction of A was rolled back");
-        let timeouts: Vec<Event> =
-            events(&log, "hook_timeout").into_iter().filter(|event| event.field("limit") == Some("db_transaction")).collect();
+        let timeouts: Vec<Event> = events(&log, "hook_timeout")
+            .into_iter()
+            .filter(|event| matches!(event.field("limit"), Some("db_transaction" | "db_transaction_wall")))
+            .collect();
         assert!(timeouts.is_empty(), "{timeouts:?}");
         // The two runs that the thread took with it must have ended, so that each retry waits on the clock: a clock that
         // moves before a retry is waiting does not wake it, and `idle()` then reads the rows before A ran again.
@@ -768,7 +817,9 @@ fn f11_a_native_loop_in_a_job() {
         std::mem::forget(keep);
         ferrobase_log::spawn_thread(move || {
             if never.recv_timeout(WATCHDOG).is_err() {
-                println!("WATCHDOG: a step of the child did not return");
+                let wait = WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                let wait = wait.unwrap_or_else(|| "no wait of this module".to_string());
+                println!("WATCHDOG: a step of the child did not return; the wait in progress: {wait}");
                 std::process::exit(3);
             }
         });
@@ -828,9 +879,9 @@ async fn native_loop_child(log: Arc<Capturing>, code: String) {
         )
         .unwrap();
     requested(&built.pool, "mark:native-loop", 1).await;
-    // The turn of the loop began before its mark: the timer moves past the end of that turn and the grace of the watchdog,
-    // which then abandons the thread.
-    built.timer.advance(Duration::from_millis(30) + ferrobase_js::THREAD_GRACE);
+    // The turn of the loop began before its mark: the timer moves past the end of that turn (its wall backstop of three
+    // turn limits, ruling 17 of g88) and the grace of the watchdog, which then abandons the thread.
+    built.timer.advance(Duration::from_millis(30) * 3 + ferrobase_js::THREAD_GRACE);
     built.pool.wake_limits_for_tests();
     counts(&built.pool, |counts| counts.abandoned == 1).await;
     let mut alice = connect(&built, "alice").await;

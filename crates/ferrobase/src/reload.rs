@@ -339,9 +339,15 @@ impl ServeSource {
             .upgrade()
             .map(|live| live.current())
             .ok_or_else(|| Refusal { code: "stopping", detail: "the server is stopping".to_string() })?;
-        let app = App::load_in(&self.app_dir, &self.data, &self.auth.manager_roles, self.rust.clone(), &current.operator)
-            .await
-            .map_err(|error| Refusal::new("app", &error))?;
+        let app = App::load_in(
+            &self.app_dir,
+            &self.data,
+            &crate::core_package::ManagerRoles::of(&self.auth),
+            self.rust.clone(),
+            &current.operator,
+        )
+        .await
+        .map_err(|error| Refusal::new("app", &error))?;
         let base_set = base_set_of(&app);
         if base_set != current.base_set {
             let detail = format!(
@@ -460,6 +466,8 @@ impl Target for ServeTarget {
         hub.set_generation(current.schema_version.clone(), client_build_id);
         hub.close_stale();
         self.record_app_rows(app.as_deref());
+        // The build hooks of the new build (G67), after the swap: a request of the new build can come before they end.
+        crate::backend::run_build_hooks_in_place(&current.pool);
         Ok(())
     }
 }

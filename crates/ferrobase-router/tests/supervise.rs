@@ -141,7 +141,8 @@ impl World {
             }
         }
         if let Some(cgroup) = setup.cgroup_root {
-            shards_toml.push_str(&format!("\ncgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 50\n", cgroup.display()));
+            // 90% of 700 MiB is 630 MiB: 3 orgs of 200 MiB, the `cap = 3` of `settings_text`.
+            shards_toml.push_str(&format!("\ncgroupRoot = \"{}\"\nmemoryMb = 700\npids = 256\ncpu = 50\n", cgroup.display()));
         }
         let text = settings_text(&bin, setup.router_extra, &shards_toml);
         let settings = RouterSettings::parse(root.clone(), &text).unwrap();
@@ -862,6 +863,27 @@ async fn u9_a_router_that_cannot_lock_reaps_nothing() {
     shard.kill().await.unwrap();
 }
 
+/// The start of the router refuses a root below a symbolic link, with an error that names the link and no `CANTOPEN`
+/// of the store. The twin: the same root by its path with no link serves.
+#[tokio::test]
+async fn the_start_refuses_a_root_below_a_symbolic_link() {
+    let parent = private_dir();
+    let real = parent.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = router_root(&real);
+    let link = parent.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (ok, stderr) = router_refused(&link.join("root")).await;
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains(&format!("the symbolic link {}", link.display())), "{stderr}");
+    assert!(stderr.contains("refuses a symbolic link"), "{stderr}");
+    assert!(!stderr.contains("unable to open database file"), "{stderr}");
+    let (mut router, ready) = router_child(root.path()).await;
+    assert_eq!(ready["event"], "ready", "the twin: the path with no link serves");
+    router.kill().await.unwrap();
+}
+
 /// U8: a second router on the same root is refused by the lock, and the first one still serves (the second did not
 /// remove its admin socket).
 #[tokio::test]
@@ -907,18 +929,18 @@ async fn u7_the_cgroup_files_and_their_order() {
         std::fs::read_dir(cgroups.path()).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_dir()).collect();
     let [cgroup] = made.as_slice() else { panic!("one cgroup: {made:?}") };
     let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).unwrap();
-    assert_eq!(read("memory.max"), (512u64 * 1024 * 1024).to_string());
+    assert_eq!(read("memory.max"), (700u64 * 1024 * 1024).to_string());
     assert_eq!(read("pids.max"), "256");
     assert_eq!(read("cpu.max"), "50000 100000");
     assert_eq!(read("cgroup.procs"), handle.pid.to_string(), "the pid is in cgroup.procs when the start ends");
     let SpawnForm::Shard { set, limits, .. } = &world.shards.sent_forms()[0] else { panic!("a shard form") };
-    assert_eq!(set.get("shard.memoryMb").map(String::as_str), Some("460"), "90% of 512");
+    assert_eq!(set.get("shard.memoryMb").map(String::as_str), Some("630"), "90% of 700");
     assert!(limits.is_some());
     std::fs::write(cgroup.join("cgroup.events"), "populated 0\n").unwrap();
     world.shards.stop_all(STOP_GRACE).await;
     world.exit().await;
     let seen: Vec<String> = capture.named("shard output").iter().filter_map(|event| event.field("text").map(str::to_string)).collect();
-    assert!(seen.contains(&format!("limits={} 256", 512u64 * 1024 * 1024)), "the child saw the limits at its start: {seen:?}");
+    assert!(seen.contains(&format!("limits={} 256", 700u64 * 1024 * 1024)), "the child saw the limits at its start: {seen:?}");
 }
 
 /// U7: a cgroup write that fails stops the start: no shard runs, and its directories are gone (the twin: the test
@@ -939,7 +961,7 @@ async fn u7_a_failed_cgroup_write_stops_the_start() {
 /// with all three passes. In `Direct` mode a `cgroup.subtree_control` with no `pids` is a start error that names it.
 #[tokio::test]
 async fn u7b_a_cgroup_root_needs_its_limits() {
-    let all = "cgroupRoot = \"/sys/fs/cgroup/router\"\nmemoryMb = 512\npids = 256\ncpu = 50\n";
+    let all = "cgroupRoot = \"/sys/fs/cgroup/router\"\nmemoryMb = 700\npids = 256\ncpu = 50\n";
     for missing in ["memoryMb", "pids", "cpu"] {
         let text: String = all.lines().filter(|line| !line.starts_with(missing)).map(|line| format!("{line}\n")).collect();
         let error =
@@ -950,7 +972,7 @@ async fn u7b_a_cgroup_root_needs_its_limits() {
 
     let cgroups = fake_cgroup_root("cpu memory io");
     let parent = private_dir();
-    let text = format!("cgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 50\n", cgroups.path().display());
+    let text = format!("cgroupRoot = \"{}\"\nmemoryMb = 700\npids = 256\ncpu = 50\n", cgroups.path().display());
     let settings = RouterSettings::parse(parent.path().to_path_buf(), &settings_text(Path::new("/bin/f"), "", &text)).unwrap();
     let timer: Arc<dyn Timer> = Arc::new(TestClock::at(0));
     let direct =
@@ -969,6 +991,35 @@ async fn u7b_no_cgroup_root_warns_once() {
     let cgroups = fake_cgroup_root("cpu memory pids");
     let _world = World::start(Setup { cgroup_root: Some(cgroups.path()), ..Setup::new(Mode::Direct, Some(&living())) }).await;
     assert!(capture.named("cgroups_off").is_empty());
+}
+
+/// Fix round 1 of g105: with no `shards.cap`, the cap is the largest that fits, and the start logs it once at `info`
+/// (90% of a `shards.memoryMb` of 8192 MiB holds 36 orgs of 200 MiB). The twin: a cap that is given logs no such line.
+#[tokio::test]
+async fn a_derived_cap_is_logged_once_at_the_start() {
+    let start = |shards: &str| {
+        let parent = private_dir();
+        let text = format!(
+            "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"/bin/f\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[shards]\n{shards}"
+        );
+        let parsed = RouterSettings::parse(parent.path().to_path_buf(), &text);
+        assert!(parsed.is_ok(), "the router starts with [shards] {shards:?}: {parsed:?}");
+        let settings = parsed.unwrap();
+        let timer: Arc<dyn Timer> = Arc::new(TestClock::at(0));
+        let direct = Arc::new(Privileged::Direct(Direct::with(parent.path(), Path::new("/bin/f"), None, Arc::clone(&timer)).unwrap()));
+        let shards = Shards::new(&settings, direct, timer).unwrap();
+        (parent, settings, shards)
+    };
+    let capture = ferrobase_testlog::Capturing::start();
+    let (_parent, settings, _shards) = start("memoryMb = 8192\n");
+    assert_eq!(settings.shards.cap, 36);
+    let derived = capture.named("shards_cap_derived");
+    assert_eq!(derived.len(), 1, "one line at the start: {:?}", capture.all());
+    assert_eq!(derived[0].level, tracing::Level::INFO);
+    assert_eq!(derived[0].fields.get("cap").map(String::as_str), Some("36"), "{:?}", derived[0]);
+    let capture = ferrobase_testlog::Capturing::start();
+    let (_parent, _settings, _shards) = start("cap = 3\nmemoryMb = 8192\n");
+    assert!(capture.named("shards_cap_derived").is_empty(), "a given cap is not derived");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1040,6 +1091,7 @@ async fn u10_a_busy_slot_rests_and_the_start_takes_another() {
         memory_mb: 512,
         seconds: 60,
         limits: None,
+        binary: None,
     };
     let _held = world.privileged.spawn(build).await.unwrap();
     let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
@@ -1145,7 +1197,7 @@ fn an_entry_that_goes_before_its_change_is_bad_path() {
     let open = || OwnedFd::from(std::fs::File::open(&root).unwrap());
     let target = GiveTarget::Org("a".into());
     std::os::unix::fs::symlink("x", data.join("l")).unwrap();
-    let plan = give_racing(&open(), &target, Owner::Router, &direct_ids(), &mut |_| {}).unwrap();
+    let plan = give_racing(&open(), &target, Owner::Router, &direct_ids(), None, &mut |_| {}).unwrap();
     assert_eq!(plan.entries, 3, "the twin: data, x and l");
     let link = data.join("l");
     let mut remove = |name: &std::ffi::OsStr| {
@@ -1153,7 +1205,7 @@ fn an_entry_that_goes_before_its_change_is_bad_path() {
             std::fs::remove_file(&link).unwrap();
         }
     };
-    let raced = give_racing(&open(), &target, Owner::Router, &direct_ids(), &mut remove);
+    let raced = give_racing(&open(), &target, Owner::Router, &direct_ids(), None, &mut remove);
     assert_eq!(raced, Err(PrivError::Code(Code::BadPath)), "an entry that went before its change");
 }
 
@@ -1398,12 +1450,21 @@ async fn u14_control_reaches_post_org_control() {
 /// The other calls of the client against a `FakeShard`: read-only, snapshot, events and close.
 #[tokio::test]
 async fn the_other_calls_of_the_client() {
-    let (_dir, fake, client) = fake_shard();
+    let (dir, fake, client) = fake_shard();
     client.open(&open_body("a")).await.unwrap();
     assert_eq!(client.read_only("a", true).await.unwrap(), Some(42));
     assert_eq!(client.read_only("a", false).await.unwrap(), None);
-    assert_eq!(client.snapshot("a", Path::new("/srv/x")).await.unwrap().files, ["data.sqlite"]);
-    assert!(client.events("a").await.unwrap().events.is_empty());
+    // The fake checks the directory of a snapshot as the shard does: an empty 0700 directory; another is refused.
+    assert_eq!(client.snapshot("a", Path::new("/srv/x")).await.unwrap_err().code(), Some("invalid_request"));
+    let snap = dir.path().join("snap");
+    std::fs::create_dir(&snap).unwrap();
+    std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(client.snapshot("a", &snap).await.unwrap().files, ["data.sqlite"]);
+    assert_eq!(std::fs::read(snap.join("data.sqlite")).unwrap(), ferrobase_router::test_support::FAKE_SNAPSHOT);
+    // `GET /org/events` is a long poll: the fake answers when the queue of the org has an event.
+    let claim = ferrobase_shard_protocol::OrgEvent::Claim { kind: "hostname".into(), value: "shop.example".into() };
+    fake.push_events("a", vec![claim.clone()]);
+    assert_eq!(client.events("a").await.unwrap().events, [claim]);
     client.close("a", Duration::from_secs(10)).await.unwrap();
     assert_eq!(fake.state().closes[0].drain_ms, Some(10_000));
     assert_eq!(client.close("a", Duration::from_secs(10)).await.unwrap_err().code(), Some("not_open"));

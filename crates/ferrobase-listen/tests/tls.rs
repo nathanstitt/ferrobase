@@ -158,6 +158,14 @@ impl Handler for StartTls {
     }
 }
 
+/// The event of the result of a `start_tls`.
+fn started(result: Result<Conn, ListenError>) -> Seen {
+    match result {
+        Ok(tls) => Seen::Tls { server_name: server_name(&tls), can_start_tls: tls.can_start_tls() },
+        Err(error) => Seen::Refused(error),
+    }
+}
+
 /// A handler that calls `start_tls` at once.
 struct Probe {
     events: mpsc::UnboundedSender<Seen>,
@@ -168,9 +176,26 @@ impl Handler for Probe {
         let events = self.events.clone();
         Box::pin(async move {
             let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
-            if let Err(error) = conn.start_tls(GO).await {
-                let _ = events.send(Seen::Refused(error));
-            }
+            let _ = events.send(started(conn.start_tls(GO).await));
+        })
+    }
+}
+
+/// The size of the reply of `BigReply`: more than the send and receive buffers of a loopback socket hold together, so
+/// its write waits while the client does not read.
+const BIG_REPLY: usize = 64 * 1024 * 1024;
+
+/// A handler that calls `start_tls` at once with a reply of `BIG_REPLY` bytes.
+struct BigReply {
+    events: mpsc::UnboundedSender<Seen>,
+}
+
+impl Handler for BigReply {
+    fn serve(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            let _ = events.send(Seen::Started { server_name: server_name(&conn), can_start_tls: conn.can_start_tls() });
+            let _ = events.send(started(conn.start_tls(&vec![b'x'; BIG_REPLY]).await));
         })
     }
 }
@@ -325,6 +350,78 @@ async fn the_handshake_limit_cuts_a_silent_client() {
     let mut stream = tls_client(&client, tcp).await;
     assert_eq!(echo(&mut stream, b"later\r\n").await, b"later\r\n");
     assert_eq!(next(&mut seen).await, Seen::Started { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(listener.counts().closed_handshake, 0);
+}
+
+#[tokio::test]
+async fn a_starttls_reply_that_the_client_does_not_read_ends_at_the_limit() {
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) =
+        serve(TlsMode::StartTls, Some(tls.clone()), limits(1, Duration::ZERO), Arc::new(BigReply { events: sender }));
+    // A small receive buffer, set before the connect: the reply does not fit, whatever the defaults of the host are.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let _silent = within(socket.connect(address)).await.unwrap().unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::Handshake));
+    assert_eq!(listener.counts().closed_handshake, 1);
+    assert_eq!(*listener.handshakes_started().borrow(), 0, "a handshake started after a reply that was not read");
+
+    // The twin: one hour. The client reads the whole reply, then its handshake passes.
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(1, HOUR), Arc::new(BigReply { events: sender }));
+    let mut tcp = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(read_some(&mut tcp, BIG_REPLY).await.len(), BIG_REPLY);
+    let _stream = tls_client(&client, tcp).await;
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(listener.counts().closed_handshake, 0);
+}
+
+#[tokio::test]
+async fn a_starttls_with_the_longest_limit_passes() {
+    // A package can give `Duration::MAX` as "no limit": the deadline of the reply and the place must not overflow.
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(1, Duration::MAX), Arc::new(Probe { events: sender }));
+    let mut tcp = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(read_some(&mut tcp, GO.len()).await, GO);
+    let _stream = tls_client(&client, tcp).await;
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
+    assert_eq!(listener.counts().closed_handshake, 0);
+}
+
+#[tokio::test]
+async fn a_starttls_wait_for_a_handshake_place_ends_at_the_limit() {
+    let (tls, client) = pki();
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) =
+        serve(TlsMode::StartTls, Some(tls.clone()), limits(1, Duration::ZERO), Arc::new(Probe { events: sender }));
+    let held = listener.hold_handshake_place();
+    assert!(held.is_some(), "the only place was free");
+    let _client = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(next(&mut seen).await, Seen::Refused(ListenError::Handshake));
+    assert_eq!(*listener.waiting_for_place().borrow(), 0, "a wait for a place did not end");
+    assert_eq!(*listener.handshakes_started().borrow(), 0, "a handshake started with no place");
+    assert_eq!(listener.counts().closed_handshake, 1);
+    drop(held);
+
+    // The twin: one hour. The connection waits for the place, gets it when the test lets it go, and its handshake passes.
+    let (sender, mut seen) = events();
+    let (listener, address, _stop) = serve(TlsMode::StartTls, Some(tls), limits(1, HOUR), Arc::new(Probe { events: sender }));
+    let held = listener.hold_handshake_place();
+    assert!(held.is_some(), "the only place was free");
+    let mut waiting = listener.waiting_for_place();
+    let mut tcp = connect(address).await;
+    assert_eq!(next(&mut seen).await, Seen::Started { server_name: None, can_start_tls: true });
+    assert_eq!(read_some(&mut tcp, GO.len()).await, GO);
+    assert_eq!(reaches(&mut waiting, 1).await, 1);
+    drop(held);
+    let _stream = tls_client(&client, tcp).await;
+    assert_eq!(next(&mut seen).await, Seen::Tls { server_name: Some("a.test".to_owned()), can_start_tls: false });
     assert_eq!(listener.counts().closed_handshake, 0);
 }
 
@@ -599,4 +696,80 @@ async fn a_failed_handshake_is_one_debug_line() {
     assert_eq!(failed, 3);
     assert!(lines.iter().any(|line| line.contains(" WARN ") && line.contains("sni!marker")), "{lines:#?}");
     assert!(seen.try_recv().is_err(), "a failed handshake reached the handler");
+}
+
+/// What [`FrontCheck`] tells the test: the TLS facts, `can_start_tls`, and the error of `start_tls`.
+#[derive(Debug)]
+struct FrontFacts {
+    tls: Option<ferrobase_listen::TlsInfo>,
+    can_start_tls: bool,
+    start_tls: Option<ListenError>,
+}
+
+/// A handler that tells the facts of its connection. On a connection with TLS facts it calls `start_tls` too.
+struct FrontCheck {
+    events: mpsc::UnboundedSender<FrontFacts>,
+}
+
+impl Handler for FrontCheck {
+    fn serve(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            let (tls, can_start_tls) = (conn.tls().cloned(), conn.can_start_tls());
+            // A plain connection does not start TLS: its handshake would wait for a client that sends no ClientHello.
+            let start_tls = match tls {
+                Some(_) => conn.start_tls(GO).await.err(),
+                None => None,
+            };
+            let _ = events.send(FrontFacts { tls, can_start_tls, start_tls });
+        })
+    }
+}
+
+/// C30 (plan 9-3, ruling 33) [Security]: a connection whose STARTTLS the front ran is TLS for the handler of a `StartTls`
+/// listener that has a TLS configuration: `tls()` has `terminated_in_front`, `started_in_front` and the name of the
+/// front, `can_start_tls()` is false, and `start_tls` is refused with `AlreadyTls` and writes no byte. The twins: implicit
+/// TLS of a front has `started_in_front: false`, and a plain connection of the same listener can start TLS. Mutations:
+/// `TlsInfo::in_front` that drops `started` fails the first case; `can_start_tls` with no check of the TLS facts fails
+/// it too.
+#[tokio::test]
+async fn c30_front_started_tls_is_tls_for_the_handler() {
+    let (tls, _client) = pki();
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let local: SocketAddr = "0.0.0.0:587".parse().unwrap();
+    let (connections, source) = ferrobase_listen::ChannelAccept::channel(local, 4);
+    let (_stop, watched) = watch::channel(false);
+    let _listener = Listener::serve_from(
+        vec![Box::new(source)],
+        TlsMode::StartTls,
+        Some(tls),
+        limits(8, HOUR),
+        Arc::new(AdmitAll),
+        Arc::new(FrontCheck { events }),
+        watched,
+    );
+    let peer: SocketAddr = "203.0.113.7:50123".parse().unwrap();
+    // The case `(true, None)` cannot come from a shard (its `deliver` makes a `FrontTls` only for a name); it checks the
+    // layer for a front that sends no name.
+    for (started, name) in [(true, Some("mail.example.test")), (false, Some("mail.example.test")), (true, None)] {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let front_tls = Some(ferrobase_listen::FrontTls { server_name: name.map(str::to_owned), started });
+        connections.send(ferrobase_listen::Accepted { stream: Box::new(server), peer, front_tls }).await.unwrap();
+        let facts = within(seen.recv()).await.flatten().expect("the facts of the connection");
+        let info = facts.tls.expect("TLS facts");
+        assert_eq!(info.server_name.as_deref(), name, "{started}");
+        assert!(info.terminated_in_front, "{info:?}");
+        assert_eq!(info.started_in_front, started, "{info:?}");
+        assert!(!facts.can_start_tls, "a front TLS connection offers STARTTLS: {info:?}");
+        assert_eq!(facts.start_tls, Some(ListenError::AlreadyTls));
+        let mut rest = Vec::new();
+        within(client.read_to_end(&mut rest)).await.unwrap().unwrap();
+        assert!(rest.is_empty(), "a refused STARTTLS wrote: {rest:?}");
+    }
+
+    let (_client, server) = tokio::io::duplex(1024);
+    connections.send(ferrobase_listen::Accepted { stream: Box::new(server), peer, front_tls: None }).await.unwrap();
+    let facts = within(seen.recv()).await.flatten().expect("the facts of the plain connection");
+    assert_eq!(facts.tls, None);
+    assert!(facts.can_start_tls, "a plain connection of a StartTls listener with TLS can start TLS");
 }

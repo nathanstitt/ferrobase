@@ -1,0 +1,17 @@
+{
+    "uid": "b01-timed@example.test",
+    "component": "VEVENT",
+    "summary": "Planning, with notes",
+    "description": "A long description of the plan of the quarter, with commas; one back\\slash and then the letter üüüüüüüüüüüüüüüüüüüüüüüüüü at the end",
+    "location": "Room 7",
+    "start": 1784116800000,
+    "end": 1784122200000,
+    "allDay": false,
+    "tz": null,
+    "rrule": null,
+    "recurrenceEnd": null,
+    "status": "CONFIRMED",
+    "due": null,
+    "transp": "OPAQUE",
+    "organizer": "ann@example.test"
+}

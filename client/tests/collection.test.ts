@@ -16,9 +16,9 @@ import {
 } from '../src/index.ts'
 import { holds } from '../src/collection.ts'
 import type { Scalar } from '../src/protocol.ts'
-import { collection, type CompiledCollection, defineSchema, ferrobaseSchema, type InferInsert, json } from '../src/schema.ts'
+import { collection, type CompiledCollection, defineSchema, ferrobaseSchema, type InferInsert, json, text } from '../src/schema.ts'
 import type { Condition } from '../src/wire.ts'
-import { fakeSockets, fakeToken, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { connectAs, mounted, testId, waitFor } from './helpers.ts'
 import { buildWordWhere, random } from './null-trees.ts'
@@ -884,6 +884,7 @@ describe('ferrobaseCollection', () => {
             disabled?: boolean
             superuser?: boolean
             deleted: boolean
+            demo_package?: string | null
             readonly _version: number
         }>()
         const view = createLiveQueryCollection((q) => q.from({ user: users }))
@@ -903,11 +904,110 @@ describe('ferrobaseCollection', () => {
             disabled: false,
             superuser: false,
             deleted: false,
+            demo_package: null,
             _version: 1,
         })
         // The example app has no manager roles: another user's private fields are not sent; `deleted` is public.
         const other = fieldsOf(view.toArray.find((row) => row.id === testId('bob')))
         expect(other).toEqual({ id: testId('bob'), name: 'bob', deleted: false, _version: 1 })
+    })
+})
+
+describe('maxBytes of a text field', () => {
+    const connections: Connection[] = []
+
+    afterEach(() => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+    })
+
+    const limited = defineSchema({
+        things: collection({ fields: { body: text({ maxBytes: 10 }), tiny: text({ maxBytes: 8 }), data: json({ maxBytes: 10 }) } }),
+    })
+
+    function things() {
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
+        connections.push(connection)
+        const socket = fakes.sockets[0]
+        if (!socket) throw new Error('no socket')
+        socket.fireOpen()
+        socket.receive(ready())
+        const rows = createCollection(ferrobaseCollection({ connection, package: 'kinds', collection: limited.things }))
+        return { socket, rows }
+    }
+
+    const writes = (socket: FakeSocket) => socket.frames().filter((frame) => frame.t === 'write')
+
+    it.each([
+        ['11 bytes of ASCII', '01234567890', 11],
+        ['three characters of 4 bytes each', '😀😀😀', 12],
+        ['a lone high surrogate, which counts 3 bytes', '01234567\uD800', 11],
+        ['a lone low surrogate, then a character of 2 bytes', '012345\uDC00é', 11],
+        ['characters of 3 bytes each', '€€€€', 12],
+    ])('refuses %s before a frame is sent', async (_name, body, bytes) => {
+        const { socket, rows } = things()
+        const transaction = rows.insert({ id: testId('t1'), body })
+        // The refusal, or else the frame that must not be sent: the test fails on the first of the two, with no wait.
+        const outcome = await Promise.race([
+            transaction.when('settled').then(
+                () => 'settled',
+                (error: unknown) => error
+            ),
+            socket.sentFrame((frame) => frame.t === 'write').then(() => 'a write frame was sent'),
+        ])
+        expect(outcome).toBeInstanceOf(FerrobaseError)
+        expect(outcome).toMatchObject({ code: 'invalid_row', message: `collection "kinds/things": field "body" is ${bytes} bytes of text; the most is 10` })
+        expect(writes(socket)).toEqual([])
+    })
+
+    it('refuses a json value of more bytes of JSON text before a frame is sent', async () => {
+        const { socket, rows } = things()
+        // `["éééé"]`: 8 characters, 12 bytes.
+        const transaction = rows.insert({ id: testId('t1'), data: ['éééé'] })
+        const outcome = await Promise.race([
+            transaction.when('settled').then(
+                () => 'settled',
+                (error: unknown) => error
+            ),
+            socket.sentFrame((frame) => frame.t === 'write').then(() => 'a write frame was sent'),
+        ])
+        expect(outcome).toMatchObject({ code: 'invalid_row', message: 'collection "kinds/things": field "data" is 12 bytes of JSON text; the most is 10' })
+        expect(writes(socket)).toEqual([])
+    })
+
+    it('refuses an update above the limit before a frame is sent', async () => {
+        const { socket, rows } = things()
+        rows.insert({ id: testId('t1'), body: 'short' })
+        await socket.sentFrame((frame) => frame.t === 'write')
+        const sent = socket.sent.length
+        const transaction = rows.update(testId('t1'), (row) => {
+            row.body = '01234567890'
+        })
+        const outcome = await Promise.race([
+            transaction.when('settled').then(
+                () => 'settled',
+                (error: unknown) => error
+            ),
+            socket.sentFrame((frame) => frame.t === 'write', sent).then(() => 'a write frame was sent'),
+        ])
+        expect(outcome).toBeInstanceOf(FerrobaseError)
+        expect(outcome).toMatchObject({ code: 'invalid_row', message: 'collection "kinds/things": field "body" is 11 bytes of text; the most is 10' })
+        expect(writes(socket)).toHaveLength(1)
+    })
+
+    it.each([
+        ['10 bytes of ASCII', { body: '0123456789' }],
+        ['two characters of 4 bytes each at a limit of 8', { tiny: '😀😀' }],
+        // The count of the client only: the server refuses a frame that holds a lone surrogate (`invalid_message`).
+        ['a text that the client check counts at the limit, with a lone surrogate', { body: '0123456\uD800' }],
+        ['a surrogate pair after 6 bytes', { body: '012345😀' }],
+    ])('sends %s', async (_name, values) => {
+        const { socket, rows } = things()
+        rows.insert({ id: testId('t1'), ...values })
+        await socket.sentFrame((frame) => frame.t === 'write')
+        expect(writes(socket)).toHaveLength(1)
     })
 })
 

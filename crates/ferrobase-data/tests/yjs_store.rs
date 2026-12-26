@@ -19,7 +19,7 @@ use ferrobase_data::{
 };
 
 use crate::events;
-use crate::scripted::{Script, Scripted, record_of};
+use crate::scripted::{Script, Scripted, full_transaction, record_of};
 use crate::search_fixture::search_db;
 
 /// A statement that never ends: only an interrupt or the progress handler stops it.
@@ -406,7 +406,7 @@ fn a_used_version_id_in_a_transaction_is_conflict_for_its_batch() {
     let document = fx.doc("d1", "alice", "b1");
     let with_version = |id: &str| AppendBatch { version: before_apply(id), ..server(&document, b"b") };
     assert_eq!(fx.append(vec![with_version("v1")]), vec![ok(&document, 1)]);
-    let tx = fx.db.transaction(origin("yjs-version"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
+    let tx = full_transaction(&fx.db, origin("yjs-version"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
     let taken = tx.request(TxRequest::YjsAppend(with_version("v1")));
     assert!(matches!(&taken, TxReply::Failed(error) if error.code == "conflict"), "{taken:?}");
     // The twin: a new id in the same transaction.
@@ -426,8 +426,8 @@ fn append_in_a_db_transaction_commits_with_the_row() {
     let fx = fx();
     let document = fx.doc("d1", "alice", "b1");
     let seq = fx.db.seq().unwrap();
-    let tx = fx.db.transaction(origin("yjs-commit"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
-    let wrote = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("d2", "alice", Some("b2"))] });
+    let tx = full_transaction(&fx.db, origin("yjs-commit"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
+    let wrote = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("d2", "alice", Some("b2"))], records: true });
     assert!(matches!(wrote, TxReply::Written(_)), "{wrote:?}");
     let appended = tx.request(TxRequest::YjsAppend(server(&document, b"a")));
     assert_eq!(appended, TxReply::YjsAppended(ok(&document, 1)));
@@ -440,8 +440,8 @@ fn append_in_a_db_transaction_commits_with_the_row() {
     assert_eq!(fx.db.yjs_document_of(&target("d2")).unwrap(), Some(doc_id("b2")));
     assert_eq!(*fx.notices.lock().unwrap(), vec![vec![ok(&document, 1)]]);
     // A rollback leaves neither, and no notice.
-    let tx = fx.db.transaction(origin("yjs-rollback"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
-    tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("d3", "alice", Some("b3"))] });
+    let tx = full_transaction(&fx.db, origin("yjs-rollback"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
+    tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("d3", "alice", Some("b3"))], records: true });
     assert_eq!(tx.request(TxRequest::YjsAppend(server(&document, b"b"))), TxReply::YjsAppended(ok(&document, 2)));
     assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
     assert_eq!(fx.db.yjs_load(&document).unwrap().seq, 1);
@@ -449,7 +449,7 @@ fn append_in_a_db_transaction_commits_with_the_row() {
     assert_eq!(fx.db.yjs_document_of(&target("d3")).unwrap(), None);
     assert_eq!(fx.notices.lock().unwrap().len(), 1);
     // A transaction with only an append commits it.
-    let tx = fx.db.transaction(origin("yjs-only"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
+    let tx = full_transaction(&fx.db, origin("yjs-only"), Scripted::boxed(Default::default(), Vec::new()).0).unwrap();
     tx.request(TxRequest::YjsAppend(server(&document, b"c")));
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(fx.db.yjs_load(&document).unwrap().seq, 2);
@@ -771,8 +771,9 @@ fn a_hook_of_a_plain_write_cannot_append() {
     // The twin.
     replies.lock().unwrap().clear();
     let (session, _) = Scripted::boxed(before_create(), vec![appending_hook(&document, &replies)]);
-    let tx = fx.db.transaction(origin("explicit"), session).unwrap();
-    let wrote = tx.request(TxRequest::Write { authority: Authority::User(user("alice")), ops: vec![insert("d3", "alice", None)] });
+    let tx = full_transaction(&fx.db, origin("explicit"), session).unwrap();
+    let wrote =
+        tx.request(TxRequest::Write { authority: Authority::User(user("alice")), ops: vec![insert("d3", "alice", None)], records: true });
     assert!(matches!(wrote, TxReply::Written(_)), "{wrote:?}");
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(*replies.lock().unwrap(), vec![TxReply::YjsAppended(ok(&document, 1))]);
@@ -795,8 +796,9 @@ fn a_guard_cannot_append_and_its_before_hook_twin_can() {
     let mut table = before_create();
     table.guard.insert((docs(), Operation::Create), vec![1]);
     let (session, seen) = Scripted::boxed(table, vec![appending_hook(&document, &replies), guard]);
-    let tx = fx.db.transaction(origin("guarded"), session).unwrap();
-    let wrote = tx.request(TxRequest::Write { authority: Authority::User(user("alice")), ops: vec![insert("d2", "alice", None)] });
+    let tx = full_transaction(&fx.db, origin("guarded"), session).unwrap();
+    let wrote =
+        tx.request(TxRequest::Write { authority: Authority::User(user("alice")), ops: vec![insert("d2", "alice", None)], records: true });
     assert!(matches!(wrote, TxReply::Written(_)), "{wrote:?}");
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(seen.count(), 2);

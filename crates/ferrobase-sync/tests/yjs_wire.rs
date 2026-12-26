@@ -390,19 +390,19 @@ async fn hello_needs_exactly_one_of_token_and_share() {
     let server = start(SCHEMA).await;
     let token = TestAuthenticator::token(&test_id("alice"));
     for hello in [
-        json!({"t": "hello", "protocol": 8, "token": token, "share": "s1"}),
-        json!({"t": "hello", "protocol": 8}),
-        json!({"t": "hello", "protocol": 8, "share": null}),
+        json!({"t": "hello", "protocol": 9, "token": token, "share": "s1"}),
+        json!({"t": "hello", "protocol": 9}),
+        json!({"t": "hello", "protocol": 9, "share": null}),
     ] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(hello.clone()).await;
         let answer = client.next().await;
         assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_message")), "{hello}: {answer}");
-        client.send(json!({"t": "hello", "protocol": 8, "token": token})).await;
+        client.send(json!({"t": "hello", "protocol": 9, "token": token})).await;
         assert_eq!(client.next().await["t"], "ready", "the twin on the same socket after {hello}");
     }
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 8, "share": "s1"})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "share": "s1"})).await;
     let answer = client.next().await;
     assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_token")), "{answer}");
     assert_eq!(client.close_code().await, Some(4002));

@@ -26,7 +26,7 @@ use crate::{
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
     packages::PackageAccess,
-    scalar::{Row, User, Value},
+    scalar::{Row, User},
     session::{Origin, ServerCode, Written},
 };
 
@@ -291,38 +291,49 @@ impl PackageDb {
         ops: Vec<Op>,
         (code, claim): (&dyn ServerCode, Arc<WriteClaim>),
     ) -> Result<Written, WriteError> {
+        // Each attempt takes the server code, the session and the guards again: after a `write_conflict` the guards run
+        // on the new state (plan dav-4, Task 3d).
+        crate::with_guard_retries(
+            |error| matches!(error, WriteError::WriteConflict { .. }),
+            |_| self.write_for_user_once(user, (origin.clone(), mark.clone()), ops.clone(), (code, claim.clone())),
+        )
+    }
+
+    /// One attempt of [`PackageDb::write_for_user`].
+    fn write_for_user_once(
+        &self,
+        user: &User,
+        (origin, mark): (Origin, Option<CommitMark>),
+        ops: Vec<Op>,
+        (code, claim): (&dyn ServerCode, Arc<WriteClaim>),
+    ) -> Result<Written, WriteError> {
         if claim.is_gone() {
             return Err(WriteError::ServerError("the call ended before its write ran".into()));
         }
         // The session and the guards are of one generation of the server code, which the writer checks (`pinned`).
         let pinned = code.pinned();
-        let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+        let (code, generation): (&dyn ServerCode, Option<u64>) = match &pinned {
             Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
             None => (code, None),
         };
+        let mut decided = crate::Decided::generation(generation);
         let mut session = code.session(&ops).map_err(|_| WriteError::Busy)?;
-        if let Some(held) = session.as_mut() {
-            let ids: Vec<(CollectionName, RowId)> = ops
-                .iter()
-                .map(|op| match op {
-                    Op::Insert { collection, row } => {
-                        let id = match row.get("id") {
-                            Some(Value::Text(id)) => id.clone(),
-                            _ => String::new(),
-                        };
-                        (collection.clone(), RowId::from(id))
-                    }
-                    Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
-                })
-                .collect();
-            let stored = self.database.stored_rows(user, &ids).map_err(|error| match error {
+        // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c).
+        let guards = self.database.write_guards();
+        if session.is_some() || guards.covers(&ops) {
+            // A value above its `maxBytes` is refused here, before a guard gets a copy of it.
+            self.database.check_max_bytes(&ops)?;
+            // An insert has no `old` record; a row that the user cannot read is `None` too.
+            let read = self.database.guard_read(user, &ops, session.as_deref()).map_err(|error| match error {
                 QueryError::Stopped => WriteError::Busy,
                 other => WriteError::Storage(other.to_string()),
             })?;
-            // An insert has no `old` record; a row that the user cannot read is `None` too.
-            let old: Vec<Option<Row>> =
-                ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &origin.request_id, &ops, &old)?;
+            if let Some(held) = session.as_mut() {
+                code.guard(held.as_mut(), user, &origin, &ops, &read.olds)?;
+            }
+            read.check_guards(user, &origin, &ops)?;
+            decided.read = read.read;
+            self.database.guards_passed();
         }
         self.database.write_unless_gone_marked(&Authority::User(user.clone()), origin, ops, session, (claim, mark, decided))
     }
@@ -380,5 +391,25 @@ impl PackageScope {
             Err(Scoped::Refused(message)) => Err(WriteError::PackageScope(refusal_text(message))),
             Err(Scoped::Failed(error)) => Err(error),
         }
+    }
+
+    /// Runs `work` on `conn` (the open transaction of the writer) with the layer of this scope pushed, with the tables
+    /// that the package can address (the read of an offboard step, `crate::offboard::OffboardTx::read`). A refusal gives
+    /// `WriteError::PackageScope`, also when `work` ignored the error of the refused statement.
+    pub(crate) fn run_on<T>(
+        self: &Arc<Self>,
+        conn: &Connection,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, WriteError> {
+        match self.run(conn, Reach::Addressable, || work(conn)) {
+            Ok(value) => Ok(value),
+            Err(Scoped::Refused(message)) => Err(WriteError::PackageScope(refusal_text(message))),
+            Err(Scoped::Failed(error)) => Err(crate::database::write_storage(error)),
+        }
+    }
+
+    /// True when the package of this scope may write `collection`: the reach rule of the layer, for one record write.
+    pub(crate) fn can_write(&self, collection: &CollectionName) -> bool {
+        self.access.can_address(&self.package, self.access.owner_of(&collection.table()))
     }
 }

@@ -1,5 +1,7 @@
-import { hooks, jobs, kv, log, reject } from 'ferrobase:server'
+import { hooks, jobs, kv, log, pages, reject, routes } from 'ferrobase:server'
 import { and, eq } from '@ferrobase/client/filter'
+// The package imports its own file by its own npm name, as `drive` imports it (spec 14.4.2).
+import { normalizeEmoji } from '@ferrobase-example/notes/lib/emoji/normalize'
 import { fields } from './ferrobase-fields'
 import './routes'
 import './hello-listener'
@@ -55,6 +57,21 @@ jobs.define<{ author: string | null }>('note-digest', async ({ payload, db }) =>
     }
     await kv.set('digest:last', Date.now())
 })
+
+// The origins that may frame the form page of a token: the list that `POST /embeds` (`routes.ts`) stored, else none.
+pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')
+
+// A public route that reads no data: `{"value": "❤"}` gives `{"emoji": "❤️"}`, the canonical form, and text that is not
+// an emoji of the table gives `{"emoji": null}`.
+routes.post(
+    '/emoji',
+    async (request) => {
+        const body: unknown = await request.json().catch(() => null)
+        const value = typeof body === 'object' && body !== null && 'value' in body ? body.value : null
+        return Response.json({ emoji: typeof value === 'string' ? normalizeEmoji(value) : null })
+    },
+    { public: true }
+)
 
 hooks.before('notes/authors', 'create', async ({ record }) => {
     await jobs.enqueue('note-digest', { author: record.id }, { key: `digest:${record.id}`, delay: 1000 })

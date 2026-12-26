@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ferrobase_js::{
-    Bundle, LoadError, RawRegistration, Registrations, RouteEntry, RouteLookup, RouteMethod, RoutePattern, RouteTable, RuntimeSettings,
-    RuntimeThread,
+    Bundle, LoadError, RawRegistration, RegistrationKind, Registrations, RouteEntry, RouteLookup, RouteMethod, RoutePattern, RouteTable,
+    RuntimeSettings, RuntimeThread,
 };
 use support::pool_schema;
 
@@ -266,7 +266,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "test-build")
+    support::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "test-build")
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
@@ -383,4 +383,60 @@ fn a_route_option_is_read_as_an_own_data_property() {
             Ok(_) => panic!("{code}: the load must fail"),
         }
     }
+}
+
+#[test]
+fn a_page_pattern_is_registered_in_the_table_of_frames() {
+    let table = checked(
+        "import { pages } from 'ferrobase:server'\npages.frameAncestors('/p/forms/:token', () => 'any')\npages.frameAncestors('/embed/:id', () => 'none')\n",
+    );
+    match table.frames.find("GET", "/p/forms/abc") {
+        RouteLookup::Found(found) => assert_eq!((found.entry.index, found.params), (0, params(&[("token", "abc")]))),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(table.frames.find("GET", "/p/forms/abc/x"), RouteLookup::NotFound, "a sub-path never matches");
+    assert_eq!(table.all[0].kind, RegistrationKind::FrameAncestors);
+}
+
+#[test]
+fn two_page_patterns_of_one_shape_refuse_the_bundle() {
+    let (message, position) = refused(
+        "import { pages } from 'ferrobase:server'\npages.frameAncestors('/p/forms/:token', () => 'any')\npages.frameAncestors('/p/forms/:id', () => 'any')\n",
+    );
+    assert_eq!(message, "frame_conflict: /p/forms/:token (package notes) and /p/forms/:id (package notes)");
+    // Line 1 is PRELUDE, line 2 the import of `pages`, line 4 the second registration.
+    assert!(position.starts_with("server/notes.js:4:"), "{position}");
+}
+
+#[test]
+fn a_bad_page_pattern_is_refused() {
+    for (code, needle) in [
+        ("pages.frameAncestors('/api/x', () => 'any')", "reserved"),
+        ("pages.frameAncestors('/WS', () => 'any')", "reserved"),
+        ("pages.frameAncestors('/ota/x', () => 'any')", "reserved"),
+        ("pages.frameAncestors('/assets/:f', () => 'any')", "reserved"),
+        ("pages.frameAncestors('/_test', () => 'any')", "reserved"),
+        ("pages.frameAncestors('/p/*rest', () => 'any')", "*name"),
+        ("pages.frameAncestors('/p/', () => 'any')", "trailing"),
+        ("pages.frameAncestors('/', () => 'any')", "the path `/` is the app index, which cannot be framed"),
+        ("pages.frameAncestors(42, () => 'any')", "not a text"),
+        ("pages.frameAncestors('/p', 'any')", "not a function"),
+    ] {
+        let (message, _) = refused(&format!("import {{ pages }} from 'ferrobase:server'\n{code}\n"));
+        assert!(message.starts_with("pages.frameAncestors") && message.contains(needle), "{code}: {message}");
+    }
+    // A route of the same shape in `routes` is no conflict: the two tables are apart.
+    checked(
+        "import { pages } from 'ferrobase:server'\npages.frameAncestors('/p/:x', () => 'any')\nroutes.get('/p/:x', () => new Response())\n",
+    );
+}
+
+#[test]
+fn a_page_pattern_after_the_load_throws_unavailable_here() {
+    // As `a_registration_after_the_load_throws_unavailable_here`.
+    let (runtime, _) = load("import { pages } from 'ferrobase:server'\nglobalThis.late = pages\n");
+    let code = runtime
+        .eval_for_tests("try { late.frameAncestors('/late', () => 'any'); 'no error' } catch (error) { `${error.name} ${error.code}` }")
+        .unwrap();
+    assert_eq!(code, "FerrobaseError unavailable_here");
 }

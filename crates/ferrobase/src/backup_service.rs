@@ -353,27 +353,44 @@ impl BackupService {
         if read_owner(target).await?.is_some_and(|owner| own.as_deref() != Some(owner.as_str())) {
             return Err(BackupError::OtherOwner);
         }
-        let mut sets = Vec::new();
-        for (id, sealed) in target.sets().await? {
-            if !sealed {
-                continue;
+        sets_json(target, self.key.as_deref()).await
+    }
+}
+
+/// `{sets: [{id, kind, at, bytes, blobs}]}` of the sealed sets of `target`, in id order.
+async fn sets_json(target: &dyn Target, key: Option<&BackupKey>) -> Result<Value, BackupError> {
+    let mut sets = Vec::new();
+    for (id, sealed) in target.sets().await? {
+        if !sealed {
+            continue;
+        }
+        match read_sealed_manifest(target, &id, key).await {
+            Ok(manifest) => {
+                let bytes: u64 = manifest.parts.iter().map(|part| part.bytes).sum();
+                let blobs = manifest.parts.iter().find(|part| part.name == "blobs.txt").and_then(|part| part.count).unwrap_or(0);
+                sets.push(json!({"id": id.as_str(), "kind": manifest.kind.as_str(), "at": manifest.at, "bytes": bytes, "blobs": blobs}));
             }
-            match read_sealed_manifest(target, &id, self.key.as_deref()).await {
-                Ok(manifest) => {
-                    let bytes: u64 = manifest.parts.iter().map(|part| part.bytes).sum();
-                    let blobs = manifest.parts.iter().find(|part| part.name == "blobs.txt").and_then(|part| part.count).unwrap_or(0);
-                    sets.push(
-                        json!({"id": id.as_str(), "kind": manifest.kind.as_str(), "at": manifest.at, "bytes": bytes, "blobs": blobs}),
-                    );
-                }
-                // A set that does not check is left out of the list, and the line says why (a code, never a name).
-                Err(error) => {
-                    tracing::warn!(event = "backup_list_skipped", code = error.code(), "backup_list_skipped: a set does not check");
-                }
+            // A set that does not check is left out of the list, and the line says why (a code, never a name).
+            Err(error) => {
+                tracing::warn!(event = "backup_list_skipped", code = error.code(), "backup_list_skipped: a set does not check");
             }
         }
-        Ok(json!({"sets": sets}))
     }
+    Ok(json!({"sets": sets}))
+}
+
+/// The sets of `<data>/backups/pre-migration`, as [`BackupService::list`] gives them. It reads only: it takes no lock and
+/// makes no directory, so it works beside a start that writes a set.
+///
+/// # Errors
+/// `backup_failed` when the directory cannot be read.
+pub(crate) async fn list_pre_migration(data: &Path) -> Result<Value, AuthError> {
+    let root = data.join("backups").join("pre-migration");
+    let opened = ferrobase_log::spawn_blocking(move || LocalTarget::open_read_only(&root))
+        .await
+        .map_err(|_| failed(&BackupError::Internal))?
+        .map_err(|error| failed(&error))?;
+    sets_json(&opened, None).await.map_err(|error| failed(&error))
 }
 
 /// The text of a missing S3 secret, or `None` when the secret is there.

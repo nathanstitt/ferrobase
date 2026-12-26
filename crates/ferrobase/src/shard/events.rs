@@ -77,7 +77,8 @@ impl Supervisor for OrgEvents {
 
 impl Shard {
     /// The long poll of the events of the org `org` (ruling 22): the events that wait, at once; else the events that
-    /// come in [`EVENTS_WAIT`] on the timer of the shard, from the first one that comes; else none. Each event goes to one
+    /// come in [`EVENTS_WAIT`] on the timer of the shard, from the first one that comes, or until the stop of the shard
+    /// ends; else none. Each event goes to one
     /// poll only, in the order that the org sent it. `dropped` is true when the cap of the queue dropped an event since
     /// the last poll. Delivery is at most once: the events leave the queue before the answer is written.
     ///
@@ -96,6 +97,7 @@ impl Shard {
                 // The sender lives as long as `events`.
                 _ = added.changed() => {}
                 () = self.inner.timer.sleep(EVENTS_WAIT) => {}
+                () = self.stopped() => {}
             }
             taken = events.take();
         }

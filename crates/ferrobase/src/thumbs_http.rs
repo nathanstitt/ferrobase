@@ -18,7 +18,7 @@ use axum::http::Method;
 use axum::http::request::Parts;
 use axum::response::Response;
 use ferrobase_data::files::{FilePlace, FileRecord, Files, SourceCopy, SourceError};
-use ferrobase_data::{FieldType, is_ulid};
+use ferrobase_data::{Clock, FieldType, is_ulid};
 use ferrobase_thumbs::{SOURCE_MAX_BYTES, SourceFormat, ThumbError, ThumbSize, make_thumb};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -358,22 +358,18 @@ async fn serve(service: &Arc<FileService>, parts: &Parts, peer: IpAddr, id: &str
         return refused(&refusal);
     }
     // A size that is no size gives the answer of a file that is not there: nothing is read for it.
-    let Some(size) = ThumbSize::parse(size_text).filter(|_| is_ulid(id)) else { return not_found() };
+    if ThumbSize::parse(size_text).is_none() || !is_ulid(id) {
+        return not_found();
+    }
     let Some(files) = (service.files)() else { return busy() };
     // A thumbnail shows the file, so it has the access of its file: a bearer needs the scope `read` (fix H).
     let (record, access) = match access_of(service, parts, peer, (&files, id), (Admit::Any(ScopeNeed::Read), None)).await {
         Ok(found) => found,
         Err(response) => return *response,
     };
-    // An unattached file and the mark of a replace have no field, so they have no sizes.
-    let Some(place) = record.place.as_ref().filter(|place| !place.is_mark()) else { return not_found() };
-    if !field_has_size(&files, place, size_text) {
-        return not_found();
-    }
-    let Some(format) = SourceFormat::of_type(&record.file_type) else { return unsupported("no thumbnail for this type") };
-    let (hash, bytes) = match thumb_of(service, &files, &record, (size_text, size), format).await {
+    let (hash, bytes) = match thumb_blob(service.thumb_work(), &service.clock, &files, &record, size_text).await {
         Ok(thumb) => thumb,
-        Err(response) => return *response,
+        Err(failure) => return answer_of(service, &record.id, failure),
     };
     let served = Served {
         file: &record.id,
@@ -396,27 +392,65 @@ fn field_has_size(files: &Files, place: &FilePlace, size: &str) -> bool {
     matches!(&field.field_type, FieldType::File(options) if options.thumbs.iter().any(|entry| entry == size))
 }
 
-/// The hash and the length of the thumbnail blob, made now if no request made it before.
-async fn thumb_of(
-    service: &Arc<FileService>,
+/// Why there is no thumbnail. The route and server code each give it their own answer.
+#[derive(Debug)]
+pub(crate) enum ThumbFailure {
+    /// No such thumbnail: the file has no such size, or it went.
+    NotFound,
+    /// A limit of the thumbnail work, or the store has all its streams in use.
+    Busy,
+    /// The thumbnail cannot be stored now.
+    ReadOnly,
+    /// The bytes or the type give no thumbnail, with the message of the answer.
+    Unsupported(&'static str),
+    /// A fault of the store or of the disk, with the cause for the one log line. No byte and no name of a file.
+    Fault(String),
+}
+
+/// The message of a source that cannot be decoded.
+const UNDECODABLE: &str = "the image cannot be made into a thumbnail";
+
+/// The answer of the route for `failure` of the file `file`.
+fn answer_of(service: &FileService, file: &str, failure: ThumbFailure) -> Response {
+    match failure {
+        ThumbFailure::NotFound => not_found(),
+        ThumbFailure::Busy => busy(),
+        ThumbFailure::ReadOnly => crate::routes_http::read_only(),
+        ThumbFailure::Unsupported(message) => unsupported(message),
+        ThumbFailure::Fault(cause) => thumb_fault(service, file, &cause),
+    }
+}
+
+/// The hash and the length of the thumbnail `size_text` of `record`, made now if no request made it before. It checks no
+/// access: the caller does that first.
+pub(crate) async fn thumb_blob(
+    work: &Arc<ThumbWork>,
+    clock: &Arc<dyn Clock>,
     files: &Arc<Files>,
     record: &FileRecord,
-    (size_text, size): (&str, ThumbSize),
-    format: SourceFormat,
-) -> Result<(String, u64), Box<Response>> {
-    if let Some(found) = recorded(service, files, record, size_text).await? {
+    size_text: &str,
+) -> Result<(String, u64), ThumbFailure> {
+    let Some(size) = ThumbSize::parse(size_text) else { return Err(ThumbFailure::NotFound) };
+    // An unattached file and the mark of a replace have no field, so they have no sizes.
+    let Some(place) = record.place.as_ref().filter(|place| !place.is_mark()) else { return Err(ThumbFailure::NotFound) };
+    if !field_has_size(files, place, size_text) {
+        return Err(ThumbFailure::NotFound);
+    }
+    let Some(format) = SourceFormat::of_type(&record.file_type) else {
+        return Err(ThumbFailure::Unsupported("no thumbnail for this type"));
+    };
+    if let Some(found) = recorded(files, record, size_text).await? {
         return Ok(found);
     }
-    let work = service.thumb_work();
     // The place lives to the end of the request: the copy of the source, the decode and the store of the WebP all count
     // in `THUMB_WAITING`, so the temp copies and the encoded thumbnails in memory are bounded too.
-    let Some(_place) = work.waiting() else { return Err(Box::new(busy())) };
+    let Some(_place) = work.waiting() else { return Err(ThumbFailure::Busy) };
     // One deadline from here covers the wait for the thumbnail of another request, the copy of the source and the wait
     // for a permit.
-    let turn = before(service.clock.as_ref(), THUMB_WAIT, wait_for_turn(service, work, files, record, size_text)).await;
+    let turn = before(clock.as_ref(), THUMB_WAIT, wait_for_turn(work, files, record, size_text)).await;
     let (_lease, copy, permit) = match turn {
-        None => return Err(Box::new(busy())),
-        Some(Err(response)) => return Err(response),
+        None => return Err(ThumbFailure::Busy),
+        Some(Err(failure)) => return Err(failure),
         Some(Ok(Turn::Made(thumb))) => return Ok(thumb),
         Some(Ok(Turn::Decode { lease, copy, permit })) => (lease, copy, permit),
     };
@@ -426,19 +460,17 @@ async fn thumb_of(
     match made {
         // A decoder that panics does so on these bytes each time: a property of the bytes, so it is recorded.
         Err(error) if error.is_panic() => Err(failed(files, record, size_text, ThumbError::Undecodable).await),
-        Err(_) => Err(Box::new(thumb_fault(service, &record.id, "the task that makes the thumbnail was cancelled"))),
+        Err(_) => Err(ThumbFailure::Fault("the task that makes the thumbnail was cancelled".to_string())),
         Ok(Ok(thumb)) => match files.put_thumb(&record.hash, size_text, thumb.webp).await {
             Ok(Some(stored)) => Ok(stored),
             // No file row names the blob any more: the file went while the thumbnail was made.
-            Ok(None) => Err(Box::new(not_found())),
+            Ok(None) => Err(ThumbFailure::NotFound),
             // Read-only mode (plan 9-1, ruling 14): the thumbnail is not stored, and the client asks again later.
-            Err(ferrobase_data::files::PutError::ReadOnly) => Err(Box::new(crate::routes_http::read_only())),
-            Err(error) => Err(Box::new(thumb_fault(service, &record.id, &format!("the thumbnail could not be stored: {error:?}")))),
+            Err(ferrobase_data::files::PutError::ReadOnly) => Err(ThumbFailure::ReadOnly),
+            Err(error) => Err(ThumbFailure::Fault(format!("the thumbnail could not be stored: {error:?}"))),
         },
         Ok(Err(error)) if error.is_permanent() => Err(failed(files, record, size_text, error).await),
-        Ok(Err(error)) => {
-            Err(Box::new(thumb_fault(service, &record.id, &format!("the source of the thumbnail could not be read: {error}"))))
-        }
+        Ok(Err(error)) => Err(ThumbFailure::Fault(format!("the source of the thumbnail could not be read: {error}"))),
     }
 }
 
@@ -460,30 +492,24 @@ struct HeldCopy {
 /// The wait of a request: for the key of the thumbnail, then (when no request made it meanwhile) a copy permit and the
 /// copy of the source, then a decode permit. The copy comes before the decode permit, so a slow store holds no decode
 /// permit: that permit covers only the decode and the encode.
-async fn wait_for_turn(
-    service: &FileService,
-    work: &Arc<ThumbWork>,
-    files: &Arc<Files>,
-    record: &FileRecord,
-    size: &str,
-) -> Result<Turn, Box<Response>> {
+async fn wait_for_turn(work: &Arc<ThumbWork>, files: &Arc<Files>, record: &FileRecord, size: &str) -> Result<Turn, ThumbFailure> {
     let lease = work.lock_key(&record.hash, size).await;
     // The request that held the key has made the thumbnail or recorded its failure: read its result.
-    if let Some(found) = recorded(service, files, record, size).await? {
+    if let Some(found) = recorded(files, record, size).await? {
         return Ok(Turn::Made(found));
     }
-    let Some(copy_permit) = work.copy_permit().await else { return Err(Box::new(busy())) };
+    let Some(copy_permit) = work.copy_permit().await else { return Err(ThumbFailure::Busy) };
     let copy = match files.source_copy(record, SOURCE_MAX_BYTES).await {
         Ok(copy) => copy,
         // The row says the file is too large: a property of the file, so it is recorded.
         Err(SourceError::TooLarge) => return Err(failed(files, record, size, ThumbError::SourceTooLarge).await),
         // A blob that is gone and a fault of the store are not a property of the bytes: no record, and the next request tries again.
-        Err(SourceError::Missing) => return Err(source_fault(service, files, record, io::ErrorKind::NotFound).await),
-        Err(SourceError::Store(kind)) => return Err(source_fault(service, files, record, kind).await),
+        Err(SourceError::Missing) => return Err(source_fault(files, record, io::ErrorKind::NotFound).await),
+        Err(SourceError::Store(kind)) => return Err(source_fault(files, record, kind).await),
     };
     match work.permit().await {
         Some(permit) => Ok(Turn::Decode { lease, copy: HeldCopy { copy, permit: copy_permit }, permit }),
-        None => Err(Box::new(busy())),
+        None => Err(ThumbFailure::Busy),
     }
 }
 
@@ -516,45 +542,38 @@ async fn decode(
 
 /// The thumbnail of a request that came before: `Some` for a recorded thumbnail, the 415 for a recorded failure, `None`
 /// for no record.
-async fn recorded(
-    service: &FileService,
-    files: &Arc<Files>,
-    record: &FileRecord,
-    size: &str,
-) -> Result<Option<(String, u64)>, Box<Response>> {
+async fn recorded(files: &Arc<Files>, record: &FileRecord, size: &str) -> Result<Option<(String, u64)>, ThumbFailure> {
     match files.thumb(&record.hash, size).await {
         Ok(None) => Ok(None),
         Ok(Some(Some(thumb))) => Ok(Some(thumb)),
-        Ok(Some(None)) => Err(Box::new(unsupported("the image cannot be made into a thumbnail"))),
-        Err(error) => {
-            Err(Box::new(thumb_fault(service, &record.id, &format!("the row of the thumbnail could not be read: {}", error.code))))
-        }
+        Ok(Some(None)) => Err(ThumbFailure::Unsupported(UNDECODABLE)),
+        Err(error) => Err(ThumbFailure::Fault(format!("the row of the thumbnail could not be read: {}", error.code))),
     }
 }
 
 /// The record of a decode that failed by a property of the bytes, and the 415. The log line has the fixed text of the
 /// error, the first 12 characters of the hash and the size; no byte of the image.
-async fn failed(files: &Arc<Files>, record: &FileRecord, size: &str, error: ThumbError) -> Box<Response> {
+async fn failed(files: &Arc<Files>, record: &FileRecord, size: &str, error: ThumbError) -> ThumbFailure {
     tracing::warn!(error = %error, hash = record.hash.get(..12).unwrap_or_default(), size, "thumb_failed");
     if let Err(fault) = files.thumb_failed(&record.hash, size).await {
         // The answer is the same; the next request decodes again, and the limits hold for that too.
         tracing::warn!(code = fault.code, "the failed decode of a thumbnail could not be recorded");
     }
-    Box::new(unsupported("the image cannot be made into a thumbnail"))
+    ThumbFailure::Unsupported(UNDECODABLE)
 }
 
 /// The answer for a source that cannot be copied: the path of a blob that cannot be opened.
 /// A store with all its streams in use asks the client to come again; a blob that is gone with its row (a delete that
 /// raced the request) is a 404; each other fault is a 500.
-async fn source_fault(service: &FileService, files: &Arc<Files>, record: &FileRecord, kind: io::ErrorKind) -> Box<Response> {
+async fn source_fault(files: &Arc<Files>, record: &FileRecord, kind: io::ErrorKind) -> ThumbFailure {
     if kind == io::ErrorKind::WouldBlock {
-        return Box::new(busy());
+        return ThumbFailure::Busy;
     }
     if kind == io::ErrorKind::NotFound {
         let (files, id) = (files.clone(), record.id.clone());
         if matches!(ferrobase_log::spawn_blocking(move || files.get(&id)).await, Ok(Ok(None))) {
-            return Box::new(not_found());
+            return ThumbFailure::NotFound;
         }
     }
-    Box::new(thumb_fault(service, &record.id, &format!("the blob {} of the file row cannot be read: {kind:?}", record.hash)))
+    ThumbFailure::Fault(format!("the blob {} of the file row cannot be read: {kind:?}", record.hash))
 }

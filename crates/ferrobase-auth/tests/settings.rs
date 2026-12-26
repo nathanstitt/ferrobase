@@ -145,14 +145,19 @@ fn settings_env_names() {
         ("http.csp", "FERROBASE_HTTP_CSP"),
         ("auth.app.scheme", "FERROBASE_AUTH_APP_SCHEME"),
         ("auth.app.link", "FERROBASE_AUTH_APP_LINK"),
+        ("auth.throttle.packageSessions", "FERROBASE_AUTH_THROTTLE_PACKAGE_SESSIONS"),
+        ("auth.throttle.packageCodesPerEmail", "FERROBASE_AUTH_THROTTLE_PACKAGE_CODES_PER_EMAIL"),
+        ("auth.packageSessions.maxPerUser", "FERROBASE_AUTH_PACKAGE_SESSIONS_MAX_PER_USER"),
+        ("operator.permissions", "FERROBASE_OPERATOR_PERMISSIONS"),
+        ("api.tokenStepUp", "FERROBASE_API_TOKEN_STEP_UP"),
     ];
     let keys: Vec<&str> = AuthSettings::KEYS.iter().map(|key| key.key).collect();
     assert_eq!(keys, expected.iter().map(|(key, _)| *key).collect::<Vec<_>>());
     for (key, name) in expected {
         assert_eq!(AuthSettings::env_name(key), name);
     }
-    // An unknown name of the two sections stops the load and is named, from each env source.
-    for name in ["FERROBASE_AUTH_X", "FERROBASE_HTTP_X"] {
+    // An unknown name of a section stops the load and is named, from each env source.
+    for name in ["FERROBASE_AUTH_X", "FERROBASE_HTTP_X", "FERROBASE_OPERATOR_X", "FERROBASE_API_X"] {
         for source in [layers(&[], &[(name, "1")], &[], Value::Null), layers(&[], &[], &[(name, "1")], Value::Null)] {
             let message = refused(&source);
             assert!(message.contains(name), "{message}");
@@ -212,6 +217,12 @@ fn settings_defaults() {
         (45, "http.csp", "{}"),
         (49, "auth.app.scheme", ""),
         (50, "auth.app.link", ""),
+        (51, "auth.throttle.packageSessions", "30"),
+        (52, "auth.throttle.packageCodesPerEmail", "5"),
+        (53, "auth.packageSessions.maxPerUser", "1000"),
+        // Not rows of spec 24.3: the keys of the operator functions (plan G16 PR 2).
+        (0, "operator.permissions", "{}"),
+        (0, "api.tokenStepUp", "required"),
     ];
     let listed: std::collections::BTreeSet<&str> = rows.iter().map(|(_, key, _)| *key).collect();
     let keys: std::collections::BTreeSet<&str> = AuthSettings::KEYS.iter().map(|setting| setting.key).collect();
@@ -243,6 +254,7 @@ fn settings_defaults() {
         [s.throttle_account_failures, s.throttle_address_failures, s.throttle_window_minutes, s.throttle_mails_per_hour],
         [10, 30, 15, 3]
     );
+    assert_eq!([s.throttle_package_sessions, s.throttle_package_codes_per_email, s.package_sessions_max_per_user], [30, 5, 1000]);
     assert_eq!([s.reset_minutes, s.verify_hours, s.email_change_minutes, s.invite_days], [30, 24, 30, 7]);
     assert!(!s.otp_enabled && s.impersonation_notice);
     assert_eq!([s.otp_minutes, s.mfa_verify_minutes, s.mfa_enrol_minutes, s.step_up_minutes, s.impersonation_minutes], [10, 5, 15, 10, 60]);
@@ -658,6 +670,9 @@ fn a_mistake_in_the_configuration_is_invalid_config() {
         layers(&[], &[], &[], json!({ "ferrobase": { "http": 1 } })),
         layers(&[], &[], &[], json!({ "ferrobase": { "http": { "nope": 1 } } })),
         layers(&[], &[], &[], json!({ "ferrobase": { "auth": { "nope": 1 } } })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "api": { "nope": 1 } } })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "operator": { "nope": 1 } } })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "api": "off" } })),
         layers(&[], &[], &[], package(json!({ "secretKey": "x" }))),
         layers(&[("secretKey", "x")], &[], &[], Value::Null),
         layers(&[], &[], &[], json!({ "ferrobase": { "http": { "publicUrl": "https://other.example.test" } } })),

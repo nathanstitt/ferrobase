@@ -19,14 +19,18 @@ use ferrobase_auth::{Actor, control::ControlRequest};
 use serde::de::DeserializeOwned;
 
 use super::{
-    OpenRequest, OrgName, Shard, ShardCode, ShardError, Supervisor,
+    OpenRequest, OrgName, Shard, ShardCode, ShardError, Supervisor, peer_ok,
     protocol::{
         CLOSE_PATH, CONTROL_OPS, CONTROL_PATH, CloseAnswer, CloseBody, ControlBody, DEFAULT_DRAIN_MS, EVENTS_PATH, ErrorAnswer, ErrorBody,
         MAX_CONTROL_BODY, MAX_DRAIN_MS, OPEN_PATH, ORG_HEADER, ORGS_PATH, OpenAnswer, OpenBody, OrgsAnswer, READ_ONLY_PATH, ReadOnlyAnswer,
         ReadOnlyBody, SNAPSHOT_PATH, STATS_PATH, SnapshotBody,
     },
-    supervisor_peer_ok,
 };
+
+/// The time that the seam `late_close_answer` adds after the stop of the shard: longer than the end of the process
+/// takes, when nothing waits for the answer.
+#[cfg(feature = "test-support")]
+const LATE_CLOSE_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The router of the config socket of `shard`.
 pub fn router(shard: Arc<Shard>) -> Router {
@@ -56,7 +60,7 @@ impl Connected<IncomingStream<'_, PeerChecked>> for ConfigPeer {
 }
 
 /// The listener of the config socket (plan 9-2, ruling 42): it reads the uid of the peer of each connection and closes
-/// the connection at once, with no byte read, unless [`supervisor_peer_ok`] takes the uid.
+/// the connection at once, with no byte read, unless `peer_ok` takes the uid.
 pub(super) struct PeerChecked {
     inner: tokio::net::UnixListener,
     /// The effective uid of the shard.
@@ -78,22 +82,8 @@ impl Listener for PeerChecked {
     async fn accept(&mut self) -> (tokio::net::UnixStream, ConfigPeer) {
         loop {
             let (stream, _) = Listener::accept(&mut self.inner).await;
-            match stream.peer_cred() {
-                Ok(peer) if supervisor_peer_ok(peer.uid(), self.own, self.supervisor) => return (stream, ConfigPeer { uid: peer.uid() }),
-                Ok(peer) => {
-                    tracing::warn!(
-                        event = "config_peer_refused",
-                        uid = peer.uid(),
-                        "a connection of the config socket from another uid is closed"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        event = "config_peer_refused",
-                        %error,
-                        "the uid of a connection of the config socket cannot be read; the connection is closed"
-                    );
-                }
+            if let Some(uid) = peer_ok(&stream, "config_peer_refused", self.own, self.supervisor) {
+                return (stream, ConfigPeer { uid });
             }
         }
     }
@@ -161,7 +151,7 @@ async fn events(State(shard): State<Arc<Shard>>, headers: HeaderMap) -> Response
 
 /// The JSON body `body` as a `T`; `invalid_request` with `what` when it is not one.
 fn body_of<T: DeserializeOwned>(body: &[u8], what: &str) -> Result<T, ShardError> {
-    serde_json::from_slice(body).map_err(|error| ShardError::invalid_request(format!("the body is not {what}: {error}")))
+    ferrobase_json::from_slice(body).map_err(|error| ShardError::invalid_request(format!("the body is not {what}: {error}")))
 }
 
 /// `POST /shard/open`: the body is an [`OpenBody`]. The answer comes when the boot of the org ended. A client that goes
@@ -189,7 +179,13 @@ async fn close(State(shard): State<Arc<Shard>>, body: axum::body::Bytes) -> Resp
         }
         shard.close(&org, std::time::Duration::from_millis(drain_ms)).await
     };
-    match closed.await {
+    let closed = closed.await;
+    #[cfg(feature = "test-support")]
+    if shard.inner.seams.late_close_answer {
+        shard.stopped().await;
+        shard.inner.timer.sleep(LATE_CLOSE_ANSWER).await;
+    }
+    match closed {
         Ok(()) => Json(CloseAnswer { closed: true }).into_response(),
         Err(error) => refusal(&error),
     }

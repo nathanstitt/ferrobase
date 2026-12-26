@@ -36,9 +36,9 @@ pub struct MergedUsers {
 /// `SchemaError::Parse` for a `core` that is not JSON of a compiled schema with `users`; else `SchemaError::Invalid` with
 /// the collection `users`, the field where there is one, and a message that names `users.ts`.
 pub fn merge_user_fields(core: &str, extension: &str) -> Result<MergedUsers, SchemaError> {
-    let mut merged: Value = serde_json::from_str(core).map_err(SchemaError::Parse)?;
+    let mut merged: Value = ferrobase_json::from_str(core).map_err(SchemaError::Parse)?;
     let extra = extra_fields(&merged, extension)?;
-    let update: Value = serde_json::from_str(UPDATE_RULE).map_err(SchemaError::Parse)?;
+    let update: Value = ferrobase_json::from_str(UPDATE_RULE).map_err(SchemaError::Parse)?;
     let no_users = || SchemaError::Invalid {
         collection: USERS.into(),
         field: None,
@@ -84,8 +84,8 @@ fn describe(error: &dyn std::error::Error) -> String {
 /// The fields of the extension, in the order of `users.ts`, after every check: the field parser of the server (as for a
 /// package schema), then the rules of the extension (ruling 3 of the plan of app fields on users).
 fn extra_fields(core: &Value, extension: &str) -> Result<Vec<(String, Value)>, SchemaError> {
-    let value: Value =
-        serde_json::from_str(extension).map_err(|error| refused(None, format!("the default export is not a compiled schema: {error}")))?;
+    let value: Value = ferrobase_json::from_str(extension)
+        .map_err(|error| refused(None, format!("the default export is not a compiled schema: {error}")))?;
     let version = value.get("formatVersion");
     if version.and_then(Value::as_u64) != Some(FORMAT_VERSION) {
         let found = version.map_or_else(|| "null".to_string(), ToString::to_string);

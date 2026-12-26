@@ -2,11 +2,11 @@
 //! channel definitions of the live generation through a [`ChannelService`]; the binary implements it over the live pool,
 //! so this crate needs no JS runtime outside its test support.
 //!
-//! The [`ChannelTable`] of the hub holds, for each channel and key, a `Weak` link to the queue of each connection that
+//! The `ChannelTable` of the hub holds, for each channel and key, a `Weak` link to the queue of each connection that
 //! subscribes (plan ruling 16): a connection that ends with no `chunsub` leaves only a dead link, which the next walk of
 //! the table removes.
 //!
-//! Each connection has one bounded [`ChannelQueue`] for the messages of all its channel subscriptions (plan ruling 8). A
+//! Each connection has one bounded `ChannelQueue` for the messages of all its channel subscriptions (plan ruling 8). A
 //! full queue drops its oldest message and counts it for that message's subscription; the next `chmsg` of a subscription
 //! with a count comes after one `chgap`.
 use std::{

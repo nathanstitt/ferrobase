@@ -476,7 +476,7 @@ fn b6_the_mark_of_a_replaced_file_names_its_field() {
     small(db, "f_b", "u1");
     db.write(&u1, vec![insert("notes", "n1", &[("doc", text(&test_id("f_a")))])]).unwrap();
     let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
-    let tx = db.transaction(origin(), session).unwrap();
+    let tx = crate::scripted::full_transaction(db, origin(), session).unwrap();
     // A raw copy to another field of the same record, then a record write that replaces the file in `doc`.
     let copy = TxRequest::Sql {
         text: "UPDATE demo_notes SET photo = doc WHERE id = ?".into(),
@@ -484,8 +484,11 @@ fn b6_the_mark_of_a_replaced_file_names_its_field() {
         scope: None,
     };
     assert!(matches!(tx.request(copy), TxReply::SqlRows(_)), "the copy runs inside the transaction");
-    let replace =
-        TxRequest::Write { authority: Authority::User(u1.clone()), ops: vec![set("notes", "n1", &[("doc", text(&test_id("f_b")))])] };
+    let replace = TxRequest::Write {
+        records: true,
+        authority: Authority::User(u1.clone()),
+        ops: vec![set("notes", "n1", &[("doc", text(&test_id("f_b")))])],
+    };
     assert!(matches!(tx.request(replace), TxReply::Written(_)));
     match tx.request(TxRequest::Commit { key: None }) {
         TxReply::Failed(error) => assert_eq!(error.code, "invalid_row"),
@@ -502,8 +505,8 @@ fn b4_a_refused_attach_in_a_transaction_leaves_no_reference_and_the_transaction_
     small(db, "f_other", "u2");
     small(db, "f_mine", "u1");
     let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
-    let tx = db.transaction(origin(), session).unwrap();
-    let write = |ops: Vec<Op>| TxRequest::Write { authority: Authority::User(u1.clone()), ops };
+    let tx = crate::scripted::full_transaction(db, origin(), session).unwrap();
+    let write = |ops: Vec<Op>| TxRequest::Write { records: true, authority: Authority::User(u1.clone()), ops };
     assert!(matches!(tx.request(write(vec![insert("notes", "n1", &[])])), TxReply::Written(_)));
     match tx.request(write(vec![set("notes", "n1", &[("doc", text(&test_id("f_other")))])])) {
         TxReply::Failed(error) => assert_eq!(error.code, "invalid_row"),

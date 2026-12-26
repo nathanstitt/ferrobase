@@ -324,7 +324,8 @@ const SEED_CLOCK_MODULE: &str = include_str!("../../../client/src/seed-clock.js"
 const INSTANCE_MODULE: &str = include_str!("../src/instance.js");
 
 /// Sets the global that the product's runtime module takes at its load: `__ferrobaseNative` (the shared natives), where
-/// `log`, `randomBytes` and `setEntry` (the entry function of the calls, which the module gives at its load) do nothing.
+/// `log`, `randomBytes` and `setEntry` (the entry function of the calls, which the module gives at its load) do nothing,
+/// and `buildJson` is the text of `BuildIdentity::unknown()`.
 /// Gives the natives of one package, which the test stages in `ferrobase:runtime` for the instance of `ferrobase:server`:
 /// `register` pushes the collection of each registration to `table` and returns its index, and `request`, `requestBytes`
 /// and `log` do nothing.
@@ -345,6 +346,8 @@ fn set_server_natives<'js>(ctx: &Ctx<'js>, table: &Rc<RefCell<Vec<String>>>) -> 
     natives.set("log", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
     natives.set("randomBytes", Function::new(ctx.clone(), |length: usize| vec![0_u8; length]).unwrap()).unwrap();
     natives.set("setEntry", Function::new(ctx.clone(), |_entry: Function<'_>| {}).unwrap()).unwrap();
+    // The module parses the build identity at its load, as `set_natives` gives it.
+    natives.set("buildJson", ferrobase_data::BuildIdentity::unknown().to_json()).unwrap();
     natives
         .set(
             "setViewGetters",
@@ -1301,6 +1304,54 @@ fn the_null_form_of_the_memory_limit_can_be_caught() {
             drop(runtime);
         }
         assert!(!caught_null.is_empty(), "no fill gave the catchable null form");
+    });
+}
+
+/// G121-(2), ruling R22: a native function that parses a text with `ctx.json_parse` can take the memory failure of that
+/// parse with `ctx.catch()`, with no `unsafe`. The uncatchable mark of QuickJS-ng is on the error object, so the error
+/// goes with the object: the context holds no exception after the catch, the partial tree is freed, and the call's
+/// JS goes on and catches its own errors. Text: `[` + `{}` × 1,000,000 joined by `,` + `]`, in a runtime of 16 MiB
+/// with `ferrobase:server` loaded.
+#[test]
+fn a_native_parse_that_runs_out_of_memory_can_be_taken_in_rust() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        runtime.set_memory_limit(LIMIT).await;
+        let context = AsyncContext::full(&runtime).await.unwrap();
+        assert_eq!(load_server_module(&context, &Rc::new(RefCell::new(Vec::new()))).await, Ok(()));
+        let seen: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let parsed: String = context
+            .with(|ctx| {
+                let record = seen.clone();
+                let parse = Function::new(ctx.clone(), move |ctx: Ctx<'_>, text: String| -> rquickjs::Result<String> {
+                    let result = ctx.json_parse(text);
+                    let is_exception = matches!(result, Err(rquickjs::Error::Exception));
+                    record.borrow_mut().push(format!("exception {is_exception}"));
+                    drop(result);
+                    let (name, message, _) = caught(&ctx);
+                    record.borrow_mut().push(format!("thrown {name:?} {message:?}"));
+                    record.borrow_mut().push(format!("has_exception {}", ctx.has_exception()));
+                    Ok("taken".to_string())
+                })
+                .unwrap();
+                ctx.globals().set("parseIt", parse).unwrap();
+                ctx.eval("parseIt('[' + '{},'.repeat(999999) + '{}]')").unwrap()
+            })
+            .await;
+        let seen = seen.borrow().clone();
+        println!("the native parse: {seen:?}");
+        assert_eq!(parsed, "taken");
+        assert_eq!(seen[0], "exception true");
+        let out_of_memory = seen[1] == "thrown None Some(\"null\")" || seen[1] == "thrown Some(\"InternalError\") Some(\"out of memory\")";
+        assert!(out_of_memory, "{}", seen[1]);
+        assert_eq!(seen[2], "has_exception false");
+        let size = runtime.memory_usage().await.malloc_size;
+        println!("malloc_size after the native returned: {size}");
+        assert!(size <= i64::try_from(LIMIT / 2).unwrap(), "{size}");
+        let after: String =
+            context.with(|ctx| ctx.eval("(() => { try { throw new Error('x') } catch (e) { return 'caught' } })()").unwrap()).await;
+        assert_eq!(after, "caught");
     });
 }
 

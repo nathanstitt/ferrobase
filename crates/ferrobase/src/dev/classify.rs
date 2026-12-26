@@ -19,11 +19,15 @@ pub struct ClientDirs {
     pub package: String,
     /// `client.routes`, relative to the package directory.
     pub routes: Option<String>,
+    /// `client.publicRoutes`, relative to the package directory: a route file there is a route as one of `routes` is.
+    pub public_routes: Option<String>,
     /// `client.help`, relative to the package directory.
     pub help: Option<String>,
     /// Each settings `component` and each slot entry `module` (a module path in the package, no extension): a lazy import
     /// that a file which comes or goes resolves again.
     pub components: Vec<String>,
+    /// The targets of the `exports` of its `package.json` (`./ui/*`, `./forms/index.ts`), in map order (spec 14.4.7).
+    pub exports: Vec<String>,
 }
 
 /// A Rust companion that is a watched root (ruling 17): a link to a directory outside `node_modules`.
@@ -70,6 +74,11 @@ pub struct Layout {
     /// The last load of the backend failed. A Create under `packages/` or beside a file of `server_read` is then
     /// `server` too: it can be the file that an import by a package name or an alias did not find.
     pub backend_failed: bool,
+    /// Each target of a key with more than one target: an `exports` key of a package of the map (an array, or conditions)
+    /// and a tsconfig `paths` key of the app. Each is a directory (canonical) and the target relative to it. The builds
+    /// try the targets in turn and take the first file that exists, so a new file of an earlier target changes the file of
+    /// the import (final review M1 of plan package-imports).
+    pub fallback_targets: Vec<(PathBuf, String)>,
 }
 
 /// The work that a change asks for (spec 7). A path can be in more than one class.
@@ -231,12 +240,45 @@ fn client_effect(layout: &Layout, package: &str, rest: &[&str], kind: ChangeKind
     };
     let name = folded.last().map_or("", String::as_str);
     let is_route_file = name.ends_with(".ts") || name.ends_with(".tsx");
-    let in_routes = below(&dirs.routes);
+    let in_routes = below(&dirs.routes) || below(&dirs.public_routes);
     let in_help = below(&dirs.help);
-    let component = comes_or_goes && dirs.components.iter().any(|component| component_matches(&folded.join("/"), component));
+    let path = folded.join("/");
+    let component = comes_or_goes && dirs.components.iter().any(|component| component_matches(&path, component));
+    let export = comes_or_goes && dirs.exports.iter().any(|target| export_matches(&path, target));
     ClientEffect {
-        routes: (in_routes && ((comes_or_goes && is_route_file) || kind == ChangeKind::Delete)) || in_help || component,
+        routes: (in_routes && ((comes_or_goes && is_route_file) || kind == ChangeKind::Delete)) || in_help || component || export,
         help_only: in_help,
+    }
+}
+
+/// The source extensions of an entry file (spec 14.4.1).
+const SOURCE_EXTENSIONS: [&str; 5] = ["tsx", "ts", "jsx", "js", "mjs"];
+
+/// Whether `file` (a path below the package directory, folded) can be the file of the `exports` target `target`
+/// (spec 14.4.7): for a target with a source extension, the named file itself, or a platform file of its stem with any
+/// source extension (ruling 3: the platform file wins over the named file); for one with none, the path with no extension
+/// and no platform part, or that path with no `/index`. A `*` of the target matches one or more bytes.
+fn export_matches(file: &str, target: &str) -> bool {
+    let target = fold(target.trim_start_matches("./"));
+    let Some((stem, _)) = file.rsplit_once('.').filter(|(_, extension)| SOURCE_EXTENSIONS.contains(extension)) else {
+        return false;
+    };
+    let platform_stem = ["web", "native", "ios", "android"].iter().find_map(|platform| stem.strip_suffix(&format!(".{platform}")));
+    let plain = platform_stem.unwrap_or(stem);
+    if let Some(target_stem) = SOURCE_EXTENSIONS.iter().find_map(|known| target.strip_suffix(&format!(".{known}"))) {
+        return match platform_stem {
+            Some(plain) => pattern_matches(target_stem, plain),
+            None => pattern_matches(&target, file),
+        };
+    }
+    pattern_matches(&target, plain) || plain.strip_suffix("/index").is_some_and(|directory| pattern_matches(&target, directory))
+}
+
+/// Whether `text` matches `pattern`, whose one `*` (if any) stands for one or more bytes.
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) => text.len() > prefix.len() + suffix.len() && text.starts_with(prefix) && text.ends_with(suffix),
+        None => pattern == text,
     }
 }
 
@@ -308,6 +350,12 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let beside_server_read = layout.server_read.iter().any(|file| file.parent() == change.path.parent());
     let fix_of_failed_load =
         layout.backend_failed && change.kind == ChangeKind::Create && ((top == "packages" && parts.len() >= 2) || beside_server_read);
+    // Also while the last load passed, a new file can change the file of an import that it resolved (Task 10a of plan
+    // package-imports).
+    let new_resolution = change.kind == ChangeKind::Create && changes_a_resolution(&layout.server_read, &change.path);
+    // A new file of a target of a key with more than one target can come before the file that the builds took: the
+    // server and the client builds resolve again (a full build).
+    let new_fallback = change.kind == ChangeKind::Create && is_fallback_target(&layout.fallback_targets, &change.path);
     // The mail templates of the app (plan 1e-3, fact B9): a file that changed is in `server_read`; a file that comes or
     // goes is not there yet (or no more), and it changes the templates that the backend loads.
     let mail = top == "mail";
@@ -319,7 +367,9 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
         || (package && parts.len() == 2 && comes_or_goes)
         || (resolves && (parts.len() == 1 || package))
         || server_read
-        || fix_of_failed_load;
+        || fix_of_failed_load
+        || new_resolution
+        || new_fallback;
     // The web build never reads a config file of the root, the server code (its guard refuses an import of it) or a
     // migration. A public file can be a module that web code imports: the engine ignores a path that is no module of
     // its graph.
@@ -330,7 +380,33 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let client =
         if package && parts.len() >= 3 { client_effect(layout, parts[1], &parts[2..], change.kind) } else { ClientEffect::default() };
     let style = (web && scanned && !client.help_only) || style_read;
-    Classes { config, routes: routes || client.routes, public, server, web, style }
+    Classes { config, routes: routes || client.routes || new_fallback, public, server, web, style }
+}
+
+/// Whether `path` can be the file of a target of `targets` (see [`Layout::fallback_targets`]), by the rule of
+/// [`export_matches`]: the path below the directory of the target, as the file system compares names.
+fn is_fallback_target(targets: &[(PathBuf, String)], path: &Path) -> bool {
+    targets.iter().any(|(dir, target)| {
+        strip_fs_prefix(path, dir)
+            .is_some_and(|rest| export_matches(&rest.iter().map(|part| fold(part)).collect::<Vec<_>>().join("/"), target))
+    })
+}
+
+/// Whether a new file at `path` can change the file of an import that the server build resolved to a file of `read`
+/// (Task 10a of plan package-imports). The resolver tries the server extensions in order, and a file before the `index`
+/// file of a directory (also an `exports` target with no extension). So the new file has a server extension, and its path
+/// with no extension is the path with no extension of a file of `read` (`norm.ts` beside `norm.js`, `index.ts` beside
+/// `index.js`), or a directory that holds a file of `read` (`norm.ts` beside `norm/index.ts`). The rule reads paths only:
+/// it is the same for a file of the app, of a package, and of a peer that an import by npm name reaches, with or without
+/// client parts. It can give an extra build (the import named the file in full); it misses none of these cases.
+fn changes_a_resolution(read: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    let Some(extension) = path.extension() else { return false };
+    let extension = fold(&extension.to_string_lossy());
+    if !ferrobase_build::SERVER_EXTENSIONS.iter().any(|known| known.trim_start_matches('.') == extension) {
+        return false;
+    }
+    let stem = path.with_extension("");
+    read.iter().any(|file| file.with_extension("") == stem || file.parent() == Some(stem.as_path()))
 }
 
 /// A name that is never a file of the app's code: a temporary name of an editor ([`is_editor_temporary`]), a hidden
@@ -348,7 +424,8 @@ fn is_ignored(parts: &[&str]) -> bool {
 /// - Vim: a backup `x~`, the test file `4913` (a write check), a swap file `.x.swp` (`.swo`, `.swx`);
 /// - Emacs: a lock `.#x` (a link), an autosave `#x#`, a backup `x~`;
 /// - JetBrains (safe write): `x___jb_tmp___`, `x___jb_old___`;
-/// - a name that starts with `.~` (an editor's temporary copy, as `.~x`).
+/// - a name that starts with `.~` (an editor's temporary copy, as `.~x`; also the temporary file of
+///   `ferrobase migrate generate`).
 fn is_editor_temporary(name: &str) -> bool {
     let swap = name.starts_with('.') && (name.ends_with(".swp") || name.ends_with(".swo") || name.ends_with(".swx"));
     let emacs_autosave = name.len() > 2 && name.starts_with('#') && name.ends_with('#');
@@ -392,8 +469,10 @@ mod tests {
             client: vec![ClientDirs {
                 package: "notes".into(),
                 routes: Some("routes".into()),
+                public_routes: Some("public-routes".into()),
                 help: Some("help".into()),
                 components: vec!["settings/general".into()],
+                exports: vec![],
             }],
             companions: vec![CompanionRoot {
                 dir: "/w/companion/notes-client".into(),
@@ -409,6 +488,7 @@ mod tests {
             style_read: ["/w/app/lib/part.css"].map(PathBuf::from).into(),
             scan_dirs: ["/w/app/app", "/w/app/lib", "/w/app/packages"].map(PathBuf::from).into(),
             backend_failed: false,
+            fallback_targets: vec![],
         }
     }
 
@@ -515,6 +595,10 @@ mod tests {
             ("packages/notes/routes/x.tsx", Create, "routes web style"),
             ("packages/notes/routes/x.tsx", Update, "web style"),
             ("packages/notes/routes/x.tsx", Delete, "routes web style"),
+            // A public route file that comes or goes is a new route table, as one of `routes` is.
+            ("packages/notes/public-routes/z.tsx", Create, "routes web style"),
+            ("packages/notes/public-routes/z.tsx", Update, "web style"),
+            ("packages/notes/public-routes/z.tsx", Delete, "routes web style"),
             ("packages/notes/help/a.md", Update, "routes web"),
             ("packages/notes/help/images/a.png", Create, "routes web"),
             ("packages/notes/settings/general.native.tsx", Create, "routes web style"),
@@ -540,6 +624,35 @@ mod tests {
             app_path(&layout, Path::new("/w/companion/notes-client/routes/x.tsx")).as_deref(),
             Some("node_modules/@acme/notes-client/routes/x.tsx")
         );
+    }
+
+    /// Spec 14.4.7: a file that comes or goes under a target of the `exports` of a package can change the file of an
+    /// import by npm name, so it is a full build. A target with a source extension matches by the full path (with no
+    /// platform part); one with none by the path with no extension, no platform part and no `/index`.
+    #[test]
+    fn a_new_export_target_is_a_full_build() {
+        use ChangeKind::{Create, Delete, Update};
+        let mut layout = layout();
+        layout.client[0].exports = vec!["./ui/*".into(), "./forms/index".into(), "./lib/*.ts".into()];
+        let rows: &[(&str, ChangeKind, &str)] = &[
+            ("packages/notes/ui/x.tsx", Create, "routes web style"),
+            ("packages/notes/ui/x.web.tsx", Create, "routes web style"),
+            ("packages/notes/ui/card/index.tsx", Delete, "routes web style"),
+            ("packages/notes/forms/index.ts", Delete, "routes web style"),
+            ("packages/notes/lib/y.ts", Create, "routes web style"),
+            ("packages/notes/lib/y.native.ts", Create, "routes web style"),
+            // A platform file of the stem wins over the named file, with any source extension (ruling 3).
+            ("packages/notes/lib/y.web.tsx", Create, "routes web style"),
+            ("packages/notes/lib/y.ios.tsx", Delete, "routes web style"),
+            // No platform file and another extension: no file of the target.
+            ("packages/notes/lib/y.tsx", Create, "web style"),
+            ("packages/notes/lib/y.css", Create, "web"),
+            ("packages/notes/private/y.ts", Create, "web style"),
+            ("packages/notes/ui/x.tsx", Update, "web style"),
+            ("/w/linked/notes/ui/z.tsx", Create, "routes web style"),
+        ];
+        let wrong = wrong_rows(&layout, rows);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
@@ -571,6 +684,7 @@ mod tests {
             style_read: ["/w/app/public/bg.png", "/w/app/.fonts/a.woff2"].map(PathBuf::from).into(),
             scan_dirs: ["/w/app/app", "/w/app/lib", "/w/app/packages", "/w/app/shared/notes"].map(PathBuf::from).into(),
             backend_failed: false,
+            fallback_targets: vec![],
         };
         let rows: &[(&str, ChangeKind, &str)] = &[
             // Production's route walk reads dot directories and dot files under `app/` (`routes.rs`).
@@ -629,6 +743,7 @@ mod tests {
             style_read: ["/w/app/public/bg.png"].map(PathBuf::from).into(),
             scan_dirs: ["/w/app"].map(PathBuf::from).into(),
             backend_failed: false,
+            fallback_targets: vec![],
         }
     }
 
@@ -687,6 +802,22 @@ mod tests {
         }
     }
 
+    /// `migrate generate` writes a temporary file and links it to the migration file: the watcher can deliver a batch
+    /// for the temporary file before the link exists, which must not run the backend procedure (with the old migrations
+    /// it says `pending` again). The twin: the migration file is `server`.
+    #[test]
+    fn the_temporary_file_of_migrate_generate_is_in_no_class() {
+        for dir in ["packages/notes/migrations", "migrations"] {
+            let name = format!("{dir}/{}", crate::migrate::temporary_name("0001_x.sql"));
+            for kind in [ChangeKind::Create, ChangeKind::Update, ChangeKind::Delete] {
+                let got = classify(&layout(), &FileChange { path: path_of(&name), kind });
+                assert!(got.is_empty(), "{name} {kind:?}: {got:?}");
+            }
+            let written = FileChange { path: path_of(&format!("{dir}/0001_x.sql")), kind: ChangeKind::Create };
+            assert_eq!(classify(&layout(), &written), classes("server"), "{dir}");
+        }
+    }
+
     /// Plan 1e-3, fact B9: a changed template is in `server_read` and restarts the backend; a new or a removed file under
     /// `mail/` does too, though it is not in `server_read`. None of them asks for a web build. The twin: a change of a
     /// file under another directory that the backend does not read is not `server`.
@@ -737,6 +868,36 @@ mod tests {
             // Not a Create, or not in a server path.
             ("packages/notes/helpers/a.ts", Update, "web style"),
             ("lib/new.ts", Create, "web style"),
+        ];
+        let wrong = wrong_rows(&layout, rows);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Task 10a of plan package-imports: a Create that can change the file of an import that the last server build
+    /// resolved is `server`, also while that build passed. It is a file of the same path with another server extension
+    /// (the resolver tries the extensions in order), or a file whose path with no extension is a directory that the build
+    /// read a file of (a file comes before the `index` file of a directory). The same rule for the files of the app, of
+    /// a package and of a peer that an import by npm name reaches: each is a path of `server_read`.
+    #[test]
+    fn a_create_that_can_change_a_server_resolution_is_server() {
+        use ChangeKind::{Create, Update};
+        let mut layout = layout();
+        layout.server_read.extend(
+            ["/w/app/packages/notes/lib/norm/index.ts", "/w/app/lib/data.json", "/w/linked/notes/shared/x/index.ts"].map(PathBuf::from),
+        );
+        let rows: &[(&str, ChangeKind, &str)] = &[
+            ("packages/notes/lib/norm.ts", Create, "server web style"),
+            ("packages/notes/lib/norm.mjs", Create, "server web style"),
+            ("packages/notes/lib/norm/index.js", Create, "server web style"),
+            ("lib/data.ts", Create, "server web style"),
+            ("/w/linked/notes/shared/x.tsx", Create, "server web style"),
+            // No server extension, a platform file (the server build has none), another stem, or no Create.
+            ("packages/notes/lib/norm.md", Create, "web style"),
+            ("packages/notes/lib/norm.css", Create, "web"),
+            ("packages/notes/lib/norm.web.ts", Create, "web style"),
+            ("packages/notes/lib/norm/other.ts", Create, "web style"),
+            ("packages/notes/lib/other.ts", Create, "web style"),
+            ("packages/notes/lib/norm.ts", Update, "web style"),
         ];
         let wrong = wrong_rows(&layout, rows);
         assert!(wrong.is_empty(), "{wrong:#?}");

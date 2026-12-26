@@ -11,7 +11,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use ferrobase_data::{Busy, HookError, HookSession, HookTimer, TimeoutKind, TxRequest};
-use ferrobase_js::{EngineCounts, Lease, LoadError, Pool, PoolError, PoolSettings};
+use ferrobase_js::{EngineCounts, Lease, LoadError, Pool, PoolError, PoolSettings, RuntimeSettings};
 use support::{
     CallUntil, MemoryTx, before_create, call_on_thread, collect_events, far, guard_at, note, on_thread, pool_schema, pool_settings,
     pool_timed, pool_with, seen, within_guard,
@@ -312,8 +312,26 @@ fn settings_that_cannot_work_refuse_the_start() {
         Ok(_) => panic!("the pool started with no place on its shared threads"),
     }
     let defaults = PoolSettings::default();
-    assert_eq!(defaults.places_of_a_thread(), 128);
+    assert_eq!(defaults.places_of_a_thread(), 102);
     assert!(defaults.write_runtimes >= 2 && defaults.shared_threads >= 1 && defaults.server_sessions >= 1);
+}
+
+/// g123: a memory limit of 0 means no limit to QuickJS and gives the reads of a call no default byte bound, so the pool
+/// refuses it at the start, also with no shared thread.
+#[test]
+fn a_memory_limit_of_0_refuses_the_start() {
+    let runtime = RuntimeSettings { memory_bytes: 0, ..RuntimeSettings::default() };
+    let cases = [
+        ("runtime.memory_bytes", PoolSettings { runtime, ..pool_settings(1) }),
+        ("shared_call_memory_bytes", PoolSettings { shared_threads: 0, shared_call_memory_bytes: 0, ..pool_settings(1) }),
+    ];
+    for (name, settings) in cases {
+        match Pool::start(support::bundle(""), Arc::new(pool_schema()), settings) {
+            Err(PoolError::Settings(text)) => assert!(text.contains(&format!("{name} is 0")), "{text}"),
+            Err(other) => panic!("expected a settings error for {name}, got {other}"),
+            Ok(_) => panic!("the pool started with {name} of 0"),
+        }
+    }
 }
 
 #[test]
@@ -350,4 +368,50 @@ fn a_panic_that_unwinds_through_a_call_cuts_the_call() {
     let next = lease(&pool).call_until(guard_at(0, note("m", "b")), &mut MemoryTx::default(), far());
     assert_eq!(next, Ok(ferrobase_data::HookReply::Done), "the next lease of the slot did not get its runtime");
     assert_eq!(pool.counts().write_recreations, 1, "the cut call did not make its runtime again");
+}
+
+/// Ruling 16 of user-sql-read: the pool cuts a route memory of the bundle above `call_memory_max_bytes` to it, with one
+/// `error` line that names the package, at the start and at a swap; a value at the maximum stays, and the cut never
+/// stops the start. The bundle that the pool serves has the cut value.
+#[test]
+fn a_route_memory_above_the_maximum_is_cut_with_one_error() {
+    const MIB: usize = 1024 * 1024;
+    let notes = ferrobase_data::PackageName::parse("notes").unwrap();
+    let raised = |memory: usize| {
+        let mut raised = support::bundle(&format!("{}{}", support::POOL_PRELUDE, "jobs.define('ok', () => 'ok')\n"));
+        raised.route_memory.insert(notes.clone(), memory);
+        raised
+    };
+    let settings = PoolSettings { call_memory_max_bytes: 256 * MIB, ..support::shared_settings(1, 128) };
+    // The pool logs to the dispatcher of its start, also at a swap.
+    let log = ferrobase_testlog::Capturing::start();
+    let pool = Pool::start_with_timer(raised(512 * MIB), Arc::new(pool_schema()), settings, support::TestTimer::held())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(256 * MIB)));
+    let cut = log.named("route_memory_cut");
+    assert_eq!(cut.len(), 1, "{:?}", log.all());
+    assert_eq!((cut[0].level, cut[0].field("package")), (tracing::Level::ERROR, Some("notes")), "{:?}", cut[0]);
+    pool.swap(raised(256 * MIB)).unwrap_or_else(|error| panic!("the swap failed: {error}"));
+    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(256 * MIB)));
+    assert_eq!(log.named("route_memory_cut").len(), 1, "a value at the maximum is kept");
+    pool.swap(raised(1024 * MIB)).unwrap_or_else(|error| panic!("the swap failed: {error}"));
+    assert_eq!(log.named("route_memory_cut").len(), 2, "a swap cuts too");
+    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(256 * MIB)));
+}
+
+/// A thread memory that is not a whole number of places (72 MiB: 3 places of 20 MiB, the call memory and the growth cap,
+/// and 12 MiB more): the pool cuts a route memory to the call memory of the whole places (48 MiB), so a route call of
+/// the most memory fits one thread.
+#[test]
+fn a_route_memory_is_cut_to_the_whole_places_of_a_thread() {
+    const MIB: usize = 1024 * 1024;
+    let notes = ferrobase_data::PackageName::parse("notes").unwrap();
+    let mut raised = support::bundle(&format!("{}{}", support::POOL_PRELUDE, "jobs.define('ok', () => 'ok')\n"));
+    raised.route_memory.insert(notes.clone(), 72 * MIB);
+    let settings = PoolSettings { shared_thread_memory_bytes: 72 * MIB, ..support::shared_settings(1, 4) };
+    let log = ferrobase_testlog::Capturing::start();
+    let pool = Pool::start_with_timer(raised, Arc::new(pool_schema()), settings, support::TestTimer::held())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(48 * MIB)));
+    assert_eq!(log.named("route_memory_cut").len(), 1, "{:?}", log.all());
 }

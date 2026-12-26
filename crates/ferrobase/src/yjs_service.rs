@@ -1,4 +1,4 @@
-//! The service behind the `yjs` functions of server code (spec 2d section 15): [`HubYjs`] puts [`AppYjs`] over the rooms
+//! The service behind the `yjs` functions of server code (spec 2d section 15): `HubYjs` puts [`AppYjs`] over the rooms
 //! of the hub and the database. A write outside a transaction goes through the room of its document, so the clients of
 //! the room get it. A call of a user checks the row rules of that user; a batch of a user is checked again in the
 //! transaction of its append.

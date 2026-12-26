@@ -9,7 +9,7 @@
 use crate::data_support;
 use crate::support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrobase_data::{
@@ -87,6 +87,8 @@ struct Server {
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    /// The after runner of the pair (`Jobs::start_pair`): the job runner with `wait_for_after` waits for it.
+    after: Arc<Jobs>,
     clock: TestClock,
     timer: Arc<TestTimer>,
     events: Events,
@@ -109,6 +111,23 @@ fn server_before(
     change: impl FnOnce(JobSettings) -> JobSettings,
     before: impl FnOnce(&Database),
 ) -> Server {
+    let start = |pool: Arc<Pool>, database, job_settings: JobSettings| {
+        let after_settings = job_settings.for_after_of(pool.settings());
+        let source: ferrobase_js::JobsPoolSource = Arc::new(move || pool.clone());
+        Jobs::start_pair(source, database, job_settings, after_settings).unwrap()
+    };
+    server_on(schema_json, code, settings, change, before, start)
+}
+
+/// As [`server_before`], with the runner that `start` makes from the pool of the server.
+fn server_on(
+    schema_json: &str,
+    code: &str,
+    settings: PoolSettings,
+    change: impl FnOnce(JobSettings) -> JobSettings,
+    before: impl FnOnce(&Database),
+    start: impl FnOnce(Arc<Pool>, Arc<Database>, JobSettings) -> (Arc<Jobs>, Arc<Jobs>),
+) -> Server {
     assert_eq!(schema_json, SCHEMA, "the tests of this file have one schema");
     let events = collect_events();
     let timer = TestTimer::held();
@@ -124,7 +143,6 @@ fn server_before(
         hook_timer: timer.clone(),
         clock: Arc::new(clock.clone()),
         failed_job_retention: job_settings.failed_retention,
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -133,8 +151,8 @@ fn server_before(
     before(&db);
     let db = Arc::new(db);
     pool.attach(db.clone());
-    let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
-    Server { _dir: dir, db, pool, jobs, clock, timer, events }
+    let (jobs, after) = start(pool.clone(), db.clone(), job_settings);
+    Server { _dir: dir, db, pool, jobs, after, clock, timer, events }
 }
 
 impl Server {
@@ -163,6 +181,7 @@ impl Server {
         if tokio::time::timeout(HANG_GUARD, self.jobs.idle()).await.is_err() {
             panic!("the jobs did not become idle in {HANG_GUARD:?}; rows: {:?}", self.job_rows());
         }
+        support::settle(&self.after).await;
     }
 
     fn advance(&self, by: Duration) {
@@ -258,6 +277,37 @@ async fn a_job_runs_one_time_and_its_row_is_deleted() {
     server.idle().await;
     assert_eq!(server.attempts_of("record"), [1]);
     assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}
+
+/// The writer refuses the end: the run is reported, and its row stays `running` for the recovery of the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_end_is_reported_and_the_row_stays_running() {
+    let server = server_with_jobs(SCHEMA, RECORDS);
+    server.db.refuse_job_ends_for_tests(true);
+    let id = server.enqueue("record", "{}");
+    server.idle().await;
+    let unended = server.jobs.unended();
+    assert_eq!(unended.len(), 1, "{unended:?}");
+    assert_eq!((unended[0].id.as_str(), unended[0].package.as_str(), unended[0].name.as_str()), (id.as_str(), "notes", "record"));
+    assert!(unended[0].error.contains("refused for the test"), "{unended:?}");
+    let rows = server.job_rows();
+    assert_eq!(rows.iter().map(|row| row.state.as_str()).collect::<Vec<_>>(), ["running"], "{rows:?}");
+    let events = server.events.named("job_end_failed");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].level, tracing::Level::ERROR, "{events:?}");
+}
+
+/// The runner keeps the last 20 runs with a refused end, and counts them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runner_keeps_20_refused_ends_and_counts_all() {
+    let server = server_with_jobs(SCHEMA, RECORDS);
+    server.db.refuse_job_ends_for_tests(true);
+    for _ in 0..21 {
+        server.enqueue("record", "{}");
+    }
+    server.idle().await;
+    assert_eq!(server.jobs.unended().len(), 20);
+    assert_eq!(server.jobs.unended_total(), 21);
 }
 
 /// R2: the twin of the last step sees the run, so the steps with no run prove that the run waits for its time.
@@ -366,8 +416,8 @@ async fn a_claimed_job_of_an_unknown_name_fails_with_unknown_job() {
         .db
         .with_writer(|conn| {
             conn.execute(
-                "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                 VALUES (?1, 'notes', 'ghost', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
+                "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'job', 'notes', 'ghost', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
                 [test_id("ghost")],
             )
         })
@@ -498,8 +548,8 @@ impl Server {
 async fn recover_sets_running_rows_to_waiting_and_a_row_at_its_limit_to_failed() {
     let insert = |conn: &rusqlite::Connection, name: &str, attempts: u32| {
         conn.execute(
-            "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-             VALUES (?1, 'notes', ?2, '{}', NULL, 'running', ?3, 0, NULL, 0, 0)",
+            "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+             VALUES (?1, 'job', 'notes', ?2, '{}', NULL, 'running', ?3, 0, NULL, 0, 0)",
             rusqlite::params![test_id(name), name, attempts],
         )
     };
@@ -528,7 +578,8 @@ jobs.define('spent', async ({ job }) => { await db.create('notes/results', { nam
 }
 
 /// R10: a time-out of a turn, a time-out of the call, and the memory limit are failed attempts. The turn limit (30 ms)
-/// is shorter than the call limit (60 ms), so each move of the timer reaches one limit only.
+/// is shorter than the call limit (60 ms), so each move of the timer reaches one limit only. The call that waits off
+/// the CPU ends at the wall backstop of its limit (ruling 14 of g88).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timeout_of_a_turn_of_a_call_and_the_memory_limit_are_failed_attempts() {
     let (turn, call) = (ms(30), ms(60));
@@ -547,7 +598,7 @@ jobs.define('fill', () => { const a = []; for (;;) a.push({ i: a.length }) }, { 
     server.idle().await;
     server.enqueue("wait", "{}");
     seen(&server.pool, "wait:never");
-    server.timer.advance(call);
+    server.timer.advance(ferrobase_js::call_backstop(call));
     server.pool.wake_limits_for_tests();
     server.idle().await;
     server.enqueue("fill", "{}");
@@ -598,8 +649,8 @@ async fn the_trim_removes_a_failed_job_after_the_retention() {
         .with_writer(move |conn| {
             for (name, updated_at) in [("old", now - retention_ms - 1), ("new", now - retention_ms + 1)] {
                 conn.execute(
-                    "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, error, created_at, updated_at) \
-                     VALUES (?1, 'notes', ?2, '{}', NULL, 'failed', 5, 0, NULL, 'x', 0, ?3)",
+                    "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, error, created_at, \
+                     updated_at) VALUES (?1, 'job', 'notes', ?2, '{}', NULL, 'failed', 5, 0, NULL, 'x', 0, ?3)",
                     rusqlite::params![test_id(name), name, updated_at],
                 )?;
             }
@@ -640,8 +691,8 @@ async fn a_job_step_that_enqueues_the_next_step_in_one_transaction_moves_forward
 /// The insert of a `running` row of the job `name` with the key `key` and its `attempts`, as a stop leaves it.
 fn insert_running(conn: &rusqlite::Connection, id: &str, name: &str, key: &str, attempts: u32) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-         VALUES (?1, 'notes', ?2, '{}', ?3, 'running', ?4, 0, NULL, 0, 0)",
+        "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+         VALUES (?1, 'job', 'notes', ?2, '{}', ?3, 'running', ?4, 0, NULL, 0, 0)",
         rusqlite::params![id, name, key, attempts],
     )
 }
@@ -701,8 +752,8 @@ async fn q1_a_recovery_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
             db.with_writer(move |conn| {
                 insert_running(conn, &cut_row, "k", "dedupe", 1)?;
                 conn.execute(
-                    "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                     VALUES (?1, 'notes', 'k', '{}', 'dedupe', 'waiting', 0, 0, NULL, 0, 0)",
+                    "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                     VALUES (?1, 'job', 'notes', 'k', '{}', 'dedupe', 'waiting', 0, 0, NULL, 0, 0)",
                     [&twin_row],
                 )
             })
@@ -856,6 +907,25 @@ async fn a_claim_after_the_stop_of_the_writer_is_not_an_error() {
     assert!(stopped.iter().all(|event| event.level == tracing::Level::DEBUG), "{stopped:?}");
 }
 
+/// `Jobs::running` counts the runs of claimed jobs only: a claim that is in flight and finds no due job (the runner
+/// claims at each wake, here the enqueue of a job that is not due) is no run. `idle` still waits for that claim. The
+/// failure that this test pins: a wake of the runner after `idle` made `running` 1 with no job (main CI,
+/// `jobs_follow_the_current_pool`). Mutation: `running` reads the count of the claims → 1 while the claim is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_that_finds_no_due_job_is_no_run() {
+    let server = server_with_jobs(SCHEMA, RECORDS);
+    server.idle().await;
+    let (held, go) = server.db.hold_next_write_for_tests("jobs");
+    server.enqueue_after("record", "{}", 60_000);
+    tokio::time::timeout(HANG_GUARD, held).await.unwrap_or_else(|_| panic!("the wake gave no claim")).unwrap();
+    assert_eq!(server.jobs.running(), 0, "a claim in flight is no run");
+    drop(go);
+    server.idle().await;
+    server.advance(ms(60_000));
+    server.idle().await;
+    assert_eq!((server.runs(), server.jobs.running()), (1, 0));
+}
+
 /// Q5 (review of Task 3): a job whose promise nothing can resolve is a failed attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn q5_never_ends_is_a_failed_attempt() {
@@ -915,10 +985,10 @@ jobs.define('d', async ({ job }) => {
     assert_eq!((events[0].field("job_id"), events[0].field("collection")), (Some(job.as_str()), Some("notes/results")));
 }
 
-/// The twin of Q6: a create with an id that the app gave (not an id of the run) stays a create in the rerun: it fails
-/// with `conflict`, and no create becomes an update.
+/// The twin of Q6 (G130): a create with an id that the app gave, of a row that the first run made, becomes an update
+/// too, so the job does not fail for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rerun_create_of_an_id_that_the_app_gave_stays_a_create() {
+async fn a_rerun_create_of_an_id_that_the_app_gave_updates_the_row_of_the_first_run() {
     let given = test_id("given");
     let server = server_with_jobs(
         SCHEMA,
@@ -934,11 +1004,9 @@ async fn a_rerun_create_of_an_id_that_the_app_gave_stays_a_create() {
     server.idle().await;
     server.advance(ms(10_000));
     server.idle().await;
-    let row = server.job_row("d");
-    assert_eq!(row.state, "failed");
-    assert!(row.error.as_deref().is_some_and(|error| error.contains("exists already")), "{row:?}");
-    assert_eq!(server.rows_with_ids(), [(given, "v1".to_string(), None)]);
-    assert!(server.events.named("job_create_as_update").is_empty());
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+    assert_eq!(server.rows_with_ids(), [(given, "v2".to_string(), None)]);
+    assert_eq!(server.events.named("job_create_as_update").len(), 1, "{:?}", server.events.all());
 }
 
 /// Review 4, item 1: after a divergence, a create of an id of the run whose row this job did NOT make (bob wrote a row
@@ -1169,7 +1237,9 @@ async fn enqueue_with_the_runner_held(server: &Server, name: &str) {
 /// enqueued, with no place step): the runner's first turn gets the place and passes the hold before the hold is on,
 /// and its claim waits for a blocking thread. A current-thread runtime with one blocking thread, which the test keeps
 /// until its first wait, forces that order. Red with no place step: the claim of the first turn gets the job, and the
-/// job starts before the hold.
+/// job starts before the hold. The runner does not wait for the `after` runs (`wait_for_after` false): that wait reads
+/// the `after` rows of the database (g88) on a blocking thread before the place, so with the one blocking thread kept the
+/// first turn would never get the place, and the order under test would not come.
 #[test]
 fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() {
     let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
@@ -1178,10 +1248,7 @@ fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() 
         let keeper = ferrobase_log::spawn_blocking(move || {
             let _ = busy.recv();
         });
-        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
-            wait_for_after: true,
-            ..job_settings
-        });
+        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| job_settings);
         // The grant is in the runner's task: when the test sees it, that poll has passed the hold and waits for its claim.
         let placed = async {
             while !server.pool.requests_for_tests().iter().any(|request| request == "place:Job") {
@@ -1199,6 +1266,37 @@ fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() 
         }
         assert!(matches!(freer.await, Ok(Ok(()))));
         assert!(keeper.await.is_ok());
+        assert!(
+            !server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"),
+            "the job started before the hold: {:?}",
+            server.pool.requests_for_tests()
+        );
+    });
+}
+
+/// Review minor 7 of Task 3: the order that failed in CI, with `wait_for_after` (the default of a server), forced by the
+/// holds of the runner and no thread race. The runner task runs only at the first wait of the test on a current-thread
+/// runtime, so the hold before the claim is on before its first turn: that turn stops with its place, past the hold of
+/// the places (which is off) and past the check for `after` runs. The test releases it and enqueues with the place
+/// step: the first turn claims before the job is in and gives the place back, and the next turn stops at the hold of
+/// the places. Red with no place step: the first turn claims the job, and the job starts before the hold.
+#[test]
+fn the_runner_that_waits_for_after_runs_is_held_before_the_job_when_its_first_turn_passed_the_hold() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
+            wait_for_after: true,
+            ..job_settings
+        });
+        server.jobs.hold_before_claims_for_tests();
+        if tokio::time::timeout(HANG_GUARD, server.jobs.held_before_claims_for_tests(1)).await.is_err() {
+            panic!("the first turn did not stop before its claim in {HANG_GUARD:?}");
+        }
+        server.jobs.release_before_claims_for_tests();
+        enqueue_with_the_runner_held(&server, "first").await;
+        if tokio::time::timeout(HANG_GUARD, server.jobs.held_places_for_tests(1)).await.is_err() {
+            panic!("the runner did not stop at the hold in {HANG_GUARD:?}");
+        }
         assert!(
             !server.pool.requests_for_tests().iter().any(|request| request == "mark:job_started"),
             "the job started before the hold: {:?}",
@@ -1240,4 +1338,255 @@ async fn the_runner_waits_for_after() {
     assert!(server.events.named("job_claim_waits_for_after").is_empty());
     server.pool.open_for_tests("a");
     server.idle().await;
+}
+
+/// The job `slow` waits at the gate of its payload, with a cap of one run; `other` has no cap.
+const CAPPED: &str = "jobs.define('slow', async ({ payload }) => { await __test.wait(payload.gate); await db.create('notes/results', { name: payload.gate }) }, { concurrency: 1 })
+jobs.define('other', async ({ payload }) => { await __test.wait(payload.gate); await db.create('notes/results', { name: payload.gate }) })
+";
+
+impl Server {
+    /// The states of the rows with these ids, in the order of `ids`; `gone` for a deleted row.
+    fn states(&self, ids: &[&String]) -> Vec<String> {
+        let rows = self.job_rows();
+        ids.iter().map(|id| rows.iter().find(|row| row.id == **id).map_or_else(|| "gone".to_string(), |row| row.state.clone())).collect()
+    }
+}
+
+/// The cap is per name: each run of `slow` waits for the one before it, and `other`, due after all of them, runs beside
+/// the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_name_runs_at_most_its_concurrency_at_once() {
+    let server = server_with_jobs(SCHEMA, CAPPED);
+    // Each job is due 1 ms after the one before it, so the order of the claims is fixed.
+    let a = server.enqueue("slow", "{\"gate\":\"a\"}");
+    let b = server.enqueue_after("slow", "{\"gate\":\"b\"}", 1);
+    let c = server.enqueue_after("slow", "{\"gate\":\"c\"}", 2);
+    let other = server.enqueue_after("other", "{\"gate\":\"o\"}", 3);
+    server.advance(ms(3));
+    let ids = [&a, &b, &c, &other];
+    seen(&server.pool, "wait:a");
+    seen(&server.pool, "wait:o");
+    assert_eq!(server.states(&ids), ["running", "waiting", "waiting", "running"]);
+    server.pool.open_for_tests("a");
+    seen(&server.pool, "wait:b");
+    assert_eq!(server.states(&ids), ["gone", "running", "waiting", "running"]);
+    server.pool.open_for_tests("b");
+    seen(&server.pool, "wait:c");
+    assert_eq!(server.states(&ids), ["gone", "gone", "running", "running"]);
+    server.pool.open_for_tests("c");
+    server.pool.open_for_tests("o");
+    server.idle().await;
+    assert_eq!(server.runs(), 4);
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}
+
+/// A run that still runs on the old pool after a swap counts for the cap: the new pool takes no second run of its name.
+/// Mutation: only the runs of the current pool count → the second run of `slow` starts on the new pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_on_an_old_pool_counts_for_the_concurrency() {
+    let current: Arc<Mutex<Option<Arc<Pool>>>> = Arc::default();
+    let source = current.clone();
+    let server = server_on(
+        SCHEMA,
+        CAPPED,
+        settings(),
+        |job_settings| job_settings,
+        |_| {},
+        move |pool, database, job_settings| {
+            *source.lock().unwrap() = Some(pool);
+            let source: ferrobase_js::JobsPoolSource = Arc::new(move || source.lock().unwrap().clone().expect("a pool"));
+            let after_settings = job_settings.for_after_of(source().settings());
+            Jobs::start_pair(source, database, job_settings, after_settings).unwrap()
+        },
+    );
+    let a = server.enqueue("slow", "{\"gate\":\"a\"}");
+    seen(&server.pool, "wait:a");
+    let code = bundle(&format!("{PRELUDE}{CAPPED}"));
+    let new = Pool::start_with_timer(code, Arc::new(schema()), settings(), server.timer.clone()).unwrap();
+    new.attach(server.db.clone());
+    *current.lock().unwrap() = Some(new.clone());
+    let b = server.enqueue("slow", "{\"gate\":\"b\"}");
+    // `other` is due after `b`: the claim that takes it saw `b` and did not take it.
+    let other = server.enqueue_after("other", "{\"gate\":\"o\"}", 1);
+    server.advance(ms(1));
+    seen(&new, "wait:o");
+    assert_eq!(server.states(&[&a, &b, &other]), ["running", "waiting", "running"]);
+    server.pool.open_for_tests("a");
+    seen(&new, "wait:b");
+    new.open_for_tests("b");
+    new.open_for_tests("o");
+    server.idle().await;
+    assert_eq!(server.runs(), 3);
+}
+
+/// With the cap full and another row of the name due, the runner waits for the end of the run: it claims no more. The
+/// rows are there before the runner starts, so no wake of an enqueue comes. Mutation: the wait takes the next run time
+/// of each name (`next_job_at`) → the time is past, and the runner claims again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_name_does_not_make_the_runner_spin() {
+    let enqueue_two = |db: &Database| {
+        for gate in ["a", "b"] {
+            let job = NewJob {
+                package: "notes".to_string(),
+                name: "slow".to_string(),
+                payload: format!("{{\"gate\":\"{gate}\"}}"),
+                key: None,
+                delay_ms: 0,
+            };
+            db.enqueue_job(&Origin::new("jobs-test".to_string(), None), job, None).unwrap();
+        }
+    };
+    let server = server_before(SCHEMA, CAPPED, settings(), |job_settings| job_settings, enqueue_two);
+    tokio::time::timeout(HANG_GUARD, server.jobs.rests_for_tests(1)).await.expect("the runner did not wait");
+    let claims = server.jobs.claims_for_tests();
+    assert_eq!(claims, 2, "one claim got a job, and one found no free job");
+    // A claim is a command of the writer. A runner that spins sends many while these commands pass the same queue.
+    for _ in 0..500 {
+        server.db.with_writer(|_| {}).unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(server.jobs.claims_for_tests(), claims);
+    assert_eq!(server.job_rows().iter().filter(|row| row.state == "waiting").count(), 1, "{:?}", server.job_rows());
+    server.pool.open_for_tests("a");
+    server.pool.open_for_tests("b");
+    server.idle().await;
+    assert_eq!(server.runs(), 2);
+}
+
+/// `concurrency` is a whole number from 1 to 1,000; each other value refuses the load.
+#[test]
+fn a_bad_concurrency_refuses_the_load() {
+    let load = |value: &str| {
+        let code = format!("{PRELUDE}jobs.define('slow', () => {{}}, {{ concurrency: {value} }})\n");
+        Pool::start_with_timer(bundle(&code), Arc::new(schema()), settings(), TestTimer::held()).map(drop)
+    };
+    for value in ["0", "1.5", "1001", "'2'", "null"] {
+        let error = match load(value) {
+            Ok(()) => panic!("the load with concurrency {value} did not fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("jobs.define: the concurrency of the job `slow` must be a whole number from 1 to 1000"), "{value}: {error}");
+    }
+    for value in ["1", "1000", "undefined"] {
+        if let Err(error) = load(value) {
+            panic!("the load with concurrency {value} failed: {error}");
+        }
+    }
+}
+
+/// G115a: the text of the request of `jobs.enqueue` has no payload (it goes as bytes beside it), and the job gets the
+/// same payload. A hook enqueues through its lease, which gets the same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_payload_of_enqueue_is_not_in_the_request_json() {
+    const CODE: &str = "import { hooks } from 'ferrobase:server'
+const text = 'quote \" back \\\\ line \\u2028 é'
+jobs.define('keep', async ({ payload }) => { await db.create('notes/results', { name: payload.from, text: payload.text }) })
+jobs.define('add', async () => { await jobs.enqueue('keep', { from: 'job', text }) })
+hooks.before('notes/other', 'create', async () => { await jobs.enqueue('keep', { from: 'hook', text }) })
+";
+    let server = server_with_jobs(SCHEMA, CODE);
+    server.enqueue("add", "{}");
+    server.idle().await;
+    let other = CollectionName::parse("notes/other").unwrap();
+    let row = [("id".to_string(), Value::Text(test_id("o1"))), ("name".to_string(), Value::Text("x".to_string()))].into();
+    // A write with hooks takes the session of the pool.
+    let ops = vec![ferrobase_data::Op::Insert { collection: other, row }];
+    let session = ferrobase_data::ServerCode::session(server.pool.as_ref(), &ops).unwrap();
+    server.db.write_keyed_with(&Authority::Full, Origin::new("jobs-test".to_string(), None), None, ops, session).unwrap();
+    server.idle().await;
+    let mut results: Vec<(String, Option<String>)> = server.results().into_iter().map(|(name, _, text)| (name, text)).collect();
+    results.sort();
+    let text = Some("quote \" back \\ line \u{2028} é".to_string());
+    assert_eq!(results, [("hook".to_string(), text.clone()), ("job".to_string(), text)]);
+    let requests: Vec<serde_json::Value> = server
+        .pool
+        .requests_for_tests()
+        .iter()
+        .filter_map(|seen| seen.strip_prefix("enqueue_request:"))
+        .map(|request| serde_json::from_str(request).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].get("payload").is_none(), "{requests:?}");
+}
+
+/// The size limit of a payload holds when the payload goes as bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payload_over_the_limit_is_still_invalid_row() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('keep', () => {})
+jobs.define('add', async () => {
+    let code = 'ok'
+    try { await jobs.enqueue('keep', 'x'.repeat(256 * 1024)) } catch (error) { code = error.code }
+    await db.create('notes/results', { name: code })
+})
+",
+    );
+    server.enqueue("add", "{}");
+    server.idle().await;
+    let names: Vec<String> = server.results().into_iter().map(|(name, ..)| name).collect();
+    assert_eq!(names, ["invalid_row"]);
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}
+
+/// A test guard that covers the updates of `notes/results` and lets each pass: a `db.as(user)` update then records the
+/// version of its row, and the writer checks it.
+struct PassUpdates;
+
+impl ferrobase_data::WriteGuard for PassUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == results() && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), ferrobase_data::WriteError> {
+        Ok(())
+    }
+}
+
+/// A job that updates the result `payload.id` as the user `payload.user` with its attempt. A failed write throws again
+/// with its code in the message, so the stored error of the run names the code.
+const GUARDED_UPDATE: &str = "jobs.define('guarded', async ({ job, payload }) => {
+    try {
+        await db.as(payload.user).update('notes/results', payload.id, { text: 'mine', attempt: job.attempt })
+    } catch (error) {
+        throw new Error('code ' + error.code)
+    }
+})
+";
+
+/// Plan dav-4, Task 3e: the guarded row of a `db.as(user)` write of a job changes in each of the 3 attempts of the write
+/// of run 1. The write throws `write_conflict`, so run 1 fails (a `job_attempt_failed` event and the stored error), and
+/// the job runs again by its retry rule: run 2 (after the first delay, 10 s) commits, and the job row goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_whose_guarded_row_changes_in_each_attempt_fails_its_run_and_runs_again() {
+    let server = server_with_jobs(SCHEMA, GUARDED_UPDATE);
+    let id = test_id("r1");
+    let row = [("id".to_string(), Value::Text(id.clone())), ("name".to_string(), Value::Text("guarded".to_string()))].into();
+    server.db.write_as(&Authority::Full, vec![ferrobase_data::Op::Insert { collection: results(), row }]).unwrap();
+    server.db.write_guards().add(&PackageName::parse("passes").unwrap(), Arc::new(PassUpdates));
+    let hold = server.db.hold_after_guards_for_tests(3);
+    server.enqueue("guarded", &format!(r#"{{"user":{{"id":"{}","role":"member"}},"id":"{id}"}}"#, test_id("alice")));
+    let (db, changed) = (server.db.clone(), id.clone());
+    let between = ferrobase_log::spawn_blocking(move || {
+        for number in 0..3 {
+            hold.reached.recv_timeout(HANG_GUARD).expect("the write reaches the hold after its guards");
+            let set = [("text".to_string(), Value::Text(format!("between {number}")))].into();
+            let op = ferrobase_data::Op::Update { collection: results(), id: ferrobase_data::RowId::from(changed.clone()), set };
+            db.write_as(&Authority::Full, vec![op]).unwrap();
+            hold.release.send(()).unwrap();
+        }
+    });
+    assert!(between.await.is_ok(), "the writes between the attempts");
+    server.idle().await;
+    let row = server.job_row("guarded");
+    assert_eq!((row.state.as_str(), row.attempts), ("waiting", 1), "{row:?}");
+    assert!(row.error.as_deref().is_some_and(|error| error.starts_with("code write_conflict")), "{row:?}");
+    assert_eq!(server.attempts_failed("guarded").len(), 1);
+    assert_eq!(server.results(), [("guarded".to_string(), None, Some("between 2".to_string()))], "run 1 wrote nothing");
+
+    server.advance(ms(10_000));
+    server.idle().await;
+    assert_eq!(server.results(), [("guarded".to_string(), Some(2), Some("mine".to_string()))], "run 2 committed");
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
 }

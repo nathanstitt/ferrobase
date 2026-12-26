@@ -356,7 +356,11 @@ struct NoPush;
 
 impl ferrobase_js::push::AppPush for NoPush {
     fn send(&self, _request: ferrobase_js::push::AppPushRequest) -> ferrobase_js::push::AppPushFuture {
-        Box::pin(async { Ok(ferrobase_js::push::AppPushCounts { sent: 0, failed: 0, disabled: 0 }) })
+        Box::pin(async { Ok(ferrobase_js::push::AppPushCounts { sent: 0, failed: 0, disabled: 0, devices: Vec::new() }) })
+    }
+
+    fn remove(&self, _target: ferrobase_js::push::AppPushTarget) -> ferrobase_js::push::AppPushRemoveFuture {
+        Box::pin(async { Ok(0) })
     }
 }
 
@@ -748,6 +752,7 @@ async fn a_write_only_caller_cannot_read_through_call_db() {
             user: test_user(test_id("alice"), "member"),
             scopes: Some(RouteScopes { read, write: true }),
             mark: None,
+            session: None,
             recheck: None,
         };
         RustCall::new(identity, None, "c1".into(), "r1".into(), json!(null), cx.clone(), (CallRecord::new(), Arc::new(NoServerCode)))
@@ -770,7 +775,8 @@ async fn a_rust_call_gives_the_client_it_was_given() {
     let dir = ferrobase_testlog::private_tempdir();
     let cx = Arc::new(deals_context(&dir));
     let call = |client: Option<ClientAddress>| {
-        let identity = RouteIdentity { user: test_user(test_id("alice"), "member"), scopes: None, mark: None, recheck: None };
+        let identity =
+            RouteIdentity { user: test_user(test_id("alice"), "member"), scopes: None, mark: None, session: None, recheck: None };
         RustCall::new(identity, client, "c1".into(), "r1".into(), json!(null), cx.clone(), (CallRecord::new(), Arc::new(NoServerCode)))
     };
     let client = ClientAddress { address: "203.0.113.9".parse().unwrap(), network: "203.0.113.9/32".parse().unwrap() };

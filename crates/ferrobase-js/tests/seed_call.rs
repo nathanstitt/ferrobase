@@ -17,18 +17,24 @@ use ferrobase_js::seed::{
 use ferrobase_js::{
     Bundle, BundleModule, BundlePackage, CallError, LoadError, Pool, PoolSettings, Registrations, RuntimeSettings, RuntimeThread, TimeoutOf,
 };
-use support::{Events, HANG_GUARD, TestTimer, collect_events, shared_settings, tokio_runtime_with};
+use support::{Events, HANG_GUARD, TestTimer, collect_events, shared_settings, tokio_runtime, tokio_runtime_with};
 
 fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
 }
 
-/// A bundle of the packages `entries` (the bundle order), each with the text of its entry module.
+/// A bundle of the packages `entries` (the bundle order), each with the text of its entry module after the fingerprint
+/// step of the server build (ruling B of g88).
 fn bundle(entries: &[(&str, &str)]) -> Bundle {
     Bundle {
         modules: entries
             .iter()
-            .map(|(package, code)| BundleModule { name: format!("server/{package}.js"), code: (*code).to_string(), map: None })
+            .map(|(package, code)| BundleModule {
+                name: format!("server/{package}.js"),
+                code: ferrobase_build::fingerprint_server_code(code)
+                    .unwrap_or_else(|refusal| panic!("the build refuses the test code: {refusal}")),
+                map: None,
+            })
             .collect(),
         packages: entries
             .iter()
@@ -37,7 +43,9 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
         access: PackageAccess::new(entries.iter().map(|(package, _)| (name(package), ferrobase_data::Peers::default())).collect()),
         grants: Default::default(),
         build_id: "seed".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 
@@ -94,7 +102,9 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-const PRELUDE: &str = "import { jobs, hooks, db, kv, mail, push, __registerSeed } from 'ferrobase:server'
+const PRELUDE: &str = "import { jobs, hooks, db, kv, mail, push, __registerSeed as registerLoader } from 'ferrobase:server'
+// The seed of a test is in the entry: its loader gives it at once.
+const __registerSeed = (run) => registerLoader(async () => ({ default: run }))
 // A job that sends one request as the test names it, and gives the code of the refusal.
 jobs.define('side', async ({ payload }) => {
     const answer = JSON.parse(await __test.request(JSON.stringify({ op: payload.op, h: 1, ...payload.fields })))
@@ -191,6 +201,7 @@ struct Seeded {
     runtime: tokio::runtime::Runtime,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<ferrobase_js::Jobs>,
     source: Arc<SeedSource>,
     services: Arc<Recording>,
     events: Events,
@@ -198,12 +209,20 @@ struct Seeded {
 }
 
 fn seeded(seed_body: &str, services: Recording, change: impl FnOnce(&mut PoolSettings)) -> Seeded {
-    seeded_on(seed_body, services, None, change)
+    seeded_on(seed_body, None, services, None, change)
 }
 
-/// As [`seeded`], with the clock `database_clock` for the database (`None`: the clock of the seed source, as a fresh run).
+/// `bundle` with the chunk `server/demo_s.js` of the code `chunk`, as the lazy `import()` of a seed in a build.
+fn with_seed_chunk(mut bundle: Bundle, chunk: &str) -> Bundle {
+    bundle.modules.push(BundleModule { name: "server/demo_s.js".to_string(), code: chunk.to_string(), map: None });
+    bundle
+}
+
+/// As [`seeded`], with the chunk `chunk` of the seed, and the clock `database_clock` for the database (`None`: the clock
+/// of the seed source, as a fresh run).
 fn seeded_on(
     seed_body: &str,
+    chunk: Option<&str>,
     services: Recording,
     database_clock: Option<Arc<dyn ferrobase_data::Clock>>,
     change: impl FnOnce(&mut PoolSettings),
@@ -219,6 +238,9 @@ fn seeded_on(
     let mut with_map = bundle(&[("demo", &code)]);
     let mappings = vec!["AACA"; code.lines().count()].join(";");
     with_map.modules[0].map = Some(format!(r#"{{"version":3,"sources":["seed.ts"],"names":[],"mappings":"{mappings}"}}"#));
+    if let Some(chunk) = chunk {
+        with_map = with_seed_chunk(with_map, chunk);
+    }
     let pool = match Pool::start_with_timer(with_map, Arc::new(schema.clone()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
@@ -230,7 +252,6 @@ fn seeded_on(
         // A database of an in-place run has no seed source and the clock of the system.
         seed: database_clock.is_none().then(|| source.clone()),
         clock: database_clock.unwrap_or_else(|| source.clock()),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
@@ -241,7 +262,11 @@ fn seeded_on(
     let services = Arc::new(services);
     pool.attach_seed(services.clone());
     let runtime = tokio_runtime_with(&events);
-    Seeded { _dir: dir, runtime, db, pool, source, services, events, timer }
+    let after = {
+        let _in = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Seeded { _dir: dir, runtime, db, pool, after, source, services, events, timer }
 }
 
 fn run_info() -> SeedRunInfo {
@@ -283,6 +308,77 @@ impl Seeded {
     fn logged(&self, text: &str) -> bool {
         self.events.all().iter().any(|event| event.message.contains(text))
     }
+}
+
+/// The loader of the seed imports the chunk, as the entry of a build does; `probe` gives the loads of the chunk in the
+/// runtime.
+const LAZY_SEED: &str = "await registerLoader(() => import('./demo_s.js'))
+jobs.define('probe', () => globalThis.seedLoads ?? 0)
+";
+
+/// A seed module that counts its loads and logs its run.
+const SEED_CHUNK: &str = "globalThis.seedLoads = (globalThis.seedLoads ?? 0) + 1
+export default async (ctx) => { ctx.log.info('s', 'ran') }
+";
+
+/// A pool of `LAZY_SEED` and `chunk` with `seed: None`, and its runtime.
+fn unseeded(chunk: &str) -> (Arc<Pool>, tokio::runtime::Runtime) {
+    let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
+    let code = format!("{PRELUDE}{LAZY_SEED}");
+    let lazy = with_seed_chunk(bundle(&[("demo", &code)]), chunk);
+    let pool = Pool::start_with_timer(lazy, Arc::new(schema), shared_settings(1, 2), TestTimer::held())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    (pool, tokio_runtime())
+}
+
+/// G125: the seed module of a package loads only in the runtimes of a seeded pool, with the load of the package.
+#[test]
+fn a_seed_module_loads_only_in_a_seeded_pool() {
+    let (pool, runtime) = unseeded(SEED_CHUNK);
+    assert_eq!(runtime.block_on(pool.run_package_for_tests(&name("demo"), "probe", "null")), Ok("0".to_string()));
+
+    let server = seeded_on(LAZY_SEED, Some(SEED_CHUNK), Recording::default(), None, |_| {});
+    assert_eq!(server.job("probe", "null"), "1", "the seed did not load with the package");
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    assert!(server.logged("ran"), "{:?}", server.events.all());
+    assert_eq!(server.job("probe", "null"), "1");
+}
+
+/// The load of a seeded pool of `LAZY_SEED` and `chunk` fails with an error that names the package and holds `reason`.
+/// The twin: a pool with no seed never loads the module, and starts.
+fn assert_only_a_seeded_load_fails(chunk: &str, reason: &str) {
+    let (_pool, _runtime) = unseeded(chunk);
+    let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
+    let code = format!("{PRELUDE}{LAZY_SEED}");
+    let lazy = with_seed_chunk(bundle(&[("demo", &code)]), chunk);
+    let source = Arc::new(SeedSource::new(SEED_EPOCH_MS, "test"));
+    let settings = PoolSettings { seed: Some(source), ..shared_settings(1, 2) };
+    match Pool::start_with_timer(lazy, Arc::new(schema), settings, TestTimer::held()) {
+        Err(error) => {
+            let text = error.to_string();
+            assert!(text.contains(reason) && text.contains("demo"), "{text}");
+        }
+        Ok(_) => panic!("the seeded pool started with the seed module `{chunk}`"),
+    }
+}
+
+/// G125: a default export that is no function fails the load of a seeded pool, as a registration of no function does.
+#[test]
+fn a_seed_default_that_is_no_function_fails_the_load_of_a_seeded_pool() {
+    assert_only_a_seeded_load_fails("export default 3\n", "the default export of a seed is not a function");
+}
+
+/// G125: a seed module that throws at its top level fails the load of a seeded pool with its error.
+#[test]
+fn a_seed_that_throws_at_its_top_level_fails_the_load_of_a_seeded_pool() {
+    assert_only_a_seeded_load_fails("throw new Error('seed-top-level')\nexport default async () => {}\n", "seed-top-level");
+}
+
+/// G125: a seed module whose top-level `await` does not settle fails the load of a seeded pool, not the later seed run.
+#[test]
+fn a_seed_that_does_not_settle_fails_the_load_of_a_seeded_pool() {
+    let chunk = "await new Promise(() => {})\nexport default async () => {}\n";
+    assert_only_a_seeded_load_fails(chunk, "awaits a promise that nothing resolves");
 }
 
 /// The seed that S1 and S3 use: a user, a row with a stable id, and an asset in the log.
@@ -554,7 +650,7 @@ fn in_place_timers_wait_for_their_delay() {
     let (registered, registrations) = std::sync::mpsc::channel();
     let timers = ferrobase_js::SeedTimers(Arc::new(SpyClock { clock: inner.clone(), registered: Mutex::new(registered) }));
     let system = Arc::new(ferrobase_data::SystemClock);
-    let server = seeded_on("", Recording::default(), Some(system.clone()), |settings| settings.seed_timers = Some(timers));
+    let server = seeded_on("", None, Recording::default(), Some(system.clone()), |settings| settings.seed_timers = Some(timers));
     let ended = server.start_job("t");
     support::seen(&server.pool, &timer_request());
     // The wait is on the inner clock before the test moves it: the inner time that the wait ends at is relative to its start.
@@ -568,7 +664,7 @@ fn in_place_timers_wait_for_their_delay() {
     let now: i64 = value.parse().unwrap();
     assert!(now >= SEED_EPOCH_MS + 5000, "Date reads the seed time: {now}");
 
-    let server = seeded_on("", Recording::default(), Some(system), |_| {});
+    let server = seeded_on("", None, Recording::default(), Some(system), |_| {});
     let ended = server.start_job("t");
     support::within_guard(&ended, "the job of the twin").unwrap_or_else(|error| panic!("the job failed: {error:?}"));
 }
@@ -609,13 +705,15 @@ fn the_guards_of_the_js_half_throw_at_once_in_a_seed() {
     at_once('setInterval', () => setInterval(() => {}, 1))
     at_once('clearTimeout', () => clearTimeout(1))
     at_once('mail', () => mail.send({ to: 'a@example.test', subject: 's', text: 't' }))
+    at_once('mailLimits', () => mail.limits())
     at_once('push', () => push.send({}))
     ctx.log.info('codes', codes.join(','))
 })
 ";
     let server = seeded(body, Recording::default(), |_| {});
     server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
-    let expected = ["fetch", "setTimeout", "setInterval", "clearTimeout", "mail", "push"].map(|name| format!("{name}:unavailable_here"));
+    let expected =
+        ["fetch", "setTimeout", "setInterval", "clearTimeout", "mail", "mailLimits", "push"].map(|name| format!("{name}:unavailable_here"));
     assert!(server.logged(&expected.join(",")), "{:?}", server.events.all());
 }
 
@@ -632,4 +730,73 @@ fn bad_keys_and_assets() {
     let server = seeded(body, Recording::default(), |_| {});
     server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
     assert!(server.logged("seed_id_key,not_found"), "{:?}", server.events.all());
+}
+
+/// The hooks of the test of the hook context of a seed and a job, as `CONTEXT_HOOKS` of `route_calls.rs` on the one
+/// collection of this file: the `before` hook adds the `user` and the `authority` of its context to the title (`before`
+/// when the write gives none). For a write whose title starts with `before`, the `beforeCommit` hook and the `after` hook
+/// each write a note with full authority, so that their own writes start no more writes.
+fn context_hooks() -> String {
+    let user = ferrobase_data::test_id("u1");
+    format!(
+        "const seen = (ctx) => JSON.stringify({{ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority, origin: ctx.origin }})
+const first = (title) => typeof title === 'string' && title.startsWith('before')
+hooks.before('demo/notes', 'create', (ctx) => {{ ctx.record.title = (ctx.record.title ?? 'before') + ':' + seen(ctx) }})
+hooks.beforeCommit('demo/notes', async (ctx) => {{
+    if (ctx.changes.some((change) => first(change.record?.title))) await ctx.db.create('demo/notes', {{ title: 'commit:' + seen(ctx) }})
+}})
+hooks.after('demo/notes', 'create', async (ctx) => {{
+    if (first(ctx.record.title)) await ctx.db.create('demo/notes', {{ title: 'after:' + seen(ctx) }})
+}})
+jobs.define('make', async () => {{ await db.create('demo/notes', {{}}) }})
+jobs.define('make-as',async () => {{ await db.as({{ id: '{user}', role: 'member' }}).create('demo/notes', {{}}) }})
+__registerSeed(async (ctx) => {{ await ctx.db.create('demo/notes', {{ id: ctx.id('first') }}) }})
+"
+    )
+}
+
+impl Seeded {
+    /// The titles of the notes after the `after` runs settled.
+    fn titles(&self) -> std::collections::BTreeSet<String> {
+        self.runtime.block_on(support::settle(&self.after));
+        let collection = CollectionName::parse("demo/notes").unwrap();
+        let rows = self.db.find_records(&Authority::Full, &collection, None, &[], None).unwrap();
+        rows.into_iter()
+            .map(|row| match row.get("title") {
+                Some(Value::Text(title)) => title.clone(),
+                other => panic!("a note with the title {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// The titles of one write of no caller with the authority `authority`: its `before`, `beforeCommit` and `after` hooks
+/// see `user` null, `authority` and the origin `server`; the hooks of the full-authority writes of the `beforeCommit` and
+/// the `after` hook see `user` null and `full`, and the origin `hook` (a write inside the transaction) and `server` (an
+/// `after` run is a new transaction).
+fn no_caller_titles(authority: &str) -> std::collections::BTreeSet<String> {
+    let seen = |authority: &str, origin: &str| serde_json::json!({ "user": null, "authority": authority, "origin": origin }).to_string();
+    [
+        format!("before:{}", seen(authority, "server")),
+        format!("commit:{}:{}", seen(authority, "server"), seen("full", "hook")),
+        format!("after:{}:{}", seen(authority, "server"), seen("full", "server")),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// The hook context of a write of a seed and of a job: no caller (`user` is null) in the `before`, the `beforeCommit` and
+/// the `after` hook, and full authority. An op of `db.as(user)` of a job has the authority `user` and still no caller.
+#[test]
+fn the_hooks_of_a_seed_or_job_write_see_no_user_and_the_authority_of_the_write() {
+    let server = seeded(&context_hooks(), Recording::default(), |_| {});
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    let seen = serde_json::json!({ "user": null, "authority": "full", "origin": "server" }).to_string();
+    assert_eq!(server.title(&seed_row_id("demo", "test", "first").unwrap()), Some(Value::Text(format!("before:{seen}"))));
+    assert_eq!(server.titles(), no_caller_titles("full"), "the seed");
+    for (job, authority) in [("make", "full"), ("make-as", "user")] {
+        let server = seeded(&context_hooks(), Recording::default(), |_| {});
+        server.job(job, "null");
+        assert_eq!(server.titles(), no_caller_titles(authority), "the job {job}");
+    }
 }

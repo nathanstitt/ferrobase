@@ -6,8 +6,8 @@
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The limits of the calls
 //! and of the hooks are held by a `TestTimer` that only the test moves; the jobs have a `TestClock`. A test waits on a
-//! request that the pool recorded, on a count of the pool, on `Jobs::idle()`, `Jobs::ended_for_tests` or
-//! `Pool::settled()`. `HANG_GUARD` is a failure path only.
+//! request that the pool recorded, on a count of the pool, on `Jobs::idle()` (of the job runner or of the after
+//! runner) or `Jobs::ended_for_tests`. `HANG_GUARD` is a failure path only.
 use crate::data_support;
 use crate::support;
 
@@ -156,7 +156,7 @@ fn settings() -> PoolSettings {
         server_sessions: 2,
         shared_threads: 1,
         shared_call_memory_bytes: CALL_MEMORY,
-        shared_thread_memory_bytes: 8 * CALL_MEMORY,
+        shared_thread_memory_bytes: support::thread_memory(8),
         turn_limit: Duration::from_millis(30),
         after_calls: 8,
         ..PoolSettings::default()
@@ -169,6 +169,7 @@ struct Server {
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    after: Arc<Jobs>,
     clock: TestClock,
     timer: Arc<TestTimer>,
     logs: Capturing,
@@ -200,7 +201,6 @@ fn server_with(pool_settings: PoolSettings, hook_limits: HookLimits) -> Server {
             ..hook_limits
         },
         clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -211,7 +211,8 @@ fn server_with(pool_settings: PoolSettings, hook_limits: HookLimits) -> Server {
     pool.hold_limits_for_tests();
     let job_settings = JobSettings { concurrency: 9, ..JobSettings::for_pool(&pool_settings) };
     let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
-    Server { _dir: dir, db, pool, jobs, clock, timer, logs }
+    let after = support::after_runner(&pool, &db);
+    Server { _dir: dir, db, pool, jobs, after, clock, timer, logs }
 }
 
 type Sent = Receiver<Result<Written, WriteError>>;
@@ -221,11 +222,11 @@ type Sent = Receiver<Result<Written, WriteError>>;
 fn write(pool: &Arc<Pool>, db: &Database, request_id: &str, ops: Vec<Op>) -> Result<Written, WriteError> {
     let user = alice();
     let mut session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
+    let origin = Origin::client(request_id.to_string(), user.clone());
     if let Some(session) = session.as_mut() {
         let old = vec![None; ops.len()];
-        pool.guard(session.as_mut(), &user, request_id, &ops, &old)?;
+        pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
     }
-    let origin = Origin::new(request_id.to_string(), Some(user.clone()));
     db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
 }
 
@@ -248,7 +249,7 @@ impl Server {
     }
 
     async fn settle(&self) {
-        if tokio::time::timeout(HANG_GUARD, self.pool.settled()).await.is_err() {
+        if tokio::time::timeout(HANG_GUARD, self.after.idle()).await.is_err() {
             panic!("the after runs did not settle in {HANG_GUARD:?}; counts {:?}", self.pool.counts());
         }
     }
@@ -419,8 +420,8 @@ async fn criterion_1_a_cut_call_runs_no_js() {
     first_turn.send(()).unwrap();
     seen(&server.pool, "wait:cut");
     server.pool.wake_limits_for_tests();
-    // Past the limit of a call (10 s).
-    server.timer.advance(Duration::from_secs(11));
+    // Past the wall backstop of the limit of a call (30 s): the call waits off the CPU (ruling 14 of g88).
+    server.timer.advance(Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     server.jobs_ended(1).await;
     assert_eq!(server.events("job_attempt_failed")[0].field("outcome"), Some("timeout"));
@@ -535,7 +536,7 @@ impl Server {
             "each after run wrote its row: {names:?}"
         );
         assert!(
-            self.events("after_hook_lost").is_empty() && self.events("after_hook_failed").is_empty(),
+            self.events("after_hook_attempt_failed").is_empty() && self.events("after_hook_failed").is_empty(),
             "{:?}",
             self.logs.all().iter().filter(|event| matches!(event.level, tracing::Level::WARN | tracing::Level::ERROR)).collect::<Vec<_>>()
         );
@@ -558,12 +559,13 @@ fn cut_spec(cut: Cut) -> serde_json::Value {
 async fn cut_a_job_with_eight_others_in_flight(cut: Cut, outcome: &str) {
     let server = server();
     // A claim needs the writer, which the held hook of a client write holds: the cut job starts before the client writes.
-    // A wait is cut by the limit of its call (10 s). The calls that start later have their limit 10 s after the time that
-    // they start, so the clock moves 6 s before the others start.
+    // A wait is off the CPU, so it is cut by the wall backstop of the limit of its call (30 s, ruling 14 of g88). The
+    // calls that start later have their backstop 30 s after the time that they start, so the clock moves 26 s before the
+    // others start.
     let cut_job = server.work(cut_spec(cut));
     seen(&server.pool, if matches!(cut, Cut::Wait) { "wait:cut-wait" } else { "wait:cut" });
     if matches!(cut, Cut::Wait) {
-        server.timer.advance(Duration::from_secs(6));
+        server.timer.advance(Duration::from_secs(26));
     }
     let jobs = server.start_jobs_and_after_runs().await;
     let writes = server.start_gated_writes(0);
@@ -621,8 +623,10 @@ async fn a_job_that_can_never_end_ends_no_other_call() {
 }
 
 /// Subject 4, the fifth cut: a job that calls `__test.panic()`. The thread ends with each call on it: the 4 client writes
-/// commit, the 2 jobs have one failed attempt (`recreated`, `panic`), and the 2 `after` runs are lost with their events.
-/// Mutation: a panic in a primitive ends only its own call → the 2 jobs go on, and no `after_hook_lost` event comes.
+/// commit, the 2 jobs have one failed attempt (`recreated`, `panic`), and the 2 `after` runs have one failed attempt each
+/// (`after_hook_attempt_failed`; their rows wait for a retry, ruling 9 of g88).
+/// Mutation: a panic in a primitive ends only its own call → the 2 jobs go on, and no `after_hook_attempt_failed` event
+/// comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panic_in_a_job_ends_each_call_of_its_thread_and_no_write_session() {
     let server = server();
@@ -632,7 +636,7 @@ async fn a_panic_in_a_job_ends_each_call_of_its_thread_and_no_write_session() {
     let writes = server.start_gated_writes(0);
     server.pool.open_for_tests("cut");
     // The ends of the jobs need the writer, which a held hook holds: wait for the end of the thread.
-    wait_for(&server.pool, |counts| counts.shared_calls == 0 && counts.after_running == 0);
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
     for name in ["w1", "w2", "w3", "w4"] {
         server.pool.open_for_tests(name);
     }
@@ -650,9 +654,10 @@ async fn a_panic_in_a_job_ends_each_call_of_its_thread_and_no_write_session() {
     let mut wanted: Vec<(&str, &str, &str)> = jobs.iter().chain([&cut_job]).map(|job| (job.as_str(), "recreated", "panic")).collect();
     wanted.sort_unstable();
     assert_eq!(ended, wanted, "each job of the thread has one failed attempt");
-    let lost = server.events("after_hook_lost");
-    assert_eq!(lost.len(), 2, "each after run is lost with its event: {lost:?}");
-    assert!(lost.iter().all(|event| event.field("reason") == Some("panic")), "{lost:?}");
+    let again = server.events("after_hook_attempt_failed");
+    assert_eq!(again.len(), 2, "each after run has one failed attempt: {again:?}");
+    assert!(again.iter().all(|event| event.field("reason") == Some("panic")), "{again:?}");
+    assert!(server.events("after_hook_failed").is_empty(), "no after run is failed at its first attempt");
     assert_eq!(server.pool.counts().write_recreations, 0);
 }
 
@@ -776,8 +781,8 @@ async fn a_job_cut_inside_db_transaction_frees_the_writer_after_one_statement_at
     seen(&server.pool, "mark:tx:3");
     fourth_turn.send(()).unwrap();
     seen(&server.pool, "wait:tx-cut");
-    // Past the limit of a call (10 s).
-    server.timer.advance(Duration::from_secs(11));
+    // Past the wall backstop of the limit of a call (30 s): the call waits off the CPU (ruling 14 of g88).
+    server.timer.advance(Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     server.jobs_ended(1).await;
     assert_eq!(server.pool.counts().abandoned, 0, "the cut of a call that waits abandons no thread");
@@ -808,4 +813,127 @@ async fn the_lock_order_holds_with_client_writes_and_job_transactions_at_one_tim
     assert!(committed_writes > 0 && committed_jobs > 0, "{committed_writes} client writes and {committed_jobs} job transactions committed");
     assert!(results.iter().all(|result| result.is_ok() || matches!(result, Err(WriteError::Busy))), "{results:?}");
     assert_eq!(server.note_count(), committed_writes + committed_jobs);
+}
+
+/// The next number of a fixed sequence (splitmix64): the cases of a model test are random, and the same at each run.
+fn next_random(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut mixed = *seed;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
+
+/// A number of the fixed sequence below `bound`.
+fn random_below(seed: &mut u64, bound: usize) -> usize {
+    let below = next_random(seed) % u64::try_from(bound.max(1)).unwrap_or(u64::MAX);
+    usize::try_from(below).unwrap_or(0)
+}
+
+/// One call of the model of the memory of the calls: a route call of a package, with its gate, or a job.
+enum Weighed {
+    Route { gate: String, memory: usize, call: tokio::task::JoinHandle<ferrobase_js::RouteResponse> },
+    Job(Receiver<Option<Result<String, ferrobase_js::CallError>>>),
+}
+
+/// Ruling 16 of user-sql-read: the memory of the calls of a shared thread never passes the memory of the thread. Each
+/// case gives three packages a random route memory (16 to 152 MiB, in steps of 4 MiB, so some are not a whole count of
+/// places, and some are above the thread) on one thread of 8 places of 16 MiB. The odd cases give the thread 8 MiB
+/// more (136 MiB), which is not a whole count of places: the pool cuts a route memory to the 8 whole places. Each
+/// case starts 12 calls of random packages and jobs (16 MiB) that wait at their gates. When the pool settles, the
+/// calls in their JS (their requests `wait:<gate>`) hold at most the memory of the thread. Then the gates open in a
+/// random order; each call ends, and the peak of the memory limits of the runtimes of the thread stays at most the
+/// memory of the thread.
+///
+/// Mutation: a call takes one place whatever its memory (`call::places_of` gives 1) → 8 calls are in their JS at once,
+/// above 128 MiB.
+#[test]
+fn the_memory_of_the_calls_of_a_thread_never_passes_the_memory_of_the_thread() {
+    const PLACES: usize = 8;
+    const PACKAGES: [&str; 3] = ["notes", "crm", "docs"];
+    let mut seed = 0x5eed_u64;
+    for case in 0..8 {
+        let thread_memory = PLACES * CALL_MEMORY + if case % 2 == 1 { CALL_MEMORY / 2 } else { 0 };
+        let asked: Vec<usize> = (0..PACKAGES.len()).map(|_| (4 + random_below(&mut seed, 35)) * 4 * 1024 * 1024).collect();
+        let packages: Vec<(&str, Option<usize>)> = PACKAGES.iter().zip(&asked).map(|(name, memory)| (*name, Some(*memory))).collect();
+        let settings = PoolSettings { idle_runtimes: 0, shared_thread_memory_bytes: thread_memory, ..support::shared_settings(1, PLACES) };
+        let routes = support::RoutePool::start_with(&packages, settings, "");
+        let pool = &routes.pool;
+        // The memory that each call gets: the pool cuts a route memory above the whole places of the thread.
+        let bundle = pool.current_bundle();
+        let memories: Vec<usize> = PACKAGES
+            .iter()
+            .map(|name| *bundle.route_memory.get(&ferrobase_data::PackageName::parse(name).unwrap()).expect("a route memory"))
+            .collect();
+        assert!(memories.iter().all(|memory| *memory <= PLACES * CALL_MEMORY), "case {case}: {asked:?} gave {memories:?}");
+        let mut calls = Vec::new();
+        for index in 0..12 {
+            let pick = random_below(&mut seed, PACKAGES.len() + 1);
+            let call = match PACKAGES.get(pick) {
+                Some(package) => {
+                    let gate = format!("g{index}");
+                    let call = routes.spawn_route(package, &format!("/big/{gate}"));
+                    Weighed::Route { gate, memory: memories[pick], call }
+                }
+                None => Weighed::Job(support::spawn_job(&routes.runtime, pool, "hold", support::HOUR)),
+            };
+            calls.push(call);
+        }
+        let total = calls.len();
+        support::wait_for(pool, move |counts| counts.shared_calls + counts.waiting_calls == total);
+        let placed = pool.counts().shared_calls;
+        assert!(placed > 0, "case {case}: no call has a place");
+        pool.wait_for_requests_containing_for_tests("wait:", placed);
+        let seen = pool.requests_for_tests();
+        let in_js: usize = calls
+            .iter()
+            .map(|call| match call {
+                Weighed::Route { gate, memory, .. } => {
+                    if seen.contains(&format!("wait:{gate}")) {
+                        *memory
+                    } else {
+                        0
+                    }
+                }
+                Weighed::Job(_) => 0,
+            })
+            .sum::<usize>()
+            + seen.iter().filter(|text| *text == "wait:job").count() * CALL_MEMORY;
+        assert!(in_js <= thread_memory, "case {case} ({memories:?}): the calls in their JS hold {in_js} bytes, above {thread_memory}");
+        let mut gates: Vec<String> = calls
+            .iter()
+            .filter_map(|call| match call {
+                Weighed::Route { gate, .. } => Some(gate.clone()),
+                Weighed::Job(_) => None,
+            })
+            .chain(["job".to_string()])
+            .collect();
+        let largest = calls
+            .iter()
+            .map(|call| match call {
+                Weighed::Route { memory, .. } => *memory,
+                Weighed::Job(_) => CALL_MEMORY,
+            })
+            .max()
+            .unwrap_or(0);
+        while !gates.is_empty() {
+            let at = random_below(&mut seed, gates.len());
+            pool.open_for_tests(&gates.swap_remove(at));
+        }
+        for call in calls {
+            match call {
+                Weighed::Route { call, .. } => assert_eq!(routes.status(call), 200, "case {case}"),
+                Weighed::Job(job) => assert_eq!(support::job_result(&job, "a job"), Ok("\"held\"".to_string()), "case {case}"),
+            }
+        }
+        let peaks = pool.memory_peaks_of_shared_for_tests();
+        assert_eq!(peaks.len(), 1, "case {case}");
+        assert!(
+            peaks[0] <= thread_memory,
+            "case {case} ({memories:?}): the runtimes of the thread held {} bytes, above {thread_memory}",
+            peaks[0]
+        );
+        // Each call held its runtime: the peak counts the largest of them at least.
+        assert!(peaks[0] >= largest, "case {case}: the peak {} is below the largest call, {largest} bytes", peaks[0]);
+    }
 }

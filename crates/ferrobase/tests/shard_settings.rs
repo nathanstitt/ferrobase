@@ -193,7 +193,7 @@ fn each_key_has_a_level() {
 const MEASURED_MAX_ORGS: usize = 550;
 
 /// X1 (Task 11): the default of `shard.maxOrgs` is the measured cap, in the settings of a shard with no `--set` value.
-/// The memory check binds before it with the default sizes and `shard.memoryMb`: 8192 MiB lets 56 orgs of 144 MiB open.
+/// The memory check binds before it with the default sizes and `shard.memoryMb`: 8192 MiB lets 40 orgs of 200 MiB open.
 #[test]
 fn the_default_cap_is_the_measured_one() {
     let registry = ferrobase::serve_settings::registry().unwrap();
@@ -202,6 +202,20 @@ fn the_default_cap_is_the_measured_one() {
     assert_eq!(ShardSettings::default().max_orgs, MEASURED_MAX_ORGS);
     assert_eq!(settings.memory_mb, 8192, "the measurement used the default of shard.memoryMb");
     assert_eq!(settings.org, OrgSizes::default(), "the measurement used the default sizes of an org");
+}
+
+/// The bound of `shard.maxOrgs` is `ferrobase_shard_protocol::MAX_ORGS`, the value that the router reads as the largest
+/// cap of a shard (g105 fix wave, item 4): the shard takes it, and refuses one more (the twin).
+#[test]
+fn the_bound_of_max_orgs_is_the_one_of_the_protocol() {
+    let registry = ferrobase::serve_settings::registry().unwrap();
+    let max_orgs = |value: u64| {
+        let layers = Layers { set_flags: [("shard.maxOrgs".to_string(), value.to_string())].into(), ..Layers::default() };
+        ShardSettings::resolve(&layers, &registry).map(|settings| settings.max_orgs)
+    };
+    let most = ferrobase_shard_protocol::MAX_ORGS;
+    assert_eq!(max_orgs(most).ok(), usize::try_from(most).ok(), "the shard takes the bound of the protocol");
+    assert!(max_orgs(most + 1).is_err(), "the shard refuses one more than the bound of the protocol");
 }
 
 /// S2: a key of the shard in a file of the org refuses the open with `shard_level_key`, with the key and the file: the
@@ -392,6 +406,41 @@ async fn an_admin_write_of_a_supervisor_key_is_refused() {
     close(instance).await;
 }
 
+/// A plan of the router reaches an org as a setting of the supervisor. An org write of a key that the plan sets is
+/// `shard_level_key`, with the name of the key. The twin is a key that the plan does not set. It is refused for another
+/// reason, because an org has no write of these keys yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_org_write_of_a_plan_key_is_refused() {
+    const KEYS: [(&str, &str); 2] = [("operator.permissions", r#"{"member":["backups"]}"#), ("api.tokenStepUp", "off")];
+    let org = Org::built(example_copy_with_no_js_listener());
+    for (planned, value) in KEYS {
+        let mut layers = org.layers("");
+        layers.set.insert(planned.to_string(), value.to_string());
+        let instance = open(org.spec(layers)).await.unwrap().instance;
+        for (key, write) in KEYS {
+            let answer = control(org.data.path(), "settings.set", json!({"key": key, "value": write})).await;
+            let expected = if key == planned { "shard_level_key" } else { "invalid_request" };
+            assert_eq!(code_of(&answer), Some(expected), "{key} with a plan of {planned}: {answer}");
+            if key == planned {
+                assert!(answer["error"]["message"].as_str().is_some_and(|message| message.contains(key)), "{answer}");
+            }
+        }
+        close(instance).await;
+    }
+}
+
+/// A key that the env file of the supervisor gives is held from an org write too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_org_write_of_a_key_of_the_supervisor_env_file_is_refused() {
+    let org = Org::built(example_copy_with_no_js_listener());
+    let instance = open(org.spec(org.layers("FERROBASE_API_TOKEN_STEP_UP=off\n"))).await.unwrap().instance;
+    let answer = control(org.data.path(), "settings.set", json!({"key": "api.tokenStepUp", "value": "off"})).await;
+    assert_eq!(code_of(&answer), Some("shard_level_key"), "{answer}");
+    let answer = control(org.data.path(), "settings.set", json!({"key": "operator.permissions", "value": "{}"})).await;
+    assert_eq!(code_of(&answer), Some("invalid_request"), "the twin: {answer}");
+    close(instance).await;
+}
+
 /// S4: the environment of the process is not read by an org of a shard. A child process has a `FERROBASE_SYNC_` name
 /// that is no key: a supervised instance opens, a standalone one is refused with the name, and the same name in the env
 /// file of the supervisor refuses the supervised open too (the env file is read in its place).
@@ -500,7 +549,7 @@ async fn org_sizes_reach_the_pool_and_readers() {
 
     let org = Org::built(example_copy_with_no_js_listener());
     let instance = open(org.spec(org.layers("").with_sizes(&shard.org))).await.unwrap().instance;
-    let (pool, readers, idle) = instance.sizes_for_tests();
+    let (pool, readers) = instance.sizes_for_tests();
     let mib = 1024 * 1024;
     assert_eq!(pool.write_runtimes, 3);
     assert_eq!(pool.shared_threads, 2);
@@ -508,6 +557,10 @@ async fn org_sizes_reach_the_pool_and_readers() {
     assert_eq!(pool.shared_call_memory_bytes, 8 * mib);
     assert_eq!(pool.shared_thread_memory_bytes, 40 * mib);
     assert_eq!(readers, ferrobase_data::Readers { open: 3, max_idle: 3 }, "Options::readers");
+    // The reads of the org after its open hold readers at times: the count is taken when no read holds one. The wait
+    // blocks, so it leaves this worker of the runtime to the other tasks.
+    let idle = tokio::task::block_in_place(|| instance.idle_readers_when_free_for_tests(HANG_GUARD));
+    let idle = idle.unwrap_or_else(|| panic!("a read still holds a reader after {HANG_GUARD:?}"));
     assert!((1..=3).contains(&idle), "the pool of readers keeps at most 3: {idle}");
     close(instance).await;
 }
@@ -522,13 +575,13 @@ async fn default_org_sizes_open_an_app_with_jobs() {
         shared_threads: 1,
         runtime_memory_mb: 64,
         shared_call_memory_mb: 16,
-        shared_thread_memory_mb: 64,
+        shared_thread_memory_mb: 80,
         readers: 2,
     };
     let org = Org::built(example_copy_with_no_js_listener());
     let opened = open(org.spec(org.layers(""))).await;
     let instance = opened.unwrap_or_else(|error| panic!("the default sizes open the example: {error:#}")).instance;
-    let (pool, readers, _) = instance.sizes_for_tests();
+    let (pool, readers) = instance.sizes_for_tests();
     assert_eq!(OrgSizes::default(), expected, "ruling 11, with 2 write runtimes");
     assert_eq!((pool.write_runtimes, pool.server_sessions, pool.shared_threads), (2, 1, 1), "the pool of the defaults");
     assert_eq!(pool.runtime.memory_bytes, 64 * 1024 * 1024);

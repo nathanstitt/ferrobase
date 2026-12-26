@@ -7,6 +7,8 @@
 //! by the tasks that follow.
 
 pub mod auth;
+pub mod caldav;
+pub mod carddav;
 pub mod copy;
 pub mod dead_props;
 pub mod error;
@@ -16,12 +18,17 @@ pub mod if_header;
 pub mod locks;
 pub mod mapping;
 pub mod methods;
+pub mod names;
+pub mod object;
+pub(crate) mod parent;
 pub mod path;
+pub mod principal_reports;
 pub mod privileges;
 pub mod props;
 mod registries;
 pub mod resolve;
 pub mod router;
+pub(crate) mod seen;
 mod settings;
 pub mod state;
 pub mod sync;
@@ -96,6 +103,12 @@ pub const DECL: PackageDecl = PackageDecl {
             key_type: ConfigType::Int,
             default: Some("1000"),
             description: "The most hrefs in one multiget",
+        },
+        KeyDecl {
+            key: "maxAnswerBytes",
+            key_type: ConfigType::Int,
+            default: Some("67108864"),
+            description: "The most bytes of the answer body of one REPORT",
         },
         KeyDecl {
             key: "maxTreeItems",
@@ -203,12 +216,22 @@ impl RustPackage for Dav {
             };
             state.walks.start("resume", tracing::Instrument::instrument(resume, span.clone()));
             state.walks.start("trim", tracing::Instrument::instrument(trim::daily(state.clone()), span));
-            Ok(PackageHandle::new(move || Box::pin(async move { state.walks.stop().await })))
+            Ok(PackageHandle::new(move || {
+                Box::pin(async move {
+                    state.walks.stop().await;
+                    state.names.stop().await;
+                })
+            }))
         })
     }
 
     fn registry_types(&self) -> Option<&'static str> {
         Some(include_str!("../dav-registries.d.ts"))
+    }
+
+    /// The group member check of cards on every write path (plan dav-4, Task 3c; the module `carddav::guard`).
+    fn guard(&self, cx: &Arc<PackageContext>) -> Option<Arc<dyn ferrobase_packages::package_guard::RustGuard>> {
+        Some(Arc::new(carddav::guard::CardGuard::new(cx.clone())))
     }
 }
 

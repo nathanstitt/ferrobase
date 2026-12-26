@@ -49,12 +49,17 @@ pub struct Common {
     /// FERROBASE_HTTP_PUBLIC_URL.
     #[arg(long, value_name = "URL")]
     pub public_url: Option<String>,
-    /// With no server: the .env file of the settings; the default is <data>/.env when it exists.
-    #[arg(long, value_name = "PATH")]
+    /// With no server: the .env file of the settings; the default is `<data>/.env` when it exists.
+    // `help` keeps the backticks of rustdoc out of `--help`; so below.
+    #[arg(long, value_name = "PATH", help = "With no server: the .env file of the settings; the default is <data>/.env when it exists")]
     pub env_file: Option<PathBuf>,
-    /// With no server: the configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it
+    /// With no server: the configuration file (TOML) of the settings; the default is `<data>/ferrobase.toml` when it
     /// exists.
-    #[arg(long, value_name = "PATH")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "With no server: the configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it exists"
+    )]
     pub config: Option<PathBuf>,
 }
 
@@ -136,6 +141,22 @@ pub enum AuthCommand {
         #[arg(long)]
         off: bool,
     },
+    /// Set or clear the demo marker of a user: the one package whose route can start a session of the user with no proof.
+    #[command(group(ArgGroup::new("marker").required(true).args(["package", "clear"])))]
+    SetDemo {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// The package name.
+        #[arg(long)]
+        package: Option<String>,
+        /// Clear the marker.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Disable a user: each session ends.
     Disable {
         /// The data directory and the output.
@@ -154,7 +175,7 @@ pub enum AuthCommand {
         #[arg(long)]
         user: String,
     },
-    /// Delete a user.
+    /// Delete a user. The server must run: the delete runs the offboard of the packages.
     DeleteUser {
         /// The data directory and the output.
         #[command(flatten)]
@@ -162,6 +183,15 @@ pub enum AuthCommand {
         /// An id or an email.
         #[arg(long)]
         user: String,
+        /// The new owner of the user's rows (an id or an email). Without it the rows stay with the deleted user.
+        #[arg(long)]
+        transfer_to: Option<String>,
+        /// The options for the offboard of the packages: one JSON object of at most 4096 bytes.
+        #[arg(long)]
+        options: Option<String>,
+        /// Run all of the delete and roll it back: the answer has the counts, and nothing changes.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// End each session of a user.
     EndSessions {
@@ -209,8 +239,8 @@ pub enum AuthCommand {
         /// --key-out first. Set FERROBASE_SECRET_KEY to it (or give that file as --env-file) before the next start.
         #[arg(long)]
         to_env: bool,
-        /// With --to-env: a new file (mode 0600) for the line FERROBASE_SECRET_KEY=<key>, written before the rotation.
-        #[arg(long)]
+        /// With --to-env: a new file (mode 0600) for the line `FERROBASE_SECRET_KEY=<key>`, written before the rotation.
+        #[arg(long, help = "With --to-env: a new file (mode 0600) for the line FERROBASE_SECRET_KEY=<key>, written before the rotation")]
         key_out: Option<PathBuf>,
     },
     /// For a lost master key, with no server: a new master key and signing key; each TOTP enrolment, recovery code,
@@ -372,9 +402,12 @@ pub enum ApiTokenCommand {
 #[derive(Debug, Subcommand)]
 pub enum ProviderCommand {
     /// Make or change a provider. For `oidc` the server reads the discovery document of the issuer first. The client
-    /// secret comes from stdin or a file, never from an argument; FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET of the
+    /// secret comes from stdin or a file, never from an argument; `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` of the
     /// server's environment wins over it.
-    #[command(group(ArgGroup::new("secret").required(true).args(["client_secret_stdin", "client_secret_file"])))]
+    #[command(
+        group(ArgGroup::new("secret").required(true).args(["client_secret_stdin", "client_secret_file"])),
+        about = "Make or change a provider. For `oidc` the server reads the discovery document of the issuer first. The client secret comes from stdin or a file, never from an argument; FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET of the server's environment wins over it"
+    )]
     Set {
         /// The data directory and the output.
         #[command(flatten)]
@@ -384,8 +417,8 @@ pub enum ProviderCommand {
         /// `oidc` or `github`.
         #[arg(long)]
         kind: String,
-        /// The issuer URL (oidc), such as https://accounts.google.com.
-        #[arg(long)]
+        /// The issuer URL (oidc), such as <https://accounts.google.com>.
+        #[arg(long, help = "The issuer URL (oidc), such as https://accounts.google.com")]
         issuer: Option<String>,
         /// The client id at the provider.
         #[arg(long)]
@@ -448,6 +481,7 @@ impl AuthCommand {
             | AuthCommand::SetPassword { common, .. }
             | AuthCommand::SetRole { common, .. }
             | AuthCommand::SetSuperuser { common, .. }
+            | AuthCommand::SetDemo { common, .. }
             | AuthCommand::Disable { common, .. }
             | AuthCommand::Enable { common, .. }
             | AuthCommand::DeleteUser { common, .. }
@@ -570,9 +604,24 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         }
         AuthCommand::SetRole { user, role, .. } => Ok(("user.set_role".into(), json!({"user": user, "role": role}))),
         AuthCommand::SetSuperuser { user, on, .. } => Ok(("user.set_superuser".into(), json!({"user": user, "on": on}))),
+        // `--clear` sends no package: the op clears the marker. Clap takes exactly one of the two flags.
+        AuthCommand::SetDemo { user, package, .. } => Ok(("user.set_demo".into(), json!({"user": user, "package": package}))),
         AuthCommand::Disable { user, .. } => user_op("user.disable", user),
         AuthCommand::Enable { user, .. } => user_op("user.enable", user),
-        AuthCommand::DeleteUser { user, .. } => user_op("user.delete", user),
+        AuthCommand::DeleteUser { user, transfer_to, options, dry_run, .. } => {
+            let mut args = json!({"user": user});
+            if let Some(to) = transfer_to {
+                args["transfer_to"] = Value::from(to.as_str());
+            }
+            if let Some(options) = options {
+                // The op checks that it is an object and its size.
+                args["options"] = ferrobase_json::from_str(options).context("--options must be JSON")?;
+            }
+            if *dry_run {
+                args["dry_run"] = Value::Bool(true);
+            }
+            Ok(("user.delete".into(), args))
+        }
         AuthCommand::EndSessions { user, .. } => user_op("user.end_sessions", user),
         AuthCommand::ResetMfa { user, .. } => user_op("user.reset_mfa", user),
         AuthCommand::Token { user, refresh, .. } => Ok(("session.token".into(), json!({"user": user, "refresh": refresh}))),
@@ -608,7 +657,7 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         }
         AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
         AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
-            let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
+            let value = ferrobase_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
             Ok(("settings.set".into(), json!({"key": key, "value": value})))
         }
         AuthCommand::Events { user, event, since, limit, .. } => {
@@ -908,7 +957,7 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
 
 /// The blocking work of [`reset_directly`].
 fn reset_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Value> {
-    let (settings, env) = match direct_settings(data, inputs)? {
+    let (settings, env, max_change_bytes) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(answer),
     };
@@ -925,7 +974,7 @@ fn reset_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Value> {
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     // No `Auth` here (the key is lost): the user changes that are left stay in their table for the next start, and the
     // reset ends each session, which is more than any of them asks (review 15, item 1).
-    let database = open_database(data, &settings.manager_roles, Box::new(|_| {}))?;
+    let database = open_database(data, &settings.manager_roles, max_change_bytes, Box::new(|_| {}))?;
     // The sealed values of the Rust packages go too (ruling 5 of plan mail-1b).
     let wrapped = crate::rust_packages::wrapped_tables()?;
     // The op's code goes to the answer: `invalid_request` for a key that fits (review 12, item 8).
@@ -994,7 +1043,7 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
 /// `Auth` with no sockets, and the same `dispatch` as the socket with the actor `cli`. The next start reads the result.
 /// The settings of the direct path: the flags of `common`, the environment, the `.env` file and `--app`. A settings
 /// error keeps its code (review 11, item 6): a missing public URL is `invalid_request`.
-fn direct_settings(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<(AuthSettings, EnvValues), Value>> {
+fn direct_settings(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<(AuthSettings, EnvValues, u64), Value>> {
     let start = AuthStart {
         flags: inputs.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
         set: Vec::new(),
@@ -1049,7 +1098,7 @@ fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Re
     if let Some(conn) = crate::operation::record::read_only(data)? {
         ferrobase_migrate::refuse_old_builtin_ledger(&conn).map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
     }
-    let (settings, env) = match direct_settings(data, inputs)? {
+    let (settings, env, max_change_bytes) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(Err(answer)),
     };
@@ -1061,7 +1110,7 @@ fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Re
     // The user changes that a stop left, and those of this command, reach the same handler as in `serve` (review 15,
     // item 1).
     let user_changes = UserChanges::new();
-    let database = open_database(data, &settings.manager_roles, user_changes.callback())?;
+    let database = open_database(data, &settings.manager_roles, max_change_bytes, user_changes.callback())?;
     // A master key rotation that a stop cut (spec 10), as at the start of `serve`.
     let master = master.settle(data, &database, &source).map_err(|error| anyhow::anyhow!(error.message))?;
     let auth = Auth::open(AuthParts {
@@ -1079,6 +1128,8 @@ fn open_direct_blocking(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Re
         repeat_keys: crate::npm_settings::repeat_keys_of(&inputs.secret_keys),
         env,
         package_wrapped: wrapped,
+        // The direct path serves no request: its throttle counts as a server's does.
+        throttles: ferrobase_auth::throttle::Throttles::Counted,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
@@ -1115,7 +1166,7 @@ async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobas
     if not_checked {
         eprintln!("{}", crate::seat_code::NOT_CHECKED);
     }
-    let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
+    let request: ControlRequest = ferrobase_json::from_value(line.clone()).context("the request")?;
     let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
     // The changes of this command are handled before the database closes; a row that is still left goes at the next
     // start.
@@ -1142,6 +1193,7 @@ fn seat_granting(line: &Value) -> bool {
 fn open_database(
     data: &Path,
     manager_roles: &[String],
+    max_change_bytes: u64,
     on_user_changes: Box<dyn Fn(Vec<ferrobase_data::UserChange>) + Send>,
 ) -> anyhow::Result<Database> {
     let compiled = core_package::compiled_schema(manager_roles).context("the core schema")?;
@@ -1149,7 +1201,7 @@ fn open_database(
     schema.validate().context("the core schema")?;
     let db_dir = data.join("db");
     // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
-    let database = Database::open(&db_dir, schema, Options { on_user_changes, ..Options::default() })
+    let database = Database::open(&db_dir, schema, Options { on_user_changes, max_change_bytes, ..Options::default() })
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
     let migrations = vec![core_package::migrations()];
     database

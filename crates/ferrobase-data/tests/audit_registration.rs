@@ -8,15 +8,15 @@ use crate::support;
 use std::collections::BTreeSet;
 
 use ferrobase_data::{
-    AuditEntry, AuditRegistration, AuditSet, Authority, CollectionName, Database, Op, Options, PackageName, Peers, Row, Schema, Value,
-    test_id,
+    AuditEntry, AuditInstall, AuditRegistration, AuditSet, Authority, CollectionName, Database, Op, Options, PackageName, Peers, Row,
+    Schema, Value, test_id,
 };
 
 /// The core: `users` (each signed-in user reads it), `user_groups` (each user but a guest reads it) and `audit`.
 const CORE: &str = r#"{"formatVersion":7,"collections":{
     "users":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "user_groups":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":null,"update":null,"delete":null}},
-    "audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
+    "audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// `other/things`, of a peer of `demo`.
 const OTHER: &str = r#"{"formatVersion":7,"collections":{
@@ -37,6 +37,7 @@ const DEMO: &str = r#"{"formatVersion":7,"collections":{
         "board":{"type":"relation","target":"boards","required":true,"onDelete":"cascade"},
         "team":{"type":"relation","target":"teams","required":true,"onDelete":"cascade"},
         "loose":{"type":"relation","target":"teams","required":false,"onDelete":"setNull"},
+        "guarded":{"type":"relation","target":"teams","required":true,"onDelete":"cascade","read":{"_user":{"role":{"_eq":"admin"}}}},
         "thing":{"type":"relation","target":"other/things","required":true,"onDelete":"cascade"}
     },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}},
     "open_notes":{"fields":{
@@ -73,7 +74,9 @@ fn reg(collection: &str, fields: &[&str], parent: Option<&str>) -> AuditRegistra
         package: package("demo"),
         collection: collection.to_string(),
         fields: fields.iter().map(|field| (*field).to_string()).collect(),
+        redact: Vec::new(),
         parent: parent.map(str::to_string),
+        readers: ferrobase_data::AuditReaders::Rule,
     }
 }
 
@@ -134,6 +137,50 @@ fn a_field_that_cannot_be_recorded_is_refused() {
     assert_eq!(set.get(&collection("demo/notes")).unwrap().fields, ["title", "owner"]);
 }
 
+/// X3 (audit-read Task 4): a redacted field that is also recorded, a system column, a field that the collection does
+/// not have, a field given two times, and a count of recorded and redacted fields together out of 1 to 64 are refused.
+/// A redacted field may have a field read rule, and `fields` may be empty when `redact` is not.
+#[test]
+fn a_redacted_field_is_checked() {
+    let one = |fields: &[&str], redact: &[&str]| {
+        let redact = redact.iter().map(|field| (*field).to_string()).collect();
+        refused(&[AuditRegistration { redact, ..reg("notes", fields, None) }])
+    };
+    assert_eq!(one(&["title"], &["title"]), "the field \"title\" of demo/notes is both recorded and redacted");
+    assert_eq!(one(&["title"], &["id"]), "the field \"id\" of demo/notes is a system column");
+    assert_eq!(one(&["title"], &["_seq"]), "the field \"_seq\" of demo/notes is a system column");
+    assert_eq!(one(&["title"], &["nope"]), "the collection demo/notes has no field \"nope\"");
+    assert_eq!(one(&["title"], &["secret", "secret"]), "the field \"secret\" of demo/notes is given two times");
+    assert_eq!(one(&[], &[]), "the registration of demo/notes names 0 fields; it names 1 to 64");
+    let many: Vec<String> = (0..64).map(|index| format!("f{index}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(one(&["title"], &many), "the registration of demo/notes names 65 fields; it names 1 to 64");
+    // The twins: a redacted field with a read rule, also with no recorded field, is accepted, in its order.
+    for fields in [&["title"][..], &[]] {
+        let registration = AuditRegistration { redact: vec!["secret".into(), "owner".into()], ..reg("notes", fields, None) };
+        let set = AuditSet::checked(&schema(), &[registration]).unwrap();
+        let entry = set.get(&collection("demo/notes")).unwrap();
+        assert_eq!(entry.fields, fields);
+        assert_eq!(entry.redact, ["secret", "owner"]);
+    }
+}
+
+/// X4 (audit-read Task 4, fix round 1): each reader of a row reads its `parent` column, so a parent that is redacted or
+/// that has a field read rule is refused.
+#[test]
+fn a_parent_that_hides_its_value_is_refused() {
+    let redacted = AuditRegistration { redact: vec!["team".into()], ..reg("notes", &["title"], Some("team")) };
+    assert_eq!(refused(&[redacted]), "the parent \"team\" of demo/notes is redacted: each reader of a row reads its parent");
+    assert_eq!(
+        refused(&[reg("notes", &["title"], Some("guarded"))]),
+        "the parent \"guarded\" of demo/notes has a read rule: each reader of a row reads its parent"
+    );
+    // The twins: the same parent with no redact, and a redacted field that is not the parent, are accepted.
+    assert!(AuditSet::checked(&schema(), &[reg("notes", &["title"], Some("team"))]).is_ok());
+    let other = AuditRegistration { redact: vec!["guarded".into()], ..reg("notes", &["title"], Some("team")) };
+    assert!(AuditSet::checked(&schema(), &[other]).is_ok());
+}
+
 /// R4 (spec 3.3, fifth item): a parent that is not a field, not a relation, not required, or that points to a collection
 /// of another package is refused.
 #[test]
@@ -173,7 +220,15 @@ fn a_parent_that_the_cheap_check_does_not_prove_wider_is_accepted() {
         ],
     )
     .unwrap();
-    assert_eq!(set.get(&collection("demo/notes")), Some(&AuditEntry { fields: vec!["title".into()], parent: Some("group_id".into()) }));
+    assert_eq!(
+        set.get(&collection("demo/notes")),
+        Some(&AuditEntry {
+            fields: vec!["title".into()],
+            redact: Vec::new(),
+            parent: Some("group_id".into()),
+            readers: ferrobase_data::AuditReaders::Rule
+        })
+    );
     assert_eq!(set.get(&collection("demo/open_notes")).and_then(|entry| entry.parent.clone()), Some("owner".into()));
     assert!(AuditSet::checked(&schema(), &[reg("notes", &["title"], Some("team"))]).is_ok());
 }
@@ -225,11 +280,11 @@ fn an_install_changes_the_set_of_the_next_batches_only() {
     let (db, _dir) = open();
     assert_eq!(insert_and_count(&db, "demo/projects", "p1"), 0, "before the install, projects is not recorded");
 
-    assert!(db.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap());
+    assert_eq!(db.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap(), AuditInstall::Installed);
     assert_eq!(addresses(db.schema().audit()), ["demo/projects", "demo/teams"]);
     assert_eq!(insert_and_count(&db, "demo/projects", "p2"), 1, "after the install, a write of projects writes its row");
 
-    assert!(db.install_audit(Vec::new(), 2).unwrap());
+    assert_eq!(db.install_audit(Vec::new(), 2).unwrap(), AuditInstall::Installed);
     assert_eq!(addresses(db.schema().audit()), ["demo/teams"]);
     assert_eq!(insert_and_count(&db, "demo/projects", "p3"), 0, "after the install that drops it, no row");
     assert_eq!(insert_and_count(&db, "demo/teams", "t1"), 1, "the declared part stays");
@@ -258,11 +313,11 @@ fn a_refused_install_keeps_the_set() {
 #[test]
 fn an_install_of_an_older_generation_keeps_the_newer_set() {
     let (db, _dir) = open();
-    assert!(db.install_audit(vec![reg("projects", &["name"], None)], 2).unwrap());
+    assert_eq!(db.install_audit(vec![reg("projects", &["name"], None)], 2).unwrap(), AuditInstall::Installed);
 
     let installed = db.install_audit(vec![reg("boards", &["name"], None)], 1).unwrap();
 
-    assert!(!installed, "an older install answers false");
+    assert_eq!(installed, AuditInstall::Stale, "an older install is stale");
     assert_eq!(
         (addresses(db.schema().audit()), db.schema().audit().stamp()),
         (vec!["demo/projects".to_string(), "demo/teams".to_string()], 2)
@@ -270,6 +325,21 @@ fn an_install_of_an_older_generation_keeps_the_newer_set() {
     assert_eq!(insert_and_count(&db, "demo/boards", "b1"), 0, "the older set is not installed");
     assert_eq!(insert_and_count(&db, "demo/projects", "p1"), 1, "the newer set stays");
 
-    assert!(db.install_audit(vec![reg("boards", &["name"], None)], 2).unwrap(), "the same stamp installs");
+    assert_eq!(db.install_audit(vec![reg("boards", &["name"], None)], 2).unwrap(), AuditInstall::Installed, "the same stamp installs");
     assert_eq!(addresses(db.schema().audit()), ["demo/boards", "demo/teams"]);
+}
+
+/// R11 (CI fix 5): an install that reaches the writer after its orderly stop (a stop of the server at once after a swap)
+/// answers `Stopped`, not `server_busy`: no batch reads a set any more. A writer that died still refuses with
+/// `server_busy`.
+#[test]
+fn an_install_after_the_stop_of_the_writer_answers_stopped() {
+    let (db, _dir) = open();
+    db.close().unwrap();
+    assert_eq!(db.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap(), AuditInstall::Stopped);
+
+    let (died, _dir) = open();
+    died.kill_writer_for_tests();
+    let error = died.install_audit(vec![reg("projects", &["name"], None)], 1).unwrap_err();
+    assert_eq!(error.code, "server_busy", "{error:?}");
 }

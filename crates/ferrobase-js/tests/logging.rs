@@ -3,8 +3,8 @@
 //! runtime.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The pool and the writer
-//! share a held timer, and the jobs have a `TestClock`: no limit comes by real time. A test waits on `Pool::settled()`,
-//! on `Jobs::idle()`, on a request that the pool recorded, or on a gate that it opens. `HANG_GUARD` is a failure path
+//! share a held timer, and the jobs have a `TestClock`: no limit comes by real time. A test waits on `Jobs::idle()` of
+//! the job runner or of the after runner, on a request that the pool recorded, or on a gate that it opens. `HANG_GUARD` is a failure path
 //! only.
 use crate::data_support;
 use crate::support;
@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, NewJob, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, TestClock,
-    User, Value, WriteError, Written, test_id,
+    Authority, CollectionName, Database, Durability, HookDeadline, HookError, HookSession, HookTimer, NewJob, Op, Options, Origin,
+    PackageName, Row, RowId, Schema, ServerCode, TestClock, TimeoutKind, User, Value, WriteError, Written, test_id,
 };
 use ferrobase_js::{JobSettings, Jobs, Pool, PoolSettings};
 use ferrobase_testlog::{Captured, Capturing, Event, Span};
@@ -84,14 +84,15 @@ fn settings() -> PoolSettings {
     }
 }
 
-/// The server of a test: a database whose commits go to the `after` listener of the pool, the pool attached to it, and
-/// the job runner (concurrency 2). The capture of the log starts before the pool, so each thread of the pool sends its
-/// events to it.
+/// The server of a test: a database whose commits store the `after` runs of the pool, the pool attached to it, the job
+/// runner (concurrency 2) and the after runner. The capture of the log starts before the pool, so each thread of the
+/// pool sends its events to it.
 struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    after: Arc<Jobs>,
     clock: TestClock,
     timer: Arc<TestTimer>,
     logs: Capturing,
@@ -106,13 +107,7 @@ fn server(code: &str) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(clock.clone()), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -120,7 +115,8 @@ fn server(code: &str) -> Server {
     pool.attach(db.clone());
     let job_settings = JobSettings { concurrency: 2, ..JobSettings::for_pool(&settings()) };
     let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
-    Server { _dir: dir, db, pool, jobs, clock, timer, logs }
+    let after = support::after_runner(&pool, &db);
+    Server { _dir: dir, db, pool, jobs, after, clock, timer, logs }
 }
 
 /// A client write of alice with the request id `request_id`, as the sync server makes it: the session, the guards,
@@ -128,11 +124,11 @@ fn server(code: &str) -> Server {
 fn write(pool: &Arc<Pool>, db: &Database, request_id: &str, ops: Vec<Op>) -> Result<Written, WriteError> {
     let user = alice();
     let mut session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
+    let origin = Origin::client(request_id.to_string(), user.clone());
     if let Some(session) = session.as_mut() {
         let old = vec![None; ops.len()];
-        pool.guard(session.as_mut(), &user, request_id, &ops, &old)?;
+        pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
     }
-    let origin = Origin::new(request_id.to_string(), Some(user.clone()));
     db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
 }
 
@@ -154,7 +150,7 @@ impl Server {
     }
 
     async fn settle(&self) {
-        if tokio::time::timeout(HANG_GUARD, self.pool.settled()).await.is_err() {
+        if tokio::time::timeout(HANG_GUARD, self.after.idle()).await.is_err() {
             panic!("the after runs did not settle in {HANG_GUARD:?}; counts {:?}", self.pool.counts());
         }
     }
@@ -209,6 +205,41 @@ fn assert_common(span: &Span, kind: &str, level: tracing::Level) {
     assert_eq!(field(span, "build_id"), "engine-test", "{span:?}");
     assert!(field(span, "duration_us").parse::<u64>().is_ok(), "{span:?}");
     assert!(span.fields.contains_key("depth"), "{span:?}");
+}
+
+/// G115c: each hook span has the CPU time that the writer counts for the call. A call that the engine did not run has no
+/// CPU time of its own: the span has its wall time, and says so with `cpu_measured`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_hook_span_has_cpu_us() {
+    let server = server(
+        "import { hooks } from 'ferrobase:server'
+hooks.guard('notes/notes', 'create', () => {})
+hooks.before('notes/notes', 'create', async () => { await __test.wait('g') })
+hooks.beforeCommit('notes/notes', () => {})
+",
+    );
+    server.pool.gate_hooks_for_tests("g");
+    let written = server.write_on_thread("c1", vec![insert_note("n1", "title")]);
+    seen(&server.pool, "wait:g");
+    // The `before` hook uses 7 ms of CPU time and 27 ms of wall time; the other hooks use none.
+    server.timer.advance(Duration::from_millis(7));
+    server.timer.advance_wall(Duration::from_millis(20));
+    server.pool.open_for_tests("g");
+    within_guard(&written, "the write").unwrap();
+    // A zero CPU budget refuses the call before it starts.
+    let mut lease = server.pool.lease().unwrap_or_else(|_| panic!("the pool gave no lease"));
+    let refused = HookDeadline { cpu: Some(Duration::ZERO), wall: server.timer.now() + Duration::from_secs(3600) };
+    let outcome = lease.call(support::before_create(support::note("n2", "x")), &mut support::MemoryTx::default(), refused);
+    assert_eq!(outcome.reply, Err(HookError::Timeout(TimeoutKind::Cpu)));
+    drop(lease);
+    let logs = server.logs.captured();
+    for (name, cpu_us) in [("ferrobase.guard", "0"), ("ferrobase.before", "7000"), ("ferrobase.before_commit", "0")] {
+        let span = only(&logs, name, "request_id", "c1");
+        assert_eq!(field(span, "cpu_us"), cpu_us, "{span:?}");
+        assert!(!span.fields.contains_key("cpu_measured"), "{span:?}");
+    }
+    let span = only(&logs, "ferrobase.before", "request_id", "pool-test");
+    assert_eq!((field(span, "cpu_us"), field(span, "cpu_measured")), ("0", "false"), "{span:?}");
 }
 
 /// G1. Each kind of call has its span, at its level, with its fields and its outcome.

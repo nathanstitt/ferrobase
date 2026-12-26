@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 /// A server of `app` on `data` with `more` arguments, JSON logs on stderr and held limits, and the receiver of each
 /// line of its stderr, as JSON.
-fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Receiver<Value>, String) {
+pub(crate) fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Receiver<Value>, String) {
     let mut command = ferrobase(&[
         "serve",
         "--app",
@@ -58,7 +58,7 @@ fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Receiver<Value>, St
 }
 
 /// The next event of `lines` whose field `event` is one of `names`. `HANG_GUARD` is a failure path only.
-fn next_event(lines: &Receiver<Value>, names: &[&str]) -> Value {
+pub(crate) fn next_event(lines: &Receiver<Value>, names: &[&str]) -> Value {
     loop {
         match lines.recv_timeout(HANG_GUARD) {
             Ok(line) if names.iter().any(|name| line["fields"]["event"] == *name) => return line,
@@ -68,7 +68,7 @@ fn next_event(lines: &Receiver<Value>, names: &[&str]) -> Value {
     }
 }
 
-fn sighup(server: &Server) {
+pub(crate) fn sighup(server: &Server) {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(server.child.id()).unwrap());
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
 }
@@ -80,7 +80,7 @@ fn rejecting(reason: &str) -> String {
     )
 }
 
-fn set_server_code(app: &Path, code: &str) {
+pub(crate) fn set_server_code(app: &Path, code: &str) {
     std::fs::write(app.join("packages/notes/server/index.ts"), code).unwrap();
 }
 
@@ -556,7 +556,7 @@ async fn a_reload_that_drops_an_audit_entry_stops_its_rows_after_the_install() {
     // The installs of the start come before this line; the install of the reload follows the swap, before or after the
     // line `reloaded`.
     next_event(&lines, &["reload_requested"]);
-    let ends = ["reloaded", "reload_failed", "schema_changed", "audit_installed", "audit_install_failed"];
+    let ends = ["reloaded", "reload_failed", "schema_changed", "audit_installed", "audit_install_failed", "audit_install_after_stop"];
     let (first, second) = (next_event(&lines, &ends), next_event(&lines, &ends));
     let mut seen = [first["fields"]["event"].clone(), second["fields"]["event"].clone()];
     seen.sort_by_key(ToString::to_string);

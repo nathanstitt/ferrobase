@@ -177,6 +177,20 @@ impl FileService {
         &self.thumbs
     }
 
+    /// The service with the thumbnail work that the server code of the app shares (default: a work of its own).
+    #[must_use]
+    pub(crate) fn with_thumbs(mut self, thumbs: Arc<ThumbWork>) -> FileService {
+        self.thumbs = thumbs;
+        self
+    }
+
+    /// (feature `test-support`) The thumbnail service that server code gets, on the work and the clock of this service.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn app_thumbs(&self) -> Arc<dyn ferrobase_js::AppThumbs> {
+        Arc::new(crate::thumbs_bridge::AppThumbService { work: self.thumbs.clone(), clock: self.clock.clone() })
+    }
+
     /// The service that answers a download of a store with presigned URLs with a 302 (ruling 12). Default: no.
     #[must_use]
     pub fn with_redirect(mut self, redirect: bool) -> FileService {
@@ -241,7 +255,7 @@ impl Drop for TrimGuard {
 
 /// The file routes: the upload `POST /api/files`, `POST /api/files/sign`, `GET /api/files/limits`, the download and the
 /// thumbnail. The two file paths of the v1 data API (plan remote-cli-1, ruling 26) are routes of `data_http`, which runs
-/// the same answers ([`v1_upload_answer`], [`v1_download_answer`]) with the scope of ruling 30.
+/// the same answers (`v1_upload_answer`, `v1_download_answer`) with the scope of ruling 30.
 pub fn router(service: Arc<FileService>) -> Router {
     Router::new()
         .route("/api/files", post(upload))
@@ -532,7 +546,7 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
     };
     // The files service is taken after the body, so that a slow body does not hold an old service.
     let Some(files) = (service.files)() else { return busy() };
-    let ids = match serde_json::from_slice::<SignRequest>(&bytes) {
+    let ids = match ferrobase_json::from_slice::<SignRequest>(&bytes) {
         Ok(request) if (1..=SIGN_IDS).contains(&request.ids.len()) => request.ids,
         Ok(_) => return refuse(400, "invalid_request", "send 1 to 100 ids"),
         Err(_) => return refuse(400, "invalid_request", "the body must be {\"ids\": [...]} with texts"),

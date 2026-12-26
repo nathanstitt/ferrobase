@@ -1,0 +1,9 @@
+{
+    "name": "ferrobase-example-after-burst",
+    "private": true,
+    "version": "0.0.0",
+    "description": "The zod (MIT) that the example after_burst bundles: install with pnpm install --frozen-lockfile.",
+    "dependencies": {
+        "zod": "4.6.7"
+    }
+}

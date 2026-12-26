@@ -16,7 +16,7 @@ use ferrobase_auth::{
     },
     settings::AuthSettings,
     test_support::{SettingsPatch, TestAuth},
-    throttle::{LimitClass, MAX_KEYS, Throttle, ThrottleKey},
+    throttle::{LimitClass, MAX_KEYS, Throttle, ThrottleKey, Throttles},
 };
 use ferrobase_sync::test_support::TestClock;
 use ipnet::IpNet;
@@ -401,6 +401,45 @@ fn class_g_counts_each_call_by_user_id() {
 }
 
 #[test]
+fn a_ceiling_counts_with_the_limit_of_the_call() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let key = ThrottleKey::Ceiling("demo\u{0}01USERAAAAAAAAAAAAAAAAAAAA".to_string());
+    let hour = Duration::from_secs(3600);
+    for _ in 0..3 {
+        throttle.check_ceiling(&key, 3, hour).expect("below the ceiling");
+    }
+    let retry = limited(throttle.check_ceiling(&key, 3, hour));
+    assert!((1..=3600).contains(&retry), "{retry}");
+    throttle.check_ceiling(&ThrottleKey::Ceiling("demo\u{0}other".to_string()), 3, hour).expect("another key is not counted");
+    for class in [LimitClass::A, LimitClass::G, LimitClass::K] {
+        throttle.check(class, &key).expect("no class counts a ceiling key");
+    }
+    clock.advance(hour);
+    throttle.check_ceiling(&key, 3, hour).expect("the window passed");
+    assert_eq!(format!("{key:?}"), "Ceiling(..)");
+}
+
+#[test]
+fn class_k_counts_each_request_by_address_and_by_email() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let a = address("198.51.100.7");
+    for _ in 0..30 {
+        throttle.check(LimitClass::K, &a).expect("below the limit");
+    }
+    limited(throttle.check(LimitClass::K, &a));
+    for _ in 0..5 {
+        throttle.check(LimitClass::K, &name(1)).expect("below the limit");
+    }
+    limited(throttle.check(LimitClass::K, &name(1)));
+    throttle.check(LimitClass::M, &name(1)).expect("class M has its own map");
+    clock.advance(Duration::from_secs(15 * 60));
+    throttle.check(LimitClass::K, &a).expect("the window passed");
+    throttle.check(LimitClass::K, &name(1)).expect("the window passed");
+}
+
+#[test]
 fn class_l_window_opens_on_the_clock() {
     let clock = TestClock::at(1_700_000_000_000);
     let throttle = throttle(&clock);
@@ -449,6 +488,45 @@ fn throttle_map_bound() {
     assert_eq!(throttle.len(LimitClass::A, &newest), MAX_KEYS);
     // Another map is not filled by this one.
     assert_eq!(throttle.len(LimitClass::A, &address("198.51.100.7")), 0);
+}
+
+/// Task 5c of plan test-e2e: a held throttle (`Throttles::Held`, the default of `ferrobase test-server`) allows each request
+/// of each class of auth and counts nothing, also past each limit; class L (the package listeners, no limit of auth)
+/// still counts. The twin, a counted throttle, refuses the same requests.
+#[test]
+fn a_held_throttle_allows_each_class_of_auth_and_counts_class_l() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let counted = Throttle::with_throttles(&settings(), Arc::new(clock.clone()), Throttles::Counted);
+    let held = Throttle::with_throttles(&settings(), Arc::new(clock.clone()), Throttles::Held);
+    let (client, target, step) = (address("198.51.100.7"), name(1), ThrottleKey::Pending([7; 32]));
+    let each_request =
+        [(LimitClass::M, &client, 31), (LimitClass::M, &target, 4), (LimitClass::G, &client, 601), (LimitClass::R, &client, 3001)];
+    for (class, key, requests) in each_request {
+        for _ in 0..requests - 1 {
+            held.check(class, key).expect("held");
+            counted.check(class, key).expect("below the limit");
+        }
+        held.check(class, key).unwrap_or_else(|error| panic!("{class:?} held past the limit: {error}"));
+        limited(counted.check(class, key));
+    }
+    let failures = [(LimitClass::A, &target, 10), (LimitClass::A, &client, 30), (LimitClass::T, &client, 30), (LimitClass::P, &step, 5)];
+    for (class, key, failures) in failures {
+        for _ in 0..failures {
+            held.fail(class, key);
+            counted.fail(class, key);
+        }
+        held.check(class, key).unwrap_or_else(|error| panic!("{class:?} held past the limit: {error}"));
+        limited(counted.check(class, key));
+    }
+    for _ in 0..5 {
+        assert!(!held.fail_locks(LimitClass::S, &client), "a held throttle starts no lock");
+    }
+    held.check(LimitClass::S, &client).expect("class S held");
+    assert!(held.is_empty(), "a held throttle counts nothing of auth");
+    let held_listener = held.with_rule(LimitClass::L, 2);
+    held_listener.check(LimitClass::L, &client).expect("1");
+    held_listener.check(LimitClass::L, &client).expect("2");
+    limited(held_listener.check(LimitClass::L, &client));
 }
 
 /// Review 7, item 5: a request with more than one `Origin`, `Sec-Fetch-Site` or `Content-Type` is 400
@@ -547,7 +625,7 @@ async fn odd_inputs_get_a_code() {
         ("R44", "DELETE".to_string(), "/admin/users/{id}", RouteAuth::Manager, LimitClass::G),
         ("R46", "POST".to_string(), "/admin/users/{id}/mfa-reset", RouteAuth::Manager, LimitClass::G),
         ("R47", "POST".to_string(), "/admin/users/{id}/sign-out", RouteAuth::Manager, LimitClass::G),
-        ("R48", "GET".to_string(), "/admin/events", RouteAuth::Manager, LimitClass::G),
+        ("R48", "GET".to_string(), "/admin/events", RouteAuth::EventReader, LimitClass::G),
         ("R24", "POST".to_string(), "/mfa/verify", RouteAuth::Pending, LimitClass::P),
         ("R25", "POST".to_string(), "/mfa/enrol/start", RouteAuth::Pending, LimitClass::P),
         ("R26", "POST".to_string(), "/mfa/enrol/confirm", RouteAuth::Pending, LimitClass::P),
@@ -571,6 +649,7 @@ async fn odd_inputs_get_a_code() {
         ("R54", "POST".to_string(), "/app-passwords", RouteAuth::Step, LimitClass::G),
         ("R55", "GET".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
         ("R56", "DELETE".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
+        ("R57", "DELETE".to_string(), "/me", RouteAuth::Step, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -784,6 +863,27 @@ async fn odd_inputs_get_a_code() {
             (400, "invalid_request"),
         ),
         ("R7: a JSON array", "PATCH", "/api/auth/me".into(), json_body(json!(["a"])), true, vec![], (400, "invalid_request")),
+        ("R57: no bearer", "DELETE", "/api/auth/me".into(), Vec::new(), false, vec![], (401, "invalid_token")),
+        ("R57: an unknown query key", "DELETE", "/api/auth/me?hunter2=1".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        ("R57: a transferTo", "DELETE", "/api/auth/me?transferTo=x".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        (
+            "R57: a dryRun that is no boolean",
+            "DELETE",
+            "/api/auth/me?dryRun=hunter2".into(),
+            Vec::new(),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        (
+            "R57: options that are text",
+            "DELETE",
+            "/api/auth/me".into(),
+            json_body(json!({"options": "hunter2"})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
         (
             "R8: a password of 257 bytes",
             "POST",
@@ -1997,7 +2097,8 @@ async fn admin_odd_inputs(auth: &TestAuth, bad_bearer: &[(&'static str, Vec<u8>)
         ("GET", "/api/auth/admin/events?since=1&until=9223372036854775807".to_string(), Vec::new(), 200),
         ("PATCH", user.clone(), json_body(json!({"name": "B", "role": "guest", "disabled": false})), 200),
         ("POST", format!("{user}/sign-out"), json_body(json!({})), 204),
-        ("DELETE", user.clone(), Vec::new(), 204),
+        ("DELETE", format!("{user}?dryRun=true"), json_body(json!({"options": {"a": 1}})), 200),
+        ("DELETE", user.clone(), Vec::new(), 200),
     ] {
         let reply = admin.send(method, &path, Some("application/json"), body).await;
         assert_eq!(reply.status, status, "{method} {path}: {reply:?}");

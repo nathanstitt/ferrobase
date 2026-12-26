@@ -28,6 +28,32 @@ const FILE_CHUNKS: usize = 4;
 /// The name of a file that came with no name.
 const DEFAULT_NAME: &str = "file";
 
+/// The thumbnail service of `files.get` with `thumb`: the binary gives it to the pool (`Pool::attach_thumbs`).
+pub trait AppThumbs: Send + Sync {
+    /// The thumbnail of `record` in the size `size` (`<w>x<h>`): made now if no request made it before. It checks no
+    /// access; it checks the size against the field that holds the file.
+    fn thumb(&self, files: Arc<Files>, record: FileRecord, size: String) -> AppThumbFuture;
+}
+
+/// The future of [`AppThumbs::thumb`].
+pub type AppThumbFuture = Pin<Box<dyn Future<Output = Result<AppThumb, AppThumbRefusal>> + Send + 'static>>;
+
+/// A stored thumbnail: the hash and the length of its blob.
+pub struct AppThumb {
+    /// The hash of the blob in the file store.
+    pub hash: String,
+    /// The length of the blob in bytes.
+    pub size: u64,
+}
+
+/// Why there is no thumbnail: the code and the message of the error that server code gets.
+pub struct AppThumbRefusal {
+    /// The code of the `FerrobaseError`.
+    pub code: &'static str,
+    /// The message of the `FerrobaseError`: no byte and no name of a file.
+    pub message: String,
+}
+
 /// A request that passed the checks that need no disk: the work that answers it.
 pub(crate) type Work = Pin<Box<dyn Future<Output = String> + Send>>;
 
@@ -47,7 +73,7 @@ fn refusal(error: &DbError) -> String {
 /// Checks the request `text` of `kind` and gives the work that answers it, or the answer of a refusal.
 pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(files) = context.files.clone() else { return Err(unavailable()) };
-    let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+    let Some(json) = ferrobase_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
         return Err(invalid("a files request is a JSON object"));
     };
     match kind {
@@ -198,9 +224,33 @@ fn call_permit(taken: Taken) -> Result<tokio::sync::OwnedSemaphorePermit, String
     })
 }
 
-/// `{ op: 'files.get', h, id }`: the answer is `{ file, stream }` with `stream` the id of a stream that the JS reads.
+/// The thumbnail that a `files.get` asks for: the service of the pool and the size.
+type Asked = Option<(Arc<dyn AppThumbs>, String)>;
+
+/// The form `^[0-9]{1,4}x[0-9]{1,4}$` of a thumbnail size.
+fn is_thumb_size(text: &str) -> bool {
+    let is_number = |part: &str| (1..=4).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit());
+    text.split_once('x').is_some_and(|(width, height)| is_number(width) && is_number(height))
+}
+
+/// The `thumb` of the request: `None` for the file itself. The JS half checks the form too; the check here is for the
+/// service, which gets no other text. The service checks the size against the field of the file.
+fn asked_thumb(json: &Value, thumbs: Option<&Arc<dyn AppThumbs>>) -> Result<Asked, String> {
+    let Some(size) = optional_text(json, "thumb")? else { return Ok(None) };
+    if !is_thumb_size(&size) {
+        return Err(invalid("thumb must be a size such as '200x200'"));
+    }
+    match thumbs {
+        Some(thumbs) => Ok(Some((thumbs.clone(), size))),
+        None => Err(unavailable()),
+    }
+}
+
+/// `{ op: 'files.get', h, id, thumb }`: the answer is `{ file, stream }` with `stream` the id of a stream that the JS
+/// reads. With a `thumb`, the stream and `file.type` and `file.size` are those of the thumbnail.
 fn get(files: Arc<Files>, json: &Value, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let id = id_field(json)?;
+    let asked = asked_thumb(json, context.thumbs.as_ref())?;
     let permit = call_permit(taken)?;
     let streams = context.streams.clone();
     Ok(Box::pin(async move {
@@ -209,15 +259,27 @@ fn get(files: Arc<Files>, json: &Value, context: &SideContext, taken: Taken) -> 
             Ok(None) => return error_message("not_found", "no file has this id"),
             Err(error) => return refusal(&error),
         };
-        let blob = match files.open_blob(&record, None).await {
+        let mut file = file_json(&record);
+        let (hash, size) = match asked {
+            None => (record.hash.clone(), record.size),
+            Some((thumbs, size)) => match thumbs.thumb(files.clone(), record, size).await {
+                Ok(thumb) => {
+                    file["type"] = json!("image/webp");
+                    file["size"] = json!(thumb.size);
+                    (thumb.hash, thumb.size)
+                }
+                Err(refusal) => return error_message(refusal.code, &refusal.message),
+            },
+        };
+        let blob = match files.store().open(&hash, None).await {
             Ok(blob) => blob,
             Err(error) => {
                 tracing::warn!(event = "files_get_failed", kind = ?error.kind(), "the blob of a file cannot be opened");
                 return error_message("storage", "the file store failed");
             }
         };
-        let stream = streams.add_incoming(pump(blob, record.size, Permits::new(vec![permit])).await);
-        json!({ "file": file_json(&record), "stream": stream }).to_string()
+        let stream = streams.add_incoming(pump(blob, size, Permits::new(vec![permit])).await);
+        json!({ "file": file, "stream": stream }).to_string()
     }))
 }
 
@@ -337,8 +399,21 @@ mod tests {
     use ferrobase_data::files::BlobStream;
     use tokio::sync::Semaphore;
 
-    use super::{FILE_CHUNKS, pump};
+    use super::{FILE_CHUNKS, asked_thumb, pump};
     use crate::side::Permits;
+
+    /// A side request with a text that is not a size is refused here, before any service gets it. With no service
+    /// attached, a size of the right form is `unavailable_here`.
+    ///
+    /// Mutation: no check of the form → each bad text answers `unavailable_here`.
+    #[test]
+    fn a_thumb_that_is_no_size_is_an_invalid_request() {
+        let code_of = |thumb: &str| asked_thumb(&serde_json::json!({ "thumb": thumb }), None).map(|_| ()).err().unwrap_or_default();
+        for bad in ["big", "20x", "x20", "20x20x20", "12345x1", "20X20", " 20x20", "-1x2", ""] {
+            assert!(code_of(bad).contains("invalid_request"), "{bad:?}: {}", code_of(bad));
+        }
+        assert!(code_of("9999x0").contains("unavailable_here"), "{}", code_of("9999x0"));
+    }
 
     /// A whole blob of `chunks` chunks of 10 bytes, and its size.
     fn blob(chunks: usize) -> (BlobStream, u64) {

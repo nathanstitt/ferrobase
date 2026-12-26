@@ -11,10 +11,11 @@ use std::{
 use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::{Authority, CheckOperation},
-    database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
+    database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, ReadShape, WriteError, capped},
     expand::ExpandPlan,
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
+    offboard::{OffboardCounts, OffboardInput, OffboardPhase},
     order::OrderTerm,
     raw_sql::{SqlRow, SqlScope, SqlValue},
     scalar::{Row, User},
@@ -48,15 +49,57 @@ pub struct Origin {
     /// not-deleted row with this id. It changes no authority and no rule check. No client message sets it. `None` for every other
     /// write.
     pub actor: Option<crate::names::UserId>,
+    /// Where the write came from, as its hooks see it (`ctx.origin`). Each place that makes an origin sets it; it is not
+    /// read from `depth`, since the writes of an `after` run are one level deeper and still `Server`. It changes no
+    /// authority, no rule check and no audit row.
+    pub source: WriteSource,
 }
 
 impl Origin {
-    /// The origin of a write of `caller` (`None`: server code that acts for no user) at depth 0: no chain, no mark, the
-    /// kind `system` and no named actor.
+    /// The origin of a write of server code for `caller` (`None`: server code that acts for no user) at depth 0: no
+    /// chain, no mark, the kind `system`, no named actor and the source [`WriteSource::Server`]. A client batch uses
+    /// [`Origin::client`].
     #[must_use]
     pub fn new(request_id: String, caller: Option<User>) -> Origin {
-        Origin { request_id, caller, depth: 0, chain: Vec::new(), mark: None, kind: crate::audit::ActorKind::System, actor: None }
+        Origin {
+            request_id,
+            caller,
+            depth: 0,
+            chain: Vec::new(),
+            mark: None,
+            kind: crate::audit::ActorKind::System,
+            actor: None,
+            source: WriteSource::Server,
+        }
     }
+
+    /// The origin of a client batch of `user` at depth 0 (the sync write path): as [`Origin::new`] with the source
+    /// [`WriteSource::Client`]. Only the write path of a client batch makes it.
+    #[must_use]
+    pub fn client(request_id: String, user: User) -> Origin {
+        Origin { source: WriteSource::Client, ..Origin::new(request_id, Some(user)) }
+    }
+}
+
+/// Where a write came from, as its hooks see it (`ctx.origin`): a client batch, server code, or a hook inside the
+/// transaction of another write. The JS runtime refuses a call whose source it does not know (fail closed), so a new
+/// variant cannot reach a hook as a wrong claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WriteSource {
+    /// A client batch at depth 0 (the sync write path).
+    Client,
+    /// A write of server code at depth 0 (a route, an RPC, a job, a cron run, a seed, a migration, the CLI, a registry,
+    /// a listener, a channel), and each write of an `after` run, which is a new transaction.
+    Server,
+    /// A write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write, whatever
+    /// that write was.
+    Hook,
+    /// The commit of a user delete (the offboard write), as its `after` hooks see it, for each row of that commit: the
+    /// users row, each reassigned row, each write of the offboard hooks and of their nested hooks, and each removed group
+    /// membership. Only `Database::offboard_write*` makes it, for the commit event only. The
+    /// writes of such an `after` run are `Server`, as for any run.
+    Offboard,
 }
 
 /// The operation of a record write, as a hook registration names it.
@@ -101,19 +144,22 @@ pub enum HookKind {
     Before,
     /// A `beforeCommit` hook (spec section 9.3).
     BeforeCommit,
+    /// The offboard hook of a package (`hooks.offboard`), in the transaction of a user delete.
+    Offboard,
     /// A seat hook (`hooks.beforeSeat`): it runs before an op that gives a `users` row a seat, and can only refuse
     /// (`crate::seat`).
     Seat,
 }
 
 impl HookKind {
-    /// The name of the kind: `guard`, `before`, `before_commit` or `seat`.
+    /// The name of the kind: `guard`, `before`, `before_commit`, `offboard` or `seat`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             HookKind::Guard => "guard",
             HookKind::Before => "before",
             HookKind::BeforeCommit => "before_commit",
+            HookKind::Offboard => "offboard",
             HookKind::Seat => "seat",
         }
     }
@@ -130,6 +176,11 @@ pub struct HookTable {
     pub before_commit: Vec<(usize, CollectionName)>,
     /// The `after` hooks of each collection and operation. The write path does not run them (they run after the commit).
     pub after: BTreeMap<(CollectionName, Operation), Vec<usize>>,
+    /// The offboard hook of each package that registered one (`hooks.offboard`, at most one for each package).
+    pub offboard: BTreeMap<PackageName, usize>,
+    /// The `before` offboard hook of each package that registered one (`hooks.offboard.before`, at most one for each
+    /// package): it runs before the core reassign.
+    pub offboard_before: BTreeMap<PackageName, usize>,
     /// The seat hooks, in registration order (`crate::seat`): each runs before an op that gives a `users` row a seat.
     pub seat: Vec<usize>,
 }
@@ -147,16 +198,42 @@ pub struct RecordChange {
     pub old: Option<Row>,
 }
 
+/// How a write ran, as its hooks see it (`ctx.authority`). It is not the user of the context: a write of full authority
+/// keeps its caller as `user` (a route's `ctx.admin.db`), and an op of `tx.as(user)` has `User` with the caller of
+/// its origin as `user`, not the user of `as`. The JS runtime refuses a call whose authority it does not know (fail
+/// closed), so a new variant cannot reach a hook as a wrong claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HookAuthority {
+    /// The rules of a user ran for the write (`Authority::User`).
+    User,
+    /// No rule ran for the write (`Authority::Full`).
+    Full,
+}
+
+impl HookAuthority {
+    /// The authority of a write of `authority`.
+    #[must_use]
+    pub fn of(authority: &crate::authority::Authority) -> HookAuthority {
+        match authority {
+            crate::authority::Authority::Full => HookAuthority::Full,
+            crate::authority::Authority::User(_) => HookAuthority::User,
+        }
+    }
+}
+
 /// The input of one hook call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookInput {
-    /// A guard: the user, the values that the write sends (none for a delete), and the stored record.
+    /// A guard: the user, the values that the write sends (none for a delete), and `old` (the batch rule below).
     Guard {
         /// The user of the write.
         user: User,
         /// For a create: the record as sent; for an update: the fields to set; for a delete: `None`.
         values: Option<Row>,
-        /// For an update and a delete: the stored record, when there is one.
+        /// For an update and a delete: the row as the earlier ops of the same batch on that id left it (their sent
+        /// values); for the first op on an id, the stored row as the user reads it. `None` for no row, for a row that
+        /// the user cannot read, and after an earlier delete (`Database::guard_read`).
         old: Option<Row>,
     },
     /// A `before` hook: the record (as the hook before it left it) and the stored record of an update.
@@ -171,6 +248,14 @@ pub enum HookInput {
         /// One entry for each changed record.
         changes: Vec<RecordChange>,
     },
+    /// An offboard hook of a user delete.
+    Offboard {
+        /// The phase of the hook.
+        phase: OffboardPhase,
+        /// The leaver, the new owner, the actor, the options and the marks of the delete. Boxed: it is much larger than
+        /// the input of the other kinds.
+        input: Box<OffboardInput>,
+    },
     /// A seat hook: the kind, the row after and before the op, the actor and the counts of the live rows.
     Seat(Box<SeatInput>),
 }
@@ -184,12 +269,15 @@ pub struct HookCall {
     pub index: usize,
     /// The collection of the registration.
     pub collection: CollectionName,
-    /// The operation of the registration; `None` for a `beforeCommit` hook.
+    /// The operation of the registration; `None` for a `beforeCommit` hook and an offboard hook.
     pub operation: Option<Operation>,
     /// The input of the call.
     pub input: HookInput,
     /// The origin of the write that runs the hook.
     pub origin: Origin,
+    /// How the write ran: for a guard `User`; for a `before` hook and a seat hook the authority of its op; for a
+    /// `beforeCommit` hook the authority of the write or the explicit transaction at depth 0 that began the transaction.
+    pub authority: HookAuthority,
 }
 
 /// What a hook gave back.
@@ -199,6 +287,8 @@ pub enum HookReply {
     Done,
     /// The record as a create or update hook left it.
     Record(Row),
+    /// The counts that an offboard hook returned (ruling C2); an offboard hook that returned nothing answers `Done`.
+    Counts(OffboardCounts),
 }
 
 /// A limit of hook time (spec sections 8.7 and 8.9).
@@ -210,8 +300,11 @@ pub enum Limit {
     Commit,
     /// All `before` and `beforeCommit` hooks of one transaction.
     Transaction,
-    /// The limit of `db.transaction`.
+    /// The limit of `db.transaction`: the CPU time of the transaction, and the wall end of the raw statements and the
+    /// reads that take this limit.
     DbTransaction,
+    /// The wall backstop of `db.transaction`: how long one transaction can hold the single writer.
+    DbTransactionWall,
     /// The guards of one op, together.
     Guard,
     /// The guards of one batch, together.
@@ -221,11 +314,14 @@ pub enum Limit {
     /// The wall limit for hooks: the wall time of all outermost hook calls of one transaction, together. The backstop of
     /// the limits that count CPU time, so that a hook that blocks or waits still ends.
     HookWall,
+    /// The work of one statement of a read as a user (`timeoutMs`): its prepare and the steps of all its batches, not
+    /// the wait between two batches.
+    ReadStatement,
 }
 
 impl Limit {
-    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or
-    /// `seat` or `hook_wall`.
+    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `db_transaction_wall`,
+    /// `guard`, `guard_batch`, `seat`, `hook_wall` or `read_statement`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -233,11 +329,31 @@ impl Limit {
             Limit::Commit => "commit",
             Limit::Transaction => "transaction",
             Limit::DbTransaction => "db_transaction",
+            Limit::DbTransactionWall => "db_transaction_wall",
             Limit::Guard => "guard",
             Limit::GuardBatch => "guard_batch",
             Limit::Seat => "seat",
             Limit::HookWall => "hook_wall",
+            Limit::ReadStatement => "read_statement",
         }
+    }
+}
+
+/// The kind of operation that a limit ended: the message of `hook_timeout` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    /// A read that is no part of a write: a read as a user, or a read request of an explicit transaction.
+    Read,
+    /// A write, its hooks and guards, and each request that can change data.
+    Write,
+}
+
+impl std::fmt::Display for OpKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OpKind::Read => "read",
+            OpKind::Write => "write",
+        })
     }
 }
 
@@ -291,6 +407,11 @@ pub enum HookError {
         /// The message.
         message: String,
     },
+    /// An uncaught `row_too_large` error of a database call: the write of the hook's row is above the store limit.
+    RowTooLarge {
+        /// The largest field of that row, when one is known.
+        field: Option<String>,
+    },
     /// Any other throw with no stack, or a wrong return value. The text is for the log only.
     Failed(String),
     /// Any other throw of a value with a stack. The texts are for the log only: the log event of the failure has the
@@ -318,6 +439,37 @@ impl HookError {
     }
 }
 
+/// The wall backstop of a call limit, in call limits (ruling 14 of g88): the limit counts the CPU time of the call's own
+/// turns, and a call that waits off the CPU ends at this many limits of wall time.
+const CALL_BACKSTOP_LIMITS: u32 = 3;
+
+/// The wall backstop of the call limit `limit`: three limits, or `Duration::MAX` when that does not fit. It is the
+/// default of `serverCode.callWallLimitMs` (ruling 16 of g88), of the backstop of a listener call and of a registry
+/// call. The core and the router read this one rule.
+#[must_use]
+pub const fn call_backstop(limit: Duration) -> Duration {
+    limit.saturating_mul(CALL_BACKSTOP_LIMITS)
+}
+
+/// The default of the wall limit for hooks (`serverCode.hookWallLimitMs`) for the transaction limit for hooks
+/// `transaction`: the same value, so that the worst hold of the writer does not grow (ruling 5 of lane
+/// hook-limit-cpu). The core and the router read this one rule.
+#[must_use]
+pub fn hook_wall_default(transaction: Duration) -> Duration {
+    transaction
+}
+
+/// The smallest default of the wall backstop of `db.transaction`.
+const TRANSACTION_WALL: Duration = Duration::from_secs(3);
+
+/// The default of the wall backstop of `db.transaction` (`serverCode.transactionWallLimitMs`) for the transaction limit
+/// `limit`: 3 s, or the limit when that is longer, so that a raised limit never gets a backstop below it (which the
+/// core refuses). The core and the router read this one rule.
+#[must_use]
+pub fn transaction_wall_default(limit: Duration) -> Duration {
+    TRANSACTION_WALL.max(limit)
+}
+
 /// The time limits of hooks and the hook depth (spec section 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookLimits {
@@ -330,12 +482,21 @@ pub struct HookLimits {
     /// The wall time of all outermost `before` and `beforeCommit` hooks of one transaction (the wall limit for hooks):
     /// the backstop of the limits that count CPU time.
     pub wall: Duration,
-    /// The limit of `db.transaction`, from "begun" to the commit.
+    /// The limit of `db.transaction`: the CPU time of the writer thread from "begun" to the commit, and of the JS turns
+    /// of the call that holds the transaction. Also the wall time of a raw statement and of a read that take it.
     pub db_transaction: Duration,
+    /// The wall backstop of one `db.transaction`, from "begun" to the commit: how long it can hold the single writer.
+    /// Read it with [`HookLimits::transaction_wall`].
+    pub db_transaction_wall: Duration,
     /// The guards of one op, together.
     pub guard: Duration,
     /// The deepest hook chain: a write at a greater depth fails.
     pub depth: u8,
+    /// The default work budget of one statement of a read as a user (`timeoutMs`, 1 to 30,000 ms): its prepare and the
+    /// steps of all its batches, not the wait between two batches.
+    pub read_statement: Duration,
+    /// The longest `holdMs` of a read as a user: the most time that it holds its snapshot (`--read-hold-max-ms`).
+    pub read_hold_max: Duration,
 }
 
 impl Default for HookLimits {
@@ -346,9 +507,20 @@ impl Default for HookLimits {
             transaction: Duration::from_secs(5),
             wall: Duration::from_secs(5),
             db_transaction: Duration::from_secs(1),
+            db_transaction_wall: TRANSACTION_WALL,
             guard: Duration::from_millis(100),
             depth: 8,
+            read_statement: crate::user_read::MAX_READ_TIMEOUT,
+            read_hold_max: Duration::from_secs(600),
         }
+    }
+}
+
+impl HookLimits {
+    /// The wall backstop of `db.transaction` that the writer and the pool use: never below the limit itself.
+    #[must_use]
+    pub fn transaction_wall(&self) -> Duration {
+        self.db_transaction_wall.max(self.db_transaction)
     }
 }
 
@@ -367,13 +539,14 @@ pub struct DbError {
 
 impl From<&WriteError> for DbError {
     /// For `hook_timeout`, `reason` is the limit that ended (`Limit::as_str`), so that server code can tell the
-    /// limit of `db.transaction` from a hook limit. A client does not get it (spec section 14.2).
+    /// limit of `db.transaction` from a hook limit. A client gets the same name in the `reason` of its write error.
     fn from(error: &WriteError) -> DbError {
-        let reason = match error {
-            WriteError::HookTimeout { limit } => Some(limit.as_str().to_string()),
-            _ => error.reason().map(str::to_string),
-        };
-        DbError { code: error.code(), message: error.to_string(), field: error.field().map(str::to_string), reason }
+        DbError {
+            code: error.code(),
+            message: error.to_string(),
+            field: error.field().map(str::to_string),
+            reason: error.reason().map(str::to_string),
+        }
     }
 }
 
@@ -404,6 +577,11 @@ pub enum TxRequest {
         collection: CollectionName,
         /// The id of the record.
         id: RowId,
+        /// The fields of the record, with `id` and `_version`; `None`: every field.
+        fields: Option<Vec<String>>,
+        /// The memory limit of the server code call that reads: the stored bytes of the record are at most a quarter of
+        /// it, else `result_too_large` (owner answer O3). `None`: no bound.
+        memory_bytes: Option<std::num::NonZeroU64>,
     },
     /// `db.find`: the records that match, as `authority` sees them.
     Find {
@@ -419,6 +597,9 @@ pub enum TxRequest {
         limit: Option<usize>,
         /// The related records to give with each record, under its key `expand`; the answer is still [`TxReply::Records`].
         expand: Option<ExpandPlan>,
+        /// The fields of the records and of the related records, and the byte bound. Each path of `shape.expand_fields`
+        /// is a node of `expand`.
+        shape: ReadShape,
     },
     /// `db.aggregate`: the groups of an aggregate of `collection`, as `authority` sees its rows. The answer is
     /// [`TxReply::Groups`].
@@ -438,6 +619,9 @@ pub enum TxRequest {
         authority: Authority,
         /// The ops.
         ops: Vec<Op>,
+        /// True when the answer has the stored record of each insert and update (`db.create`, `db.update`). A
+        /// `db.batch` reads none, so that a write beside large rows does not hold them all in the call.
+        records: bool,
     },
     /// `can` and `authorize`: whether the rules let `user` do `operation`.
     Check {
@@ -521,6 +705,20 @@ pub enum TxRequest {
         /// The id of the version.
         id: String,
     },
+    /// The end of a build hook (`hooks.build`): sets the done-mark of `package` at `build_id` in the open transaction, so
+    /// the mark and the work of the hook commit together. The answer is [`TxReply::Done`]. A guard gets
+    /// `unavailable_here`; only the call of a build hook makes it.
+    BuildDone {
+        /// The package of the hook.
+        package: PackageName,
+        /// The build whose hook ran.
+        build_id: String,
+    },
+    /// `tx.audit.event` (design `docs/specs/2026-12-22-audit-core-design.md`, section 12): the event joins the commit of
+    /// the explicit transaction, and its row is written with that commit, or not at all. The answer is [`TxReply::Done`];
+    /// a bad collection and more events than one commit holds get `audit_event`, and the transaction goes on. A hook and a
+    /// guard get `unavailable_here`.
+    AuditEvent(crate::audit::AuditEvent),
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
@@ -533,6 +731,73 @@ pub enum TxRequest {
     },
     /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
     Rollback,
+    /// A record write of the transaction of a job run again, with the creates of an id of the run whose row an earlier
+    /// run made: the hash of the key is of `write` as the code sent it, and then each of those creates updates its row.
+    JobWrite {
+        /// The `Write`.
+        write: Box<TxRequest>,
+        /// The places of those creates in its ops.
+        as_updates: Vec<usize>,
+    },
+    /// The first request of the transaction of a job run at an order number (G130): the writer keeps the hash of each
+    /// write and of the authority of each read for its key. When the key is stored (a run again), a delete that the
+    /// first run made of a row that is gone does nothing. The answer is [`TxReply::Allowed`]: true for a run again, also for a key that the commit replaces.
+    JobBegin {
+        /// The key of the transaction.
+        key: crate::write_key::JobWriteKey,
+    },
+    /// Before the commit of such a transaction: compares its writes with the stored key. The answer is
+    /// [`TxReply::JobChecked`].
+    JobCheck {
+        /// The key of the transaction.
+        key: crate::write_key::JobWriteKey,
+    },
+}
+
+/// What the key of a `db.transaction` of a job run says about the writes of its run again (G130).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobChecked {
+    /// The key is not stored: commit with it.
+    New,
+    /// The stored transaction wrote nothing: commit, and replace its key.
+    Fresh,
+    /// The same hash is stored: roll back. The answer is the stored JSON text of the result of the callback.
+    Same(String),
+    /// The same hash is stored with a refusal: roll back and give it.
+    Refused(DbError),
+    /// Another hash is stored: the run diverged. Commit, and replace the key.
+    Differs,
+}
+
+impl TxRequest {
+    /// The kind of the request. A raw statement can change data, so it counts as a write.
+    #[must_use]
+    pub fn op_kind(&self) -> OpKind {
+        match self {
+            TxRequest::Get { .. }
+            | TxRequest::Find { .. }
+            | TxRequest::Aggregate { .. }
+            | TxRequest::Check { .. }
+            | TxRequest::SeedOwned { .. }
+            | TxRequest::JobBegin { .. }
+            | TxRequest::JobCheck { .. }
+            | TxRequest::YjsLoad { .. }
+            | TxRequest::YjsVersionState { .. } => OpKind::Read,
+            TxRequest::Kv(op) if !op.writes() => OpKind::Read,
+            TxRequest::Write { .. }
+            | TxRequest::JobWrite { .. }
+            | TxRequest::Sql { .. }
+            | TxRequest::Enqueue(_)
+            | TxRequest::Kv(_)
+            | TxRequest::SeedMark { .. }
+            | TxRequest::BuildDone { .. }
+            | TxRequest::AuditEvent(_)
+            | TxRequest::YjsAppend(_)
+            | TxRequest::YjsVersion(_)
+            | TxRequest::Commit { .. }
+            | TxRequest::Rollback => OpKind::Write,
+        }
+    }
 }
 
 /// The version of [`TxRequest::YjsVersion`].
@@ -577,6 +842,8 @@ pub enum TxReply {
     /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
     /// survives a crash of the process; a power loss can lose it (spec section 8.10).
     Committed(u64),
+    /// The answer of `JobCheck`.
+    JobChecked(JobChecked),
     /// The request failed.
     Failed(DbError),
 }
@@ -598,13 +865,6 @@ pub trait HookSession: Send {
     /// `HookError::Timeout` of that kind; the call does not wait for the hook to stop. The reply is the hook's refusal
     /// or failure, the memory limit, or an end of the deadline when the hook did not give a result.
     fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome;
-
-    /// The generation of the server code of the session (a number of the pool; spec 7.6), which the writer puts in the
-    /// `Commit` of its write: the `after` hooks of the commit are those of this generation. `None` when the session
-    /// belongs to no generation (a test session).
-    fn generation(&self) -> Option<u64> {
-        None
-    }
 }
 
 /// No runtime was free in time (spec section 7.5).
@@ -626,21 +886,18 @@ pub trait ServerCode: Send + Sync {
     /// [`Busy`] when no runtime is free in time.
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy>;
 
-    /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the stored record of each op,
-    /// from `Database::stored_rows` for `user`: `None` for a row that does not exist and for a row that `user` cannot read.
-    /// `request_id` is the id of the write: the guards are hooks of its batch (spec 12.2, item 3).
+    /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the `old` record of each op, from
+    /// `Database::guard_read` for `user`: `None` for an insert; the row after the earlier ops of the batch on the same id;
+    /// for the first op on an id the stored row (`None` for a row that does not exist and for a row that `user` cannot
+    /// read).
+    /// `origin` is the origin of the write: its request id names the batch whose hooks the guards are (spec 12.2, item
+    /// 3), and its source is the `origin` of the guards' contexts.
     ///
     /// # Errors
     ///
     /// The refusal of a guard, as the write's error.
-    fn guard(
-        &self,
-        session: &mut dyn HookSession,
-        user: &User,
-        request_id: &str,
-        ops: &[Op],
-        old: &[Option<Row>],
-    ) -> Result<(), WriteError>;
+    fn guard(&self, session: &mut dyn HookSession, user: &User, origin: &Origin, ops: &[Op], old: &[Option<Row>])
+    -> Result<(), WriteError>;
 
     /// The server code of one write and the generation of the writer that it belongs to
     /// ([`crate::Database::write_generation`]), read one time for the write (I1 of the review of Task 12 of plan 4c): the
@@ -648,6 +905,16 @@ pub trait ServerCode: Send + Sync {
     /// its generation changed since. `None` (the default): this value is the server code, and the write has no check.
     fn pinned(&self) -> Option<(std::sync::Arc<dyn ServerCode>, u64)> {
         None
+    }
+
+    /// A session for the offboard hooks of a user delete, when a package of the server code has one; `None` (the
+    /// default) when none has.
+    ///
+    /// # Errors
+    ///
+    /// [`Busy`] when no runtime is free in time.
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(None)
     }
 
     /// A session for the seat hooks of a write that has no session of its own (a system write, a plain
@@ -675,7 +942,7 @@ impl ServerCode for NoServerCode {
         &self,
         _session: &mut dyn HookSession,
         _user: &User,
-        _request_id: &str,
+        _origin: &Origin,
         _ops: &[Op],
         _old: &[Option<Row>],
     ) -> Result<(), WriteError> {
@@ -712,10 +979,14 @@ pub fn write_error(error: HookError, (cpu, wall): (Limit, Limit), collection: &C
             field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
         },
         HookError::Denied => WriteError::Forbidden,
+        HookError::RowTooLarge { field } => WriteError::RowTooLarge {
+            collection: collection.clone(),
+            field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
+        },
         HookError::Failed(text) => WriteError::ServerError(text),
         HookError::Threw { message, stack } => WriteError::ServerError(format!("{message}\n{stack}")),
         HookError::OutOfMemory => WriteError::ServerError("out of memory".into()),
-        HookError::Timeout(TimeoutKind::Cpu) => WriteError::HookTimeout { limit: cpu },
-        HookError::Timeout(TimeoutKind::Wall) => WriteError::HookTimeout { limit: wall },
+        HookError::Timeout(TimeoutKind::Cpu) => WriteError::HookTimeout { limit: cpu, op: OpKind::Write },
+        HookError::Timeout(TimeoutKind::Wall) => WriteError::HookTimeout { limit: wall, op: OpKind::Write },
     }
 }

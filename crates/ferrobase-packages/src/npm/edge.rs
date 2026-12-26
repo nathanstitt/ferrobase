@@ -1,4 +1,4 @@
-//! The edges of a lock row (ruling 15). **[hard]**
+//! The edges of a lock row (ruling 15). **\[hard\]**
 //!
 //! The form: `{"<key>": {"range": "<as written>", "name": "<target>", "to": "<version>" | "app"}}`, compact, keys in
 //! order, `name` only for an alias and written between `range` and `to`.
@@ -68,7 +68,7 @@ fn quoted(text: &str) -> String {
 /// `npm_metadata` for another form: not an object, an edge with a missing, extra or non-text field, a key or an alias
 /// `name` that is not an npm name, a `to` that is neither `app` nor a version.
 pub fn parse_edges(text: &str) -> Result<BTreeMap<String, Edge>, NpmError> {
-    let root: Value = serde_json::from_str(text).map_err(|_| bad(text, "not JSON"))?;
+    let root: Value = ferrobase_json::from_str(text).map_err(|_| bad(text, "not JSON"))?;
     let root = root.as_object().ok_or_else(|| bad(text, "not an object"))?;
     let mut edges = BTreeMap::new();
     for (key, value) in root {

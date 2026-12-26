@@ -262,7 +262,7 @@ fn local_source(dir: &Path) -> String {
 
 /// The directory that the stored row of an operator package names, or `None` for another source.
 fn stored_dir(row: &PackageRow) -> Option<PathBuf> {
-    let source: Value = serde_json::from_str(&row.source).ok()?;
+    let source: Value = ferrobase_json::from_str(&row.source).ok()?;
     source.get("local").and_then(Value::as_str).map(PathBuf::from)
 }
 
@@ -406,7 +406,7 @@ async fn asked(app_dir: &Path, data: &Path, request: &OpRequest, rows: &[Package
 pub(crate) fn installed_of(rows: &[PackageRow]) -> Result<Vec<Installed>, OpRefused> {
     rows.iter()
         .map(|row| {
-            let manifest: CompiledManifest = serde_json::from_str(&row.manifest).map_err(|error| {
+            let manifest: CompiledManifest = ferrobase_json::from_str(&row.manifest).map_err(|error| {
                 OpRefused::new("plan_internal_error", format!("the stored manifest of {} does not read: {error}", row.name))
             })?;
             let name = PackageName::parse(&row.name).map_err(|error| OpRefused::new("plan_internal_error", error.to_string()))?;
@@ -427,7 +427,7 @@ fn stem(name: &str) -> String {
 fn stored_collections(row: &PackageRow, package: &PackageName) -> Result<(Vec<CollectionName>, FileFields), OpRefused> {
     let Some(json) = &row.schema else { return Ok((Vec::new(), Vec::new())) };
     let internal = |text: String| OpRefused::new("plan_internal_error", text);
-    let manifest: CompiledManifest = serde_json::from_str(&row.manifest)
+    let manifest: CompiledManifest = ferrobase_json::from_str(&row.manifest)
         .map_err(|error| internal(format!("the stored manifest of {} does not read: {error}", row.name)))?;
     let parse = |name: &str| PackageName::parse(name).map_err(|error| internal(error.to_string()));
     let peers = Peers {
@@ -693,6 +693,32 @@ impl Drop for PlanTrim<'_> {
     }
 }
 
+/// Refuses an operation that installs or changes a package whose `routeMemoryMb` is above `--call-memory-max-mb`
+/// (`maximum`, in MiB), with `route_memory_above_maximum` (ruling 16 of user-sql-read). A package that the operation does
+/// not change keeps its value: the start cuts it to the maximum.
+fn refuse_route_memory_above_maximum(app: &App, changed: &BTreeSet<&str>, maximum: usize) -> Result<(), OpRefused> {
+    let above: Vec<String> = app
+        .packages
+        .iter()
+        .filter(|package| changed.contains(package.name.as_str()))
+        .filter_map(|package| {
+            let asked = package.manifest.route_memory_mb?;
+            (usize::try_from(asked).unwrap_or(usize::MAX) > maximum).then(|| format!("{}: routeMemoryMb {asked}", package.name))
+        })
+        .collect();
+    if above.is_empty() {
+        return Ok(());
+    }
+    Err(OpRefused {
+        code: "route_memory_above_maximum".to_string(),
+        message: format!(
+            "the operation gives {} more memory for the calls of its routes than --call-memory-max-mb ({maximum}) allows",
+            above.join(", ")
+        ),
+        details: above,
+    })
+}
+
 #[expect(clippy::too_many_lines, reason = "the steps of the plan, in the order of ruling 25")]
 async fn plan_inner(
     app_dir: &Path,
@@ -784,11 +810,12 @@ async fn plan_inner(
             OpRefused::new("plan_internal_error", format!("the module tree of the new packages cannot be made: {error:#}"))
         })?;
     }
-    let mut new_app = App::load_in(app_dir, data, &dir.auth.manager_roles, rust.clone(), &operator)
+    let mut new_app = App::load_in(app_dir, data, &crate::core_package::ManagerRoles::of(&dir.auth), rust.clone(), &operator)
         .await
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "app_invalid"))?;
     // The bundle of the new set carries the grants after the operation (ruling 33 of plan 4f).
     new_app.set_grants(&plan.new_grants);
+    refuse_route_memory_above_maximum(&new_app, &changed, dir.server_code.call_memory_max_mb)?;
     crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
     let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
@@ -823,7 +850,7 @@ async fn plan_inner(
 
         // The memory of a loaded idle pool of the new set (ruling 23), once for each operation.
         let pool_settings =
-            new_app.pool_settings(dir.server_code.pool(&new_app), package_settings.config.clone(), &dir.counts).map_err(internal)?;
+            new_app.pool_settings(dir.server_code.pool(), package_settings.config.clone(), &dir.counts).map_err(internal)?;
         let need = crate::memory::pool_need_bytes(&pool_settings);
         let free = free_memory();
         plan.memory = Some(json!({ "need": need, "free": free }));
@@ -1165,7 +1192,7 @@ async fn run_started(data: &Path, dir: &DirSettings, planned: &Planned, id: &str
     }
     let app = &planned.new_app;
     let pool = async {
-        let settings = app.pool_settings(dir.server_code.pool(app), planned.package_config.clone(), &dir.counts)?;
+        let settings = app.pool_settings(dir.server_code.pool(), planned.package_config.clone(), &dir.counts)?;
         backend::start_pool(bundle, app.schema.clone(), settings, dir.timer.clone()).await
     };
     let pool = match pool.await {
@@ -1208,7 +1235,7 @@ pub(crate) fn end_of_hold(data: &Path, id: &str, result: Result<(), ferrobase_da
         }
         Err(ferrobase_data::OperationError::Work(text)) => {
             step_line(id, "migrate", "failed");
-            let error = serde_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
+            let error = ferrobase_json::from_str(&text).unwrap_or_else(|_| step_error("operation_failed", "migrate", &text));
             (OpState::Failed, Some(error))
         }
         Err(ferrobase_data::OperationError::Writer(error)) => {

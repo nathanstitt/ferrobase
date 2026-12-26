@@ -17,7 +17,7 @@ use ferrobase_tls::{
     acme_http::{OwnedClient, Roots},
     conn_cap::{CappedListener, ConnCap, MAX_PER_PEER, PORT_80_MAX_OPEN},
     listener::{ListenerLimits, TlsListener, bind_all, server_config},
-    service::{Mode, Tls, TlsConfig, TlsGuard},
+    service::{MAX_DYNAMIC_NAMES, Mode, Tls, TlsConfig, TlsGuard},
     store::{CertRow, CertStore, NameRow},
 };
 use tokio::net::TcpListener;
@@ -279,7 +279,8 @@ pub async fn start_tls(
         }
         None => None,
     };
-    let (tls, guard) = Tls::start(TlsConfig { domains, mode, clock, packages: active.to_vec() }).await?;
+    let config = TlsConfig { domains, mode, clock, packages: active.to_vec(), max_names: MAX_DYNAMIC_NAMES };
+    let (tls, guard) = Tls::start(config).await?;
     let config = server_config(tls.resolver())?;
     let listener = TlsListener::new(tcp, config, ListenerLimits::serve());
     Ok(Some(TlsStarted { tls, guard, listener, tls_port, http01 }))
@@ -346,7 +347,8 @@ mod tests {
         let rule = PlainHttpPeers::LoopbackAndProxies(Vec::new());
         let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
         let sync = crate::http::SyncSocket { hub: Hub::new(), caller: Arc::new(crate::routes_http::NoCallers) };
-        crate::http::app_router(sync, rule, Router::new(), Router::new(), site, None, crate::rust_runtime::TopLevel::none())
+        let pages = crate::page_frames::WebPages::new(site, None);
+        crate::http::app_router(sync, rule, Router::new(), Router::new(), pages, None, crate::rust_runtime::TopLevel::none())
     }
 
     fn rule() -> PlainHttpPeers {
@@ -390,6 +392,7 @@ mod tests {
             mode: Mode::Files { source, store },
             clock: Arc::new(ferrobase_data::SystemClock),
             packages: Vec::new(),
+            max_names: MAX_DYNAMIC_NAMES,
         };
         let (tls, guard) = Tls::start(config).await.unwrap();
         let tcp = bind_all(&["127.0.0.1".parse().unwrap()], 0, false).await.unwrap();

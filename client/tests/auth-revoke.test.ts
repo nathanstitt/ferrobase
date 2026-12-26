@@ -205,6 +205,55 @@ describe('a revoke on the real server', () => {
     })
 })
 
+// G131: the tabs of one browser share one cookie jar.
+describe('a sign-out everywhere after another tab signed in (real server)', () => {
+    /** A browser: each request has the server's Origin, and the cookie goes and comes unless `credentials` is `omit`. */
+    function browser() {
+        let cookie: string | null = null
+        const tabFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+            const headers = new Headers(init?.headers)
+            headers.set('origin', server.url)
+            const withCookie = init?.credentials !== 'omit'
+            if (withCookie && cookie !== null) headers.set('cookie', cookie)
+            const response = await fetch(input, { ...init, headers })
+            const set = response.headers.getSetCookie().find((each) => each.startsWith('__Host-fb_refresh='))
+            if (withCookie && set !== undefined) cookie = set.slice(0, set.indexOf(';'))
+            return response
+        }) as typeof fetch
+        const plainStorage = memoryStorage()
+        return { tab: () => createAuth({ url: server.url, storage: memoryStorage(), plainStorage, fetch: tabFetch }) }
+    }
+
+    it('a_sign_out_everywhere_of_a_signs_out_the_second_device_of_a_and_keeps_the_session_of_b', async () => {
+        const carol = await server.createUser('carol')
+        const dave = await server.createUser('dave')
+        const shared = browser()
+        const tabOfCarol = shared.tab()
+        await tabOfCarol.signIn('carol@example.test', PASSWORD)
+        const storage = memoryStorage()
+        const device = await signedIn('carol', storage)
+        const tabOfDave = shared.tab()
+        await tabOfDave.signIn('dave@example.test', PASSWORD)
+
+        const result = await tabOfCarol.signOutAll()
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+
+        const [refreshToken] = storage.values.values()
+        const refused = await fetch(`${server.url}/api/auth/refresh`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ refreshToken }),
+        })
+        expect(refused.status).toBe(401)
+        expect(device.user?.id).toBe(carol)
+        // The cookie of the browser is still Dave's, and its session lives.
+        const reload = shared.tab()
+        await reload.start()
+        expect([reload.state, reload.user?.id]).toEqual(['signedIn', dave])
+        expect(await tabOfDave.listSessions()).not.toEqual([])
+    })
+})
+
 describe('the queue and the user (plan Correction 4)', () => {
     const URL = 'wss://queue.test/sync'
 

@@ -1,9 +1,10 @@
 //! The checks of a request to the dev server (spec 17, decision D29; spec 13 of 5e): a peer of the listener's list, a
 //! `Host` of the listener's hosts with its port, no request of another site or origin, and no `Origin` but the dev
-//! server's own; and the headers of each response.
+//! server's own; and the headers of each response. A file of `public/` and a file download answer as `serve` does
+//! (G117): another site may load them, so they have no `Sec-Fetch-Site` check and no `Cross-Origin-Resource-Policy`.
 use std::net::IpAddr;
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 
 /// The host of the machine as the Android emulator sees it.
 const EMULATOR_HOST: &str = "10.0.2.2";
@@ -81,8 +82,9 @@ impl Lists {
     }
 
     /// Whether `origin` is an origin of this listener: `http` or `https` (in lower case, as a browser writes it), then a
-    /// host of the list with the listener's port.
-    fn origin(&self, origin: &str) -> bool {
+    /// host of the list with the listener's port. The route router of the listener uses it too, for a browser start of a
+    /// session (checklist 7).
+    pub(crate) fn origin(&self, origin: &str) -> bool {
         if let Some(authority) = origin.strip_prefix("http://") {
             self.names(authority, 80)
         } else if let Some(authority) = origin.strip_prefix("https://") {
@@ -120,6 +122,22 @@ pub fn sync_origins_of(listeners: &[Lists]) -> Vec<String> {
 ///
 /// `StatusCode::FORBIDDEN`.
 pub fn check(headers: &HeaderMap, lists: &Lists, peer: IpAddr) -> Result<(), StatusCode> {
+    check_with(headers, lists, peer, true)
+}
+
+/// [`check`] with no `Sec-Fetch-Site` step, for a path that answers as `serve` does (G117): a file of `public/`, and a
+/// download or a thumbnail of `/api/files/` ([`is_file_route`]). Another site may load them, as from `serve`. A file
+/// route admits a signed URL, a bearer or a public file, never a cookie, so a page of another site cannot read a file
+/// of the signed-in developer. The peer, `Host` and `Origin` checks stay.
+///
+/// # Errors
+///
+/// `StatusCode::FORBIDDEN`.
+pub fn check_open(headers: &HeaderMap, lists: &Lists, peer: IpAddr) -> Result<(), StatusCode> {
+    check_with(headers, lists, peer, false)
+}
+
+fn check_with(headers: &HeaderMap, lists: &Lists, peer: IpAddr, sites: bool) -> Result<(), StatusCode> {
     if !lists.admits(peer) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -131,11 +149,12 @@ pub fn check(headers: &HeaderMap, lists: &Lists, peer: IpAddr) -> Result<(), Sta
     if !lists.names(host, 80) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let other_site = headers.get_all("sec-fetch-site").iter().any(|value| {
-        !value.to_str().is_ok_and(|value| {
-            value.split(',').all(|token| ["same-origin", "none"].iter().any(|allowed| token.trim().eq_ignore_ascii_case(allowed)))
-        })
-    });
+    let other_site = sites
+        && headers.get_all("sec-fetch-site").iter().any(|value| {
+            !value.to_str().is_ok_and(|value| {
+                value.split(',').all(|token| ["same-origin", "none"].iter().any(|allowed| token.trim().eq_ignore_ascii_case(allowed)))
+            })
+        });
     if other_site {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -152,6 +171,56 @@ pub fn check(headers: &HeaderMap, lists: &Lists, peer: IpAddr) -> Result<(), Sta
 pub fn protect(headers: &mut HeaderMap) {
     headers.insert(header::HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+}
+
+/// The headers of a file of `public/` from the site (G117): those of [`protect_open`], and for an HTML file the frame
+/// headers of `serve` (`X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`), so that a page of
+/// another site cannot frame it. A frame header that the answer has already stays as it is.
+pub fn protect_public(headers: &mut HeaderMap) {
+    protect_open(headers);
+    let html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("text/html"));
+    if html {
+        headers.entry(header::X_FRAME_OPTIONS).or_insert(HeaderValue::from_static("DENY"));
+        headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
+    }
+}
+
+/// The mark of a response of the site with a file of `public/` (G117): the layer gives it the headers of
+/// [`protect_public`].
+#[derive(Debug, Clone, Copy)]
+pub struct PublicFile;
+
+/// The headers of an answer that another site may load (G117), as `serve` answers: `X-Content-Type-Options: nosniff`
+/// and no `Cross-Origin-Resource-Policy` (the site's `respond` inserts one). Each other header stays: a file download
+/// keeps its own policy (`sandbox; default-src 'none'`).
+pub fn protect_open(headers: &mut HeaderMap) {
+    headers.remove("cross-origin-resource-policy");
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+}
+
+/// True for GET or HEAD of a download, `/api/files/{id}`, or of a thumbnail, `/api/files/{id}/thumb/{size}` (the
+/// routes of `files_http::router`). `sign` and `limits` are no id: they keep both checks.
+#[must_use]
+pub fn is_file_route(method: &Method, path: &str) -> bool {
+    if method != Method::GET && method != Method::HEAD {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/files/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let id = parts.next().unwrap_or_default();
+    if id.is_empty() || id == "sign" || id == "limits" {
+        return false;
+    }
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, _, _) => true,
+        (Some("thumb"), Some(size), None) => !size.is_empty(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +495,98 @@ mod tests {
         assert_eq!(map.get_all("cross-origin-resource-policy").iter().collect::<Vec<_>>(), ["same-origin"]);
         assert_eq!(map.get_all(header::X_CONTENT_TYPE_OPTIONS).iter().collect::<Vec<_>>(), ["nosniff"]);
         assert_eq!(map.get(header::CACHE_CONTROL).map(HeaderValue::as_bytes), Some(&b"no-store"[..]));
+    }
+
+    /// G117: a file of `public/` and a file download answer as `serve` does. `check_open` skips only the
+    /// `Sec-Fetch-Site` step: the peer, the `Host` and the `Origin` checks stay.
+    #[test]
+    fn check_open_skips_only_the_sec_fetch_site_check() {
+        let site = header::HeaderName::from_static("sec-fetch-site");
+        let lists = Lists::loopback(PORT, false);
+        for value in ["cross-site", "same-site"] {
+            let map = headers(&[(header::HOST, "localhost:4320"), (site.clone(), value)]);
+            assert_eq!(check_open(&map, &lists, LOOPBACK), Ok(()), "{value}");
+            assert_eq!(check(&map, &lists, LOOPBACK), Err(StatusCode::FORBIDDEN), "check with {value}");
+        }
+        let origin = headers(&[(header::HOST, "localhost:4320"), (header::ORIGIN, "http://evil.com")]);
+        assert_eq!(check_open(&origin, &lists, LOOPBACK), Err(StatusCode::FORBIDDEN), "a foreign Origin");
+        assert_eq!(check_open(&with_host("evil.com:4320"), &lists, LOOPBACK), Err(StatusCode::FORBIDDEN), "a foreign Host");
+        assert_eq!(check_open(&HeaderMap::new(), &lists, LOOPBACK), Err(StatusCode::FORBIDDEN), "no Host");
+        let good = with_host("192.168.1.2:4320");
+        assert_eq!(check_open(&good, &lan(), ip("192.168.1.8")), Err(StatusCode::FORBIDDEN), "a peer outside the list");
+        assert_eq!(check_open(&good, &lan(), ip("192.168.1.7")), Ok(()), "a listed peer");
+    }
+
+    /// G117: an open answer has no `Cross-Origin-Resource-Policy` (`respond` of the site inserts it) and keeps `nosniff`.
+    #[test]
+    fn protect_open_removes_the_resource_policy() {
+        let mut map = headers(&[(header::CACHE_CONTROL, "no-store")]);
+        protect(&mut map);
+        protect_open(&mut map);
+        assert!(map.get("cross-origin-resource-policy").is_none(), "{map:?}");
+        assert_eq!(map.get_all(header::X_CONTENT_TYPE_OPTIONS).iter().collect::<Vec<_>>(), ["nosniff"]);
+        assert_eq!(map.get(header::CACHE_CONTROL).map(HeaderValue::as_bytes), Some(&b"no-store"[..]));
+        assert!(map.get(header::X_FRAME_OPTIONS).is_none(), "no frame headers on a file that is not HTML");
+        // Review I3: a file download of the type `text/html` keeps its sandbox policy and gets no frame header.
+        let mut download =
+            headers(&[(header::CONTENT_TYPE, "text/html"), (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'")]);
+        protect_open(&mut download);
+        assert_eq!(
+            download.get_all(header::CONTENT_SECURITY_POLICY).iter().collect::<Vec<_>>(),
+            ["sandbox; default-src 'none'"],
+            "{download:?}"
+        );
+        assert!(download.get(header::X_FRAME_OPTIONS).is_none(), "{download:?}");
+    }
+
+    /// G117: an HTML file of `public/` gets the frame headers of `serve`; a policy that the answer has stays as it is.
+    #[test]
+    fn protect_public_gives_html_the_frame_headers_and_keeps_a_policy() {
+        let mut html = headers(&[(header::CONTENT_TYPE, "Text/HTML; charset=utf-8")]);
+        protect(&mut html);
+        protect_public(&mut html);
+        assert!(html.get("cross-origin-resource-policy").is_none(), "{html:?}");
+        assert_eq!(html.get(header::X_FRAME_OPTIONS).map(HeaderValue::as_bytes), Some(&b"DENY"[..]));
+        assert_eq!(html.get(header::CONTENT_SECURITY_POLICY).map(HeaderValue::as_bytes), Some(&b"frame-ancestors 'none'"[..]));
+        let mut text = headers(&[(header::CONTENT_TYPE, "text/plain")]);
+        protect_public(&mut text);
+        assert!(text.get(header::X_FRAME_OPTIONS).is_none() && text.get(header::CONTENT_SECURITY_POLICY).is_none(), "{text:?}");
+        let mut kept = headers(&[(header::CONTENT_TYPE, "text/html"), (header::CONTENT_SECURITY_POLICY, "sandbox")]);
+        protect_public(&mut kept);
+        assert_eq!(kept.get_all(header::CONTENT_SECURITY_POLICY).iter().collect::<Vec<_>>(), ["sandbox"], "{kept:?}");
+        assert_eq!(kept.get(header::X_FRAME_OPTIONS).map(HeaderValue::as_bytes), Some(&b"DENY"[..]));
+    }
+
+    /// G117: only GET or HEAD of a download or a thumbnail is a file route. `/api/files/limits` has the shape of a
+    /// download path and stays guarded.
+    #[test]
+    fn only_download_and_thumb_are_file_routes() {
+        for (method, path) in
+            [(Method::GET, "/api/files/abc"), (Method::HEAD, "/api/files/abc"), (Method::GET, "/api/files/abc/thumb/100x100")]
+        {
+            assert!(is_file_route(&method, path), "{method} {path}");
+        }
+        let guarded = [
+            (Method::GET, "/api/files/limits"),
+            (Method::POST, "/api/files/sign"),
+            (Method::GET, "/api/files/sign"),
+            (Method::POST, "/api/files"),
+            (Method::GET, "/api/files"),
+            (Method::GET, "/api/files/"),
+            (Method::GET, "/api/files/a/b"),
+            (Method::GET, "/api/files/a/thumb"),
+            (Method::GET, "/api/files/a/thumb/"),
+            (Method::GET, "/api/files/a/thumb/1/x"),
+            (Method::GET, "/api/files//thumb/1"),
+            (Method::GET, "/api/files/limits/thumb/1"),
+            (Method::DELETE, "/api/files/abc"),
+            (Method::POST, "/api/files/abc/thumb/100x100"),
+            (Method::GET, "/assets/entry.js"),
+            (Method::GET, "/api/filesx/abc"),
+        ];
+        for (method, path) in guarded {
+            assert!(!is_file_route(&method, path), "{method} {path}");
+        }
     }
 
     /// Review of Task 19 (security ruling): an `Origin` is refused on every request (the dev socket and each HTTP

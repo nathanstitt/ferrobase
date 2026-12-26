@@ -82,6 +82,7 @@ impl Fixture {
             mode: Mode::Acme { config: acme, client: self.client.clone(), store },
             clock: self.counting.clone(),
             packages: Vec::new(),
+            max_names: ferrobase_tls::service::MAX_DYNAMIC_NAMES,
         }
     }
 

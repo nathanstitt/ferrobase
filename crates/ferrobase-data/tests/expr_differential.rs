@@ -54,18 +54,41 @@ fn user_ids() -> Vec<String> {
 /// "user" and "server" are also session kinds, so a role and a kind can be equal.
 const ROLES: &[&str] = &["member", "admin", "draft", "a"];
 
-/// The four session kinds.
-const KINDS: [SessionKindValue; 4] =
-    [SessionKindValue::User, SessionKindValue::ApiToken, SessionKindValue::Impersonation, SessionKindValue::Server];
+/// The five session kinds.
+const KINDS: [SessionKindValue; 5] = [
+    SessionKindValue::User,
+    SessionKindValue::ApiToken,
+    SessionKindValue::Impersonation,
+    SessionKindValue::Package,
+    SessionKindValue::Server,
+];
 
-/// The session values of the calling user: each kind, and `mfa` true or false.
+/// The packages that start a package session. "draft" is also a role, so a package and a role can be equal.
+const PACKAGES: &[&str] = &["demo", "draft"];
+
+/// The reasons of a package session. "member" is also a role, so a reason and a role can be equal.
+const REASONS: &[&str] = &["support", "member"];
+
+/// The session values of the calling user: each kind, and `mfa` true or false. A package session has a package and a
+/// reason, and no second factor; another kind has neither.
 fn session() -> impl Strategy<Value = SessionValues> {
-    (proptest::sample::select(KINDS.to_vec()), any::<bool>()).prop_map(|(kind, mfa)| SessionValues { kind, mfa })
+    (proptest::sample::select(KINDS.to_vec()), any::<bool>(), proptest::sample::select(PACKAGES), proptest::sample::select(REASONS))
+        .prop_map(|(kind, mfa, package, reason)| match kind {
+            SessionKindValue::Package => SessionValues { kind, mfa: false, package: Some(package.into()), reason: Some(reason.into()) },
+            _ => SessionValues::of(kind, mfa),
+        })
 }
 
 /// A session value as an operand.
 fn session_operand() -> BoxedStrategy<Expr> {
-    prop_oneof![Just(Expr::Session(SessionField::Mfa)), Just(Expr::Session(SessionField::Kind))].boxed()
+    proptest::sample::select(vec![SessionField::Mfa, SessionField::Kind, SessionField::Package, SessionField::Reason])
+        .prop_map(Expr::Session)
+        .boxed()
+}
+
+/// The texts that a text session value can have: the kinds, the packages and the reasons.
+fn session_texts() -> Vec<&'static str> {
+    KINDS.iter().map(|kind| kind.as_str()).chain(PACKAGES.iter().copied()).chain(REASONS.iter().copied()).collect()
 }
 
 const MAX_DATE: i64 = 8_640_000_000_000_000;
@@ -133,9 +156,10 @@ fn scalar() -> impl Strategy<Value = Scalar> {
     ]
 }
 
-/// The text of a session kind as a literal, so that a rule on `session.kind` can be true.
+/// A text of a session value as a literal, so that a rule on `session.kind`, `session.package` or `session.reason` can
+/// be true.
 fn kind_literal() -> BoxedStrategy<Expr> {
-    proptest::sample::select(KINDS.to_vec()).prop_map(|kind| Expr::Value(Scalar::Text(kind.as_str().to_string()))).boxed()
+    proptest::sample::select(session_texts()).prop_map(|text| Expr::Value(Scalar::Text(text.to_string()))).boxed()
 }
 
 /// An operand: a field of `fields`, a literal, and with `allow_user` (a rule) a user value or a session value; a filter
@@ -188,7 +212,7 @@ fn in_list(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
     ];
     let literal = prop_oneof![
         3 => scalar(),
-        1 => proptest::sample::select(KINDS.to_vec()).prop_map(|kind| Scalar::Text(kind.as_str().to_string())),
+        1 => proptest::sample::select(session_texts()).prop_map(|text| Scalar::Text(text.to_string())),
     ];
     // Most lists of a rule are texts only: the SQL of such a list is one kind guard and SQL's `IN`, not the OR of `eq`.
     let literals = prop_oneof![
@@ -281,11 +305,11 @@ fn table() -> impl Strategy<Value = Table> {
     let columns = FIELDS.iter().map(|column| cell(column)).collect::<Vec<_>>();
     (columns, proptest::sample::select(user_ids()), proptest::sample::select(ROLES)).prop_map(|(columns, user, role)| {
         let (nullable, cells) = columns.into_iter().unzip();
-        Table { nullable, cells, user, role: role.to_string(), session: SessionValues { kind: SessionKindValue::User, mfa: false } }
+        Table { nullable, cells, user, role: role.to_string(), session: SessionValues::of(SessionKindValue::User, false) }
     })
 }
 
-/// A table whose user has random session values: each of the four kinds, and `mfa` true or false.
+/// A table whose user has random session values: each of the five kinds, and `mfa` true or false.
 fn session_table() -> impl Strategy<Value = Table> {
     (table(), session()).prop_map(|(table, session)| Table { session, ..table })
 }
@@ -340,7 +364,7 @@ fn stored(table: &Table) -> (rusqlite::Connection, Row) {
 }
 
 fn user_of(table: &Table) -> User {
-    User { id: table.user.as_str().into(), role: table.role.clone(), session: table.session }
+    User { id: table.user.as_str().into(), role: table.role.clone(), session: table.session.clone() }
 }
 
 /// The three values of `expr` on a row, read through the public `eval`: `Some(true)`, `Some(false)`, and `None` for unknown.
@@ -415,8 +439,15 @@ fn collection(rules: &[Option<Expr>]) -> Collection {
         .iter()
         .zip(rules)
         .map(|(column, read)| {
-            let field =
-                Field { field_type: field_type(column), required: false, default: None, read: read.clone(), write: None, derived: false };
+            let field = Field {
+                field_type: field_type(column),
+                required: false,
+                default: None,
+                read: read.clone(),
+                write: None,
+                derived: false,
+                max_bytes: None,
+            };
             (column.to_string(), field)
         })
         .collect();
@@ -442,6 +473,7 @@ proptest! {
 
     /// 1c spec 22a: each session value is the value of the user's session, in `eval` and in SQL (where it is bound):
     /// `session.mfa` equals the bool and `session.kind` equals the text of the kind; another kind is false.
+    /// `session.package` and `session.reason` are texts of a package session and null for another kind.
     #[test]
     fn the_session_values_reach_both_evaluators(table in session_table(), other in proptest::sample::select(KINDS.to_vec())) {
         let session = |field| Box::new(Expr::Session(field));
@@ -453,6 +485,16 @@ proptest! {
         let same = other == table.session.kind;
         prop_assert_eq!(both(&other_kind, &table), (Some(same), Some(same)));
         prop_assert_eq!(both(&Expr::IsNull(session(SessionField::Kind)), &table), (Some(false), Some(false)));
+        // The package and the reason are null exactly when the session is not a package session; an `eq` with null is
+        // unknown, so it never lets a user pass.
+        for (field, value) in [(SessionField::Package, table.session.package.clone()), (SessionField::Reason, table.session.reason.clone())] {
+            let is_package = table.session.kind == SessionKindValue::Package;
+            prop_assert_eq!(value.is_some(), is_package);
+            prop_assert_eq!(both(&Expr::IsNull(session(field)), &table), (Some(!is_package), Some(!is_package)));
+            let demo = Expr::Eq(session(field), Box::new(Expr::Value(Scalar::Text("demo".into()))));
+            let expected = value.as_ref().map(|value| value == "demo");
+            prop_assert_eq!(both(&demo, &table), (expected, expected));
+        }
     }
 
     /// Where a result is used (spec 3.2): "true" in Rust is exactly `IS 1` in SQL, and a `WHERE` keeps the same rows.
@@ -715,7 +757,7 @@ fn an_in_of_texts_compares_by_bytes_on_a_nocase_column() {
             Scalar::Text(alice.clone()),
         ];
         cells[index] = Scalar::Text(stored_value.clone());
-        let session = SessionValues { kind: SessionKindValue::User, mfa: false };
+        let session = SessionValues::of(SessionKindValue::User, false);
         let table = Table { nullable: vec![false; FIELDS.len()], cells, user: alice.clone(), role: ROLES[0].to_string(), session };
         let in_list = |literals: &[&str]| {
             Expr::In(Box::new(Expr::Field(column.into())), literals.iter().map(|literal| Scalar::Text((*literal).into())).collect())
@@ -734,8 +776,15 @@ fn an_in_of_texts_compares_by_bytes_on_a_nocase_column() {
 #[test]
 fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
     let rule = Expr::Ne(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
-    let text =
-        |read: Option<Expr>| Field { field_type: FieldType::Text, required: false, default: None, read, write: None, derived: false };
+    let text = |read: Option<Expr>| Field {
+        field_type: FieldType::Text,
+        required: false,
+        default: None,
+        read,
+        write: None,
+        derived: false,
+        max_bytes: None,
+    };
     let fields: BTreeMap<String, Field> = [("owner".to_string(), text(None)), ("secret".to_string(), text(Some(rule.clone())))].into();
     let collection = Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None };
     let row: Row = [("owner".to_string(), Value::Null), ("secret".to_string(), Value::from(Scalar::Text("s".into())))].into();
@@ -861,7 +910,7 @@ fn the_vectors_file_holds_what_eval_and_sqlite_give() {
                     Scalar::Text(parent_ids()[0].clone()),
                     Scalar::Text(parent_ids()[0].clone()),
                 ];
-                let session = SessionValues { kind: SessionKindValue::User, mfa: false };
+                let session = SessionValues::of(SessionKindValue::User, false);
                 let table =
                     Table { nullable: vec![false; FIELDS.len()], cells, user: user_ids()[0].clone(), role: ROLES[0].into(), session };
                 let (db, row) = stored(&table);

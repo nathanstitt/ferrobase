@@ -479,7 +479,7 @@ mod tests {
                 Change { collection: other, old: OldRow::Absent, new: Some(titled(&test_id("elsewhere"), "x", 1)), by_record: true },
             ],
             origin: ferrobase_data::Origin::new(String::new(), None),
-            generation: None,
+            authority: ferrobase_data::HookAuthority::Full,
         };
         let ids = changed_ids(&commit, &CollectionName::parse("notes/notes").unwrap());
         assert_eq!(ids.iter().map(ToString::to_string).collect::<Vec<_>>(), [test_id("n1"), test_id("gone"), test_id("bad")]);

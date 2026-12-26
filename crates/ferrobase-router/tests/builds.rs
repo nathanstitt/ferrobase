@@ -200,7 +200,8 @@ impl World {
             shards.push_str(&format!("uidBase = {UID_BASE}\nuidRange = {UID_RANGE}\n"));
         }
         if let Some(cgroup) = setup.cgroup_root {
-            shards.push_str(&format!("cgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 50\n", cgroup.display()));
+            // 90% of 700 MiB is 630 MiB: 3 orgs of 200 MiB, the `cap = 3` above.
+            shards.push_str(&format!("cgroupRoot = \"{}\"\nmemoryMb = 700\npids = 256\ncpu = 50\n", cgroup.display()));
         }
         let text = format!(
             "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[apps]\none = \"{}\"\n\n[plans.basic]\n\n[shards]\n{shards}\n[builds]\n{}\n",
@@ -1004,6 +1005,11 @@ async fn b12_a_build_that_the_sweep_deletes_cannot_be_used() {
     world.event(|event| *event == BuildEvent::Deleting { key: old.clone() }).await;
     let refused = world.builds.in_use(&old);
     assert!(matches!(refused, Err(BuildError::Deleting)), "{refused:?}");
+    // The order (round 2 of the macOS fix): the delete makes the top of the build writable for its owner before its
+    // rename out of the store, so it must come after the mark. Here the mark is set and no use can begin, and the
+    // build under its store name is still read-only.
+    let store_dir = world.root.join("builds").join(old.as_str());
+    assert_eq!(std::fs::symlink_metadata(&store_dir).unwrap().permissions().mode() & 0o7777, 0o555, "sealed until the delete");
     let used = world.builds.in_use(&new).unwrap();
     gate.add_permits(1);
     let deleted = tokio::time::timeout(HANG_GUARD, sweep).await.expect("the sweep ends").unwrap().unwrap();

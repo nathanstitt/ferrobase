@@ -94,7 +94,7 @@ fn access() -> ferrobase_data::PackageAccess {
 }
 
 fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
+    crate::support::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
 }
 
 fn start_with(code: &str, settings: &RuntimeSettings) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -319,6 +319,18 @@ fn memory_growth_at_load_gives_the_memory_error() {
         let error = load_error_with(code, &settings);
         assert!(matches!(error, LoadError::MemoryLimit { bytes } if bytes == 32 * 1024 * 1024), "{code}: {error:?}");
         assert_eq!(error.code(), "out_of_memory");
+    }
+}
+
+/// The script that made QuickJS drop a promise job at the memory limit, at the top level of the entry module, with and
+/// without the `resolve()` that queues the job. Its `catch` cannot keep the load going (G125): the load fails with the
+/// memory error in both cases, not as a module that never loads.
+#[test]
+fn a_promise_job_dropped_at_the_memory_limit_fails_the_load_with_the_memory_error() {
+    let settings = RuntimeSettings { memory_bytes: 16 * 1024 * 1024, ..untimed() };
+    for resolve in [false, true] {
+        let error = load_error_with(&crate::support::dropped_job(resolve), &settings);
+        assert!(matches!(error, LoadError::MemoryLimit { bytes } if bytes == 16 * 1024 * 1024), "{resolve}: {error:?}");
     }
 }
 
@@ -560,6 +572,34 @@ fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     }
 }
 
+/// The export `build` is the identity of the bundle (G85, ruling 10): the same JSON value, frozen at each level, with a
+/// `packages` that has no prototype, so no code can change it.
+#[test]
+fn the_server_module_exports_the_frozen_identity_of_the_bundle() {
+    const A: &str = "0123456789abcdef0123456789abcdef01234567";
+    const CODE: &str = "import { build } from 'ferrobase:server'\nglobalThis.b = build\n";
+    let identity = ferrobase_data::BuildIdentity {
+        app: ferrobase_data::AppBuild { built_at: Some(1_797_465_600_000), commit: Some(A.to_string()) },
+        packages: [("notes".to_string(), ferrobase_data::PackageBuild { commit: None, version: "1.2.3".to_string() })].into(),
+        server: ferrobase_data::ServerBuild { version: "9.9.9".to_string() },
+    };
+    let bundle = Bundle { build: identity.clone(), ..bundle(CODE) };
+    let (rt, _raw) = RuntimeThread::start(&bundle, &untimed()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&eval(&rt, "JSON.stringify(globalThis.b)")).unwrap(),
+        serde_json::to_value(&identity).unwrap()
+    );
+    assert_eq!(
+        eval(
+            &rt,
+            "[Object.isFrozen(b), Object.isFrozen(b.app), Object.isFrozen(b.server), Object.isFrozen(b.packages), \
+             Object.isFrozen(b.packages.notes), Object.getPrototypeOf(b.packages) === null].join()"
+        ),
+        "true,true,true,true,true,true"
+    );
+    assert_eq!(eval(&rt, "(() => { 'use strict'; try { b.app.commit = 'x'; return 'changed' } catch { return b.app.commit } })()"), A);
+}
+
 /// The names of `globalThis` after the load, sorted. A binding upgrade that adds a global fails here. The tests build
 /// with the feature `test-support`, so the list has the test-only object `__test`.
 const GLOBALS: &[&str] = &[
@@ -575,6 +615,7 @@ const GLOBALS: &[&str] = &[
     "BigUint64Array",
     "Blob",
     "Boolean",
+    "CompressionStream",
     "CryptoKey",
     "DOMException",
     "DataView",
@@ -622,6 +663,8 @@ const GLOBALS: &[&str] = &[
     "SyntaxError",
     "TextDecoder",
     "TextEncoder",
+    "TransformStream",
+    "TransformStreamDefaultController",
     "TypeError",
     "URIError",
     "URL",
@@ -633,6 +676,9 @@ const GLOBALS: &[&str] = &[
     "WeakMap",
     "WeakRef",
     "WeakSet",
+    "WritableStream",
+    "WritableStreamDefaultController",
+    "WritableStreamDefaultWriter",
     "__test",
     "atob",
     "btoa",

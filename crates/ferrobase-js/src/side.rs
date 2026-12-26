@@ -42,8 +42,12 @@ pub(crate) enum SideKind {
     FilesDelete,
     /// `mail.send`: one mail to the mail service (plan 1e-3).
     MailSend,
+    /// `mail.limits`: the limits of the settings of the mail service (g14). Answered at once.
+    MailLimits,
     /// `push.send`: one push message to the push service (plan 1e-7).
     PushSend,
+    /// `push.removeDevices`: a delete of push devices through the push service.
+    PushRemove,
     /// `convert.file`: one file to another format, through the convert service (plan 2d-4).
     ConvertFile,
     /// `convert.read`: the model of a file.
@@ -70,9 +74,21 @@ pub(crate) enum SideKind {
     ListenerAuthenticate,
     /// The frame of a listener call: its bytes, once, before the handler runs. Served only in a listener call.
     ListenerFrame,
-    /// `ctx.auth.events` (the read of the audit log by managers, Task 4): a page of the audit log for the caller of the
+    /// `ctx.auth.events` (the read of the auth event log by managers, Task 4): a page of the auth event log for the caller of the
     /// call. Served only in a route call with a caller and in a call of `rpc.define`.
     AuthEvents,
+    /// `ctx.auth.users.ensure` (the package-sessions design, R12): the user of an email that the call proved, or a new
+    /// one. Served only in a route call, outside a transaction.
+    AuthUsersEnsure,
+    /// `ctx.auth.sessions.start` (the package-sessions design, R13): a session of the kind `package`. Served only in a
+    /// route call, outside a transaction, before the answer, one time for each call.
+    AuthSessionsStart,
+    /// `auth.admin.remove` and `auth.removeSelf` (plan offboard, rulings C4 and C6): a user delete as the user of the
+    /// call. Served only in a route call, a call of `rpc.define` and a listener call.
+    AuthDelete,
+    /// The `signal` of a statement of `ctx.db.read` aborted (ruling 2 of plan user-sql-read): interrupts the statement of
+    /// that read of the call that works now. Served at once, also while a request of the read waits.
+    ReadCancel,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -83,6 +99,9 @@ pub(crate) enum SideKind {
     /// A request that the test server answers with a new `Outgoing` stream (`__test.outgoing`). Feature `test-support`.
     #[cfg(feature = "test-support")]
     TestOutgoing,
+    /// A request that `Side` answers with the email proof of the attempt (`__test.proof`). Feature `test-support`.
+    #[cfg(feature = "test-support")]
+    TestProof,
 }
 
 /// True when `text` is a side request: a JSON object whose `op` is `timer`, `fetch`, `body.read`, `body.write`,
@@ -108,7 +127,9 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "files.url" => Some(SideKind::FilesUrl),
         "files.delete" => Some(SideKind::FilesDelete),
         "mail.send" => Some(SideKind::MailSend),
+        "mail.limits" => Some(SideKind::MailLimits),
         "push.send" => Some(SideKind::PushSend),
+        "push.removeDevices" => Some(SideKind::PushRemove),
         "convert.file" => Some(SideKind::ConvertFile),
         "convert.read" => Some(SideKind::ConvertRead),
         "convert.write" => Some(SideKind::ConvertWrite),
@@ -122,12 +143,18 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "listener.authenticate" => Some(SideKind::ListenerAuthenticate),
         "listener.frame" => Some(SideKind::ListenerFrame),
         "auth.events" => Some(SideKind::AuthEvents),
+        "auth.users.ensure" => Some(SideKind::AuthUsersEnsure),
+        "auth.sessions.start" => Some(SideKind::AuthSessionsStart),
+        "auth.delete" => Some(SideKind::AuthDelete),
+        "read.cancel" => Some(SideKind::ReadCancel),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
         "test.incoming" => Some(SideKind::TestIncoming),
         #[cfg(feature = "test-support")]
         "test.outgoing" => Some(SideKind::TestOutgoing),
+        #[cfg(feature = "test-support")]
+        "test.proof" => Some(SideKind::TestProof),
         _ => None,
     }
 }
@@ -148,7 +175,9 @@ impl SideKind {
             SideKind::FilesUrl => "files.url",
             SideKind::FilesDelete => "files.delete",
             SideKind::MailSend => "mail.send",
+            SideKind::MailLimits => "mail.limits",
             SideKind::PushSend => "push.send",
+            SideKind::PushRemove => "push.removeDevices",
             SideKind::ConvertFile => "convert.file",
             SideKind::ConvertRead => "convert.read",
             SideKind::ConvertWrite => "convert.write",
@@ -162,12 +191,18 @@ impl SideKind {
             SideKind::ListenerAuthenticate => "listener.authenticate",
             SideKind::ListenerFrame => "listener.frame",
             SideKind::AuthEvents => "auth.events",
+            SideKind::AuthUsersEnsure => "auth.users.ensure",
+            SideKind::AuthSessionsStart => "auth.sessions.start",
+            SideKind::AuthDelete => "auth.delete",
+            SideKind::ReadCancel => "read.cancel",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
             SideKind::TestIncoming => "test.incoming",
             #[cfg(feature = "test-support")]
             SideKind::TestOutgoing => "test.outgoing",
+            #[cfg(feature = "test-support")]
+            SideKind::TestProof => "test.proof",
         }
     }
 
@@ -182,7 +217,9 @@ impl SideKind {
                 | SideKind::FilesUrl
                 | SideKind::FilesDelete
                 | SideKind::MailSend
+                | SideKind::MailLimits
                 | SideKind::PushSend
+                | SideKind::PushRemove
                 | SideKind::ConvertFile
                 | SideKind::ConvertRead
                 | SideKind::ConvertWrite
@@ -196,21 +233,29 @@ impl SideKind {
                 | SideKind::ListenerAuthenticate
                 | SideKind::ListenerFrame
                 | SideKind::AuthEvents
+                | SideKind::AuthUsersEnsure
+                | SideKind::AuthSessionsStart
+                | SideKind::AuthDelete
+                | SideKind::ReadCancel
         )
     }
 
     /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
     /// so that the cap follows the order of the JS and not the order in which the caller serves the requests. A
     /// conversion takes one too: its input, which can be large, is held in Rust outside the memory limit of the call
-    /// while it waits for a place of the convert service. A read of the audit log takes one, so that one call cannot
-    /// park an unbounded number of reads on the blocking pool.
+    /// while it waits for a place of the convert service. A read of the auth event log takes one, so that one call cannot
+    /// park an unbounded number of reads on the blocking pool; so does an ensure.
     pub(crate) fn takes_permit(self) -> bool {
         matches!(
             self,
             SideKind::Fetch
                 | SideKind::MailSend
                 | SideKind::AuthEvents
+                | SideKind::AuthUsersEnsure
+                | SideKind::AuthSessionsStart
+                | SideKind::AuthDelete
                 | SideKind::PushSend
+                | SideKind::PushRemove
                 | SideKind::FilesPut
                 | SideKind::FilesGet
                 | SideKind::ConvertFile
@@ -234,6 +279,7 @@ impl SideKind {
             | SideKind::FilesDelete
             | SideKind::MailSend
             | SideKind::PushSend
+            | SideKind::PushRemove
             | SideKind::SeedUserCreate
             | SideKind::SeedUserGet
             | SideKind::SeedUserList
@@ -245,12 +291,19 @@ impl SideKind {
             // A conversion can take minutes (ruling 14 of plan 2d-4): a transaction must not hold the writer for it.
             SideKind::ConvertFile | SideKind::ConvertRead | SideKind::ConvertWrite | SideKind::ConvertText => true,
             // The frame is in Rust already; the JS half asks for it before the handler runs, so no transaction is open.
-            SideKind::Cancel | SideKind::BodyOutgoing | SideKind::ListenerFrame => false,
+            // A read is refused in a transaction (`unavailable_here`), so no statement of it runs there to cancel.
+            SideKind::Cancel | SideKind::BodyOutgoing | SideKind::ListenerFrame | SideKind::ReadCancel => false,
             // The recheck of the caller and the read of the page are both reads on the auth read connection, not on
             // the writer, so a transaction that waits for them holds the writer for no peer.
             SideKind::AuthEvents => false,
+            // A read of the limits is a read of the settings in memory; the JS half refuses it in a transaction (C10).
+            SideKind::MailLimits => false,
+            // An ensure and a start write through the single writer, which an open transaction of the call holds (R11).
+            SideKind::AuthUsersEnsure | SideKind::AuthSessionsStart => true,
+            // A delete is a write: a transaction that waits for it holds the writer that the delete needs.
+            SideKind::AuthDelete => true,
             #[cfg(feature = "test-support")]
-            SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
+            SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing | SideKind::TestProof => false,
         }
     }
 }
@@ -538,6 +591,8 @@ pub(crate) struct SideContext {
     pub(crate) mail: Option<Arc<dyn crate::mail::AppMail>>,
     /// The push service that `push.send` uses; `None` when none is attached to the pool.
     pub(crate) push: Option<Arc<dyn crate::push::AppPush>>,
+    /// The thumbnail service that `files.get` with `thumb` uses; `None` when none is attached to the pool.
+    pub(crate) thumbs: Option<Arc<dyn crate::AppThumbs>>,
     /// The convert service that `convert.*` use; `None` when none is attached to the pool.
     pub(crate) convert: Option<Arc<dyn crate::convert::AppConvert>>,
     /// The grant `fetch` of the package of the call (plan 4f, ruling 6).
@@ -552,8 +607,35 @@ pub(crate) struct SideContext {
     /// The record of a call of `rpc.define`, of a function rule of a channel and of a listener call: a caller that a
     /// recheck found gone marks it. `None` for each other call.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
-    /// The read of the audit log that `auth.events` uses; `None` when none is attached to the pool.
+    /// The read of the auth event log that `auth.events` uses; `None` when none is attached to the pool.
     pub(crate) auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
+    /// The sessions service of `ctx.auth` (the package-sessions design); `None` when none is attached to the pool.
+    pub(crate) sessions: Option<Arc<dyn crate::package_sessions::AppSessions>>,
+    /// The user delete that `auth.delete` uses; `None` when none is attached to the pool.
+    pub(crate) auth_delete: Option<Arc<dyn crate::auth_delete::AppAuthDelete>>,
+    /// The cancels of the open reads of the call (`read.cancel`, ruling 2 of plan user-sql-read): the reads of this call
+    /// only, never a read that a request names by another table.
+    pub(crate) reads: crate::user_reads::ReadCancels,
+}
+
+/// Serves `{ op: 'read.cancel', h, read, as: { id } }` of the package `package` (ruling 2 of plan user-sql-read): the
+/// read is a read of this call that `package` began as that user. A read that is not open, a read of another package or
+/// another user, and a read that runs no statement, are not an error: nothing stops. The answer is `{ done: true }`.
+/// The user comes from the text of the request, so it is a second guard only: the limits are the package of the asker
+/// (`package`, from the natives that sent the request) and the call (`context.reads` holds the reads of this call only).
+pub(crate) fn serve_read_cancel(text: &str, package: &ferrobase_data::PackageName, context: &SideContext) -> String {
+    let Ok(message) = ferrobase_json::from_str::<serde_json::Value>(text) else {
+        return unavailable_here("a read.cancel request is a JSON object".to_string());
+    };
+    let read = message.get("read").and_then(serde_json::Value::as_u64);
+    let user = message.get("as").and_then(|user| user.get("id")).and_then(serde_json::Value::as_str);
+    match (read, user.map(ferrobase_data::UserId::from)) {
+        (Some(read), Some(user)) => {
+            context.reads.cancel(read, package, &user);
+            DONE.to_string()
+        }
+        _ => unavailable_here("a read.cancel request has an integer read and the user of the read".to_string()),
+    }
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -591,7 +673,7 @@ pub(crate) struct Side {
 
 /// The JSON value of the request text `text`; `None` when it is not JSON.
 fn request_json(text: &str) -> Option<serde_json::Value> {
-    serde_json::from_str(text).ok()
+    ferrobase_json::from_str(text).ok()
 }
 
 /// The JSON integer `field` of the request text `text`.
@@ -611,6 +693,22 @@ impl Side {
         self.start_taken(request, text, bytes, context, None);
     }
 
+    /// Starts the side request `mail.send` `request` of the package `package`: the package of the natives that sent it,
+    /// which the loop of the call knows and the text does not say (ruling C14). It is the origin of the mail.
+    pub(crate) fn start_mail(
+        &mut self,
+        request: u64,
+        (text, bytes): (&str, Option<Bytes>),
+        package: &ferrobase_data::PackageName,
+        context: &SideContext,
+        taken: Taken,
+    ) {
+        match crate::mail::prepare(text, bytes, package, context, taken) {
+            Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+            Err(answer) => self.answer_now(request, answer),
+        }
+    }
+
     /// Starts the side request `request` with the text `text` and the buffer `bytes`. Its answer comes from `next`.
     /// `timer` waits for the clock of the call; `cancel` ends the request with its handle, and is answered at once:
     /// `{ "done": true }`; `body.read` and `body.write` serve the body streams of the call. `taken` is the permit that
@@ -618,6 +716,10 @@ impl Side {
     pub(crate) fn start_taken(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) {
         match side_kind(text) {
             Some(SideKind::Cancel) => self.cancel(request, text, context),
+            // The loop of the call serves `read.cancel` (`serve_read_cancel`): it knows the package of the request.
+            Some(SideKind::ReadCancel) => {
+                self.answer_now(request, unavailable_here("read.cancel is served by the loop of its call".to_string()));
+            }
             Some(SideKind::Timer) => self.timer(request, text, context),
             Some(SideKind::BodyRead) => self.body_read(request, text, context),
             Some(SideKind::BodyWrite) => self.body_write(request, text, bytes, context),
@@ -638,15 +740,32 @@ impl Side {
             Some(kind @ (SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete)) => {
                 self.files(request, kind, text, bytes, context, taken);
             }
-            Some(SideKind::MailSend) => match crate::mail::prepare(text, context, taken) {
-                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
-                Err(answer) => self.answer_now(request, answer),
-            },
+            // The loop of the call serves `mail.send` (`start_mail`): it knows the package of the request (ruling C14).
+            Some(SideKind::MailSend) => {
+                self.answer_now(request, unavailable_here("mail.send is served by the loop of its call".to_string()));
+            }
+            Some(SideKind::MailLimits) => self.answer_now(request, crate::mail::limits_answer(context)),
             Some(SideKind::AuthEvents) => match crate::auth_events::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
+            Some(SideKind::AuthUsersEnsure) => match crate::package_sessions::prepare_ensure(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::AuthSessionsStart) => match crate::package_sessions::prepare_start(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::AuthDelete) => match crate::auth_delete::prepare(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
             Some(SideKind::PushSend) => match crate::push::prepare(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::PushRemove) => match crate::push::prepare_remove(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
@@ -680,6 +799,13 @@ impl Side {
             }
             // The test kinds are served by the test server of the pool, not by `Side`. Listed, so that a new kind
             // without an arm does not compile in either build.
+            // The email proof of the attempt, as a test reads it: `{ "proof": null }` or `{ "proof": { package, email } }`.
+            #[cfg(feature = "test-support")]
+            Some(SideKind::TestProof) => {
+                let proof = context.route.as_ref().and_then(|route| route.proof.get());
+                let value = proof.map(|proof| serde_json::json!({ "package": proof.package.as_str(), "email": proof.email }));
+                self.answer_now(request, serde_json::json!({ "proof": value }).to_string());
+            }
             #[cfg(feature = "test-support")]
             Some(kind @ (SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing)) => {
                 self.answer_now(request, unavailable_here(format!("{} is not served by the side requests", kind.name())));
@@ -924,6 +1050,7 @@ mod tests {
             head: crate::route_call::HeadSlot::default(),
             seed: None,
             files: None,
+            thumbs: None,
             mail: None,
             push: None,
             convert: None,
@@ -932,6 +1059,9 @@ mod tests {
             route: None,
             seq: None,
             auth_events: None,
+            sessions: None,
+            auth_delete: None,
+            reads: crate::user_reads::ReadCancels::default(),
         }
     }
 

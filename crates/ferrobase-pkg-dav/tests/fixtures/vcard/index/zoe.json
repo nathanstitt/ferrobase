@@ -1,0 +1,15 @@
+{
+  "version": "4.0",
+  "values": {
+    "uid": "c4e8a1f3-6d2b-4e9c-8f70-1a3b5c7d9e33",
+    "fullName": "Zoë Ångström",
+    "givenName": "Zoë",
+    "familyName": "Ångström",
+    "email": "zoe@example.test",
+    "phone": null,
+    "org": null,
+    "title": null,
+    "note": null,
+    "kind": "individual"
+  }
+}

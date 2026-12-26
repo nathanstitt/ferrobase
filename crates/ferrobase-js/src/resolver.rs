@@ -14,6 +14,7 @@
 //! of another package, and no module but an instance reaches the runtime module. A chunk that the bundle holds loads
 //! when its first importer is declared: the loader serves the chunks of the bundle and nothing else.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ferrobase_data::PackageName;
@@ -117,7 +118,7 @@ impl Resolver for BundleResolver {
 
 /// The loader of a runtime of the engine: it declares a chunk of the bundle by its name, and refuses each other name
 /// (the seed clock module, the runtime module, the instances and the entries are declared by the engine, in order).
-pub(crate) struct ChunkLoader(Arc<ImportTable>, Arc<Refusals>);
+pub(crate) struct ChunkLoader(Arc<ImportTable>, Arc<Refusals>, Arc<AtomicUsize>);
 
 impl Loader for ChunkLoader {
     fn load<'js>(
@@ -127,7 +128,11 @@ impl Loader for ChunkLoader {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, Declared>> {
         match self.0.chunks.get(name) {
-            Some(code) => Module::declare(ctx.clone(), name, code.as_str()),
+            Some(code) => {
+                let module = Module::declare(ctx.clone(), name, code.as_str())?;
+                self.2.fetch_add(1, Ordering::SeqCst);
+                Ok(module)
+            }
             None => {
                 let message = format!("{REFUSED} the loader has no module {}", shown(name));
                 self.1.record(&message);
@@ -137,10 +142,11 @@ impl Loader for ChunkLoader {
     }
 }
 
-/// The resolver and the loader for `bundle`; each refusal they make goes to `refusals`.
-pub(crate) fn for_bundle(bundle: &Bundle, refusals: Arc<Refusals>) -> (BundleResolver, ChunkLoader) {
-    let table = Arc::new(ImportTable::of(bundle));
-    (BundleResolver(table.clone(), refusals.clone()), ChunkLoader(table, refusals))
+/// The resolver and the loader of a runtime for `table`, which the runtimes of a thread share, so that no runtime has a
+/// copy of the text of the chunks. Each refusal they make goes to `refusals`, and each chunk that the loader declares
+/// adds 1 to `declared`.
+pub(crate) fn for_table(table: &Arc<ImportTable>, refusals: Arc<Refusals>, declared: Arc<AtomicUsize>) -> (BundleResolver, ChunkLoader) {
+    (BundleResolver(table.clone(), refusals.clone()), ChunkLoader(table.clone(), refusals, declared))
 }
 
 /// The refusals that the resolver and the loader of a load made. A load error is an `ImportRefused` only when it holds the
@@ -199,7 +205,9 @@ mod tests {
             access: PackageAccess::new([(name("notes"), Default::default()), (name("crm"), Default::default())].into()),
             grants: ferrobase_data::PackageGrants::default(),
             build_id: String::new(),
+            build: ferrobase_data::BuildIdentity::unknown(),
             step_modules: Default::default(),
+            route_memory: Default::default(),
         })
     }
 

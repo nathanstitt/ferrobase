@@ -1,4 +1,4 @@
-// The Yjs documents of one connection (protocol 8, 2d spec sections 12.3 to 12.6, 13.2 and 21). Each open document has
+// The Yjs documents of one connection (protocol 9, 2d spec sections 12.3 to 12.6, 13.2 and 21). Each open document has
 // one provider: it keeps the `Y.Doc` in step with the room of the server across sockets.
 //
 // The rule that keeps the offline merge simple: after each `state_reply` the provider sends the diff of its doc against

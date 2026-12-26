@@ -49,6 +49,9 @@ enum Command {
         /// line on stdin.
         #[arg(long, hide = true)]
         test_hold_seed: bool,
+        /// As `ferrobase serve --test-held-limits`: no limit of a hook, a call or the queue comes by real time.
+        #[arg(long, hide = true)]
+        test_held_limits: bool,
     },
     /// Opens the app as one `Instance` (plan 9-1, Task 3), prints its ready value as one JSON line on stdout, and closes
     /// it. With `--org`, an org of a shard on the layers of `--set` and `--env-file`; else a standalone instance on
@@ -102,6 +105,9 @@ enum Command {
         /// The limit of a seed call, in ms.
         #[arg(long, value_name = "MS")]
         seed_limit_ms: Option<u64>,
+        /// A Rust seed meets its limit when it calls `SeedContext::at_limit_for_tests`, not on a timer.
+        #[arg(long)]
+        test_seed_limit_on_signal: bool,
         /// The runtime memory limit of the server code, in MiB (the operator's setting).
         #[arg(long, value_name = "MB")]
         test_runtime_memory_mb: Option<usize>,
@@ -159,7 +165,7 @@ fn registry() -> anyhow::Result<ferrobase_config::Registry> {
 }
 
 async fn run(command: Command) -> anyhow::Result<u8> {
-    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider, without_rust, hold_seed) = match command {
+    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider, without_rust, hold_seed, held_limits) = match command {
         Command::Serve {
             app,
             data,
@@ -170,7 +176,19 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             test_provider,
             test_without_rust_package,
             test_hold_seed,
-        } => (app, data, port, public_url, set, aggregate_interval_ms, test_provider, test_without_rust_package, test_hold_seed),
+            test_held_limits,
+        } => (
+            app,
+            data,
+            port,
+            public_url,
+            set,
+            aggregate_interval_ms,
+            test_provider,
+            test_without_rust_package,
+            test_hold_seed,
+            test_held_limits,
+        ),
         Command::InstanceOpen { app, data, org, env_file, set, port, prebuilt } => {
             return instance_open(&app, &data, org, env_file, set, port, prebuilt).await;
         }
@@ -180,7 +198,16 @@ async fn run(command: Command) -> anyhow::Result<u8> {
             eprint!("{}", outcome.stderr);
             return Ok(outcome.code);
         }
-        Command::SeedRun { app, dir, env, in_place, test_system_now_ms, seed_limit_ms, test_runtime_memory_mb } => {
+        Command::SeedRun {
+            app,
+            dir,
+            env,
+            in_place,
+            test_system_now_ms,
+            seed_limit_ms,
+            test_seed_limit_on_signal,
+            test_runtime_memory_mb,
+        } => {
             let args = ferrobase::seed_run::SeedForTests {
                 app,
                 dir,
@@ -188,6 +215,7 @@ async fn run(command: Command) -> anyhow::Result<u8> {
                 in_place,
                 system_now_ms: test_system_now_ms,
                 limit_ms: seed_limit_ms,
+                limit_on_signal: test_seed_limit_on_signal,
                 runtime_memory_mb: test_runtime_memory_mb,
             };
             println!("{}", ferrobase::seed_run::seed_for_tests(args).await?);
@@ -232,8 +260,10 @@ async fn run(command: Command) -> anyhow::Result<u8> {
     ferrobase::serve_settings::refuse_doubled(&given, &code, &start.set)?;
     let read = ferrobase::serve_settings::read(&given, code, start, (&data, &app, None), registry()?, sync)?;
     let (port, source_maps) = (read.port, read.source_maps);
-    let settings =
-        ferrobase::Settings { test: ferrobase::TestSeams { without_rust, hold_seed, ..ferrobase::TestSeams::default() }, ..read.settings };
+    let settings = ferrobase::Settings {
+        test: ferrobase::TestSeams { without_rust, hold_seed, held_limits, ..ferrobase::TestSeams::default() },
+        ..read.settings
+    };
     ferrobase::serve_for_tests(&app, &data, port, source_maps, settings, provider.as_ref()).await.map(|()| 0)
 }
 

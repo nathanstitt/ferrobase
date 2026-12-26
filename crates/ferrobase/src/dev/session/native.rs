@@ -345,7 +345,7 @@ impl NativeRoutes {
         let Ok(bytes) = axum::body::to_bytes(body, MAX_SYMBOLICATE_BODY).await else {
             return bad("the body is over 1 MiB or cannot be read");
         };
-        let Ok(request) = serde_json::from_slice::<SymbolicateRequest>(&bytes) else {
+        let Ok(request) = ferrobase_json::from_slice::<SymbolicateRequest>(&bytes) else {
             return bad("the body is no JSON object with a stack of frames");
         };
         if request.stack.len() > MAX_STACK_FRAMES {

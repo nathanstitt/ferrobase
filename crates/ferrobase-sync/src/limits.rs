@@ -47,6 +47,10 @@ pub const PRE_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The binary's hidden test flag `--aggregate-interval-ms` changes it.
 pub const AGGREGATE_INTERVAL: Duration = Duration::from_millis(250);
 
+/// The window of the change signals of one connection: the first commit that touches a watched collection opens it,
+/// and at its end each watch with such a commit gets one `changed` frame.
+pub const SIGNAL_WINDOW: Duration = Duration::from_millis(250);
+
 /// The most values in the set of one key subscription (spec section 9.2). A value given twice counts once.
 pub const MAX_KEY_VALUES: usize = 10_000;
 
@@ -69,8 +73,9 @@ pub const MAX_SEARCH_SUBSCRIPTIONS: usize = 8;
 /// `too_many_calls`.
 pub const MAX_CALLS_IN_FLIGHT: usize = 16;
 
-/// The longest time that a server function runs by default (`serverCode.callLimitMs`): 10 seconds.
-pub const CALL_LIMIT: Duration = Duration::from_secs(10);
+/// The longest time that a server function runs by default: the wall backstop of the call limit
+/// (`serverCode.callWallLimitMs`, ruling 16 of g88), three times the CPU limit of 10 seconds.
+pub const CALL_LIMIT: Duration = ferrobase_data::call_backstop(Duration::from_secs(10));
 
 /// The most channel subscriptions of one connection (`channels.maxSubscriptions`). A `chsub` beyond it gets
 /// `too_many_channels`.
@@ -302,6 +307,9 @@ pub struct Limits {
     /// The least time between two queries of one live aggregate ([`AGGREGATE_INTERVAL`]). Zero runs a
     /// dirty aggregate at the first free turn of its connection's loop.
     pub aggregate_interval: Duration,
+    /// The window of the change signals of a connection ([`SIGNAL_WINDOW`]). Zero ends it at the next turn of the
+    /// connection's loop.
+    pub signal_window: Duration,
     /// The bounds of one `expanded` (spec section 10.4): the most children of one parent in a back node
     /// ([`ferrobase_data::MAX_BACK_RELATION_ROWS`]) and the most bytes of all nodes
     /// ([`ferrobase_data::ExpandLimits::default`]). A node above a bound is left out. Tests use small bounds.
@@ -335,7 +343,8 @@ pub struct Limits {
     pub search_ops: u64,
     /// The most calls of one connection that have no answer yet ([`MAX_CALLS_IN_FLIGHT`]).
     pub max_calls_in_flight: usize,
-    /// The longest time that a server function runs ([`CALL_LIMIT`]); `ready` tells it as `callLimitMs`.
+    /// The longest time that a server function runs: the wall backstop of the call limit ([`CALL_LIMIT`]); `ready` tells
+    /// it as `callLimitMs`, with no change of the protocol version (owner answer Q11 of g88).
     pub call_limit: Duration,
     /// The most channel subscriptions of one connection ([`MAX_CHANNELS`]); `ready` tells it as `maxChannels`.
     pub max_channels: usize,
@@ -366,6 +375,7 @@ impl Default for Limits {
             sub_queries: crate::server::SUB_QUERY_PERMITS,
             aggregate_queries: crate::server::AGGREGATE_QUERY_PERMITS,
             aggregate_interval: AGGREGATE_INTERVAL,
+            signal_window: SIGNAL_WINDOW,
             expand: ferrobase_data::ExpandLimits::default(),
             prefetch: true,
             prefetch_rows: MAX_PREFETCH_ROWS,

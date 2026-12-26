@@ -9,8 +9,12 @@ use std::{
 use ferrobase_router::{
     keys::{KEYS, refused},
     root::{EntryKind, Holder, MAX_ROOT, Root, RootError, Uids, layout},
-    settings::{DEFAULT_IDLE_MINUTES, PrivMode, RouterSettings, SettingsError, SystemView},
+    settings::{
+        DEFAULT_IDLE_MINUTES, DnsSettings, HostnameSettings, LETSENCRYPT_DIRECTORY, MailPort, MailSettings, MovesSettings, PortKind,
+        PrivMode, RouterSettings, SettingsError, SystemView, TlsMode, TlsSettings,
+    },
 };
+use ferrobase_tls::acme::ChallengeKind;
 
 use crate::common::{MINIMAL, mode_of, private_dir, private_dir_in};
 
@@ -60,7 +64,8 @@ fn the_settings_parse_and_check() {
         .filter(|(key, place, level)| (level == "Shard" && key != "fetch.allowCidr") || place == "Secret")
         .map(|(key, _, _)| key.clone())
         .collect();
-    expected.extend(["http.allowOrigin", "http.csp", "http.sourceMaps"].map(String::from));
+    // `supervisor.verifyName` (plan 9-3 Q9): only the router sets it.
+    expected.extend(["http.allowOrigin", "http.csp", "http.sourceMaps", "supervisor.verifyName"].map(String::from));
     let refuse_list: BTreeSet<String> = KEYS.iter().filter(|key| refused(key.name)).map(|key| key.name.to_string()).collect();
     assert_eq!(refuse_list, expected);
     assert!(expected.contains("http.publicUrl") && expected.contains("log.sentry.dsn") && expected.contains("backup.s3.secretAccessKey"));
@@ -79,6 +84,11 @@ fn the_settings_parse_and_check() {
         }
     }
     assert!(parse(&plan_with("fetch.allowCidr")).is_ok());
+    // Owner ruling (G16 PR 2): a plan may set the two keys of the operator functions, or leave them to the org.
+    let operator = "[plans.p.set]\n\"operator.permissions\" = '{\"owner\": [\"backups\"]}'\n\"api.tokenStepUp\" = \"off\"\n";
+    let plan = &parse(operator).unwrap().plans["p"];
+    assert_eq!(plan.set["operator.permissions"], r#"{"owner": ["backups"]}"#);
+    assert_eq!(plan.set["api.tokenStepUp"], "off");
     assert_eq!(parse(&plan_with("files.maxUploadMb")).unwrap().plans["p"].set["files.maxUploadMb"], "1");
 
     // A key that the core does not have is a start error.
@@ -89,21 +99,47 @@ fn the_settings_parse_and_check() {
     assert!(error_text("[router2]\n").contains("router2"));
     assert!(error_text("[plans.p]\nidle = 3\n").contains("idle"));
 
-    // `shards.cap` above `floor(shard.memoryMb / 144)` is a start error that names both numbers (ruling 17).
-    let cap = error_text("[shards]\ncap = 57\n");
-    assert!(cap.contains("57") && cap.contains("56") && cap.contains("8192") && cap.contains("144"), "{cap}");
-    assert_eq!(parse("[shards]\ncap = 56\n").unwrap().shards.cap, 56);
-    let cap = error_text("[shards]\ncap = 52\nmemoryMb = 8192\n");
-    assert!(cap.contains("52") && cap.contains("51") && cap.contains("7372"), "{cap}");
-    assert!(parse("[shards]\ncap = 51\nmemoryMb = 8192\n").is_ok());
-    // Smaller sizes of an org hold more orgs: 2 × 32 + 16 = 80 MiB, so 8192 MiB holds 102.
-    assert!(parse("[shards]\ncap = 102\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").is_ok());
-    assert!(error_text("[shards]\ncap = 103\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").contains("102"));
+    // `shards.cap` above `floor(shard.memoryMb / org memory)` is a start error that names the cap, the MiB of one org and
+    // the largest cap that fits (ruling 17). An org counts what the core counts (g105): 2 × 64 MiB of write runtimes and
+    // 2 call places of 16 MiB, one for each idle runtime of the default (the router's pin), each with its growth cap of a
+    // quarter (G125), so 200 MiB, and the default 8192 MiB fits 40 orgs.
+    let refused = |extra: &str, cap: &str, org: &str, most: &str| {
+        let result = parse(extra);
+        assert!(result.is_err(), "shards.cap {cap} must not fit: {extra}");
+        let text = result.err().map_or_default(|error| error.to_string());
+        for number in [cap, org, most] {
+            assert!(text.contains(number), "{number} is not in: {text}");
+        }
+        assert!(text.contains(&format!("{org} MiB for each org")) && text.contains(&format!("at most {most} orgs")), "{text}");
+    };
+    for cap in ["41", "51", "52"] {
+        refused(&format!("[shards]\ncap = {cap}\n"), cap, "200", "40");
+    }
+    assert_eq!(parse("[shards]\ncap = 40\n").unwrap().shards.cap, 40);
+    // With no `shards.cap`, the cap is the largest that fits (fix round 1 of g105): 40 orgs of 200 MiB in the default
+    // 8192 MiB, 36 in 90% of a `shards.memoryMb` of 8192, 68 with smaller write runtimes. A cap that is given is checked.
+    assert_eq!(parse("").unwrap().shards.cap, 40);
+    assert_eq!(parse("[shards]\nmemoryMb = 8192\n").unwrap().shards.cap, 36);
+    assert_eq!(parse("[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").unwrap().shards.cap, 68);
+    // The pids of the cgroup bound it too: 64 + 12 × 16 = 256.
+    assert_eq!(parse("[shards]\nmemoryMb = 8192\npids = 256\ncpu = 50\n").unwrap().shards.cap, 16);
+    // No org fits: a start error that names the MiB of one org.
+    let none = error_text("[shards]\nmemoryMb = 100\n");
+    assert!(none.contains("shards.cap") && none.contains("200"), "{none}");
+    // 90% of a `shards.memoryMb` of 8192 is 7372 MiB: 36 orgs.
+    refused("[shards]\ncap = 37\nmemoryMb = 8192\n", "37", "200", "36");
+    assert!(parse("[shards]\ncap = 36\nmemoryMb = 8192\n").is_ok());
+    // Smaller sizes of an org hold more orgs: (2 × 32 + 2 × 16) × 5/4 = 120 MiB, so 8192 MiB holds 68.
+    assert!(parse("[shards]\ncap = 68\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n").is_ok());
+    refused("[shards]\ncap = 69\n[shards.set]\n\"shard.org.runtimeMemoryMb\" = 32\n", "69", "120", "68");
+    // A thread of one place keeps at most one runtime: (2 × 64 + 16) × 5/4 = 180 MiB, so 8192 MiB holds 45.
+    assert!(parse("[shards]\ncap = 45\n[shards.set]\n\"shard.org.sharedThreadMemoryMb\" = 16\n").is_ok());
+    refused("[shards]\ncap = 46\n[shards.set]\n\"shard.org.sharedThreadMemoryMb\" = 16\n", "46", "180", "45");
 
     // `shards.pids` below `64 + 12 × cap` is a start error.
-    let pids = error_text("[shards]\ncap = 50\npids = 663\n");
-    assert!(pids.contains("663") && pids.contains("664"), "{pids}");
-    assert_eq!(parse("[shards]\ncap = 50\npids = 664\n").unwrap().shards.pids, Some(664));
+    let pids = error_text("[shards]\ncap = 40\npids = 543\n");
+    assert!(pids.contains("543") && pids.contains("544"), "{pids}");
+    assert_eq!(parse("[shards]\ncap = 40\npids = 544\n").unwrap().shards.pids, Some(544));
 
     // `shards.set` takes only the keys of the shard command, and not the two that the router sets itself.
     assert!(parse("[shards.set]\n\"convert.workers\" = 2\n\"log.sentry.environment\" = \"prod\"\n").is_ok());
@@ -161,6 +197,33 @@ impl SystemView for FakeSystem {
 
     fn protected_hardlinks(&self) -> io::Result<String> {
         self.hardlinks.map(String::from).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    }
+}
+
+/// The numbers of the memory count parse as the core parses a setting: the text with no space at its ends (g105 fix
+/// wave, item 2). The default sizes: an org counts (2 × 64 + 1 × 2 × 16) × 5/4 = 200 MiB.
+#[test]
+fn the_numbers_of_the_memory_count_parse_as_the_core_parses_them() {
+    let settings = parse("[plans.p.set]\n\"serverCode.sharedIdleRuntimes\" = \" 3\"\n").unwrap();
+    assert_eq!(settings.shards.plan_org_memory_mb(&settings.plans["p"]), 220, "the plan's 3 idle runtimes count");
+    let settings = with_shards("set = { \"shard.org.sharedThreads\" = \" 2\" }");
+    assert_eq!(settings.shards.org_memory_mb(), 240, "the 2 shared threads count");
+}
+
+/// A plan whose org needs more than `shard.memoryMb` is a start error that names the plan, its org MiB and the
+/// `shard.memoryMb` (g105 fix wave, item 3). An org of the default sizes has 4 places on its one shared thread (80 MiB
+/// of 20 MiB places). With `shard.memoryMb` 210, 4 idle runtimes count (2 × 64 + 4 × 16) × 5/4 = 240 MiB; the twin with
+/// 1 idle runtime (180 MiB) starts, and the default org (200 MiB) fits too.
+#[test]
+fn a_plan_whose_org_does_not_fit_a_shard_is_a_start_error() {
+    let shards = "[shards]\nset = { \"shard.memoryMb\" = \"210\" }\n";
+    let plan = |idle: u64| format!("[plans.big.set]\n\"serverCode.sharedIdleRuntimes\" = \"{idle}\"\n{shards}");
+    assert!(parse(&plan(1)).is_ok(), "an org of 180 MiB fits a shard of 210 MiB");
+    let error = parse(&plan(4)).unwrap_err();
+    assert!(matches!(error, SettingsError::PlanAboveShardMemory { .. }), "{error:?}");
+    let text = error.to_string();
+    for part in ["plans.big", "240 MiB", "shard.memoryMb 210 MiB"] {
+        assert!(text.contains(part), "the error names {part}: {text}");
     }
 }
 
@@ -283,8 +346,9 @@ fn the_root_has_its_modes_and_owner() {
     let me = own_uid();
     let direct = Uids { root: 0, router: me };
 
-    // `Direct` mode: the check makes each missing directory of ruling 3, 0700 of the router's uid; files are 0600.
-    let expected_dirs = ["", "control", "control/orgs", "control/deploy", "orgs", "builds", "run", "shards"];
+    // `Direct` mode: the check makes each missing directory of ruling 3 (and `bin/` of 9-3 ruling 29), 0700 of the
+    // router's uid; files are 0600.
+    let expected_dirs = ["", "control", "control/orgs", "control/deploy", "control/spool", "orgs", "builds", "run", "shards", "bin"];
     let expected_files = ["router.toml", "operator.env"];
     let paths: BTreeSet<&str> = layout(PrivMode::Direct).iter().map(|entry| entry.path).collect();
     assert_eq!(paths, expected_dirs.iter().chain(&expected_files).copied().collect());
@@ -389,9 +453,11 @@ fn the_root_has_its_modes_and_owner() {
         ("", Holder::Root, 0o711, false),
         ("helper", Holder::Root, 0o711, false),
         ("builds", Holder::Root, 0o711, false),
+        ("bin", Holder::Root, 0o755, false),
         ("control", Holder::Router, 0o700, false),
         ("control/orgs", Holder::Router, 0o700, true),
         ("control/deploy", Holder::Router, 0o700, true),
+        ("control/spool", Holder::Router, 0o700, true),
         ("orgs", Holder::Router, 0o711, false),
         ("run", Holder::Router, 0o711, false),
         ("shards", Holder::Router, 0o711, false),
@@ -408,7 +474,9 @@ fn the_root_has_its_modes_and_owner() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711)).unwrap();
     assert!(matches!(Root::check_as(&root, PrivMode::Helper, as_helper), Err(RootError::Missing(path)) if path == root.join("helper")));
     assert!(!root.join("helper").exists());
-    for (dir, mode) in [("helper", 0o711), ("builds", 0o711), ("control", 0o700), ("orgs", 0o711), ("run", 0o711), ("shards", 0o711)] {
+    for (dir, mode) in
+        [("helper", 0o711), ("builds", 0o711), ("bin", 0o755), ("control", 0o700), ("orgs", 0o711), ("run", 0o711), ("shards", 0o711)]
+    {
         std::fs::create_dir(root.join(dir)).unwrap();
         std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(mode)).unwrap();
     }
@@ -419,4 +487,278 @@ fn the_root_has_its_modes_and_owner() {
     std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o711)).unwrap();
     // A helper entry of another owner than root is refused.
     assert!(matches!(Root::check_as(&root, PrivMode::Helper, Uids { root: me + 1, router: me }), Err(RootError::Owner { .. })));
+}
+
+/// `[router.tls]` with `mode = "acme"`, the shortest TLS form that a mail port can use.
+const ACME: &str = "[router.tls]\nmode = \"acme\"\n";
+
+/// One `[[router.mail.ports]]` entry.
+fn port(bind: &str, kind: &str, listener: &str) -> String {
+    format!("[[router.mail.ports]]\nbind = \"{bind}\"\nkind = \"{kind}\"\nlistener = \"{listener}\"\n")
+}
+
+/// The text of [`MINIMAL`] with `lines` added to `[router.http]`.
+fn with_http(lines: &str, extra: &str) -> Result<RouterSettings, SettingsError> {
+    let text = MINIMAL.replace("bind = \"127.0.0.1:0\"", &format!("bind = \"127.0.0.1:0\"\n{lines}"));
+    RouterSettings::parse(PathBuf::from("/srv/router"), &format!("{text}\n{extra}"))
+}
+
+/// Z10: the settings of 9-3 (rulings 3, 9, 16, 17, 21, 22 and 27). Each start error of checklist 31 and 32 has a twin
+/// that loads.
+#[test]
+fn z10_tls_and_mail() {
+    // The defaults: no TLS (the 9-2 behaviour), and the limits of rulings 3, 9, 16, 21, 22 and 27.
+    let none = parse("").unwrap();
+    assert_eq!(none.tls, TlsSettings { mode: TlsMode::None, http_bind: None, max_names: 20_000 });
+    assert!(!none.http_tls);
+    assert_eq!(none.hostnames, HostnameSettings { per_org: 5 });
+    assert_eq!(none.moves, MovesSettings { concurrency: 2 });
+    assert_eq!(none.dns, DnsSettings { resolver: None });
+    assert_eq!(
+        none.mail,
+        MailSettings {
+            mx_hostname: None,
+            ports: Vec::new(),
+            max_connections: 10_000,
+            max_per_address: 20,
+            max_message_mb: 25,
+            spool_max_mb: 1024,
+            domains_per_org: 50,
+        }
+    );
+    assert_eq!(parse("[router.tls]\nmode = \"none\"\n").unwrap().tls.mode, TlsMode::None);
+
+    // `files`: both paths; each one absent or not absolute is a start error.
+    let files = parse("[router.tls]\nmode = \"files\"\ncertFile = \"/etc/tls/chain.pem\"\nkeyFile = \"/etc/tls/key.pem\"\n").unwrap();
+    assert_eq!(files.tls.mode, TlsMode::Files { cert: PathBuf::from("/etc/tls/chain.pem"), key: PathBuf::from("/etc/tls/key.pem") });
+    assert!(files.http_tls, "router.http.tls is true by default when TLS is on");
+    for (text, key) in [
+        ("certFile = \"/etc/tls/chain.pem\"\n", "router.tls.keyFile"),
+        ("keyFile = \"/etc/tls/key.pem\"\n", "router.tls.certFile"),
+        ("certFile = \"chain.pem\"\nkeyFile = \"/etc/tls/key.pem\"\n", "router.tls.certFile"),
+        ("certFile = \"/etc/tls/chain.pem\"\nkeyFile = \"key.pem\"\n", "router.tls.keyFile"),
+    ] {
+        let error = error_text(&format!("[router.tls]\nmode = \"files\"\n{text}"));
+        assert!(error.contains(key), "{text}: {error}");
+    }
+
+    // `acme`: the default directory and challenge, with no `httpBind`; the given values load.
+    let acme = parse(ACME).unwrap();
+    assert_eq!(LETSENCRYPT_DIRECTORY, "https://acme-v02.api.letsencrypt.org/directory");
+    assert_eq!(
+        acme.tls,
+        TlsSettings {
+            mode: TlsMode::Acme { directory: LETSENCRYPT_DIRECTORY.to_owned(), email: None, challenge: ChallengeKind::TlsAlpn01 },
+            http_bind: None,
+            max_names: 20_000,
+        }
+    );
+    assert!(acme.http_tls);
+    let given = parse(
+        "[router.tls]\nmode = \"acme\"\ndirectory = \"https://127.0.0.1:14000/directory\"\nemail = \"ops@example.test\"\nchallenge = \"tls-alpn-01\"\nmaxNames = 7\n",
+    )
+    .unwrap();
+    assert_eq!(
+        given.tls.mode,
+        TlsMode::Acme {
+            directory: "https://127.0.0.1:14000/directory".to_owned(),
+            email: Some("ops@example.test".to_owned()),
+            challenge: ChallengeKind::TlsAlpn01
+        }
+    );
+    assert_eq!(given.tls.max_names, 7);
+    // `http-01` with no `httpBind` is a start error; the twin with `httpBind` loads.
+    let error = error_text("[router.tls]\nmode = \"acme\"\nchallenge = \"http-01\"\n");
+    assert!(error.contains("router.tls.httpBind") && error.contains("http-01"), "{error}");
+    let http01 = parse("[router.tls]\nmode = \"acme\"\nchallenge = \"http-01\"\nhttpBind = \"0.0.0.0:80\"\n").unwrap();
+    assert!(matches!(http01.tls.mode, TlsMode::Acme { challenge: ChallengeKind::Http01, .. }));
+    assert_eq!(http01.tls.http_bind, Some("0.0.0.0:80".parse().unwrap()));
+    // Other values of the TLS table.
+    for (text, key) in [
+        ("directory = \"http://acme.test/directory\"\n", "router.tls.directory"),
+        ("email = \"no at sign\"\n", "router.tls.email"),
+        ("maxNames = 0\n", "router.tls.maxNames"),
+        ("certFile = \"/etc/tls/chain.pem\"\n", "router.tls.certFile"),
+        ("keyFile = \"/etc/tls/key.pem\"\n", "router.tls.keyFile"),
+    ] {
+        let error = error_text(&format!("{ACME}{text}"));
+        assert!(error.contains(key), "{text}: {error}");
+    }
+    for (mode, text, key) in [
+        ("none", "certFile = \"/etc/tls/chain.pem\"\n", "router.tls.certFile"),
+        ("none", "directory = \"https://acme.test/directory\"\n", "router.tls.directory"),
+        ("none", "httpBind = \"0.0.0.0:80\"\n", "router.tls.httpBind"),
+        ("files", "challenge = \"http-01\"\n", "router.tls.challenge"),
+        ("files", "email = \"ops@example.test\"\n", "router.tls.email"),
+    ] {
+        let paths = if mode == "files" { "certFile = \"/c.pem\"\nkeyFile = \"/k.pem\"\n" } else { "" };
+        let error = error_text(&format!("[router.tls]\nmode = \"{mode}\"\n{paths}{text}"));
+        assert!(error.contains(key), "{mode} {text}: {error}");
+    }
+    assert!(error_text("[router.tls]\nmode = \"plain\"\n").contains("plain"));
+    assert!(error_text("[router.tls]\nmode = \"acme\"\nchallenge = \"dns-01\"\n").contains("dns-01"));
+    // `router.http.tls`: true with no TLS is a start error. False with `acme` and `tls-alpn-01` is a start error too (no
+    // validation can reach a TLS port, so no order passes); the twins load: false with `http-01` and `httpBind`, or with
+    // `files` (TLS for mail only).
+    let error = with_http("tls = true", "").unwrap_err().to_string();
+    assert!(error.contains("router.http.tls"), "{error}");
+    for acme in [ACME.to_owned(), format!("{ACME}challenge = \"tls-alpn-01\"\n")] {
+        let error = with_http("tls = false", &acme).unwrap_err().to_string();
+        assert!(error.contains("router.http.tls") && error.contains("tls-alpn-01"), "{error}");
+    }
+    let http01 = "[router.tls]\nmode = \"acme\"\nchallenge = \"http-01\"\nhttpBind = \"127.0.0.1:8080\"\n";
+    assert!(!with_http("tls = false", http01).unwrap().http_tls);
+    let files_only = "[router.tls]\nmode = \"files\"\ncertFile = \"/c.pem\"\nkeyFile = \"/k.pem\"\n";
+    assert!(!with_http("tls = false", files_only).unwrap().http_tls);
+    assert!(with_http("tls = true", ACME).unwrap().http_tls);
+    // `router.tls.directory` parses as an `https` URL with a host; the twin with a host loads.
+    for bad in ["https://", "https://:443/directory", "ftp://acme.test/directory", "acme.test/directory"] {
+        let error = error_text(&format!("{ACME}directory = \"{bad}\"\n"));
+        assert!(error.contains("router.tls.directory"), "{bad}: {error}");
+    }
+    assert!(parse(&format!("{ACME}directory = \"https://acme.test:14000/dir\"\n")).is_ok());
+    // The URL rules read `https:///directory` as the host `directory`: it loads.
+    assert!(parse(&format!("{ACME}directory = \"https:///directory\"\n")).is_ok());
+
+    // An unknown key in each table of 9-3 is a start error that does not show its value (checklist 32).
+    let implicit = port("127.0.0.1:993", "implicit", "mail.imaps");
+    // The table `[router.tls]` is the one of `ACME` itself.
+    for table in ["", "[router.mail]\n", implicit.as_str(), "[router.hostnames]\n", "[router.moves]\n", "[router.dns]\n"] {
+        let error = error_text(&format!("{ACME}{table}colour = \"hunter2\"\n"));
+        assert!(error.contains("colour") && !error.contains("hunter2"), "{table}: {error}");
+    }
+
+    // A mail port needs TLS (checklist 31); the twin with `acme` loads, and `implicit` needs no `mxHostname`.
+    let error = error_text(&implicit);
+    assert!(error.contains("router.mail.ports") && error.contains("router.tls.mode"), "{error}");
+    let mail = parse(&format!("{ACME}{implicit}")).unwrap();
+    assert_eq!(
+        mail.mail.ports,
+        vec![MailPort { bind: "127.0.0.1:993".parse().unwrap(), kind: PortKind::Implicit, listener: "mail.imaps".to_owned() }]
+    );
+    assert_eq!(mail.mail.mx_hostname, None);
+    let files_mail = format!("[router.tls]\nmode = \"files\"\ncertFile = \"/c.pem\"\nkeyFile = \"/k.pem\"\n{implicit}");
+    assert_eq!(parse(&files_mail).unwrap().mail.ports.len(), 1);
+    // A port of kind `mx` or `submission` needs `mxHostname`; the twin with it loads.
+    for (kind, listener, want) in [("mx", "mail.smtp", PortKind::Mx), ("submission", "mail.submission", PortKind::Submission)] {
+        let entry = port("127.0.0.1:2525", kind, listener);
+        let error = error_text(&format!("{ACME}{entry}"));
+        assert!(error.contains("router.mail.mxHostname") && error.contains(kind), "{kind}: {error}");
+        let loaded = parse(&format!("{ACME}[router.mail]\nmxHostname = \"mx.example.test\"\n{entry}")).unwrap();
+        assert_eq!(loaded.mail.mx_hostname.as_deref(), Some("mx.example.test"));
+        assert_eq!(
+            loaded.mail.ports,
+            vec![MailPort { bind: "127.0.0.1:2525".parse().unwrap(), kind: want, listener: listener.to_owned() }]
+        );
+    }
+    let all = parse(&format!(
+        "{ACME}[router.mail]\nmxHostname = \"mx.example.test\"\n{}{}{}{}",
+        port("0.0.0.0:993", "implicit", "mail.imaps"),
+        port("0.0.0.0:465", "implicit", "mail.submissions"),
+        port("0.0.0.0:587", "submission", "mail.submission"),
+        port("0.0.0.0:25", "mx", "mail.smtp"),
+    ))
+    .unwrap();
+    assert_eq!(
+        all.mail.ports.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+        [PortKind::Implicit, PortKind::Implicit, PortKind::Submission, PortKind::Mx]
+    );
+    for bad in ["MX.example.test", "mx..example.test", "-mx.example.test", "mx.example.test."] {
+        let error = error_text(&format!("{ACME}[router.mail]\nmxHostname = \"{bad}\"\n"));
+        assert!(error.contains("router.mail.mxHostname"), "{bad}: {error}");
+    }
+    for bad in ["mail", "mail.", ".imaps", "Mail.imaps", "mail.Imaps", "mail.imaps.x", "mail.1imaps"] {
+        let error = error_text(&format!("{ACME}{}", port("127.0.0.1:993", "implicit", bad)));
+        assert!(error.contains("router.mail.ports[0].listener"), "{bad}: {error}");
+    }
+    assert!(error_text(&format!("{ACME}{}", port("127.0.0.1:143", "imap", "mail.imap"))).contains("imap"));
+    // Two ports on one address are a start error; port 0 (a port that the system picks) is not one address.
+    let twice = format!("{ACME}{}{}", port("127.0.0.1:993", "implicit", "mail.imaps"), port("127.0.0.1:993", "implicit", "mail.other"));
+    assert!(error_text(&twice).contains("127.0.0.1:993"), "{}", error_text(&twice));
+    let clash = format!("[router.tls]\nmode = \"acme\"\nhttpBind = \"127.0.0.1:993\"\n{}", port("127.0.0.1:993", "implicit", "mail.imaps"));
+    assert!(error_text(&clash).contains("127.0.0.1:993"), "{}", error_text(&clash));
+    let zeros = format!("{ACME}{}{}", port("127.0.0.1:0", "implicit", "mail.imaps"), port("127.0.0.1:0", "implicit", "mail.other"));
+    assert_eq!(parse(&zeros).unwrap().mail.ports.len(), 2);
+
+    // The limits of the mail front: each is above 0, `maxPerAddress` at most `maxConnections`, a message at most the
+    // spool; the given values load.
+    let limits = parse(&format!(
+        "{ACME}[router.mail]\nmaxConnections = 100\nmaxPerAddress = 100\nmaxMessageMb = 10\nspoolMaxMb = 10\ndomainsPerOrg = 3\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            limits.mail.max_connections,
+            limits.mail.max_per_address,
+            limits.mail.max_message_mb,
+            limits.mail.spool_max_mb,
+            limits.mail.domains_per_org
+        ),
+        (100, 100, 10, 10, 3)
+    );
+    for (text, key) in [
+        ("maxConnections = 0\n", "router.mail.maxConnections"),
+        ("maxPerAddress = 0\n", "router.mail.maxPerAddress"),
+        ("maxMessageMb = 0\n", "router.mail.maxMessageMb"),
+        ("spoolMaxMb = 0\n", "router.mail.spoolMaxMb"),
+        ("domainsPerOrg = 0\n", "router.mail.domainsPerOrg"),
+        ("maxConnections = 100\nmaxPerAddress = 101\n", "router.mail.maxPerAddress"),
+        ("maxMessageMb = 11\nspoolMaxMb = 10\n", "router.mail.maxMessageMb"),
+    ] {
+        let error = error_text(&format!("[router.mail]\n{text}"));
+        assert!(error.contains(key), "{text}: {error}");
+    }
+
+    // `router.hostnames.perOrg`, `router.moves.concurrency` and `router.dns.resolver`.
+    assert_eq!(parse("[router.hostnames]\nperOrg = 7\n").unwrap().hostnames, HostnameSettings { per_org: 7 });
+    assert!(error_text("[router.hostnames]\nperOrg = 0\n").contains("router.hostnames.perOrg"));
+    assert_eq!(parse("[router.moves]\nconcurrency = 3\n").unwrap().moves, MovesSettings { concurrency: 3 });
+    assert!(error_text("[router.moves]\nconcurrency = 0\n").contains("router.moves.concurrency"));
+    assert_eq!(
+        parse("[router.dns]\nresolver = \"127.0.0.53:53\"\n").unwrap().dns,
+        DnsSettings { resolver: Some("127.0.0.53:53".parse().unwrap()) }
+    );
+    assert_eq!(parse("[router.dns]\nresolver = \"[::1]:5353\"\n").unwrap().dns.resolver, Some("[::1]:5353".parse().unwrap()));
+    for bad in ["dns.example:53", "127.0.0.53", "127.0.0.53:"] {
+        let error = error_text(&format!("[router.dns]\nresolver = \"{bad}\"\n"));
+        assert!(error.contains("router.dns.resolver"), "{bad}: {error}");
+    }
+}
+
+/// Z11 (plan 9-3, Task 7): `router.mail.mxHostname` is the greeting name and the MX of each mail domain, so it has at
+/// least two labels and no label ends with `-`. The twins load.
+#[test]
+fn z11_mx_hostname_form() {
+    for bad in ["mx", "localhost", "mx-.example.test", "mx.example-.test", "mx.example.test-"] {
+        let error = error_text(&format!("{ACME}[router.mail]\nmxHostname = \"{bad}\"\n"));
+        assert!(error.contains("router.mail.mxHostname"), "{bad}: {error}");
+    }
+    for good in ["mx.example.test", "m-x.example.test", "mx.example", "1.mail.example"] {
+        let loaded = parse(&format!("{ACME}[router.mail]\nmxHostname = \"{good}\"\n")).unwrap();
+        assert_eq!(loaded.mail.mx_hostname.as_deref(), Some(good));
+    }
+}
+
+/// A root below a symbolic link (`/tmp` of macOS is a link to `/private/tmp`) is refused at the start, with an error
+/// that names the link: the store opens with no follow of a link, and gives only `CANTOPEN` for it. The twin: the
+/// same root by its path with no link passes.
+#[test]
+fn a_root_below_a_symbolic_link_is_refused_with_the_name_of_the_link() {
+    // A plain directory, not a second temporary directory: the root must stay below `MAX_ROOT` bytes on macOS too.
+    let parent = private_dir();
+    let real = parent.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = real.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(root.join("router.toml"), MINIMAL).unwrap();
+    std::fs::set_permissions(root.join("router.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = parent.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let error = Root::check(&link.join("root"), PrivMode::Direct).expect_err("a root below a link").to_string();
+    assert!(error.contains(&format!("the symbolic link {}", link.display())), "{error}");
+    assert!(error.contains("refuses a symbolic link"), "{error}");
+    let checked = Root::check(&root, PrivMode::Direct);
+    assert!(checked.is_ok(), "the twin: the path with no link: {checked:?}");
 }

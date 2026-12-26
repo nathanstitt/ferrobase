@@ -26,11 +26,15 @@
 
 mod after;
 pub mod audit;
+mod audit_log;
+pub mod auth_delete;
 pub mod auth_events;
+mod build_hook;
 mod bundle;
 mod bytes;
 mod call;
 pub mod channels;
+mod compress;
 pub mod convert;
 mod cron;
 mod egress;
@@ -38,6 +42,7 @@ mod engine;
 mod error;
 mod fetch;
 mod files;
+mod heap;
 mod jobs;
 mod lease;
 pub mod listener_call;
@@ -45,6 +50,8 @@ pub mod listeners;
 pub mod mail;
 mod migration_step;
 mod package_config;
+pub mod package_sessions;
+pub mod pages;
 mod pool;
 mod primitives;
 mod pure;
@@ -64,6 +71,7 @@ mod stack;
 mod table;
 mod tokens;
 mod trace;
+mod user_reads;
 mod watchdog;
 mod web;
 mod web_crypto;
@@ -79,10 +87,12 @@ pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use cron::Cron;
 pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
+pub use engine::load_backstop;
 pub use error::{LoadError, RegistryRefusal};
 // The schedule is in `ferrobase-config`, so that the router of plan 9-2 has it with no JS engine (prep R-6).
 pub use ferrobase_config::{CronError, CronSpec};
-pub use jobs::{JobSettings, Jobs, JobsPoolSource};
+pub use files::{AppThumb, AppThumbFuture, AppThumbRefusal, AppThumbs};
+pub use jobs::{JobSettings, Jobs, JobsPoolSource, RunnerKind, UnendedRun};
 pub use lease::Lease;
 pub use listener_call::{
     ConnIdentity, ListenerAnswer, ListenerAuth, ListenerAuthError, ListenerCallFailure, ListenerCallInput, ListenerOutput, ListenerSlot,
@@ -91,10 +101,12 @@ pub use listener_call::{
 pub use listeners::{ListenerEntry, ListenerOptions};
 pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
+pub use pages::FrameAncestors;
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{
-    Pool, PoolCounts, PoolError, PoolId, PoolKey, PoolSettings, RouteHold, SeedTimers, SessionFor, WAIT_GUARD, default_server_sessions,
+    AFTER_RUNS_PER_THREAD, DEFAULT_IDLE_RUNTIMES, Pool, PoolCounts, PoolError, PoolId, PoolKey, PoolSettings, RouteHold, SeedTimers,
+    SessionFor, WAIT_GUARD, default_after_calls, default_server_sessions, place_bytes, places_in,
 };
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
@@ -111,16 +123,21 @@ pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLook
 pub use runtime::time_interrupts_off_for_tests;
 pub use runtime::{EngineCounts, LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE};
 #[cfg(feature = "test-support")]
+pub use shared::LIMIT_HELD_AFTER_WAKE;
+#[cfg(feature = "test-support")]
 pub use shared::SharedTestCounts;
-pub use shared::{CallError, Class, Place, TopCall, TopTarget};
+pub use shared::{CallError, Class, Place, TopCall, TopTarget, call_backstop};
 pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES,
-    MAX_REGISTRATIONS, MIN_TRIGGER_DELAY_MS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry, yjs_field_of,
+    MAX_REGISTRATIONS, MIN_TRIGGER_DELAY_MS, RESERVED_PAGE_SEGMENTS, RawRegistration, Registration, RegistrationKind, Registrations,
+    RegistryEntry, after_fingerprint, yjs_field_of,
 };
 pub use tokens::{ByteSource, TokenKey, Verified, claimed_subject, digit_of, make_code, verify};
 pub use trace::TraceContext;
+#[cfg(feature = "test-support")]
+pub use watchdog::WatchdogPauses;
 
 use std::time::Duration;
 

@@ -69,12 +69,7 @@ fn server(body: &str) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        on_commit: Box::new(pool.after_listener()),
-        hook_timer: timer.clone(),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -111,11 +106,11 @@ impl Server {
         .into();
         let ops = vec![Op::Insert { collection: ferrobase_data::CollectionName::parse("notes/notes").unwrap(), row }];
         let mut session = self.pool.session(&ops).map_err(|_| ferrobase_data::WriteError::Busy)?;
+        let origin = Origin::client("side-test".to_string(), user.clone());
         if let Some(session) = session.as_mut() {
             let old = vec![None];
-            self.pool.guard(session.as_mut(), &user, "side-test", &ops, &old)?;
+            self.pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
         }
-        let origin = Origin::new("side-test".to_string(), Some(user.clone()));
         self.db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
     }
 }
@@ -198,6 +193,61 @@ jobs.define('replaced', async () => {
     // A script that replaces the getters or `Reflect.get` changes no window, and a plain object is no body.
     let replaced = spawn_job_result(&runtime, &pool, "replaced");
     assert_eq!(json(&replaced.unwrap()), serde_json::json!([[5, 6], "refused"]));
+}
+
+/// G14 (ruling C9): `requestBytes` with an array of views copies them, in order, into one buffer. A part that is not a
+/// view, a hole, a getter, a `Proxy` and more than 64 parts are refused with no code of the app run; parts that do not
+/// fit the free bytes of the call (views of one buffer can add up far past the JS heap) are refused before the copy, and
+/// the call goes on.
+#[test]
+fn a_request_carries_the_parts_of_an_array_as_one_buffer() {
+    let pool = pool_with(
+        "jobs.define('parts', async () => {
+    const [, joined] = await __test.echoBytes([new Uint8Array([1, 2]), new DataView(new Uint8Array([0, 3, 4]).buffer, 1, 2), new ArrayBuffer(1)])
+    const [, empty] = await __test.echoBytes([])
+    return [Array.from(new Uint8Array(joined)), empty instanceof ArrayBuffer ? empty.byteLength : String(empty)]
+})
+jobs.define('refused', async () => {
+    let ran = false
+    const attempt = async (parts) => { try { await __test.echoBytes(parts, { answerBytes: 0 }); return 'sent' } catch (error) { return error.message } }
+    const hole = [new Uint8Array(1), , new Uint8Array(1)]
+    const getter = [new Uint8Array(1)]
+    Object.defineProperty(getter, 1, { get() { ran = true; return new Uint8Array(1) }, enumerable: true })
+    const traps = {}
+    for (const trap of ['get', 'getOwnPropertyDescriptor', 'has', 'ownKeys', 'getPrototypeOf']) {
+        traps[trap] = (...args) => { ran = true; return Reflect[trap](...args) }
+    }
+    const proxy = new Proxy([new Uint8Array(1)], traps)
+    const shared = new Uint8Array(1024 * 1024)
+    return [
+        await attempt([{}]),
+        await attempt(hole),
+        await attempt(getter),
+        await attempt(proxy),
+        await attempt(Array.from({ length: 65 }, () => new Uint8Array(1))),
+        await attempt(Array.from({ length: 17 }, () => shared)),
+        ran,
+    ]
+})
+jobs.define('twin', async () => {
+    const shared = new Uint8Array(1024 * 1024)
+    const attempt = async (parts) => { try { await __test.echoBytes(parts, { answerBytes: 0 }); return 'sent' } catch (error) { return error.message } }
+    return [await attempt(Array.from({ length: 64 }, () => new Uint8Array(1))), await attempt(Array.from({ length: 15 }, () => shared))]
+})
+",
+        shared_settings(1, 4),
+    );
+    let runtime = tokio_runtime();
+    assert_eq!(json(&spawn_job_result(&runtime, &pool, "parts").unwrap()), serde_json::json!([[1, 2, 3, 4, 0], 0]));
+    let refused = json(&spawn_job_result(&runtime, &pool, "refused").unwrap());
+    let messages = refused.as_array().unwrap();
+    assert_eq!(messages.len(), 7, "{refused}");
+    for message in &messages[..6] {
+        assert!(message.as_str().is_some_and(|text| text.contains("requestBytes")), "each part list is refused: {refused}");
+    }
+    assert!(messages[0].as_str().unwrap().contains("is not an ArrayBuffer, a typed array or a DataView"), "{refused}");
+    assert_eq!(messages[6], false, "no getter or trap ran: {refused}");
+    assert_eq!(json(&spawn_job_result(&runtime, &pool, "twin").unwrap()), serde_json::json!(["sent", "sent"]));
 }
 
 fn spawn_job_result(runtime: &tokio::runtime::Runtime, pool: &Arc<Pool>, name: &str) -> Result<String, CallError> {

@@ -17,7 +17,7 @@ use serde_json::Value;
 pub const COMPILED_SCHEMA: &str = include_str!("../core/schema.compiled.json");
 
 /// The core migration files, by file name.
-pub const MIGRATIONS: [(&str, &str); 8] = [
+pub const MIGRATIONS: [(&str, &str); 10] = [
     ("0001_users.sql", include_str!("../core/migrations/0001_users.sql")),
     ("0002_role.sql", include_str!("../core/migrations/0002_role.sql")),
     ("0003_seq.sql", include_str!("../core/migrations/0003_seq.sql")),
@@ -26,6 +26,8 @@ pub const MIGRATIONS: [(&str, &str); 8] = [
     ("0006_app_passwords.sql", include_str!("../core/migrations/0006_app_passwords.sql")),
     ("0007_users_deleted.sql", include_str!("../core/migrations/0007_users_deleted.sql")),
     ("0008_audit.sql", include_str!("../core/migrations/0008_audit.sql")),
+    ("0009_users_demo_package.sql", include_str!("../core/migrations/0009_users_demo_package.sql")),
+    ("0010_users_role_id.sql", include_str!("../core/migrations/0010_users_role_id.sql")),
 ];
 
 /// The marker of the manager roles in the compiled core schema (spec 1c, section 5.1). `core/schema.ts` writes
@@ -33,6 +35,51 @@ pub const MIGRATIONS: [(&str, &str); 8] = [
 /// the schema builder at start, so it puts the roles of `auth.managerRoles` in place of the marker. A role matches
 /// `[a-z][a-z0-9_]*`, so the marker is never a role.
 pub const MANAGER_ROLES_MARKER: &str = "$managerRoles";
+
+/// The manager roles of the start-time auth settings, in the two forms that the loader of the app uses. The settings
+/// are read at start only (`auth.roles` and `auth.managerRoles` are start-time keys), so a running server never changes
+/// them.
+///
+/// The fields are private: outside the tests, a list of managers comes only from [`ManagerRoles::of`], so it is always
+/// the `is_manager` definition of auth (R-D1), never a second definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagerRoles {
+    /// `auth.managerRoles` as set: the loader puts them in place of the marker in the core rules (and in a Rust package
+    /// schema), so the schema version changes with them.
+    marker: Vec<String>,
+    /// The roles of a manager, as `is_manager` of auth defines it (in `auth.managerRoles` and in `auth.roles`,
+    /// [`ferrobase_auth::manage::manager_roles`]): the loader gives them to the audit set, for its `managers` readers.
+    managers: Vec<String>,
+}
+
+impl ManagerRoles {
+    /// No manager role: no rule matches a manager.
+    pub const NONE: ManagerRoles = ManagerRoles { marker: Vec::new(), managers: Vec::new() };
+
+    /// The manager roles of `settings`.
+    #[must_use]
+    pub fn of(settings: &ferrobase_auth::settings::AuthSettings) -> ManagerRoles {
+        ManagerRoles { marker: settings.manager_roles.clone(), managers: ferrobase_auth::manage::manager_roles(settings) }
+    }
+
+    /// Two lists as given, for a unit test that must set a marker list apart from the managers list.
+    #[cfg(test)]
+    pub(crate) fn for_test(marker: Vec<String>, managers: Vec<String>) -> ManagerRoles {
+        ManagerRoles { marker, managers }
+    }
+
+    /// `auth.managerRoles` as set, for the marker of the core rules.
+    #[must_use]
+    pub fn marker(&self) -> &[String] {
+        &self.marker
+    }
+
+    /// The roles of a manager, as `is_manager` defines them, for the audit set.
+    #[must_use]
+    pub fn managers(&self) -> &[String] {
+        &self.managers
+    }
+}
 
 /// The compiled core schema with `manager_roles` in place of each marker: the text that the server validates and
 /// that the schema version hashes.
@@ -104,7 +151,7 @@ pub fn fill_package_manager_roles(text: &str, manager_roles: &[String]) -> Resul
 /// `text` parsed, with each marker in its place filled with `roles`, and the count of the lists filled.
 /// `fallback` is the collection that an error names when the marker is out of a collection.
 fn fill_strict(text: &str, roles: &[String], fallback: &str) -> Result<(Value, usize), SchemaError> {
-    let mut json: Value = serde_json::from_str(text).map_err(SchemaError::Parse)?;
+    let mut json: Value = ferrobase_json::from_str(text).map_err(SchemaError::Parse)?;
     let filled = fill(&mut json, roles);
     if let Some(path) = marker_at(&json, &mut Vec::new()) {
         let message = format!(
@@ -142,7 +189,7 @@ fn fill(json: &mut Value, roles: &[String]) -> usize {
 /// holds none here; its parser gives the error.
 #[must_use]
 pub fn has_manager_roles_marker(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|json| marker_at(&json, &mut Vec::new()).is_some())
+    ferrobase_json::from_str::<Value>(text).is_ok_and(|json| marker_at(&json, &mut Vec::new()).is_some())
 }
 
 /// The path of the first text or key that holds the marker, or `None`.

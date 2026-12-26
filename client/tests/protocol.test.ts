@@ -128,13 +128,16 @@ describe('parseServerMessage', () => {
     }
     const yjsLimitKeys = ['maxDocuments', 'maxUpdateBytes', 'chunkBytes', 'chunkWindow', 'maxTransferBytes', 'yjsRatePerSecond', 'yjsRateBurst']
     const user = { id: testId('alice'), role: 'member' }
-    const auth = { kind: 'user', mfa: false, scopes: null }
+    const auth = { kind: 'user', mfa: false, scopes: null, package: null, reason: null }
     const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, user, auth, limits }
 
     it('reads a ready with every field', () => {
         expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
-        const token = { ...fullReady, auth: { kind: 'api_token', mfa: false, scopes: ['read', 'write'] } }
+        const token = { ...fullReady, auth: { kind: 'api_token', mfa: false, scopes: ['read', 'write'], package: null, reason: null } }
         expect(parseServerMessage(JSON.stringify(token))).toEqual(token)
+        // A session that a package route started: its kind, its package and its reason.
+        const started = { ...fullReady, auth: { kind: 'package', mfa: false, scopes: null, package: 'demo', reason: 'demo visit' } }
+        expect(parseServerMessage(JSON.stringify(started))).toEqual(started)
     })
 
     it('refuses a ready that lacks a field or has a field of the wrong type', () => {
@@ -152,13 +155,16 @@ describe('parseServerMessage', () => {
             { auth: { ...auth, mfa: 'no' } },
             { auth: { kind: 'user', mfa: false } },
             { auth: { ...auth, scopes: ['read', 3] } },
+            { auth: { ...auth, package: 1 } },
+            { auth: { ...auth, reason: false } },
+            { auth: { kind: 'user', mfa: false, scopes: null } },
         ]) {
             expect(parseServerMessage(JSON.stringify({ ...fullReady, ...wrong })), JSON.stringify(wrong)).toBeNull()
         }
     })
 
     it('reads the ready of a share connection, with no user, and refuses a null user of any other kind (2d spec section 14.5)', () => {
-        const share = { ...fullReady, resumed: false, user: null, auth: { kind: 'share', mfa: false, scopes: null } }
+        const share = { ...fullReady, resumed: false, user: null, auth: { kind: 'share', mfa: false, scopes: null, package: null, reason: null } }
         expect(parseServerMessage(JSON.stringify(share))).toEqual(share)
         expect(parseServerMessage(JSON.stringify({ ...fullReady, user: null })), 'a user session with no user').toBeNull()
         expect(parseServerMessage(JSON.stringify({ ...share, user })), 'a share with a user').toBeNull()
@@ -404,8 +410,8 @@ describe('ready (protocol 6)', () => {
 describe('frames of protocol 6: search', () => {
     const snapshot = { t: 'snapshot', sub: 's7', rows: [{ id: testId('n1'), title: 'The quick fox', _version: 3 }], seq: 91 }
 
-    it('speaks protocol 8', () => {
-        expect(PROTOCOL_VERSION).toBe(8)
+    it('speaks protocol 9', () => {
+        expect(PROTOCOL_VERSION).toBe(9)
     })
 
     it('has a sub with search (the JSON of 1d spec section 8.1) and the code invalid_search', () => {
@@ -617,11 +623,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 8', async () => {
+    it('hello sends protocol 9', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 8 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 9 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {

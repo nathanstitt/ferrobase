@@ -117,13 +117,13 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let result = json(&output);
     let manifest: Value = serde_json::from_slice(&std::fs::read(target.join("build.json")).unwrap()).unwrap();
-    for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion", "server"] {
+    for key in ["build", "buildId", "entry", "styles", "routes", "files", "formatVersion", "server"] {
         assert_eq!(result[key], manifest[key], "{key}");
     }
-    assert_eq!(result["formatVersion"], 4);
+    assert_eq!(result["formatVersion"], 5);
     // One entry module for each package with server code, in the load order: `drive` needs `notes`.
     let entries: Vec<&str> = result["server"]["packages"].as_array().unwrap().iter().map(|p| p["entry"].as_str().unwrap()).collect();
-    assert_eq!(entries, ["server/driveref.js", "server/notes.js", "server/drive.js"]);
+    assert_eq!(entries, ["server/calendar.js", "server/contacts.js", "server/driveref.js", "server/notes.js", "server/drive.js"]);
     for entry in entries {
         assert!(target.join(entry).is_file() && target.join(format!("{entry}.map")).is_file(), "{entry}");
     }
@@ -388,6 +388,21 @@ fn a_server_module_error_reaches_the_command_in_json_and_in_text() {
     assert!(stderr(&text).lines().any(|l| l.starts_with("error: ") && l.contains("reads-fs")), "{}", stderr(&text));
 }
 
+/// Plan wrong-side-imports, Task 2: server code that reaches `react-dom/client` through an npm module fails with
+/// `client_code_imported`, and the message has the whole import chain.
+#[test]
+fn a_client_module_in_the_server_code_reaches_the_command_with_its_chain() {
+    let app = example_with_server_fixture("fixture-server-client-code");
+    let (result, _) = failure(app.path());
+    assert_eq!(result["error"]["code"], "client_code_imported", "{result}");
+    assert_eq!(result["error"]["file"], "node_modules/mailer/index.js", "{result}");
+    let message = result["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("import chain: packages/notes/server/index.ts > node_modules/mailer/index.js > react-dom/client"),
+        "{message}"
+    );
+}
+
 #[test]
 fn the_install_script_warning_of_the_server_module_reaches_the_command_in_json_and_in_text() {
     let app = example_with_server_fixture("fixture-server-install-script");
@@ -424,8 +439,10 @@ fn the_codes_of_the_server_module_are_in_the_readme() {
         "server_optional_require",
         "server_install_script",
         "server_cross_package_import",
+        "package_import_not_pure",
         "server_import_outside_package",
         "server_dir_removed",
+        "client_code_imported",
     ];
     for code in codes {
         let row = readme
@@ -755,8 +772,8 @@ fn a_limit_ends_the_process_promptly() {
     }
     assert!(
         // The text log of part 3a quotes each field: the close of a span is `message="close"`. The first schema of the
-        // example in the load order is the one of `driveref`.
-        seen.iter().any(|line| line.contains("schema_bundle{package=\"driveref\" ") && line.contains("message=\"close\"")),
+        // example in the load order is the one of `calendar`, the first package after the Rust package `dav`.
+        seen.iter().any(|line| line.contains("schema_bundle{package=\"calendar\" ") && line.contains("message=\"close\"")),
         "the bundle of the schema ended before the hold:\n{}",
         seen.join("\n")
     );
@@ -806,6 +823,28 @@ fn the_memory_limit_is_checked_by_sampling_the_resident_size() {
     let ok = build(app.path(), &target, &["--json", "--max-memory", "100000"]);
     assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
     assert!(json(&ok)["peakMemoryBytes"].as_u64().unwrap() < 100_000 * 1024 * 1024);
+}
+
+/// The regression of the memory limit on Linux: the peak of the build is its own, not the peak of its parent. Before
+/// the fix the build read `ru_maxrss`, which Linux carries over the fork and the exec, so a build that a large router
+/// starts failed `memory_limit` at once. Here the parent touches more memory than the limit before the start: the test
+/// process holds the build's own peak plus 512 MiB (about 700 MB) while the second build runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_memory_limit_does_not_count_the_peak_of_the_parent() {
+    let app = example_copy();
+    let parent = ferrobase_testlog::private_tempdir();
+    let target = parent.path().join("web");
+    let first = build(app.path(), &target, &["--json", "--max-memory", "100000"]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let own_mb = json(&first)["peakMemoryBytes"].as_u64().unwrap() >> 20;
+    std::fs::remove_dir_all(&target).unwrap();
+    // The limit has room above the build's own peak, and the parent holds more than the limit.
+    let limit_mb = own_mb + 256;
+    let large = vec![1u8; usize::try_from((limit_mb + 256) << 20).unwrap()];
+    let again = build(app.path(), &target, &["--json", "--max-memory", &limit_mb.to_string()]);
+    assert_eq!(again.status.code(), Some(0), "the build of a large parent: {}\n{}", stdout(&again), stderr(&again));
+    assert!(std::hint::black_box(&large).iter().step_by(4096).all(|byte| *byte == 1));
 }
 
 #[test]

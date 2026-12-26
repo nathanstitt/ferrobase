@@ -29,6 +29,8 @@ hyper = { workspace = true, features = ["server", "client", "http1"] }
 hyper-util.workspace = true
 http-body-util.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: each JSON text that the router reads parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 # `admin.rs`: the limit of a request runs on a `Timer`, so a test moves it with its own clock (Global Constraints).
 ferrobase-sync = { path = "../ferrobase-sync" }
 # `store.rs`: the one module that opens SQLite (`ferrobase_data::connection`, ruling 4), and the ULID of an org id.
@@ -37,6 +39,8 @@ ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-log = { path = "../ferrobase-log" }
 # `store.rs`: the writer thread and the blocking reads of the control store.
 ferrobase-spawn = { path = "../ferrobase-spawn" }
+# `upgrade.rs`: the pre-open copy of the databases of a closed org (9-3 ruling 31, `ferrobase_backup::copy`).
+ferrobase-backup = { path = "../ferrobase-backup" }
 # `store.rs`: the random part of an org id.
 getrandom.workspace = true
 # `backups.rs`: `CronSpec::next_after` of `backup.schedule` (ruling 22); `create.rs` and `packages.rs`: the
@@ -57,6 +61,16 @@ toml.workspace = true
 tracing.workspace = true
 # `helper`: the log of the root helper goes to stderr only (journald), with no database (Task 3b).
 tracing-subscriber.workspace = true
+# `tls.rs` (plan 9-3, Task 4): the server config of the web front and the resolver of the files mode.
+rustls.workspace = true
+# `mail` (plan 9-3, Task 7): the TLS handshake of each mail connection (in the lock already, `ferrobase-tls`).
+tokio-rustls.workspace = true
+# `tls_store.rs`: the key of a certificate row and the credentials of an account are erased on drop.
+zeroize.workspace = true
+# `settings.rs`: `router.tls.directory` parses as an `https` URL with a host.
+url.workspace = true
+# `dns.rs` (plan 9-3, Task 5): the lookups of the DNS proofs of custom host names (in the lock already, mailproto).
+hickory-resolver.workspace = true
 # `build_key.rs` and the `Hello` of the helper: the hash of the inputs of a build and of the `ferrobase` binary.
 sha2.workspace = true
 
@@ -72,8 +86,12 @@ nix = { version = "=0.30.1", default-features = false, features = ["user", "fs",
 ferrobase-router = { path = ".", features = ["test-support"] }
 # `tests/settings.rs`: the `warn` of the uid checks.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
-# `tests/org_ops.rs` G1: the parts of the one-time link of a create.
-url.workspace = true
+# `tests/tls.rs` (plan 9-3, Task 4): the test ACME server and the watches of the TLS service and listener; a TLS client
+# with its own certificates (fixed keys, no random input).
+ferrobase-tls = { path = "../ferrobase-tls", features = ["test-support"] }
+rustls-pki-types.workspace = true
+rcgen.workspace = true
+time.workspace = true
 # `tests/admin.rs`: the `TestClock` of the request limit and `HANG_GUARD` (a dev-dependency only, ruling 54: it pulls in
 # `ferrobase-js`).
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }

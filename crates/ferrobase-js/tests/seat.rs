@@ -83,6 +83,7 @@ hooks.beforeSeat(async (ctx) => {
             tokens: () => tokens.sign({ purpose: 'login', subject: 's', ttl: 60000 }),
             fetch: () => fetch('https://example.test/'),
             mail: () => mail.send({ to: ['a@example.test'], subject: 's', text: 't' }),
+            mailLimits: () => mail.limits(),
             push: () => push.send({ users: [ctx.user.id], title: 't' }),
             timer: () => new Promise((resolve) => setTimeout(resolve, 1)),
         }
@@ -156,7 +157,9 @@ fn bundle(hooked: bool) -> Bundle {
         access: access(),
         grants: Default::default(),
         build_id: "seat".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 
@@ -213,13 +216,8 @@ fn server_with(rows: Vec<Op>, hooked: bool, sizes: PoolSettings) -> Server {
     let pool = Pool::start_with_timer(bundle(hooked), Arc::new(schema()), settings, timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        packages: Some(Arc::new(access())),
-        ..Options::default()
-    };
+    let options =
+        Options { durability: Durability::Off, hook_timer: timer.clone(), packages: Some(Arc::new(access())), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -363,8 +361,7 @@ fn a_seat_rule_has_no_db_no_kv_no_jobs_and_no_network() {
     let mut row = user("p1", "member");
     row.insert("name".to_string(), text("pure"));
     let codes = refused_json(server.db.write_as(&Authority::Full, vec![insert(row)]));
-    let unavailable =
-        "ctxGet ctxUpdate dbGet dbFind dbCreate dbAs dbTransaction dbSql kvSet kvGet enqueue secrets tokens fetch mail push timer";
+    let unavailable = "ctxGet ctxUpdate dbGet dbFind dbCreate dbAs dbTransaction dbSql kvSet kvGet enqueue secrets tokens fetch mail mailLimits push timer";
     let mut expected: serde_json::Map<String, Json> =
         unavailable.split(' ').map(|key| (key.to_string(), json!("unavailable_here"))).collect();
     expected.insert("config".to_string(), json!(2));
@@ -522,10 +519,10 @@ fn a_session_with_no_runtime_keeps_the_seat_rules_and_fails_closed() {
     let session = server.pool.no_hooks_session();
     assert!(!session.table().seat.is_empty(), "the session keeps the seat rules");
     let origin = Origin::new("swap-race".to_string(), None);
-    let tx = server.db.transaction(origin, session).unwrap();
+    let tx = server.db.transaction_for(origin, ferrobase_data::HookAuthority::Full, session).unwrap();
     let set: Row = [("role".to_string(), text("member"))].into_iter().collect();
     let grant = Op::Update { collection: users(), id: ferrobase_data::RowId::from(test_id("g1")), set };
-    match tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![grant] }) {
+    match tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![grant] }) {
         TxReply::Failed(error) => assert_eq!(error.code, "seat_check_failed", "{error:?}"),
         other => panic!("the seat grant was not refused: {other:?}"),
     }

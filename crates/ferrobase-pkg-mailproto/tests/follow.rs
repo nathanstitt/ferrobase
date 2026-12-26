@@ -15,6 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Expr, NextGeneration, Op, PackageName, Row, Scalar, Schema, Value, test_id};
 use ferrobase_packages::package_data::PackageData;
+use ferrobase_packages::package_handles::ChangeBatch;
 use ferrobase_packages::rust_package::PackageError;
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::MailSettings;
@@ -27,6 +28,7 @@ use ferrobase_pkg_mailproto::store::deliver::{
 };
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -70,6 +72,21 @@ fn text_of<'a>(row: &'a Row, name: &str) -> &'a str {
     match row.get(name) {
         Some(Value::Text(value)) => value,
         other => panic!("{name} is a text: {other:?}"),
+    }
+}
+
+/// The batches of `receiver` up to the first whose `through` is at `seq` or above. A task can have a batch, and write its
+/// cursor, before the same batch is on `changes()`: a cursor at `seq` does not tell that the receiver has the batch
+/// (`a_full_pass_can_pass_a_batch_that_is_not_sent`).
+async fn batches_through(receiver: &mut broadcast::Receiver<Arc<ChangeBatch>>, seq: u64) -> Vec<Arc<ChangeBatch>> {
+    let mut batches = Vec::new();
+    loop {
+        let batch = tokio::time::timeout(HANG_GUARD, receiver.recv()).await.expect("a batch").expect("the receiver");
+        let through = batch.through;
+        batches.push(batch);
+        if through >= seq {
+            return batches;
+        }
     }
 }
 
@@ -432,16 +449,8 @@ async fn changes_reach_each_receiver() {
     let mut first = started.inst.changes();
     let mut second = started.inst.changes();
     let seq = fx.bob_sets(&one.bob_state, "seen");
-    started.wait_cursor(FollowTask::Threads, seq).await;
-    let drain = |receiver: &mut tokio::sync::broadcast::Receiver<_>| {
-        let mut batches = Vec::new();
-        while let Ok(batch) = receiver.try_recv() {
-            batches.push(batch);
-        }
-        batches
-    };
-    let (one_batches, two_batches) = (drain(&mut first), drain(&mut second));
-    assert!(!one_batches.is_empty(), "the receivers got batches");
+    let one_batches = batches_through(&mut first, seq).await;
+    let two_batches = batches_through(&mut second, seq).await;
     assert_eq!(one_batches.len(), two_batches.len());
     assert!(one_batches.iter().zip(&two_batches).all(|(one, two)| Arc::ptr_eq(one, two)), "the same batches");
     let has_change = one_batches.iter().any(|batch| batch.changes.iter().any(|change| change.id == one.bob_state));
@@ -685,12 +694,8 @@ async fn a_batch_holds_no_body() {
     let body = "large body text ".repeat(16_384);
     let one = fx.deliver_body("m-big", "big", &body, T0).await;
     let seq = fx.seq_of(Table::States, &one.bob_state);
-    started.wait_cursor(FollowTask::Threads, seq).await;
-    let mut changes = Vec::new();
-    while let Ok(batch) = receiver.try_recv() {
-        changes.extend(batch.changes.iter().cloned());
-    }
-    assert!(!changes.is_empty(), "the receiver got changes");
+    let batches = batches_through(&mut receiver, seq).await;
+    let changes: Vec<_> = batches.iter().flat_map(|batch| batch.changes.iter().cloned()).collect();
     assert!(changes.iter().any(|change| change.id == one.bob_state), "the twin: bob's state row is in a batch");
     for change in &changes {
         let collection = change.collection.to_string();
@@ -698,6 +703,51 @@ async fn a_batch_holds_no_body() {
         let fields: Vec<&String> = change.row.iter().flat_map(|row| row.keys()).collect();
         assert!(fields.iter().all(|field| SLIM_FIELDS.contains(&field.as_str())), "the fields of {collection}: {fields:?}");
     }
+    started.stop().await;
+}
+
+/// The thread task can move its cursor past a change with a full pass before the follower sends the batch of that
+/// change: the start pass fails, so the task is dirty, and it takes its first batch with a full pass whose mark is the
+/// newest number of the database. The follower is held at its second batch (the send seam), so the order is fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_pass_can_pass_a_batch_that_is_not_sent() {
+    let fx = fixture().await;
+    let inst = MailInstance::of_context(fx.h.cx()).expect("an instance");
+    let fail_start = Arc::new(AtomicBool::new(true));
+    let fail = Arc::clone(&fail_start);
+    inst.set_threads_fault(Arc::new(move |_| fail.load(Ordering::SeqCst)));
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    inst.set_send_hook(Arc::new(move |batch| {
+        let _ = held_tx.send(batch.through);
+        // A failure path only: the test sends each release, and a test that ends drops the sender.
+        let released = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+        assert!(!matches!(released, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "the release of the follower");
+    }));
+    let started = fx.start_inst(inst).await;
+    fail_start.store(false, Ordering::SeqCst);
+    let before = *started.inst.follow_counts().borrow();
+    assert!(before.threads.failures >= 1, "the start pass failed: the thread task is dirty");
+    let mut receiver = started.inst.changes();
+    fx.marker("d-first");
+    tokio::time::timeout(HANG_GUARD, held.recv()).await.expect("the first batch is held").expect("the hook");
+    // The first batch was read before this delivery, so it does not hold bob's new state row.
+    let one = fx.deliver("m-late", "late", T0).await;
+    let seq = fx.seq_of(Table::States, &one.bob_state);
+    release.send(()).expect("the release of the first batch");
+    let counts = started.wait_cursor(FollowTask::Threads, seq).await;
+    assert!(counts.threads.full_passes > before.threads.full_passes, "a full pass moved the cursor: {counts:?}");
+    let mut early = Vec::new();
+    while let Ok(batch) = receiver.try_recv() {
+        early.extend(batch.changes.iter().cloned());
+    }
+    assert!(!early.iter().any(|change| change.id == one.bob_state), "the cursor passed bob's change before its batch was sent");
+    // The twin: the batch is not lost. After the release the follower sends it.
+    drop(release);
+    let batches = batches_through(&mut receiver, seq).await;
+    let has_change = batches.iter().any(|batch| batch.changes.iter().any(|change| change.id == one.bob_state));
+    assert!(has_change, "bob's state row is in a later batch");
     started.stop().await;
 }
 

@@ -19,7 +19,7 @@ pub enum RuntimeKind {
     Shared {
         /// The most runtimes of the thread at one time.
         calls: usize,
-        /// The memory limit of the runtime of one call, in bytes.
+        /// The memory of one call, in bytes: the memory limit of its runtime above the loaded size.
         call_memory_bytes: usize,
         /// The longest time that JS of one call runs with no wait.
         turn_limit: Duration,
@@ -63,6 +63,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The function of `pages.frameAncestors`.
+    FrameAncestors {
+        /// The index of the registration.
+        index: usize,
+    },
     /// A function entry of a registry.
     Registry {
         /// The index of the registration.
@@ -75,6 +80,11 @@ pub enum CallTarget {
     },
     /// The seed of a package.
     Seed {
+        /// The index of the registration.
+        index: usize,
+    },
+    /// The build hook of a package.
+    Build {
         /// The index of the registration.
         index: usize,
     },
@@ -92,15 +102,18 @@ impl CallTarget {
             CallTarget::Hook { kind: HookKind::Guard, index } => ("guard", index),
             CallTarget::Hook { kind: HookKind::Before, index } => ("before", index),
             CallTarget::Hook { kind: HookKind::BeforeCommit, index } => ("beforeCommit", index),
+            CallTarget::Hook { kind: HookKind::Offboard, index } => ("offboard", index),
             CallTarget::Hook { kind: HookKind::Seat, index } => ("seat", index),
             CallTarget::After { index } => ("after", index),
             CallTarget::Job { index } => ("job", index),
             CallTarget::Route { index } => ("route", index),
             CallTarget::Rpc { index } => ("rpc", index),
             CallTarget::ChannelRule { index } => ("channelRule", index),
+            CallTarget::FrameAncestors { index } => ("frameAncestors", index),
             CallTarget::Registry { index } => ("registry", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
             CallTarget::Seed { index } => ("seed", index),
+            CallTarget::Build { index } => ("build", index),
             CallTarget::Listener { index } => ("listener", index),
         }
     }
@@ -118,12 +131,19 @@ pub struct CallStart {
     pub input: String,
     /// Where the call comes from.
     pub origin: Origin,
-    /// The end of the call, on the clock of the thread's `HookTimer`.
+    /// The end of the call, on the clock of the thread's `HookTimer`. With `run_limit`, it is only the bound of the wait
+    /// for the start: a call that did not start by it ends `Timeout(Call)` with no start.
     pub deadline: Instant,
-    /// The CPU budget of the call (a hook call of a lease), on the thread CPU clock of the thread's `HookTimer`: the CPU
-    /// time of the turns of the call and of its nested calls, and the charges that come with its answers. A nested call
-    /// shares the budget of the outermost call of its chain, and its own is not read. `None`: no CPU budget (a call of
-    /// a shared thread, a data step). A call with a budget sends `CallEvent::Used` just before its end.
+    /// The limit of the run of the call from its start on a shared thread (G105): at the start the engine sets the
+    /// deadline of the call to the start plus this limit. The pool gives it (the wall backstop of the call) to an `after`
+    /// run and to a job, whose limit does not include a wait in the mailbox of the thread. `None`: `deadline` is the end
+    /// of the run (each other call, and each call of a write runtime).
+    pub run_limit: Option<Duration>,
+    /// The CPU budget of the call, on the thread CPU clock of the thread's `HookTimer`. For a hook call of a lease: the
+    /// CPU time of the turns of the call and of its nested calls, and the charges that come with its answers; a nested
+    /// call shares the budget of the outermost call of its chain, and its own is not read. For a call of a shared thread:
+    /// the CPU time of its own turns (ruling 14 of g88). `None`: no CPU budget (a `stream` route, a seed, a data step).
+    /// A call with a budget sends `CallEvent::Used` just before its end.
     pub cpu: Option<Duration>,
     /// The channel of the events of the call.
     pub events: EventSink,
@@ -141,6 +161,15 @@ pub struct CallStart {
     /// The turn limit of this call, when it is not the one of the thread (`RuntimeKind::Shared::turn_limit`): the seed
     /// call of a pool with `PoolSettings::seed_turn_limit` (plan 4d, ruling 46). `None` keeps the one of the thread.
     pub turn_limit: Option<std::time::Duration>,
+    /// The memory limit of the runtime of this call on a shared thread, when it is not the one of the thread
+    /// (`RuntimeKind::Shared::call_memory_bytes`): a route call or an `rpc.define` call of a package with
+    /// `routeMemoryMb` (ruling 16 of user-sql-read). It is also the limit of the bytes that Rust holds for the call. The
+    /// pool gave the call its places for it. `None` keeps the one of the thread; a write runtime does not read it.
+    pub memory_bytes: Option<usize>,
+    /// True for a call that a shared thread starts before the `after` runs and jobs that wait on it (G105): the pool
+    /// sets it from the class of the place (a route, a stream route, a registry entry or a listener call), never from
+    /// JS. A write runtime does not read it.
+    pub ahead: bool,
 }
 
 impl std::fmt::Debug for CallStart {
@@ -152,10 +181,40 @@ impl std::fmt::Debug for CallStart {
             .field("target", &self.target)
             .field("origin", &self.origin)
             .field("deadline", &self.deadline)
+            .field("run_limit", &self.run_limit)
             .field("cpu", &self.cpu)
             .field("clock", &self.clock.is_some())
+            .field("memory_bytes", &self.memory_bytes)
+            .field("ahead", &self.ahead)
             .finish_non_exhaustive()
     }
+}
+
+/// The longest span of a deadline that never comes: about a hundred years.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// A deadline that never comes: the latest instant after `from` that the platform holds, up to `NEVER` after it.
+pub(crate) fn never_after(from: Instant) -> Instant {
+    let mut span = NEVER;
+    while !span.is_zero() {
+        if let Some(end) = from.checked_add(span) {
+            return end;
+        }
+        span /= 2;
+    }
+    from
+}
+
+/// The end of a run of `limit` from `from`: a limit too long for an `Instant` is a limit that never comes.
+pub(crate) fn end_after(from: Instant, limit: Duration) -> Instant {
+    from.checked_add(limit).unwrap_or_else(|| never_after(from))
+}
+
+/// The places of a shared thread that a call runtime of `memory` bytes takes, where one place holds `call_memory`
+/// bytes: `ceil(memory / call_memory)`, at least 1 (ruling 16 of user-sql-read). A thread of `places` places never runs
+/// calls whose places add up to more, so the memory of its calls stays within the memory of the thread.
+pub(crate) fn places_of(memory: usize, call_memory: usize) -> usize {
+    memory.div_ceil(call_memory.max(1)).max(1)
 }
 
 /// The sending end of the events of one call. A send never blocks: both channels are unbounded. A send to a caller
@@ -227,7 +286,7 @@ pub enum CallEnd {
     Done {
         /// The JSON text of the result.
         result: String,
-        /// The JSON text of the record after a create or update `before` hook.
+        /// After a create or update `before` hook, the JSON text of what it changed in the record: `{ set, removed }`.
         record: Option<String>,
     },
     /// A thrown value. `code`, `reason` and `field` are those of a `FerrobaseError`.
@@ -290,10 +349,13 @@ pub(crate) struct Begun {
     pub(crate) target: CallTarget,
     pub(crate) input: String,
     pub(crate) deadline: Instant,
+    pub(crate) run_limit: Option<Duration>,
     pub(crate) cpu: Option<Duration>,
     pub(crate) trace: TraceContext,
     pub(crate) clock: Option<Arc<dyn Clock>>,
     pub(crate) turn_limit: Option<std::time::Duration>,
+    pub(crate) memory_bytes: Option<usize>,
+    pub(crate) ahead: bool,
 }
 
 impl std::fmt::Debug for Begun {

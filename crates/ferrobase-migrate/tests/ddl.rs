@@ -25,12 +25,28 @@ fn cases() -> Vec<(String, Field)> {
     for (index, (field_type, default)) in types.into_iter().enumerate() {
         cases.push((
             format!("f{index}_nullable"),
-            Field { field_type: field_type.clone(), required: false, default: None, read: None, write: None, derived: false },
+            Field {
+                field_type: field_type.clone(),
+                required: false,
+                default: None,
+                read: None,
+                write: None,
+                derived: false,
+                max_bytes: None,
+            },
         ));
         if !matches!(field_type, FieldType::Relation { on_delete: OnDelete::SetNull, .. }) {
             cases.push((
                 format!("f{index}_required"),
-                Field { field_type: field_type.clone(), required: true, default: None, read: None, write: None, derived: false },
+                Field {
+                    field_type: field_type.clone(),
+                    required: true,
+                    default: None,
+                    read: None,
+                    write: None,
+                    derived: false,
+                    max_bytes: None,
+                },
             ));
         }
         if let Some(default) = default {
@@ -43,11 +59,12 @@ fn cases() -> Vec<(String, Field)> {
                     read: None,
                     write: None,
                     derived: false,
+                    max_bytes: None,
                 },
             ));
             cases.push((
                 format!("f{index}_required_default"),
-                Field { field_type, required: true, default: Some(default), read: None, write: None, derived: false },
+                Field { field_type, required: true, default: Some(default), read: None, write: None, derived: false, max_bytes: None },
             ));
         }
     }
@@ -84,12 +101,36 @@ const MAX_INT: i64 = 9_007_199_254_740_991;
 const MAX_DATE: i64 = 8_640_000_000_000_000;
 
 #[test]
+fn a_text_column_with_max_bytes_checks_its_bytes() {
+    let field =
+        Field { field_type: FieldType::Text, required: false, default: None, read: None, write: None, derived: false, max_bytes: Some(10) };
+    let definition = column_definition("demo_notes", "body", &field).expect("definition");
+    assert_eq!(definition, r#""body" TEXT CONSTRAINT "ck_demo_notes_body" CHECK (octet_length("body") <= 10)"#);
+}
+
+#[test]
+fn a_json_column_with_max_bytes_checks_its_bytes_and_stays_json() {
+    let field =
+        Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, derived: false, max_bytes: Some(10) };
+    let definition = column_definition("demo_notes", "data", &field).expect("definition");
+    assert_eq!(definition, r#""data" TEXT CONSTRAINT "ck_demo_notes_data" CHECK (json_valid("data") AND octet_length("data") <= 10)"#);
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
+    conn.execute_batch(&format!("CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, {definition}) STRICT;")).expect("create");
+    let insert = |id: &str, value: Option<&str>| conn.execute("INSERT INTO t (id, data) VALUES (?1, ?2)", (id, value));
+    insert("bytes", Some(r#"["éééé"]"#)).expect_err("8 characters, 12 bytes");
+    insert("at", Some(r#"["éé"]"#)).expect("8 bytes");
+    insert("null", None).expect("null");
+    insert("long", Some(r#"["123456x"]"#)).expect_err("11 bytes");
+    insert("text", Some("{")).expect_err("not json");
+}
+
+#[test]
 fn an_int_and_a_date_column_check_their_range_and_a_nullable_one_takes_null() {
     for (field_type, max, check) in [
         (FieldType::Int, MAX_INT, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -9007199254740991 AND 9007199254740991)"#),
         (FieldType::Date, MAX_DATE, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -8640000000000000 AND 8640000000000000)"#),
     ] {
-        let field = Field { field_type, required: false, default: None, read: None, write: None, derived: false };
+        let field = Field { field_type, required: false, default: None, read: None, write: None, derived: false, max_bytes: None };
         let definition = column_definition("t", "v", &field).expect("definition");
         assert_eq!(definition, format!(r#""v" INTEGER {check}"#));
         let conn = ferrobase_data::connection::open_in_memory().expect("open");

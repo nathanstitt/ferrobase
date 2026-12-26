@@ -63,9 +63,9 @@ pub const PIPELINE_VERSION: u32 = 4;
 
 /// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4) with one `entry` and its
 /// `map`; version 3 has one entry module for each package, with its version, and the chunks (plan 4a-2, ruling 8); version
-/// 4 adds `server.stepModules`, the stored module of each data step with a `down`, and `clientBuildId` (plan 4c). A build
-/// of format 1, 2 or 3 is refused.
-pub const FORMAT_VERSION: u32 = 4;
+/// 4 adds `server.stepModules`, the stored module of each data step with a `down`, and `clientBuildId` (plan 4c); version
+/// 5: `build.json` holds the build identity (`build`, G85). A build of format 1, 2, 3 or 4 is refused.
+pub const FORMAT_VERSION: u32 = 5;
 
 /// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
 /// of `files` is under it.
@@ -106,12 +106,12 @@ pub enum SourceMaps {
 /// A token with which a caller stops a build before the build changes the output. One token for each build.
 ///
 /// A build has a short synchronous part at its end: the swap of the output directory. The swap asks the token
-/// first, in the same section of code ([`Cancel::commit`]). Either the caller wins ([`Cancel::cancel`] returns
+/// first, in the same section of code (`Cancel::commit`). Either the caller wins ([`Cancel::cancel`] returns
 /// `true`: the swap never happens and the build ends with `BuildError::Cancelled`), or the build wins (`cancel`
 /// returns `false`: the output is in place and the build is done). Nothing is both.
 ///
 /// A step that waits on something outside the process (the Hermes compiler) also waits on
-/// [`Cancel::cancelled`], so a cancel stops it at once.
+/// `Cancel::cancelled`, so a cancel stops it at once.
 #[derive(Debug, Clone, Default)]
 pub struct Cancel(Arc<CancelState>);
 
@@ -360,6 +360,9 @@ impl ServerFiles {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BuildManifest {
+    /// The build identity (G85): the commit and build time of the app, the version and commit of each package, and the
+    /// version of the server binary. The build id covers it; the client build id covers it only through the client files.
+    pub build: ferrobase_data::BuildIdentity,
     /// A hash of the build pipeline, the options and the content of the output, the server bundle included.
     pub build_id: String,
     /// A hash of the client files, the public env and the schema version, with no part of the server bundle: a change of
@@ -493,12 +496,20 @@ fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, serv
         put(&mut hasher, &package.version);
         put(&mut hasher, &package.entry);
     }
+    // The identity is in the client files only where client code imports `ferrobase:packages`. As a field of its own, the
+    // build id names it also when no code imports it, so `build.json` never differs under one build id. The client build
+    // id covers it only through the client files: an install of a server package or a new commit that leaves the client
+    // bytes as they are keeps each client current.
+    put(&mut hasher, "build identity");
+    put(&mut hasher, &parts.build.to_json());
     hex(&hasher.finalize())
 }
 
 /// What `write_manifest` needs from the build besides the files.
 pub(crate) struct ManifestParts<'a> {
     pub(crate) options: &'a BuildOptions,
+    /// The build identity that the client code was built with (`BuildInputs::build`).
+    pub(crate) build: &'a ferrobase_data::BuildIdentity,
     pub(crate) public_env: &'a [(String, String)],
     pub(crate) entry: String,
     pub(crate) styles: Vec<String>,
@@ -516,6 +527,7 @@ pub(crate) struct ManifestParts<'a> {
 pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<BuildManifest, BuildError> {
     let (server, files): (BTreeMap<_, _>, BTreeMap<_, _>) = digest_tree(dir)?.into_iter().partition(|(path, _)| is_server_path(path));
     let manifest = BuildManifest {
+        build: parts.build.clone(),
         build_id: build_id(&parts, &files, &server),
         client_build_id: client_build_id(&parts, &files),
         entry: parts.entry,
@@ -848,11 +860,11 @@ fn known_manifest(dir: &Path) -> Option<BuildManifest> {
     if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let value: serde_json::Value = ferrobase_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
     if value.get("formatVersion") != Some(&serde_json::json!(FORMAT_VERSION)) {
         return None;
     }
-    serde_json::from_value(value).ok()
+    ferrobase_json::from_value(value).ok()
 }
 
 /// The kind of output directory that a build replaces: each kind has its own manifest, and a build of
@@ -890,7 +902,7 @@ impl OutputKind {
         if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
             return None;
         }
-        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        let value: serde_json::Value = ferrobase_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
         value.get("buildId")?.as_str()?;
         let found = value.get("formatVersion")?.as_u64()?;
         (1..u64::from(self.format_version())).contains(&found).then_some(found)
@@ -1277,13 +1289,13 @@ impl ManifestReader<'_> {
         }
         let text = std::fs::read_to_string(&manifest_path).map_err(read)?;
         no_duplicate_keys(&text).map_err(|e| invalid(e.to_string()))?;
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+        let value: serde_json::Value = ferrobase_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
         match value.get("formatVersion") {
             Some(found) if *found == serde_json::json!(version) => {}
             Some(found) => return Err(ManifestError::UnsupportedVersion { manifest: name, found: found.to_string(), supported: version }),
             None => return Err(invalid("missing field `formatVersion`".into())),
         }
-        serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
+        ferrobase_json::from_value(value).map_err(|e| invalid(e.to_string()))
     }
 
     /// Checks the list of files: clean paths, no two that differ only by letter case ([`fold_case`]), hashes of 64

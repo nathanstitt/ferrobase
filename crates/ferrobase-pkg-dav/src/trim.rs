@@ -3,9 +3,9 @@
 //! `_dav_props`: a row that the web app deletes (or that the schema deletes below a deleted folder) leaves the dead
 //! properties of its resource; a deleted user leaves the properties that the user set. The trim removes both.
 //!
-//! `_dav_sync_names`: the name that `dav` gave a user for a member of a folder is the href of the 404 that a later sync
-//! sends for it (`sync.rs`). The trim removes the names of a deleted user, the names of a deleted folder (no sync of it can
-//! come), and the name of a deleted member when no valid token can need it: its departure is at or below the horizon of
+//! `_dav_sync_names`: the name that `dav` gave a user for a member of a folder or a calendar is the href of the 404 that a
+//! later sync sends for it (`sync.rs`). The trim removes the names of a deleted user, the names of a deleted folder or
+//! calendar (no sync of it can come), and the name of a deleted member when no valid token can need it: its departure is at or below the horizon of
 //! the scope, or the scope has no horizon (no token is valid). A member that still exists stays, also when the user no
 //! longer reads it: only a read as the user could show that, and the name is what gives the user the 404 for it.
 //!
@@ -26,7 +26,7 @@ use rusqlite::types::Value as SqlValue;
 
 use crate::auth::server_error;
 use crate::error::DavError;
-use crate::mapping::{FileEntry, Mapping};
+use crate::mapping::Mapping;
 use crate::resolve::{blocking, read_error, text_of};
 use crate::state::DavState;
 
@@ -181,8 +181,23 @@ fn each_page(db: &PackageDb, statement: &'static str, mut each: impl FnMut(Vec<S
     }
 }
 
-/// The resources of `keys` (`<entry>:<row id>`) whose row is gone. A key of an entry that the mapping does not have (a
-/// calendar or an address book, or an entry that is not valid now) stays: the trim cannot tell if its row exists.
+/// The collections whose rows can have a key of the entry name `name`: the items of a file entry, the calendars and objects
+/// of a calendar entry, and the books and cards of an address-book entry (S28: entries of different kinds can have one
+/// name, so a key is gone only when no collection of that name holds its row). `None` when the trim cannot tell: no
+/// valid entry has the name.
+fn collections_of(mapping: &Mapping, name: &str) -> Option<Vec<String>> {
+    let mut collections: Vec<String> = mapping.file(name).map(|entry| entry.items.clone()).into_iter().collect();
+    if let Some(entry) = mapping.calendar(name) {
+        collections.extend([entry.parent.collection.clone(), entry.objects.collection.clone()]);
+    }
+    if let Some(entry) = mapping.book(name) {
+        collections.extend([entry.parent.collection.clone(), entry.objects.collection.clone()]);
+    }
+    (!collections.is_empty()).then_some(collections)
+}
+
+/// The resources of `keys` (`<entry>:<row id>`) whose row is gone from each collection of the entry name. A key of an
+/// entry name that [`collections_of`] cannot judge stays: the trim cannot tell if its row exists.
 fn gone_resources(system: &PackageData, mapping: &Mapping, keys: Vec<String>) -> Result<Vec<String>, DavError> {
     let mut by_entry: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for key in keys {
@@ -192,9 +207,15 @@ fn gone_resources(system: &PackageData, mapping: &Mapping, keys: Vec<String>) ->
         }
     }
     let mut resources = Vec::new();
-    for (name, ids) in by_entry {
-        let Some(entry) = mapping.file(&name) else { continue };
-        resources.extend(gone(system, &entry.items, ids)?.into_iter().map(|id| format!("{name}:{id}")));
+    for (name, mut ids) in by_entry {
+        let Some(collections) = collections_of(mapping, &name) else { continue };
+        for collection in &collections {
+            if ids.is_empty() {
+                break;
+            }
+            ids = gone(system, collection, ids)?;
+        }
+        resources.extend(ids.into_iter().map(|id| format!("{name}:{id}")));
     }
     Ok(resources)
 }
@@ -231,18 +252,46 @@ fn unneeded(gone: Vec<String>, departed_above_horizon: Option<&BTreeSet<String>>
     }
 }
 
-/// The ids that left `scope` of `entry` above its horizon; `None` when the pair has no horizon. In pages of
+/// One kind of sync scope of an entry name: the collection of its scope rows (the folders of a file entry, the calendars of
+/// a calendar entry), and the collection and the scope column of its members.
+struct ScopeKind<'a> {
+    name: &'a str,
+    /// The collection of the scope rows: the scope id is a row id of it.
+    parents: &'a str,
+    /// The collection of the members.
+    items: &'a str,
+    /// The scope column of the members.
+    column: &'a str,
+}
+
+/// The kinds of sync scope of the entry name `name`: of its file entry, its calendar entry and its address-book entry
+/// (S28: each can have one name). Empty when the trim cannot tell: no valid entry has the name.
+fn scope_kinds<'a>(mapping: &'a Mapping, name: &'a str) -> Vec<ScopeKind<'a>> {
+    let mut kinds = Vec::new();
+    if let Some(entry) = mapping.file(name) {
+        kinds.push(ScopeKind { name, parents: &entry.items, items: &entry.items, column: &entry.parent });
+    }
+    if let Some(entry) = mapping.calendar(name) {
+        kinds.push(ScopeKind { name, parents: &entry.parent.collection, items: &entry.objects.collection, column: &entry.objects.parent });
+    }
+    if let Some(entry) = mapping.book(name) {
+        kinds.push(ScopeKind { name, parents: &entry.parent.collection, items: &entry.objects.collection, column: &entry.objects.parent });
+    }
+    kinds
+}
+
+/// The ids that left `scope` of `kind` above its horizon; `None` when the pair has no horizon. In pages of
 /// `MAX_SCOPE_READ` (a page never splits one commit, so the next page starts after the number of its last departure).
-fn departed_above_horizon(cx: &PackageContext, entry: &FileEntry, scope: &str) -> Result<Option<BTreeSet<String>>, DavError> {
+fn departed_above_horizon(cx: &PackageContext, kind: &ScopeKind<'_>, scope: &str) -> Result<Option<BTreeSet<String>>, DavError> {
     let changes = cx.changes().ok_or_else(|| {
         tracing::error!(event = "dav_no_data", "the binary gave the package no change handle; no trim of the sync names");
         server_error()
     })?;
-    let Some(horizon) = changes.horizon(&entry.items, &entry.parent).map_err(|error| read_error(&error))? else { return Ok(None) };
+    let Some(horizon) = changes.horizon(kind.items, kind.column).map_err(|error| read_error(&error))? else { return Ok(None) };
     let mut ids = BTreeSet::new();
     let mut after = horizon;
     loop {
-        let departures = changes.departed(&entry.items, &entry.parent, scope, after, MAX_SCOPE_READ).map_err(|error| read_error(&error))?;
+        let departures = changes.departed(kind.items, kind.column, scope, after, MAX_SCOPE_READ).map_err(|error| read_error(&error))?;
         let full = departures.len() >= MAX_SCOPE_READ;
         let Some(last) = departures.last().map(|(_, seq)| *seq) else { return Ok(Some(ids)) };
         ids.extend(departures.into_iter().map(|(id, _)| id.as_str().to_string()));
@@ -253,25 +302,25 @@ fn departed_above_horizon(cx: &PackageContext, entry: &FileEntry, scope: &str) -
     }
 }
 
-/// The names of the live scope `scope` of `entry` that no sync can need: of a gone member whose departure no valid token
+/// The names of the live scope `scope` of `kind` that no sync can need: of a gone member whose departure no valid token
 /// needs ([`unneeded`]). Deletes them; gives their count.
-fn trim_scope(cx: &PackageContext, system: &PackageData, entry: &FileEntry, scope: &str) -> Result<usize, DavError> {
+fn trim_scope(cx: &PackageContext, system: &PackageData, kind: &ScopeKind<'_>, scope: &str) -> Result<usize, DavError> {
     let db = cx.db();
     let mut departed: Option<Option<BTreeSet<String>>> = None;
     let mut removed = 0;
     let mut after = String::new();
     loop {
-        let rows = page(db, NAMES_IDS, vec![text(&entry.name), text(scope), text(&after)], 1)?;
+        let rows = page(db, NAMES_IDS, vec![text(kind.name), text(scope), text(&after)], 1)?;
         let full = rows.len() >= PAGE;
         let ids: Vec<String> = rows.into_iter().filter_map(|row| row.into_iter().next()).collect();
         let Some(last) = ids.last().cloned() else { return Ok(removed) };
-        let gone_ids = gone(system, &entry.items, ids)?;
+        let gone_ids = gone(system, kind.items, ids)?;
         if !gone_ids.is_empty() {
             if departed.is_none() {
-                departed = Some(departed_above_horizon(cx, entry, scope)?);
+                departed = Some(departed_above_horizon(cx, kind, scope)?);
             }
             let unneeded = unneeded(gone_ids, departed.as_ref().and_then(Option::as_ref));
-            let keys = unneeded.iter().map(|id| vec![text(&entry.name), text(scope), text(id)]).collect();
+            let keys = unneeded.iter().map(|id| vec![text(kind.name), text(scope), text(id)]).collect();
             removed += delete_keys(db, DELETE_NAMES_OF_MEMBER, keys)?;
         }
         if !full {
@@ -281,8 +330,9 @@ fn trim_scope(cx: &PackageContext, system: &PackageData, entry: &FileEntry, scop
     }
 }
 
-/// Deletes the `_dav_sync_names` rows that no sync can need: the names of a gone user, of a gone folder, and of a gone
-/// member whose departure no valid token needs. Uses `system()` for id reads only (spec 8.2). Gives the count of the
+/// Deletes the `_dav_sync_names` rows that no sync can need: the names of a gone user, of a gone folder or calendar (the
+/// scope row is in no collection of the entry name, `scope_kinds`), and of a gone member whose departure no valid token
+/// needs. Uses `system()` for id reads only (spec 8.2). Gives the count of the
 /// deleted rows.
 ///
 /// # Errors
@@ -307,12 +357,23 @@ pub fn trim_sync_names(cx: &PackageContext, mapping: &Mapping) -> Result<usize, 
         }
         for (name, scopes) in by_entry {
             // The names of an entry that the mapping does not have now stay: the trim cannot tell if their rows exist.
-            let Some(entry) = mapping.file(&name) else { continue };
-            let gone_scopes: BTreeSet<String> = gone(&system, &entry.items, scopes.clone())?.into_iter().collect();
-            let keys = gone_scopes.iter().map(|scope| vec![text(&name), text(scope)]).collect();
+            let kinds = scope_kinds(mapping, &name);
+            if kinds.is_empty() {
+                continue;
+            }
+            // A scope is gone when no kind of the name holds its row (S28); a live scope is of the first kind that does.
+            let mut left = scopes;
+            let mut live: Vec<(&ScopeKind<'_>, String)> = Vec::new();
+            for kind in &kinds {
+                let gone_here: BTreeSet<String> = gone(&system, kind.parents, left.clone())?.into_iter().collect();
+                let (gone_scopes, found): (Vec<String>, Vec<String>) = left.into_iter().partition(|scope| gone_here.contains(scope));
+                live.extend(found.into_iter().map(|scope| (kind, scope)));
+                left = gone_scopes;
+            }
+            let keys = left.iter().map(|scope| vec![text(&name), text(scope)]).collect();
             removed += delete_keys(db, DELETE_NAMES_OF_SCOPE, keys)?;
-            for scope in scopes.iter().filter(|scope| !gone_scopes.contains(*scope)) {
-                removed += trim_scope(cx, &system, entry, scope)?;
+            for (kind, scope) in &live {
+                removed += trim_scope(cx, &system, kind, scope)?;
             }
         }
         if !full {
@@ -350,7 +411,7 @@ const FIRST: Duration = Duration::from_secs(60 * 60);
 /// The time between two trims.
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The trim one time a day, the first one [`FIRST`] after the start. The stop of the package ends it (its task is one of
+/// The trim one time a day, the first one `FIRST` after the start. The stop of the package ends it (its task is one of
 /// [`crate::tree::Walks`]). A trim that fails is logged; the next one comes a day later.
 pub async fn daily(state: Arc<DavState>) {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + FIRST, EVERY);

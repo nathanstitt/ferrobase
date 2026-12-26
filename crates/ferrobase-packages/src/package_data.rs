@@ -13,11 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
-use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
+use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile, TempBlob};
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName,
-    QueryError, Row, RowId, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
+    AuditLogError, AuditPage, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Decided,
+    Expr, Op, OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row, RowId, RowsWithin, Schema, ServerCode, SessionKindValue,
+    UserId, Value, WriteError, with_guard_retries,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -97,6 +98,20 @@ pub enum DataOp {
     },
 }
 
+/// An event of the audit log of a Rust package ([`PackageData::audit_event`]). The package of the row is the package of
+/// the handle, never a value of the input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEventInput {
+    /// `^[a-z][a-z0-9_.-]{0,63}$`.
+    pub kind: String,
+    /// The short name of a collection of the package (or its address), stored as its address; `None`: no collection.
+    pub collection: Option<String>,
+    /// The id of the record that the event is about (1 to 255 bytes); it needs `collection`.
+    pub record: Option<String>,
+    /// A JSON object of at most 1024 bytes of JSON text.
+    pub detail: serde_json::Value,
+}
+
 /// A refusal of a read, a write or a check (ruling 7).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum DataError {
@@ -132,9 +147,21 @@ pub enum DataError {
         /// What is wrong.
         message: String,
     },
+    /// The row is above the store limit of one row (`row_too_large`).
+    #[error("too large: {message}")]
+    RowTooLarge {
+        /// The largest field of the row, when one is known.
+        field: Option<String>,
+        /// What is wrong.
+        message: String,
+    },
     /// The row changed after the caller read it.
     #[error("the row changed after it was read")]
     Stale,
+    /// A row that a guard read changed before the writer reached the write, in each of the attempts of the write
+    /// (`write_conflict`): nothing was written, and the caller can send the write again.
+    #[error("a row that a guard read changed before the write")]
+    WriteConflict,
     /// The server is busy (no pool, no free runtime, or a stopped read); the caller can try again.
     #[error("the server is busy")]
     Busy,
@@ -163,6 +190,27 @@ pub enum DataError {
     /// answer is 403.
     #[error("the token of this caller may not write")]
     Scope,
+    /// The changes of the write are over `writes.maxChangeBytes` (`write_too_large`). Nothing was written.
+    #[error("{message}")]
+    TooLarge {
+        /// The count and the cap.
+        message: String,
+    },
+    /// An event of the audit log was refused ([`PackageData::audit_event`]): a bad kind, detail, collection or record
+    /// (`audit_event`). Nothing was written.
+    #[error("{message}")]
+    AuditEvent {
+        /// What is wrong.
+        message: String,
+    },
+    /// A read of the audit log was refused ([`PackageData::audit_log`]): `audit_query`, `audit_cursor` or `forbidden`.
+    #[error("{message}")]
+    Audit {
+        /// The code.
+        code: &'static str,
+        /// What is wrong.
+        message: String,
+    },
 }
 
 impl DataError {
@@ -177,15 +225,28 @@ impl DataError {
             DataError::HookFailed { code } => code,
             DataError::Conflict => "conflict",
             DataError::Validation { .. } => "invalid_row",
+            DataError::RowTooLarge { .. } => "row_too_large",
             DataError::Stale => "stale",
+            DataError::WriteConflict => "write_conflict",
             DataError::Busy => "server_busy",
             DataError::Address { .. } => "collection_not_addressable",
             DataError::Storage(_) => "storage",
             DataError::ReadOnly => "read_only",
             DataError::UnknownActor => "unknown_actor",
             DataError::AuditReadOnly => "audit_read_only",
+            DataError::TooLarge { .. } => "write_too_large",
             DataError::Scope => "insufficient_scope",
+            DataError::Audit { code, .. } => code,
+            DataError::AuditEvent { .. } => ferrobase_data::AUDIT_EVENT,
         }
+    }
+}
+
+/// The map of a refused or failed read of the audit log: a read error as [`query_error`], each other refusal `Audit`.
+fn audit_error(error: AuditLogError) -> DataError {
+    match error {
+        AuditLogError::Read(read) => query_error(read),
+        other => DataError::Audit { code: other.code(), message: other.to_string() },
     }
 }
 
@@ -200,12 +261,16 @@ fn write_error(error: WriteError) -> DataError {
         "invalid_row" | "unknown_collection" => {
             DataError::Validation { field: error.field().map(str::to_string), message: error.to_string() }
         }
+        "row_too_large" => DataError::RowTooLarge { field: error.field().map(str::to_string), message: error.to_string() },
         "stale" => DataError::Stale,
+        "write_conflict" => DataError::WriteConflict,
         "not_found" => DataError::NotFound,
         "server_busy" => DataError::Busy,
         "read_only" => DataError::ReadOnly,
         "unknown_actor" => DataError::UnknownActor,
         "audit_read_only" => DataError::AuditReadOnly,
+        "write_too_large" => DataError::TooLarge { message: error.to_string() },
+        ferrobase_data::AUDIT_EVENT => DataError::AuditEvent { message: error.to_string() },
         _ => DataError::Storage(error.to_string()),
     }
 }
@@ -260,6 +325,18 @@ impl Reach {
         match given {
             Some(given) if self.entry_set(&given).contains(collection) => Ok(()),
             _ => Err(DataError::Address { collection: collection.to_string() }),
+        }
+    }
+
+    /// The address check of ruling 9 with a third answer, for a write guard: `Some(true)` when the package may address
+    /// `collection` now, `Some(false)` when it may not, and `None` when no pool runs and the start access does not allow
+    /// it (the entries of the registries cannot be read, so the check cannot decide).
+    fn decide(&self, collection: &CollectionName) -> Option<bool> {
+        match (self.parts.entries)() {
+            Some(given) => {
+                Some(given.access.can_address(&self.package, collection.package()) || self.entry_set(&given).contains(collection))
+            }
+            None => self.parts.access.can_address(&self.package, collection.package()).then_some(true),
         }
     }
 
@@ -358,30 +435,25 @@ pub fn decl_values(registries: &[RegistryDecl], read: impl Fn(&str) -> Result<Ve
     values
 }
 
-/// The id of each op's row, for `Database::stored_rows`: an insert names the id of its row (or an empty id, which no stored
-/// row has).
-fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
-    ops.iter()
-        .map(|op| match op {
-            Op::Insert { collection, row } => {
-                let id = match row.get("id") {
-                    Some(Value::Text(id)) => id.clone(),
-                    _ => String::new(),
-                };
-                (collection.clone(), RowId::from(id))
-            }
-            Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
-        })
-        .collect()
-}
-
 /// A client write after its checks and its guards: what the writer gets.
 struct Ready {
     ops: Vec<Op>,
     expect: Vec<Option<i64>>,
     session: Option<Box<dyn ferrobase_data::HookSession>>,
-    decided: Option<u64>,
+    decided: Decided,
     origin: Origin,
+}
+
+/// The error of one attempt of a write: a refusal before the writer, or the writer's error (a `write_conflict` of it
+/// runs the attempt again).
+enum Attempt {
+    Data(DataError),
+    Write(WriteError),
+}
+
+/// True for the error of an attempt that the writer refused because a row that the guards read changed.
+fn is_conflict(attempt: &Attempt) -> bool {
+    matches!(attempt, Attempt::Write(WriteError::WriteConflict { .. }))
 }
 
 /// The act-as-user handle (spec 8.2; ruling 2): [`crate::rust_package::PackageContext::as_user`] gives one with the rules
@@ -407,11 +479,14 @@ pub struct PackageData {
     db: PackageDb,
     /// The user that [`PackageData::with_actor`] named: the actor of the audit rows of each write (`Origin::actor`).
     actor: Option<UserId>,
+    /// True for the handle of a route caller with an API token (the caller has scopes). It does not read the audit
+    /// log, whatever kind of session its user has: the same two checks as `ctx.db.auditLog` of a JS route.
+    token: bool,
 }
 
 impl PackageData {
     pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority, db: PackageDb) -> PackageData {
-        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db, actor: None }
+        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db, actor: None, token: false }
     }
 
     /// The same handle, whose writes record `user` as their actor in the audit log (design 4.3): for a user's action that
@@ -424,9 +499,10 @@ impl PackageData {
     }
 
     /// The handle of a checked route caller: its impersonation mark goes into each write, and an API token with no `write`
-    /// scope (`may_write` false) may not write. `None` (fail closed) when the mark does not fit the user of the handle: a
-    /// mark goes only with a user of an impersonation session, and it names that user; such a session always has one.
-    pub(crate) fn for_caller(self, mark: Option<CommitMark>, may_write: bool) -> Option<PackageData> {
+    /// scope (`may_write` false) may not write. `token` is true for a caller with an API token (it has scopes): it does
+    /// not read the audit log. `None` (fail closed) when the mark does not fit the user of the handle: a mark goes only
+    /// with a user of an impersonation session, and it names that user; such a session always has one.
+    pub(crate) fn for_caller(self, mark: Option<CommitMark>, may_write: bool, token: bool) -> Option<PackageData> {
         let impersonation = self.authority.user().filter(|user| user.session.kind == SessionKindValue::Impersonation);
         let fits = match (impersonation, &mark) {
             (Some(user), Some(mark)) => mark.user == user.id,
@@ -437,7 +513,70 @@ impl PackageData {
             tracing::error!("a route caller has a mark that does not fit its user; the data handle is refused");
             return None;
         }
-        Some(PackageData { mark, may_write, ..self })
+        Some(PackageData { mark, may_write, token, ..self })
+    }
+
+    /// A page of the audit log (design `docs/specs/2026-12-22-audit-core-design.md`, section 12), newest first. A handle
+    /// of full authority reads each row. A user handle reads as the reader of the users row of its user, read in the read
+    /// transaction of the page: a superuser reads each row, a manager the manager view, each other user is `forbidden`.
+    /// The handle of a route caller with an API token is `forbidden`, as `ctx.db.auditLog` of a JS route is. A handle of
+    /// [`crate::rust_package::PackageContext::as_user`] names a user and no session (the kind `server`): only the users
+    /// row counts.
+    ///
+    /// # Errors
+    /// `Audit` (`audit_query`, `audit_cursor`, `forbidden`), `Validation` (a collection that the schema does not have),
+    /// `Busy` (a stopped read), `Storage`.
+    pub fn audit_log(&self, query: &AuditQuery) -> Result<AuditPage, DataError> {
+        let page = match &self.authority {
+            Authority::Full => self.database().audit_log(AuditReader::All, query),
+            Authority::User(user) => {
+                // The handle of a route caller with an API token has the user of the token, of the kind `api_token`, and
+                // the token mark: each of the two refuses it.
+                // The same list as the manager and superuser branches of the read rule of `audit` (`reads_audit`).
+                if self.token || !user.session.kind.reads_audit() {
+                    return Err(audit_error(AuditLogError::Forbidden));
+                }
+                self.database().audit_log_as(user.id.as_str(), query)
+            }
+        };
+        page.map_err(audit_error)
+    }
+
+    /// Writes `event` as a row of the audit log (`op` `event`) in a commit of its own (a `PackageData` has no open
+    /// transaction), with the package of the handle and the actor of the handle: the user that [`PackageData::with_actor`]
+    /// named, else the user of a user handle, else `system`. The impersonation mark of a caller handle goes with the
+    /// commit. A superuser reads each event; a manager reads an event with no collection or of a collection registered
+    /// with `readers: managers`; the readers of a record never read an event.
+    ///
+    /// # Errors
+    /// `AuditEvent` (`audit_event`: a bad kind, detail, collection or record; a collection of another package), `Scope`
+    /// (a caller whose token cannot write), `UnknownActor`, `ReadOnly`, `Busy`, `Storage`. Nothing is written.
+    pub fn audit_event(&self, event: AuditEventInput) -> Result<(), DataError> {
+        if !self.may_write {
+            return Err(DataError::Scope);
+        }
+        let AuditEventInput { kind, collection, record, detail } = event;
+        let event = ferrobase_data::AuditEvent::new(&self.reach.package, &kind, collection.as_deref(), record.as_deref(), detail)
+            .map_err(write_error)?;
+        let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let request_id = format!("{}:{number}", self.reach.package);
+        let origin =
+            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
+        self.database().write_events(origin, vec![event], None).map(|_| ()).map_err(write_error)
+    }
+
+    /// The same handle with no write: each write is refused with `Scope`. The handle of a write guard of a Rust package
+    /// (`crate::package_guard`) is one, so that a guard cannot write (a write would wait for the writer, which can be
+    /// the thread of the guard).
+    pub(crate) fn read_only(self) -> PackageData {
+        PackageData { may_write: false, ..self }
+    }
+
+    /// Whether the package of the handle may address `collection` now (ruling 9): its own, a peer's, or one that a data
+    /// registry value names for it. `None` when no pool runs and the start access does not allow it: the registry entries
+    /// cannot be read, so the answer is not known (a write guard then fails closed).
+    pub(crate) fn may_address(&self, collection: &CollectionName) -> Option<bool> {
+        self.reach.decide(collection)
     }
 
     /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2
@@ -458,7 +597,6 @@ impl PackageData {
         ops: Vec<DataOp>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Result<T, R>, WriteError> + Send + 'static,
     ) -> Result<Result<(Vec<Row>, T), R>, DataError> {
-        let ready = self.ready(ops)?;
         // A refusal of `also` must roll the ops back, so it is an error on the writer; the reason comes out on this
         // channel, which only that path writes.
         let (refused_tx, refused_rx) = std::sync::mpsc::channel();
@@ -469,13 +607,20 @@ impl PackageData {
                 Err(WriteError::ServerError("the also step of the write refused it".into()))
             }
         });
-        let answer = self.database().write_checked_also(
-            &self.authority,
-            ready.origin,
-            (ready.ops, ready.expect),
-            (ready.session, ready.decided),
-            job,
-        );
+        // One step for all attempts: the writer takes it out only after the check of the guarded rows, so an attempt
+        // that gets `write_conflict` leaves it for the next one, and it runs at most one time.
+        let job = ferrobase_data::WriteAlso::step(job);
+        let answer = with_guard_retries(is_conflict, |_| {
+            let ready = self.ready(ops.clone()).map_err(Attempt::Data)?;
+            self.database()
+                .write_checked_also(&self.authority, ready.origin, (ready.ops, ready.expect), (ready.session, ready.decided), &job)
+                .map_err(Attempt::Write)
+        });
+        let answer = match answer {
+            Ok(answer) => Ok(answer),
+            Err(Attempt::Data(error)) => return Err(error),
+            Err(Attempt::Write(error)) => Err(error),
+        };
         match answer {
             Ok((written, value)) => Ok(Ok((written.records, value))),
             // The refusal of the scope is the first refusal: the reason of the step comes after it.
@@ -519,6 +664,22 @@ impl PackageData {
         self.database().find_records(&self.authority, &collection, filter, order, limit).map_err(query_error)
     }
 
+    /// `find` with a byte bound (`Database::find_records_within`), with the address check of `find`.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (also a bad filter, order or limit), `Busy` (a stopped read), `Storage`.
+    pub fn find_within(
+        &self,
+        collection: &str,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+        limit: usize,
+        max_bytes: std::num::NonZeroU64,
+    ) -> Result<RowsWithin, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.database().find_records_within(&self.authority, &collection, filter, order, limit, max_bytes).map_err(query_error)
+    }
+
     /// Inserts `row`, which holds its `id`; gives the stored row.
     ///
     /// # Errors
@@ -557,14 +718,20 @@ impl PackageData {
         self.write(vec![op])?.into_iter().next().ok_or_else(|| DataError::Storage("the write gave no stored row".to_string()))
     }
 
-    /// The path of a client write (ruling 4).
+    /// The path of a client write (ruling 4). A `write_conflict` of the writer (a row that the guards read changed) runs
+    /// the guards and the write again, at most `GUARD_ATTEMPTS` attempts in all (plan dav-4, Task 3d).
     fn write(&self, data_ops: Vec<DataOp>) -> Result<Vec<Row>, DataError> {
-        let ready = self.ready(data_ops)?;
-        let written = self
-            .database()
-            .write_checked(&self.authority, ready.origin, ready.ops, ready.expect, ready.session, ready.decided)
-            .map_err(write_error)?;
-        Ok(written.records)
+        let written = with_guard_retries(is_conflict, |_| {
+            let ready = self.ready(data_ops.clone()).map_err(Attempt::Data)?;
+            self.database()
+                .write_checked(&self.authority, ready.origin, ready.ops, ready.expect, ready.session, ready.decided)
+                .map_err(Attempt::Write)
+        });
+        match written {
+            Ok(written) => Ok(written.records),
+            Err(Attempt::Data(error)) => Err(error),
+            Err(Attempt::Write(error)) => Err(write_error(error)),
+        }
     }
 
     /// The parts of a client write before the writer gets it: the address check of each op, the session of the current
@@ -593,23 +760,36 @@ impl PackageData {
         // The code of this write is read one time, as the hub does (fact D7): its session and its guards are of one
         // generation, and the writer refuses the write (`server_busy`) when another generation is live when it runs.
         let pinned = current.pinned();
-        let (code, decided): (&dyn ServerCode, Option<u64>) = match &pinned {
+        let (code, generation): (&dyn ServerCode, Option<u64>) = match &pinned {
             Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
             None => (current.as_ref(), None),
         };
+        let mut decided = Decided::generation(generation);
         let mut session = code.session(&ops).map_err(|_| DataError::Busy)?;
         let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let request_id = format!("{}:{number}", self.reach.package);
-        if let (Some(held), Authority::User(user)) = (session.as_mut(), &self.authority) {
-            // The guards get the stored rows as the user knows them: `None` for no row and for a hidden row (no existence
-            // oracle), and `None` for an insert.
-            let stored = self.database().stored_rows(user, &op_ids(&ops)).map_err(query_error)?;
-            let old: Vec<Option<Row>> =
-                ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
-        }
+        // A write of server code (a Rust package): the source `Server`.
         let origin =
             Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
+        // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c), only for a user.
+        let guards = self.database().write_guards();
+        if let Authority::User(user) = &self.authority
+            && (session.is_some() || guards.covers(&ops))
+        {
+            // The guards get `old` by the batch rule (`Database::guard_read`): the row as the earlier ops of the batch on
+            // that id left it, else the stored row as the user knows it; `None` for no row and for a hidden row (no
+            // existence oracle), and `None` for an insert.
+            // A value above its `maxBytes` is refused here, before a guard gets a copy of it.
+            self.database().check_max_bytes(&ops).map_err(write_error)?;
+            let read = self.database().guard_read(user, &ops, session.as_deref()).map_err(query_error)?;
+            if let Some(held) = session.as_mut() {
+                code.guard(held.as_mut(), user, &origin, &ops, &read.olds).map_err(write_error)?;
+            }
+            read.check_guards(user, &origin, &ops).map_err(write_error)?;
+            // The writer checks that the rows that the guards read did not change (plan dav-4, Task 3d).
+            decided.read = read.read;
+            self.database().guards_passed();
+        }
         Ok(Ready { ops, expect, session, decided, origin })
     }
 
@@ -723,6 +903,17 @@ impl PackageFiles {
     /// `not_found` when the source row is gone; `storage`.
     pub fn duplicate_for(&self, record: &FileRecord, owner: &UserId) -> Result<FileRecord, DbError> {
         self.0.duplicate_for(record, owner)
+    }
+
+    /// A new temp file in the temp area of the files root (`<root>/tmp`, `Files::temp_area`): a random name, mode 0600,
+    /// open for writes (plan mail-3, owner answer Q1: the spool of an SMTP transaction). The drop of the [`TempBlob`]
+    /// removes the file, and the start of the files service removes the files that a crash left. The temp area is on the
+    /// local disk also when the blobs are in S3.
+    ///
+    /// # Errors
+    /// The random name or the file cannot be made.
+    pub async fn temp(&self) -> std::io::Result<(TempBlob, tokio::fs::File)> {
+        self.0.temp_area().temp().await
     }
 }
 
@@ -844,7 +1035,7 @@ mod tests {
     use super::*;
 
     fn user(name: &str, kind: SessionKindValue) -> User {
-        User { id: test_id(name).into(), role: "member".to_owned(), session: SessionValues { kind, mfa: false } }
+        User { id: test_id(name).into(), role: "member".to_owned(), session: SessionValues::of(kind, false) }
     }
 
     fn mark(user: &str) -> CommitMark {
@@ -875,10 +1066,28 @@ mod tests {
         let database = Arc::new(Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open"));
         let signed_in = || handle(&database, user("ann", SessionKindValue::User));
         let acting = || handle(&database, user("ann", SessionKindValue::Impersonation));
-        assert!(signed_in().for_caller(Some(mark("ann")), true).is_none(), "a mark of a sign-in");
-        assert!(acting().for_caller(Some(mark("bob")), true).is_none(), "a mark of another user");
-        assert!(acting().for_caller(None, true).is_none(), "an impersonation with no mark");
-        assert!(acting().for_caller(Some(mark("ann")), true).is_some(), "the twin: the mark of the user");
-        assert!(signed_in().for_caller(None, true).is_some(), "the twin: a sign-in with no mark");
+        assert!(signed_in().for_caller(Some(mark("ann")), true, false).is_none(), "a mark of a sign-in");
+        assert!(acting().for_caller(Some(mark("bob")), true, false).is_none(), "a mark of another user");
+        assert!(acting().for_caller(None, true, false).is_none(), "an impersonation with no mark");
+        assert!(acting().for_caller(Some(mark("ann")), true, false).is_some(), "the twin: the mark of the user");
+        assert!(signed_in().for_caller(None, true, false).is_some(), "the twin: a sign-in with no mark");
+    }
+
+    /// A user handle of the kind `api_token` (the handle of a route caller with an API token) is `forbidden` before any
+    /// read of the audit log, also when the check of the reader gives all. The database has no `audit` table, so a read
+    /// that starts fails as storage: the twin, a user of a sign-in, gets that error, not `forbidden`.
+    #[test]
+    fn an_api_token_handle_does_not_read_the_audit_log() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let database = Arc::new(Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open"));
+        database.attach_audit_reader(Arc::new(|_, _| Ok(Some(AuditReader::All))));
+        let query = AuditQuery::default();
+        let token = handle(&database, user("ann", SessionKindValue::ApiToken));
+        assert_eq!(token.audit_log(&query).expect_err("a token kind").code(), "forbidden");
+        // A caller with scopes is a token caller, also when its user has the kind `user`.
+        let scoped = handle(&database, user("ann", SessionKindValue::User)).for_caller(None, true, true).expect("a handle");
+        assert_eq!(scoped.audit_log(&query).expect_err("a token caller").code(), "forbidden");
+        let twin = handle(&database, user("ann", SessionKindValue::User)).audit_log(&query).expect_err("no audit table");
+        assert_ne!(twin.code(), "forbidden", "{twin:?}");
     }
 }

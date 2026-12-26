@@ -1,4 +1,4 @@
-//! The lockfile of the npm packages (plan 4g, ruling 15): the table `_package_lock`. **[hard]**
+//! The lockfile of the npm packages (plan 4g, ruling 15): the table `_package_lock`. **\[hard\]**
 //!
 //! The columns `dependencies` and `peers` hold edge JSON that this module stores and compares as text, byte for byte,
 //! and never parses. The columns `os`, `cpu` and `libc` hold the platform lists of the version as JSON arrays of
@@ -21,7 +21,7 @@ fn list_text(list: &[String]) -> rusqlite::Result<String> {
 /// The platform list of a column.
 fn list_of(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<String>> {
     let text: String = row.get(index)?;
-    serde_json::from_str(&text)
+    ferrobase_json::from_str(&text)
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(error)))
 }
 

@@ -9,7 +9,8 @@ autotests = false
 
 [features]
 # `names::test_id`, a fixed ULID for a short name, for the tests of this crate and of the crates that use it.
-test-support = []
+# `rusqlite/trace`: `Database::trace_reads_for_tests` (ruling 27 of plan user-sql-read).
+test-support = ["rusqlite/trace"]
 
 [dependencies]
 tracing.workspace = true
@@ -17,6 +18,8 @@ thiserror.workspace = true
 serde.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+# The one JSON parse boundary: each JSON text that is not a stored value of a row parses through it.
+ferrobase-json = { path = "../ferrobase-json" }
 sha2.workspace = true
 # 8 random bytes for the database id (version of Cargo.lock).
 getrandom = { version = "=0.3.4", features = ["std"] }
@@ -37,6 +40,8 @@ url.workspace = true
 
 # The seeded streams of a seed run (plan 4d, ruling 3).
 rand_chacha.workspace = true
+# The default case fold of the SQL functions `fold` and `natural` (`text_keys`).
+caseless.workspace = true
 
 # `SystemTimer::thread_cpu`: the CPU clock of the calling thread (`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`), a safe
 # wrapper, so that the workspace's `unsafe_code = "forbid"` holds; the same pin as the other crates.
@@ -58,10 +63,18 @@ percent-encoding.workspace = true
 # `trace`: a capture that records the spans that it closes (fix I), and of the log events of the writer thread
 # (`tests/dry_run.rs`, test D4).
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The counting global allocator of `tests/reassign_memory.rs` (bar B2 of G118). The workspace forbids unsafe code, and an
+# allocator needs it; the crate keeps it there.
+peak_alloc = "=0.3.0"
 
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# Its own binary: it holds a global allocator, which must not count the other tests.
+[[test]]
+name = "reassign_memory"
+path = "tests/reassign_memory.rs"
 
 [lints]
 workspace = true

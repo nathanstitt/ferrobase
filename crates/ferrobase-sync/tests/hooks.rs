@@ -280,8 +280,10 @@ hooks.guard('notes/notes', 'update', ({ user, old }) => {
     assert_eq!(bob.write("w1", update).await["error"]["code"], "rule_denied");
 }
 
+/// The `old` of a guard is the row after the earlier ops of the batch (plan dav-4, Task 3c, fix round 1, item 8): an
+/// update of a row that the batch makes gets the row of the insert, and an update of a stored row gets the stored row.
 #[tokio::test]
-async fn a_guard_gets_old_and_null_for_a_row_that_the_batch_makes() {
+async fn a_guard_gets_old_after_the_earlier_ops_of_the_batch() {
     let bundle = r"
 import { hooks, reject } from 'ferrobase:server'
 const seen = []
@@ -299,7 +301,33 @@ hooks.guard('notes/notes', 'update', ({ values, old }) => {
         {"op": "update", "collection": "notes/notes", "id": test_id("n1"), "set": {"title": "end"}},
     ]);
     let result = alice.write("w1", batch).await;
-    assert_eq!(result["error"]["message"], "null,stored", "{result}");
+    assert_eq!(result["error"]["message"], "x,stored", "{result}");
+}
+
+/// Plan dav-4, Task 3c, fix round 1, item 8: a JS guard that keeps the title `pinned` of a note sees the title that an
+/// earlier op of the same batch set. A batch that sets `pinned` and then another title is refused; before the fix each
+/// op got the stored row and both passed. The twins: the same batch on a note whose title another
+/// batch pinned is refused too, and a batch that sets two titles with no `pinned` passes.
+#[tokio::test]
+async fn a_guard_sees_the_state_that_two_ops_of_one_batch_reach() {
+    let bundle = r"
+import { hooks, reject } from 'ferrobase:server'
+hooks.guard('notes/notes', 'update', ({ values, old }) => {
+    if (old && old.title === 'pinned' && values.title !== undefined) throw reject('pinned', 'The title is pinned')
+})
+";
+    let (server, _pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    server.write_full(insert("n1", "stored", "alice")).unwrap();
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let set = |title: &str| json!({"op": "update", "collection": "notes/notes", "id": test_id("n1"), "set": {"title": title}});
+    let refused = alice.write("w1", json!([set("pinned"), set("free")])).await;
+    assert_eq!(refused["error"]["reason"], "pinned", "{refused}");
+    let twin = alice.write("w2", json!([set("a"), set("b")])).await;
+    assert_eq!(twin["ok"], true, "the twin: {twin}");
+    let pinned = alice.write("w3", json!([set("pinned")])).await;
+    assert_eq!(pinned["ok"], true, "{pinned}");
+    let refused = alice.write("w4", json!([set("free")])).await;
+    assert_eq!(refused["error"]["reason"], "pinned", "a pinned title in another batch: {refused}");
 }
 
 #[tokio::test]
@@ -316,17 +344,21 @@ async fn a_batch_with_no_hooked_collection_takes_no_runtime() {
     drop(held);
 }
 
-/// `start_with_pool` gives the commits to the hub and to the `after` listener of the pool (plan 2, Task 1): a client
-/// write runs its `after` hook, and the subscription of the client gets the row that the hook wrote.
-#[tokio::test]
+/// `start_with_pool` attaches the pool, so the commits store the `after` runs of the pool (plan g88, ruling 4), and the
+/// after runner of the test runs them: a client write runs its `after` hook, and the subscription of the client gets the
+/// row that the hook wrote. The module has no build, so the fourth argument of `hooks.after` is the hash that the
+/// fingerprint step of the build would give (ruling B of g88): any 64 lowercase hex digits do here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_write_runs_its_after_hook_and_the_hub_gets_the_commit_of_the_hook() {
     let bundle = "import { hooks, db } from 'ferrobase:server'
 hooks.after('notes/notes', 'create', async ({ record }) => {
     await db.create('notes/authors', { name: `after:${record.title}` })
-})
+}, '0000000000000000000000000000000000000000000000000000000000000001')
 ";
     // Two write runtimes: a bundle with an `after` hook needs a server session (review 8 of 3a, item 3).
     let (server, pool) = start_with_pool(SCHEMA, bundle, settings(2)).await;
+    let after = ferrobase_js::Jobs::start(pool.clone(), server.database.clone(), ferrobase_js::JobSettings::for_after(pool.settings()))
+        .expect("the after runner starts");
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/authors", "where": null})).await;
     let snapshot = loop {
@@ -338,7 +370,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     assert_eq!(snapshot["rows"], json!([]), "{snapshot}");
     let written = alice.write("w1", insert("n1", "hi", "alice")).await;
     assert_eq!(written["ok"], true, "{written}");
-    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, pool.settled()).await.expect("the after runs settle");
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, after.idle()).await.expect("the after runs settle");
     loop {
         let message = alice.next().await;
         if message.to_string().contains("after:hi") {
@@ -462,7 +494,7 @@ async fn an_older_client_gets_unsupported_protocol() {
     client.send(json!({"t": "hello", "protocol": 5, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
-    assert_eq!(error["supported"], json!({"min": 8, "max": 8}), "{error}");
+    assert_eq!(error["supported"], json!({"min": 9, "max": 9}), "{error}");
 }
 
 #[tokio::test]
@@ -472,6 +504,45 @@ async fn invalid_row_names_its_field() {
     let row = json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "title": 5, "owner": test_id("alice")}}]);
     let result = alice.write("w1", row).await;
     assert_eq!((result["error"]["code"].clone(), result["error"]["field"].clone()), (json!("invalid_row"), json!("title")), "{result}");
+}
+
+/// `maxBytes` of a `json` field through a client frame: `invalid_row` with the field, and no guard or `before` hook
+/// runs for the refused write. The write at the limit (10 bytes of JSON text) proves that they run.
+#[tokio::test]
+async fn a_json_value_above_max_bytes_is_invalid_row_and_runs_no_hook() {
+    let schema = r#"{
+        "formatVersion": 7,
+        "collections": {
+            "docs": {
+                "fields": {
+                    "title": { "type": "text", "required": true },
+                    "body": { "type": "text", "required": false, "maxBytes": 10 },
+                    "data": { "type": "json", "required": false, "maxBytes": 10 }
+                },
+                "indexes": [],
+                "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+            }
+        }
+    }"#;
+    let bundle = "
+import { hooks, log } from 'ferrobase:server'
+hooks.guard('notes/docs', 'create', ({ values }) => { log.info('ran', `guard ${values.title}`) })
+hooks.before('notes/docs', 'create', ({ record }) => { log.info('ran', `before ${record.title}`) })
+";
+    let (server, _pool) = start_with_pool(schema, bundle, PoolSettings::default()).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let doc = |id: &str, title: &str, data: &str| json!([{"op": "insert", "collection": "notes/docs", "row": {"id": test_id(id), "title": title, "data": [data]}}]);
+
+    let refused = alice.write("w1", doc("d1", "max-bytes-long", "1234567")).await;
+    assert_eq!((refused["error"]["code"].clone(), refused["error"]["field"].clone()), (json!("invalid_row"), json!("data")), "{refused}");
+    assert_eq!((ran("guard max-bytes-long"), ran("before max-bytes-long")), (0, 0));
+    let text = json!([{"op": "insert", "collection": "notes/docs", "row": {"id": test_id("d3"), "title": "max-bytes-text", "body": "12345678901"}}]);
+    let refused = alice.write("w3", text).await;
+    assert_eq!((refused["error"]["code"].clone(), refused["error"]["field"].clone()), (json!("invalid_row"), json!("body")), "{refused}");
+    assert_eq!((ran("guard max-bytes-text"), ran("before max-bytes-text")), (0, 0));
+
+    assert_eq!(alice.write("w2", doc("d2", "max-bytes-fits", "123456")).await["ok"], true);
+    assert_eq!((ran("guard max-bytes-fits"), ran("before max-bytes-fits")), (1, 1));
 }
 
 /// The names of the thin slice's hook path, made at run time so that this file does not hold them.
@@ -540,7 +611,7 @@ impl ferrobase_data::ServerCode for Panicking {
         &self,
         _session: &mut dyn ferrobase_data::HookSession,
         _user: &User,
-        _request_id: &str,
+        _origin: &ferrobase_data::Origin,
         _ops: &[ferrobase_data::Op],
         _old: &[Option<ferrobase_data::Row>],
     ) -> Result<(), ferrobase_data::WriteError> {

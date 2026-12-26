@@ -4,12 +4,15 @@
 
 use ferrobase_auth::basic::VerifiedUser;
 use ferrobase_data::files::FileRecord;
-use ferrobase_data::{Direction, Expr, MAX_LIMIT, Nulls, OrderTerm, Row, Scalar, Value};
+use ferrobase_data::{Expr, MAX_LIMIT, Row, Scalar, Value};
 use ferrobase_packages::package_data::{DataError, PackageData, PackageFiles};
 
 use crate::auth::server_error;
+use crate::caldav::home::CalendarRef;
+use crate::carddav::home::BookRef;
 use crate::error::DavError;
 use crate::mapping::{FileEntry, Mapping};
+use crate::parent::{by_id, eq, field};
 use crate::path::DavPath;
 use crate::state::DavState;
 
@@ -29,12 +32,26 @@ pub struct UserView {
 pub enum Resource {
     /// `/dav/`.
     Context,
+    /// The principal collection: its one member is the principal of the signed-in user.
+    Principals,
     /// The principal of the signed-in user.
     Principal(UserView),
-    /// The calendar home: empty until dav-3 serves the calendars.
+    /// The calendar home: the calendars of the user, the inbox and the outbox.
     CalHome,
-    /// The address-book home: empty until dav-4 serves the address books.
+    /// A calendar of the home of the user (boxed: it is the largest kind).
+    Calendar(Box<CalendarRef>),
+    /// A live calendar object that the user reads: its calendar and its row (spec 10.1, 12; ruling P4).
+    CalObject(Box<CalendarRef>, Row),
+    /// The scheduling inbox of the user (its members come with dav-5).
+    Inbox,
+    /// The scheduling outbox of the user.
+    Outbox,
+    /// The address-book home: the address books of the user.
     CardHome,
+    /// An address book of the home of the user (boxed, as a calendar).
+    Book(Box<BookRef>),
+    /// A live card that the user reads: its address book and its row (spec 10.1, 12; ruling P4).
+    Card(Box<BookRef>, Row),
     /// The file home: one folder for each file entry.
     FileHome,
     /// The root folder of a file entry: the user's roots and shared roots.
@@ -52,10 +69,10 @@ pub enum Resource {
 }
 
 impl Resource {
-    /// True for a resource that is a collection: each kind but a file and a missing resource.
+    /// True for a resource that is a collection: each kind but a file, a calendar object, a card and a missing resource.
     #[must_use]
     pub fn is_collection(&self) -> bool {
-        !matches!(self, Resource::File(..) | Resource::Missing { .. })
+        !matches!(self, Resource::File(..) | Resource::CalObject(..) | Resource::Card(..) | Resource::Missing { .. })
     }
 }
 
@@ -86,7 +103,7 @@ pub(crate) fn not_found() -> DavError {
 }
 
 /// The refusal of a read of a data handle: 503 for a stopped read or a write in read-only mode (the fallback of
-/// `write_refusal`), else 500.
+/// `write_refusal`, which maps `write_conflict` itself), else 500.
 pub(crate) fn read_error(error: &DataError) -> DavError {
     match error {
         DataError::Busy => return DavError::Busy { retry_after: 1 },
@@ -107,6 +124,7 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
     let own = user.id.as_str();
     let of_user = match path {
         DavPath::Context => return Ok(Resource::Context),
+        DavPath::Principals => return Ok(Resource::Principals),
         DavPath::Principal { user }
         | DavPath::CalHome { user }
         | DavPath::CardHome { user }
@@ -144,15 +162,25 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
             let names = names.clone();
             blocking(move || walk.resource(&names)).await
         }
-        // The calendars, the address books and scheduling come in dav-3 to dav-5.
+        DavPath::Calendar { entry, parent, .. } => crate::caldav::home::resolve_calendar(state, user, mapping, entry, parent).await,
+        DavPath::CalObject { entry, parent, href, .. } => {
+            crate::caldav::home::resolve_object(state, user, mapping, entry, parent, href).await
+        }
+        DavPath::Book { entry, parent, .. } => crate::carddav::home::resolve_book(state, user, mapping, entry, parent).await,
+        DavPath::Card { entry, parent, href, .. } => crate::carddav::home::resolve_card(state, user, mapping, entry, parent, href).await,
+        DavPath::Inbox { .. } => Ok(Resource::Inbox),
+        DavPath::Outbox { .. } => Ok(Resource::Outbox),
+        // The items of the inbox come in dav-5.
         _ => Ok(Resource::Missing { parent: None }),
     }
 }
 
 /// The members of the collection `resource` at `path` for `user`, each with its path, in the order of a `Depth: 1`
-/// answer: the folder of each file entry (the file home), the roots and the shared roots of the user (the root folder of
-/// an entry), or the rows of a folder. A name that two rows have is shown with its id for the second and later rows (plan
-/// ruling 15). Each other resource has no members in dav-2.
+/// answer: the calendars of the user, then the inbox and the outbox (the calendar home), the address books of the user
+/// (the address-book home), the folder of each file entry (the file home), the roots and the shared roots of the user
+/// (the root folder of an entry), the rows of a folder, the objects of a calendar, each at its `href` or
+/// `<row id>.ics`, or the cards of an address book, each at its `href` or `<row id>.vcf`. A name that two rows of a folder have is shown with
+/// its id for the second and later rows (plan ruling 15). Each other resource has no members.
 ///
 /// A list has at most `maxTreeItems` rows: a longer list is cut, with a `warn` line `dav_list_cut`.
 ///
@@ -167,6 +195,39 @@ pub async fn members(
 ) -> Result<Vec<(DavPath, Resource)>, DavError> {
     let own = user.id.as_str().to_string();
     let (entry, names, folder) = match (path, resource) {
+        // No other user's principal is listed (spec ruling 12).
+        (DavPath::Principals, Resource::Principals) => {
+            let view = user_view(state, user).await?;
+            return Ok(vec![(DavPath::Principal { user: own }, Resource::Principal(view))]);
+        }
+        (DavPath::CalHome { .. }, Resource::CalHome) => {
+            let calendars = crate::caldav::home::calendars_in(state, user, mapping).await?;
+            let mut members: Vec<(DavPath, Resource)> = calendars
+                .into_iter()
+                .map(|calendar| {
+                    let path =
+                        DavPath::Calendar { user: own.clone(), entry: calendar.entry.name.clone(), parent: calendar.parent_id.clone() };
+                    (path, Resource::Calendar(Box::new(calendar)))
+                })
+                .collect();
+            members.push((DavPath::Inbox { user: own.clone() }, Resource::Inbox));
+            members.push((DavPath::Outbox { user: own.clone() }, Resource::Outbox));
+            return Ok(members);
+        }
+        (DavPath::Calendar { .. }, Resource::Calendar(calendar)) => {
+            return crate::caldav::home::objects_in(state, user, calendar).await;
+        }
+        (DavPath::CardHome { .. }, Resource::CardHome) => {
+            let books = crate::carddav::home::books_in(state, user, mapping).await?;
+            let members = books.into_iter().map(|book| {
+                let path = DavPath::Book { user: own.clone(), entry: book.entry.name.clone(), parent: book.parent_id.clone() };
+                (path, Resource::Book(Box::new(book)))
+            });
+            return Ok(members.collect());
+        }
+        (DavPath::Book { .. }, Resource::Book(book)) => {
+            return crate::carddav::home::cards_in(state, user, book).await;
+        }
         (DavPath::FileHome { .. }, Resource::FileHome) => {
             let members = mapping.files.iter().map(|entry| {
                 let path = DavPath::Files { user: own.clone(), entry: entry.name.clone(), names: Vec::new() };
@@ -367,18 +428,6 @@ fn real_of_shown(shown: &str) -> Option<(String, String)> {
     let open = stem.strip_suffix(')')?.rfind(" (")?;
     let tail = &stem[open + 2..stem.len() - 1];
     (tail.chars().count() == 6 && open > 0).then(|| (format!("{}{ext}", &stem[..open]), tail.to_string()))
-}
-
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
-fn eq(name: &str, text: &str) -> Expr {
-    Expr::Eq(field(name), Box::new(Expr::Value(Scalar::Text(text.to_string()))))
-}
-
-fn by_id() -> [OrderTerm; 1] {
-    [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
 }
 
 /// The text of the column `key` of `row`; `None` for no value and for an empty text.

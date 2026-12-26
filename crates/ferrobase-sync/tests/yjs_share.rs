@@ -300,7 +300,7 @@ async fn a_share_hello_gets_ready_with_no_user() {
     let (_share, ready) = Client::hello_with_share(server.port, &token).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(ready["user"], Value::Null, "{ready}");
-    assert_eq!(ready["auth"], json!({"kind": "share", "mfa": false, "scopes": null}), "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "share", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
     assert_eq!(ready["resumed"], false, "{ready}");
     assert!(ready["limits"]["maxDocuments"].is_u64(), "{ready}");
     let (_alice, ready) = Client::connect_with_token(server.port, &format!("test:{}", test_id("alice"))).await;
@@ -338,7 +338,7 @@ async fn each_json_frame_of_a_share_connection_is_not_allowed() {
         ("chsub", json!({"t": "chsub", "id": "h1", "channel": "notes.room"})),
         ("chunsub", json!({"t": "chunsub", "id": "h1"})),
         ("chpub", json!({"t": "chpub", "id": "h1", "data": 1})),
-        ("hello", json!({"t": "hello", "protocol": 8, "token": "test:x"})),
+        ("hello", json!({"t": "hello", "protocol": 9, "token": "test:x"})),
     ];
     for (kind, message) in frames {
         share.send(message.clone()).await;
@@ -539,7 +539,7 @@ async fn hello_with_token_and_share_is_invalid_message() {
     let (server, _clock, verifier) = server().await;
     let token = token(&verifier, true);
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 8, "token": format!("test:{}", test_id("alice")), "share": token})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": format!("test:{}", test_id("alice")), "share": token})).await;
     let answer = client.next().await;
     assert_eq!(answer["code"], "invalid_message", "{answer}");
 }

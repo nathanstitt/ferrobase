@@ -13,7 +13,7 @@ use ferrobase::{
     audit_trim::{self, AuditTrim, AuditTrimReport, STEP_ROWS, TRIM_PERIOD, TrimReport, TrimState},
     serve_settings::{self, ServeGiven},
 };
-use ferrobase_data::{AuditRegistration, PackageName};
+use ferrobase_data::{AuditInstall, AuditRegistration, PackageName};
 use ferrobase_sync::test_support::{Client, HANG_GUARD, Held, TestClock, TestServer, start_with_clock, test_id};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -44,9 +44,11 @@ async fn serve() -> (TestServer, TestClock) {
         package: PackageName::parse("notes").unwrap(),
         collection: "memo".to_string(),
         fields: vec!["title".to_string()],
+        redact: Vec::new(),
         parent: None,
+        readers: ferrobase_data::AuditReaders::Rule,
     };
-    assert!(server.database.install_audit(vec![memo], 1).unwrap());
+    assert_eq!(server.database.install_audit(vec![memo], 1).unwrap(), AuditInstall::Installed);
     (server, clock)
 }
 
@@ -82,12 +84,13 @@ fn full(server: &TestServer, ops: Value) -> u64 {
     server.write_full(ops).unwrap_or_else(|failure| panic!("the write failed: {failure}"))
 }
 
-/// The (record, at) of each row of `audit`, by `at` and then `id`.
+/// The (record, at) of each row of `audit`, by `at` and then commit order (`_seq`, rowid): the random part of an id
+/// puts two rows of one millisecond in either order.
 fn audit_rows(server: &TestServer) -> Vec<(String, i64)> {
     server
         .database
         .with_writer(|conn| {
-            let mut statement = conn.prepare("SELECT record, at FROM audit ORDER BY at, id").unwrap();
+            let mut statement = conn.prepare("SELECT record, at FROM audit ORDER BY at, _seq, rowid").unwrap();
             statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
         })
         .unwrap()

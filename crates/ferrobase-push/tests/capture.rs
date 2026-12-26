@@ -40,6 +40,7 @@ fn message() -> PushMessage {
         badge: Some(3),
         sound: Some("ping.caf".into()),
         collapse_key: Some("c1".into()),
+        tag: None,
         ttl_seconds: Some(60),
     })
     .expect("the message of M1 and M3")

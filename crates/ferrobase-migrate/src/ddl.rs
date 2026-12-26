@@ -178,7 +178,10 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
                 .map_err(|source| DdlError::Literal { table: table.to_string(), field: name.to_string(), source })?;
             Some(format!("{column} IN ({})", values.join(", ")))
         }
-        FieldType::Json => Some(format!("json_valid({column})")),
+        FieldType::Json => Some(match field.max_bytes {
+            Some(max) => format!("json_valid({column}) AND octet_length({column}) <= {max}"),
+            None => format!("json_valid({column})"),
+        }),
         FieldType::Int => Some(range_check(&column, MAX_INT)),
         FieldType::Date => Some(range_check(&column, MAX_DATE)),
         // A file id and a document id are ULIDs of 26 characters; there is no foreign key, as a file or a document is
@@ -187,7 +190,9 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
         // A document id also starts with 0-7, as a ULID does. The check differs from the check of a file column, so the
         // shape of a table tells a `yjs` column apart: the migration runner checks a step of documents on it (Task 6, I3c).
         FieldType::Yjs(_) => Some(yjs_check(&column)),
-        FieldType::Text | FieldType::Real | FieldType::Relation { .. } => None,
+        // `maxBytes` counts bytes; `length` of a text counts characters. The limit is a validated integer of the schema.
+        FieldType::Text => field.max_bytes.map(|max| format!("octet_length({column}) <= {max}")),
+        FieldType::Real | FieldType::Relation { .. } => None,
     };
     if let Some(check) = check {
         sql.push_str(&format!(" CONSTRAINT {} CHECK ({check})", ident(&check_name(table, name))));

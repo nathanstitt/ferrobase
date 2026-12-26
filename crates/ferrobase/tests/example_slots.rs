@@ -16,10 +16,12 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn tsc(app: &Path) -> Output {
+/// `tsc` of the project `project` (`tsc -p`, relative to `app`). `drive` is a project of its own (spec 14.4.6): the
+/// app's project leaves it out.
+fn tsc(app: &Path, project: &str) -> Output {
     let binary = Path::new(EXAMPLE).join("node_modules/.bin/tsc");
     assert!(binary.is_file(), "example/node_modules has no tsc: run `pnpm install` in example/ (this test does not skip)");
-    std::process::Command::new(binary).args(["--noEmit", "--pretty", "false"]).current_dir(app).output().unwrap()
+    std::process::Command::new(binary).args(["--noEmit", "--pretty", "false", "-p", project]).current_dir(app).output().unwrap()
 }
 
 /// The web build of the example puts drive's entry in a chunk of its own: not the entry chunk, and not the chunk of the
@@ -58,13 +60,15 @@ fn tsc_accepts_the_example_with_its_slot_files() {
         let committed = std::fs::read_to_string(Path::new(EXAMPLE).join(file)).unwrap();
         assert_eq!(std::fs::read_to_string(app.path().join(file)).unwrap(), committed, "{file} is not current: run `ferrobase types`");
     }
-    let output = tsc(app.path());
-    assert_eq!(output.status.code(), Some(0), "stdout:\n{}\nstderr:\n{}", text(&output.stdout), text(&output.stderr));
+    for project in [".", "packages/drive"] {
+        let output = tsc(app.path(), project);
+        assert_eq!(output.status.code(), Some(0), "{project}\nstdout:\n{}\nstderr:\n{}", text(&output.stdout), text(&output.stderr));
+    }
 
     let card = app.path().join("packages/drive/slots/card.ts");
     let source = std::fs::read_to_string(&card).unwrap();
     std::fs::write(&card, source.replace("title: 'Drive'", "title: 7")).unwrap();
-    let output = tsc(app.path());
+    let output = tsc(app.path(), "packages/drive");
     let stdout = text(&output.stdout);
     assert_ne!(output.status.code(), Some(0), "{stdout}");
     let errors: Vec<&str> = stdout.lines().filter(|line| line.contains("error TS")).collect();
@@ -75,8 +79,16 @@ fn tsc_accepts_the_example_with_its_slot_files() {
 /// `Object.prototype` gives an empty list, and `notes.cards` gives the one entry of drive.
 #[tokio::test]
 async fn slot_of_the_example_runs() {
-    let app = App::load(Path::new(EXAMPLE), &[], ferrobase::rust_packages::compiled_in().unwrap()).await.unwrap();
-    let code = ferrobase_build::packages_module_for_tests(&app.client_packages(), &BTreeMap::new());
+    let app = App::load(Path::new(EXAMPLE), &ferrobase::core_package::ManagerRoles::NONE, ferrobase::rust_packages::compiled_in().unwrap())
+        .await
+        .unwrap();
+    let mounts = ferrobase_build::package_mounts(Path::new(EXAMPLE)).unwrap();
+    let code = ferrobase_build::packages_module_for_tests(
+        &app.client_packages(),
+        &BTreeMap::new(),
+        &mounts,
+        &ferrobase_data::BuildIdentity::unknown(),
+    );
     let runtime = Runtime::new().unwrap();
     let context = Context::full(&runtime).unwrap();
     let results = context.with(|ctx| -> Value {

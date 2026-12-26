@@ -13,8 +13,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, HookLimits, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, User,
-    Value, WriteError, Written, is_ulid, test_id,
+    Authority, CollectionName, Database, Durability, HookLimits, Op, Options, PackageName, Row, RowId, Schema, ServerCode, User, Value,
+    WriteError, Written, is_ulid, test_id,
 };
 use ferrobase_js::{CallError, Pool, PoolSettings, TimeoutOf};
 use support::{TestTimer, bundle, on_thread, seen, tokio_runtime, wait_for, within_guard};
@@ -130,7 +130,7 @@ fn settings() -> PoolSettings {
         server_sessions: 1,
         shared_threads: 1,
         shared_call_memory_bytes: support::CALL_MEMORY,
-        shared_thread_memory_bytes: 4 * support::CALL_MEMORY,
+        shared_thread_memory_bytes: support::thread_memory(4),
         after_calls: 4,
         ..PoolSettings::default()
     }
@@ -145,17 +145,22 @@ fn server(body: &str) -> Server {
     server_with(body, settings(), options())
 }
 
-/// The server with the pool `settings` and the database `options`; the commits of the database go to the `after`
-/// listener of the pool. The pool and the writer get one held timer.
+/// The server with the pool `settings` and the database `options`; the commits of the database store the `after` runs
+/// of the pool, which `settle` runs. The pool and the writer get one held timer.
 fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
+    server_of(bundle(&format!("{PRELUDE}{body}")), settings, options)
+}
+
+/// The server of the bundle `bundle`, as `server_with`.
+fn server_of(bundle: ferrobase_js::Bundle, settings: PoolSettings, options: Options) -> Server {
     events::start();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options { on_commit: Box::new(pool.after_listener()), hook_timer: timer.clone(), ..options };
+    let options = Options { hook_timer: timer.clone(), ..options };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -212,11 +217,13 @@ impl Server {
         self.get(&notes(), id).and_then(|row| row.get("title").cloned())
     }
 
-    /// The rows of `_jobs`: id, name, payload, key and `run_at`, in the order of their creation.
+    /// The rows of `_jobs` of the kind `job` (not the `after` runs of the commits): id, name, payload, key and `run_at`,
+    /// in the order of their creation.
     fn job_rows(&self) -> Vec<(String, String, String, Option<String>, i64)> {
         self.db
             .read_for_tests(|conn| {
-                let mut statement = conn.prepare("SELECT id, name, payload, key, run_at FROM _jobs ORDER BY created_at, id")?;
+                let mut statement =
+                    conn.prepare("SELECT id, name, payload, key, run_at FROM _jobs WHERE kind = 'job' ORDER BY created_at, id")?;
                 statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect()
             })
             .unwrap()
@@ -264,9 +271,9 @@ fn write_of(pool: &Arc<Pool>, db: &Database, user: &User, ops: Vec<Op>) -> Resul
         let stored = db.stored_rows(user, &ids).unwrap();
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        pool.guard(session.as_mut(), user, "primitives-test", &ops, &old)?;
+        pool.guard(session.as_mut(), user, &support::client_origin("primitives-test", user), &ops, &old)?;
     }
-    let origin = Origin::new("primitives-test".to_string(), Some(user.clone()));
+    let origin = support::client_origin("primitives-test", user);
     db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
 }
 
@@ -277,6 +284,53 @@ fn json(text: &str) -> serde_json::Value {
 
 fn text(value: &str) -> Value {
     Value::Text(value.to_string())
+}
+
+/// The body of the answer of the public route `GET path` of `notes` on `server`; an error answer fails the test.
+fn route_body(server: &Server, path: &str) -> String {
+    let matched = match server.pool.find_route("notes", "GET", path) {
+        ferrobase_js::RouteLookup::Found(found) => found,
+        other => panic!("GET {path} finds no route: {other:?}"),
+    };
+    let request = ferrobase_js::RouteRequest {
+        matched,
+        method: "GET".to_string(),
+        url: format!("https://app.test{path}"),
+        headers: Vec::new(),
+        caller: None,
+        client: None,
+        body: None,
+        request_id: "request-1".to_string(),
+        session_slot: None,
+    };
+    let limits =
+        ferrobase_js::RouteLimits { call: support::HOUR, call_wall: support::HOUR, stream_call: support::HOUR, wait: support::HOUR };
+    let pool = server.pool.clone();
+    let answer = tokio_runtime().block_on(async move {
+        tokio::time::timeout(support::HANG_GUARD, pool.route(request, limits)).await.expect("an answer in HANG_GUARD")
+    });
+    match answer {
+        ferrobase_js::RouteResponse::Head { status: 200, body: ferrobase_js::RouteResponseBody::Bytes(bytes), .. } => {
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        ferrobase_js::RouteResponse::Head { status, .. } => panic!("GET {path}: status {status} or a body that is not bytes"),
+        ferrobase_js::RouteResponse::Error { status, code, message, .. } => panic!("GET {path}: {status} {code}: {message}"),
+    }
+}
+
+/// Ruling 17 of user-sql-read: the primitives know the memory limit of their call. A route of a package with
+/// `routeMemoryMb: 32` has 32 MiB; a job of the same package has the memory of a call on a shared thread (16 MiB).
+#[test]
+fn outside_has_the_memory_of_the_call() {
+    let memory = "const memory = async () => JSON.parse(await __test.request(JSON.stringify({ op: 'test.memory' }))).memoryBytes
+import { routes } from 'ferrobase:server'
+routes.get('/memory', async () => new Response(String(await memory())), { public: true })
+jobs.define('memory', memory)";
+    let mut bundle = bundle(&format!("{PRELUDE}{memory}"));
+    bundle.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let server = server_of(bundle, settings(), options());
+    assert_eq!(route_body(&server, "/memory"), (32 * 1024 * 1024).to_string(), "a route of a package with routeMemoryMb: 32");
+    assert_eq!(server.run("memory", "null"), Ok(support::CALL_MEMORY.to_string()), "a job");
 }
 
 #[test]
@@ -477,9 +531,10 @@ jobs.define('ok', () => 'ok')
 
 /// Review M6: the guards of a `db.as(user)` write of a call on a shared thread end at the end of the call, not at their
 /// own limits: the write runtime that they hold is free again soon after the call ended. The guard never ends; its own
-/// limits are longer than the call limit, and the test moves the held timer past the call limit only, when the guard
-/// holds its server session. Mutation: `guard` with no end of the call → the guard runs to its own limit, which the
-/// timer never reaches, the server session stays, and the test fails at the hang guard of `wait_for`.
+/// limits are longer than the call limit, and the test moves the held timer past the wall backstop of the call limit
+/// only (the call waits off the CPU, ruling 14 of g88), when the guard holds its server session. Mutation: `guard`
+/// with no end of the call → the guard runs to its own limit, which the timer never reaches, the server session stays,
+/// and the test fails at the hang guard of `wait_for`.
 #[test]
 fn the_guards_of_a_db_as_user_write_end_at_the_end_of_the_call() {
     let hour = Duration::from_secs(3600);
@@ -512,7 +567,7 @@ jobs.define('guarded', async ({{ payload }}) => {{
     let Some(handle) = runtime.0.as_ref() else { unreachable!("the runtime is set above") };
     let job = server.job(handle, "guarded", &payload);
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance(call_limit);
+    server.advance(ferrobase_js::call_backstop(call_limit));
     let ended = within_guard(&job, "the end of the job");
     // The guard stops at the end of the call, and the limit of the call ends it at the same moment: the job ends with
     // whichever of the two comes first. The free session below is the proof.
@@ -709,18 +764,21 @@ jobs.define('enqueue', async () => {{
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(id, Ok(serde_json::json!(rows[0].0)));
     // The write of the job fires the `after` hook: its run writes a1.
-    settle(&server.pool);
+    settle(&server);
     assert_eq!((server.title("a2"), server.title("a1")), (Some(text("job")), Some(text("after:job"))));
     // A client write fires it too: its run writes a3.
     server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
-    settle(&server.pool);
+    settle(&server);
     assert_eq!((server.title("n1"), server.title("a3")), (Some(text("x")), Some(text("after:x"))));
 }
 
-/// Waits for `Pool::settled()`; a wait past `HANG_GUARD` fails the test with the counts of the pool.
-fn settle(pool: &Arc<Pool>) {
-    let settled = tokio_runtime().block_on(async { tokio::time::timeout(support::HANG_GUARD, pool.settled()).await });
-    assert!(settled.is_ok(), "the after runs did not settle in {:?}; counts {:?}", support::HANG_GUARD, pool.counts());
+/// Runs the `after` rows of the commits of `server` until none runs or is due: an after runner on a runtime of this
+/// wait (ruling 8 of g88), which stops at the end of the wait. A wait past `HANG_GUARD` fails the test.
+fn settle(server: &Server) {
+    tokio_runtime().block_on(async {
+        let after = support::after_runner(&server.pool, &server.db);
+        support::settle(&after).await;
+    });
 }
 
 #[test]
@@ -849,6 +907,21 @@ fn a_value_that_cannot_be_stored_is_invalid_row_with_its_field() {
     }
 }
 
+/// A row above the store limit that a hook writes, and whose refusal it does not catch, is the refusal of the write.
+#[test]
+fn an_uncaught_row_too_large_of_a_hook_reaches_the_client() {
+    let au = test_id("au");
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ db }}) => {{
+    await db.create('notes/authors', {{ id: '{au}', name: 'x'.repeat(16 * 1024 * 1024) }})
+}})
+"
+    ));
+    let error = server.write(&alice(), vec![insert(note("n1", "alice", false, "t"))]).unwrap_err();
+    assert_eq!((error.code(), error.field()), ("row_too_large", Some("name")), "{error}");
+    assert!(server.get(&notes(), "n1").is_none());
+}
+
 #[test]
 fn a_hook_that_catches_a_database_error_goes_on() {
     let (aq, au) = (test_id("aq"), test_id("au"));
@@ -942,10 +1015,43 @@ hooks.guard('notes/notes', 'update', async () => {{
     assert!(server.get(&authors(), "a1").is_none());
 }
 
+/// The bound of a hold of the writer in the tests of two calls with an open transaction: the transaction limit of the
+/// pool (G107). The limits of the database are one hour, so a move of the clock past this bound ends the hold and not
+/// the transaction.
+const HOLD_BOUND: Duration = Duration::from_secs(1);
+
+/// The server of `body` for a test where a call starts while another call holds a transaction open: the pool's bound
+/// of a hold is `HOLD_BOUND`, and the limits of the database are one hour.
+fn hold_server(body: &str) -> Server {
+    let guard_limits = HookLimits { db_transaction: HOLD_BOUND, db_transaction_wall: HOLD_BOUND, ..HookLimits::default() };
+    let settings = PoolSettings { guard_limits, ..settings() };
+    let hour = support::HOUR;
+    let hook_limits = HookLimits {
+        record: hour,
+        commit: hour,
+        transaction: hour,
+        wall: hour,
+        db_transaction: hour,
+        db_transaction_wall: hour,
+        ..HookLimits::default()
+    };
+    let options = Options { hook_limits, ..options() };
+    server_with(body, settings, options)
+}
+
+impl Server {
+    /// Moves the clock past the bound of the hold of the writer and wakes the held limits: a call that holds a
+    /// transaction open no longer holds the starts of its thread back (G107), and the transaction goes on.
+    fn pass_the_hold(&self) {
+        self.timer.advance(HOLD_BOUND + Duration::from_millis(1));
+        self.pool.wake_limits_for_tests();
+    }
+}
+
 #[test]
 fn two_calls_on_one_shared_thread_have_each_their_own_writer_scope() {
     let (n1, owner) = (test_id("n1"), test_id("alice"));
-    let server = server(&format!(
+    let server = hold_server(&format!(
         "jobs.define('a', () => db.transaction(async (tx) => {{
     await tx.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'a' }})
     let code = 'ran'
@@ -962,6 +1068,8 @@ jobs.define('b', async () => {{
     let runtime = tokio_runtime();
     let a = server.job(&runtime, "a", "null");
     seen(&server.pool, "wait:a");
+    // A's open transaction holds the starts of the thread back until the bound of its hold (G107).
+    server.pass_the_hold();
     let b = server.job(&runtime, "b", "null");
     assert_eq!(within_guard(&b, "the result of B"), Ok("\"read\"".to_string()));
     server.pool.open_for_tests("a");
@@ -1120,19 +1228,22 @@ fn the_end_of_a_call_rolls_back_its_open_transaction_and_the_writer_goes_on() {
     memory.write(&alice(), vec![insert(note("n2", "alice", false, "n2"))]).unwrap();
     assert!(memory.get(&notes(), "n1").is_none());
     // (b) The end of the thread.
-    let ended = server(&ending_jobs());
+    // A's open transaction holds the starts of the thread back until the bound of its hold (G107).
+    let ended = hold_server(&ending_jobs());
     let runtime = tokio_runtime();
     let a = ended.job(&runtime, "hold", "null");
     seen(&ended.pool, "wait:hold");
+    ended.pass_the_hold();
     let b = ended.job(&runtime, "panic", "null");
     assert_eq!(within_guard(&b, "the result of B"), Err(CallError::Recreated("panic")));
     assert_eq!(within_guard(&a, "the result of A"), Err(CallError::Recreated("panic")));
     ended.write(&alice(), vec![insert(note("n2", "alice", false, "n2"))]).unwrap();
     assert!(ended.get(&notes(), "n1").is_none());
     // (c) The memory of another call ends no transaction.
-    let other = server(&ending_jobs());
+    let other = hold_server(&ending_jobs());
     let a = other.job(&runtime, "keep", "null");
     seen(&other.pool, "wait:keep");
+    other.pass_the_hold();
     let b = other.job(&runtime, "fill", "null");
     assert_eq!(within_guard(&b, "the result of B"), Err(CallError::OutOfMemory));
     other.pool.open_for_tests("keep");
@@ -1181,9 +1292,10 @@ jobs.define('t', () => db.transaction(async () => 1))
     // The tokio runtime lives past the gate: its blocking task still waits for "begun" after the job ended.
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "t", "null");
-    // The job holds its server session: its transaction goes to the writer, which the gate holds. Then its limit ends.
+    // The job holds its server session: its transaction goes to the writer, which the gate holds. Then its limit ends:
+    // the wall backstop, as the job waits off the CPU (ruling 14 of g88).
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance_wall(call_limit);
+    server.advance_wall(ferrobase_js::call_backstop(call_limit));
     assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
@@ -1255,6 +1367,199 @@ jobs.define('out', async ({ payload }) => {
     assert_eq!(server.run("tx", &payload), Ok("\"rejected 1\"".to_string()));
 }
 
+/// The write guard of a Rust package in the tests (plan dav-4, Task 3c): it refuses a create of a note with the title
+/// `rust-no`.
+struct TitleGuard;
+
+/// A test guard on `notes/notes`: it refuses a create or an update with the title `rust-no`, and a delete of a note whose
+/// title is `rust-keep`.
+impl ferrobase_data::WriteGuard for TitleGuard {
+    fn covers(&self, collection: &CollectionName, _operation: ferrobase_data::Operation) -> bool {
+        *collection == notes()
+    }
+
+    fn check(&self, op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        let title = |row: Option<&Row>| match row.and_then(|row| row.get("title")) {
+            Some(Value::Text(title)) => title.clone(),
+            _ => String::new(),
+        };
+        if op.operation == ferrobase_data::Operation::Delete && title(op.old) == "rust-keep" {
+            return Err(WriteError::Rejected { reason: "rust_keep".into(), message: "kept".into(), field: None });
+        }
+        if title(op.values) == "rust-no" {
+            return Err(WriteError::Rejected { reason: "rust_no".into(), message: "no".into(), field: Some("title".into()) });
+        }
+        Ok(())
+    }
+}
+
+/// A test guard whose `covers` panics for `notes/notes` (fix round 1, item 4).
+struct PanicGuard;
+
+impl ferrobase_data::WriteGuard for PanicGuard {
+    fn covers(&self, collection: &CollectionName, _operation: ferrobase_data::Operation) -> bool {
+        assert!(*collection != notes(), "the test guard panics in covers");
+        false
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        Ok(())
+    }
+}
+
+/// The jobs of the guard tests: a write of `db.as(user)` (`out`), of `tx.as(user)` (`tx`, `txupdate`, `txdelete`) and
+/// with full authority (`system`). Each gives `ran`, or the code and the reason of its error.
+const GUARD_JOBS: &str = "jobs.define('out', async ({ payload }) => {
+    try { await db.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('tx', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title })); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('txupdate', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).update('notes/notes', payload.id, { title: payload.title })); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('txdelete', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).delete('notes/notes', payload.id)); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('system', async ({ payload }) => {
+    try { await db.create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+";
+
+/// Plan dav-4, Task 3c: the guard of a Rust package runs for a write of `db.as(user)` (before the transaction) and of
+/// `tx.as(user)` (inside it), also in a bundle with no hook (no session). Its refusal is the refusal of the write, and
+/// no row is stored. The twins: another title passes, and a system write (`db` with full authority) runs no guard.
+#[test]
+fn a_rust_guard_runs_for_db_as_user_and_tx_as_user() {
+    let server = server(GUARD_JOBS);
+    server.db.write_guards().add(&PackageName::parse("guarded").unwrap(), Arc::new(TitleGuard));
+    let run = |job: &str, title: &str| server.run(job, &format!("{{\"user\":{},\"title\":\"{title}\"}}", user_json(&alice())));
+    let count = || server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len();
+    assert_eq!(run("out", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(run("tx", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(count(), 0, "a refused write stored a row");
+    assert_eq!(run("out", "ok"), Ok("\"ran\"".to_string()), "the twin of db.as(user)");
+    assert_eq!(run("tx", "ok"), Ok("\"ran\"".to_string()), "the twin of tx.as(user)");
+    assert_eq!(run("system", "rust-no"), Ok("\"ran\"".to_string()), "no guard runs for a system write");
+    assert_eq!(count(), 3);
+}
+
+/// A test guard that covers the updates of `notes/notes` and counts its checks.
+struct CountingUpdates(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ferrobase_data::WriteGuard for CountingUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == notes() && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Plan dav-4, Task 3d, fix round 1 (Important 1): a `db.as(user)` write of server code carries one claim over all its
+/// attempts. The guarded note changes after the guards of attempt 1 read it, so the writer refuses attempt 1 with
+/// `write_conflict` and puts the claim back; attempt 2 runs the guard again and commits with the same claim.
+#[test]
+fn a_db_as_user_write_runs_again_after_a_conflict_with_the_same_claim() {
+    let server = server(
+        "jobs.define('up', async ({ payload }) => {
+    try { await db.as(payload.user).update('notes/notes', payload.id, { title: 'mine' }); return 'ran' } catch (e) { return e.code }
+})
+",
+    );
+    server.seed(vec![insert(note("nu", "alice", false, "first"))]);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    server.db.write_guards().add(&PackageName::parse("counting").unwrap(), Arc::new(CountingUpdates(checks.clone())));
+    let hold = server.db.hold_after_guards_for_tests(1);
+    let payload = format!("{{\"user\":{},\"id\":\"{}\"}}", user_json(&alice()), test_id("nu"));
+    let ran = std::thread::scope(|scope| {
+        let job = ferrobase_log::spawn_scoped(scope, || server.run("up", &payload));
+        hold.reached.recv_timeout(support::HANG_GUARD).expect("the write reaches the hold after its guards");
+        let set: Row = [("title".to_string(), text("between"))].into_iter().collect();
+        server.db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: RowId::from(test_id("nu")), set }]).unwrap();
+        hold.release.send(()).unwrap();
+        job.join().unwrap()
+    });
+    assert_eq!(ran, Ok("\"ran\"".to_string()), "attempt 2 commits with the same claim");
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2, "the guard ran again on the new note");
+    assert_eq!(server.title("nu"), Some(text("mine")));
+}
+
+/// Plan dav-4, Task 3d, fix round 3 (Minor A): the call of a `db.as(user)` write ends while the writer holds its begun
+/// attempt 1 (the end gives the claim up and waits). Attempt 1 gets `write_conflict`, the writer gives it back, and the
+/// claim is gone: the retry stops before its guards. So the guard runs one time, after the end it runs no more (a
+/// keyed refusal cannot be stored after the end), and the row keeps the value of the other write.
+#[test]
+fn the_retry_of_a_db_as_user_write_after_the_end_of_its_call_runs_no_guard() {
+    let server = server(
+        "jobs.define('up', async ({ payload }) => {
+    await db.as(payload.user).update('notes/notes', payload.id, { title: 'mine' }); return 'ran'
+})
+",
+    );
+    server.seed(vec![insert(note("nu", "alice", false, "first"))]);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    server.db.write_guards().add(&PackageName::parse("counting").unwrap(), Arc::new(CountingUpdates(checks.clone())));
+    let hold = server.db.hold_after_guards_for_tests(1);
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "up", &format!("{{\"user\":{},\"id\":\"{}\"}}", user_json(&alice()), test_id("nu")));
+    hold.reached.recv_timeout(support::HANG_GUARD).expect("the write reaches the hold after its guards");
+    let set: Row = [("title".to_string(), text("between"))].into_iter().collect();
+    server.db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: RowId::from(test_id("nu")), set }]).unwrap();
+    let (begun, go_on) = server.db.hold_next_write_for_tests("write_begun");
+    hold.release.send(()).unwrap();
+    let begun = runtime.block_on(async { tokio::time::timeout(support::HANG_GUARD, begun).await });
+    begun.expect("the writer holds the begun write").expect("the hold");
+    server.pool.end_limits_for_tests();
+    seen(&server.pool, "call_end:waits_for_write");
+    go_on.send(()).unwrap();
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1, "a guard ran after the end of the call");
+    assert_eq!(server.title("nu"), Some(text("between")));
+}
+
+/// Fix round 1, item 7: the guard of a Rust package runs for an update and a delete of `tx.as(user)` (the update and
+/// delete branches of the write inside the transaction). The update with the title `rust-no` and the delete of the note
+/// `rust-keep` are refused and change nothing; the twins (another title, the delete of another note) pass.
+#[test]
+fn a_rust_guard_runs_for_an_update_and_a_delete_of_tx_as_user() {
+    let server = server(GUARD_JOBS);
+    server.seed(vec![insert(note("rk", "alice", false, "rust-keep")), insert(note("ru", "alice", false, "u"))]);
+    server.db.write_guards().add(&PackageName::parse("guarded").unwrap(), Arc::new(TitleGuard));
+    let run = |job: &str, id: &str, title: &str| {
+        let payload = format!("{{\"user\":{},\"id\":\"{}\",\"title\":\"{title}\"}}", user_json(&alice()), test_id(id));
+        server.run(job, &payload)
+    };
+    assert_eq!(run("txupdate", "ru", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(server.title("ru"), Some(text("u")), "the refused update changed nothing");
+    assert_eq!(run("txdelete", "rk", ""), Ok("\"rejected rust_keep\"".to_string()));
+    assert_eq!(server.title("rk"), Some(text("rust-keep")), "the refused delete changed nothing");
+    assert_eq!(run("txupdate", "ru", "fine"), Ok("\"ran\"".to_string()), "the twin of the update");
+    assert_eq!(run("txdelete", "ru", ""), Ok("\"ran\"".to_string()), "the twin of the delete");
+    assert_eq!(server.title("ru"), None, "the twin deleted the note");
+}
+
+/// Fix round 1, item 4: a guard whose `covers` panics fails the write closed (`server_error`), on the path before the
+/// transaction (`db.as(user)`) and on the writer thread (`tx.as(user)`), and stores no row. The writer is not stopped:
+/// it takes the next write (a system write, which runs no guard), and a user's write after the guard is gone.
+#[test]
+fn a_guard_whose_covers_panics_fails_the_write_and_the_writer_runs_on() {
+    let server = server(GUARD_JOBS);
+    let name = PackageName::parse("panics").unwrap();
+    server.db.write_guards().add(&name, Arc::new(PanicGuard));
+    let run = |job: &str, title: &str| server.run(job, &format!("{{\"user\":{},\"title\":\"{title}\"}}", user_json(&alice())));
+    let count = || server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len();
+    assert_eq!(run("out", "a"), Ok("\"server_error undefined\"".to_string()));
+    assert_eq!(run("tx", "b"), Ok("\"server_error undefined\"".to_string()));
+    assert_eq!(count(), 0, "a failed write stored a row");
+    assert_eq!(run("system", "c"), Ok("\"ran\"".to_string()), "the writer takes the next write");
+    server.db.write_guards().remove(&name);
+    assert_eq!(run("tx", "d"), Ok("\"ran\"".to_string()), "a user's write runs when the guard is gone");
+    assert_eq!(count(), 2);
+}
+
 /// F2: a record write of a job whose call ended (its limit) while the write waited for the writer is not stored, and
 /// its server session is given back. Spec 8.9: the job runs again, so a late commit would store the write twice.
 #[test]
@@ -1270,9 +1575,10 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
     seen(&server.pool, "wait:w");
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "j", "null");
-    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends.
+    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends: the
+    // wall backstop, as the job waits off the CPU (ruling 14 of g88).
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance_wall(call_limit);
+    server.advance_wall(ferrobase_js::call_backstop(call_limit));
     assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
@@ -1462,9 +1768,10 @@ fn an_endless_promise_chain_of_a_job_ends_at_a_limit() {
     assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::Timeout(TimeoutOf::Turn))), "{ended:?}");
     let big = PoolSettings { shared_call_memory_bytes: 256 * 1024 * 1024, shared_thread_memory_bytes: 1024 * 1024 * 1024, ..settings() };
     assert_eq!(chain(big.clone(), big.turn_limit), Err(CallError::Timeout(TimeoutOf::Turn)));
-    // The third case is about the call limit: the turn limit is longer than the call limit.
+    // The third case is about the call limit: the turn limit is longer than the call limit. The chain runs on the CPU,
+    // so it ends at the CPU limit of the call (ruling 14 of g88).
     let long_turn = PoolSettings { turn_limit: Duration::from_secs(3600), ..big };
-    assert_eq!(chain(long_turn.clone(), long_turn.call_limit), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(chain(long_turn.clone(), long_turn.call_limit), Err(CallError::Timeout(TimeoutOf::Cpu)));
 }
 
 /// Probe of the review: an endless promise chain in a `before` hook ends at the record limit. The hook marks its start
@@ -1482,7 +1789,7 @@ fn an_endless_promise_chain_in_a_hook_ends_at_the_record_limit() {
     server.pool.open_for_tests("w");
     assert_eq!(
         within_guard(&write, "the end of the write").map(|written| written.seq),
-        Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record })
+        Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record, op: ferrobase_data::OpKind::Write })
     );
 }
 
@@ -1674,6 +1981,42 @@ hooks.before('notes/notes', 'create', async ({ record }) => {
     assert!(server.job_rows().is_empty());
 }
 
+/// G115: `jobs.enqueue` reads its payload in one pass, so a getter runs once. A cycle with two paths back to itself is
+/// refused at once, with the code and the message of a payload that is not JSON.
+#[test]
+fn enqueue_reads_the_payload_once() {
+    let server = server(
+        "jobs.define('j', () => {})
+jobs.define('add', async () => { let reads = 0; const payload = { get a() { reads += 1; return 1 } }; await jobs.enqueue('j', payload); return reads })
+jobs.define('cycle', async () => {
+    const wide = {}; wide.x = wide; wide.y = wide
+    try { await jobs.enqueue('j', wide); return 'ok' } catch (error) { return `${error.code} ${error.message}` }
+})
+",
+    );
+    assert_eq!(server.run("add", "null"), Ok("1".to_string()));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, r#"{"a":1}"#);
+    assert_eq!(server.run("cycle", "null"), Ok(r#""invalid_row the payload of a job must be JSON""#.to_string()));
+    assert_eq!(server.job_rows().len(), 1, "the cycle wrote no row");
+}
+
+/// G115: the cycle check of the one pass looks only at the ancestors: an object that two keys share, with no cycle,
+/// still passes.
+#[test]
+fn enqueue_keeps_a_shared_object_with_no_cycle() {
+    let server = server(
+        "jobs.define('j', () => {})
+jobs.define('add', async () => { const s = { n: 1 }; await jobs.enqueue('j', { a: s, b: [s, s] }); return 'ok' })
+",
+    );
+    assert_eq!(server.run("add", "null"), Ok(r#""ok""#.to_string()));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, r#"{"a":{"n":1},"b":[{"n":1},{"n":1}]}"#);
+}
+
 /// E7 (Review Focus 5): a `delay` that is negative, `NaN`, not finite, above 30 days or not a number is a `TypeError` that
 /// names `delay`; 0 and 30 days pass. A `key` of 0 or 256 bytes is a `TypeError` that names `key`.
 #[test]
@@ -1862,6 +2205,251 @@ jobs.define('same', (ctx) => ctx.db === db)
     assert_eq!(server.run("same", "null"), Ok("true".to_string()));
     server.seed(vec![insert(note("n2", "bob", true, "private"))]);
     server.write(&alice(), vec![insert(note("a1", "alice", false, "x"))]).unwrap();
-    settle(&server.pool);
+    settle(&server);
     assert_eq!(server.get(&authors(), "au").and_then(|row| row.get("name").cloned()), Some(text("true:2")));
+}
+
+/// g123: `fields` works on each surface: db, tx, db.as(user), ctx.db of a before hook, ctx.db of a guard (on the
+/// guard's reader and on the lease of a transaction), ctx.admin.db of a route. Each answer has only id, _version and
+/// title (the hook's list is empty: id and _version).
+#[test]
+fn fields_works_on_every_surface_of_db() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "import {{ routes }} from 'ferrobase:server'
+const keys = (row) => Object.keys(row).sort().join(',')
+jobs.define('global', async () => keys(await db.get('notes/notes', '{n1}', {{ fields: ['title'] }})))
+jobs.define('tx', async () => keys((await db.transaction((tx) => tx.find('notes/notes', {{ fields: ['title'] }})))[0]))
+jobs.define('as', async ({{ payload }}) => keys((await db.as(payload.user).find('notes/notes', {{ fields: ['title'] }}))[0]))
+hooks.before('notes/notes', 'create', async ({{ record, db }}) => {{
+    record.title = keys((await db.find('notes/authors', {{ fields: [] }}))[0])
+}})
+hooks.guard('notes/notes', 'update', async ({{ db }}) => {{
+    throw reject('seen', keys(await db.get('notes/notes', '{n1}', {{ fields: ['title'] }})))
+}})
+jobs.define('guard', async ({{ payload }}) => {{
+    try {{
+        await db.transaction((tx) => tx.as(payload.user).update('notes/notes', '{n1}', {{ title: 'y' }}))
+        return 'ran'
+    }} catch (e) {{
+        return e.reason + ' ' + e.message
+    }}
+}})
+routes.get('/admin-fields', async (request, ctx) => new Response(keys((await ctx.admin.db.find('notes/notes', {{ fields: ['title'] }}))[0])), {{ public: true }})
+"
+    ));
+    server.seed(vec![author("a1", "ann"), insert(note("n1", "alice", false, "n1"))]);
+    let payload = format!("{{\"user\":{}}}", user_json(&alice()));
+    let fields = "_version,id,title";
+    assert_eq!(server.run("global", "null").map(|text| json(&text)), Ok(serde_json::json!(fields)), "db.get");
+    assert_eq!(server.run("tx", "null").map(|text| json(&text)), Ok(serde_json::json!(fields)), "tx.find");
+    assert_eq!(server.run("as", &payload).map(|text| json(&text)), Ok(serde_json::json!(fields)), "db.as(user).find");
+    assert_eq!(route_body(&server, "/admin-fields"), fields, "ctx.admin.db.find");
+    server.write(&alice(), vec![insert(note("n2", "alice", false, "x"))]).unwrap();
+    assert_eq!(server.title("n2"), Some(text("_version,id")), "ctx.db.find of a before hook");
+    let update = Op::Update { collection: notes(), id: n1.clone().into(), set: [("title".to_string(), text("y"))].into() };
+    match server.write(&alice(), vec![update]) {
+        Err(WriteError::Rejected { message, .. }) => assert_eq!(message, fields, "ctx.db.get of a guard of a client write"),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
+    }
+    assert_eq!(
+        server.run("guard", &payload).map(|text| json(&text)),
+        Ok(serde_json::json!(format!("seen {fields}"))),
+        "ctx.db.get of a guard in a transaction"
+    );
+}
+
+/// g123: a bad `fields`, `expand` item or `maxBytes` throws: a wrong type is a `TypeError` of the JS half; a name that
+/// the schema does not have, a name given twice and a `maxBytes` that is not an integer from 1 to 2^53 - 1 are
+/// `invalid_request` of the data core.
+#[test]
+fn bad_fields_options_throw() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('bad', async () => {{
+    const tries = [
+        () => db.find('notes/notes', {{ fields: 'title' }}),
+        () => db.find('notes/notes', {{ fields: [1] }}),
+        () => db.find('notes/notes', {{ fields: ['nope'] }}),
+        () => db.find('notes/notes', {{ fields: ['title', 'title'] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: ['a'], extra: 1 }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x' }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 1, fields: [] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: [1] }}] }}),
+        () => db.find('notes/notes', {{ expand: [3] }}),
+        () => db.find('notes/notes', {{ maxBytes: '1' }}),
+        () => db.find('notes/notes', {{ maxBytes: Infinity }}),
+        () => db.find('notes/notes', {{ maxBytes: 10, expand: ['x'] }}),
+        () => db.find('notes/notes', {{ maxBytes: 1.5 }}),
+        () => db.find('notes/notes', {{ maxBytes: -1 }}),
+        () => db.find('notes/notes', {{ maxBytes: 0 }}),
+        () => db.find('notes/notes', {{ maxBytes: 2 ** 53 }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: 'title' }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: [1] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: ['nope'] }}),
+        () => db.get('notes/notes', '{n1}', 'title'),
+        // An absent maxBytes (undefined, null) with expand is no TypeError: the request reaches Rust, which refuses the
+        // unknown path `x`.
+        () => db.find('notes/notes', {{ maxBytes: undefined, expand: ['x'] }}),
+        () => db.find('notes/notes', {{ maxBytes: null, expand: ['x'] }}),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? 'TypeError' : e.code) }}
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    let got = server.run("bad", "null").map(|text| json(&text));
+    let (t, i, x) = ("TypeError", "invalid_request", "invalid_expand");
+    assert_eq!(got, Ok(serde_json::json!([t, t, i, i, t, t, t, t, t, t, t, t, i, i, i, i, t, t, i, t, x, x])));
+}
+
+/// g123 guard: a `fields` property that app code put on `Object.prototype` is not an option of `db.find` or `db.get`:
+/// the rows still hold every field.
+#[test]
+fn an_inherited_fields_option_is_not_an_option() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('inherited', async () => {{
+    Object.prototype.fields = ['title']
+    Object.prototype.maxBytes = 'not a number'
+    try {{
+        const found = await db.find('notes/notes', {{}})
+        const got = await db.get('notes/notes', '{n1}', {{}})
+        return ['owner' in found[0], 'owner' in got]
+    }} finally {{
+        delete Object.prototype.fields
+        delete Object.prototype.maxBytes
+    }}
+}})
+jobs.define('accessor', async () => {{
+    const getter = (key, value) => Object.defineProperty({{}}, key, {{ get() {{ return value }}, enumerable: true }})
+    const tries = [
+        () => db.find('notes/notes', getter('fields', ['title'])),
+        () => db.get('notes/notes', '{n1}', getter('fields', ['title'])),
+        () => db.find('notes/notes', getter('maxBytes', 10)),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? e.message : 'other ' + e.code) }}
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(server.run("inherited", "null").map(|text| json(&text)), Ok(serde_json::json!([true, true])));
+    assert_eq!(
+        server.run("accessor", "null").map(|text| json(&text)),
+        Ok(serde_json::json!([
+            "db.find: fields must be a data property",
+            "db.get: fields must be a data property",
+            "db.find: maxBytes must be a data property",
+        ]))
+    );
+}
+
+/// g123 fix round 2: the JS half reads each entry of `fields` once, and the request holds the value that it checked: a
+/// Proxy whose `get` gives another value than its descriptor cannot slip a number past the check.
+#[test]
+fn a_proxy_cannot_give_the_request_other_fields_than_the_check_saw() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "const keys = (row) => Object.keys(row).sort().join(',')
+jobs.define('proxy', async () => {{
+    const names = new Proxy(['title'], {{ get(target, key, receiver) {{ return key === '0' ? 1 : Reflect.get(target, key, receiver) }} }})
+    const found = await db.find('notes/notes', {{ fields: names }})
+    const got = await db.get('notes/notes', '{n1}', {{ fields: names }})
+    return [keys(found[0]), keys(got)]
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(server.run("proxy", "null").map(|text| json(&text)), Ok(serde_json::json!(["_version,id,title", "_version,id,title"])));
+}
+
+/// g123 fix round 2, the second layer: a request that skips the JS checks (`__test.request`) with a bad entry of
+/// `fields` or a bad expand item is `invalid_request` of Rust, never `server_error` and never ignored.
+#[test]
+fn rust_refuses_a_bad_field_list_that_skips_the_js_checks() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('raw', async () => {{
+    const ask = async (request) => JSON.parse(await __test.request(JSON.stringify({{ name: 'db.x', view: 'global', as: null, collection: 'notes/notes', ...request }})))
+    const requests = [
+        {{ op: 'find', fields: ['title', 1] }},
+        {{ op: 'find', fields: 'title' }},
+        {{ op: 'get', id: '{n1}', fields: [null] }},
+        {{ op: 'find', expand: [{{ path: 'x', fields: ['a'], extra: 1 }}] }},
+        {{ op: 'find', expand: [{{ path: 1, fields: [] }}] }},
+        {{ op: 'find', expand: [{{ path: 'x' }}] }},
+        {{ op: 'find', expand: [{{ path: 'x', fields: [2] }}] }},
+        {{ op: 'find', expand: [3] }},
+    ]
+    const out = []
+    for (const request of requests) {{
+        const answer = await ask(request)
+        out.push(answer.error === undefined ? 'ran' : answer.error.code)
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    let i = "invalid_request";
+    assert_eq!(server.run("raw", "null").map(|text| json(&text)), Ok(serde_json::json!([i, i, i, i, i, i, i, i])));
+}
+
+/// g123 fix round 1: an entry of `fields` (also of the `fields` of an expand item) that is not a string is a `TypeError`
+/// that names the entry by its index and its kind; an expand item with a symbol key or an accessor is a `TypeError`.
+#[test]
+fn a_bad_entry_of_fields_is_a_type_error_that_names_it() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('entries', async () => {{
+    const tries = [
+        () => db.find('notes/notes', {{ fields: [undefined] }}),
+        () => db.find('notes/notes', {{ fields: [null] }}),
+        () => db.find('notes/notes', {{ fields: ['title', 1] }}),
+        () => db.find('notes/notes', {{ fields: [() => 1] }}),
+        () => db.find('notes/notes', {{ fields: [Symbol('s')] }}),
+        () => db.find('notes/notes', {{ fields: [1n] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: [undefined] }}),
+        () => db.get('notes/notes', '{n1}', {{ fields: ['title', null] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: ['a', undefined] }}] }}),
+        () => db.find('notes/notes', {{ expand: ['y', {{ path: 'x', fields: [null] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', fields: [], [Symbol('s')]: 1 }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ get path() {{ return 'x' }}, fields: [] }}] }}),
+        () => db.find('notes/notes', {{ expand: [{{ path: 'x', get fields() {{ return [] }} }}] }}),
+    ]
+    const out = []
+    for (const run of tries) {{
+        try {{ await run(); out.push('ran') }} catch (e) {{ out.push(e instanceof TypeError ? e.message : 'other ' + e.code) }}
+    }}
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "n1"))]);
+    assert_eq!(
+        server.run("entries", "null").map(|text| json(&text)),
+        Ok(serde_json::json!([
+            "db.find: fields[0] is undefined, not a field name",
+            "db.find: fields[0] is null, not a field name",
+            "db.find: fields[1] is a number, not a field name",
+            "db.find: fields[0] is a function, not a field name",
+            "db.find: fields[0] is a symbol, not a field name",
+            "db.find: fields[0] is a bigint, not a field name",
+            "db.get: fields[0] is undefined, not a field name",
+            "db.get: fields[1] is null, not a field name",
+            "db.find: expand[0].fields[1] is undefined, not a field name",
+            "db.find: expand[1].fields[0] is null, not a field name",
+            "db.find: expand[0] has a symbol key: an expand item is a path or an object { path, fields }",
+            "db.find: expand[0].path must be a data property",
+            "db.find: expand[0].fields must be a data property",
+        ]))
+    );
 }

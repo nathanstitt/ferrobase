@@ -107,10 +107,14 @@ const DIRECT: &[Entry] = &[
     router_dir("control", 0o700, true),
     router_dir("control/orgs", 0o700, true),
     router_dir("control/deploy", 0o700, true),
+    // The spool of the MX front (9-3 ruling 22, checklist 28).
+    router_dir("control/spool", 0o700, true),
     router_dir("orgs", 0o700, true),
     router_dir("builds", 0o700, true),
     router_dir("run", 0o700, true),
     router_dir("shards", 0o700, true),
+    // The binaries of a rollout (plan 9-3, ruling 29): in `Direct` mode of the router's uid.
+    router_dir("bin", 0o700, true),
     router_file("router.toml", true),
     env_file("operator.env"),
 ];
@@ -120,9 +124,12 @@ const HELPER: &[Entry] = &[
     root_dir(""),
     root_dir("helper"),
     root_dir("builds"),
+    // The binaries of a rollout (plan 9-3, ruling 29): only root adds one; each child uid reads and runs them.
+    Entry { mode: 0o755, ..root_dir("bin") },
     router_dir("control", 0o700, false),
     router_dir("control/orgs", 0o700, true),
     router_dir("control/deploy", 0o700, true),
+    router_dir("control/spool", 0o700, true),
     router_dir("orgs", 0o711, false),
     router_dir("run", 0o711, false),
     router_dir("shards", 0o711, false),
@@ -170,6 +177,16 @@ pub enum RootError {
     /// An entry is a symbolic link.
     #[error("{0} is a symbolic link")]
     Link(PathBuf),
+    /// A directory above the root is a symbolic link.
+    #[error(
+        "the root {root} is below the symbolic link {link}; the router refuses a symbolic link in the path of its root: give the path with no link"
+    )]
+    LinkAbove {
+        /// The root.
+        root: PathBuf,
+        /// The first directory above the root that is a link.
+        link: PathBuf,
+    },
     /// An entry is not of its kind.
     #[error("{path} is not a {want}")]
     Kind {
@@ -219,7 +236,8 @@ pub struct Root {
 
 impl Root {
     /// Checks the root `path` for the mode `mode` with the router's own uid: its length (ruling 3), and the kind, the
-    /// owner and the mode of each entry of [`layout`]. A link is refused. A missing directory that the router makes is
+    /// owner and the mode of each entry of [`layout`]. A link is refused, also a directory above the root that is a link
+    /// (`/tmp` of macOS is a link to `/private/tmp`). A missing directory that the router makes is
     /// made with its mode.
     ///
     /// # Errors
@@ -263,11 +281,36 @@ fn check_with(path: &Path, mode: PrivMode, uids: Uids) -> Result<Root, RootError
     if len > MAX_ROOT {
         return Err(RootError::TooLong { path: path.to_path_buf(), len });
     }
+    // The store opens with no follow of a link in any part of its path, and gives only `CANTOPEN` for one; the start
+    // names the link here.
+    if let Some(link) = link_above(path).map_err(|source| RootError::Io { path: path.to_path_buf(), source })? {
+        return Err(RootError::LinkAbove { root: path.to_path_buf(), link });
+    }
     for entry in layout(mode) {
         let full = if entry.path.is_empty() { path.to_path_buf() } else { path.join(entry.path) };
         check_entry(&full, entry, uids)?;
     }
     Ok(Root { path: path.to_path_buf() })
+}
+
+/// The first directory above `path`, from the top, that is a symbolic link (`lstat`), or `None`. A missing directory
+/// ends the walk with `None`: no directory below it exists, and the caller reports the missing path itself.
+///
+/// # Errors
+///
+/// The `lstat` of a directory fails with an error other than `NotFound`.
+pub fn link_above(path: &Path) -> io::Result<Option<PathBuf>> {
+    let mut above: Vec<&Path> = path.ancestors().skip(1).filter(|dir| !dir.as_os_str().is_empty()).collect();
+    above.reverse();
+    for dir in above {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(dir.to_path_buf())),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 /// Checks one entry, and makes it first when it is a missing directory that the router makes.

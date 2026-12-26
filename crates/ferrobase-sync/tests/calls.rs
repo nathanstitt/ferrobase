@@ -2,9 +2,10 @@
 //! server code. Each refusal has a twin that passes. No test waits on time: a test waits on a frame or on a gate.
 use std::sync::Arc;
 
+use ferrobase_data::UserId;
 use ferrobase_sync::{
-    auth::SessionKind,
-    calls::{CallAnswer, FunctionScope},
+    auth::{CLOSE_SESSION_ENDED, SessionKind, Sockets},
+    calls::{CallAnswer, CallFuture, CallRequest, Calls, FunctionScope},
     protocol::ErrorBody,
     test_support::{Client, FakeCalls, HANG_GUARD, TestAuthenticator, TestServer, start_with_calls, test_id},
 };
@@ -49,6 +50,26 @@ fn passed(answer: &Value, id: &str) {
         (Some("callResult"), Some(id), Some(true)),
         "{answer}"
     );
+}
+
+/// A call in flight when its user ends does not run on after the connection releases what it holds: the release aborts
+/// it, before the close frame. Held step: the task waits after its close frame, so the end of the task (whose drop also
+/// aborts the calls) has not come yet.
+#[tokio::test]
+async fn a_call_in_flight_is_aborted_when_a_revoke_ends_the_connection() {
+    let calls = FakeCalls::new();
+    calls.answer("notes.add", FunctionScope::Write, ok(json!(null), None));
+    let gate = calls.gate("notes.add");
+    let server = serve(&calls).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1", "notes.add")).await;
+    gate.wait_reached(1).await;
+    let closes = server.hub.hold_closes().await;
+    Sockets::end_user(server.hub.as_ref(), &UserId::from(test_id("alice")));
+    server.hub.until("the task sent its close frame", |hub| hub.held_closes() == 1).await;
+    gate.wait_dropped(1).await;
+    drop(closes);
+    assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
 }
 
 #[tokio::test]
@@ -381,6 +402,37 @@ async fn next_kinds(client: &mut Client, count: usize) -> Vec<(String, Option<u6
 
 fn kind(name: &str, seq: u64) -> (String, Option<u64>) {
     (name.to_string(), Some(seq))
+}
+
+/// A function whose future records the commit of its field and then panics.
+struct PanicsAfterCommit(u64);
+
+impl Calls for PanicsAfterCommit {
+    fn function(&self, _name: &str) -> Option<FunctionScope> {
+        Some(FunctionScope::Write)
+    }
+
+    fn call(&self, request: CallRequest) -> CallFuture {
+        let seq = self.0;
+        Box::pin(async move {
+            request.commits.record(seq);
+            std::panic::resume_unwind(Box::new("a call that panics"))
+        })
+    }
+}
+
+/// A call whose future panicked after a commit answers `server_error` with the `seq` of that commit.
+#[tokio::test]
+async fn a_panicked_call_keeps_the_seq_of_its_commit() {
+    // The server writes first, so that the function has a committed `seq` to record.
+    let server = serve(&FakeCalls::new()).await;
+    let committed = server.write_full(insert_note(ONE_NOTE)).unwrap();
+    server.hub.attach_calls(Arc::new(PanicsAfterCommit(committed)));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(call("c1", "notes.add")).await;
+    let answer = client.next().await;
+    assert_eq!(refusal(&answer, "c1"), "server_error", "{answer}");
+    assert_eq!(answer["error"]["seq"].as_u64(), Some(committed), "{answer}");
 }
 
 /// H1: the commit frame of the write of a call goes before the answer of the call, which names the same `seq`.

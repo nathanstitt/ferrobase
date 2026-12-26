@@ -80,3 +80,25 @@ it('the count route counts only the notes of the caller', async () => {
     expect(await count(alice)).toBe(2)
     expect(await count(bob)).toBe(1)
 })
+
+async function embed(caller: Caller, token: string, origins: string[]): Promise<number> {
+    const answer = await caller.fetch('/api/notes/embeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token, origins }),
+    })
+    return answer.status
+}
+
+it('the first caller to set the origins of a form token owns it, and another user cannot change them', async () => {
+    const server = await start()
+    const alice = await server.signIn()
+    const bob = await server.signIn()
+    expect(await embed(alice, 'form-1', ['https://alice.example'])).toBe(200)
+    expect(await embed(bob, 'form-1', ['https://bob.example']), 'bob does not own the token').toBe(403)
+    expect(await embed(alice, 'form-1', ['https://alice2.example']), 'the owner can change the list').toBe(200)
+    // The frame function reads the stored list, so the header of the form page shows which list is stored.
+    const policy = (await server.fetch('/p/forms/form-1')).headers.get('content-security-policy')
+    expect(policy).toContain('frame-ancestors https://alice2.example')
+    expect(policy).not.toContain('bob.example')
+})

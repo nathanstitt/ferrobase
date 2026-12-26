@@ -2,7 +2,8 @@
 //! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
 //! builds, migrates and serves it; `dev` serves it for development and builds it again when a file
 //! changes; `migrate` writes, checks, lists and reverses migrations; `schema print`
-//! prints a compiled schema; `types` writes the generated type files of the server code.
+//! prints a compiled schema; `types` writes the generated type files of the server code; `test e2e` builds the web app
+//! one time and runs the Playwright of the app project on that build.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
 //! (`migrate generate`). `build` and `build-native` print their result, also a failure, by their own
@@ -315,6 +316,11 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_hold_job_ends: bool,
+        /// A test setting (feature `test-support`): after a line `arm` on stdin, the next user's write whose guards ran
+        /// waits after its guards, until another line.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_after_guards: bool,
         /// A test setting (feature `test-support`): the main thread panics at the stop signal.
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
@@ -348,8 +354,11 @@ enum Command {
     ///
     /// It is `serve` on 127.0.0.1 with a free port, a temporary data directory that it makes and removes at its end (there
     /// is no option for a data directory), a clock that tests move, and the control routes below `/_test/`: they
-    /// answer only a loopback peer that sends JSON to this server's own host. Stdout has one ready line,
-    /// `{"event":"ready","url":...,"buildId":...}`. It stops at the end of its stdin, at SIGTERM and at SIGINT.
+    /// answer only a loopback peer that sends JSON to this server's own host, with the control token in the header
+    /// x-ferrobase-control. Stdout has one ready line, `{"event":"ready","url":...,"buildId":...,"controlToken":...}`,
+    /// with "listeners" (the port of each JS listener) for an app with JS listeners, "seed" ("day", "startMs",
+    /// "utcOffsetMinutes", "env", "key") for an app with a seed, and "setupToken" while no superuser exists. The two
+    /// tokens are on stdout only, not on stderr. It stops at the end of its stdin, at SIGTERM and at SIGINT.
     TestServer {
         /// The app directory.
         #[arg(long)]
@@ -369,6 +378,10 @@ enum Command {
         /// The limits of routes and of `fetch`, as for `serve`.
         #[command(flatten)]
         routes: ferrobase::RouteFlags,
+        /// The wall time of one call of a route, a function, a function rule, an `after` hook or a job step, in ms, as
+        /// for `serve` (default: three times serverCode.callLimitMs; it cannot be below it).
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
+        call_wall_limit_ms: Option<u64>,
         /// The binds and the limits of the listeners, as for `serve`. Each JS listener that no --listen names is bound on
         /// 127.0.0.1 with a free port; the ready line gives its port.
         #[command(flatten)]
@@ -376,6 +389,22 @@ enum Command {
         /// For the tests of Ferrobase: a lower decode limit of Yjs updates (1 to 1000000), and so a lower step budget.
         #[arg(long, hide = true, value_name = "N")]
         test_yjs_max_structs: Option<usize>,
+        /// Each shared thread keeps every runtime of a call that ended clean, and gives it to the next call: a fault of
+        /// server code that depends on module state shows at once. A dev and test setting; `serve` has no such flag.
+        #[arg(long)]
+        always_reuse_runtimes: bool,
+        /// A setting, such as --set seed.clock=2026-03-15. Any number of times. A flag wins over the environment and
+        /// package.json. In auth.urls.reset, verify, emailChange, invite, setup and oauthReturn a leading {origin} is
+        /// http://127.0.0.1:<port> of this server, such as --set 'auth.urls.invite={origin}/invite#token={token}'.
+        /// test-server sets mail.*, push.*, tls.*, http.publicUrl and listeners.* itself: --set of one is refused.
+        /// The auth throttles (spec 14.2) are held by default; --set test.throttles=on counts them as serve does.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+    },
+    /// Run the tests of the app.
+    Test {
+        #[command(subcommand)]
+        command: TestCommand,
     },
     /// Serve the app for development, and build it again when a file changes.
     ///
@@ -448,6 +477,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true, value_name = "ORG")]
         test_panic_close: Option<String>,
+        /// The answer of each `/shard/close` waits for the stop of the shard, and a moment more.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_late_close_answer: bool,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -575,6 +608,10 @@ enum Command {
         /// Print the report as one JSON document.
         #[arg(long)]
         json: bool,
+        /// A test setting (feature `test-support`): no hook limit, call limit or turn limit of the seed comes by real time.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_held_limits: bool,
     },
 }
 
@@ -976,10 +1013,18 @@ struct DevRunArgs {
     /// The limits of routes and of `fetch`, as for `serve`.
     #[command(flatten)]
     routes: ferrobase::RouteFlags,
+    /// The wall time of one call of a route, a function, a function rule, an `after` hook or a job step, in ms, as for
+    /// `serve` (default 30000: three times the call limit; it cannot be below the call limit, 10000).
+    #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
+    call_wall_limit_ms: Option<u64>,
     /// The binds and the limits of the listeners, as for `serve`. Each JS listener that no --listen names is bound on
     /// 127.0.0.1 with a free port, which the line listener_bound of the log gives; a restart keeps the port.
     #[command(flatten)]
     listeners: ferrobase::listener_settings::ListenerFlags,
+    /// Each shared thread keeps every runtime of a call that ended clean, and gives it to the next call: a fault of
+    /// server code that depends on module state shows at once. A dev and test setting; `serve` has no such flag.
+    #[arg(long)]
+    always_reuse_runtimes: bool,
     /// Seed the database at the start. An empty database gets the snapshot of the environment (made one time in
     /// <app>/.ferrobase/cache/seed); a database with data gets an in-place run of the seeds, which sets back the rows
     /// that a seed owns and touches no other row. A backend restart of the session does not seed again.
@@ -989,6 +1034,32 @@ struct DevRunArgs {
     /// the first one a letter. Default: the setting seed.env, else dev.
     #[arg(long, value_name = "NAME", requires = "seed")]
     env: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum TestCommand {
+    /// Build the web app one time, then run the Playwright of the app project with that build.
+    ///
+    /// It runs `<app>/node_modules/.bin/playwright test` with the arguments after `--`, in the current directory, with
+    /// FERROBASE_BIN (this binary), FERROBASE_APP (the app directory), FERROBASE_PREBUILT (the build) and
+    /// FERROBASE_PREBUILT_APP (the realpath of the app of the build) in env, and
+    /// with the stdin, stdout and stderr of this command, and with the TZ of the caller (the engine runs on UTC; with no
+    /// TZ at the caller, Playwright gets none). It starts no server: the fixture of `@ferrobase/playwright`
+    /// starts one test server for each worker, from the build. The build is in a private temporary directory, which the
+    /// command removes after Playwright ended, also after a signal. A SIGTERM goes on to Playwright. A SIGINT does not:
+    /// a Ctrl-C of a terminal reaches Playwright too, so a SIGINT to the pid of ferrobase alone does not stop
+    /// Playwright. After each signal the command waits for Playwright. Exit: the code of Playwright, or 128 + the signal
+    /// number when a signal ended Playwright; 1 when the build fails; 128 + the signal number after a signal during the
+    /// build; 2 when the app project has no Playwright (install @playwright/test, or flashwright-test), or a usage
+    /// error.
+    E2e {
+        /// The app directory: the app project, with the `node_modules` of Playwright.
+        #[arg(long, default_value = ".")]
+        app: PathBuf,
+        /// The arguments of `playwright test`, after `--`, such as `-- -c e2e/playwright.config.ts --workers 2`.
+        #[arg(last = true, value_name = "PLAYWRIGHT ARGS")]
+        playwright: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1238,8 +1309,9 @@ enum PackageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Take a capability away from an operator package: `<package>:<fetch|sql|listen>`. A running `serve` applies it at once
-    /// (one swap of the pool generation; a call in flight keeps its grant until it ends); with no server the next start does.
+    /// Take a capability away from an operator package: `<package>:<fetch|sql|listen|sessions>`. A running `serve` applies it
+    /// at once (one swap of the pool generation; a call in flight keeps its grant until it ends); with no server the next
+    /// start does.
     Revoke {
         /// The package and the capability.
         #[arg(value_name = "PACKAGE:CAPABILITY")]
@@ -1250,8 +1322,8 @@ enum PackageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Give an operator package a capability that its manifest asks and that it has not: `<package>:<fetch|sql|listen>`. Applied
-    /// as `revoke` is.
+    /// Give an operator package a capability that its manifest asks and that it has not:
+    /// `<package>:<fetch|sql|listen|sessions>`. Applied as `revoke` is.
     Grant {
         /// The package and the capability.
         #[arg(value_name = "PACKAGE:CAPABILITY")]
@@ -1323,7 +1395,8 @@ struct OperationFlags {
 /// The grant flags of an install, an upgrade and a downgrade (plan 4f, ruling 11).
 #[derive(clap::Args, Default)]
 struct GrantFlags {
-    /// Give an operator package of the operation a capability that its manifest asks: `<package>:<fetch|sql|listen>`.
+    /// Give an operator package of the operation a capability that its manifest asks:
+    /// `<package>:<fetch|sql|listen|sessions>`.
     /// Give it once for each capability.
     #[arg(long = "grant", value_name = "PACKAGE:CAPABILITY")]
     grants: Vec<String>,
@@ -1447,7 +1520,10 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Dev { command: Some(_), .. } => "warn",
-            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
+            // `test e2e`: the start-up of its build, and the line of each signal that it takes.
+            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } | Command::Test { .. } => {
+                "info,rolldown=warn"
+            }
             // `shard` never reads it: its subscriber is its log routes (`ferrobase_log::LogRoutes`).
             Command::Shard { .. }
             | Command::Migrate { .. }
@@ -1782,7 +1858,9 @@ fn main() -> ExitCode {
         // `serve` tries again at its start, and fails there when it cannot catch the signal.
         tracing::warn!(error = %error, "the first step could not catch SIGHUP");
     }
-    if !matches!(cli.command, Command::Serve { .. } | Command::TestServer { .. }) {
+    // `test-server` ignores SIGHUP too (plan test-e2e, ruling 1b): it serves a prebuilt directory, and a reload would
+    // build nothing that a test wants.
+    if !matches!(cli.command, Command::Serve { .. }) {
         // A task of the whole process: a detached task, with no span of its caller (the rule of `ferrobase_log::spawn`).
         ferrobase_log::spawn_detached_on(runtime.handle(), ferrobase::ignore_hangups());
     }
@@ -1839,6 +1917,8 @@ async fn run(
             test_panic_boot,
             #[cfg(feature = "test-support")]
             test_panic_close,
+            #[cfg(feature = "test-support")]
+            test_late_close_answer,
         } => {
             let Some(routes) = routes else { bail!("the shard started with no log routes") };
             #[cfg(feature = "test-support")]
@@ -1847,6 +1927,7 @@ async fn run(
                 kept_at_open: test_kept_at_open,
                 panic_boot: test_panic_boot,
                 panic_close: test_panic_close,
+                late_close_answer: test_late_close_answer,
                 ..ferrobase::shard::ShardSeams::default()
             };
             #[cfg(not(feature = "test-support"))]
@@ -1991,6 +2072,8 @@ async fn run(
             #[cfg(feature = "test-support")]
             test_hold_job_ends,
             #[cfg(feature = "test-support")]
+            test_hold_after_guards,
+            #[cfg(feature = "test-support")]
             test_panic_at_stop,
             #[cfg(feature = "test-support")]
             test_acme_root,
@@ -2067,6 +2150,7 @@ async fn run(
                     held_limits: test_held_limits,
                     timer: None,
                     hold_job_ends: test_hold_job_ends,
+                    hold_after_guards: test_hold_after_guards,
                     panic_at_stop: test_panic_at_stop,
                     acme_root: test_acme_root,
                     without_rust: Vec::new(),
@@ -2078,8 +2162,19 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, listeners, test_yjs_max_structs } => {
-            let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };
+        Command::TestServer {
+            app,
+            prebuilt,
+            env,
+            trusted_proxy,
+            routes,
+            call_wall_limit_ms,
+            listeners,
+            test_yjs_max_structs,
+            always_reuse_runtimes,
+            set,
+        } => {
+            let server_code = ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() };
             ferrobase::test_server::run(ferrobase::test_server::TestServerArgs {
                 app,
                 prebuilt,
@@ -2088,10 +2183,22 @@ async fn run(
                 server_code,
                 listeners,
                 yjs_max_structs: test_yjs_max_structs,
+                always_reuse_runtimes,
+                set,
             })
             .await
             .map(done)
         }
+        #[cfg(unix)]
+        Command::Test { command: TestCommand::E2e { app, playwright } } => {
+            ferrobase::test_e2e_command::run(ferrobase::test_e2e_command::TestE2eArgs { app, playwright }).await
+        }
+        #[cfg(not(unix))]
+        Command::Test { command: TestCommand::E2e { .. } } => Ok(Outcome {
+            code: 1,
+            stdout: String::new(),
+            stderr: "error: ferrobase test e2e is not supported on this platform\n".to_string(),
+        }),
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
             let results = ferrobase::dev::device::device(&args, &ferrobase::dev::device::SystemRunner)?;
@@ -2131,7 +2238,9 @@ async fn run(
                 tls,
                 tls_port,
                 routes,
+                call_wall_limit_ms,
                 listeners,
+                always_reuse_runtimes,
                 seed,
                 env,
                 ..
@@ -2143,13 +2252,11 @@ async fn run(
             // layers, with the env and the `.env` file.
             flags.extend(listeners.flags());
             let auth = ferrobase::AuthStart { flags, set, env_file, config: None, no_config: true };
-            let settings = ferrobase::Settings {
-                auth,
-                allow_acl,
-                server_code: routes.settings()?,
-                js_listener_defaults: true,
-                ..ferrobase::Settings::default()
-            };
+            let flag_code = ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() };
+            // A flag of `dev` alone: no key of the layers gives it.
+            let server_code = ferrobase::ServerCodeSettings { always_reuse_runtimes, ..flag_code.settings()? };
+            let settings =
+                ferrobase::Settings { auth, allow_acl, server_code, js_listener_defaults: true, ..ferrobase::Settings::default() };
             let args = ferrobase::dev::DevArgs {
                 app,
                 data,
@@ -2217,9 +2324,28 @@ async fn run(
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,
-        Command::Seed { data, app, env, production_seed, seed_limit_ms, json } => {
+        Command::Seed {
+            data,
+            app,
+            env,
+            production_seed,
+            seed_limit_ms,
+            json,
+            #[cfg(feature = "test-support")]
+            test_held_limits,
+        } => {
             let limit = seed_limit_ms.map(std::time::Duration::from_millis);
-            ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs { data, app, env, production_seed, json, limit }).await
+            ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs {
+                data,
+                app,
+                env,
+                production_seed,
+                json,
+                limit,
+                #[cfg(feature = "test-support")]
+                held_limits: test_held_limits,
+            })
+            .await
         }
         Command::Push { command } => {
             let (data, json, command) = command.into_parts();

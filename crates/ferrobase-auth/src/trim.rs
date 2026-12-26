@@ -49,6 +49,8 @@ pub struct TrimReport {
     pub events_deleted: usize,
     /// The impersonation marks that it deleted.
     pub marks_deleted: usize,
+    /// The step-up grants that it deleted: each grant whose end is more than a day old.
+    pub grants_deleted: usize,
 }
 
 /// One run of a timer of [`Auth::open`].
@@ -133,6 +135,11 @@ impl Auth {
         }
     }
 
+    /// A session whose last use is at this time or before it is past the idle limit at `now`.
+    pub(crate) fn idle_cut(&self, now: i64) -> i64 {
+        now.saturating_sub(i64::from(self.settings.session_idle_days) * DAY_MS)
+    }
+
     /// The trim (spec 8): it ends the live sessions past their idle or absolute limit (the event `session.expired`) and
     /// the live sessions whose user is gone or in the state "deleted" (the reason `deleted`; review 10, item 1; spec 6a), and deletes the sessions 30 days (`auth.sessionKeepDays`) after their end with their refresh token families,
     /// the expired rows of `_auth_tokens`, `_pending`, `_otp` and `_oauth_flows`, the API tokens 30 days after they
@@ -147,7 +154,7 @@ impl Auth {
         self.flush_last_used()?;
         let auth = self.arc()?;
         let now = self.timer.now_ms();
-        let idle_cut = now.saturating_sub(i64::from(self.settings.session_idle_days) * DAY_MS);
+        let idle_cut = self.idle_cut(now);
         let keep_cut = now.saturating_sub(i64::from(self.settings.session_keep_days) * DAY_MS);
         let event_cut = now.saturating_sub(i64::from(self.settings.event_keep_days) * DAY_MS);
         let api_cut = now.saturating_sub(API_TOKEN_KEEP_MS);
@@ -215,6 +222,8 @@ impl Auth {
                 ] {
                     report.tokens_deleted += tx.execute(sql, [now])?;
                 }
+                // The devices of an expired API token go now: its row stays for some days more.
+                tx.execute("DELETE FROM _push_devices WHERE session IN (SELECT id FROM _api_tokens WHERE expires_at <= ?1)", [now])?;
                 // A row of a disable waits for the change worker, which closes its sockets and writes the revoke time
                 // (review 29): the trim keeps it until then, and the normal retention counts from that time.
                 report.api_tokens_deleted = tx.execute(
@@ -222,6 +231,10 @@ impl Auth {
                      AND ((expires_at IS NOT NULL AND expires_at <= ?1) OR (revoked_at IS NOT NULL AND revoked_at <= ?1))",
                     params![api_cut, crate::schema::DISABLE_REVOKED],
                 )?;
+                // A grant lives at most `auth.stepUpMinutes`. A day after its expiry, no read needs it. A revoked or
+                // an ended grant also goes by its expiry, which is never later than its proof. Rows that are not live
+                // stay until then; each create needs a fresh proof, so this bounds them.
+                report.grants_deleted = tx.execute("DELETE FROM _operator_grants WHERE expires_at <= ?1", [now.saturating_sub(DAY_MS)])?;
                 report.events_deleted = tx.execute("DELETE FROM _auth_events WHERE at <= ?1", [event_cut])?;
                 report.marks_deleted = tx.execute("DELETE FROM _impersonation_commits WHERE at <= ?1", [event_cut])?;
                 Ok((report, ended))

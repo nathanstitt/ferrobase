@@ -116,6 +116,63 @@ fn a_start_marks_running_rows_interrupted() {
     assert_eq!(fx.db.op(&done).unwrap().unwrap(), kept, "a done row is not changed");
 }
 
+/// The page of operations (G16 Task 5): newest first by id, and `next` leads to the older rows.
+#[test]
+fn the_op_page_is_newest_first() {
+    let fx = open();
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        // One ms between the operations, so that the order of the ids (ULIDs) is the order of the starts.
+        fx.clock.advance(Duration::from_millis(1));
+        let id = begin(&fx.db).unwrap();
+        fx.db.op_end(&id, OpState::Done, None).unwrap();
+        made.push(id);
+    }
+    let (rows, next) = fx.db.ops_page(None, 2).unwrap();
+    let listed: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(listed, [made[2].as_str(), made[1].as_str()], "the newest two");
+    assert_eq!(next.as_deref(), Some(made[1].as_str()));
+    let (rows, next) = fx.db.ops_page(next.as_deref(), 2).unwrap();
+    let listed: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(listed, [made[0].as_str()], "the oldest");
+    assert_eq!(next, None, "the last page");
+}
+
+/// Ruling 19: the page has the order of `ops_on` (the starts), also when a clock step back gives a newer operation the
+/// smaller id.
+#[test]
+fn the_op_page_keeps_the_start_order_after_a_clock_step_back() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
+    let open_at = |ms: i64| {
+        let options = Options { clock: Arc::new(TestClock::at(ms)), durability: Durability::Off, ..Options::default() };
+        Database::open(&dir.path().join("data"), schema.clone(), options).unwrap()
+    };
+    let op = |db: &Database| {
+        let id = begin(db).unwrap();
+        db.op_end(&id, OpState::Done, None).unwrap();
+        id
+    };
+    let first = {
+        let db = open_at(NOW + 60_000);
+        let id = op(&db);
+        db.close().unwrap();
+        id
+    };
+    let db = open_at(NOW);
+    let second = op(&db);
+    assert!(second < first, "the newer operation has the smaller id");
+
+    let listed: Vec<String> = db.ops(10).unwrap().into_iter().map(|row| row.id).collect();
+    assert_eq!(listed, [second.clone(), first.clone()], "the order of `ops_on`");
+    let (rows, next) = db.ops_page(None, 1).unwrap();
+    assert_eq!(rows.into_iter().map(|row| row.id).collect::<Vec<_>>(), std::slice::from_ref(&second), "the newest start first");
+    assert_eq!(next.as_deref(), Some(second.as_str()));
+    let (rows, next) = db.ops_page(next.as_deref(), 1).unwrap();
+    assert_eq!(rows.into_iter().map(|row| row.id).collect::<Vec<_>>(), [first], "then the older start");
+    assert_eq!(next, None);
+}
+
 /// P3: raw SQL of server code cannot read the record (`_` prefix); the twin reads its own collection.
 #[test]
 fn server_code_cannot_read_the_record() {

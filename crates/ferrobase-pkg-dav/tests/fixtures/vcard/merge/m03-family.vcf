@@ -1,0 +1,17 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//Ferrobase//Example seed//EN
+UID:7d1c3a52-5b0e-4f7a-9a64-0c2f1e8b4a11
+FN:Petra Prefer
+N:Neu\, Jr.;Petra;;;
+EMAIL;TYPE=work:petra.work@example.test
+EMAIL;PREF=1;TYPE=home:Petra@Example.test
+EMAIL:petra.old@example.test
+TEL;TYPE=cell:+49 30 1234567
+ORG:Example Ltd;Sales
+TITLE:Engineer
+NOTE:Three emails. The second is the preferred one.
+PHOTO:data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAA
+ ABAAEAAAIBRAA7
+REV:20260101T120000Z
+END:VCARD

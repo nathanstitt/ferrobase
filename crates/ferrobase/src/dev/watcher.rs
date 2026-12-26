@@ -912,6 +912,7 @@ mod tests {
             companion: npm.map(str::to_string),
             companion_missing: (missing && npm.is_some()).then(|| npm.unwrap_or_default().to_string()),
             routes: Some("routes".to_string()),
+            public_routes: None,
             nav: None,
             settings: Vec::new(),
             help: None,

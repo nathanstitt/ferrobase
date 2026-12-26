@@ -1,4 +1,4 @@
-//! The binary Yjs frame of protocol 8 (spec 2d sections 12.1 and 12.2). Each binary WebSocket frame is one Yjs frame: a
+//! The binary Yjs frame of protocol 9 (spec 2d sections 12.1 and 12.2). Each binary WebSocket frame is one Yjs frame: a
 //! kind byte, the 128 bits of the document's ULID, a `seq` of 8 bytes, then the payload. All integers are big-endian.
 //!
 //! This module reads and writes bytes only. What a kind means for a room (who may send it, what `seq` holds) is the work
@@ -247,7 +247,7 @@ pub struct StateReply<'a> {
 /// Reads a `state_reply` payload.
 ///
 /// # Errors
-/// [`WireError::Payload`] for a payload shorter than 5 bytes, a flag bit other than bit 0 (each is 0 in protocol 8), or
+/// [`WireError::Payload`] for a payload shorter than 5 bytes, a flag bit other than bit 0 (each is 0 in protocol 9), or
 /// an `sv_len` past the end.
 pub fn read_state_reply(payload: &[u8]) -> Result<StateReply<'_>, WireError> {
     let wrong = WireError::Payload("state_reply");

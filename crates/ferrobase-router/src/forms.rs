@@ -1,6 +1,6 @@
 //! The closed forms of a child (plan 9-2, rulings 10, 16, 20, 38 and 42): a shard, a build and a package job. The
 //! process that starts the child builds its program, its arguments and its environment from the form with
-//! [`child_spec`] (one function for both modes): the program is always the `ferrobase` binary, the paths are made from
+//! [`child_spec`] (one function for both modes): the program is the `ferrobase` binary or a checked binary of `bin/` (plan 9-3, ruling 29), the paths are made from
 //! checked names, and the environment holds only `HOME`, `TMPDIR`, `PATH` and the values that the form permits.
 use std::{
     collections::BTreeMap,
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     admin::PackageCommand,
+    binaries::{BIN_DIR, BinaryHash},
     build_key::BUILD_OUT,
     cgroup::Limits,
     helper::checks::{MAX_ENV_NAMES, dsn_ok, env_name_ok, grant_ok, is_shard_name, is_slug, outside_root, set_key_ok, spec_ok, value_ok},
@@ -56,6 +57,9 @@ pub enum SpawnForm {
         sentry_dsn: Option<Hidden>,
         /// The limits of its cgroup (required with a cgroup root, refused without).
         limits: Option<Limits>,
+        /// The binary of `bin/` (plan 9-3, ruling 29); `None` is `--ferrobase-bin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary: Option<BinaryHash>,
     },
     /// `ferrobase build` (ruling 10).
     Build {
@@ -75,6 +79,9 @@ pub enum SpawnForm {
         seconds: u64,
         /// The limits of its cgroup.
         limits: Option<Limits>,
+        /// The binary of `bin/` (plan 9-3, ruling 29); `None` is `--ferrobase-bin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary: Option<BinaryHash>,
     },
     /// `ferrobase package <command>` (ruling 20).
     Package {
@@ -102,6 +109,9 @@ pub enum SpawnForm {
         env: BTreeMap<String, Hidden>,
         /// The limits of its cgroup.
         limits: Option<Limits>,
+        /// The binary of `bin/` (plan 9-3, ruling 29); `None` is `--ferrobase-bin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary: Option<BinaryHash>,
     },
 }
 
@@ -120,6 +130,23 @@ impl SpawnForm {
         match self {
             SpawnForm::Shard { limits, .. } | SpawnForm::Build { limits, .. } | SpawnForm::Package { limits, .. } => *limits,
         }
+    }
+
+    /// The binary of `bin/` of the form; `None` is `--ferrobase-bin`.
+    #[must_use]
+    pub fn binary(&self) -> Option<&BinaryHash> {
+        match self {
+            SpawnForm::Shard { binary, .. } | SpawnForm::Build { binary, .. } | SpawnForm::Package { binary, .. } => binary.as_ref(),
+        }
+    }
+
+    /// The form with the binary `binary` of `bin/` (`None` is `--ferrobase-bin`).
+    #[must_use]
+    pub fn with_binary(mut self, new: Option<BinaryHash>) -> SpawnForm {
+        match &mut self {
+            SpawnForm::Shard { binary, .. } | SpawnForm::Build { binary, .. } | SpawnForm::Package { binary, .. } => *binary = new,
+        }
+        self
     }
 
     /// The kind of the form, for a log line.
@@ -157,7 +184,9 @@ pub struct Layout {
 /// (none in `Direct` mode and in the helper of a test), and the working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildSpec {
-    /// The program: always the `ferrobase` binary.
+    /// The program: the `ferrobase` binary, or the binary `bin/ferrobase-<hex>` that the form names. For a binary of
+    /// `bin/`, on Linux, it is the first argument (`argv[0]`) only: the child starts from the open file that passed its
+    /// check. Elsewhere the child starts by this path.
     pub program: PathBuf,
     /// The arguments, in order.
     pub args: Vec<OsString>,
@@ -301,7 +330,11 @@ pub fn child_spec(form: &SpawnForm, layout: &Layout, ids: &UidMap) -> Result<Chi
     };
     env.push(("PATH".into(), CHILD_PATH.into()));
     env.push(("TZ".into(), CHILD_TZ.into()));
-    Ok(ChildSpec { program: layout.ferrobase_bin.clone(), args, env, uid, cwd })
+    let program = match form.binary() {
+        Some(hash) => root.join(BIN_DIR).join(hash.file_name()),
+        None => layout.ferrobase_bin.clone(),
+    };
+    Ok(ChildSpec { program, args, env, uid, cwd })
 }
 
 /// The check of a package form in the router, before it goes to `Privileged::spawn` (ruling 20, G8): the same checks

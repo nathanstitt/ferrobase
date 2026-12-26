@@ -1,7 +1,7 @@
 //! The site of a dev session in memory (spec 9 and 13): the files of the last good build, the stylesheet, the files of
 //! `public/`, the last patches and lazy chunks, and the page.
 //!
-//! A request path is looked up by the key of [`lookup_key`] and is never joined to a directory. Each response has
+//! A request path is looked up by the key of `lookup_key` and is never joined to a directory. Each response has
 //! `Cache-Control: no-store` (a dev file name is not a hash of its bytes) and the headers of [`protect`]
 //! (`Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`), and no response has an
 //! `Access-Control-Allow-Origin` header (spec 17).
@@ -24,7 +24,7 @@ use ferrobase_build::{
 
 use super::{
     frames::{ClientPlatform, KEPT_PATCHES},
-    guard::protect,
+    guard::{PublicFile, protect},
     secret::SessionSecret,
 };
 use crate::static_files::{content_type, is_page_request, lookup_key, not_found, stub_response};
@@ -271,12 +271,16 @@ impl DevSite {
     /// GET and HEAD of `uri` (its query is not part of the path). A payload of a native engine needs `secret` in the
     /// header [`SECRET_HEADER`]: else 403, before the file is looked up. Each response has `Cache-Control: no-store`,
     /// `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and none has an
-    /// `Access-Control-Allow-Origin` header.
+    /// `Access-Control-Allow-Origin` header. The layer of the router removes the resource policy from a file of
+    /// `public/` ([`DevSite::is_public_file`], G117).
     pub fn respond(&self, method: &Method, uri: &Uri, headers: &HeaderMap, secret: &SessionSecret) -> Response {
         let mut response = self.answer(method, uri.path(), headers, secret);
         let out = response.headers_mut();
         out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         protect(out);
+        if (method == Method::GET || method == Method::HEAD) && self.is_public_file(uri.path()) {
+            response.extensions_mut().insert(PublicFile);
+        }
         response
     }
 
@@ -315,6 +319,18 @@ impl DevSite {
             return send(&(self.html.clone(), HTML), head);
         }
         not_found()
+    }
+
+    /// True when [`DevSite::respond`] answers `path` with a file of `public/`: the lookup of `answer`, where the page
+    /// and a built file of the same key come first. The layer of the router then answers it as `serve` does (G117).
+    #[must_use]
+    pub fn is_public_file(&self, path: &str) -> bool {
+        if path.starts_with(PAYLOAD_PATH) || path == REFRESH_PATH {
+            return false;
+        }
+        lookup_key(path).is_some_and(|key| {
+            key != "index.html" && !self.files.contains_key(&key) && !self.style.contains_key(&key) && self.public.contains_key(&key)
+        })
     }
 
     /// True when `path` is under the payload URL of the web engine: a LAN listener refuses it (it serves phones only).
@@ -771,6 +787,27 @@ mod tests {
         site.set_stylesheet(None, 4);
         assert_eq!(status(&site, "/assets/app-2.css"), StatusCode::NOT_FOUND);
         assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 4, false));
+    }
+
+    /// G117: only a file of `public/` that the site serves is a public file, and its answer has the mark.
+    #[test]
+    fn only_a_served_file_of_public_is_a_public_file() {
+        let app = ferrobase_testlog::private_tempdir();
+        std::fs::create_dir_all(app.path().join("public/.well-known")).unwrap();
+        for file in ["public/logo.png", "public/.well-known/x"] {
+            std::fs::write(app.path().join(file), "one").unwrap();
+        }
+        let mut site = DevSite::new("s1");
+        site.read_public(app.path()).unwrap();
+        site.set_build(&output(&[("assets/entry.js", "e")]), None, 2);
+        for path in ["/logo.png", "/.well-known/x", "/logo.png/"] {
+            assert!(site.is_public_file(path), "{path}");
+            assert!(get(&site, path).extensions().get::<PublicFile>().is_some(), "{path}");
+        }
+        for path in ["/", "/index.html", "/assets/entry.js", "/missing", "/about"] {
+            assert!(!site.is_public_file(path), "{path}");
+            assert!(get(&site, path).extensions().get::<PublicFile>().is_none(), "{path}");
+        }
     }
 
     #[tokio::test]

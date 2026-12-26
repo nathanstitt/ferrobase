@@ -38,6 +38,12 @@ struct State {
     server_entries: Mutex<crate::ServerEntries>,
     /// The client parts of each package (ruling 2), set by the caller beside the server entries.
     client_packages: Mutex<crate::ClientPackages>,
+    /// The map of the imports between packages by npm name (plan package-imports), set by the caller beside the
+    /// client packages.
+    package_imports: Mutex<crate::PackageImports>,
+    /// The build identity of the app (G85 ruling 2), set by the caller at each load of the app. A build reads it once,
+    /// for `ferrobase:packages` and `build.json`.
+    build_identity: Mutex<ferrobase_data::BuildIdentity>,
 }
 
 impl Default for CompileWatch {
@@ -62,6 +68,8 @@ impl CompileWatch {
             slow: Mutex::default(),
             server_entries: Mutex::default(),
             client_packages: Mutex::default(),
+            package_imports: Mutex::default(),
+            build_identity: Mutex::new(ferrobase_data::BuildIdentity::unknown()),
         }))
     }
 
@@ -101,6 +109,44 @@ impl CompileWatch {
     #[must_use]
     pub fn client_packages(&self) -> crate::ClientPackages {
         self.0.client_packages.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// This watch, with the map of the imports between packages `imports` (see [`CompileWatch::set_package_imports`]).
+    #[must_use]
+    pub fn with_package_imports(self, imports: crate::PackageImports) -> Self {
+        self.set_package_imports(imports);
+        self
+    }
+
+    /// Replaces the map of the imports between packages. A build whose caller gives none knows no package by its npm
+    /// name. Every clone of the watch sees it; a build reads it when it starts.
+    pub fn set_package_imports(&self, imports: crate::PackageImports) {
+        *self.0.package_imports.lock().unwrap_or_else(PoisonError::into_inner) = imports;
+    }
+
+    /// The map of the imports between packages (see [`CompileWatch::set_package_imports`]).
+    #[must_use]
+    pub fn package_imports(&self) -> crate::PackageImports {
+        self.0.package_imports.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// This watch, with the build identity `identity` (see [`CompileWatch::set_build_identity`]).
+    #[must_use]
+    pub fn with_build_identity(self, identity: ferrobase_data::BuildIdentity) -> Self {
+        self.set_build_identity(identity);
+        self
+    }
+
+    /// Replaces the build identity. A build whose caller gives none has [`ferrobase_data::BuildIdentity::unknown`].
+    /// Every clone of the watch sees it; a build reads it when it starts.
+    pub fn set_build_identity(&self, identity: ferrobase_data::BuildIdentity) {
+        *self.0.build_identity.lock().unwrap_or_else(PoisonError::into_inner) = identity;
+    }
+
+    /// The build identity (see [`CompileWatch::set_build_identity`]).
+    #[must_use]
+    pub fn build_identity(&self) -> ferrobase_data::BuildIdentity {
+        self.0.build_identity.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The time after which a compile is reported.

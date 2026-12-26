@@ -9,9 +9,13 @@ on:
     schedule:
         - cron: '17 5 * * *'
     workflow_dispatch:
-# A new commit on a pull request cancels the run of the commit before it; every commit of main runs to its end.
+# A new commit on a pull request cancels the run of the commit before it; every commit of main runs to its end. Only a
+# pull request shares a group: each other run (a push, the schedule, a run by hand) has a group of its own. GitHub keeps
+# only one pending run in a group and cancels the older pending run when a new one queues, also with cancel-in-progress
+# false: a shared group of main cancelled the waiting schedule run when a push of main queued (51330404771,
+# 51060043110), and a waiting push run when the next push or the schedule queued (51054011348, 51058723109).
 concurrency:
-    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Caches: only a run on main (a push or the schedule) saves a cache; every other run only restores, so that the caches
 # stay below the 10 GB of the repository (a larger total evicts caches, and then each job starts cold). The Rust caches
@@ -31,7 +35,7 @@ env:
 # and commit) changes: the cache key holds the hash of the script. The other jobs take them from its artifact
 # (.github/actions/hermesc).
 #
-# The Rust tests are built once for each platform (rust-build, `cargo nextest archive`); the five parts of the job rust
+# The Rust tests are built once for each platform (rust-build, `cargo nextest archive`); the seven parts of the job rust
 # run the archive with cargo-nextest, the tests of all binaries of the part at the same time. rust-lint has the format
 # and lint checks, clippy and the doc tests (nextest does not run doc tests). The client and browser tests take the
 # release binary of their platform from the `release` job (an artifact).
@@ -181,6 +185,9 @@ jobs:
             # Each temporary directory, of production and test code, is made with mode 0700, never with the umask.
             - run: tools/check-private-tempdir.sh
             - run: tools/check-private-tempdir-test.sh
+            # Production code parses JSON only through ferrobase_json, which refuses the token keys of serde_json.
+            - run: tools/check-json-boundary.sh
+            - run: tools/check-json-boundary-test.sh
             # Code reads the ferrobase keys of package.json only through the one list (ferrobase-config's app_keys.rs).
             - run: tools/check-package-json-keys.sh
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
@@ -194,6 +201,18 @@ jobs:
             - run: cargo clippy --workspace --lib --bins -- -D warnings
               env:
                   CARGO_BUILD_WARNINGS: deny
+            # Rustdoc warnings fail, with no features and with each `test-support` of the workspace. A new crate with
+            # that feature goes in the list.
+            - name: Rustdoc
+              env:
+                  RUSTDOCFLAGS: -D warnings
+              run: |
+                  cargo doc --workspace --no-deps --document-private-items
+                  features=$(printf '%s/test-support,' ferrobase ferrobase-auth ferrobase-backup ferrobase-build \
+                      ferrobase-config ferrobase-convert ferrobase-data ferrobase-js ferrobase-listen ferrobase-log \
+                      ferrobase-mail ferrobase-packages ferrobase-pkg-dav ferrobase-pkg-fbtest ferrobase-pkg-mailproto ferrobase-push \
+                      ferrobase-react-compiler ferrobase-router ferrobase-s3 ferrobase-sync ferrobase-tls)
+                  cargo doc --workspace --no-deps --document-private-items --features "${features%,}"
             # A release build of the router has no `test-support`: its test seams (the gates of a copy, a restore and an
             # open) must never exist in it. Only the normal edges: the self dev-dependency turns the feature on for the
             # tests. The step fails when a crate of that tree (ferrobase-router, or ferrobase or another one) has it.
@@ -215,6 +234,14 @@ jobs:
               working-directory: client
             - run: pnpm install --frozen-lockfile
               working-directory: example
+            # The checks of the e2e-native harness need no device, simulator, emulator or build: the tests of
+            # e2e-native/lib, the self-tests of its tools and `shellcheck -x` (tools/check-e2e-native-harness.sh lists
+            # the macOS-only ones). The second client test needs the node of the step above.
+            - uses: taiki-e/install-action@v2.91.6
+              with:
+                  tool: shellcheck@0.11.0
+            - name: The e2e-native harness checks
+              run: tools/check-e2e-native-harness.sh
             # The output of the doc tests also goes to a log, for the __eh_frame check.
             - name: Doc tests
               run: |
@@ -240,10 +267,12 @@ jobs:
             fail-fast: false
             matrix:
                 os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
-                # The tests of ferrobase-sync, the tests of ferrobase-build, the tests of the ferrobase crate in two parts
-                # (nextest partitions, by test), the tests of ferrobase-router (ruling 29: they start real shards and
-                # routers), and the tests of every other crate of the workspace.
-                part: [sync, build, server-1, server-2, router, rest]
+                # The tests of ferrobase-sync, the tests of ferrobase-build in two parts and the tests of the ferrobase
+                # crate in two parts (nextest partitions, by test), the tests of ferrobase-router (ruling 29: they start
+                # real shards and routers), and the tests of every other crate of the workspace. The tests of
+                # ferrobase-build are about 7,700 s of CPU (run 51500294199), most of it native builds of the One fixture:
+                # in one job on the 3 cores of a macOS runner that is more than 43 minutes.
+                part: [sync, build-1, build-2, server-1, server-2, router, rest]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 45
         steps:
@@ -271,8 +300,8 @@ jobs:
               if: matrix.part != 'sync'
               with:
                   node-version: 26
-            # The build tests (part `build`) and the build tests of the ferrobase crate read the client with its
-            # @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native e2e fixture (One
+            # The build tests (parts `build-1` and `build-2`) and the build tests of the ferrobase crate read the client
+            # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native e2e fixture (One
             # with the launcher patch) is read by the native tests of ferrobase-build (crates/ferrobase-build/tests/native.rs)
             # and by the native dev tests and the tests of `ota patch`, `ota embed` and `fingerprint` of the ferrobase
             # crate; CI builds no native binary and runs no device (e2e-native/run-dev.sh is a local command).
@@ -327,7 +356,8 @@ jobs:
               run: |
                   case "$PART" in
                       sync) set -- -E 'package(=ferrobase-sync)' ;;
-                      build) set -- -E 'package(=ferrobase-build)' ;;
+                      build-1) set -- -E 'package(=ferrobase-build)' --partition count:1/2 ;;
+                      build-2) set -- -E 'package(=ferrobase-build)' --partition count:2/2 ;;
                       server-1) set -- -E 'package(=ferrobase)' --partition count:1/2 ;;
                       server-2) set -- -E 'package(=ferrobase)' --partition count:2/2 ;;
                       router) set -- -E 'package(=ferrobase-router)' ;;
@@ -531,9 +561,30 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part == 'build'
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
+            # On Linux the test binary runs under gdb: a crash by a signal (a bare SIGSEGV once on arm) prints the stack
+            # of each thread and fails the step, so one run gives the cause. Without a crash gdb exits with the exit code
+            # of the tests.
             - name: dev-build-numbers
               if: matrix.part == 'build'
-              run: cargo test --release -p ferrobase-build --test numbers -- --ignored --nocapture 'dev_numbers::'
+              run: |
+                  bin=$(cargo test --release -p ferrobase-build --test numbers --no-run --message-format=json \
+                      | jq -r 'select(.reason == "compiler-artifact" and .target.name == "numbers" and .executable != null) | .executable')
+                  cd crates/ferrobase-build
+                  if [ "$RUNNER_OS" != Linux ]; then
+                      exec "$bin" --ignored --nocapture 'dev_numbers::'
+                  fi
+                  command -v gdb || { sudo apt-get update -q && sudo apt-get install -y -q gdb; }
+                  cat > "$RUNNER_TEMP/crash.gdb" <<'EOF'
+                  set print thread-events off
+                  handle SIGPIPE nostop noprint pass
+                  run
+                  if $_isvoid($_exitcode)
+                      thread apply all bt 60
+                      quit 1
+                  end
+                  quit $_exitcode
+                  EOF
+                  gdb -q -batch -x "$RUNNER_TEMP/crash.gdb" --args "$bin" --ignored --nocapture 'dev_numbers::'
             - name: dev-session-numbers
               if: matrix.part == 'session'
               run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture 'dev_numbers::'
@@ -579,9 +630,15 @@ jobs:
               working-directory: client
             - run: pnpm install --frozen-lockfile
               working-directory: example
+            # `@ferrobase/playwright` links the client; its own TypeScript is checked below.
+            - run: pnpm install --frozen-lockfile
+              working-directory: playwright
             # The TypeScript of `e2e` checks the two files of the dev client (`tools/dev-client`).
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
+            # The fixture specs and `@ferrobase/playwright` against the types of stock Playwright (the way back).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e/stock
             # The native e2e fixture's own TypeScript, with the client sources that it links (ruling after Task 20 of
             # part 5c).
             - run: pnpm install --frozen-lockfile
@@ -591,6 +648,18 @@ jobs:
             - run: pnpm exec tsc --noEmit
               working-directory: client
             - run: pnpm exec tsc --noEmit
+              working-directory: playwright
+            - run: pnpm exec tsc --noEmit
+              working-directory: example
+            # The server code of `notes` with only the schemas that it can address (its test files run in Node and are
+            # left out; the app's project checks them).
+            - run: pnpm exec tsc --noEmit -p packages/notes/server
+              working-directory: example
+            # `drive` is its own project, and so is its server code: each reads the paths of its peer `notes` from
+            # `packages/drive/tsconfig.ferrobase.json` (spec 14.4.6). The projects of `types_command`'s tsc tests.
+            - run: pnpm exec tsc --noEmit -p packages/drive
+              working-directory: example
+            - run: pnpm exec tsc --noEmit -p packages/drive/server
               working-directory: example
             # The native file of the updates module (client/src/updates.native.ts) against One's and React Native's
             # types: the client has no `one`, so its own tsc leaves the file out.
@@ -602,11 +671,15 @@ jobs:
             - run: pnpm exec tsc --noEmit
               working-directory: crates/ferrobase-js/tests/fixtures/boards
             # The generated files of each package of the example app are current: `ferrobase types` writes nothing that
-            # changes them. The env file of `drive` also holds the registry types of its peer `dav`.
+            # changes them. The env files of `drive`, `calendar` and `contacts` also hold the registry types of their peer `dav`; the
+            # `tsconfig.ferrobase.json` of `drive` holds the paths of its peer `notes`, and `ferrobase-installed.json` is the
+            # list that the vite plugin reads.
             - run: ./target/release/ferrobase types --app example
-            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/driveref/server
+            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/driveref/server example/packages/calendar/server example/packages/contacts/server example/packages/drive/tsconfig.ferrobase.json example/ferrobase-installed.json
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
+            - run: pnpm exec tsc --noEmit -p tsconfig.typecheck.json
+              working-directory: e2e/stock
             - run: pnpm exec tsc --noEmit
               working-directory: e2e-native/fixture
             # `vitest run` of the client includes tests/testing.test.ts (the harness `@ferrobase/client/testing`, with the
@@ -721,7 +794,9 @@ jobs:
         runs-on: ${{ matrix.os }}
         # On Linux the job runs in the Playwright image: it has the browsers and their system packages, so no step
         # downloads them (an apt download of 222 MB from a slow mirror stopped a run at the 10 minutes of its step). The
-        # tag is the Playwright version of e2e/pnpm-lock.yaml; the first step checks it. macOS has no containers.
+        # suites run under Flashwright (e2e/package.json), whose browser builds are those of a stock Playwright version;
+        # the tag is that version, and tools/check-playwright-image.sh checks it after the installs. macOS has no
+        # containers.
         container: ${{ startsWith(matrix.os, 'ubuntu') && 'mcr.microsoft.com/playwright:v1.65.1-noble' || '' }}
         timeout-minutes: 45
         env:
@@ -729,15 +804,6 @@ jobs:
             FERROBASE_E2E_GENERATE_APP: target/generate-app/generate_app
         steps:
             - uses: actions/checkout@v4
-            - name: The Playwright image has the version of the lock file
-              run: |
-                  lock="$(sed -n 's/^  playwright@\([0-9.]*\):$/\1/p' e2e/pnpm-lock.yaml | sort -u)"
-                  image="$(sed -n 's|.*mcr\.microsoft\.com/playwright:v\([0-9.]*\)-noble.*|\1|p' .github/workflows/ci.yml | sort -u)"
-                  echo "lock file: $lock; image: $image"
-                  if [ -z "$lock" ] || [ "$lock" != "$image" ]; then
-                      echo "error: set the tag of the Playwright image in ci.yml to the version of e2e/pnpm-lock.yaml" >&2
-                      exit 1
-                  fi
             # The image runs as root, but the runner sets HOME to /github/home, which the user of the runner owns; Firefox
             # refuses to start as root with a HOME that root does not own.
             - if: runner.os == 'Linux'
@@ -768,8 +834,19 @@ jobs:
                   node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: example
+            # `@ferrobase/playwright` (e2e links it) links the client from its own node_modules.
+            - run: pnpm install --frozen-lockfile
+              working-directory: playwright
+            # Flashwright (the npm alias of `@playwright/test`).
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
+            # Stock `@playwright/test`, for the stock run of the fixture specs below: the way back to stock Playwright.
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e/stock
+            # The image tag, the stock version, the Flashwright version of e2e/ and playwright/, and the browser builds of
+            # Flashwright agree (the script says how).
+            - name: The Playwright image has the browser builds of Flashwright
+              run: tools/check-playwright-image.sh
             # uniwind and Tailwind for the browser test of the uniwind adapter, and Tailwind for e2e/dev.spec.ts (its
             # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
@@ -778,11 +855,18 @@ jobs:
             # this node_modules).
             - run: pnpm install --frozen-lockfile
               working-directory: e2e-native/fixture
-            # macOS only (Linux has the image). Firefox and WebKit for the storage tests (playwright.storage.config.ts).
-            # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
+            # macOS only (Linux has the image). The browsers of Flashwright, Firefox and WebKit too for the storage tests
+            # (playwright.storage.config.ts). The download hung once for the 90 minutes of the job limit. A hang now
+            # fails after 10 minutes.
             - run: pnpm exec playwright install chromium firefox webkit
               if: runner.os == 'macOS'
               working-directory: e2e
+              timeout-minutes: 10
+            # The Chromium of stock Playwright for e2e/stock: the same build as that of Flashwright (the check above), so
+            # this finds it installed and downloads nothing.
+            - run: pnpm exec playwright install chromium
+              if: runner.os == 'macOS'
+              working-directory: e2e/stock
               timeout-minutes: 10
             # Each spec of e2e/ runs, `server-code.spec.ts` (the hooks and the job of the example app) among them.
             - run: pnpm exec playwright test
@@ -790,6 +874,15 @@ jobs:
             # The tests of the example app again, on the `--prebuilt` path (the build in a directory, then `serve --prebuilt`).
             - run: pnpm exec playwright test -c playwright.prebuilt.config.ts
               working-directory: e2e
+            # The specs of `@ferrobase/playwright` on the example app: one test server for each of two workers.
+            - run: pnpm exec playwright test -c playwright.fixture.config.ts
+              working-directory: e2e
+            # The same specs under stock Playwright (e2e/stock/playwright.config.ts): the way back is tested.
+            - run: pnpm exec playwright test
+              working-directory: e2e/stock
+            # No orphans: a killed worker or an interrupted runner of `@ferrobase/playwright` leaves no test server.
+            - run: pnpm test
+              working-directory: playwright
             # IndexedDB in Chromium, Firefox and WebKit (no Ferrobase server).
             - run: pnpm exec playwright test -c playwright.storage.config.ts
               working-directory: e2e
@@ -797,7 +890,9 @@ jobs:
               if: failure()
               with:
                   name: playwright-${{ matrix.os }}
-                  path: e2e/test-results
+                  path: |
+                      e2e/test-results
+                      e2e/stock/test-results
                   if-no-files-found: ignore
     build-id-agree:
         # The output is deterministic: the same app, built with React Compiler on, gives the same build id and the same

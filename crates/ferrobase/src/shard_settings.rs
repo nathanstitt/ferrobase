@@ -45,8 +45,9 @@ pub const KEYS: &[KeySpec] = &[
 /// The default of `shard.maxOrgs`, from the measurement of Task 11 of plan 9-1 (`tests/shard_measure.rs`, macOS, a
 /// release build): an org of the example app adds about 10.6 MiB of resident memory and 10 threads to a shard, so the
 /// resident size reaches 75% of the default `shard.memoryMb` (6144 MiB) at about 556 orgs, rounded down to a multiple
-/// of 10. With the default sizes of an org (144 MiB of limits), the memory check of `shard.memoryMb` stops the opens
-/// first, at 56 orgs: this cap binds only when an operator sets a higher `shard.memoryMb` or smaller sizes.
+/// of 10. With the default sizes of an org and its 2 idle runtimes (200 MiB of limits and growth caps), the memory check
+/// of `shard.memoryMb` stops the opens first, at 40 orgs: this cap binds only when an operator sets a higher
+/// `shard.memoryMb` or smaller sizes.
 pub const DEFAULT_MAX_ORGS: usize = 550;
 
 /// The default of `shard.maxKeptRuntimes`: the sum of the kept runtimes of all orgs (ruling 12).
@@ -55,8 +56,8 @@ pub const DEFAULT_MAX_KEPT_RUNTIMES: usize = 32;
 /// The default of `shard.memoryMb`: the memory of the server code of all orgs, in MiB, that the check at an open counts.
 pub const DEFAULT_MEMORY_MB: u64 = 8192;
 
-/// The most orgs that `shard.maxOrgs` takes.
-const MAX_ORGS: u64 = 100_000;
+/// The most orgs that `shard.maxOrgs` takes: the bound of the protocol, which the router reads too.
+const MAX_ORGS: u64 = ferrobase_shard_protocol::MAX_ORGS;
 
 /// The sizes of the server code and of the database readers of each org of a shard (ruling 11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +72,7 @@ pub struct OrgSizes {
     pub runtime_memory_mb: usize,
     /// `shard.org.sharedCallMemoryMb`: `serverCode.sharedCallMemoryMb` of each org, 16.
     pub shared_call_memory_mb: usize,
-    /// `shard.org.sharedThreadMemoryMb`: `serverCode.sharedThreadMemoryMb` of each org, 64 (4 places).
+    /// `shard.org.sharedThreadMemoryMb`: `serverCode.sharedThreadMemoryMb` of each org, 80 (4 places).
     pub shared_thread_memory_mb: usize,
     /// `shard.org.readers`: the database readers of each org at the open, and the most idle ones, 2.
     pub readers: usize,
@@ -85,7 +86,7 @@ impl Default for OrgSizes {
             shared_threads: 1,
             runtime_memory_mb: 64,
             shared_call_memory_mb: 16,
-            shared_thread_memory_mb: 64,
+            shared_thread_memory_mb: 80,
             readers: 2,
         }
     }

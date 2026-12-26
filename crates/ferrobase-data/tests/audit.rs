@@ -43,7 +43,12 @@ fn audit() -> CollectionName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &audit_fixture::core_audit()).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), DEMO).unwrap()).unwrap();
-    let entry = AuditEntry { fields: vec!["title".into(), "body".into(), "project".into()], parent: Some("project".into()) };
+    let entry = AuditEntry {
+        fields: vec!["title".into(), "body".into(), "project".into()],
+        redact: Vec::new(),
+        parent: Some("project".into()),
+        readers: ferrobase_data::AuditReaders::Rule,
+    };
     schema.set_audit(AuditSet::new([(items(), entry)]));
     schema.validate().unwrap();
     schema
@@ -230,6 +235,23 @@ fn remove(collection: CollectionName, short: &str) -> Op {
     Op::Delete { collection, id: RowId::from(test_id(short)) }
 }
 
+/// An audit entry holds no long value, so it never makes a row above the store limit: a write of a long audited field
+/// succeeds, and its entry holds the markers with the sizes.
+#[test]
+fn a_large_update_of_an_audited_field_succeeds_and_its_entry_holds_markers() {
+    let fx = open();
+    let ten = 10 * 1_048_576;
+    let (old, new) = ("o".repeat(ten), "n".repeat(ten));
+    fx.db.write(&alice(), vec![insert("big", &old)]).unwrap();
+
+    let seq = fx.db.write(&alice(), vec![set("big", "title", &new)]).expect("the update of an audited field");
+
+    let rows = audited_at(&fx.db, seq);
+    assert_eq!(rows.len(), 1, "one entry");
+    let marker = serde_json::json!({ "_truncated": ten + 2 });
+    assert_eq!(rows[0].changes, serde_json::json!({ "title": [marker, marker] }));
+}
+
 /// One stored audit row, with no `id` and no `at`.
 #[derive(Debug, PartialEq)]
 struct Audited {
@@ -320,9 +342,10 @@ fn a_raw_sql_update_writes_a_row() {
 #[test]
 fn a_transaction_of_server_code_writes_its_rows_at_its_commit() {
     let fx = open();
-    let tx = fx.db.transaction(alice_origin("audit-tx"), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let tx =
+        crate::scripted::full_transaction(&fx.db, alice_origin("audit-tx"), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     for ops in [vec![insert("t1", "one")], vec![set("t1", "title", "two")]] {
-        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops }), TxReply::Written(_)));
+        assert!(matches!(tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops }), TxReply::Written(_)));
     }
     let reply = tx.request(TxRequest::Commit { key: None });
     let TxReply::Committed(seq) = reply else { panic!("the transaction commits: {reply:?}") };
@@ -410,7 +433,8 @@ fn a_batch_that_a_hook_rejects_writes_no_row() {
     let replies = Arc::new(Mutex::new(Vec::new()));
     let kept = replies.clone();
     let hook: Script = Arc::new(move |_, tx, session, _| {
-        let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![set("k1", "title", "hook")] }, session);
+        let reply =
+            tx.serve(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![set("k1", "title", "hook")] }, session);
         kept.lock().unwrap().push(matches!(reply, TxReply::Written(_)));
         Err(HookError::Rejected { reason: "no".into(), message: "no".into(), field: None })
     });
@@ -553,6 +577,31 @@ fn a_system_write_of_the_control_socket_records_the_kind_cli() {
             cli(system_row(changed, "update", "c1", None, json!({ "title": ["a", "b"] }))),
         ]
     );
+}
+
+/// D16b (plan small-fixes-6, Task 3): a system write that a signed-in user caused (`system_write_checked_by` with
+/// `Some(alice)`, as an admin route) has alice as the caller of its commit, and its audit rows record the kind `user`
+/// with her id, in place of the kind that it is given. The twin with `None` keeps no caller and the kind `system`.
+#[test]
+fn a_system_write_that_a_user_caused_records_that_user() {
+    let fx = open();
+
+    let (by, ()) =
+        fx.db.system_write_checked_by(ActorKind::System, Some(alice()), |_| Ok(()), vec![insert("u1", "a")], |_| Ok(())).unwrap();
+    let (plain, ()) =
+        fx.db.system_write_checked_by(ActorKind::System, None, |_| Ok(()), vec![set("u1", "title", "b")], |_| Ok(())).unwrap();
+
+    let by_alice = |row: Audited| Audited { actor_kind: "user".into(), actor: Some(test_id("alice")), ..row };
+    assert_eq!(
+        audited(&fx.db),
+        [
+            by_alice(system_row(by, "create", "u1", None, json!({ "title": [null, "a"] }))),
+            system_row(plain, "update", "u1", None, json!({ "title": ["a", "b"] })),
+        ]
+    );
+    let callers: Vec<(u64, Option<User>)> =
+        fx.commits.lock().unwrap().iter().filter(|c| [by, plain].contains(&c.seq)).map(|c| (c.seq, c.origin.caller.clone())).collect();
+    assert_eq!(callers, [(by, Some(alice())), (plain, None)]);
 }
 
 /// D17 (Task 3): a write that names an enabled user as its actor (`Origin::actor`) records that user, also when it has

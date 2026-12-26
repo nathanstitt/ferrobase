@@ -28,18 +28,20 @@ async function settle(done: () => boolean): Promise<void> {
     }
 }
 
-/** An auth module whose requests wait until the test answers them, by path. */
+/** An auth module whose requests wait until the test answers them, by path, the oldest of a path first. */
 function heldAuth() {
-    const held = new Map<string, (response: Response) => void>()
+    const held = new Map<string, ((response: Response) => void)[]>()
     const fetch = ((input: string) =>
         new Promise<Response>((resolve) => {
-            held.set(new URL(input).pathname, resolve)
+            const path = new URL(input).pathname
+            held.set(path, [...(held.get(path) ?? []), resolve])
         })) as typeof globalThis.fetch
     const auth = createAuth({ url: 'http://auth.test', storage: memoryStorage(), plainStorage: memoryStorage(), fetch })
     const respond = (path: string, response: Response) => {
-        const resolve = held.get(`/api/auth/${path}`)
+        const [resolve, ...rest] = held.get(`/api/auth/${path}`) ?? []
         if (resolve === undefined) throw new Error(`no request of ${path}`)
-        held.delete(`/api/auth/${path}`)
+        if (rest.length === 0) held.delete(`/api/auth/${path}`)
+        else held.set(`/api/auth/${path}`, rest)
         resolve(response)
     }
     return { auth, held, respond }
@@ -113,13 +115,15 @@ describe('the token of a hello', () => {
         // After a refused `hello` the token in memory is no good: the source starts a refresh.
         const token = link.tokenFor('refused')
         await settle(() => held.has('/api/auth/refresh'))
-        // The server call of the sign-out stays held: the state is `signingOut` while the refresh ends.
+        // The server call of the sign-out stays held while the refresh ends. It first asks whose the cookie is.
         const signedOut = auth.signOut()
-        await settle(() => held.has('/api/auth/sign-out'))
+        await settle(() => held.get('/api/auth/refresh')?.length === 2)
         respond('refresh', noRefreshToken())
         expect(await token).toBeNull()
+        respond('refresh', answer(200, SESSION))
+        await settle(() => held.has('/api/auth/sign-out'))
         respond('sign-out', answer(200, {}))
-        await signedOut
+        expect((await (await signedOut).server).serverEnded).toBe(true)
     })
 })
 

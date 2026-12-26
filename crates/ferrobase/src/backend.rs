@@ -16,7 +16,7 @@ use ferrobase_auth::{
 };
 use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::files::{Files, FilesOp};
-use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, PackageRow, Schema, SystemTimer, WriterPanicked, grants::Grants};
+use ferrobase_data::{Database, Durability, HookTimer, Options, PackageRow, Schema, SystemTimer, WriterPanicked, grants::Grants};
 use ferrobase_js::channels::AppChannels;
 use ferrobase_js::{Bundle, Cron, Jobs, PackageConfig, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{MigrationFile, PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
@@ -29,6 +29,9 @@ use ferrobase_sync::{
 
 use ferrobase_mail::templates::Templates;
 
+use crate::thumbs_bridge::AppThumbService;
+use crate::thumbs_http::ThumbWork;
+
 use crate::{
     Settings,
     app::{App, Package},
@@ -37,9 +40,9 @@ use crate::{
     core_package,
     file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
-    live::CommitCell,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
+    offboard::StartedPackages,
     operation::base_set,
     package_secrets::AuthPackageSecrets,
     push_service::PushService,
@@ -74,6 +77,9 @@ pub(crate) struct AuthInputs {
     /// auth service gets them.
     wrapped: Vec<PackageWrapped>,
     pub timer: Arc<dyn Timer>,
+    /// Whether the auth service of each backend counts the limits of spec 14.2. `Counted` from [`AuthInputs::new`]; only
+    /// the start of a harness (`ferrobase test-server`) sets the value of its harness (plan test-e2e, Task 5c).
+    pub throttles: ferrobase_auth::throttle::Throttles,
 }
 
 impl AuthInputs {
@@ -97,6 +103,7 @@ impl AuthInputs {
             first: std::sync::Mutex::new(Some(master)),
             wrapped,
             timer,
+            throttles: ferrobase_auth::throttle::Throttles::Counted,
         }
     }
 
@@ -277,7 +284,7 @@ impl BackendInputs {
     /// build or load, migrations that cannot be read.
     pub(crate) async fn load(
         app_dir: &Path,
-        manager_roles: &[String],
+        manager_roles: &crate::core_package::ManagerRoles,
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
@@ -287,7 +294,8 @@ impl BackendInputs {
     }
 
     /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
-    /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c).
+    /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c) and
+    /// the audit set.
     /// `operator` is the rows of `_packages` of the data directory (ruling 36 of plan 4c), or `&[]` with no data directory.
     ///
     /// # Errors
@@ -296,7 +304,7 @@ impl BackendInputs {
     pub(crate) async fn load_reading(
         app_dir: &Path,
         read: &mut BTreeSet<PathBuf>,
-        manager_roles: &[String],
+        manager_roles: &crate::core_package::ManagerRoles,
         rust: RustPackages,
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
@@ -342,14 +350,17 @@ impl BackendInputs {
         }
     }
 
-    /// True when the compiled schemas, the server module (its code and its map), the stored step modules and the list of migration files
-    /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
-    /// bytes: a changed, new or removed template is a change).
+    /// True when the compiled schemas, the server module (its code and its map), the stored step modules, the build
+    /// identity that server code reads and the list of migration files (package, name, text) are equal, and so are the
+    /// files of `<app>/mail/` that the loader reads (their names and bytes: a changed, new or removed template is a
+    /// change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && self.bundle.step_modules == other.bundle.step_modules
             && self.bundle.grants == other.bundle.grants
+            && self.bundle.build == other.bundle.build
+            && self.bundle.route_memory == other.bundle.route_memory
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -413,6 +424,9 @@ pub(crate) struct Backend {
     pub pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database stops.
     pub jobs: Arc<Jobs>,
+    /// The after runner (ruling 8 of g88): it runs the `after` rows that the commits store. Its drop stops it, before the
+    /// database stops; a run that the drop cuts runs again at the next start.
+    pub after: Arc<Jobs>,
     /// The scheduler of the cron: it enqueues jobs, so it stops before the job runner. `None` for the backend of a seed run:
     /// a cron fire is the time of the system, and a seed run has none.
     pub cron: Option<Arc<Cron>>,
@@ -438,6 +452,8 @@ pub(crate) struct Backend {
     /// made one time here, and each `PackageConvert` of the org gets a clone of it: a start of the Rust packages keeps
     /// it, and another backend (another org of a shard) has its own.
     pub convert_background: ferrobase_convert::service::BackgroundGate,
+    /// The one thumbnail work of the process or of the dev session: the thumbnail route and server code share it.
+    pub thumbs: Arc<ThumbWork>,
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
@@ -455,8 +471,9 @@ pub(crate) struct Backend {
     /// The after-append triggers of the Rust packages, declared by [`finish_backend`]; the start of the packages turns
     /// each one on or off.
     pub yjs_triggers: RustYjsTriggers,
-    /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
-    pub commit: Arc<CommitCell>,
+    /// The Rust packages that started, as [`Backend::rust_functions`]: the offboard source of the auth service of this
+    /// backend reads this table, and the start of the Rust packages fills it.
+    pub started_packages: StartedPackages,
     /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
     /// operation of `serve`, and each Rust package publishes through it.
     pub channels: Arc<HubChannels>,
@@ -523,7 +540,9 @@ impl Backend {
             mail: self.mail.clone(),
             push: self.push.clone(),
             convert: self.convert.clone(),
+            thumbs: self.thumbs.clone(),
             jobs: self.jobs.clone(),
+            after: self.after.clone(),
             timer: self.pool.hook_timer(),
         }
     }
@@ -555,7 +574,7 @@ impl Backend {
     ) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
+        let Backend { hub, database, pool, jobs, after, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -600,9 +619,11 @@ impl Backend {
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
         hub.attach_calls(Arc::new(ferrobase_sync::calls::NoCalls));
         // The runner stops first, so that it claims no job; a run that it cuts stays `running`, and the next start
-        // recovers it (spec 11.5 of part 3). The scheduler stops before it: it only enqueues jobs.
+        // recovers it (spec 11.5 of part 3). The scheduler stops before it: it only enqueues jobs. The after runner stops
+        // with it, in the same way.
         drop(cron);
         drop(jobs);
+        drop(after);
         // `shutdown` waits for the writer thread and for each read that runs, and the drop of the pool joins its threads:
         // not on an async worker thread. At the limit the thread goes on, with no one to wait for it.
         let shutdown = ferrobase_log::spawn_blocking(move || {
@@ -625,7 +646,7 @@ impl Backend {
 type ShutdownEnd = std::sync::mpsc::Receiver<Result<(), WriterPanicked>>;
 
 /// Stops `database` on a thread of its own and waits for it with `wait` ([`STOP_LIMIT`] in the product; a test gives a
-/// wait that it ends): the failure path of [`start_backend`], which is not async. At the limit the thread goes on, with no
+/// wait that it ends): the failure path of `start_backend`, which is not async. At the limit the thread goes on, with no
 /// one to wait for it.
 fn shutdown_within(
     database: Arc<Database>,
@@ -694,10 +715,11 @@ impl StartFailure {
 #[cfg(test)]
 pub(crate) fn start_backend(inputs: &BackendInputs, data: &Path, auth: &AuthInputs, settings: &Settings) -> Result<Backend, StartFailure> {
     let convert = Arc::new(crate::convert_settings::service_of(settings.convert).map_err(StartFailure::Unchanged)?);
-    start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), &convert, |_| {})
+    let shared = SharedWork { convert, thumbs: Arc::new(ThumbWork::new()) };
+    start_backend_with(inputs, data, auth, settings, &ferrobase_js::EngineCounts::new(), &shared, |_| {})
 }
 
-/// [`start_backend`] that gives the database to `opened` as soon as it is open, before its migrations: the dev session
+/// `start_backend` that gives the database to `opened` as soon as it is open, before its migrations: the dev session
 /// keeps a weak reference to it, so that a last close at a second signal reaches a start that still runs (review 29).
 /// It blocks (the load of the pool, the writer): the dev session runs it on a blocking thread, inside the runtime that
 /// runs the job runner. The pool gets the engine counts `counts` of the session or the command that starts it.
@@ -707,15 +729,13 @@ pub(crate) fn start_backend_with(
     auth: &AuthInputs,
     settings: &Settings,
     counts: &Arc<ferrobase_js::EngineCounts>,
-    convert: &Arc<ferrobase_convert::service::Convert>,
+    shared: &SharedWork,
     opened: impl FnOnce(&Arc<Database>),
 ) -> Result<Backend, StartFailure> {
     let timer = crate::hook_timer(settings);
     // Before the database opens: a bundle that does not load leaves it as it was.
-    let pool_settings = inputs
-        .app
-        .pool_settings(settings.server_code.pool(&inputs.app), inputs.package_config.clone(), counts)
-        .map_err(StartFailure::Unchanged)?;
+    let pool_settings =
+        inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone(), counts).map_err(StartFailure::Unchanged)?;
     let pool = Pool::start_with_timer(inputs.bundle.clone(), Arc::new(inputs.app.schema.clone()), pool_settings, timer.clone())
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))
         .map_err(StartFailure::Unchanged)?;
@@ -728,7 +748,12 @@ pub(crate) fn start_backend_with(
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
-    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert };
+    // `dev` keeps no captured mail in memory (plan test-e2e, owner answer 1): the mails hold live links and tokens. A `dev`
+    // start has no harness, so `mail_kept` gives `None`: the one rule of `test_server::mail_kept` and its test cover it.
+    let keep_mail = crate::test_server::mail_kept(settings);
+    let SharedWork { convert, thumbs } = shared;
+    let with =
+        ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert, thumbs, keep_mail };
     let mut backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.
@@ -771,9 +796,6 @@ pub(crate) struct OpenedBackend {
     /// True when `finish_backend` writes the mark `_meta('dev', 1)` after the migrations: a fresh seed run and each backend
     /// start of `dev` (ruling 17).
     pub(crate) dev_mark: bool,
-    /// The cell whose pool gets each commit (`on_commit`, ruling 16 of plan 4c): the pool of the open, until the swap of an
-    /// operation of `serve` replaces it.
-    pub(crate) commit: Arc<CommitCell>,
     /// The pool source of the job runner and the scheduler: `serve` sets the source of its live generation; with none, they
     /// run on the pool of this backend.
     pub(crate) source: Option<ferrobase_js::JobsPoolSource>,
@@ -799,6 +821,17 @@ pub(crate) struct Services {
     pub(crate) hub: Arc<Hub>,
     /// The after-append triggers of the Rust packages: one table for each pool of the backend.
     pub(crate) yjs_triggers: RustYjsTriggers,
+    /// The thumbnail work of the thumbnail route, which `files.get` with `thumb` shares.
+    pub(crate) thumbs: Arc<ThumbWork>,
+}
+
+/// The work that each backend of one process or dev session shares.
+#[derive(Clone)]
+pub(crate) struct SharedWork {
+    /// The one convert service: one set of places.
+    pub(crate) convert: Arc<ferrobase_convert::service::Convert>,
+    /// The one thumbnail work: one set of decode limits for the thumbnail route and server code.
+    pub(crate) thumbs: Arc<ThumbWork>,
 }
 
 /// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
@@ -815,10 +848,17 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     // file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
     pool.attach_token_key(Arc::new(MasterTokenKey::of(&services.auth)));
     pool.attach_files(services.files.clone());
+    // The clock of the system: the database of a seed run has a clock that does not move, so a wait on it would not end.
+    pool.attach_thumbs(Arc::new(AppThumbService { work: services.thumbs.clone(), clock: Arc::new(ferrobase_data::SystemClock) }));
     // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
     pool.attach_mail(services.mail.clone());
     // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
     pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
+    // The checks and the mail of an email-proof code, and class T of a redeem in a route call (the package-sessions
+    // design). The code mail goes through the app mail, with its limits.
+    pool.attach_sessions(Arc::new(crate::package_sessions_service::PackageSessionsService::of(&services.auth, services.mail.clone())));
+    // `auth.admin.remove` and `auth.removeSelf` of a route, an rpc and a listener call delete as the user of the call.
+    pool.attach_auth_delete(Arc::new(crate::auth_delete_service::AuthDeleteService::of(&services.auth)));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
@@ -880,7 +920,8 @@ fn hub_limits(settings: &Settings) -> Limits {
         max_connections_per_user: sync.max_connections_per_user,
         max_closing_sockets: sync.max_closing_sockets,
         max_calls_in_flight: sync.max_calls_in_flight,
-        call_limit: server_code.call_limit,
+        // `ready.limits.callLimitMs` is the longest time that a call can take: the wall backstop (ruling 16 of g88).
+        call_limit: server_code.call_wall_limit,
         ping_interval: sync.ping_interval,
         idle_timeout: sync.idle_timeout,
         aggregate_interval: sync.aggregate_interval,
@@ -921,16 +962,14 @@ pub(crate) fn open_backend_checking(
         write_key_retention: retention.write_keys,
         generation_checks,
     });
-    // A fresh seed run (ruling 7): one job at a time, and a job starts only when no `after` run is queued or running.
+    // A fresh seed run (ruling 7): one job at a time, and a job starts only when the after runner has no `after` row that
+    // runs or is due.
     let jobs = match seed {
         Some(_) => ferrobase_js::JobSettings { concurrency: 1, wait_for_after: true, ..server_code.jobs() },
         None => server_code.jobs(),
     };
-    // Each commit goes to the hub first, then to the `after` listener of the pool of the cell (the pool of this open, until
-    // the swap of an operation of `serve` replaces it). Neither waits (spec 9.4 of part 3).
-    let commit = CommitCell::new();
-    commit.set(&pool);
-    let (to_hub, after) = (hub.on_commit(), commit.listener());
+    // The commits store the `after` runs of the hooks of this pool (until the swap of an operation of `serve` publishes
+    // the hooks of a new pool): the pool publishes them when the database is attached (ruling 4 of g88).
     // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f of 1c). The database opens before
     // the service, so the cell keeps the changes until `attach`.
     let user_changes = UserChanges::new();
@@ -938,10 +977,7 @@ pub(crate) fn open_backend_checking(
     let mut options = Options {
         packages: Some(Arc::new(packages)),
         on_user_changes: user_changes.callback(),
-        on_commit: Box::new(move |commit: Arc<Commit>| {
-            to_hub(commit.clone());
-            after(commit);
-        }),
+        on_commit: hub.on_commit(),
         // A raise (rows changed with no `_seq`) closes each sync connection, so that each client takes snapshots.
         on_raise: hub.on_raise(),
         // The Yjs appends of a row transaction make each open room of their documents load again (ruling 14).
@@ -956,6 +992,7 @@ pub(crate) fn open_backend_checking(
         readers: storage.readers,
         row_limits,
         hook_limits: server_code.hooks(),
+        max_change_bytes: server_code.max_change_bytes,
         hook_timer: timer,
         ..Options::default()
     };
@@ -1001,7 +1038,6 @@ pub(crate) fn open_backend_checking(
         user_changes,
         seeded: seed.is_some(),
         dev_mark: seed.is_some(),
-        commit,
         source: None,
         rust_triggers,
     })
@@ -1019,14 +1055,17 @@ fn rust_triggers_of(app: &App) -> anyhow::Result<Vec<CheckedTrigger>> {
     Ok(triggers)
 }
 
-/// What [`finish_backend`] opens the services with: the settings of files, mail and push, and the one convert service
-/// that the backend shares.
+/// What [`finish_backend`] opens the services with: the settings of files, mail and push, the one convert service that
+/// the backend shares, and the number of captured mails that the mail service keeps in memory (`MailService::open`):
+/// `Some` only for a start of `ferrobase test-server` ([`crate::test_server::mail_kept`]).
 #[derive(Clone, Copy)]
 pub(crate) struct ServiceSettings<'a> {
     pub(crate) files: &'a FileSettings,
     pub(crate) mail: &'a MailSettings,
     pub(crate) push: &'a PushSettings,
     pub(crate) convert: &'a Arc<ferrobase_convert::service::Convert>,
+    pub(crate) thumbs: &'a Arc<ThumbWork>,
+    pub(crate) keep_mail: Option<usize>,
 }
 
 /// The last steps of a start: migrate, make the auth tables and set the guard, compare, read the schema version, attach
@@ -1044,22 +1083,9 @@ pub(crate) fn finish_backend(
     with: &ServiceSettings<'_>,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
-    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert } = *with;
-    let OpenedBackend {
-        hub,
-        database,
-        pool,
-        db_dir,
-        jobs,
-        step_limit,
-        user_changes,
-        seeded,
-        dev_mark,
-        commit,
-        source,
-        channels,
-        rust_triggers,
-    } = opened;
+    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, thumbs, keep_mail } = *with;
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, source, channels, rust_triggers } =
+        opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     let yjs_triggers = RustYjsTriggers::default();
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
@@ -1069,11 +1095,16 @@ pub(crate) fn finish_backend(
         (false, true) => base_set::Hint::Dev,
         (false, false) => base_set::Hint::Serve,
     };
+    let started_packages = StartedPackages::default();
     let started = after_open(inputs, &database, &db_dir, steps, pre_migration, hint).and_then(|(schema_version, ledger, seq)| {
         if dev_mark {
             mark_dev(&database).map_err(StartFailure::After)?;
         }
         hub.attach(database.clone(), schema_version.clone());
+        // `attach` publishes the set of `after` hooks (g88). No hooked record write can commit between the open and here:
+        // the migrations and their data steps write on the raw connection of the writer, with change capture off (no
+        // hook runs), `mark_dev` writes a meta row, and no client or server code has the database yet (the hub has no
+        // server code, and the pool gets the database only here). So no commit misses its `after` rows.
         pool.attach(database.clone());
         // The audit entries of the JS packages (registry `ferrobase.audit`), before the first write of a client or of server
         // code. The load checked them against this schema, so a refusal here is a bug: the start stops. The stamp is 0, the
@@ -1090,9 +1121,16 @@ pub(crate) fn finish_backend(
         // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
         let credentials = AuthCredentials::new(PASSWORD_KEY);
         let hello = auth.settings.public_url.host_str().unwrap_or("localhost");
-        let mail = MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock())
-            .map_err(StartFailure::After)?;
+        let mail =
+            MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock(), keep_mail)
+                .map_err(StartFailure::After)?;
         let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
+        // Each backend runs user deletes (`serve`, `dev` and the seed runs): the CLI with no server opens no backend, so it
+        // has no source and refuses them (plan offboard, F7). The start of the Rust packages fills the table of the source
+        // later, and the stop of a package empties its part. The JS offboard hooks are those of this pool; `serve` sets the
+        // source again with the server code of the live generation.
+        let code = crate::seat_code::weak_pool_code(&pool);
+        service.set_offboard(Arc::new(crate::offboard::InstanceOffboard::new(inputs.app.rust.clone(), started_packages.clone(), code)));
         // The sender reads the password from the service at its next send, and again when a secret changed (ruling 12).
         credentials.bind(&service);
         // Synchronous, under the lock of the data directory: it needs the service for the devices and the secrets. The
@@ -1109,11 +1147,26 @@ pub(crate) fn finish_backend(
             convert: convert.clone(),
             hub: hub.clone(),
             yjs_triggers: yjs_triggers.clone(),
+            thumbs: thumbs.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
         // The triggers of the Rust packages, before the job runner: a job of one waits for the start of its package. A
         // seed run starts no package.
         yjs_triggers.declare(rust_triggers, !seeded);
+        // R19, once for each open of a backend (a start of `serve`, `dev` and `test-server`, a restart of `dev`, and the
+        // open of a seed run) and before the hub takes a request: the JS packages of the app are the only ones that can
+        // start a session, and a live package session of another package ends. This covers a package that left between
+        // two starts and an uninstall by the CLI with no server, neither of which had an `Auth`.
+        let ended = service
+            .set_installed_packages(&inputs.app.js_package_names())
+            .map_err(|error| StartFailure::After(anyhow::anyhow!("the package sessions were not checked: {}", error.message)))?;
+        if ended > 0 {
+            tracing::info!(
+                event = "package_sessions_ended",
+                ended,
+                "package_sessions_ended: the start ended the sessions of packages that are not installed"
+            );
+        }
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
         // operation replaces (ruling 16 of plan 4c).
         let source: ferrobase_js::JobsPoolSource = match source {
@@ -1123,7 +1176,19 @@ pub(crate) fn finish_backend(
                 Arc::new(move || pool.clone())
             }
         };
-        let jobs = Jobs::start_with_source(source.clone(), database.clone(), jobs)
+        // A test of a refused end of a job run, in a child process of a test build.
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("FERROBASE_TEST_REFUSE_JOB_ENDS").is_some() {
+            database.refuse_job_ends_for_tests(true);
+        }
+        // The build hooks of a new build (G67), with the services attached and before any socket, job or schedule of this
+        // start. The job rows and the `after` rows that they commit wait for the runners below. A failed hook does not stop
+        // the start.
+        run_build_hooks_in_place(&pool);
+        // The after runner beside the job runner (ruling 8 of g88): the places, the backlog level and the kind of the pool,
+        // the attempts and the delays of the jobs.
+        let after = jobs.for_after_of(pool.settings());
+        let (jobs, after) = Jobs::start_pair(source.clone(), database.clone(), jobs, after)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         // A seed run starts none: a fire of a schedule is a time of the system, and a snapshot must not hold it.
@@ -1139,10 +1204,10 @@ pub(crate) fn finish_backend(
                     .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?,
             )
         };
-        Ok((schema_version, ledger, seq, jobs, cron, service, files, mail, push))
+        Ok((schema_version, ledger, seq, (jobs, after), cron, service, files, mail, push))
     });
     match started {
-        Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
+        Ok((schema_version, ledger, seq, (jobs, after), cron, auth, files, mail, push)) => {
             let rust_functions = RustFunctions::default();
             // The stop of a Rust package ends the open subscriptions of its channels (plan 2d-2, ruling AF).
             let rust_channels = RustChannels::for_hub(&hub);
@@ -1151,6 +1216,7 @@ pub(crate) fn finish_backend(
                 database,
                 pool,
                 jobs,
+                after,
                 cron,
                 schema_version,
                 ledger,
@@ -1161,12 +1227,13 @@ pub(crate) fn finish_backend(
                 push,
                 convert: convert.clone(),
                 convert_background: ferrobase_convert::service::BackgroundGate::new(),
+                thumbs: thumbs.clone(),
                 rust: None,
                 js_listeners: None,
                 rust_functions,
                 rust_channels,
                 yjs_triggers,
-                commit,
+                started_packages,
                 channels,
                 calls: Arc::new(ferrobase_sync::calls::NoCalls),
             })
@@ -1180,6 +1247,25 @@ pub(crate) fn finish_backend(
                 Err(stop) => Err(StartFailure::NotStopped(Box::new(failure), stop)),
             }
         }
+    }
+}
+
+/// [`Pool::run_build_hooks`] from synchronous code on a thread of the runtime (the end of a start, the install of a
+/// reload). `block_in_place` hands the queue of a worker to another worker meanwhile. A current-thread runtime has no
+/// other worker, so nothing could drive the calls: it is logged, and no mark is written. Each command of the binary has
+/// a multi-thread runtime.
+pub(crate) fn run_build_hooks_in_place(pool: &Arc<Pool>) {
+    if pool.registrations().builds.is_empty() {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(pool.run_build_hooks()));
+        }
+        _ => tracing::error!(
+            event = "build_hook_failed",
+            "build_hook_failed: the build hooks cannot run on this runtime; they run at the next start"
+        ),
     }
 }
 
@@ -1248,6 +1334,7 @@ fn open_auth(
         repeat_keys: inputs.repeat_keys.clone(),
         env: inputs.env.clone(),
         package_wrapped: inputs.wrapped.clone(),
+        throttles: inputs.throttles,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.
@@ -1317,6 +1404,7 @@ pub(crate) fn open_for_operation(
             "localhost",
             AuthCredentials::new(PASSWORD_KEY),
             database.clock(),
+            None,
         )?;
         // These writes come before the backup set of the operation, and that is safe: `schema::install` makes only the auth
         // tables and triggers that a started server has already; `master.settle` in `open_auth` finishes a key rotation
@@ -1461,6 +1549,13 @@ fn after_open(
         .map_err(StartFailure::After)?;
     let version = schema_version::schema_version(&app.compiled, &ledger);
     tracing::info!(schema_version = %version, "schema version");
+    // After the migrations committed: the statistics of the reads (design 9 of plan user-sql-read). A failure does not
+    // stop the start: the plans without new statistics are still correct. In the read-only mode the writer writes
+    // nothing, `sqlite_stat1` too: there is no optimize to run, and no failure to log.
+    match database.optimize_now() {
+        Ok(_) | Err(ferrobase_data::WriterError::ReadOnly) => {}
+        Err(error) => tracing::error!(error = %error, "the optimize after the migrations failed"),
+    }
     let seq = database.seq().map_err(|e| StartFailure::After(anyhow::anyhow!("cannot read the sequence number: {e}")))?;
     Ok((version, ledger, seq))
 }
@@ -1590,8 +1685,8 @@ pub(crate) fn server_package_versions(app: &App) -> Vec<(String, String)> {
 
 /// One build of the server code of `app`: an entry module for each package with server code, with the entry file that its
 /// manifest names (`server`, ruling 15), and `fields_modules` as the text that the `server/ferrobase-fields.ts` of each
-/// package must have (a package with no text is not checked). The list has each file that the build read, also when it
-/// fails.
+/// package must have (a package with no text is not checked). The map of the installed packages of `app` gives the imports
+/// by npm name (spec 14.4). The list has each file that the build read, also when it fails.
 pub(crate) async fn build_server_bundle(
     app: &App,
     fields_modules: &std::collections::BTreeMap<String, String>,
@@ -1611,7 +1706,7 @@ pub(crate) async fn build_server_bundle(
             })
         })
         .collect();
-    ferrobase_build::build_server_bundle_with_files(&app.dir, &inputs, app_argument).await
+    ferrobase_build::build_server_bundle_with_imports(&app.dir, &inputs, &app.package_imports, app_argument).await
 }
 
 /// The `server` and the `seed` of the compiled manifest of each package that names one: where the guard of a web build
@@ -1631,21 +1726,29 @@ fn starts_of(packages: &[crate::app::Package]) -> ferrobase_build::ServerEntries
         .collect()
 }
 
-/// Sets the server entries and the client packages of `app` on `watch` (ruling 2).
+/// Sets the server entries, the client packages and the map of the imports between packages of `app` on `watch`
+/// (ruling 2).
 pub(crate) fn set_watch_packages(watch: &ferrobase_build::CompileWatch, app: &App) {
     watch.set_server_entries(server_entries_of(app));
     watch.set_client_packages(app.client_packages());
+    watch.set_package_imports(app.package_imports());
+    watch.set_build_identity(app.build_identity());
 }
 
 /// As [`set_watch_packages`], for the app in `dir`: loads the manifests of its packages.
 ///
 /// # Errors
-/// The app's manifests do not load (the errors of `app::base_set`).
+/// The app's manifests do not load (the errors of `app::base_set`); the map of the imports between packages cannot be
+/// made (the errors of `app::package_imports_of`); a bad env value of the build identity (`app::build_identity_of`).
 pub(crate) async fn watch_packages_at(watch: &ferrobase_build::CompileWatch, dir: &std::path::Path) -> anyhow::Result<()> {
     let rust = crate::rust_packages::compiled_in()?;
     let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new(), &rust).await?;
+    let imports = crate::app::package_imports_of(dir, &packages)?;
+    let build = crate::app::build_identity_of(dir, &packages)?;
     watch.set_server_entries(starts_of(&packages));
     watch.set_client_packages(crate::app::client_packages_of(dir, &packages));
+    watch.set_package_imports(imports);
+    watch.set_build_identity(build);
     Ok(())
 }
 
@@ -1672,7 +1775,16 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
     let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
-    Ok(Bundle { modules, packages, access: access_of(app)?, grants: app.grants(), build_id: build_id.to_string(), step_modules })
+    Ok(Bundle {
+        modules,
+        packages,
+        access: access_of(app)?,
+        grants: app.grants(),
+        build_id: build_id.to_string(),
+        build: app.build_identity(),
+        step_modules,
+        route_memory: app.route_memory(),
+    })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
@@ -1693,8 +1805,15 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Dur
     // The catalogue of the Rust packages: server code that provides a registry of one of them must load. The settings of
     // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.
     let settings = app.pool_settings(settings, Arc::default(), &ferrobase_js::EngineCounts::new())?;
-    let pool = start_pool(bundle, app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
+    let pool = start_pool(without_route_memory(bundle), app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
     ferrobase_log::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
+}
+
+/// `bundle` for a pool that runs no route call and no `rpc.define` call (the check load, the data steps of
+/// `migrate down`): with no route memory. The pool of such a check does not know the operator maximum
+/// (`--call-memory-max-mb`), so a cut there would log a false `route_memory_cut`; the serving pool cuts and logs.
+pub(crate) fn without_route_memory(bundle: Bundle) -> Bundle {
+    Bundle { route_memory: std::collections::BTreeMap::new(), ..bundle }
 }
 
 /// The migrations of core, of the app itself (`<app>/migrations`, also with no file: a ledger row of the app with no file
@@ -1877,13 +1996,14 @@ mod tests {
         }
     }
 
-    /// A copy of the example app's packages (with their server code), with a link to its `node_modules` (the schema builder and
-    /// the filter module of the server code).
+    /// A copy of the example app's packages (with their server code) and of its `tsconfig.json` (the `tsconfig.json` of
+    /// `drive` extends it), with a link to its `node_modules` (the schema builder and the filter module of the server code).
     fn example_app() -> (tempfile::TempDir, PathBuf) {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example").canonicalize().unwrap();
         let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap().join("app");
         copy_dir(&example.join("packages"), &app.join("packages"));
+        std::fs::copy(example.join("tsconfig.json"), app.join("tsconfig.json")).unwrap();
         std::os::unix::fs::symlink(example.join("node_modules"), app.join("node_modules")).unwrap();
         (dir, app)
     }
@@ -1892,7 +2012,7 @@ mod tests {
     /// the field module, so a change of the fields of a schema needs it.
     async fn write_types(app: &Path) {
         // No data directory: no operator rows.
-        crate::types_command::write_types(&App::load(app, &[], compiled_in()).await.unwrap()).unwrap();
+        crate::types_command::write_types(&App::load(app, &crate::core_package::ManagerRoles::NONE, compiled_in()).await.unwrap()).unwrap();
     }
 
     /// The Rust packages of this binary, as a start of the product gives them: the example has peers on them (`drive`
@@ -1904,7 +2024,7 @@ mod tests {
     /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
     /// they hold no operator rows.
     async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load(app, &[], compiled_in(), Arc::default(), &[], None).await
+        BackendInputs::load(app, &crate::core_package::ManagerRoles::NONE, compiled_in(), Arc::default(), &[], None).await
     }
 
     /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that
@@ -2073,6 +2193,42 @@ mod tests {
         let error = database.write(&writer, vec![Op::Insert { collection, row: author("a2") }]).unwrap_err();
         assert!(matches!(error, ferrobase_data::WriteError::Busy), "{error}");
         assert_eq!(client.read_close().await, Some((code, reason.into())));
+    }
+
+    /// Ruling 16 of user-sql-read: the check load of `dev` and `build` (`check_load`) runs no call, so it cuts no route
+    /// memory and logs no `route_memory_cut`. The operator maximum of the serving pool (for example
+    /// `--call-memory-max-mb 512`) can allow 300 MiB, and the check pool does not know it. The bundle keeps the value of
+    /// the manifest for the serving pool.
+    #[tokio::test]
+    async fn the_check_load_cuts_no_route_memory() {
+        let (_dir, app) = example_app();
+        replace(
+            &app.join("packages/notes/manifest.ts"),
+            "server: 'server/index.ts',",
+            "server: 'server/index.ts',\n    routeMemoryMb: 300,",
+        );
+        let log = ferrobase_testlog::Capturing::start();
+        let inputs = load(&app).await.unwrap();
+        assert_eq!(log.named("route_memory_cut"), Vec::new());
+        let notes = ferrobase_data::PackageName::parse("notes").unwrap();
+        assert_eq!(inputs.bundle.route_memory.get(&notes), Some(&(300 * 1024 * 1024)));
+    }
+
+    /// The twin of the test above for the pool of the data steps of `migrate down` (`migrate::steps_pool`): it runs no
+    /// route call, so it cuts no route memory and logs no `route_memory_cut`.
+    #[tokio::test]
+    async fn the_data_step_pool_of_migrate_down_cuts_no_route_memory() {
+        let (_dir, app) = example_app();
+        replace(
+            &app.join("packages/notes/manifest.ts"),
+            "server: 'server/index.ts',",
+            "server: 'server/index.ts',\n    routeMemoryMb: 300,",
+        );
+        let data = ferrobase_testlog::private_tempdir();
+        let log = ferrobase_testlog::Capturing::start();
+        let pool = crate::migrate::steps_pool(&app, data.path()).await.unwrap();
+        ferrobase_log::spawn_blocking(move || drop(pool)).await.unwrap();
+        assert_eq!(log.named("route_memory_cut"), Vec::new());
     }
 
     /// Part 3a in the backend that `dev` starts again in the process (spec 15 of part 5d): a client write runs the hooks
@@ -2348,7 +2504,7 @@ mod tests {
 
     /// A package `crm` of `origin` that asks for `fetch: ["api.example.test"]` and `sql`.
     fn crm(origin: crate::app::Origin) -> Package {
-        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind};
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, ManifestCsp, PackageKind};
         let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, listen: Vec::new() };
         let manifest = ferrobase_packages::manifest::CompiledManifest {
             format_version: MANIFEST_FORMAT,
@@ -2366,8 +2522,10 @@ mod tests {
             config: std::collections::BTreeMap::new(),
             secrets: std::collections::BTreeMap::new(),
             capabilities,
+            csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
+            route_memory_mb: None,
         };
         Package {
             name: ferrobase_data::PackageName::parse("crm").unwrap(),
@@ -2414,5 +2572,28 @@ mod tests {
         let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&crm(Origin::App), None, None).unwrap(), asked, "an app package gets what it asks");
         assert_eq!(row_grants(&crm(Origin::App), Some(&crm_row("{}")), Some(&given)).unwrap(), asked);
+    }
+
+    /// Plan G85, ruling 11: two inputs that differ only in the build identity of the bundle are not the same, so a dev
+    /// backend loads the new identity that server code reads. The twin: the same identity is the same.
+    #[test]
+    fn a_new_build_identity_is_a_change_of_the_inputs() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = App {
+            dir: dir.path().to_path_buf(),
+            schema: crate::core_package::schema(&[]).unwrap(),
+            packages: Vec::new(),
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            rust: Default::default(),
+            package_imports: Default::default(),
+            build: ferrobase_data::BuildIdentity::unknown(),
+        };
+        let templates = Arc::new(Templates::load(None, ferrobase_auth::mail::AUTH_TEMPLATES).unwrap());
+        let old = BackendInputs::of_build(app.clone(), Bundle::empty(), templates, Arc::default()).unwrap();
+        assert!(old.same_as(&old.with_grants(app.clone(), Bundle::empty())), "the same identity");
+        let mut build = ferrobase_data::BuildIdentity::unknown();
+        build.app.commit = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+        let new = old.with_grants(app, Bundle { build, ..Bundle::empty() });
+        assert!(!old.same_as(&new), "a new identity");
     }
 }

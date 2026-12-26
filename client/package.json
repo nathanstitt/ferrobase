@@ -13,9 +13,13 @@
         "./auth/events": {
             "types": "./src/auth/events.ts"
         },
+        "./build-identity": {
+            "types": "./src/build-identity.ts"
+        },
         "./schema": "./src/schema.ts",
         "./filter": "./src/filter.ts",
         "./manifest": "./src/manifest.ts",
+        "./operator": "./src/operator.ts",
         "./server": {
             "types": "./src/server.d.ts"
         },
@@ -25,10 +29,12 @@
         "./seed": "./src/seed.ts",
         "./sqlite-queue": "./src/sqlite-queue.ts",
         "./testing": "./src/testing.ts",
+        "./text": "./src/text.ts",
         "./updates": {
             "react-native": "./src/updates.native.ts",
             "default": "./src/updates.ts"
         },
+        "./vite": "./src/vite.ts",
         "./yjs": "./src/yjs/index.ts",
         "./yjs/react": "./src/yjs/react.ts"
     },
@@ -47,6 +53,7 @@
         "@tanstack/db": "1.0.0-rc.1.6",
         "react": "19.3.0",
         "react-native-keychain": "11.0.0",
+        "vite": ">=8.4.0",
         "y-protocols": "1.0.6",
         "yjs": "13.6.33"
     },
@@ -55,6 +62,9 @@
             "optional": true
         },
         "react-native-keychain": {
+            "optional": true
+        },
+        "vite": {
             "optional": true
         },
         "y-protocols": {
@@ -74,6 +84,7 @@
         "react-dom": "19.3.0",
         "react-native-keychain": "11.0.0",
         "typescript": "^7.0.2",
+        "vite": "8.4.0",
         "vitest": "^5.1.2",
         "y-protocols": "1.0.6",
         "yjs": "13.6.33"

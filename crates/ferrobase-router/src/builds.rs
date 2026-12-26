@@ -9,7 +9,7 @@
 //! `builds.concurrency` places ([`Builds::job_permit`]).
 //!
 //! The router does not trust the build id that a job writes into `build.json`: the seal names a build by the hash of its
-//! sealed tree ([`crate::engine`]), so a job cannot claim the key of another build. The seal bounds the tree by
+//! sealed tree (`crate::engine`), so a job cannot claim the key of another build. The seal bounds the tree by
 //! `builds.maxMb` and a fixed count of entries.
 //!
 //! Each write of `orgs.build_key` holds the sweep lock of the builds (checklist 5; Tasks 6 and 9 too): the sweep reads
@@ -26,6 +26,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
+    binaries::BinaryHash,
     build_key::{BuildKey, BuildName, FIRST_DELETE_NUMBER},
     cgroup::Limits,
     child::Sig,
@@ -274,7 +275,7 @@ impl Drop for RunGuard<'_> {
 fn failure_code(last: Option<&str>, killed: bool) -> String {
     let code = last
         .filter(|_| !killed)
-        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .and_then(|line| ferrobase_json::from_str::<serde_json::Value>(line).ok())
         .and_then(|value| {
             let named = ["/error/code", "/code", "/failures/0/code"]
                 .into_iter()
@@ -531,6 +532,13 @@ impl Builds {
         build_stamp(files, &self.inner.binary_sha256)
     }
 
+    /// The stamp of a build with the org files of the hash `files` and the binary `binary` of the org (`orgs.binary`,
+    /// plan 9-3 ruling 29); `None` is the binary of this start ([`Builds::stamp`]).
+    #[must_use]
+    pub fn stamp_for(&self, files: &OrgFilesHash, binary: Option<&str>) -> String {
+        build_stamp(files, binary.unwrap_or(&self.inner.binary_sha256))
+    }
+
     /// Builds the package set of the org `row` with the app directory `app_dir` (`app_dirs[row.app]`): writes the org
     /// files, runs `ferrobase build --data` in a place of the pool, seals the output, and records the key and the stamp
     /// ([`Builds::stamp`] of the org files) in the store. The caller holds the org lock.
@@ -601,7 +609,7 @@ impl Builds {
         let sealed = sealed?;
         back?;
         let old = row.build_key.as_deref().and_then(BuildKey::parse);
-        inner.store.set_build(&row.slug, sealed.key.as_str(), &self.stamp(hash)).await?;
+        inner.store.set_build(&row.slug, sealed.key.as_str(), &self.stamp_for(hash, row.binary.as_deref())).await?;
         // The build is named now. The old build is unnamed only when no other org names it: else its `keepDays` would
         // run from this time and not from the time that its last org leaves it (fix round 3). A failed record only
         // moves a delete later: the next sweep records what it sees.
@@ -669,6 +677,8 @@ impl Builds {
             memory_mb: builds.memory_mb,
             seconds: builds.seconds,
             limits,
+            // The build runs the binary of the org (9-3 ruling 29): its output is for that binary.
+            binary: row.binary.as_deref().and_then(BinaryHash::parse),
         };
         self.run_form(&row.slug, form).await
     }

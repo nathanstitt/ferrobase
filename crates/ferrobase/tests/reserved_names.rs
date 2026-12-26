@@ -81,6 +81,7 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_horizons",
     "_impersonation_commits",
     "_jobs",
+    "_jobs_after_values",
     "_kv",
     "_kv_limits",
     "_marks",
@@ -90,7 +91,10 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_oauth_flows",
     "_oauth_identities",
     "_oauth_providers",
+    "_operator_grants",
+    "_operator_runs",
     "_otp",
+    "_package_builds",
     "_package_lock",
     "_package_ops",
     "_packages",
@@ -168,6 +172,16 @@ fn each_core_path_word_that_a_package_can_take_is_a_reserved_mount() {
     for mount in RESERVED_MOUNTS {
         assert!(PackageName::parse(mount).is_ok(), "{mount} is a reserved name of the core already; it needs no reserved mount");
     }
+}
+
+/// Ruling 4 of plan package-mounts: the build crate's copy of the first segments of the core paths, which a `dir` or a
+/// `publicDir` of `ferrobase.packageRoutes` cannot start with, is the list of the first segments of `CORE_PATH_PREFIXES`.
+#[test]
+fn the_core_first_segments_agree() {
+    let core: std::collections::BTreeSet<&str> =
+        CORE_PATH_PREFIXES.iter().map(|prefix| prefix.trim_start_matches('/').split('/').next().unwrap_or_default()).collect();
+    let copy: std::collections::BTreeSet<&str> = ferrobase_build::CORE_PATH_FIRST_SEGMENTS.iter().copied().collect();
+    assert_eq!(copy, core);
 }
 
 /// R5 (plan core-groups): the table `group_members` would belong to a package `group`, and `user_groups` to a package

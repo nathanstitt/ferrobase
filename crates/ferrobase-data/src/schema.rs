@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer};
 use crate::{
     audit::{AUDIT_COLLECTION, AuditSet, is_audit},
     authority::Authority,
+    connection::MAX_STORED_VALUE_BYTES,
     database::normalize_value,
     expand::{ExpandError, ExpandPlan},
     expr::{Columns, Expr, ExprError, Sql},
@@ -24,9 +25,10 @@ use crate::{
 /// The `formatVersion` of the compiled schema that this crate reads. Format 5 holds the additions of two
 /// parts; no release reads 5 yet, so neither changes the number: the `search` of a collection (1d), and a rule's
 /// `_in` whose left side is a user value, as the core's manager roles use it (1c, ruling R-a), and the session values
-/// `{"_session": "mfa"}` and `{"_session": "kind"}` of a rule (1c spec section 22a). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
+/// `{"_session": "mfa"}`, `{"_session": "kind"}`, `{"_session": "package"}` and `{"_session": "reason"}` of a rule (1c
+/// spec section 22a; the last two from the package-sessions plan). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
-/// `thumbs` (part 1e-2). Format 7 adds the field type `yjs` with its options `protectedKeys` and `text`, and the
+/// `thumbs` (part 1e-2); a `text` or `json` field can also have `maxBytes`. Format 7 adds the field type `yjs` with its options `protectedKeys` and `text`, and the
 /// flag `derived` of a `text` field (part 2d-3); format 6 is refused.
 pub const FORMAT_VERSION: u64 = 7;
 
@@ -364,6 +366,9 @@ pub struct Field {
     /// True for a `text` field that only the server writes (spec 10.1, 17): it is never sent to a user in a row, a
     /// client write of it is `invalid_row`, and a search index can hold it.
     pub derived: bool,
+    /// The most bytes of a value as the store holds it: the UTF-8 text of a text field, the JSON text of a json field;
+    /// `None`: no limit. Only a text and a json field have one.
+    pub max_bytes: Option<u64>,
 }
 
 impl Field {
@@ -718,6 +723,9 @@ pub struct Schema {
     /// The extra fields of `users` that the app's `users.ts` declares (empty with no `users.ts`); the fields of `users`
     /// that are not built-in.
     app_user_fields: BTreeSet<String>,
+    /// The fields with `offboard: 'reassign'`: a user delete with a transfer writes the new user into them. It is kept
+    /// apart from `Field`, so that the option is not a field attribute that the migration generator compares.
+    offboard: BTreeSet<(CollectionName, String)>,
     /// The collections that the audit log records (empty: none). The loader of the app sets it after the merge.
     audit: AuditSet,
 }
@@ -804,17 +812,29 @@ pub enum SchemaError {
         /// The `yjs` field.
         field: String,
     },
+    /// `offboard_field_invalid`: a field has the key `offboard` with a value other than `reassign`, or is not a relation
+    /// to the core collection `users`.
+    #[error("offboard_field_invalid: collection \"{collection}\", field \"{field}\": {message}")]
+    OffboardField {
+        /// The collection's address.
+        collection: String,
+        /// The field that has the key.
+        field: String,
+        /// What is wrong.
+        message: String,
+    },
 }
 
 impl SchemaError {
-    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, `yjs_field_rule`, else
-    /// `schema_invalid`.
+    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, `yjs_field_rule`,
+    /// `offboard_field_invalid`, else `schema_invalid`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             SchemaError::ForeignCollection { .. } => "schema_foreign_collection",
             SchemaError::OptionalPeerReference { .. } => "optional_peer_reference",
             SchemaError::YjsFieldRule { .. } => "yjs_field_rule",
+            SchemaError::OffboardField { .. } => "offboard_field_invalid",
             _ => "schema_invalid",
         }
     }
@@ -957,6 +977,8 @@ struct CompiledField {
     derived: Option<bool>,
     read: Option<Json>,
     write: Option<Json>,
+    /// Not a part of the `Field`: `from_compiled_with_peers` takes it out before `compile_field`.
+    offboard: Option<String>,
 }
 
 /// The `text` option of a compiled `yjs` field.
@@ -982,18 +1004,34 @@ const RELATION_DEFAULT: &str = "a relation field cannot have a default";
 const FILE_DEFAULT: &str = "a file field cannot have a default";
 const YJS_DEFAULT: &str = "a field of type yjs cannot have a default: each row has its own document";
 
-/// The largest `maxBytes` of a file field: 2^53 - 1, the largest integer that a JavaScript number holds exactly.
-const MAX_FILE_BYTES: u64 = 9_007_199_254_740_991;
+/// The largest `maxBytes` of a file field and of a server find: 2^53 - 1, the largest integer that a JavaScript number
+/// holds exactly.
+pub(crate) const MAX_SAFE_INTEGER_BYTES: u64 = 9_007_199_254_740_991;
+
+/// The largest `maxBytes` of a text or json field: no value of a row is larger than [`MAX_STORED_VALUE_BYTES`].
+const MAX_VALUE_FIELD_BYTES: u64 = MAX_STORED_VALUE_BYTES as u64;
 
 /// The `maxBytes` of a file field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
 fn file_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
-    let refused = || format!("\"maxBytes\" must be null or an integer from 1 to {MAX_FILE_BYTES}");
+    max_bytes_up_to(json, MAX_SAFE_INTEGER_BYTES)
+        .ok_or_else(|| format!("\"maxBytes\" must be null or an integer from 1 to {MAX_SAFE_INTEGER_BYTES}"))
+}
+
+/// The `maxBytes` of a text or json field: null or an integer from 1 to the store limit of a row.
+fn value_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
+    max_bytes_up_to(json, MAX_VALUE_FIELD_BYTES).ok_or_else(value_max_bytes_refusal)
+}
+
+fn value_max_bytes_refusal() -> String {
+    format!("\"maxBytes\" must be null or an integer from 1 to {MAX_VALUE_FIELD_BYTES}, the most bytes that a row of the store holds")
+}
+
+/// `Some(None)` for null, `Some(Some(bytes))` for an integer from 1 to `most`, `None` for any other value.
+fn max_bytes_up_to(json: serde_json::Value, most: u64) -> Option<Option<u64>> {
     match json {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::Number(number) => {
-            number.as_u64().filter(|bytes| (1..=MAX_FILE_BYTES).contains(bytes)).map(Some).ok_or_else(refused)
-        }
-        _ => Err(refused()),
+        serde_json::Value::Null => Some(None),
+        serde_json::Value::Number(number) => number.as_u64().filter(|bytes| (1..=most).contains(bytes)).map(Some),
+        _ => None,
     }
 }
 
@@ -1176,6 +1214,7 @@ fn compile_field(
         derived,
         read,
         write,
+        offboard: _,
     } = compiled;
     let field_rule = |kind: &str, json: Option<Json>| {
         json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
@@ -1197,8 +1236,8 @@ fn compile_field(
         if public.is_some() {
             return Err(only("public", "file"));
         }
-        if max_bytes.is_some() {
-            return Err(only("maxBytes", "file"));
+        if max_bytes.is_some() && field_type != "text" && field_type != "json" {
+            return Err(only("maxBytes", "text, json or file"));
         }
         if types.is_some() {
             return Err(only("types", "file"));
@@ -1218,6 +1257,11 @@ fn compile_field(
     if derived.is_some() && field_type != "text" {
         return Err(only("derived", "text"));
     }
+    // A file field takes its own `maxBytes` into its options below.
+    let value_limit = match &max_bytes {
+        Some(json) if field_type == "text" || field_type == "json" => value_max_bytes(json.clone())?,
+        _ => None,
+    };
     let field_type = match field_type.as_str() {
         "text" => FieldType::Text,
         "int" => FieldType::Int,
@@ -1258,16 +1302,39 @@ fn compile_field(
         other => return Err(format!("unknown type \"{other}\"")),
     };
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
-    Ok(Field { field_type, required, default, read, write, derived: derived == Some(true) })
+    Ok(Field { field_type, required, default, read, write, derived: derived == Some(true), max_bytes: value_limit })
+}
+
+/// Refuses an `offboard` value other than `reassign`, and the option on a field that is not a relation to the core
+/// collection `users`: a transfer writes a user id into the field, so another target would get a wrong row.
+fn check_offboard(field: &Field, option: &str) -> Result<(), String> {
+    const ONLY: &str = "offboard \"reassign\" is only for a relation to the core collection users";
+    if option != "reassign" {
+        return Err(format!("unknown offboard {}; use reassign", shown_key(option)));
+    }
+    match &field.field_type {
+        FieldType::Relation { target, .. } if target.package().is_none() && target.short() == "users" => Ok(()),
+        FieldType::Relation { target, .. } => Err(format!("{ONLY}; this field is a relation to \"{target}\"")),
+        _ => Err(format!("{ONLY}; this field is not a relation")),
+    }
 }
 
 /// The implicit `id` field of every collection. It has no field rules.
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, derived: false }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, derived: false, max_bytes: None }
 }
 
 /// The checks of one field that need no other collection.
 fn field_problem(field: &Field) -> Option<String> {
+    // The compiler makes neither case; a field that code builds fails closed here.
+    if let Some(max_bytes) = field.max_bytes {
+        if !matches!(field.field_type, FieldType::Text | FieldType::Json) {
+            return Some("\"maxBytes\" is only for a field of type text or json; the limit of a file is in its options".into());
+        }
+        if !(1..=MAX_VALUE_FIELD_BYTES).contains(&max_bytes) {
+            return Some(value_max_bytes_refusal());
+        }
+    }
     if let FieldType::Enum(values) = &field.field_type {
         if values.is_empty() {
             return Some("an enum needs at least one value".into());
@@ -1401,18 +1468,45 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             return Err(invalid(None, "an index needs at least one field".into()));
         }
         let mut seen = BTreeSet::new();
+        let mut after_seq = false;
         for (place, field_name) in index.fields.iter().enumerate() {
             // The unique index of `id` serves a read by `id`, and a unique index that holds `id` is always unique. A
             // plain index can end with `id`: a read with equalities on its other fields then reads in `id` order from
             // the index, with no sort and no read of the rows before a cursor (a read in pages by `id`).
             if field_name == "id" {
-                if place == 0 || place + 1 != index.fields.len() || index.unique {
+                // Right after `_seq`, `id` ends the keys of the full order, and covering fields can follow it.
+                let after_seq_now = place > 0 && index.fields.get(place - 1).is_some_and(|before| before == "_seq");
+                let last = place + 1 == index.fields.len();
+                if place == 0 || index.unique || !(after_seq_now || (last && !after_seq)) {
                     return Err(invalid(
                         Some(field_name),
-                        "an index names id only as the last field of a plain index of two or more fields: the primary key indexes it already"
+                        "an index names id only as the last field of a plain index of two or more fields, or right after _seq: the primary key indexes it already"
                             .into(),
                     ));
                 }
+                continue;
+            }
+            // `_seq` is the sequence number of the commit, a column but not a field: rows with equal values of the fields
+            // before it (the rows of one ms) then read in commit order from the index. Two rows of one commit share it,
+            // so a read that needs a full order ends with `id`. The rule of its place protects three things:
+            // - It is not the first field: the system index `ix_<table>:_seq` already reads by `_seq` alone.
+            // - The index is not unique: the rows of one commit share `_seq`, so a unique index would refuse the writes
+            //   of one commit, and a `conflict` on a column that no client reads would tell something about other rows.
+            // - No second `_seq`, and `id` only right after it: (`_seq`, `id`) ends the full order of the rows, and an
+            //   `id` after a covering field would not be a key of that order.
+            // Fields after `_seq` are allowed. `_seq` has a new value at each commit, so a field after it is never a key
+            // of a read or of the order: it only covers a term, which a read then takes from the index with no read of
+            // the row (`audit`: the collection of the rows of one actor). Such a field changes none of the three: the
+            // index stays plain (no `conflict`, so nothing to learn), and each field after `_seq` has the checks of each
+            // field of an index below.
+            if field_name == "_seq" {
+                if place == 0 || index.unique || after_seq {
+                    return Err(invalid(
+                        Some(field_name),
+                        "an index names _seq once, after another field, in a plain index; only id and fields can come after it".into(),
+                    ));
+                }
+                after_seq = true;
                 continue;
             }
             match collection.fields.get(field_name) {
@@ -1521,7 +1615,7 @@ impl Schema {
     /// Those of `from_compiled`, `ForeignCollection` and `OptionalPeerReference`.
     pub fn from_compiled_with_peers(package: &PackageName, json: &str, peers: &Peers) -> Result<Schema, SchemaError> {
         // The version first, so that a schema of another format gets the version message, not an error of its shape.
-        let version: VersionProbe = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        let version: VersionProbe = ferrobase_json::from_str(json).map_err(SchemaError::Parse)?;
         match version.format_version {
             Some(version) if version.as_u64() == Some(FORMAT_VERSION) => {}
             other => {
@@ -1532,7 +1626,7 @@ impl Schema {
             }
         }
         // From the text, not from a `serde_json::Value`: the rules keep a duplicate key (see `CompiledRules`).
-        let compiled: CompiledSchema = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        let compiled: CompiledSchema = ferrobase_json::from_str(json).map_err(SchemaError::Parse)?;
         let compiled_collections = compiled.collections.unique("collection").map_err(|message| SchemaError::Invalid {
             collection: package.to_string(),
             field: None,
@@ -1546,6 +1640,7 @@ impl Schema {
             named.map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
+        let mut offboard = BTreeSet::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules, search }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
                 collection: if package.is_builtin() { short.clone() } else { format!("{package}/{short}") },
@@ -1559,12 +1654,22 @@ impl Schema {
                 message,
             })?;
             let mut fields = BTreeMap::new();
-            for (field_name, field) in compiled_fields {
+            for (field_name, mut field) in compiled_fields {
                 if field_name == "id" {
                     return Err(invalid(&field_name, "id is implicit: every collection has it, and a schema cannot declare it".into()));
                 }
+                let option = field.offboard.take();
                 let field = compile_field(package, &references, &local, &field_name, field)
                     .map_err(|message| references.error(&name, || invalid(&field_name, message)))?;
+                // After `compile_field`: only the resolved target tells a core `users` from a local collection of that name.
+                if let Some(option) = option {
+                    check_offboard(&field, &option).map_err(|message| SchemaError::OffboardField {
+                        collection: name.to_string(),
+                        field: field_name.clone(),
+                        message,
+                    })?;
+                    offboard.insert((name.clone(), field_name.clone()));
+                }
                 fields.insert(field_name, field);
             }
             fields.insert("id".into(), id_field());
@@ -1608,8 +1713,14 @@ impl Schema {
             collections,
             peers: BTreeMap::from([(package.clone(), peers.clone())]),
             app_user_fields: BTreeSet::new(),
+            offboard,
             audit: AuditSet::default(),
         })
+    }
+
+    /// The fields with `offboard: 'reassign'`, in package, table, field order (the built-in package first).
+    pub fn offboard_fields(&self) -> impl Iterator<Item = (&CollectionName, &str)> {
+        self.offboard.iter().map(|(collection, field)| (collection, field.as_str()))
     }
 
     /// The extra fields of `users` that the app's `users.ts` declares; empty when the app has none.
@@ -1831,6 +1942,7 @@ impl Schema {
         }
         self.collections.extend(other.collections);
         self.peers.extend(other.peers);
+        self.offboard.extend(other.offboard);
         Ok(())
     }
 }

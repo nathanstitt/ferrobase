@@ -13,8 +13,8 @@ use std::{
 use ferrobase_router::{
     keys::{KEYS, Level, refused},
     org_files::{
-        BACKUP_PREFIX_KEY, CEILINGS, Ceiling, FILES_PREFIX_KEY, OrgFiles, OrgFilesError, WriteFault, ceiling_defaults, org_env_source,
-        runtime_dir,
+        BACKUP_PREFIX_KEY, CEILINGS, Ceiling, FILES_PREFIX_KEY, OrgFiles, OrgFilesError, VERIFY_NAME_KEY, WriteFault, ceiling_defaults,
+        org_env_source, runtime_dir,
     },
     privileged::open_root,
     root::Root,
@@ -64,6 +64,8 @@ fn row(slug: &str, plan: &str) -> OrgRow {
         inputs_hash: None,
         created_at: 1,
         purged: false,
+        binary: None,
+        primary_host: None,
     }
 }
 
@@ -140,6 +142,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     let set = set_file(&root, "acme");
     assert_eq!(set, OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new()), "set.json holds the set");
     assert_eq!(set.get("http.publicUrl").map(String::as_str), Some("http://acme.example.test:8443"));
+    assert_eq!(set.get(VERIFY_NAME_KEY).map(String::as_str), Some("acme.example.test"), "the slug host, with no scheme");
     assert_eq!(set[BACKUP_PREFIX_KEY], format!("base/x/{ORG_ID}"));
     assert!(set[BACKUP_PREFIX_KEY].ends_with(&format!("/{ORG_ID}")));
     assert_eq!(set.get(FILES_PREFIX_KEY), None, "no files key in the plan or the env: no files prefix");
@@ -148,14 +151,14 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["sync.maxConnections"], "10000");
     assert_eq!(set["routes.calls"], "2", "half of the 4 places of one shared thread");
     assert_eq!(set["serverCode.jobConcurrency"], "4");
-    assert_eq!(set.get("serverCode.sharedIdleRuntimes").map(String::as_str), Some("1"), "pinned (ruling R-5-1)");
+    assert_eq!(set.get("serverCode.sharedIdleRuntimes").map(String::as_str), Some("2"), "pinned to the core's default (g105)");
     assert!(set.keys().all(|key| !key.starts_with("shard.")), "no shard.* key: {set:?}");
 
     // The keys are those of the plan, the public URL, the prefixes and the ceilings: no more.
     let ceilings: BTreeSet<String> = CEILINGS.iter().map(|(key, _)| (*key).to_string()).collect();
     let mut want: BTreeSet<String> = plan.set.keys().cloned().collect();
     want.extend(ceilings.iter().cloned());
-    want.extend(["http.publicUrl".to_string(), BACKUP_PREFIX_KEY.to_string()]);
+    want.extend(["http.publicUrl".to_string(), VERIFY_NAME_KEY.to_string(), BACKUP_PREFIX_KEY.to_string()]);
     assert_eq!(set.keys().cloned().collect::<BTreeSet<_>>(), want);
 
     // The list of ceilings (prep R-4, made from keys.txt and the README): keys of the org that a plan can set.
@@ -176,7 +179,8 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     }
 
     // The default scheme and port, and other shard sizes.
-    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
+    // An org of two shared threads counts (2 × 64 + 2 × 2 × 16) × 5/4 = 240 MiB: 8192 MiB fits 34, below the default cap.
+    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 34\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
     let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
@@ -186,6 +190,119 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["routes.calls"], "4", "half of the 8 places of two shared threads");
     assert_eq!(set["serverCode.jobConcurrency"], "8");
     assert_eq!(set["serverCode.afterHookConcurrency"], "4");
+
+    // Two shared threads of 102 places: the route calls are half of the places, the `after` runs two for each thread
+    // (the core's rule of g105, `AFTER_RUNS_PER_THREAD`).
+    let sizes = "[plans.basic]\n\n[shards]\ncap = 34\nset = { \"shard.org.sharedThreads\" = \"2\",\"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
+    let (_parent, root, settings) = world("", sizes);
+    private_file(&root.join("operator.env"), "");
+    let plan = settings.plans["basic"].clone();
+    let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
+    assert_eq!(set["routes.calls"], "102", "half of the 204 places of two shared threads");
+    assert_eq!(set["serverCode.afterHookConcurrency"], "4", "two for each shared thread");
+    assert_eq!(set["serverCode.sharedIdleRuntimes"], "2");
+}
+
+/// The exit status and the JSON of `ferrobase config show` with the `serverCode.*` values of `set` in a configuration
+/// file: the core's check of the settings of server code runs on them.
+fn core_show_of(set: &BTreeMap<String, String>) -> (bool, Value) {
+    let dir = private_dir();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut text = String::from("[serverCode]\n");
+    for (key, value) in set {
+        if let Some(name) = key.strip_prefix("serverCode.") {
+            text.push_str(&format!("{name} = {value}\n"));
+        }
+    }
+    let config = dir.path().join("set.toml");
+    private_file(&config, &text);
+    let output = std::process::Command::new(ferrobase_bin())
+        .args(["config", "show", "--json", "--public-url", "http://a.example.test", "--data"])
+        .arg(&data)
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    let shown = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    (output.status.success(), shown)
+}
+
+/// The value of `key` in the JSON of `ferrobase config show`, as text.
+fn shown_value(shown: &Value, key: &str) -> Option<String> {
+    let entry = shown["keys"].as_array()?.iter().find(|entry| entry["key"] == key)?;
+    Some(match &entry["value"] {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    })
+}
+
+/// The plans of O2c and O2d: `slow` raises the limits and gives no backstop; `given` gives the backstops too.
+const BACKSTOP_PLANS: &str = "[plans.slow]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.transactionHookLimitMs\" = \"8000\", \
+                              \"serverCode.transactionLimitMs\" = \"5000\" }\n\n\
+                              [plans.given]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.callWallLimitMs\" = \"70000\", \
+                              \"serverCode.transactionHookLimitMs\" = \"8000\", \"serverCode.hookWallLimitMs\" = \"9000\", \
+                              \"serverCode.transactionLimitMs\" = \"5000\", \"serverCode.transactionWallLimitMs\" = \"6000\" }\n";
+
+/// The set of the org `acme` on the plan `plan` of [`BACKSTOP_PLANS`].
+fn backstop_set(plan: &str) -> BTreeMap<String, String> {
+    let (_parent, _root, settings) = world("", BACKSTOP_PLANS);
+    OrgFiles::set_of(&row("acme", plan), &settings.plans[plan], &settings, &BTreeMap::new())
+}
+
+/// O2c (ruling 16 of g88): a `serverCode.callWallLimitMs` that the plan does not give is three times the effective
+/// `serverCode.callLimitMs` (the core's own default rule), and the core takes the pair (the org starts). A backstop that
+/// the plan gives wins. Mutation: a fixed ceiling of 30000 → 30000, and the core refuses the start.
+#[test]
+fn o2c_the_wall_limit_of_a_call_follows_the_call_limit_of_the_plan() {
+    let key = "serverCode.callWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("180000"), "three times the plan's call limit");
+    let (started, shown) = core_show_of(&set);
+    assert!(started, "the core refuses the set: {set:?}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("180000"), "{shown}");
+
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("70000"));
+    assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
+}
+
+/// O2d (ruling 5 of lane hook-limit-cpu): a `serverCode.hookWallLimitMs` that the plan does not give is the effective
+/// `serverCode.transactionHookLimitMs` (the core's own default rule), and the core takes the pair. A backstop that the
+/// plan gives wins. Mutation: a fixed ceiling of 5000 → 5000, and the core refuses the start.
+#[test]
+fn o2d_the_wall_limit_for_hooks_follows_the_transaction_limit_of_the_plan() {
+    let key = "serverCode.hookWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("8000"), "the plan's transaction limit for hooks");
+    let (started, shown) = core_show_of(&set);
+    assert!(started, "the core refuses the set: {set:?}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("8000"), "{shown}");
+
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("9000"));
+    assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
+}
+
+/// O2e (G112): a `serverCode.transactionWallLimitMs` that the plan does not give follows the effective
+/// `serverCode.transactionLimitMs` (the core's own default rule), and the core takes the pair. A backstop that the plan
+/// gives wins. Mutation: a fixed ceiling of 3000 → 3000, and the core refuses the start.
+#[test]
+fn o2e_the_wall_limit_of_a_transaction_follows_the_transaction_limit_of_the_plan() {
+    let key = "serverCode.transactionWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("5000"), "the plan's transaction limit");
+    let (started, shown) = core_show_of(&set);
+    assert!(started, "the core refuses the set: {set:?}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("5000"), "{shown}");
+
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("6000"));
+    assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
 }
 
 /// O2b (R-11-3): each S3 group gets its prefix when the plan or the env sources select S3 for it or give a key of it,
@@ -228,7 +345,7 @@ fn o2_the_ceiling_defaults_are_those_of_the_core() {
     let config = dir.path().join("sizes.toml");
     private_file(
         &config,
-        "[serverCode]\nwriteRuntimes = 2\nsharedThreads = 1\nruntimeMemoryMb = 64\nsharedCallMemoryMb = 16\nsharedThreadMemoryMb = 64\n",
+        "[serverCode]\nwriteRuntimes = 2\nsharedThreads = 1\nruntimeMemoryMb = 64\nsharedCallMemoryMb = 16\nsharedThreadMemoryMb = 80\n",
     );
     let output = std::process::Command::new(ferrobase_bin())
         .args(["config", "show", "--json", "--public-url", "http://a.example.test", "--data"])
@@ -256,14 +373,8 @@ fn o2_the_ceiling_defaults_are_those_of_the_core() {
     assert_eq!(defaults.keys().copied().collect::<BTreeSet<_>>(), CEILINGS.iter().map(|(key, _)| *key).collect());
     let idle = CEILINGS.iter().filter(|(_, ceiling)| *ceiling == Ceiling::IdleRuntimes).map(|(key, _)| *key).collect::<Vec<_>>();
     assert_eq!(idle, vec!["serverCode.sharedIdleRuntimes"]);
+    // Each default, the pinned idle runtimes too, is the core's (g105: the core's default is 2 with or without a listener).
     for (key, value) in &defaults {
-        if idle.contains(key) {
-            // `config show` with no app gives 0 (no JS listener); the pinned value is the core's default for an app with
-            // a listener (`IDLE_RUNTIMES_WITH_LISTENERS`), which a package with a `listen` grant needs (ruling R-5-1).
-            assert_eq!(core.get(*key).map(String::as_str), Some("0"), "the default of {key} with no listener");
-            assert_eq!(value, "1", "the default of {key}");
-            continue;
-        }
         assert_eq!(Some(value), core.get(*key), "the default of {key}");
     }
     assert!(CEILINGS.iter().any(|(_, ceiling)| *ceiling == Ceiling::RouteCalls), "a derived default is checked too");
@@ -338,7 +449,10 @@ fn o4_the_org_source_is_read_from_control_only() {
         .into_iter()
         .map(|entry| entry.path)
         .collect();
-    let want: BTreeSet<String> =
-        ["data", "operator.env", "runtime", "runtime/operator.env", "runtime/set.json", "tmp"].into_iter().map(String::from).collect();
+    // `tmp/move` is the empty directory of the snapshot of a move (9-3 ruling 24 (b)): the give takes it to the slot.
+    let want: BTreeSet<String> = ["data", "operator.env", "runtime", "runtime/operator.env", "runtime/set.json", "tmp", "tmp/move"]
+        .into_iter()
+        .map(String::from)
+        .collect();
     assert_eq!(entries, want, "the walk of Give(Org) holds no control file");
 }

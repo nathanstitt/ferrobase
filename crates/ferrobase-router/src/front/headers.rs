@@ -90,6 +90,35 @@ pub fn client_address(peer: IpAddr, headers: &HeaderMap, ranges: &[IpNet]) -> Ip
     client
 }
 
+/// The transport of a connection of the front (9-3 ruling 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// Plain HTTP behind a proxy: the forwarding of a trusted proxy counts, and the scheme is `router.publicScheme`.
+    Plain,
+    /// TLS that the router ends: the transport is the truth.
+    Tls,
+}
+
+/// The client address of a request on `transport` (9-3 ruling 7): on TLS the TCP peer, with no walk of
+/// `X-Forwarded-For` (`trustedProxy` applies to plain connections only); on plain HTTP [`client_address`].
+#[must_use]
+pub fn client_of(transport: Transport, peer: IpAddr, headers: &HeaderMap, ranges: &[IpNet]) -> IpAddr {
+    match transport {
+        Transport::Tls => canonical(peer),
+        Transport::Plain => client_address(peer, headers, ranges),
+    }
+}
+
+/// `X-Forwarded-Proto` of a request on `transport` (9-3 ruling 7): `https` on TLS, else `public` (the scheme of
+/// `router.publicScheme`).
+#[must_use]
+pub fn proto_of(transport: Transport, public: &'static str) -> &'static str {
+    match transport {
+        Transport::Tls => "https",
+        Transport::Plain => public,
+    }
+}
+
 /// An address of `X-Forwarded-For`: an IP address, a bracketed IPv6 address, or either with a port.
 fn parse_address(text: &str) -> Option<IpAddr> {
     text.parse::<IpAddr>()

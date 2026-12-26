@@ -90,7 +90,8 @@ fn check_owned(
 
 /// The core tables that hold rows by the name of the package: the table, the count and the delete. `_packages` has its
 /// own delete, [`crate::packages::remove_on`].
-const BY_PACKAGE: [(&str, &str, &str); 5] = [
+const BY_PACKAGE: [(&str, &str, &str); 6] = [
+    ("_package_builds", "SELECT count(*) FROM _package_builds WHERE package = ?1", "DELETE FROM _package_builds WHERE package = ?1"),
     ("_kv", "SELECT count(*) FROM _kv WHERE package = ?1", "DELETE FROM _kv WHERE package = ?1"),
     ("_kv_limits", "SELECT count(*) FROM _kv_limits WHERE package = ?1", "DELETE FROM _kv_limits WHERE package = ?1"),
     ("_cron", "SELECT count(*) FROM _cron WHERE package = ?1", "DELETE FROM _cron WHERE package = ?1"),
@@ -191,7 +192,7 @@ pub fn owned_on(conn: &Connection, package: &PackageName, collections: &[Collect
     owned.core_rows.insert("_departures".into(), departures);
     owned.core_rows.insert("_horizons".into(), horizons);
     let (low, high) = address_range(package);
-    let audit = counted(conn, "SELECT count(*) FROM audit WHERE collection >= ?1 AND collection < ?2", params![low, high])?;
+    let audit = counted(conn, AUDIT_COUNT, params![low, high, by])?;
     owned.core_rows.insert(crate::audit::AUDIT_COLLECTION.into(), audit);
     Ok(owned)
 }
@@ -264,6 +265,9 @@ pub fn uninstall_on(
     report.deleted.insert("_files".into(), report.files_freed);
 
     let by = package.as_str();
+    // An operation runs this with foreign keys off, so no cascade removes the values of the `after` rows: they go here,
+    // before their rows of `_jobs`, which name them.
+    conn.execute("DELETE FROM _jobs_after_values WHERE job IN (SELECT id FROM _jobs WHERE package = ?1)", params![by])?;
     for (table, _, delete) in BY_PACKAGE {
         report.deleted.insert(table.to_string(), deleted(conn, delete, params![by])?);
     }
@@ -280,12 +284,13 @@ pub fn uninstall_on(
         horizons += deleted(conn, "DELETE FROM _horizons WHERE collection = ?1", params![address])?;
     }
     // The audit rows of the package (plan Task 8) go by its address range, so the rows of a collection that an earlier
-    // version dropped go too: a reinstall with that collection would show them under its new read rule. Only this fixed
+    // version dropped go too: a reinstall with that collection would show them under its new read rule. The events of the
+    // package (`package`) go too, also those of no collection. Only this fixed
     // delete runs while the pass lives, and `deleted` does not cache its statement. Capture is off here: the raise below
     // makes each client read again.
     let audit = {
         let (low, high) = address_range(package);
-        audit_deleted(conn, "DELETE FROM audit WHERE collection >= ?1 AND collection < ?2", params![low, high])?
+        audit_deleted(conn, AUDIT_DELETE, params![low, high, by])?
     };
     // A live watch of the package on a collection of another package or of the core ends and keeps its horizon, as a
     // watch that the package leaves out (plan dav-1b, ruling 16): no removed package keeps a retention floor, and the
@@ -322,6 +327,15 @@ pub fn count_rows_on(conn: &Connection, package: &PackageName, table: &str) -> R
     }
     Ok(counted(conn, "SELECT coalesce(sum(ncell), 0) FROM dbstat WHERE name = ?1 AND pagetype = 'leaf'", params![table])?)
 }
+
+/// The audit rows of a package: the rows of its address range (`?1` to `?2`), and its events (`package = ?3`), also an
+/// event of no collection (ruling R3). No index has `package` first, so the `package` part reads the whole table: an
+/// uninstall is rare, and the owner accepted the scan (Task 2 ruling 3). Each row is counted once.
+const AUDIT_COUNT: &str = "SELECT count(*) FROM audit WHERE (collection >= ?1 AND collection < ?2) OR package = ?3";
+
+/// The delete of the rows of [`AUDIT_COUNT`]. The scan of `package` has no index; an uninstall is rare, so it is
+/// accepted.
+const AUDIT_DELETE: &str = "DELETE FROM audit WHERE (collection >= ?1 AND collection < ?2) OR package = ?3";
 
 fn counted(conn: &Connection, sql: &'static str, bound: impl rusqlite::Params) -> rusqlite::Result<u64> {
     let count: i64 = conn.query_row(sql, bound, |row| row.get(0))?;

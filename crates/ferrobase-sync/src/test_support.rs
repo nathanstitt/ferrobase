@@ -15,9 +15,8 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Commit, Database, ExpandLimits, Expr, Extent, Group, HookTimer, MAX_SEARCH_OPS, Op, Options, OrderTerm,
-    PackageName, Peers, QueryError, Scalar, Schema, SearchSpec, ServerCode, SystemClock, User, Window, WindowEnd, WriteError,
-    condition_from_str,
+    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HookTimer, MAX_SEARCH_OPS, Op, Options, OrderTerm, PackageName,
+    Peers, QueryError, Scalar, Schema, SearchSpec, ServerCode, SystemClock, User, Window, WindowEnd, WriteError, condition_from_str,
 };
 use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{create_statements, run_statements};
@@ -125,6 +124,13 @@ impl TestAuthenticator {
         format!("test:{user}:{}:{}:{session}", kind.as_str(), if mfa { "1" } else { "0" })
     }
 
+    /// The token of `user` in the package session `session` that `package` started with `reason`, with no MFA. The
+    /// reason has no `:`. A token of kind `package` with no package and reason (from `token_with`) is refused.
+    #[must_use]
+    pub fn package_token(user: &str, package: &str, reason: &str, session: &str) -> String {
+        format!("test:{user}:package:0:{session}:{package}:{reason}")
+    }
+
     /// The API token `token` of `user` with the scope `read` only.
     #[must_use]
     pub fn read_only_api_token(user: &str, token: &str) -> String {
@@ -158,7 +164,7 @@ impl TestAuthenticator {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// From now on, `token` is refused with `refusal`.
+    /// From now on, `token` is refused with `refusal`: its `hello`, its recheck, and the `token` frame of its session.
     pub fn refuse(&self, token: &str, refusal: AuthRefusal) {
         self.state().refusals.insert(token.to_string(), refusal);
     }
@@ -190,12 +196,15 @@ impl TestAuthenticator {
         self.state().issued.clone()
     }
 
-    /// The parts of a token: the user, the kind, the MFA state, and the scopes of an API token.
-    fn parse(token: &str) -> Option<(&str, SessionKind, bool, Scopes)> {
+    /// The parts of a token: the user, the kind, the MFA state, the scopes of an API token, and the package and the
+    /// reason of a package session.
+    fn parse(token: &str) -> Option<TokenParts<'_>> {
         let all = Scopes { read: true, write: true, admin: false };
         let mut parts = token.strip_prefix("test:")?.split(':');
         let user = parts.next()?;
-        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, all)) };
+        let Some(kind) = parts.next() else {
+            return Some(TokenParts { user, kind: SessionKind::User, mfa: false, scopes: all, package: None });
+        };
         let (kind, scopes) = match kind {
             "user" => (SessionKind::User, all),
             "api_token" => (SessionKind::ApiToken, all),
@@ -204,6 +213,7 @@ impl TestAuthenticator {
             NO_SCOPE_API_TOKEN => (SessionKind::ApiToken, Scopes::default()),
             ADMIN_ONLY_API_TOKEN => (SessionKind::ApiToken, Scopes { admin: true, ..Scopes::default() }),
             "impersonation" => (SessionKind::Impersonation, all),
+            "package" => (SessionKind::Package, all),
             _ => return None,
         };
         let mfa = match parts.next()? {
@@ -212,7 +222,11 @@ impl TestAuthenticator {
             _ => return None,
         };
         let _session = parts.next()?;
-        parts.next().is_none().then_some((user, kind, mfa, scopes))
+        let package = match kind {
+            SessionKind::Package => Some((parts.next()?, parts.next()?)),
+            _ => None,
+        };
+        parts.next().is_none().then_some(TokenParts { user, kind, mfa, scopes, package })
     }
 
     /// The role of `user` in `users`, read as `hello`'s old path reads it; `None` with no row.
@@ -231,12 +245,24 @@ impl TestAuthenticator {
     }
 }
 
+/// The parts of a test token ([`TestAuthenticator::parse`]).
+struct TokenParts<'a> {
+    user: &'a str,
+    kind: SessionKind,
+    mfa: bool,
+    scopes: Scopes,
+    /// The package and the reason of a package session.
+    package: Option<(&'a str, &'a str)>,
+}
+
 impl Authenticator for TestAuthenticator {
     fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
         if let Some(refusal) = self.state().refusals.get(token) {
             return Err(refusal.clone());
         }
-        let Some((user, kind, mfa, token_scopes)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
+        let Some(TokenParts { user, kind, mfa, scopes: token_scopes, package }) = TestAuthenticator::parse(token) else {
+            return Err(AuthRefusal::InvalidToken);
+        };
         if self.state().ended.contains(token) {
             return Err(AuthRefusal::SessionEnded);
         }
@@ -246,8 +272,9 @@ impl Authenticator for TestAuthenticator {
         }
         let (scopes, binding) = match kind {
             SessionKind::ApiToken => (Some(token_scopes), Binding::ApiToken(token.to_string())),
-            SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
+            SessionKind::User | SessionKind::Impersonation | SessionKind::Package => (None, Binding::Session(token.to_string())),
         };
+        let (package, reason) = package.map_or((None, None), |(package, reason)| (Some(package.to_string()), Some(reason.to_string())));
         // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard),
         // unless the test asked for one with `mark_session` (for the actor check only).
         let mark = self.state().marked.contains(token).then(|| ferrobase_data::CommitMark {
@@ -255,7 +282,8 @@ impl Authenticator for TestAuthenticator {
             actor: test_id("admin").into(),
             user: user.into(),
         });
-        Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None, mark })
+        let user = session_user(user.into(), role, kind, mfa, package, reason);
+        Ok(Identity { user, kind, mfa, scopes, binding, expires_at: None, mark })
     }
 
     /// The binding of a test token is the token text, so its row is the state of that text.
@@ -274,6 +302,9 @@ impl Authenticator for TestAuthenticator {
         let id = match binding {
             Binding::Session(id) | Binding::ApiToken(id) => id,
         };
+        if let Some(refusal) = state.refusals.get(id) {
+            return Err(refusal.clone());
+        }
         if state.ended.contains(id) {
             return Err(AuthRefusal::SessionEnded);
         }
@@ -323,7 +354,7 @@ pub struct TestServer {
 
 /// The settings of a test server's database, kept for `TestServer::restart`.
 struct Reopen {
-    parts: Vec<Part>,
+    parts: Parts,
     /// The hub's limits at the start: a restart keeps them (an aggregate interval of 0, for example).
     limits: Limits,
     clock: Arc<dyn Clock>,
@@ -404,6 +435,22 @@ impl TestClock {
             tokio::pin!(added);
             added.as_mut().enable();
             if self.waiting() >= n {
+                return;
+            }
+            added.await;
+        }
+    }
+
+    /// Ends when a wait of `sleep_until` whose time is exactly `at_ms` waits on this clock (a wait whose future was
+    /// dropped does not count). Other waits (for example a time limit of a call) do not count. It waits for an event,
+    /// not for a time: a hang is the caller's guard to catch.
+    pub async fn sleeping_until(&self, at_ms: i64) {
+        loop {
+            let added = self.0.added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
+            let found = self.sleepers().iter().any(|Reverse(sleeper)| sleeper.at == at_ms && !sleeper.wake.is_closed());
+            if found {
                 return;
             }
             added.await;
@@ -1225,11 +1272,11 @@ impl HeldAggregates {
 /// The package of the test server's schema: its collections have the addresses `notes/<collection>`.
 pub const PACKAGE: &str = "notes";
 
-/// The compiled core schema: the `users` collection with the fields of part 1c and `deleted`, the group collections
-/// `user_groups` and `group_members`, `app_passwords`, and `audit`. It must equal `crates/ferrobase/core/schema.compiled.json`;
+/// The compiled core schema: the `users` collection with the fields of part 1c, `deleted` and `demo_package`, the group
+/// collections `user_groups` and `group_members`, `app_passwords`, and `audit`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them. The private fields' rules and the group write rules keep the marker
 /// `$managerRoles` (no role equals it), so the test server has no manager roles and no group writer.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":7,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"deleted":{"type":"bool","required":true,"default":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},"user_groups":{"fields":{"name":{"type":"text","required":true},"description":{"type":"text","required":false}},"indexes":[{"fields":["name"],"unique":true}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[{"fields":["group_id","user"],"unique":true},{"fields":["user"],"unique":false}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"app_passwords":{"fields":{"user":{"type":"relation","target":"users","onDelete":"cascade","required":true},"name":{"type":"text","required":true},"scopes":{"type":"text","required":true},"created":{"type":"date","required":true},"last_used":{"type":"date","required":false}},"indexes":[{"fields":["user"],"unique":false}],"rules":{"read":{"user":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":{"user":{"_eq":{"_user":"id"}}}}},"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":7,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"deleted":{"type":"bool","required":true,"default":false},"demo_package":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[{"fields":["role","id"],"unique":false}],"rules":{"read":{},"create":null,"update":null,"delete":null}},"user_groups":{"fields":{"name":{"type":"text","required":true},"description":{"type":"text","required":false}},"indexes":[{"fields":["name"],"unique":true}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[{"fields":["group_id","user"],"unique":true},{"fields":["user"],"unique":false}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"app_passwords":{"fields":{"user":{"type":"relation","target":"users","onDelete":"cascade","required":true},"name":{"type":"text","required":true},"scopes":{"type":"text","required":true},"created":{"type":"date","required":true},"last_used":{"type":"date","required":false}},"indexes":[{"fields":["user"],"unique":false}],"rules":{"read":{"user":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":{"user":{"_eq":{"_user":"id"}}}}},"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The names of the users that the test server has in `users`. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
@@ -1299,7 +1346,9 @@ pub async fn start_with_bundle_of(
     clock: Arc<dyn Clock>,
     timer: Arc<dyn HookTimer>,
 ) -> (TestServer, Arc<Pool>) {
-    let parts: Vec<Part> = schemas.iter().map(|(package, json)| ((*package).to_string(), (*json).to_string(), Peers::default())).collect();
+    let packages: Vec<Part> =
+        schemas.iter().map(|(package, json)| ((*package).to_string(), (*json).to_string(), Peers::default())).collect();
+    let parts = Parts { packages, managers: Vec::new() };
     let schema = Arc::new(test_schema(&parts));
     let pool_timer = timer.clone();
     let pool = match ferrobase_spawn::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
@@ -1357,6 +1406,13 @@ pub async fn start_with_config_and_clock(schema_json: &str, config: HubConfig, c
     start_with_options(&single(schema_json), Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(clock), None, None).await
 }
 
+/// Like `start`, with a hub whose connections collect the change signals for `window` (`Limits::signal_window`).
+/// With a long window, `Hub::end_signal_windows` ends each open one.
+pub async fn start_with_signal_window(schema_json: &str, window: Duration) -> TestServer {
+    let limits = Limits { signal_window: window, ..Limits::default() };
+    start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
+}
+
 /// Like `start`, with a hub whose back-relation nodes keep at most `cap` children for each parent
 /// (`Limits::expand`).
 pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> TestServer {
@@ -1370,11 +1426,42 @@ pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> Tes
 pub struct Gate {
     permits: Arc<tokio::sync::Semaphore>,
     reached: Arc<tokio::sync::watch::Sender<usize>>,
+    /// The calls that were dropped (aborted) while they waited at the gate.
+    dropped: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+/// Counts a call that is dropped while it waits at a [`Gate`]; `pass` disarms it when the call passes.
+struct WaitAtGate<'a>(Option<&'a tokio::sync::watch::Sender<usize>>);
+
+impl Drop for WaitAtGate<'_> {
+    fn drop(&mut self) {
+        if let Some(dropped) = self.0 {
+            dropped.send_modify(|count| *count += 1);
+        }
+    }
 }
 
 impl Gate {
     fn new() -> Gate {
-        Gate { permits: Arc::new(tokio::sync::Semaphore::new(0)), reached: Arc::new(tokio::sync::watch::Sender::new(0)) }
+        Gate {
+            permits: Arc::new(tokio::sync::Semaphore::new(0)),
+            reached: Arc::new(tokio::sync::watch::Sender::new(0)),
+            dropped: Arc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
+
+    /// Waits until `n` calls were dropped while they waited at the gate: their task was aborted (with `HANG_GUARD` as the
+    /// limit of a hang).
+    ///
+    /// # Panics
+    ///
+    /// When they are not dropped within `HANG_GUARD`.
+    pub async fn wait_dropped(&self, n: usize) {
+        let mut dropped = self.dropped.subscribe();
+        let waiting = dropped.wait_for(|count| *count >= n);
+        if tokio::time::timeout(HANG_GUARD, waiting).await.is_err() {
+            panic!("{n} calls were not dropped at the gate");
+        }
     }
 
     /// Lets one waiting call pass (or the next one to come).
@@ -1402,9 +1489,11 @@ impl Gate {
 
     async fn pass(&self) {
         self.reached.send_modify(|count| *count += 1);
+        let mut waiting = WaitAtGate(Some(&self.dropped));
         if let Ok(permit) = self.permits.acquire().await {
             permit.forget();
         }
+        waiting.0 = None;
     }
 }
 
@@ -1699,7 +1788,8 @@ async fn start_with_hub(schema_json: &str, hub: Arc<Hub>, schema_version: &str) 
 ///
 /// When a schema is not valid.
 pub async fn start_with_schemas(schemas: &[(&str, &str, Peers)]) -> TestServer {
-    let parts: Vec<Part> = schemas.iter().map(|(package, json, peers)| (package.to_string(), json.to_string(), peers.clone())).collect();
+    let packages = schemas.iter().map(|(package, json, peers)| (package.to_string(), json.to_string(), peers.clone())).collect();
+    let parts = Parts { packages, managers: Vec::new() };
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
     start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
 }
@@ -1707,17 +1797,37 @@ pub async fn start_with_schemas(schemas: &[(&str, &str, Peers)]) -> TestServer {
 /// A package of a test server: its name, its compiled schema and its peers.
 type Part = (String, String, Peers);
 
-/// The one package `notes` with `schema_json` and no peers.
-fn single(schema_json: &str) -> Vec<Part> {
-    vec![(PACKAGE.to_string(), schema_json.to_string(), Peers::default())]
+/// The packages of a test server, and the roles of a manager of its audit set (`AuditSet::managers`; empty: no user is
+/// a manager).
+#[derive(Clone)]
+struct Parts {
+    packages: Vec<Part>,
+    managers: Vec<String>,
 }
 
-/// The server's schema: the packages of `parts`, merged with the core schema.
-fn test_schema(parts: &[Part]) -> Schema {
+/// The one package `notes` with `schema_json` and no peers, and no manager role.
+fn single(schema_json: &str) -> Parts {
+    Parts { packages: vec![(PACKAGE.to_string(), schema_json.to_string(), Peers::default())], managers: Vec::new() }
+}
+
+/// Like `start`, with `managers` as the roles of a manager of the audit set, as the loader of the app gives them
+/// (`auth.managerRoles`). A user whose role is one of them reads each audit row of a collection registered with
+/// `readers: managers`. A restart keeps them.
+pub async fn start_with_managers(schema_json: &str, managers: &[&str]) -> TestServer {
+    let parts = Parts { managers: managers.iter().map(ToString::to_string).collect(), ..single(schema_json) };
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
+}
+
+/// The server's schema: the packages of `parts`, merged with the core schema, with the manager roles of `parts` in its
+/// audit set.
+fn test_schema(parts: &Parts) -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
-    for (package, json, peers) in parts {
+    for (package, json, peers) in &parts.packages {
         schema.merge(Schema::from_compiled_with_peers(&PackageName::parse(package).unwrap(), json, peers).unwrap()).unwrap();
     }
+    let audit = schema.audit().clone().with_managers(parts.managers.clone());
+    schema.set_audit(audit);
     schema.validate().unwrap();
     schema
 }
@@ -1777,23 +1887,11 @@ async fn listen(hub: &Arc<Hub>) -> (u16, Listening, CurrentHub) {
     (port, Listening(ferrobase_spawn::spawn(axum::serve(crate::server::listener(listener), router).into_future())), current)
 }
 
-/// The listener of the commits: the hub's first, then the `after` listener of `pool` when there is one (as `serve`).
-fn on_commit(hub: &Hub, pool: Option<&Arc<Pool>>) -> Box<dyn Fn(Arc<Commit>) + Send> {
-    let to_hub = hub.on_commit();
-    match pool.map(Pool::after_listener) {
-        Some(after) => Box::new(move |commit: Arc<Commit>| {
-            to_hub(commit.clone());
-            after(commit);
-        }),
-        None => to_hub,
-    }
-}
-
 /// The server code of a test server: its pool, and the clock of the hook limits when the test gives one.
 type Code<'a> = (&'a Arc<Pool>, Option<Arc<dyn HookTimer>>);
 
 async fn start_with_options(
-    parts: &[Part],
+    parts: &Parts,
     hub: Arc<Hub>,
     schema_version: &str,
     write_key_retention: Duration,
@@ -1803,11 +1901,11 @@ async fn start_with_options(
 ) -> TestServer {
     let dir = ferrobase_testlog::private_tempdir();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
-    let (pool, hook_timer) = code.map_or((None, None), |(pool, timer)| (Some(pool), timer));
+    let hook_timer = code.and_then(|(_, timer)| timer);
     // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
     // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
     let options = Options {
-        on_commit: on_commit(&hub, pool),
+        on_commit: hub.on_commit(),
         on_raise: hub.on_raise(),
         on_yjs_append: hub.on_yjs_append(),
         on_rules: hub.on_rules(),
@@ -1845,7 +1943,7 @@ async fn start_with_options(
     hub.write_stale_texts();
     let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
-    let reopen = Some(Reopen { parts: parts.to_vec(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
+    let reopen = Some(Reopen { parts: parts.clone(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
     TestServer { port, hub, database, authenticator, serve, current, reopen, _dir: dir }
 }
 
@@ -1998,7 +2096,7 @@ impl TestServer {
             };
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
-            on_commit: on_commit(&hub, Some(&pool)),
+            on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
             on_yjs_append: hub.on_yjs_append(),
             on_rules: hub.on_rules(),
@@ -2623,7 +2721,7 @@ impl Client {
 /// - `labels` (forward) and `tasks` (back, `note` indexed, `cascade`) are dependent: a user reads them for the
 ///   projects that a `members` row of the user names.
 ///
-/// An insert always gets an id that no row of the case had before ([`Fresh`]). A row is never deleted and
+/// An insert always gets an id that no row of the case had before (`Fresh`). A row is never deleted and
 /// inserted again with the same id: a real client makes a new ULID for each row, and the version rule of the
 /// client (spec 2b, section 11.4) cannot tell a new row from an old copy of the deleted one.
 pub mod notes_harness {

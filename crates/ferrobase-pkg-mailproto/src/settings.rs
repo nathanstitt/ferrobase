@@ -115,6 +115,11 @@ pub struct MailSettings {
     pub inbound: Inbound,
     /// `maxMessageBytes`.
     pub max_message_bytes: u64,
+    /// `spoolBudget`: the most bytes of all the spool files of the SMTP sessions at one time. It is at least
+    /// `maxMessageBytes`.
+    pub spool_budget: u64,
+    /// `spoolFreeMargin`: the free bytes of the disk of the files root below which a new `DATA` or `BDAT` is refused.
+    pub spool_free_margin: u64,
     /// `maxRecipients`.
     pub max_recipients: u64,
     /// `maxReceivedHeaders`.
@@ -169,7 +174,7 @@ pub struct MailSettings {
     pub clamav_timeout: Duration,
     /// `clamav.onError`.
     pub clamav_on_error: FailureAction,
-    /// `rspamd.url`: an `http` or `https` URL; `None` turns rspamd off.
+    /// `rspamd.url`: an `http` or `https` URL with no user info, query or fragment; `None` turns rspamd off.
     pub rspamd_url: Option<String>,
     /// `rspamd.timeout`.
     pub rspamd_timeout: Duration,
@@ -243,6 +248,20 @@ const MAX_USERNAME_BYTES: usize = 255;
 const MAX_RELAY_POOL: u64 = 64;
 /// The longest relay time-out (as `mail.smtp.timeoutSeconds`).
 const MAX_RELAY_TIMEOUT_SECONDS: u64 = 300;
+/// The most zones of `dnsbl.zones`, after the removal of repeated zones. Each session looks up each zone at once (ruling
+/// 11), so this limits the DNS queries and the tasks of one connection.
+pub const MAX_DNSBL_ZONES: usize = 16;
+
+/// The zones of `dnsbl.zones` with each repeated zone removed (ASCII case does not count; the first form stays), at most
+/// [`MAX_DNSBL_ZONES`]. A zone with a trailing dot does not get here: `dns_name` refuses it.
+fn dnsbl_zones(zones: Vec<String>) -> Result<Vec<String>, SettingError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let unique: Vec<String> = zones.into_iter().filter(|zone| seen.insert(zone.to_ascii_lowercase())).collect();
+    if unique.len() > MAX_DNSBL_ZONES {
+        return Err(SettingError { key: "dnsbl.zones".to_string(), why: format!("has more than {MAX_DNSBL_ZONES} zones") });
+    }
+    Ok(unique)
+}
 
 impl MailSettings {
     /// The settings of `cx`.
@@ -281,11 +300,19 @@ impl MailSettings {
             None => 587,
         };
         let failure = [("accept", FailureAction::Accept), ("tempfail", FailureAction::Tempfail)];
+        let max_message_bytes = r.int("maxMessageBytes", 1)?;
+        let spool_budget = r.int("spoolBudget", 1)?;
+        // A budget below the message limit refuses each message of the limit with `452` for ever.
+        if spool_budget < max_message_bytes {
+            return Err(bad("spoolBudget", "is less than maxMessageBytes"));
+        }
         Ok(MailSettings {
             hostname: r.text("hostname", dns_name)?.to_ascii_lowercase(),
             outbound,
             inbound: r.choice("inbound", &[("smtp", Inbound::Smtp), ("webhook", Inbound::Webhook)])?,
-            max_message_bytes: r.int("maxMessageBytes", 1)?,
+            max_message_bytes,
+            spool_budget,
+            spool_free_margin: r.int("spoolFreeMargin", 0)?,
             max_recipients: r.int("maxRecipients", 1)?,
             max_received_headers: r.int("maxReceivedHeaders", 1)?,
             max_indexed_parts: r.int("maxIndexedParts", 1)?,
@@ -302,7 +329,7 @@ impl MailSettings {
             listen_max_connections: r.int("listen.maxConnections", 1)?,
             listen_max_per_address: r.int("listen.maxPerAddress", 1)?,
             dns_servers: r.optional_list("dns.servers", server_address)?,
-            dnsbl_zones: r.list("dnsbl.zones", dns_name)?,
+            dnsbl_zones: dnsbl_zones(r.list("dnsbl.zones", dns_name)?)?,
             dnsbl_action: r.choice("dnsbl.action", &[("reject", DnsblAction::Reject), ("score", DnsblAction::Score)])?,
             dnsbl_score: r.number("dnsbl.score")?,
             dmarc_reject: r.choice("dmarcReject", &[("reject", DmarcAction::Reject), ("junk", DmarcAction::Junk)])?,
@@ -371,7 +398,7 @@ impl Reader<'_> {
             return Some(value.clone());
         }
         let declared = crate::DECL.config.iter().find(|declared| declared.key == key)?;
-        declared.default.and_then(|text| serde_json::from_str(text).ok())
+        declared.default.and_then(|text| ferrobase_json::from_str(text).ok())
     }
 
     fn optional_text(&self, key: &str, rule: TextRule) -> Result<Option<String>, SettingError> {
@@ -559,11 +586,11 @@ fn clamav_address(text: &str) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err("is not tcp://host:port or unix:/path") }
 }
 
-/// An `http://` or `https://` URL.
+/// The URL of rspamd: an `http://` or `https://` URL with a host, and with no user info, no query and no fragment
+/// ([`crate::filters::rspamd::parse_url`]).
 fn http_url(text: &str) -> Result<(), &'static str> {
     plain_text(text)?;
-    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://"));
-    if rest.is_some_and(|rest| !rest.is_empty()) { Ok(()) } else { Err("is not an http:// or https:// URL") }
+    crate::filters::rspamd::parse_url(text).map(|_| ())
 }
 
 /// 1 to 255 bytes with no control character (as `mail.smtp.username`).

@@ -11,7 +11,9 @@ use crate::support;
 use std::time::Duration;
 
 use ferrobase_js::{EngineCounts, PoolSettings};
-use support::{in_child, job_result, pool_with, run_child, shared_settings, spawn_job, tokio_runtime, wait_for};
+use support::{
+    CALL_MEMORY, HOUR, RoutePool, in_child, job_result, pool_with, run_child, shared_settings, spawn_job, tokio_runtime, wait_for,
+};
 
 const NAME: &str = "a_kept_runtime_holds_a_place_of_its_thread";
 
@@ -25,7 +27,8 @@ fn a_kept_runtime_holds_a_place_of_its_thread() {
 jobs.define('wait', async () => { await __test.wait('w'); return 'w' })
 jobs.define('ok', () => 'ok')
 ",
-            PoolSettings { counts: counts.clone(), ..shared_settings(1, 2) },
+            // No idle runtime: the runtime of the leak is dropped at the end of its call, so it is kept aside then.
+            PoolSettings { counts: counts.clone(), idle_runtimes: 0, ..shared_settings(1, 2) },
         );
         let hour = Duration::from_secs(3600);
         let leak = spawn_job(&runtime, &pool, "leak", hour);
@@ -48,6 +51,55 @@ jobs.define('ok', () => 'ok')
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     for line in ["leak done", "second job waits for a place", "both jobs done", "kept_runtimes 1"] {
+        assert!(child.printed(line), "no line {line:?}: {report}");
+    }
+}
+
+const RAISED: &str = "a_raised_call_that_kept_runtimes_block_starts_when_their_thread_goes";
+
+/// Fix round 2 of PR 2 of user-sql-read: a kept runtime is never dropped, so its places come free only with its thread.
+/// A thread of 2 places keeps the runtime of a job (1 place). A raised route call of 2 places waits and holds its
+/// class, so a later normal route call waits behind it, although 1 place is free. A route call keeps its generation
+/// (ruling 31), so only a new thread in the slot frees the places: a job panics its thread, the pool starts the thread
+/// again, the waiters wake, and the raised call starts on the new thread before its wait limit (an hour).
+#[test]
+fn a_raised_call_that_kept_runtimes_block_starts_when_their_thread_goes() {
+    if in_child(RAISED) {
+        let routes = RoutePool::start(
+            &[("notes", Some(2 * CALL_MEMORY)), ("crm", None)],
+            2,
+            "jobs.define('leak', () => { __test.leak(); return 'leak' })\njobs.define('boom', () => { __test.panic() })",
+        );
+        let pool = &routes.pool;
+        let leak = spawn_job(&routes.runtime, pool, "leak", HOUR);
+        if job_result(&leak, "the leak") == Ok("\"leak\"".to_string()) {
+            println!("leak done");
+        }
+        let raised = routes.spawn_route("notes", "/big/raised");
+        wait_for(pool, |counts| counts.waiting_calls == 1);
+        let later = routes.spawn_route("crm", "/big/later");
+        wait_for(pool, |counts| counts.waiting_calls == 2);
+        if pool.counts().shared_calls == 0 {
+            println!("both calls wait");
+        }
+        let boom = spawn_job(&routes.runtime, pool, "boom", HOUR);
+        if job_result(&boom, "the panic") == Err(ferrobase_js::CallError::Recreated("panic")) {
+            println!("the thread panicked");
+        }
+        pool.wait_for_requests_for_tests("wait:raised", 1);
+        println!("raised call started");
+        for gate in ["raised", "later"] {
+            pool.open_for_tests(gate);
+        }
+        if routes.status(raised) == 200 && routes.status(later) == 200 {
+            println!("both calls done");
+        }
+        return;
+    }
+    let child = run_child(support::CHILD_CASE, module_path!(), RAISED);
+    let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
+    assert!(child.status.success(), "{report}");
+    for line in ["leak done", "both calls wait", "the thread panicked", "raised call started", "both calls done"] {
         assert!(child.printed(line), "no line {line:?}: {report}");
     }
 }

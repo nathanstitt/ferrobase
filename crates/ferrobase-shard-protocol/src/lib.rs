@@ -47,6 +47,10 @@ pub const DEFAULT_DRAIN_MS: u64 = 10_000;
 /// The longest drain of a close, in ms (ruling 13).
 pub const MAX_DRAIN_MS: u64 = 60_000;
 
+/// The most orgs that `shard.maxOrgs` takes. The shard refuses a larger value, and the router never derives a larger
+/// `shards.cap`: both read this one value.
+pub const MAX_ORGS: u64 = 100_000;
+
 /// The header of a request on the HTTP socket that names its org (ruling 18), and of a request of `/org/*` on the
 /// config socket.
 pub const ORG_HEADER: &str = "Ferrobase-Org";
@@ -121,8 +125,35 @@ pub fn is_org_name(text: &str) -> bool {
     first && rest && bytes.len() <= MAX_ORG_NAME
 }
 
+/// The most bytes of a DNS name.
+pub const MAX_DNS_NAME: usize = 253;
+
+/// The most bytes of one label of a DNS name.
+pub const MAX_DNS_LABEL: usize = 63;
+
+/// True for a DNS name, the rule of the server name of a [`preamble`]: at most [`MAX_DNS_NAME`] bytes, labels of 1 to
+/// [`MAX_DNS_LABEL`] letters, digits and hyphens, with no hyphen first or last. A trailing dot is no DNS name here: the
+/// front gives the name with no trailing dot.
+#[must_use]
+pub fn is_dns_name(name: &str) -> bool {
+    name.len() <= MAX_DNS_NAME
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            (1..=MAX_DNS_LABEL).contains(&bytes.len())
+                && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+                && bytes.first() != Some(&b'-')
+                && bytes.last() != Some(&b'-')
+        })
+}
+
 /// The first line of a connection on the listener socket for the listener `listener` (`<package>.<name>`) of the org
 /// `org`, with the address of the client and the TLS server name that it sent (`None`: `-`).
+///
+/// The meaning of a name depends on the TLS kind of the listener (plan 9-3, ruling 33). `Implicit`: a name is required;
+/// the front ended the implicit TLS. `StartTls`: a name means that the front ran STARTTLS and ended the TLS; the front
+/// sent the greeting, so the handler of the shard sends no greeting, offers no STARTTLS and treats the session as TLS.
+/// `-` on a `StartTls` listener is a plain connection (the MX relay of the router, ruling 23). `None`: only `-`. Each
+/// other line closes the connection with no byte.
 #[must_use]
 pub fn preamble(org: &str, listener: &str, peer: SocketAddr, server_name: Option<&str>) -> String {
     format!("{PREAMBLE_WORD} {org} {listener} {peer} {}\r\n", server_name.unwrap_or("-"))

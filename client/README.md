@@ -66,7 +66,7 @@ export default extendUsers({
 A failed write, and a failed subscription, give a `FerrobaseError`:
 
 - `code`: the error code. The codes that server code can cause are `rejected` (a hook refused the write with `reject`), `server_error` (a hook threw, ran out of memory, or the server could not do the write; the message has no detail), `hook_timeout` and `server_busy`. Server code also throws `limit_exceeded` (a call has too many timers, fetches or body streams open); a route turns it into a 500, and it never reaches a client of the sync connection.
-- `reason`: the code of the app. For `rejected` it is the first argument of `reject(code, message, { field })`.
+- `reason`: the code of the app. For `rejected` it is the first argument of `reject(code, message, { field })`. For `hook_timeout` it is the name of the limit that the hook passed (`record`, `commit`, `transaction`, `guard`, `hook_wall`, ...).
 - `field`: the name of the field at fault, when one field is. A form can put the error on that field. `invalid_row` and a unique index (`conflict`) also set it when one field is at fault.
 
 ```ts
@@ -79,7 +79,16 @@ try {
 }
 ```
 
-The client sends a write again, with its key, after `server_busy` and after `hook_timeout`: up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
+A write with no queue is sent again, with its key, after `server_busy` and after `write_conflict` (a row that a guard read changed in each attempt of the server, so the server did not run the write): 5 times in a row at most, after 1, 2, 4, 8 and 16 s. After that the app gets the error. After `rate_limited` it is sent again every 1 s, and after `read_only` after 2 s or at the next `ready`, until its wait limit (60 s). A write of the offline queue has its own waits: the part "The answers of the server" of the main README has the full table. It does not send a write again after `server_error`, `hook_timeout` or `rejected`: the same write would give the same answer. The hook limits count CPU time, so a write that passed a limit passes it again.
+
+## The token storage of `createAuth`
+
+`storage` and `plainStorage` are a `TokenStorage`: `get(key)` and `set(key, value)`, where `set(key, null)` removes the key.
+
+- The client runs the calls of one key in order, so your store does not have to. A `get` that started before a `set` gives the old value.
+- Each call has the time limit `storageTimeoutMs` (default 10 s), from the time it starts. Then it fails with `storage`, and the next call of the key starts.
+- No call fails only because it waited. Behind `n` calls that hang, a call starts after at most `n` times `storageTimeoutMs`.
+- A sign-out that cannot read the refresh token sends nothing: `(await result.server).error.code` is `storage`, and the session stays on the server until it ends.
 
 ## Server functions: `call()`
 
@@ -132,6 +141,27 @@ cursors.close()
   - `invalid_message`: `data` is not JSON (a `BigInt`, a cycle).
 - **`onPublishError`.** The server refuses a publish with an `error` frame that has the id of the subscription and no tie to one `publish` call. These codes go to `onPublishError`, and the subscription stays live: `rate_limited` (the publish rate of the subscription, or the message rate of the connection), `message_too_large` (a channel with a smaller `maxBytes`), `not_allowed` (the `publish` rule refused) and `insufficient_scope` (an API token with no `write` scope). Any other code with that id ends the subscription (`onClose`).
 - **`close()`** sends `chunsub` and ends the handle. No handler runs after it, and a publish that still waits in the send queue rejects with `not_subscribed`.
+
+## Change signals: `watch()`
+
+`connection.watch(collections, handlers)` tells the app that a commit changed one of the collections. A signal has no row data. Use it to run a query again, such as a report. It returns a function that ends the watch. The main README has the server side ("Change signals").
+
+```ts
+const stop = connection.watch(['reports/reports', 'crm/contacts'], {
+    onChange: (collections) => runReport(),
+    onRefused: (refused) => {},
+    onError: (error) => {},
+})
+stop()
+```
+
+- **The names.** A name is `<package>/<collection>`. A watch has 1 to 64 names, and takes one place of the 100 subscriptions of a connection.
+- **`onChange`** gets the watched names that had a commit in the last window of the server (250 ms). It also runs for a write to a row that the user cannot read. It also gets every accepted name one time after a reconnect, and at the first answer of a watch that was made while the socket was down or that the message rate refused. A commit in such a gap gives no signal, and the server does not replay signals.
+- **`onRefused`** gets the names that the server does not watch: `unknown_collection`, `not_allowed` (the collection has no read rule) or `forbidden` (the read rule reads no row field and refuses the user). The other names stay watched. It runs again after each reconnect.
+- **`onError`** runs one time, and then the watch is ended: `too_many_subscriptions`, `insufficient_scope` (an API token with no `read` scope) or `invalid_message` (0 or more than 64 names). A `close()` of the connection gives `closed`. A `watch()` on a connection that is closed gives `offline`.
+- **The end.** The returned function sends `unwatch`, which takes no token of the rate. No handler runs after it.
+
+This client speaks protocol 9. A server of protocol 8 refuses it, and a server of protocol 9 refuses a client of protocol 8.
 
 ## A stale client: `onStale`
 
@@ -292,7 +322,7 @@ routes.get('/notes/:id/title', async (_request, ctx) => {
 - **The types `Request` and `Response`.** `@ferrobase/client/server` does not declare them. It uses the classes of the TypeScript library of the app, so the `tsconfig.json` of the app must have `"lib": ["DOM"]` (the example has it). An app with no DOM library declares both classes itself.
 - A body that a route reads whole (`json()`, `text()`, `arrayBuffer()`) can have 1 MiB (`--route-body-limit-mb`). A larger body gets 413 (`too_large`). A route that registers `{ stream: true }` reads `request.body` as a stream of chunks of at most 64 KiB, up to 1 GiB (`--route-stream-limit-mb`). Its call can run 10 min (`--route-stream-limit-ms`).
 - By default, routes use at most half of the places of the shared threads (`--route-calls` changes this). A request that waits more than `--route-wait-ms` for a place gets 503 (`server_busy`, with `Retry-After`).
-- An error has the body `{"error": {"code", "message", "field"?, "reason"?}}`. `reject` gives 400, a token that is not valid gives 401, and any other throw gives 500 `server_error` with a fixed message. The log has the full error.
+- An error has the body `{"error": {"code", "message", "field"?, "reason"?, "retryAfter"?, "seq"?}}`. `reject` gives 400, a token that is not valid gives 401, and any other throw gives 500 `server_error` with a fixed message. The log has the full error. `seq` is the commit sequence of the last write of the call, when the route wrote before it failed: that write stayed. It is the same rule as `error.seq` of a call of a function. Each answer of a route that wrote, its own `Response` of any status and an error answer, has the header `Ferrobase-Seq`: the seq of the last commit before the head (a commit after the head, in a stream, may not be in it). The server drops a header of that name that the route sets. A call with no signed-in caller (a public route with no bearer) gets no seq, in no header and in no body. When the route sets `Access-Control-Allow-Origin`, the server adds `Ferrobase-Seq` to `Access-Control-Expose-Headers`, after the names of the route's own list.
 - A route answer gets `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` when the `Response` has no `Cache-Control`. The server sends no CORS header.
 - A private route takes the caller from the bearer of 1c: a session token or an API token. A bearer that is not valid gets 401. An API token needs the scope `read` for `GET` and `HEAD`, and the scopes `read` and `write` for each other method, because each answer carries data (403 `insufficient_scope`). Its `ctx.db` refuses a read without the scope `read` and a write without the scope `write`. The table of each entry point is "The scopes of an API token" in the main README (`../README.md`). A request with a bearer over plain HTTP from a peer that is not loopback and not in `--lan` gets 403 `insecure_transport`. Each route request, public or private, counts in a rate limit of its own (class R of the throttle of 1c): 3,000 requests in 5 minutes for one client address (an IPv6 address counts by its /64). Past it, the answer is 429 with `Retry-After`. Sign-in and refresh of 1c have another budget (600 in 5 minutes), so route traffic never stops a sign-in. A sender that comes from few addresses and sends more than about 10 requests a second on average gets 429.
 - A public route refuses each `Authorization` header that is not a `Bearer` (401, before the route runs), so a sender that uses HTTP Basic cannot call it. The route never sees the header `Authorization` or `Cookie`.
@@ -309,6 +339,45 @@ routes.post('/submit', async (_request, ctx) => {
 - A route cannot set a cookie whose name starts with `__Host-fb_` (the cookies of 1c): the server drops that `Set-Cookie`. The buffer cap for waiting bodies is `--route-calls` times `--route-body-limit-mb`; with large values it is no cap.
 - A route call acts for its caller during the whole call: before each write, each `begin` and each commit, the server checks the session again. An ended session, a disabled user, or a role that changed gives `session_ended` (401). A call that outlives its access token (10 min) refuses later writes.
 
+### Pages in a frame of another site
+
+By default, no other site can show a page of the app in a frame (`frame-ancestors 'none'`, `X-Frame-Options: DENY`). `pages.frameAncestors(pattern, fn)` lets the origins that `fn` gives frame the page documents whose path matches `pattern`. It works only while the entry module loads. The example app lets a site frame the form `/p/forms/:token`:
+
+```ts
+// server/index.ts: the origins that may frame the form page of a token, else none.
+pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')
+
+// server/routes.ts: a signed-in user stores the origins of a token. The first user that sets a token owns it.
+routes.post('/embeds', async (request, ctx) => {
+    // … check the body: { token, origins: 'any' | string[] } …
+    const claimed = await kv.set(`embed-owner:${token}`, ctx.user.id, { ifAbsent: true })
+    if (!claimed && (await kv.get<string>(`embed-owner:${token}`)) !== ctx.user.id) {
+        return Response.json({ error: { code: 'not_owner', message: 'another user owns this token' } }, { status: 403 })
+    }
+    await kv.set(`embed:${token}`, origins)
+    return Response.json({ token })
+})
+```
+
+```html
+<!-- The page of the other site. -->
+<script src="https://app.example.com/forms-embed.js"></script>
+<script>ferrobaseEmbed(document.getElementById('form'), 'https://app.example.com/p/forms/abc123')</script>
+```
+
+- `fn({ params, path }, ctx)` runs at each load of a matched page, with no user. `ctx` is `{ params, admin: { db } }` (frozen). `ctx.admin.db` has full authority; the imported `db` throws `unavailable_here`. The answer is `'any'`, `'none'` or a list of at most 32 origins (`https://host[:port]`, or `http://` for local development). Use `https` origins in production.
+- Each failure (a throw, a timeout, a bad answer, one bad origin, the server busy) gives `'none'`, and the page still loads. The server replaces only the `frame-ancestors` part of the policy, and removes `X-Frame-Options` only when an origin can frame the page.
+- Each load of a matched page counts in class R, by the client address. At most 4 frame calls run at one time. At most 64 more loads wait, each at most 1 s. A load that finds the queue full, or whose wait ends, gets `'none'`.
+- The page runs signed out in the frame: the browser does not send the session cookie to a frame of another site. Give the page a public route for its data, and limit that route with `ctx.limit`.
+- The policy holds only for the document that the server sent. A page that allows a frame must not link into the rest of the app and must not offer sign-in.
+- Show only the framable screen at each path that the pattern matches: do not put other client screens of the same shape under its prefix. A literal segment matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`).
+- A listed origin of the same site as `http.publicUrl`, and an `http` origin on an `https` server, give `'none'`. `isAllowedFrameOrigin(origin)` of `ferrobase:server` checks an origin with the same rule.
+- Post a message to the host only at its origin: `location.ancestorOrigins[0]`, else the origin of `document.referrer`, never `'*'` (see `example/app/p/forms/[token].tsx`). In Firefox, a host page that sends no referrer gets no messages.
+- In the example, the client picks the token, and the first user that sets it owns it. A real app keeps the owner on its form row, and the server issues the token.
+- `ferrobase dev` refuses a frame of another site (403). Test the frame with `ferrobase serve` or `ferrobase test-server`.
+
+The full rules are in the main README (`../README.md`), "A page in a frame of another site". The manifest field `csp.connectSrc` adds origins that the app can connect to (`connect-src`): see "Packages" in the main README.
+
 ### Tokens and codes
 
 `tokens.sign` and `tokens.verify` make and check a signed text for a public route. Read these limits before you use them:
@@ -316,13 +385,13 @@ routes.post('/submit', async (_request, ctx) => {
 - A token works again and again until its end. The server keeps no record of it, so no one can revoke it. Use a short `ttl`, or use a code when one use must end it.
 - The `data` of a token is in the text as base64. Its holder can read it. It is not encrypted: put no secret in it.
 - A master key rotation (`ferrobase auth rotate-master-key`) or a secrets reset makes each token and each live code invalid: a token answers `invalid_token` and a code answers `invalid_code`. A link that you sent for 30 days stops working. Plan for it, and ask the person for a new link or code.
-- `codes.issue` has no cap for one `subject`. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`.
+- `codes.issue` with no `proof` has no cap for one `subject`. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`. An email-proof code (`proof: 'email'`) has caps of its own, and the server mails it: see "Sessions from a package route" in the main README (`../README.md`).
 
 ### Web globals
 
-Server code has this part of the WinterTC minimum common API: `fetch`, `Request`, `Response`, `Headers`, `ReadableStream` (default readers, async iteration, `tee`, and `pipeTo` to a sink of the server), `Blob` (in memory), `URL`, `URLSearchParams`, `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`), `Event`, `EventTarget`, `DOMException`, `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`, `queueMicrotask`, `structuredClone`, `atob`, `btoa` and `crypto`. `crypto.subtle` has `digest` (SHA-1, SHA-256, SHA-384, SHA-512), HMAC, AES-GCM and Ed25519. Each other algorithm rejects with a `NotSupportedError`.
+Server code has this part of the WinterTC minimum common API: `fetch`, `Request`, `Response`, `Headers`, `ReadableStream` (default readers, async iteration, `tee`, `pipeTo` and `pipeThrough`), `WritableStream` and `TransformStream` (a queue counts chunks; a `size()` in a queuing strategy throws a `TypeError`), `CompressionStream` (`deflate-raw`, `deflate`, `gzip`; a call has at most 16 open; each open one counts about 300 KiB in the memory of the call; `new CompressionStream` while the entry module loads throws `unavailable_here`), `Blob` (in memory), `URL`, `URLSearchParams`, `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`), `Event`, `EventTarget`, `DOMException`, `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`, `queueMicrotask`, `structuredClone`, `atob`, `btoa` and `crypto`. `crypto.subtle` has `digest` (SHA-1, SHA-256, SHA-384, SHA-512), HMAC, AES-GCM and Ed25519. Each other algorithm rejects with a `NotSupportedError`.
 
-These classes are not there: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`. The TypeScript library of the app is the DOM library, so code that uses them compiles. At run time it throws. Do not use them.
+These classes are not there: byte streams, `DecompressionStream` (it needs a limit on the size of its output), `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`. The TypeScript library of the app is the DOM library, so code that uses them compiles. At run time it throws. Do not use them.
 
 The timers run on the clock of the server. A timer that is still waiting when its call ends is cancelled, with no log event.
 
@@ -332,7 +401,7 @@ The timers run on the clock of the server. A timer that is still waiting when it
 - `--fetch-allow-cidr 10.0.0.0/8` opens a range. Give the flag again for each range. A text that is not a CIDR refuses the start, and so does a range of 0 bits (`0.0.0.0/0`, `::/0`). A range also opens the special addresses inside it (loopback, link-local, cloud metadata), and the start warns for that.
 - The client follows at most 20 redirects and checks each one. A redirect to another origin drops `Authorization`, `Cookie` and `Proxy-Authorization`. The client reads no proxy from the environment and keeps no cookies.
 - One call has at most 8 fetches in flight (`--fetch-calls`), and the process has at most 256 (`--fetch-connections`). The default `User-Agent` is `ferrobase`.
-- A fetch has no time limit of its own. It ends with its call (`--call-limit-ms`), or with its `AbortSignal`.
+- A fetch has no time limit of its own. It ends with its call, or with its `AbortSignal`. A call that waits for a fetch uses no CPU time. Thus the call ends at the wall backstop `--call-wall-limit-ms` (30 s by default), not at the CPU limit `--call-limit-ms`.
 
 ### Settings and secrets of a package
 
@@ -357,7 +426,20 @@ routes.get('/hello', async () => {
 - `kv.limit({ key, max, windowMs })` counts one hit on a fixed-window counter of the package, and gives `{ allowed, remaining, retryAfterMs }`. The first counted hit starts a window of `windowMs`. A hit counts only while the window has fewer than `max` hits. A refused hit does not count. A counted hit gives `remaining` = `max` minus the count and `retryAfterMs: 0`; a refused hit gives `remaining: 0` and the milliseconds to the end of the window (at least 1). `key` is 1 to 512 bytes of UTF-8, `max` a whole number from 1 to 1,000,000, `windowMs` a whole number from 1 ms to 30 days; a value out of its range is a `TypeError`. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it back: call an abuse limit outside `db.transaction`. The counters are not KV rows (`kv.list` does not show them). The trim deletes a counter whose window ended, and an uninstall of the package deletes its counters.
 - `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
 
-### The DAV package: `dav.files` and `dav.hooks`
+### `after` hooks: safe to run again
+
+The commit of a write stores one run for each `after` hook of each changed record. A run that throws, passes its limit or is cut by a stop runs again later, with the delays and the attempts of a job. Thus a run happens at least one time, and it can happen more than one time. The main README has the full rules ("`after` hooks are durable").
+
+- Make each `after` hook safe to run again. Its writes through `db` have write keys, so a write that committed is not done again.
+- For an effect outside the database (a mail, a `fetch`), use `run.id` as the key. The context has `run: { id: string; attempt: number }` (type `AfterRun`). `id` is the same at each attempt, and `attempt` is 1 for the first attempt.
+- `record` is the row at the commit. The runs have no order. When the hook needs the current row, read it with `db.get`.
+- A waiting run runs with the values that the current build captures, so a handler reads what it needs from the record and the context, not from captured values.
+- Register a given function once for each collection and operation. A loop that registers one arrow for several operations is fine. A second registration of the same function on the same collection and operation stops the load (`after_hook_duplicate`). The load finds a duplicate by its fingerprint. Thus two inline functions with the same source text in one module are also refused. The same text in two modules is not a duplicate. The fingerprint of an inline function holds the path of its module, so a move of the file ends the waiting runs of its hooks as gone (`after_hook_gone`).
+- An argument of `hooks.after` must be an inline function, a name of a function of the module, or an import. The import can be of the app, of a package (its bare entry or a subpath), or of npm. Else the build stops (`after_hook_function`).
+- Call `hooks.after(...)` on the `hooks` import of `ferrobase:server`. A call of another form (for example `const { after } = hooks`) has no fingerprint, and the load stops (`after_hook_fingerprint`).
+- The fingerprint of an npm import is the import source, the export name and the version. An update of the npm package ends the waiting runs of its hooks as gone (`after_hook_gone`).
+
+### The DAV package: `dav.files`, `dav.calendars`, `dav.addressbooks` and `dav.hooks`
 
 The Rust package `dav` serves rows of the app to WebDAV clients (see "DAV" in the main README). A package that gives it entries names `dav` in `peerVersions`. Then `ferrobase types` adds the types of the four registries of `dav` to the declaration file of the package, so `registries.provide` checks each value.
 
@@ -383,7 +465,78 @@ registries.provide('dav.files', {
 })
 ```
 
-`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`) and before a DELETE (`beforeDelete`) of an entry of the package, as the signed-in user, with a limit of 5 s:
+One call of `registries.provide('dav.calendars', …)` gives one entry (`DavCalendarEntry`), an object. An app with two entries calls `provide` two times:
+
+```ts
+registries.provide('dav.calendars', {
+    name: 'calendar', // ^[a-z][a-z0-9-]{0,31}$, not `inbox` or `outbox`
+    aliases: ['/calendar'], // optional, at most 4
+    schedulingDefault: true, // optional
+    parent: {
+        collection: 'calendar/calendars', // the calendars: a collection of this package
+        owner: 'owner', // a relation to users
+        members: { collection: 'calendar/members', parent: 'calendar', user: 'user', color: 'color' }, // optional
+        name: 'name', description: 'description', color: 'color', timezone: 'timezone', order: 'sort', // optional
+        deletedAt: 'deleted_at', // optional date: a soft delete hides the calendar
+    },
+    objects: {
+        collection: 'calendar/events', // the events and the tasks
+        parent: 'calendar', // the relation to the calendar, the first field of an index
+        raw: 'ics', // text: the .ics bytes of the client
+        mark: 'ics_mark', // text: the index mark
+        href: 'dav_name', // text: the name that the client chose; unique index (parent, href)
+        deletedAt: 'deleted_at', // optional date
+        modified: 'updated', // optional date: the DTSTAMP of a text that dav builds from the index
+        index: {
+            uid: 'ical_uid', // text; index (parent, uid)
+            component: 'kind', // text, or an enum with VEVENT and VTODO
+            start: 'start', end: 'ends', recurrenceEnd: 'recurrence_end', // dates (ms UTC)
+            allDay: 'all_day', // bool
+            summary: 'title', description: 'description', location: 'location', tz: 'timezone', // optional text
+            rrule: 'recurrence', status: 'status', transp: 'busy_status', organizer: 'organizer_email', // optional text
+            due: 'due', // optional date
+        },
+    },
+    components: ['VEVENT', 'VTODO'],
+})
+```
+
+- `dav` fills the `index` columns, `raw`, `mark` and `href` at each DAV write. The web app reads the index columns and can write them: a GET then merges the changed columns into the stored text (the mark tells `dav` that they changed). A row that the web app makes with an empty `raw` gets a text that `dav` builds from the index.
+- A column cannot be named `end`, because the schema refuses SQL keywords. The example package `calendar` uses `ends`.
+- Give `objects.modified` a column that a `before` hook sets at each write (the example does this), so that a built text has a `DTSTAMP` that changes with the row.
+
+One call of `registries.provide('dav.addressbooks', …)` gives one entry (`DavAddressbookEntry`). `parent` and `objects` have the form of a calendar entry:
+
+```ts
+registries.provide('dav.addressbooks', {
+    name: 'contacts', // ^[a-z][a-z0-9-]{0,31}$, not `inbox` or `outbox`
+    aliases: ['/contacts'], // optional, at most 4
+    versions: ['4.0', '3.0'], // optional: the served vCard versions; the first is the version of a built card
+    parent: {
+        collection: 'contacts/books',
+        owner: 'owner',
+        members: { collection: 'contacts/members', parent: 'book', user: 'user' }, // optional
+        name: 'name', description: 'description', deletedAt: 'deleted_at', // optional
+    },
+    objects: {
+        collection: 'contacts/cards',
+        parent: 'book',
+        raw: 'vcf',
+        mark: 'vcf_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at', // optional date
+        modified: 'updated', // optional date
+        index: {
+            uid: 'uid', // required
+            fullName: 'full_name', givenName: 'given_name', familyName: 'family_name', // optional text
+            email: 'email', phone: 'phone', org: 'org', title: 'title', note: 'note', // optional text
+            kind: 'kind', // optional: text, or an enum with individual and group
+        },
+    },
+})
+```
+
+`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`), before a DELETE (`beforeDelete`) and before it answers a calendar or card text that it builds from the index (`read`), for an entry of the package, as the signed-in user, with a limit of 5 s:
 
 ```ts
 interface DavHookInput {
@@ -406,12 +559,11 @@ type DavHookResult =
     | { refuse: { status: 403 | 409 | 507; reason: string } }
 ```
 
-- `{ ok: true, set }` adds columns to the write. A `set` key must be a column of the collection that the entry does not map. Only `beforeWrite` takes `set`.
+- `{ ok: true, set }` adds columns to the write. Only `beforeWrite` takes `set`. A `set` key must be a column of the collection that the write changes, and the entry must not map it. A write of an event, a task or a file row changes the object collection. A write of a calendar or an address book (MKCALENDAR, MKCOL, or a PROPPATCH of a mapped property) changes the parent collection: then `index` is empty and `set` holds parent columns. A hook that adds an event column to each `beforeWrite` thus fails at MKCALENDAR; look at `index` or at the columns in `set` first.
+- `read` gets `row` (the row as the user reads it) and `index` (its index values). `{ ok: true, index }` changes the values that the text is built from. Only `read` takes `index`. Each key must be an index key of the entry kind (`summary`, `start`, …), with a value of its type. The ETag is the hash of the built text, so a hook that gives other values at each call changes the ETag at each read.
 - `{ refuse }` answers the client with that status, the code `dav_hook_refused` and the reason.
-- A throw, a time-out or a wrong result answers 500 with an error id in the body, and the log line `dav_hook_failed` has the same id. Nothing is written.
-- In this version `kind` is `files`, and the events `read` and `delivered` do not come (they are for CalDAV and CardDAV).
-
-The types `DavCalendarEntry` (`dav.calendars`) and `DavAddressbookEntry` (`dav.addressbooks`) are declared too. Their entries pass the check, but this version does not serve them.
+- A throw, a time-out or a wrong result answers 500 with an error id in the body, and the log line `dav_hook_failed` has the same id. Nothing is written, and a failed `read` gives no text.
+- The event `delivered` does not come in this version (it is for scheduling).
 
 ### Tests
 
@@ -421,12 +573,24 @@ The types `DavCalendarEntry` (`dav.calendars`) and `DavAddressbookEntry` (`dav.a
 import { startServer } from '@ferrobase/client/testing'
 
 const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
-await server.clock.advance(60_000) // moves the clock of jobs, cron and timers
-await server.jobs.idle() // no schedule is due and no job runs
-await server.hooks.settled() // no `after` hook is queued or running
+await server.clock.advance(60_000) // moves the clock of jobs, cron, timers and auth
+await server.jobs.idle() // nothing is due NOW and no job runs; rejects with `job_end_failed` when the end of a run was not stored
+await server.jobs.drain({ withinMs: 120_000 }) // also runs each delayed job and retry that is due within 120 s
+const { jobs, more } = await server.jobs.list() // the queued jobs, at most 1,000
+const { afterFailed, afterAttemptsFailed } = await server.hooks.settled() // no `after` run is running or due
 const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
+
+`server.jobs.drain` takes `withinMs` (default 0, at most 2,592,000,000, which is 30 days) and rejects with `drain_limit` after 1,000 moves of the clock.
+
+The `key` of a job of `server.jobs.list()` is the key as the server stores it. For a job that another package enqueued, it is `<caller>\0<key>`: the name of the package that called, a NUL character, then the key.
+
+`server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it: to reach a retry, move the clock with `server.clock.advance`. It gives `{ afterFailed, afterAttemptsFailed }` (type `HooksSettled`): the `after` runs that ended `failed`, and the failed attempts, since the start or the last reset. A run whose end the server could not store (a storage error) counts as failed too. A test can check that both are 0. When the after runner has stopped, the server answers 503 (`server_stopping`), and `settled()` throws.
+
+The options of `startServer` are `app` (required), `prebuilt`, `env`, `settings`, `throttles` and `binary`. `prebuilt` is a directory that `ferrobase build` made (`--prebuilt`): the server then builds nothing. Without `prebuilt`, the server builds the web app one time into a private temporary directory, and each reset uses that build. `env`, `settings` and `throttles` are below.
+
+The server is a child process of the test (`server.pid` is its process id). It stops when its stdin closes, so it stops also when the test process dies by SIGKILL.
 
 `server.signIn({ role })` makes a user with that role (default `member`; the role must be one of `auth.roles` of the app) and gives `{ id, token, fetch }`. `fetch` is `server.fetch` with `Authorization: Bearer <token>`, so a test calls a private route as a signed-in user:
 
@@ -475,7 +639,15 @@ export default defineSeed(async (ctx) => {
 
 `startServer({ app, env })` passes `env` as `--env` (without it: the setting `seed.env`, else `test`). An app that has a seed starts with the seeded rows of that environment, which the server restores from a snapshot after the first start. The ids are the same at each run and on each machine, so a test can write them as literals.
 
-A seed writes its dates relative to the anchor day of the run with `ctx.clock` (`day`, `utcOffsetMinutes`, `at(interval, day?)`, `dayAt(spec)`). `@ferrobase/client/seed` also exports `at(interval, anchor)` and `dayAt(spec, anchor)` and the types `SeedAnchor`, `SeedInterval` and `DaySpec`. They have no Node import, so a test in Node, a browser test and a seed can all import them. `server.seed` is `{ day, startMs, utcOffsetMinutes }` from the ready line (`undefined` when the app has no seed), and it fits `SeedAnchor`, so a test computes the value that the seed wrote:
+Three options set the server code of the test server. If you do not give them, the defaults are those of `serve`:
+
+- `sharedIdleRuntimes`: the idle runtimes that each shared thread keeps (`FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES` of the child). A whole number of 0 or more.
+- `afterHookConcurrency`: the `after` runs at one time (`FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY` of the child). A whole number of 1 or more.
+- `alwaysReuseRuntimes: true`: starts the server with `--always-reuse-runtimes`, so each shared thread gives the runtime of each clean call to the next call. A fault that depends on module state then shows at once.
+
+`startServer` throws before it starts the child when a number is not valid. A `FERROBASE_SERVER_CODE_*` variable of the test process also applies to the child, and an option of `startServer` wins over it. A `serverCode.*` key of the `settings` option wins over both, as `--set` does.
+
+A seed writes its dates relative to the anchor day of the run with `ctx.clock` (`day`, `utcOffsetMinutes`, `at(interval, day?)`, `dayAt(spec)`). `@ferrobase/client/seed` also exports `at(interval, anchor)` and `dayAt(spec, anchor)` and the types `SeedAnchor`, `SeedInterval` and `DaySpec`. They have no Node import, so a test in Node, a browser test and a seed can all import them. `server.seed` is `{ day, startMs, utcOffsetMinutes, env, key }` from the ready line (`undefined` when the app has no seed), and it fits `SeedAnchor`, so a test computes the value that the seed wrote:
 
 ```ts
 import { at, dayAt } from '@ferrobase/client/seed'
@@ -489,4 +661,63 @@ In Node, a bad interval or spec throws `RangeError`, and a wrong type throws `Ty
 
 `server.signInAs(email)` gives `{ id, token, fetch }` for a user that exists, with no password. It is for tests that run in Node. A native e2e test signs in with the password of the seed through the sign-in screen of the app. See "Seed data" in the main README.
 
-The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address. `serve` and `dev` have no control route. The clock moves the jobs, the cron and the timers. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.
+`server.session(email, { cookie: true })` gives the same, and `setCookie`: the `Set-Cookie` of the refresh token, as a browser sign-in gives it (`__Host-fb_refresh=…; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=…`). The refresh token is only in that value. A browser test puts the cookie in the jar of its browser context. At its start, the web client refreshes the session with the cookie, but only when its localStorage names a last user and has no sign-out mark. `webSessionKeys(url)` gives these two keys for the server URL of the web client: `user` (put the user id there) and `signedOut`. `@ferrobase/playwright` does both steps in `signInPage`.
+
+`server.sessionClaim(email)` is for a browser that must not get the control token. It makes the same session, but its answer has `claim` in place of the cookie: a code of 32 random bytes. `POST /_test/claim` with the JSON body `{"code": claim}` and no control token answers the `Set-Cookie` of that session one time. A code that is used, unknown, or older than 30 s on the server clock gets 403 `forbidden`, and `server.reset()` ends each code. The route keeps the other checks of the control routes: a loopback peer, the server's own host, and JSON. A Playwright test posts the code through `context.request`, so the cookie lands in the jar of the context.
+
+The server captures its mail and its push, and sends none:
+
+- `server.mail({ to?, kind?, settle? })` gives the captured mails, the oldest first: `{ to, kind, subject, text, html, link, replyTo }`. `kind` is `app` for a mail of server code, and `invite`, `reset`, `verify`, `email_change` (and the other kinds of auth) for a mail of auth. The server keeps the last 1,000 mails. `server.reset()` empties them. A mail of auth goes through a queue after the request that caused it. With `settle: true` (the default), the server first waits until that queue is empty and no mail of it is in progress, then reads the mails. The wait ends when the queue drains: it does not wait for a mail that no request queued. With `settle: false` it reads at once. A mail of server code is there when `mail.send` has answered. Its `to` is the first `to` address, and it also has the fields that it uses of `replyToName`, `fromName`, `recipients` (`{ to, cc?, bcc? }`, each a list of `{ address, name? }`; a `bcc` address is only here), `headers` and `attachments` (`{ name, type, bytes, sha256 }`, never the content).
+- `server.droppedMail({ to?, kind?, settle? })` gives the mails that auth did not send and that no error reports, the oldest first, with the same filters and settle: `{ to, kind, reason }`. `to` is the address in lower case (`null` when the request named no valid address, or the user has no address). `reason` is one of `DROP_REASONS`:
+  - `throttled`: a limit of class M stopped it. Only when the throttles count (see below).
+  - `unknown_target`: no user can take the mail. This is a password reset or a sign-in code for an address of no user, a request that named no valid address, or a mail to a user with no address: an email verification, an invite sent again, or a manager's reset link with `sendMail` and no `sendTo`. The route sends no mail, and its answer does not show it.
+  - `queue_full`: the mail queue of auth was full.
+  - `lookup_bound`: a sign-in code request got no task, because too many lookups ran at one time.
+  - `render_failed`: the mail templates did not render the mail.
+  - `failed`: the lookup of a password reset or a sign-in code request failed after the answer (a storage error or a failure of the random source).
+
+  Out of scope: a notice that no request asked for (the impersonation notice, the password-changed notice), and a mail dropped at shutdown.
+
+  A test reads this list, so it does not wait for a mail that will not come. The server keeps the last 1,000. `server.reset()` empties them.
+- `server.push()` gives the last 100 captured pushes: `{ at, device, user, platform, environment, bundle, payload }`, with no device token.
+
+`server.stats()` gives `{ openSockets, droppedMails }`: the number of open sync sockets, and the number of mails that auth dropped since the start or the last reset (also those past the last 1,000 of `droppedMail()`).
+
+The auth throttles (the limits of spec 14.2: sign-in failures, mail requests, requests of each client address) are held by default. One test worker is one client address, and a long suite on one worker passes the limits of one address: 30 mail requests in 15 minutes, 3 mails to one address in an hour, 600 requests in 5 minutes. With the throttles held, each request passes and nothing counts. The limits of the connections of package listeners, and the database counters of the wrong codes of a second factor, still apply. A test of a limit turns the throttles on:
+
+- `startServer({ app, throttles: true })` counts them from the start (`--set test.throttles=on`).
+- `server.reset({ throttles: true })` counts them in the new database only. The next `server.reset()` goes back to the value of the start.
+
+`serve` and `dev` always count their throttles, and refuse the key `test.throttles`.
+
+`server.records` reads and writes records with full authority, as server code does. Validation, the constraints and the hooks of the server code apply. The rules do not apply. `get(collection, id)` gives the record or `null`. `create(collection, data)` gives the stored record, with a new id when `data` has none. `update(collection, id, data)` changes the fields of `data`. `delete(collection, id)` deletes the record. A refusal rejects with the code of the server (`invalid_row`, `rejected`, `not_found`, …). The auth tables are protected: an update of `users` that sets `superuser`, `disabled`, `email` or `username` is refused with 403 `forbidden`, a create in `users` is refused with 403 `forbidden`, and a private table (a name that starts with `_`, such as `_credentials`) cannot be named (400 `bad_request`). Make users with `server.signIn()` or a seed.
+
+The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address that sends JSON to the server's own host with the control token: `test-server` makes a random token at each start (the same across resets) and prints it only in its ready line, as `controlToken`. Each control call sends it in the header `x-ferrobase-control` (`CONTROL_HEADER`); a call with no token or another token gets 403 `forbidden`. The harness reads the token from the ready line and sends it. The token is a secret of the run: never send it from a browser, so that it is never in a trace or a report. The one route with no token is `/_test/claim` (see `sessionClaim` above). `serve` and `dev` have no control route: each `/_test/` path gets the answer of a path that does not exist. The clock moves the jobs, the cron, the timers and auth. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.
+
+`server.seed` is `{ day, startMs, utcOffsetMinutes, env, key }` for an app that has a seed: the UTC day and the start of the seed clock, the setting `seed.utcOffsetMinutes`, the seed environment, and the key of the snapshot. `server.setupToken` is the setup token while no user is a superuser: `POST /api/auth/setup` with it makes the first superuser. It is the bare token, also when `auth.urls.setup` is set.
+
+`server.reset()` puts the server back at its start under the same URL: the seed snapshot (or an empty database), and a new setup token. Open sync sockets close with 1012. `server.reset({ throttles: true })` also counts the auth throttles in the new database (see above). It gives `{ seed, setupToken }` of the new database, and `server.seed` and `server.setupToken` give them from then on:
+
+```ts
+afterEach(async () => {
+    await server.reset()
+})
+```
+
+`settings` gives settings to the server, each one as `--set <key>=<value>`. The server sets `mail.*`, `push.*`, `tls.*`, `http.publicUrl` and `listeners.*` itself, and refuses them. A link template must have the origin of the server, and its port is not known before the start. Write `{origin}` at the start of the template, and the server puts in `http://127.0.0.1:<port>`. This works in `auth.urls.reset`, `verify`, `emailChange`, `invite`, `setup` and `oauthReturn`:
+
+```ts
+const server = await startServer({ app, settings: { 'auth.urls.invite': '{origin}/invite#token={token}' } })
+// The invite mail has the link http://127.0.0.1:<port>/invite#token=fb_invite_…
+```
+
+The clocks:
+
+- At the start and at each reset, the clock of the server is at `server.seed.startMs`. With no seed, it is at the real time. The auth writes of a seed use the clock that auth reads in that process: the users, keys and tokens of a snapshot have seed-clock times, near `startMs`, and an in-place seed run (`ferrobase seed` against a running test server) writes on the server clock, with each advance.
+- A snapshot with `seed.clock` `fixed` keeps its day for ever. With `today`, the day is in the key, so a new day makes a new snapshot.
+- Auth reads the clock of the server too. `server.clock.advance(ms)` moves the end of sessions (`auth.sessionMaxDays`, `auth.sessionIdleDays`), of access tokens (`auth.accessTokenSeconds`), and of invite, reset and other links. A reset sets the clock for auth as for the rest of the server.
+- TOTP: the server checks a code against its own clock. Make the code at `await server.clock.now()`, not at the `Date.now()` of Node, or a code made after an advance is refused.
+- OIDC: the server checks the `iat` and `exp` of an ID token against its own clock. A mock provider signs its tokens with the server time (`await server.clock.now()`), or a token made after an advance is refused as not yet valid or expired.
+- `server.clock.now()` gives the time of the server. This harness does not change the clock of the browser (`@ferrobase/playwright` sets it by default). A test that needs the browser to show the dates of the server sets it: `page.clock.setSystemTime(await server.clock.now())`.
+- The client judges the `expiresAt` of each access token on the server clock. At each token (a sign-in, a refresh, a `token` frame, an impersonation), it keeps the offset: the `iat` of the token (a second of the server clock) minus the local time. It then compares `expiresAt` with the local time plus that offset. So a browser clock that is far from the server clock (a seed clock in the past, a wrong device clock) does not make each token look ended, and the client makes no renewal for each call. The offset is short by the delay of the answer, at most some seconds. After an advance of the server clock only, the offset is old: the client can think that its token is still valid, and the server refuses it (401 `token_expired`). The client then refreshes, which takes a new offset, or signs out when the session has ended.
+- Files stay on the clock of the server. A test that mixes the "today" of the server and of the browser must set the browser clock.

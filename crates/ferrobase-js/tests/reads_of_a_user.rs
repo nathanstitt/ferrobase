@@ -182,12 +182,7 @@ fn server(body: &str) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        on_commit: Box::new(pool.after_listener()),
-        hook_timer: timer.clone(),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -410,6 +405,31 @@ fn an_error_of_an_aggregate_holds_no_value_of_a_row() {
     }
 }
 
+#[test]
+fn full_authority_groups_by_a_field_with_a_read_rule_and_a_user_is_refused() {
+    let server = server(
+        "jobs.define('hidden', async ({ payload }) => {
+    const request = { groupBy: ['secret'], measures: [{ fn: 'count', as: 'n' }] }
+    const refused = async (run) => {
+        try { await run(); return 'none' } catch (error) { return error.code }
+    }
+    return {
+        full: await db.aggregate('notes/authors', request),
+        tx: await db.transaction(async (tx) => tx.aggregate('notes/authors', request)),
+        max: (await db.aggregate('notes/authors', { measures: [{ fn: 'max', field: 'secret', as: 'm' }] }))[0].values.m,
+        bob: await refused(() => db.as(payload.bob).aggregate('notes/authors', request)),
+        txBob: await refused(() => db.transaction(async (tx) => tx.as(payload.bob).aggregate('notes/authors', request))),
+    }
+})
+",
+    );
+    let groups = json!([{ "group": ["s1"], "values": { "n": 1 } }, { "group": ["s2"], "values": { "n": 1 } }]);
+    assert_eq!(
+        server.ran("hidden"),
+        Ok(json!({ "full": groups, "tx": groups, "max": "s2", "bob": "invalid_aggregate", "txBob": "invalid_aggregate" }))
+    );
+}
+
 // ---- E5: the open transaction ----
 
 #[test]
@@ -540,4 +560,83 @@ fn a_changed_prototype_changes_neither_the_options_nor_the_request() {
 ",
     );
     assert_eq!(server.ran("tamper"), Ok(json!([4, false, "A1", 1, 0, 4, 3])));
+}
+
+// ---- g123: field lists ----
+
+/// g123 R5, R6: an expand item `{ path, fields }` gives only the listed fields of the last node of its path (also a path
+/// of depth 2: `note.author`, where `note` comes in full); a text item gives the full related rows; the root's link
+/// field that drives `author` is not returned when it is not listed. A path with a list given twice is refused.
+#[test]
+fn expand_objects_give_the_fields_of_each_path() {
+    let server = server(
+        "const keys = (row) => Object.keys(row).sort().join(',')
+jobs.define('objects', async () => {
+    const notes = await db.find('notes/notes', { fields: ['title'], expand: [{ path: 'author', fields: ['name'] }, 'comments_via_note'] })
+    const n1 = notes.find((n) => n.title === 'n1')
+    const comments = n1.expand.comments_via_note
+    return [keys(n1), keys(n1.expand.author), n1.expand.author.name, comments.map((c) => c.body).sort(), keys(comments[0])]
+})
+jobs.define('deep', async () => {
+    const comments = await db.find('notes/comments', { expand: [{ path: 'note.author', fields: ['name'] }] })
+    const c1 = comments.find((c) => c.body === 'c1')
+    return [keys(c1.expand.note), keys(c1.expand.note.expand.author), c1.expand.note.expand.author.name]
+})
+jobs.define('twice', async () => {
+    const tries = [
+        () => db.find('notes/notes', { expand: ['author', { path: 'author', fields: ['name'] }] }),
+        () => db.find('notes/notes', { expand: [{ path: 'author', fields: ['name'] }, { path: 'author', fields: ['id'] }] }),
+        () => db.find('notes/notes', { expand: [{ path: 'author', fields: ['nope'] }] }),
+    ]
+    const out = []
+    for (const run of tries) {
+        try { await run(); out.push('ran') } catch (e) { out.push(e instanceof TypeError ? 'TypeError' : e.code) }
+    }
+    return out
+})
+",
+    );
+    assert_eq!(
+        server.ran("objects"),
+        Ok(json!(["_version,expand,id,title", "_version,id,name", "A1", ["c1", "c2", "c3"], "_version,body,id,note,owner,private"]))
+    );
+    assert_eq!(server.ran("deep"), Ok(json!(["_version,amount,author,expand,id,owner,private,title", "_version,id,name", "A1"])));
+    assert_eq!(server.ran("twice"), Ok(json!(["invalid_request", "invalid_request", "invalid_request"])));
+}
+
+/// g123 fix round 2: an expand item that is a Proxy gives the request the values of its descriptors, read once: a `get`
+/// that gives another list than the descriptor cannot widen the fields of the node.
+#[test]
+fn a_proxy_expand_item_gives_the_values_that_were_checked() {
+    let server = server(
+        "jobs.define('proxy', async () => {
+    const item = new Proxy({ path: 'author', fields: ['name'] }, {
+        get(target, key, receiver) { return key === 'fields' ? ['name', 'owner'] : Reflect.get(target, key, receiver) },
+    })
+    const notes = await db.find('notes/notes', { expand: [item] })
+    const n1 = notes.find((n) => n.title === 'n1')
+    return Object.keys(n1.expand.author).sort().join(',')
+})
+",
+    );
+    assert_eq!(server.ran("proxy"), Ok(json!("_version,id,name")));
+}
+
+/// g123 guard (R4): a user that lists a field with a field read rule sees it only where the rule lets it, as in a read
+/// with no list; the rule's own column (`owner`) is read for the rule and is not returned.
+#[test]
+fn a_user_with_fields_does_not_see_a_hidden_field() {
+    let server = server(
+        "jobs.define('hidden', async ({ payload }) => {
+    const rows = await db.as(payload.bob).find('notes/authors', { fields: ['secret'] })
+    const out = {}
+    for (const row of rows) out[row.id] = [Object.keys(row).sort().join(','), row.secret === undefined ? null : row.secret]
+    return out
+})
+",
+    );
+    let mut expected = serde_json::Map::new();
+    expected.insert(test_id("a1"), json!(["_version,id", null]));
+    expected.insert(test_id("a2"), json!(["_version,id,secret", "s2"]));
+    assert_eq!(server.ran("hidden"), Ok(Json::Object(expected)));
 }

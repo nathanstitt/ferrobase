@@ -21,7 +21,7 @@ use ferrobase::calls_service::PoolSource;
 use ferrobase::channel_service::{HubChannels, LiveChannels, RustChannels};
 use ferrobase::routes_http::RouteSettings;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
-use ferrobase_data::{PackageAccess, PackageName, Peers};
+use ferrobase_data::{PackageAccess, PackageName, Peers, TestClock};
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_packages::package_channels::PackageChannels;
 use ferrobase_packages::rust_package::{PackageContext, RustPackage};
@@ -55,6 +55,9 @@ struct Scene {
     cx: Arc<PackageContext>,
     /// The table of the Rust channels, linked to the hub as `serve` links it.
     channels: RustChannels,
+    /// The clock of the wall limit of a Rust function rule: the limit comes only when a test moves it.
+    clock: TestClock,
+    call_limit: Duration,
 }
 
 impl Scene {
@@ -85,10 +88,18 @@ impl Scene {
         let channels = RustChannels::for_hub(&server.hub);
         channels.install(&name, &cx, list);
         let source: PoolSource = Arc::new(|| None);
-        let service =
-            LiveChannels::new(source, server.authenticator.clone(), &RouteSettings::standard(call_limit)).with_rust(channels.clone());
+        let clock = TestClock::default();
+        let service = LiveChannels::new(source, server.authenticator.clone(), &RouteSettings::standard(call_limit))
+            .with_rust(channels.clone())
+            .with_clock(Arc::new(clock.clone()));
         server.hub.attach_channels(Arc::new(service));
-        Scene { server, cx, channels }
+        Scene { server, cx, channels, clock, call_limit }
+    }
+
+    /// Moves the test clock to the wall backstop of the call limit, after the limit of the one running rule is set.
+    async fn pass_the_wall_limit(&self) {
+        guard("the rule sets its wall limit", self.clock.wait_for_sleepers(1)).await;
+        self.clock.advance(ferrobase_js::call_backstop(self.call_limit));
     }
 
     /// The usual scene: a call limit that no test reaches.
@@ -212,12 +223,15 @@ async fn a_rust_function_rule_decides() {
     assert_eq!(subscribe(&mut alice, "h5", "fbtest.gated:open").await, "chready", "the server serves after the panic");
 }
 
-/// V2b: a function rule that does not end in the call limit refuses. The twin: `open` passes in the same scene.
+/// V2b: a function rule that does not end in the call limit refuses. The limit is on the test clock: the test moves it
+/// when the rule is set, and measures no time. The twin: `open` passes in the same scene.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rust_function_rule_past_the_limit_refuses() {
-    let scene = Scene::start(Duration::from_millis(200)).await;
+    let scene = Scene::start(Duration::from_secs(1)).await;
     let mut alice = scene.connect("alice").await;
-    assert_eq!(subscribe(&mut alice, "h1", "fbtest.gated:hang").await, "not_allowed");
+    alice.send(json!({ "t": "chsub", "id": "h1", "channel": "fbtest.gated:hang" })).await;
+    scene.pass_the_wall_limit().await;
+    assert_eq!(chsub_answer(&mut alice, "h1").await, "not_allowed");
     assert_eq!(subscribe(&mut alice, "h2", "fbtest.gated:open").await, "chready");
 }
 

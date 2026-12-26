@@ -92,8 +92,16 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
     let mapping = state.mapping.current(state).await?;
     let Some((root, dav_path)) = parse(&path, &mapping.roots()) else { return Err(not_found()) };
     let resource = resolve(state, &user, &mapping, &dav_path).await?;
-    // A PUT, a MKCOL and a LOCK make a resource at a missing path of a file entry; each other method needs a resource.
-    let makes = matches!(request.method().as_str(), "PUT" | "MKCOL" | "LOCK") && matches!(dav_path, DavPath::Files { .. });
+    // A PUT, a MKCOL and a LOCK make a resource at a missing path of a file entry, a MKCALENDAR and a MKCOL a calendar
+    // at a missing calendar path, a MKCOL an address book at a missing book path, and a PUT an object at a missing
+    // object path (a LOCK there gets its own 409); each other method needs a resource.
+    let makes = matches!(
+        (request.method().as_str(), &dav_path),
+        ("PUT" | "MKCOL" | "LOCK", DavPath::Files { .. })
+            | ("MKCALENDAR" | "MKCOL", DavPath::Calendar { .. })
+            | ("MKCOL", DavPath::Book { .. })
+            | ("PUT" | "LOCK", DavPath::CalObject { .. } | DavPath::Card { .. })
+    );
     if matches!(resource, Resource::Missing { .. }) && !makes {
         return Err(not_found());
     }
@@ -110,9 +118,13 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
         "PROPPATCH" => proppatch(&target, &parts.headers, body).await,
         "GET" => get(&target, &parts.headers, false).await,
         "HEAD" => get(&target, &parts.headers, true).await,
+        "PUT" if matches!(dav_path, DavPath::CalObject { .. } | DavPath::Card { .. }) => {
+            crate::object::put::put(&target, &parts.headers, body).await
+        }
         "PUT" => put_file(&target, &parts.headers, body).await,
         "DELETE" => delete(&target, &parts.headers).await,
         "MKCOL" => mkcol(&target, &parts.headers, body).await,
+        "MKCALENDAR" => crate::caldav::mkcalendar::mkcalendar(&target, &parts.headers, body).await,
         _ => Err(DavError::NotImplemented),
     }
 }

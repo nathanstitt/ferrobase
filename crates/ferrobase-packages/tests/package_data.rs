@@ -13,8 +13,9 @@ use std::time::Duration;
 use ferrobase_data::departures::WatchError;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
-    Authority, Busy, CollectionName, Database, Durability, HookSession, NoServerCode, Op, Options, PackageAccess, PackageName, Peers,
-    QueryError, Row, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
+    Authority, Busy, ByteStop, CollectionName, Database, Durability, HookCall, HookDeadline, HookOutcome, HookReply, HookSession,
+    HookTable, NoServerCode, Op, Options, PackageAccess, PackageName, Peers, QueryError, Row, RowId, Schema, ServerCode, TxServer, User,
+    Value, WriteError, test_id, test_user,
 };
 use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
 use ferrobase_packages::package_data::{
@@ -28,7 +29,7 @@ const CORE: &str = r#"{"formatVersion":7,"collections":{"users":{"fields":{},"in
 
 /// `crm/deals`: a user reads, creates, updates and deletes the deals that they own.
 const CRM: &str = r#"{"formatVersion":7,"collections":{"deals":{
-    "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true}},
+    "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true,"maxBytes":2000}},
     "indexes":[{"fields":["owner"],"unique":false}],
     "rules":{
         "read":{"owner":{"_eq":{"_user":"id"}}},
@@ -506,6 +507,55 @@ fn p7_changes_follow_the_address_check() {
     assert!(changes.database_id().is_ok());
 }
 
+/// A session with no hooks: its guard is that of `CountedGuard`.
+struct EmptySession(HookTable);
+
+impl HookSession for EmptySession {
+    fn table(&self) -> &HookTable {
+        &self.0
+    }
+
+    fn call(&mut self, _: HookCall, _: &mut dyn TxServer, _: HookDeadline) -> HookOutcome {
+        HookOutcome { reply: Ok(HookReply::Done), cpu: Duration::ZERO }
+    }
+}
+
+/// Server code with a session, whose guard counts its calls.
+struct CountedGuard(Arc<AtomicUsize>);
+
+impl ServerCode for CountedGuard {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(Some(Box::new(EmptySession(HookTable::default()))))
+    }
+
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// A write of a Rust package for a user above `maxBytes` (`title` of `crm/deals`: 2,000 bytes) is refused before the guard
+/// gets the value. The write at the limit proves that the guard runs.
+#[test]
+fn a_user_write_above_max_bytes_runs_no_guard() {
+    let fx = open();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let code: CodeSource = Arc::new(move || Some(Arc::new(CountedGuard(counted.clone())) as Arc<dyn ServerCode>));
+    let data = context_with(&fx, "crm", code, no_entries()).as_user(alice()).unwrap();
+    let titled = |name: &str, bytes: usize| {
+        let mut deal = deal(name, &alice());
+        deal.insert("title".into(), text(&"x".repeat(bytes)));
+        deal
+    };
+
+    let refused = data.insert("crm/deals", titled("d-long", 2001));
+    assert!(matches!(refused, Err(DataError::Validation { .. })), "{refused:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(data.insert("crm/deals", titled("d-fits", 2000)).is_ok());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
 /// Server code whose session and guards are of the generation `.0` (as `LiveCode` gives `pinned`).
 struct Pinned(u64);
 
@@ -514,7 +564,7 @@ impl ServerCode for Pinned {
         Ok(None)
     }
 
-    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
         Ok(())
     }
 
@@ -733,13 +783,206 @@ fn the_codes_of_the_refusals() {
         (DataError::Conflict, "conflict"),
         (DataError::Validation { field: None, message: "m".into() }, "invalid_row"),
         (DataError::Stale, "stale"),
+        (DataError::WriteConflict, "write_conflict"),
         (DataError::Busy, "server_busy"),
         (address("x/y"), "collection_not_addressable"),
         (DataError::Storage("s".into()), "storage"),
         (DataError::UnknownActor, "unknown_actor"),
         (DataError::AuditReadOnly, "audit_read_only"),
+        (DataError::TooLarge { message: "m".into() }, "write_too_large"),
     ];
     for (error, code) in cases {
         assert_eq!(error.code(), code, "{error:?}");
     }
+}
+
+/// A fixed MAC key of the signed file URLs of the files service of [`temp_files_are_private_and_go_on_drop`].
+struct FixedUrlKey;
+
+impl ferrobase_data::files::FileUrlKey for FixedUrlKey {
+    fn file_url_mac(&self, _parts: &[&[u8]]) -> Result<[u8; 32], ferrobase_data::DbError> {
+        Ok([7; 32])
+    }
+}
+
+/// `PackageFiles::temp` (plan mail-3, owner answer Q1): the file is in `<files root>/tmp`, has mode 0600 and takes
+/// writes; the drop of its guard removes it. Twin: while the guard lives, the file stays.
+#[tokio::test]
+async fn temp_files_are_private_and_go_on_drop() {
+    use tokio::io::AsyncWriteExt as _;
+    let fx = open();
+    let root = fx._dir.path().join("files");
+    let limits = ferrobase_data::files::FileLimits { max_upload_bytes: 1024, url_life: DAY, unattached: DAY };
+    let files = ferrobase_data::files::Files::open(&root, fx.db.clone(), Arc::new(FixedUrlKey), limits, "http://localhost".into())
+        .expect("the files service");
+    let files = ferrobase_packages::package_data::PackageFiles::new(Arc::new(files));
+    let made = files.temp().await;
+    assert!(made.is_ok(), "a temp file: {made:?}");
+    let Ok((guard, mut file)) = made else { return };
+    let path = guard.path().map(std::path::Path::to_path_buf).expect("the path of the temp file");
+    assert_eq!(path.parent(), Some(root.join("tmp").as_path()), "the file is in the temp area");
+    let mode = std::fs::metadata(&path).expect("the file exists").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the mode of the file");
+    file.write_all(b"spool").await.expect("a write");
+    file.flush().await.expect("a flush");
+    drop(file);
+    assert_eq!(std::fs::read(&path).expect("the twin: the file stays while the guard lives"), b"spool");
+    drop(guard);
+    assert!(!path.exists(), "the drop of the guard removes the file");
+}
+
+/// The stored bytes of a deal read by the system (every column, and `_version`): the byte length of a text, 8 for an
+/// integer, 0 for null.
+fn stored_bytes(row: &Row) -> u64 {
+    row.values()
+        .map(|value| match value {
+            Value::Null => 0,
+            Value::Int(_) => 8,
+            Value::Text(text) => text.len() as u64,
+            other => panic!("a deal has text and integer columns only: {other:?}"),
+        })
+        .sum()
+}
+
+/// Y7 (plan dav-3, Task 0): `find_within` reads as the user (bob's deal, between alice's deals in id order, is not read,
+/// counted or named) and stops before the byte bound; a collection that the package may not address is `Address`.
+#[test]
+fn find_within_reads_as_the_user_and_checks_the_address() {
+    let fx = open();
+    let cx = crm_context(&fx);
+    let system = cx.system().unwrap();
+    let wide = "y".repeat(1_000);
+    for name in ["y1", "y2", "y3"] {
+        system
+            .insert("crm/deals", row(&[("id", text(&test_id(name))), ("owner", text(alice().id.as_str())), ("title", text(&wide))]))
+            .unwrap();
+    }
+    let bytes = |name: &str| stored_bytes(&system.get("crm/deals", &test_id(name)).unwrap().unwrap_or_else(|| panic!("{name} is stored")));
+    let (first, y1, y2) = (bytes("d-alice"), bytes("y1"), bytes("y2"));
+    assert!(test_id("d-alice") < test_id("d-bob") && test_id("d-bob") < test_id("y1"), "bob's deal is between alice's deals");
+    let data = cx.as_user(alice()).unwrap();
+    let max = std::num::NonZeroU64::new(first + y1 + 1).unwrap();
+    let read = data.find_within("crm/deals", None, &[], 50, max).unwrap();
+    let ids: Vec<Option<Value>> = read.rows.iter().map(|row| row.get("id").cloned()).collect();
+    assert_eq!(ids, [Some(text(&test_id("d-alice"))), Some(text(&test_id("y1")))]);
+    assert_eq!(read.stop, Some(ByteStop { next: RowId::from(test_id("y2").as_str()), next_bytes: y2 }));
+    // Twin of the address check: a collection that crm may not address is refused, and its own collection passes.
+    assert_eq!(data.find_within("other/things", None, &[], 50, max).err(), Some(address("other/things")));
+    assert!(data.find_within("crm/deals", None, &[], 1, max).is_ok());
+}
+
+/// A test guard of `dav` that covers each write and counts its checks.
+struct CountingGuard {
+    checks: Arc<AtomicUsize>,
+}
+
+impl ferrobase_packages::package_guard::RustGuard for CountingGuard {
+    fn covers(&self, _collection: &str, _operation: ferrobase_data::Operation) -> bool {
+        true
+    }
+
+    fn check(
+        &self,
+        _data: &PackageData,
+        _input: &ferrobase_packages::package_guard::GuardInput<'_>,
+    ) -> Result<(), ferrobase_packages::package_guard::GuardRefusal> {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Plan dav-4, Task 3c, fix round 2, item 1 (fail closed with no pool): the guard of `dav` covers `crm/deals`, which a
+/// registry entry of the pool maps to `dav`. When the pool is gone, the address cannot be decided (the entries cannot be
+/// read): the write is still covered, and the check fails it with `server_error` without a call of the guard. The twins:
+/// with the pool, the write is covered and the guard checks it; `other/things` (no entry maps it to `dav`) and the core
+/// `users` are never covered.
+#[test]
+fn a_package_guard_with_no_pool_fails_closed() {
+    use ferrobase_data::{GuardedOp, Operation, Origin, WriteGuard};
+    use ferrobase_packages::package_guard::PackageGuard;
+    let fx = open();
+    let pool = Arc::new(Mutex::new(Some(entry_values(1, access(), p5_values()))));
+    let source = pool.clone();
+    let entries: EntrySource = Arc::new(move || source.lock().unwrap().clone());
+    let cx = Arc::new(context_with(&fx, "dav", no_server_code(), entries));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let guard = PackageGuard::new(cx, Arc::new(CountingGuard { checks: checks.clone() }));
+    let collection = |address: &str| CollectionName::parse(address).unwrap();
+    let (deals, things, users) = (collection("crm/deals"), collection("other/things"), collection("users"));
+    let user = alice();
+    let origin = Origin::new("r1".into(), Some(user.clone()));
+    let values = row(&[("id", text(&test_id("g1"))), ("owner", text(user.id.as_str())), ("title", text("t"))]);
+    let op = GuardedOp { user: &user, origin: &origin, collection: &deals, operation: Operation::Create, values: Some(&values), old: None };
+
+    assert!(guard.covers(&deals, Operation::Create), "the entry maps crm/deals to dav");
+    assert_eq!(guard.check(&op), Ok(()));
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "the guard checked the write");
+    assert!(!guard.covers(&things, Operation::Create), "no entry maps other/things to dav");
+    assert!(!guard.covers(&users, Operation::Create), "a core collection is never covered");
+
+    *pool.lock().unwrap() = None;
+    assert!(guard.covers(&deals, Operation::Create), "with no pool the address cannot be decided: the write is covered");
+    assert!(matches!(guard.check(&op), Err(WriteError::ServerError(_))), "the write fails closed");
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "the guard was not called");
+    let other = GuardedOp { collection: &things, ..op };
+    assert!(guard.covers(&things, Operation::Create), "with no pool no entry can say that other/things is not of dav");
+    assert!(matches!(guard.check(&other), Err(WriteError::ServerError(_))), "a write of other/things fails closed too");
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "the guard was not called for other/things");
+    assert!(!guard.covers(&users, Operation::Create), "a core collection is never covered, also with no pool");
+}
+
+/// The longest wait of a test for an event; only a failure waits so long.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// A write guard of the core table that covers each update of `crm/deals` and counts its checks.
+struct CountingUpdates(Arc<AtomicUsize>);
+
+impl ferrobase_data::WriteGuard for CountingUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        collection.to_string() == "crm/deals" && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Runs `write` on its own thread and holds it after its guards; then retitles `d-alice` with full authority (a change of
+/// the guarded row after the guards read it), lets the write go on, and gives its result.
+fn with_one_conflict<T: Send + 'static>(fx: &Fx, write: impl FnOnce() -> T + Send + 'static) -> T {
+    let hold = fx.db.hold_after_guards_for_tests(1);
+    let writer = ferrobase_spawn::spawn_thread(write);
+    hold.reached.recv_timeout(HANG_GUARD).expect("the write reaches the hold after its guards");
+    let deals = CollectionName::parse("crm/deals").unwrap();
+    let set = row(&[("title", text("between"))]);
+    fx.db.write_as(&Authority::Full, vec![Op::Update { collection: deals, id: RowId::from(test_id("d-alice")), set }]).unwrap();
+    hold.release.send(()).unwrap();
+    writer.join().unwrap()
+}
+
+/// Plan dav-4, Task 3d (the Rust user handle): a row that the guards of a write read changes before the writer reaches
+/// the write. The writer refuses it with `write_conflict`, and the handle runs the guards again on the new row and
+/// writes: the guard checks two times, and the write is stored over the other change. `batch_also` does the same, and
+/// its `also` step runs one time and commits with the ops.
+#[test]
+fn a_user_handle_write_runs_its_guards_again_after_a_conflict() {
+    let fx = open();
+    let checks = Arc::new(AtomicUsize::new(0));
+    fx.db.write_guards().add(&package("counting"), Arc::new(CountingUpdates(checks.clone())));
+    let cx = notes_context(&fx);
+
+    let data = cx.as_user(alice()).unwrap();
+    let written = with_one_conflict(&fx, move || data.update("crm/deals", &test_id("d-alice"), row(&[("title", text("mine"))]), None));
+    assert_eq!(written.map(|row| row.get("title").cloned()), Ok(Some(text("mine"))), "the retry wrote");
+    assert_eq!(checks.load(Ordering::SeqCst), 2, "the guard ran again on the new row");
+    assert_eq!(deal_title(&fx, "d-alice"), Some(text("mine")));
+
+    let data = cx.as_user(alice()).unwrap();
+    let also = with_one_conflict(&fx, move || data.batch_also(vec![retitle("d-alice", "both")], add_note("once")));
+    let (rows, count) = also.unwrap().unwrap();
+    assert_eq!((titles(&rows), count), (vec!["both".to_string()], 1), "the retry wrote the ops and ran the step");
+    assert_eq!(notes(&fx), ["once"], "the also step ran one time");
+    assert_eq!(checks.load(Ordering::SeqCst), 4, "the guard of the batch ran again");
+    assert_eq!(deal_title(&fx, "d-alice"), Some(text("both")));
 }

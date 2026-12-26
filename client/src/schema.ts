@@ -60,11 +60,22 @@ export type OnDelete = 'restrict' | 'cascade' | 'setNull'
 
 /** A field of the compiled schema. `read` and `write`, its field rules, are in the JSON form (spec section 5). */
 export type CompiledField =
-    | { type: 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
+    // `maxBytes`: the most UTF-8 bytes of the text, or of the JSON text; absent when the field has no limit.
+    | { type: 'json'; required: boolean; maxBytes?: number; default?: unknown; read?: Condition; write?: Condition }
     // `derived: true`: only the server writes the field, and no row that a user gets holds it (spec 10.1).
-    | { type: 'text'; required: boolean; default?: unknown; derived?: true; read?: Condition; write?: Condition }
+    | { type: 'text'; required: boolean; maxBytes?: number; default?: unknown; derived?: true; read?: Condition; write?: Condition }
+    | { type: 'int' | 'real' | 'bool' | 'date'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: Condition; write?: Condition }
-    | { type: 'relation'; target: string; onDelete: OnDelete; required: boolean; default?: unknown; read?: Condition; write?: Condition }
+    | {
+          type: 'relation'
+          target: string
+          onDelete: OnDelete
+          required: boolean
+          offboard?: 'reassign'
+          default?: unknown
+          read?: Condition
+          write?: Condition
+      }
     // A file field has no default: `default?: undefined` lets code that reads `field.default` of any field type compile.
     | {
           type: 'file'
@@ -168,12 +179,20 @@ export const user: { readonly id: UserRef; readonly role: UserRef } = Object.fre
 
 /**
  * The session of the signed-in user (spec 1c, section 22a): `session.mfa` is true when the session proved a second
- * factor (false for an API token, impersonation and server code), and `session.kind` is `user`, `api_token`,
- * `impersonation` or `server`. A rule can read them; a filter cannot.
+ * factor (false for an API token, impersonation, a package session and server code), and `session.kind` is `user`,
+ * `api_token`, `impersonation`, `package` or `server`. `session.package` is the package that started a package session
+ * and `session.reason` is its reason; both are null for another kind. A rule can read them; a filter cannot.
  */
-export const session: { readonly mfa: SessionRef<boolean>; readonly kind: SessionRef<SessionKindName> } = Object.freeze({
+export const session: {
+    readonly mfa: SessionRef<boolean>
+    readonly kind: SessionRef<SessionKindName>
+    readonly package: SessionRef<string | null>
+    readonly reason: SessionRef<string | null>
+} = Object.freeze({
     mfa: madeOperand({ session: 'mfa' as const }),
     kind: madeOperand({ session: 'kind' as const }),
+    package: madeOperand({ session: 'package' as const }),
+    reason: madeOperand({ session: 'reason' as const }),
 })
 
 function containsExists(expr: RuleExpr): boolean {
@@ -428,6 +447,8 @@ declare const derivedType: unique symbol
 
 /** The options of `text()`. `derived: true`: only the server writes the field, and no user reads it (spec 10.1). */
 export interface TextOptions extends FieldOptions<string> {
+    /** The most bytes of the text as UTF-8 (not characters); with no value, no limit. */
+    maxBytes?: number
     derived?: boolean
 }
 
@@ -442,6 +463,9 @@ export function text<O extends TextOptions = {}>(options?: O): TextSpec<IsRequir
 export function text(options?: TextOptions): AnySpec {
     const compiled: Extract<CompiledField, { type: 'text' }> = { type: 'text', required: options?.required === true }
     withDefault(compiled, options)
+    if (options?.maxBytes !== undefined) {
+        compiled.maxBytes = options.maxBytes
+    }
     if (options?.derived === true) {
         compiled.derived = true
     }
@@ -470,13 +494,22 @@ export function enumOf<const V extends string, O extends FieldOptions<NoInfer<V>
     return spec(withDefault(compiled, options), options?.unique)
 }
 
+export interface JsonOptions<T> extends FieldOptions<T> {
+    /** The most bytes of the JSON text of the value as UTF-8; with no value, no limit. */
+    maxBytes?: number
+}
+
 /** Any JSON value, typed as `T`. */
-export function json<T = unknown>(options: FieldOptions<T> & { required: true; default: T }): FieldSpec<T, true, true, 'json'>
-export function json<T = unknown>(options: FieldOptions<T> & { required: true }): FieldSpec<T, true, false, 'json'>
-export function json<T = unknown>(options: FieldOptions<T> & { default: T }): FieldSpec<T, false, true, 'json'>
-export function json<T = unknown>(options?: FieldOptions<T>): FieldSpec<T, false, false, 'json'>
-export function json(options?: FieldOptions<unknown>): AnySpec {
-    return spec(withDefault({ type: 'json', required: options?.required === true }, options), options?.unique)
+export function json<T = unknown>(options: JsonOptions<T> & { required: true; default: T }): FieldSpec<T, true, true, 'json'>
+export function json<T = unknown>(options: JsonOptions<T> & { required: true }): FieldSpec<T, true, false, 'json'>
+export function json<T = unknown>(options: JsonOptions<T> & { default: T }): FieldSpec<T, false, true, 'json'>
+export function json<T = unknown>(options?: JsonOptions<T>): FieldSpec<T, false, false, 'json'>
+export function json(options?: JsonOptions<unknown>): AnySpec {
+    const compiled: CompiledField = { type: 'json', required: options?.required === true }
+    if (options?.maxBytes !== undefined) {
+        compiled.maxBytes = options.maxBytes
+    }
+    return spec(withDefault(compiled, options), options?.unique)
 }
 
 declare const relationTarget: unique symbol
@@ -489,8 +522,18 @@ export interface RelationSpec<T extends string> {
     readonly [relationTarget]: T
 }
 
+/** The targets that name the core collection `users`: the short name, and the explicit core address. */
+type CoreUsers = 'users' | 'ferrobase/users'
+
+/** The options of a relation field. `offboard: 'reassign'` is only for a relation to `users`. */
+type RelationOptions<T extends string> = FieldOptions<string> & {
+    onDelete?: OnDelete
+    /** A user delete with a transfer writes the new user into the field of each row that names the deleted user. */
+    offboard?: T extends CoreUsers ? 'reassign' : never
+}
+
 /** A link to a row of `target`: a collection of this schema by its name, else a core collection (`'users'`). */
-export function relation<const T extends string, O extends FieldOptions<string> & { onDelete?: OnDelete } = {}>(
+export function relation<const T extends string, O extends RelationOptions<T> = {}>(
     target: T,
     options?: O
 ): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T> {
@@ -499,6 +542,9 @@ export function relation<const T extends string, O extends FieldOptions<string> 
         target,
         onDelete: options?.onDelete ?? 'restrict',
         required: options?.required === true,
+    }
+    if (options?.offboard !== undefined) {
+        compiled.offboard = options.offboard
     }
     // `spec` gives the same plain object as for every field: the target is a phantom type, as the value type is.
     return spec(withDefault(compiled, options), options?.unique) as FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T>
@@ -638,6 +684,12 @@ function refuseYjsProblems(collectionName: string, fields: Readonly<Record<strin
 declare const fieldsType: unique symbol
 
 export interface IndexDefinition {
+    /**
+     * The fields, in index order. A plain index of two or more fields can end with `id` or with `_seq` (the sequence
+     * number of the commit), so that the rows with equal values of the other fields read in that order. Fields can come
+     * after `_seq`: they are not keys, but a read takes their values from the index, with no read of the row. `id` can
+     * come right after `_seq` (the full order), with such fields after it.
+     */
     fields: string[]
     unique?: boolean
 }
@@ -1049,6 +1101,65 @@ function refuseUniqueOnHiddenFields(collectionName: string, fields: Readonly<Rec
     }
 }
 
+const OFFBOARD_ONLY = 'offboard "reassign" is only for a relation to the core collection users'
+const CORE_USERS_ADDRESS = 'ferrobase/users'
+
+function offboardRefusal(collectionName: string, fieldName: string, problem: string): Error {
+    return new Error(`offboard_field_invalid: collection "${collectionName}", field "${fieldName}": ${problem}`)
+}
+
+/**
+ * Refuses, as the server does, an `offboard` value other than `reassign`, and the option on a field that is not a
+ * relation to the core `users` (`users` or `ferrobase/users`): a transfer writes a user id into the field. The types
+ * refuse it too, but a JS schema skips them.
+ */
+function refuseBadOffboard(collectionName: string, fieldName: string, field: CompiledField): void {
+    const option: unknown = (field as { offboard?: unknown }).offboard
+    if (option === undefined) {
+        return
+    }
+    if (option !== 'reassign') {
+        const shown = typeof option === 'string' ? JSON.stringify(option) : describeValue(option)
+        throw offboardRefusal(collectionName, fieldName, `unknown offboard ${shown}; use reassign`)
+    }
+    if (field.type !== 'relation') {
+        throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this field is not a relation`)
+    }
+    if (field.target !== 'users' && field.target !== CORE_USERS_ADDRESS) {
+        throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this field is a relation to "${field.target}"`)
+    }
+}
+
+/**
+ * Refuses the option on a relation to `users` when the schema has its own collection `users`: the target then names
+ * that collection, not the core one (as on the server). The address `ferrobase/users` still names the core one.
+ */
+function refuseOffboardOnLocalUsers(compiled: CompiledSchema): void {
+    if (!Object.hasOwn(compiled.collections, 'users')) {
+        return
+    }
+    for (const [collectionName, collectionCompiled] of Object.entries(compiled.collections)) {
+        for (const [fieldName, field] of Object.entries(collectionCompiled.fields)) {
+            if (field.type === 'relation' && field.offboard !== undefined && field.target === 'users') {
+                throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this schema has its own collection users, which the relation names`)
+            }
+        }
+    }
+}
+
+/** The most bytes that a row of the server's store holds (16 MiB): the largest `maxBytes` of a text or json field. */
+const MAX_VALUE_FIELD_BYTES = 16 * 1_048_576
+
+/** Refuses, as the server does, a `maxBytes` of a text or json field that is not an integer from 1 to 16 MiB. */
+function refuseBadMaxBytes(collectionName: string, fieldName: string, field: CompiledField): void {
+    if ((field.type !== 'text' && field.type !== 'json') || field.maxBytes === undefined) {
+        return
+    }
+    if (!Number.isInteger(field.maxBytes) || field.maxBytes < 1 || field.maxBytes > MAX_VALUE_FIELD_BYTES) {
+        throw new Error(`collection "${collectionName}", field "${fieldName}": maxBytes must be an integer from 1 to ${MAX_VALUE_FIELD_BYTES}`)
+    }
+}
+
 /** `never` when every key of `fieldRules` is a field; else a message, which `defineSchema` refuses. */
 type UnknownRuleKeys<F extends FieldMap, R> = [Exclude<keyof R, keyof F>] extends [never] ? never : 'fieldRules has a key that is not a field'
 
@@ -1116,6 +1227,8 @@ export function collection<F extends FieldMap, R = {}, const X extends TextField
         for (const [fieldName, field] of Object.entries(options.fields)) {
             refuseUncarriable(`collection "${name}": the field name`, fieldName)
             fields[fieldName] = { ...field.compiled }
+            refuseBadOffboard(name, fieldName, fields[fieldName])
+            refuseBadMaxBytes(name, fieldName, fields[fieldName])
             if (field.unique) {
                 indexes.push({ fields: [fieldName], unique: true })
             }
@@ -1554,6 +1667,7 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
         compiled.collections[name] = collectionCompiled
         handles[name] = { name, compiled: collectionCompiled } as CollectionHandle
     }
+    refuseOffboardOnLocalUsers(compiled)
     const schema = Object.assign({ compiled, collections: handles }, handles)
     madeSchemas.add(schema)
     return schema as unknown as Schema<S>
@@ -1595,6 +1709,10 @@ function managersOnly(): RuleExpr {
  * ("Alice (deleted)"); a member picker leaves such a row out. A deleted user is also disabled and has no credential,
  * and the state is final.
  *
+ * `demo_package` is the demo marker: the name of the one package whose route can start a session of the user with no
+ * proof, or null. Only auth writes it (`ferrobase auth set-demo`, the admin route, a seed with `demo: true`). A
+ * superuser, a manager and a user of `auth.firstRole` never have it. It is private, as `role` is.
+ *
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
  *
@@ -1611,9 +1729,10 @@ function managersOnly(): RuleExpr {
  * `audit` is the record audit log: one row for each change of a record of a collection that a package registers, with
  * the time of the commit (`at`), the operation, the collection address, the record id, the value of the registered
  * parent field, the actor (`actor_kind`, and the user id for `user`) and the old and the new value of each registered
- * field that changed (`changes`: `{ "<field>": [old, new] }`). Only the server writes it. Its read rule is `auditTarget()`:
- * a user reads the rows of each record that the user reads, and a superuser reads each row. A `sub` or an aggregate on it
- * needs `collection` `eq` a collection address in its `where` (`audit_collection_required`).
+ * field that changed (`changes`: `{ "<field>": [old, new] }`). A row with the op `event` is an event of a package: it
+ * has `kind`, `detail` and `package`, and no `changes`; its `collection` and `record` can be null. Only the server
+ * writes it. Its read rule is `auditTarget()`: a user reads the record rows (not the events) of each record that the user reads, and a
+ * superuser reads each row. A `sub` or an aggregate on it needs `collection` `eq` a collection address in its `where` (`audit_collection_required`).
  */
 export const ferrobaseTables: {
     readonly users: CollectionDefinition<
@@ -1626,8 +1745,9 @@ export const ferrobaseTables: {
             disabled: FieldSpec<boolean, true, true, 'equality'>
             superuser: FieldSpec<boolean, true, true, 'equality'>
             deleted: FieldSpec<boolean, true, true, 'equality'>
+            demo_package: TextSpec<false, false>
         },
-        'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser',
+        'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser' | 'demo_package',
         never,
         never
     >
@@ -1656,13 +1776,16 @@ export const ferrobaseTables: {
     readonly audit: CollectionDefinition<
         {
             at: FieldSpec<number, true, false, 'ordered'>
-            op: FieldSpec<'create' | 'update' | 'delete', true, false, 'equality'>
-            collection: TextSpec<true, false>
-            record: TextSpec<true, false>
+            op: FieldSpec<'create' | 'update' | 'delete' | 'event', true, false, 'equality'>
+            collection: TextSpec<false, false>
+            record: TextSpec<false, false>
             parent: TextSpec<false, false>
             actor_kind: FieldSpec<'user' | 'system' | 'cli' | 'job', true, false, 'equality'>
             actor: TextSpec<false, false>
-            changes: FieldSpec<Record<string, [unknown, unknown]>, true, false, 'json'>
+            changes: FieldSpec<Record<string, [unknown, unknown]>, false, false, 'json'>
+            kind: TextSpec<false, false>
+            detail: FieldSpec<unknown, false, false, 'json'>
+            package: TextSpec<false, false>
         },
         never,
         never,
@@ -1679,7 +1802,10 @@ export const ferrobaseTables: {
             disabled: bool({ required: true, default: false }),
             superuser: bool({ required: true, default: false }),
             deleted: bool({ required: true, default: false }),
+            demo_package: text(),
         },
+        // A read of one role in pages: the index ends with `id`, so the cursor over `id` stays in it.
+        indexes: [{ fields: ['role', 'id'] }],
         rules: {
             // Each signed-in user: an `and` of no parts is true.
             read: () => and(),
@@ -1691,6 +1817,7 @@ export const ferrobaseTables: {
             email_verified: { read: userOrManager },
             disabled: { read: userOrManager },
             superuser: { read: userOrManager },
+            demo_package: { read: userOrManager },
         },
     }),
     user_groups: collection({
@@ -1734,19 +1861,38 @@ export const ferrobaseTables: {
     audit: collection({
         fields: {
             at: date({ required: true }),
-            op: enumOf(['create', 'update', 'delete'], { required: true }),
-            collection: text({ required: true }),
-            record: text({ required: true }),
+            op: enumOf(['create', 'update', 'delete', 'event'], { required: true }),
+            // Null for an event of no collection, and for the record of an event.
+            collection: text(),
+            record: text(),
             parent: text(),
             actor_kind: enumOf(['user', 'system', 'cli', 'job'], { required: true }),
             actor: text(),
-            changes: json<Record<string, [unknown, unknown]>>({ required: true }),
+            // A record row has `changes`; an event has `kind`, `detail` and `package` in its place.
+            changes: json<Record<string, [unknown, unknown]>>(),
+            kind: text(),
+            detail: json(),
+            package: text(),
         },
         // A user reads the rows of each record that the user reads (a superuser: each row). No client writes a row: the
         // server does.
         rules: { read: () => auditTarget() },
-        // The history of one record, the history under one parent, and the trim by age.
-        indexes: [{ fields: ['collection', 'record', 'at'] }, { fields: ['collection', 'parent', 'at'] }, { fields: ['at'] }],
+        // The history of one record, the history under one parent, the newest rows first (also the trim by age), the
+        // newest rows of one collection, the newest rows of one actor, and the newest events of one kind (a filter of a
+        // kind that few rows have must not read each row). The pages read in (`at`, `_seq`, `id`) order: the ids of one
+        // ms have no order, and the rows of one commit share `_seq`. The indexes of the time and of the actor also hold
+        // `collection`: a read of some collections through them takes the collection of each row from the index, with
+        // no read of the row (an actor with many rows and few in those collections; a long list of collections). The
+        // index of a collection has `id` after `_seq` (the full order and each column of the key of a page). The
+        // indexes of the time and of a collection also hold `op`: a filter of ops reads no row that it refuses.
+        indexes: [
+            { fields: ['collection', 'record', 'at'] },
+            { fields: ['collection', 'parent', 'at'] },
+            { fields: ['at', '_seq', 'collection', 'op'] },
+            { fields: ['collection', 'at', '_seq', 'id', 'op'] },
+            { fields: ['actor', 'at', '_seq', 'collection'] },
+            { fields: ['kind', 'at', '_seq'] },
+        ],
     }),
 })
 

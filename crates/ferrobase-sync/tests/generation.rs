@@ -36,7 +36,7 @@ fn version(letter: &str) -> String {
 
 /// A hello of alice with the members of `extra` added.
 fn hello_of(extra: Value) -> Value {
-    let mut hello = json!({"t": "hello", "protocol": 8, "token": token("alice")});
+    let mut hello = json!({"t": "hello", "protocol": 9, "token": token("alice")});
     for (key, value) in extra.as_object().into_iter().flatten() {
         hello[key] = value.clone();
     }
@@ -150,7 +150,7 @@ async fn protocol_6_is_refused() {
     client.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
-    assert_eq!(error["supported"], json!({"min": 8, "max": 8}), "{error}");
+    assert_eq!(error["supported"], json!({"min": 9, "max": 9}), "{error}");
     assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
 }
 
@@ -174,7 +174,7 @@ async fn close_stale_keeps_a_matching_socket() {
     server.hub.close_stale();
     assert_closed(&mut a, "the stale schema version").await;
     // A socket with no hello has nothing that differs.
-    silent.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
+    silent.send(json!({"t": "hello", "protocol": 9, "token": token("alice")})).await;
     assert_eq!(silent.next().await["schemaVersion"], version("d"));
 }
 
@@ -315,7 +315,7 @@ impl ferrobase_data::ServerCode for Pinned {
         &self,
         _session: &mut dyn ferrobase_data::HookSession,
         _user: &ferrobase_data::User,
-        _request_id: &str,
+        _origin: &ferrobase_data::Origin,
         _ops: &[Op],
         _old: &[Option<ferrobase_data::Row>],
     ) -> Result<(), ferrobase_data::WriteError> {

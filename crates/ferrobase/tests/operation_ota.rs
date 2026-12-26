@@ -268,7 +268,7 @@ impl Serving {
 /// A socket with `hello` of `token` and the fields `fields`, and its first answer.
 async fn hello(port: u16, token: &str, fields: Value) -> (Client, Value) {
     let mut client = Client::connect_raw(port).await;
-    let mut frame = json!({"t": "hello", "protocol": 8, "token": token});
+    let mut frame = json!({"t": "hello", "protocol": 9, "token": token});
     for (key, value) in fields.as_object().unwrap() {
         frame[key] = value.clone();
     }

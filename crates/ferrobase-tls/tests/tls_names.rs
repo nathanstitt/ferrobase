@@ -59,12 +59,18 @@ impl Fixture {
     /// Starts the service in ACME mode over `store`, serves its resolver on a loopback port and routes each name of
     /// `domains` to it.
     async fn run_with(&self, store: Arc<dyn CertStore>, domains: &[&str]) -> Running {
+        self.run_bounded(store, domains, MAX_DYNAMIC_NAMES).await
+    }
+
+    /// As `run_with`, with `max_names` as the bound of the names that packages ask for.
+    async fn run_bounded(&self, store: Arc<dyn CertStore>, domains: &[&str], max_names: usize) -> Running {
         let acme = AcmeConfig { directory: self.server.directory_url(), email: None, challenge: ChallengeKind::TlsAlpn01 };
         let config = TlsConfig {
             domains: domains.iter().map(|name| (*name).to_owned()).collect(),
             mode: Mode::Acme { config: acme, client: self.client.clone(), store },
             clock: self.clock.clone(),
             packages: vec![PACKAGE.to_owned()],
+            max_names,
         };
         let (tls, guard) = Tls::start(config).await.expect("a service");
         let (address, listener) = listen(&tls.resolver()).await;
@@ -313,6 +319,7 @@ async fn files_mode_has_fixed_names() {
         mode: Mode::Files { source, store: store.clone() },
         clock: Arc::new(TestClock::at(NOW_MS)),
         packages: vec![PACKAGE.to_owned()],
+        max_names: MAX_DYNAMIC_NAMES,
     };
     let (tls, tls_guard) = Tls::start(config).await.expect("a service");
 
@@ -380,6 +387,23 @@ async fn a_name_is_checked() {
     guard(run.tls.release_name("a.test", PACKAGE)).await.expect("released");
     run.tls.request_name("over.a.test", PACKAGE).await.expect("a place is free");
     assert_eq!(fixture.rows().len(), MAX_DYNAMIC_NAMES);
+}
+
+/// S40 (plan 9-3, ruling 5): the bound of the names is the value of `TlsConfig::max_names`, not `MAX_DYNAMIC_NAMES`: with
+/// 1001, the 1001st request passes and the 1002nd is refused.
+#[tokio::test]
+async fn s40_max_names_is_the_config_value() {
+    const MAX: usize = MAX_DYNAMIC_NAMES + 1;
+    let fixture = Fixture::new().await;
+    let run = fixture.run_bounded(fixture.store.clone(), &[], MAX).await;
+    for index in 0..MAX {
+        run.tls.request_name(&format!("n{index}.a.test"), PACKAGE).await.expect("a name up to the bound");
+    }
+    assert_eq!(fixture.rows().len(), MAX);
+    assert!(run.tls.resolver().manages(&format!("n{}.a.test", MAX - 1)), "the 1001st name is served");
+    assert_eq!(run.tls.request_name("over.a.test", PACKAGE).await.unwrap_err(), TlsError::TooManyNames);
+    assert_eq!(fixture.rows().len(), MAX);
+    assert!(!run.tls.resolver().manages("over.a.test"));
 }
 
 /// A validation certificate stand-in of `key_pem` for `name`; the serial tells them apart.

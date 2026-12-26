@@ -2,7 +2,7 @@
 //! signed with ed25519. The check compares the header with the one header text that this server writes, with only the
 //! `kid` free; it never reads `alg` to select code (RFC 8725). Times in the claims are seconds.
 use data_encoding::BASE64URL_NOPAD;
-use ferrobase_sync::auth::AuthRefusal;
+use ferrobase_sync::auth::{AuthRefusal, SessionKind};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::SigningKeys;
@@ -29,8 +29,8 @@ pub struct AccessClaims {
     pub sub: String,
     /// The session id.
     pub sid: String,
-    /// The kind of the session: `user` or `impersonation`. The kind of a session never changes, so the token carries
-    /// it and a route reads no row for it (review 10, item 6).
+    /// The kind of the session: `user`, `impersonation` or `package`. The kind of a session never changes, so the token
+    /// carries it and a route reads no row for it (review 10, item 6).
     pub knd: String,
     /// When the token was made, in seconds.
     pub iat: i64,
@@ -94,8 +94,9 @@ pub fn verify_access(
     if !keys.verify(kid, signed.as_bytes(), &signature) {
         return Err(AuthRefusal::InvalidToken);
     }
-    let claims: AccessClaims = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).map_err(invalid)?).map_err(invalid)?;
-    let known_kind = matches!(claims.knd.as_str(), "user" | "impersonation");
+    let claims: AccessClaims = ferrobase_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).map_err(invalid)?).map_err(invalid)?;
+    // An API token is not a JWT: a token of that kind is not a token of this server.
+    let known_kind = SessionKind::parse(&claims.knd).is_some_and(|kind| kind != SessionKind::ApiToken);
     if claims.iss != iss || claims.aud != aud || claims.sub.is_empty() || claims.sid.is_empty() || !known_kind {
         return Err(AuthRefusal::InvalidToken);
     }

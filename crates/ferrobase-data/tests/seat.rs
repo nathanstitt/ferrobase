@@ -408,7 +408,7 @@ impl ferrobase_data::ServerCode for CountedSeat {
         Ok(None)
     }
 
-    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
         Ok(())
     }
 
@@ -459,7 +459,7 @@ fn a_package_write_for_a_user_over_the_cap_is_refused() {
 /// A `before` hook of `notes` that writes `users` through its `db`, with full authority: the reply of the write.
 fn writing_hook(replies: Arc<Mutex<Vec<TxReply>>>) -> Script {
     Arc::new(move |call: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, _| {
-        let request = TxRequest::Write { authority: Authority::Full, ops: vec![update("a", &[("role", text("admin"))])] };
+        let request = TxRequest::Write { records: true, authority: Authority::Full, ops: vec![update("a", &[("role", text("admin"))])] };
         replies.lock().unwrap().push(tx.serve(request, session));
         Ok(scripted::record_of(call).map_or(HookReply::Done, HookReply::Record))
     })
@@ -611,7 +611,7 @@ impl ferrobase_data::ServerCode for PanicsCode {
         Ok(None)
     }
 
-    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
         Ok(())
     }
 
@@ -644,14 +644,14 @@ fn a_panic_when_the_seat_session_is_taken_logs_once_with_the_kind() {
 fn an_explicit_transaction_write_over_the_cap_is_refused() {
     let fx = with_two();
     let script = SeatScript::cap(2);
-    let tx = fx.db.transaction(origin(), script.session_box()).unwrap();
-    let reply = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("c", "member", &[])] });
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), script.session_box()).unwrap();
+    let reply = tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![insert("c", "member", &[])] });
     match reply {
         TxReply::Failed(error) => assert_eq!((error.code, error.message.as_str()), ("seat_refused", "no free seat")),
         other => panic!("the write was not refused: {other:?}"),
     }
     // The refusal is a decision: the transaction goes on, and its commit has no row of the refused write.
-    let guest = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("g", "guest", &[])] });
+    let guest = tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![insert("g", "guest", &[])] });
     assert!(matches!(guest, TxReply::Written(_)), "{guest:?}");
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(script.calls(), 2);
@@ -704,8 +704,8 @@ fn the_seat_hook_is_pure() {
     let held = replies.clone();
     let seat: Script = Arc::new(move |call: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, _| {
         let requests = vec![
-            TxRequest::Get { authority: Authority::Full, collection: users(), id: test_id("a").into() },
-            TxRequest::Write { authority: Authority::Full, ops: vec![update("a", &[("role", text("admin"))])] },
+            TxRequest::Get { authority: Authority::Full, collection: users(), id: test_id("a").into(), fields: None, memory_bytes: None },
+            TxRequest::Write { records: true, authority: Authority::Full, ops: vec![update("a", &[("role", text("admin"))])] },
             TxRequest::Sql { text: "UPDATE users SET role = ?".into(), params: vec![SqlValue::Text("admin".into())], scope: None },
         ];
         for request in requests {

@@ -379,6 +379,8 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::store_refusal_for",
         Bound::Unruled("writes `_writes` only (a refusal under the user's own write key), a table of the server"),
     ),
+    // Compares the values of the ops with the limits of the schema, before a guard runs.
+    ("database::Database::check_max_bytes", Bound::NoRows),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_unless_gone", Bound::Authority),
     ("database::Database::write_unless_gone_marked", Bound::Authority),
@@ -389,6 +391,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled(
             "reads `_writes` only (the stored answers of the job keys of one job, for the ids of their records), a table of the server",
         ),
+    ),
+    (
+        "database::Database::stored_job_ids",
+        Bound::Unruled("reads `_writes` only (the ids that a replaced job key stores for a run again), a table of the server"),
     ),
     (
         "database::Database::stored_job_answer",
@@ -424,6 +430,28 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("`system_write` with a check that runs first in the same transaction (the last superuser, spec 5.4 of 1c)"),
     ),
     (
+        "database::Database::offboard_write",
+        Bound::Unruled(
+            "the user delete of the auth crate (plan offboard): the auth scope for `first`, the ops and `also`, as `system_write`; \
+             the steps of each package run in their package scope through `OffboardTx`; no row rule, by design (D2)",
+        ),
+    ),
+    (
+        "database::Database::offboard_write_as",
+        Bound::Unruled("`offboard_write` whose audit rows record the actor kind that it is given (`cli`, design 4.3); no row rule"),
+    ),
+    (
+        "database::Database::offboard_write_by",
+        Bound::Unruled("`offboard_write_as` with the signed-in user of R44 as the caller of its published origin; no row rule"),
+    ),
+    (
+        "offboard::read",
+        Bound::Unruled(
+            "`OffboardTx::read`: the raw read of an offboard step, under the layer of the step's package (its private tables and \
+             the collections that it can address); full authority inside the user delete, no row rule (D2)",
+        ),
+    ),
+    (
         "database::Database::system_write_as",
         Bound::Unruled("`system_write` whose audit rows record the actor kind that it is given (`cli`, design 4.3); no row rule"),
     ),
@@ -440,6 +468,16 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled(
             "`system_write_checked` with the cause of the seat check (the kind and the actor of a seat): a full-authority system write in the auth scope; no row rule, only the seat hooks",
         ),
+    ),
+    // Plan small-fixes-6, Task 3: the caller of an admin route goes in the origin only (the audit actor, the `user` of an
+    // `after` hook); the authority stays full.
+    (
+        "database::Database::system_write_checked_by",
+        Bound::Unruled("`system_write_checked_as` with the signed-in user who caused it as the caller of its origin; no row rule"),
+    ),
+    (
+        "database::Database::system_write_seated_by",
+        Bound::Unruled("`system_write_seated` with the signed-in user who caused it as the caller of its origin; no row rule"),
     ),
     // The seat check (TinyCld gap G62): it keeps the code source of the seat hooks; it reads and writes no row.
     ("database::Database::attach_seat_code", Bound::NoRows),
@@ -500,14 +538,27 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::sql_unless_gone_with_seq",
         Bound::Unruled("`sql_unless_gone` that also gives the commit number: full authority only, under the authorizer"),
     ),
-    ("tx::Database::transaction", Bound::Requests),
+    ("tx::Database::transaction_for", Bound::Requests),
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),
-    ("server_read::Database::find_records_expanded", Bound::Authority),
+    ("server_read::Database::find_records_within", Bound::Authority),
+    ("server_read::Database::get_record_shaped", Bound::Authority),
+    ("server_read::Database::find_records_shaped", Bound::Authority),
     ("server_read::Database::aggregate_records", Bound::Authority),
     ("server_read::Database::expand_records", Bound::Authority),
     ("server_read::Database::stored_rows", Bound::User),
+    // The `old` records and the versions of the guards of a user's write (plan dav-4, Tasks 3c and 3d): read as the user.
+    ("write_guard::Database::guard_read", Bound::User),
+    ("write_guard::Database::write_guards", Bound::NoRows),
+    ("write_guard::Database::guards_passed", Bound::NoRows),
+    ("write_guard::Database::hold_after_guards_for_tests", Bound::NoRows),
+    (
+        "database::step",
+        Bound::Unruled(
+            "`WriteAlso::step`: it wraps the `also` step of a record write and runs nothing; the write that runs it takes an authority",
+        ),
+    ),
     (
         "departures::Database::watch",
         Bound::Unruled("writes `_horizons` only (the watches of a package, checked by the package's address check), a table of the server"),
@@ -542,13 +593,22 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::enqueue_job", Bound::NoRows),
     ("database::Database::enqueue_job_if_idle", Bound::NoRows),
     ("database::Database::job_wake", Bound::NoRows),
+    // G88, Task 2: the wake of the after runner, and the `after` hooks that a commit reads; no row of a collection.
+    ("database::Database::after_wake", Bound::NoRows),
+    ("database::Database::set_after_hooks", Bound::NoRows),
+    // G88, Task 3: the stamp of an after set and the count of the waiting after rows; no row of a collection.
+    ("database::Database::next_after_stamp", Bound::NoRows),
+    ("database::Database::waiting_after_rows", Bound::NoRows),
     ("database::Database::commit_wake", Bound::NoRows),
     // The commands of the job runner read and write `_jobs` only (plan 2, Task 3).
     ("database::Database::claim_job", Bound::NoRows),
     ("database::Database::end_job", Bound::NoRows),
     ("database::Database::recover_jobs", Bound::NoRows),
     ("database::Database::next_job_at", Bound::NoRows),
+    ("database::Database::next_job_at_free", Bound::NoRows),
     ("database::Database::failed_jobs", Bound::NoRows),
+    ("database::Database::queued_jobs", Bound::NoRows),
+    ("database::Database::refuse_job_ends_for_tests", Bound::NoRows),
     ("database::Database::clock", Bound::NoRows),
     ("database::Database::row_limits", Bound::NoRows),
     // It sets the owner role of the writer's SQL function (plan mail-1b, ruling R19); it reads no row.
@@ -671,6 +731,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::stale_seeded", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::seeded_owners", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::mark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
+    ("database::Database::build_done", Bound::Unruled("reads the done-mark of a build hook only: no row of a collection")),
     ("database::Database::unmark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
     (
         "database::Database::seed_put",
@@ -703,6 +764,27 @@ const ENTRIES: &[(&str, Bound)] = &[
     // Plan 9-1, Task 3: the sizes of the pool of readers, and its idle count for the tests; no row.
     ("database::Database::readers", Bound::NoRows),
     ("database::Database::idle_readers_for_tests", Bound::NoRows),
+    // Plan user-sql-read, Task 7: the statistics of the planner (`sqlite_stat1` only), the trace of the reads of a
+    // test, and the count of readers that the pool opened; no row of a collection.
+    ("database::Database::optimize_now", Bound::NoRows),
+    ("database::Database::trace_reads_for_tests", Bound::NoRows),
+    ("database::Database::readers_opened_for_tests", Bound::NoRows),
+    // Plan user-sql-read: a read with SQL as a user. Each entry takes the user and runs under the read layer and the
+    // fragments of that user's rules (design sections 2 to 9).
+    ("database::Database::begin_user_read", Bound::User),
+    ("database::Database::fragment_for_tests", Bound::User),
+    ("database::Database::fragments_for_tests", Bound::User),
+    ("database::Database::barred_fragment_for_tests", Bound::User),
+    ("database::Database::fragment_rows_for_tests", Bound::User),
+    ("database::Database::read_once_for_tests", Bound::User),
+    ("database::Database::read_capped_for_tests", Bound::User),
+    ("database::Database::explain_once_for_tests", Bound::User),
+    (
+        "database::Database::prepare_statement_for_tests",
+        Bound::Unruled("test support only (feature `test-support`): prepares a statement under the read layer and runs nothing"),
+    ),
+    ("database::Database::wait_readers_free_for_tests", Bound::NoRows),
+    ("database::Database::idle_readers_when_free_for_tests", Bound::NoRows),
     ("database::Database::leave_read_only", Bound::NoRows),
     ("database::Database::hold_next_write_for_tests", Bound::NoRows),
     (
@@ -711,6 +793,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("connection::open_with_flags", Bound::Unruled("opens a raw connection (read only for the shape checks); not for serving clients")),
     ("connection::open_in_memory", Bound::Unruled("opens a scratch connection that holds no row of the app")),
+    ("connection::limit_stored_values", Bound::Unruled("sets the store limit of one value on a connection; reads no row")),
     (
         "connection::open_unchanged",
         Bound::Unruled(
@@ -720,6 +803,32 @@ const ENTRIES: &[(&str, Bound)] = &[
     (
         "authorizer::install",
         Bound::Unruled("sets the layers of the authorizer chain of a connection: it reads and writes no row, it can only refuse more"),
+    ),
+    // Lane audit-read: the read API and the events of the audit log (spec 12 of the audit design).
+    ("audit_read::Database::attach_audit_reader", Bound::NoRows),
+    (
+        "audit_read::Database::audit_log",
+        Bound::Unruled(
+            "the read API of the audit log: the caller (full authority, or `audit_log_as` after its check) names the reader, `All` or `Managers`; reads `audit` only",
+        ),
+    ),
+    (
+        "audit_read::Database::audit_log_as",
+        Bound::Unruled(
+            "the read API of the audit log for a user: the attached check reads the reader from the row of the user in the read transaction; reads `audit` only",
+        ),
+    ),
+    (
+        "database::Database::write_events",
+        Bound::Unruled("writes `audit` event rows only, with the actor of the origin as a record write; no row of a collection"),
+    ),
+    (
+        "database::Database::write_job_events",
+        Bound::Unruled("writes `audit` event rows and `_writes` (the job write key of the events) only; no row of a collection"),
+    ),
+    (
+        "database::Database::stored_job_events",
+        Bound::Unruled("reads `_writes` only (the stored result of the events of a job key), a table of the server"),
     ),
     (
         "audit::trim_step",
@@ -804,6 +913,20 @@ const ENTRIES: &[(&str, Bound)] = &[
         ),
     ),
     ("database::Database::writer_autocheckpoint_read_back", Bound::NoRows),
+    // Plan G16 PR 2: the pages of the package operations and the runs of operator functions. The operator routes check
+    // the group of the caller before they call these.
+    ("package_ops::ops_page_on", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("package_ops::Database::ops_page", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("operator_runs::run_begin_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::run_change_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::interrupt_runs_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run_begin", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run_change", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::interrupt_runs", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::run_on", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::runs_page_on", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::runs_page", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
 ];
 
 /// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an
@@ -822,7 +945,10 @@ fn each_public_row_access_takes_an_authority() {
         let signature = &entry.signature;
         match bound {
             Bound::Authority => assert!(signature.contains("authority: &Authority"), "{}: {signature}", entry.key),
-            Bound::User => assert!(signature.contains("user: &User"), "{}: {signature}", entry.key),
+            // A read session as a user (`begin_user_read`) keeps its user for the life of the read, so it takes it by value.
+            Bound::User => {
+                assert!(signature.contains("user: &User") || signature.contains("user: User"), "{}: {signature}", entry.key);
+            }
             Bound::Unruled(why) => assert!(!why.is_empty()),
             Bound::NoRows => assert!(!signature.contains("Vec<Op>") && !signature.contains("Expr"), "{}: {signature}", entry.key),
             Bound::Requests => {

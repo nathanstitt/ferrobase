@@ -20,13 +20,14 @@ use serde_json::json;
 const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
-/// `fetch` (ruling 33 of plan 3b).
-const FLAGS: [&str; 35] = [
+/// `fetch` (ruling 33 of plan 3b), then the flag of the writes.
+const FLAGS: [&str; 40] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
     "--shared-call-memory-mb",
     "--shared-thread-memory-mb",
+    "--call-memory-max-mb",
     "--shared-turn-limit-ms",
     "--shared-idle-runtimes",
     "--server-sessions",
@@ -38,8 +39,11 @@ const FLAGS: [&str; 35] = [
     "--hook-wall-limit-ms",
     "--guard-limit-ms",
     "--call-limit-ms",
+    "--call-wall-limit-ms",
     "--transaction-limit-ms",
+    "--transaction-wall-limit-ms",
     "--migration-step-limit-ms",
+    "--read-hold-max-ms",
     "--hook-depth",
     "--runtime-queue-limit",
     "--runtime-queue-wait-ms",
@@ -57,6 +61,7 @@ const FLAGS: [&str; 35] = [
     "--fetch-allow-cidr",
     "--fetch-calls",
     "--fetch-connections",
+    "--writes-max-change-bytes",
 ];
 
 /// A command line of the flags of server code alone.
@@ -96,9 +101,10 @@ fn the_defaults_are_those_of_the_spec() {
         runtime_memory_mb,
         shared_call_memory_mb,
         shared_thread_memory_mb,
+        call_memory_max_mb,
         shared_turn_limit,
         shared_idle_runtimes,
-        shared_idle_runtimes_given,
+        always_reuse_runtimes,
         server_sessions,
         after_hook_concurrency,
         runtime_load_limit,
@@ -108,8 +114,11 @@ fn the_defaults_are_those_of_the_spec() {
         hook_wall_limit,
         guard_limit,
         call_limit,
+        call_wall_limit,
         transaction_limit,
+        transaction_wall_limit,
         migration_step_limit,
+        read_hold_max,
         hook_depth,
         runtime_queue_limit,
         runtime_queue_wait,
@@ -128,19 +137,25 @@ fn the_defaults_are_those_of_the_spec() {
         fetch_calls,
         fetch_connections,
         listeners,
+        public_url,
+        development,
+        max_change_bytes,
     } = settings.clone();
+    assert_eq!((public_url, development), (None, false), "the start sets them, not a flag");
+    assert_eq!(max_change_bytes, 256 * 1024 * 1024);
     assert_eq!(listeners, ferrobase::listener_settings::ListenerSettings::default());
-    assert_eq!(settings.pool_of(&[]).listener_calls, (shared_threads * 128 / 4).max(1), "a quarter of the places");
+    assert_eq!(settings.pool().listener_calls, (shared_threads * 102 / 4).max(1), "a quarter of the places");
     assert_eq!(got_write_runtimes, write_runtimes);
     assert_eq!(got_shared_threads, shared_threads);
     assert_eq!(runtime_memory_mb, 128);
     assert_eq!(shared_call_memory_mb, 16);
     assert_eq!(shared_thread_memory_mb, 2048);
+    assert_eq!(call_memory_max_mb, 256);
     assert_eq!(shared_turn_limit, ms(1000));
-    assert_eq!(shared_idle_runtimes, 0);
-    assert!(!shared_idle_runtimes_given);
+    assert_eq!(shared_idle_runtimes, 2);
+    assert!(!always_reuse_runtimes, "only dev and test-server set it, never a default");
     assert_eq!(server_sessions, (write_runtimes / 2).max(1));
-    assert_eq!(after_hook_concurrency, (shared_threads * 128 / 2).max(1));
+    assert_eq!(after_hook_concurrency, (2 * shared_threads).min(shared_threads * 128 / 2).max(1));
     assert_eq!(runtime_load_limit, ms(5000));
     assert_eq!(hook_limit, ms(100));
     assert_eq!(before_commit_limit, ms(100));
@@ -148,8 +163,11 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(hook_wall_limit, ms(5000));
     assert_eq!(guard_limit, ms(100));
     assert_eq!(call_limit, ms(10_000));
+    assert_eq!(call_wall_limit, ms(30_000));
     assert_eq!(transaction_limit, ms(1000));
+    assert_eq!(transaction_wall_limit, ms(3000));
     assert_eq!(migration_step_limit, ms(600_000));
+    assert_eq!(read_hold_max, ms(600_000));
     assert_eq!(hook_depth, 8);
     assert_eq!(runtime_queue_limit, 1000);
     assert_eq!(runtime_queue_wait, ms(5000));
@@ -159,7 +177,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(job_retry_base, ms(10_000));
     assert_eq!(job_retry_max, ms(3_600_000));
     assert_eq!(failed_job_retention, 7 * day);
-    assert_eq!(route_calls, (shared_threads * 128 / 2).max(1));
+    assert_eq!(route_calls, (shared_threads * 102 / 2).max(1));
     assert_eq!(route_wait, ms(5000));
     assert_eq!(route_body_limit_mb, 1);
     assert_eq!(route_stream_limit_mb, 1024);
@@ -167,7 +185,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert!(fetch_allow_cidr.is_empty());
     assert_eq!(fetch_calls, 8);
     assert_eq!(fetch_connections, 256);
-    assert_eq!(settings.pool_of(&[]).places_of_a_thread(), 128);
+    assert_eq!(settings.pool().places_of_a_thread(), 102);
     assert!(write_runtimes + shared_threads >= 3);
     // No flag gives the defaults.
     assert_eq!(settings_of(&[]), settings);
@@ -177,10 +195,13 @@ fn the_defaults_are_those_of_the_spec() {
 fn a_default_follows_the_flags_that_are_given() {
     let four = settings_of(&["--shared-threads", "4"]);
     assert_eq!(four.job_concurrency, 16);
-    assert_eq!(four.after_hook_concurrency, 4 * 128 / 2);
+    assert_eq!(four.after_hook_concurrency, 4 * 2, "two for each shared thread, below half of the places");
     assert_eq!(four.write_runtimes, cores().saturating_sub(4).max(2));
     assert_eq!(settings_of(&["--shared-threads", "4", "--job-concurrency", "3"]).job_concurrency, 3);
-    assert_eq!(settings_of(&["--shared-threads", "4", "--shared-thread-memory-mb", "64"]).after_hook_concurrency, 4 * 4 / 2);
+    // Two places for each thread: half of the 8 places (4) is below two for each thread (8).
+    assert_eq!(settings_of(&["--shared-threads", "4", "--shared-thread-memory-mb", "40"]).after_hook_concurrency, 4 * 2 / 2);
+    // One place on one thread: at least 1.
+    assert_eq!(settings_of(&["--shared-threads", "1", "--shared-thread-memory-mb", "16"]).after_hook_concurrency, 1);
     assert_eq!(settings_of(&["--write-runtimes", "9"]).server_sessions, 4);
 }
 
@@ -195,7 +216,7 @@ fn the_wall_limit_for_hooks_follows_the_transaction_limit_for_hooks() {
     assert_eq!(given.hook_wall_limit, ms(9000));
     assert_eq!(given.hooks().wall, ms(9000));
     assert_eq!(given.hooks().transaction, ms(7000));
-    assert_eq!(given.pool_of(&[]).guard_limits.wall, ms(9000));
+    assert_eq!(given.pool().guard_limits.wall, ms(9000));
 }
 
 /// Ruling 5 of lane hook-limit-cpu: a given wall limit for hooks below the transaction limit for hooks refuses the
@@ -210,6 +231,79 @@ fn a_wall_limit_for_hooks_below_the_transaction_limit_for_hooks_is_refused() {
     assert!(error.contains("--hook-wall-limit-ms (299)") && error.contains("--transaction-hook-limit-ms (300)"), "{error}");
     let equal = settings_of(&["--transaction-hook-limit-ms", "300", "--hook-wall-limit-ms", "300"]);
     assert_eq!((equal.transaction_hook_limit, equal.hook_wall_limit), (ms(300), ms(300)));
+}
+
+/// G112: a given wall backstop of `db.transaction` below its CPU limit refuses the start, with a message that names
+/// both. A value equal to the limit passes, the default follows a limit above 3 s, and the values reach the writer.
+#[test]
+fn transaction_wall_below_transaction_limit_is_refused() {
+    let below_default = parse(&["--transaction-wall-limit-ms", "999"]).unwrap();
+    let error = format!("{:#}", below_default.settings().unwrap_err());
+    assert!(error.contains("--transaction-wall-limit-ms (999)") && error.contains("--transaction-limit-ms (1000)"), "{error}");
+    let below_given = parse(&["--transaction-limit-ms", "300", "--transaction-wall-limit-ms", "299"]).unwrap();
+    let error = format!("{:#}", below_given.settings().unwrap_err());
+    assert!(error.contains("--transaction-wall-limit-ms (299)") && error.contains("--transaction-limit-ms (300)"), "{error}");
+    let equal = settings_of(&["--transaction-limit-ms", "300", "--transaction-wall-limit-ms", "300"]);
+    assert_eq!((equal.transaction_limit, equal.transaction_wall_limit), (ms(300), ms(300)));
+    assert_eq!((equal.hooks().db_transaction, equal.hooks().db_transaction_wall), (ms(300), ms(300)));
+    assert_eq!(settings_of(&["--transaction-limit-ms", "7000"]).transaction_wall_limit, ms(7000));
+}
+
+/// Ruling 16 of g88: the wall backstop of the call limit is three call limits when it is not given, and a given value
+/// wins. It reaches the pool (the `after` runs and the jobs) and the routes (also the functions and the function rules of
+/// channels, JS and Rust). Mutation: the default follows the call limit (×1) → 4000.
+#[test]
+fn the_wall_limit_is_three_times_the_call_limit_by_default() {
+    let followed = settings_of(&["--call-limit-ms", "4000"]);
+    assert_eq!((followed.call_limit, followed.call_wall_limit), (ms(4000), ms(12_000)));
+    assert_eq!(followed.pool().call_wall_limit, Some(ms(12_000)));
+    assert_eq!((followed.routes().limits.call, followed.routes().limits.call_wall), (ms(4000), ms(12_000)));
+    let given = settings_of(&["--call-limit-ms", "4000", "--call-wall-limit-ms", "5000"]);
+    assert_eq!(given.call_wall_limit, ms(5000));
+    assert_eq!(given.pool().call_wall_limit, Some(ms(5000)));
+    assert_eq!(given.routes().limits.call_wall, ms(5000));
+    // Three call limits that do not fit a `u64` of milliseconds saturate; the start log and `config show` read it.
+    let large = settings_of(&["--call-limit-ms", &u64::MAX.to_string()]);
+    assert_eq!(large.call_wall_limit, Duration::from_millis(u64::MAX).saturating_mul(3));
+}
+
+/// Ruling 16 of g88: a given wall limit below the call limit refuses the start, with a message that names both flags.
+/// The twin: an equal value passes. Mutation: no check → the start goes on with a backstop below the CPU limit.
+#[test]
+fn a_wall_limit_below_the_call_limit_refuses_the_start() {
+    let below_default = parse(&["--call-wall-limit-ms", "9999"]).unwrap();
+    let error = format!("{:#}", below_default.settings().unwrap_err());
+    assert!(error.contains("--call-wall-limit-ms (9999)") && error.contains("--call-limit-ms (10000)"), "{error}");
+    let below_given = parse(&["--call-limit-ms", "300", "--call-wall-limit-ms", "299"]).unwrap();
+    let error = format!("{:#}", below_given.settings().unwrap_err());
+    assert!(error.contains("--call-wall-limit-ms (299)") && error.contains("--call-limit-ms (300)"), "{error}");
+    let equal = settings_of(&["--call-limit-ms", "300", "--call-wall-limit-ms", "300"]);
+    assert_eq!((equal.call_limit, equal.call_wall_limit), (ms(300), ms(300)));
+}
+
+/// The key `serverCode.callWallLimitMs` of the configuration file sets the wall backstop of the call limit; the default
+/// follows `serverCode.callLimitMs` of the file; a value of the file below the call limit refuses the start, and the
+/// message names both settings and the file.
+#[test]
+fn the_config_key_sets_the_wall_limit_of_the_call_limit() {
+    let given = code_of_file("[serverCode]\ncallWallLimitMs = 40000\n").unwrap();
+    assert_eq!(given.call_wall_limit, ms(40_000));
+    let followed = code_of_file("[serverCode]\ncallLimitMs = 6000\n").unwrap();
+    assert_eq!(followed.call_wall_limit, ms(18_000));
+    let error = format!("{:#}", code_of_file("[serverCode]\ncallLimitMs = 6000\ncallWallLimitMs = 5999\n").unwrap_err());
+    assert!(error.contains("--call-wall-limit-ms") && error.contains("--call-limit-ms") && error.contains("ferrobase.toml"), "{error}");
+}
+
+/// Ruling 16 of g88 (owner answer Q11): the `ready` of `serve` tells as `callLimitMs` the wall backstop of the call
+/// limit, the longest time that a call can take, so the wait of the client for a call still covers it. Mutation: the
+/// hub gets the CPU limit → 4000.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ready_call_limit_of_serve_is_the_wall_backstop() {
+    let app = crate::server_code::fixture_copy("rpc");
+    let data = ferrobase_testlog::private_tempdir();
+    let server = common::start_app_with(app.path(), data.path(), &["--call-limit-ms", "4000"]);
+    let (_client, ready) = connect_as(server.port(), data.path(), "alice", None).await;
+    assert_eq!(ready["limits"]["callLimitMs"], 12_000, "{ready}");
 }
 
 /// A start whose data directory holds `ferrobase.toml` with `text`: the settings of server code, or the error.
@@ -244,13 +338,80 @@ fn the_config_key_sets_the_wall_limit_for_hooks() {
     );
 }
 
+/// `--read-hold-max-ms` / `serverCode.readHoldMaxMs` (plan user-sql-read, design 2a): the longest hold of a read as a
+/// user, 600,000 ms by default. It reaches the limits of the writer (`HookLimits::read_hold_max`), beside the default
+/// work budget of a statement (30 s). The flag and the key set it; 0 is refused with the name of the flag.
+#[test]
+fn read_hold_max_defaults_to_600000() {
+    let default = settings_of(&[]);
+    assert_eq!(default.read_hold_max, ms(600_000));
+    assert_eq!((default.hooks().read_hold_max, default.hooks().read_statement), (ms(600_000), ms(30_000)));
+    let flag = settings_of(&["--read-hold-max-ms", "1234"]);
+    assert_eq!((flag.read_hold_max, flag.hooks().read_hold_max), (ms(1234), ms(1234)));
+    let key = code_of_file("[serverCode]\nreadHoldMaxMs = 4321\n").unwrap();
+    assert_eq!(key.hooks().read_hold_max, ms(4321));
+    let error = parse(&["--read-hold-max-ms", "0"]).unwrap_err();
+    assert!(error.to_string().contains("--read-hold-max-ms"), "{error}");
+}
+
+/// `--call-memory-max-mb` / `serverCode.callMemoryMaxMb` (plan user-sql-read, ruling 16): the most memory that a package
+/// can give the call of one of its routes (`routeMemoryMb`), 256 MiB by default. It reaches the pool in bytes. A value
+/// below `--shared-call-memory-mb`, or above the call memory of the whole places of a thread
+/// (`floor(--shared-thread-memory-mb / (1.25 * --shared-call-memory-mb)) * --shared-call-memory-mb`), refuses the start
+/// with the names; the equal values pass.
+#[test]
+fn call_memory_max_defaults_to_256_and_is_checked() {
+    let default = settings_of(&[]);
+    assert_eq!(default.call_memory_max_mb, 256);
+    assert_eq!(default.pool().call_memory_max_bytes, 256 * MIB);
+    let flag = settings_of(&["--call-memory-max-mb", "64"]);
+    assert_eq!((flag.call_memory_max_mb, flag.pool().call_memory_max_bytes), (64, 64 * MIB));
+    let key = code_of_file("[serverCode]\ncallMemoryMaxMb = 48\n").unwrap();
+    assert_eq!(key.call_memory_max_mb, 48);
+    let below = parse(&["--call-memory-max-mb", "15"]).unwrap();
+    let error = format!("{:#}", below.settings().unwrap_err());
+    assert!(error.contains("--call-memory-max-mb (15)") && error.contains("--shared-call-memory-mb (16)"), "{error}");
+    let above = parse(&["--shared-thread-memory-mb", "128", "--call-memory-max-mb", "129"]).unwrap();
+    let error = format!("{:#}", above.settings().unwrap_err());
+    assert!(error.contains("--call-memory-max-mb (129)") && error.contains("--shared-thread-memory-mb (128)"), "{error}");
+    let from_file = format!("{:#}", code_of_file("[serverCode]\ncallMemoryMaxMb = 4096\n").unwrap_err());
+    assert!(from_file.contains("--call-memory-max-mb") && from_file.contains("ferrobase.toml"), "{from_file}");
+    let low_end = settings_of(&["--call-memory-max-mb", "16"]);
+    assert_eq!(low_end.call_memory_max_mb, 16);
+    // 6 places of 20 MiB.
+    let high_end = settings_of(&["--shared-thread-memory-mb", "128", "--call-memory-max-mb", "96"]);
+    assert_eq!(high_end.call_memory_max_mb, 96);
+    let error = parse(&["--call-memory-max-mb", "0"]).unwrap_err();
+    assert!(error.to_string().contains("--call-memory-max-mb"), "{error}");
+    // The default follows the sizes that are given: it stays between the memory of a call and of the whole places of a
+    // thread.
+    assert_eq!(settings_of(&["--shared-thread-memory-mb", "128"]).call_memory_max_mb, 96);
+    assert_eq!(settings_of(&["--shared-call-memory-mb", "512"]).call_memory_max_mb, 512);
+}
+
+/// A thread memory that is not a whole number of places: the most memory of a call is the call memory of the whole
+/// places of a thread. A thread of 100 MiB has 5 places of 20 MiB, so calls of 16 MiB have 80 MiB at most.
+#[test]
+fn call_memory_max_is_a_whole_number_of_places() {
+    let sizes = ["--shared-thread-memory-mb", "100", "--shared-call-memory-mb", "16"];
+    assert_eq!(settings_of(&sizes).call_memory_max_mb, 80, "the default is clamped to the whole places of a thread");
+    let whole = settings_of(&[&sizes[..], &["--call-memory-max-mb", "80"]].concat());
+    assert_eq!(whole.call_memory_max_mb, 80);
+    let above = parse(&[&sizes[..], &["--call-memory-max-mb", "100"]].concat()).unwrap();
+    let error = format!("{:#}", above.settings().unwrap_err());
+    assert!(
+        error.contains("--call-memory-max-mb (100)") && error.contains("--shared-thread-memory-mb (100)") && error.contains("80"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_thread_total_below_the_memory_of_a_call_is_refused() {
     let flags = parse(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "8"]).unwrap();
     let error = format!("{:#}", flags.settings().unwrap_err());
     assert!(error.contains("--shared-thread-memory-mb") && error.contains("--shared-call-memory-mb"), "{error}");
     let one_place = settings_of(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "16"]);
-    assert_eq!(one_place.pool_of(&[]).places_of_a_thread(), 1);
+    assert_eq!(one_place.pool().places_of_a_thread(), 1);
 }
 
 /// The ruling after review 5 of 3a: a first retry delay above the largest is refused at start, with a message that
@@ -307,13 +468,15 @@ fn a_count_above_its_largest_value_is_refused_with_its_name() {
 }
 
 /// Review 7 of 3a, item 5: a derived default above its largest value is clamped to it, not refused (only a value that
-/// is given is refused): 256 threads of 1,048,576 places give a default of 134,217,728 `after` runs at one time, and
+/// is given is refused): 256 threads of 1,048,576 places give a default of 134,217,728 route calls at one time, and
 /// 256 threads a job concurrency of 1,024. Red before the fix: the derived default was refused. Mutation: the clamp of
 /// a derived default is removed → refused again.
 #[test]
 fn a_derived_default_above_its_largest_value_is_clamped() {
     let derived = settings_of(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]);
-    assert_eq!(derived.after_hook_concurrency, ferrobase::MAX_AFTER_HOOK_CONCURRENCY);
+    assert_eq!(derived.route_calls, ferrobase::MAX_ROUTE_CALLS);
+    // Two `after` runs for each thread (g105): the default stays far below its largest value.
+    assert_eq!(derived.after_hook_concurrency, 256 * 2);
     assert_eq!(derived.job_concurrency, 1024);
     // The twin: the same value given is refused with the name of its flag.
     let given = (ferrobase::MAX_AFTER_HOOK_CONCURRENCY + 1).to_string();
@@ -387,14 +550,19 @@ fn jobs_with_no_server_session_refuse_the_start() {
 
 #[test]
 fn each_flag_sets_its_field() {
+    // The default of the route calls follows the cores and the places, so a fixed number can be it.
+    let route_calls = ServerCodeSettings::default().route_calls + 1;
+    let route_calls_value = route_calls.to_string();
     let values = [
         "47",
         "5",
         "7",
         "9",
         "99",
+        "67",
         "11",
-        "2",
+        // Not the default (2), so that the given value is seen.
+        "3",
         "13",
         "15",
         "17",
@@ -404,8 +572,11 @@ fn each_flag_sets_its_field() {
         "6001",
         "25",
         "27",
+        "30001",
         "29",
+        "6003",
         "61",
+        "65",
         "4",
         "31",
         "33",
@@ -415,7 +586,7 @@ fn each_flag_sets_its_field() {
         "41",
         "43",
         "45",
-        "51",
+        &route_calls_value,
         "53",
         "3",
         "55",
@@ -423,6 +594,7 @@ fn each_flag_sets_its_field() {
         "10.0.0.0/8",
         "59",
         "63",
+        "2097153",
     ];
     let args: Vec<&str> = FLAGS.iter().zip(values).flat_map(|(flag, value)| [*flag, value]).collect();
     let settings = settings_of(&args);
@@ -433,9 +605,11 @@ fn each_flag_sets_its_field() {
         runtime_memory_mb: 7,
         shared_call_memory_mb: 9,
         shared_thread_memory_mb: 99,
+        call_memory_max_mb: 67,
         shared_turn_limit: ms(11),
-        shared_idle_runtimes: 2,
-        shared_idle_runtimes_given: true,
+        shared_idle_runtimes: 3,
+        // No key and no flag of `serve` sets it.
+        always_reuse_runtimes: false,
         server_sessions: 13,
         after_hook_concurrency: 15,
         runtime_load_limit: ms(17),
@@ -445,8 +619,11 @@ fn each_flag_sets_its_field() {
         hook_wall_limit: ms(6001),
         guard_limit: ms(25),
         call_limit: ms(27),
+        call_wall_limit: ms(30_001),
         transaction_limit: ms(29),
+        transaction_wall_limit: ms(6003),
         migration_step_limit: ms(61),
+        read_hold_max: ms(65),
         hook_depth: 4,
         runtime_queue_limit: 31,
         runtime_queue_wait: ms(33),
@@ -456,7 +633,7 @@ fn each_flag_sets_its_field() {
         job_retry_base: ms(41),
         job_retry_max: ms(43),
         failed_job_retention: 45 * day,
-        route_calls: 51,
+        route_calls,
         route_wait: ms(53),
         route_body_limit_mb: 3,
         route_stream_limit_mb: 55,
@@ -466,6 +643,9 @@ fn each_flag_sets_its_field() {
         fetch_connections: 63,
         // The flags of server code do not set the limits of the listeners (`ListenerSettings::resolve` reads them).
         listeners: ferrobase::listener_settings::ListenerSettings::default(),
+        public_url: None,
+        development: false,
+        max_change_bytes: 2_097_153,
     };
     assert_eq!(settings, expected);
     // Each value differs from its default.
@@ -494,6 +674,7 @@ fn each_flag_sets_its_field() {
         "--before-commit",
         "--transaction",
         "--migration-step",
+        "--read-hold",
         "--guard",
         "--call",
         "--after-hook",
@@ -501,6 +682,7 @@ fn each_flag_sets_its_field() {
         "--failed-job",
         "--route",
         "--fetch",
+        "--writes",
     ];
     let printed: Vec<&str> = text
         .lines()
@@ -515,7 +697,7 @@ fn zero_is_refused_for_a_limit() {
     for flag in FLAGS {
         let parsed = parse(&[flag, "0"]);
         if flag == "--shared-idle-runtimes" {
-            // Spec 13: its default is 0.
+            // Not a limit: a given 0 keeps no idle runtime (the default is 2).
             assert_eq!(parsed.unwrap().settings().unwrap().shared_idle_runtimes, 0);
             continue;
         }
@@ -532,8 +714,10 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         runtime_memory_mb: 5,
         shared_call_memory_mb: 9,
         shared_thread_memory_mb: 63,
+        call_memory_max_mb: 45,
         shared_turn_limit: ms(11),
         shared_idle_runtimes: 4,
+        always_reuse_runtimes: true,
         server_sessions: 1,
         after_hook_concurrency: 6,
         runtime_load_limit: ms(13),
@@ -543,6 +727,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         hook_wall_limit: ms(26),
         guard_limit: ms(21),
         call_limit: ms(23),
+        call_wall_limit: ms(67),
         transaction_limit: ms(25),
         hook_depth: 3,
         runtime_queue_limit: 27,
@@ -552,19 +737,24 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         fetch_allow_cidr: vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()],
         fetch_calls: 3,
         fetch_connections: 77,
+        public_url: Some("https://app.example/".parse().unwrap()),
+        development: true,
         ..ServerCodeSettings::default()
     };
-    let pool = settings.pool_of(&[]);
-    assert_eq!(pool.places_of_a_thread(), 7);
+    let pool = settings.pool();
+    assert_eq!(pool.places_of_a_thread(), 5);
     let PoolSettings {
         write_runtimes,
         shared_threads,
         runtime,
         shared_call_memory_bytes,
         shared_thread_memory_bytes,
+        call_memory_max_bytes,
         turn_limit,
         idle_runtimes,
+        always_reuse_runtimes,
         call_limit,
+        call_wall_limit,
         queue_limit,
         queue_wait,
         server_sessions,
@@ -584,7 +774,11 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         seed_turn_limit,
         seed_timers,
         counts,
+        public_url,
+        development,
     } = pool;
+    assert_eq!(public_url.as_ref().map(url::Url::as_str), Some("https://app.example/"));
+    assert!(development);
     // `App::pool_settings` gives the counts of the start; the settings alone give a new value.
     assert_eq!((counts.abandoned(), counts.kept()), (0, 0));
     assert!(seed.is_none());
@@ -595,20 +789,23 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert!(!settings.jobs().wait_for_after);
     assert!(registries.decls().is_empty());
     assert_eq!(*package_config, ferrobase_js::PackageConfig::default());
-    // A quarter of 2 threads of 7 places.
-    assert_eq!(registry_calls, 3);
+    // A quarter of 2 threads of 5 places.
+    assert_eq!(registry_calls, 2);
     assert_eq!(registry_wait, Duration::from_secs(5));
     // A quarter of the places too (plan 3c-2, ruling 11).
-    assert_eq!(listener_calls, 3);
+    assert_eq!(listener_calls, 2);
     assert_eq!(listener_wait, Duration::from_secs(5));
     assert_eq!(write_runtimes, 3);
     assert_eq!(shared_threads, 2);
     assert_eq!(runtime, RuntimeSettings { memory_bytes: 5 * MIB, load_limit: ms(13) });
     assert_eq!(shared_call_memory_bytes, 9 * MIB);
     assert_eq!(shared_thread_memory_bytes, 63 * MIB);
+    assert_eq!(call_memory_max_bytes, 45 * MIB);
     assert_eq!(turn_limit, ms(11));
     assert_eq!(idle_runtimes, 4);
+    assert!(always_reuse_runtimes);
     assert_eq!(call_limit, ms(23));
+    assert_eq!(call_wall_limit, Some(ms(67)));
     assert_eq!(queue_limit, 27);
     assert_eq!(queue_wait, ms(29));
     assert_eq!(server_sessions, 1);
@@ -636,11 +833,11 @@ fn the_pool_settings_come_from_the_server_code_settings() {
 #[test]
 fn the_default_route_calls_follow_the_places() {
     let two = settings_of(&["--shared-threads", "2", "--shared-call-memory-mb", "9", "--shared-thread-memory-mb", "63"]);
-    // 2 shared threads of 7 places: half of 14.
-    assert_eq!((two.route_calls, two.pool_of(&[]).route_calls), (7, 7));
+    // 2 shared threads of 5 places: half of 10.
+    assert_eq!((two.route_calls, two.pool().route_calls), (5, 5));
     let derived = settings_of(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]);
     assert_eq!(derived.route_calls, ferrobase::MAX_ROUTE_CALLS);
-    assert_eq!(settings_of(&["--route-calls", "5"]).pool_of(&[]).route_calls, 5);
+    assert_eq!(settings_of(&["--route-calls", "5"]).pool().route_calls, 5);
 }
 
 /// The route flags are the limits of the HTTP side of routes (`ServerCodeSettings::routes`).
@@ -660,10 +857,13 @@ fn the_route_flags_are_the_limits_of_the_http_side() {
         "9",
         "--call-limit-ms",
         "11",
+        "--call-wall-limit-ms",
+        "13",
     ])
     .routes();
     assert_eq!((routes.body_limit, routes.stream_limit), (3 * MIB as u64, 5 * MIB as u64));
     assert_eq!((routes.limits.wait, routes.limits.stream_call, routes.limits.call), (ms(7), ms(9), ms(11)));
+    assert_eq!(routes.limits.call_wall, ms(13));
 }
 
 /// `--fetch-allow-cidr` is repeatable, takes IPv4 and IPv6 ranges, and reaches the limits of `fetch` and the pool.
@@ -684,7 +884,7 @@ fn the_fetch_flags_are_the_limits_of_fetch() {
     let want: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()];
     let egress = settings.egress();
     assert_eq!((egress.allow.clone(), egress.per_call, egress.connections), (want.clone(), 3, 77));
-    let pool = settings.pool_of(&[]).egress;
+    let pool = settings.pool().egress;
     assert_eq!((pool.allow, pool.per_call, pool.connections), (want, 3, 77));
 }
 

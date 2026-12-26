@@ -76,6 +76,17 @@ pub enum PatchError {
         /// Why.
         reason: String,
     },
+    /// The app's patch file cannot be split into file sections (`diff --git a/<path> b/<path>` to the next one), so
+    /// `ota patch` cannot know which hunks are the app's own.
+    #[error(
+        "{path} cannot be split into the file sections of a patch: {reason}. Correct the file or remove it, then run the command again"
+    )]
+    Unreadable {
+        /// The patch file.
+        path: PathBuf,
+        /// Why.
+        reason: String,
+    },
     /// The `patches` directory of the app is a link to a directory out of the app.
     #[error("{path} is a link to {target}, which is out of the app: the patch is not written there")]
     OutsideApp {
@@ -107,6 +118,7 @@ impl PatchError {
             PatchError::Package(error) => error.code(),
             PatchError::Conflict { .. } => "patch_conflict",
             PatchError::Workspace { .. } => "workspace_invalid",
+            PatchError::Unreadable { .. } => "patch_unreadable",
             PatchError::OutsideApp { .. } => "patch_outside_app",
             PatchError::Io { .. } => "io_error",
         }
@@ -119,6 +131,118 @@ fn lock_entries() -> impl Iterator<Item = (&'static str, &'static str, &'static 
         let mut fields = line.split('\t');
         Some((fields.next()?, fields.next()?, fields.next()?))
     })
+}
+
+/// The largest patch file of an app that `ota patch` reads.
+const MAX_PATCH_FILE: u64 = 64 * 1024 * 1024;
+
+/// A file section of a patch: the line `diff --git a/<path> b/<path>` and the lines up to the next such line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Section<'a> {
+    /// The path in One's package.
+    path: &'a str,
+    /// The text of the section, from its `diff --git` line.
+    text: &'a str,
+}
+
+/// The path of a line `diff --git a/<path> b/<path>` (with no line end) whose two paths are the same.
+fn section_path(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("diff --git a/")?;
+    let half = rest.len().checked_sub(3)? / 2;
+    let path = rest.get(..half)?;
+    (!path.is_empty() && rest.get(half..)? == format!(" b/{path}")).then_some(path)
+}
+
+/// Whether a line before the first section is a header that pnpm and git write: a blank line, or a line of the mail
+/// header and the diffstat of `git format-patch` (`From `, `From:`, `Date:`, `Subject:`, `---`, or a line that
+/// starts with a space or a tab).
+fn is_header_line(line: &str) -> bool {
+    line.trim().is_empty() || ["From ", "From:", "Date:", "Subject:", "---", " ", "\t"].iter().any(|start| line.starts_with(start))
+}
+
+/// The file sections of a patch. Text before the first section must be header lines ([`is_header_line`]); each
+/// `diff --git` line must name the same path two times.
+fn sections(text: &str) -> Result<Vec<Section<'_>>, String> {
+    let mut found: Vec<Section<'_>> = Vec::new();
+    let mut start = None;
+    let mut at = 0;
+    for (number, line) in text.split_inclusive('\n').enumerate() {
+        let bare = line.strip_suffix('\n').unwrap_or(line);
+        if bare.starts_with("diff --git ") {
+            if bare.ends_with('\r') {
+                return Err(format!("line {}: the file has CRLF line ends", number + 1));
+            }
+            let path = section_path(bare)
+                .ok_or_else(|| format!("line {} does not name one path as `diff --git a/<path> b/<path>`", number + 1))?;
+            if let Some((from, before)) = start.replace((at, path)) {
+                found.push(Section { path: before, text: &text[from..at] });
+            }
+        } else if start.is_none() && !is_header_line(bare) {
+            return Err(format!("line {} is before the first `diff --git` line and is not a header", number + 1));
+        }
+        at += line.len();
+    }
+    if let Some((from, path)) = start {
+        found.push(Section { path, text: &text[from..] });
+    }
+    Ok(found)
+}
+
+/// The sections of the embedded patch.
+fn embedded_sections() -> Result<Vec<Section<'static>>, PatchError> {
+    sections(PATCH).map_err(|reason| PatchError::Unreadable { path: PathBuf::from("the embedded patch of this ferrobase"), reason })
+}
+
+/// The new text of the app's patch file from its old bytes: the embedded patch, then each section of the old file
+/// whose path is not a file of the embedded patch (byte for byte, in path order). Also gives the kept paths, and the
+/// owned paths whose old section is not the embedded text (each one time, in path order).
+fn merged(file: &Path, old: &[u8]) -> Result<(String, Vec<String>, Vec<String>), PatchError> {
+    let unreadable = |reason: String| PatchError::Unreadable { path: file.to_path_buf(), reason };
+    let old = std::str::from_utf8(old).map_err(|error| unreadable(format!("it is not UTF-8 ({error})")))?;
+    let old = sections(old).map_err(unreadable)?;
+    let embedded = embedded_sections()?;
+    let owned = |path: &str| embedded.iter().find(|section| section.path == path);
+    let mut kept: Vec<Section<'_>> = old.iter().copied().filter(|section| owned(section.path).is_none()).collect();
+    kept.sort_by_key(|section| section.path);
+    let mut replaced: Vec<String> = old
+        .iter()
+        .filter(|section| owned(section.path).is_some_and(|ours| ours.text != section.text))
+        .map(|section| section.path.to_string())
+        .collect();
+    replaced.sort_unstable();
+    replaced.dedup();
+    // Each section ends with a line end, so the file stays a patch that pnpm applies: only the last section of the old
+    // file can be without one.
+    let mut text = PATCH.to_string();
+    for section in &kept {
+        text.push_str(section.text);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    let mut paths: Vec<String> = kept.iter().map(|section| section.path.to_string()).collect();
+    paths.dedup();
+    Ok((text, paths, replaced))
+}
+
+/// The bytes of the app's patch file, or `None` when it does not exist.
+fn read_patch_file(file: &Path) -> Result<Option<Vec<u8>>, PatchError> {
+    use std::io::Read;
+    let opened = match std::fs::File::open(file) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(PatchError::Io { action: "read", path: file.to_path_buf(), source }),
+    };
+    let mut bytes = Vec::new();
+    opened.take(MAX_PATCH_FILE + 1).read_to_end(&mut bytes).map_err(|source| PatchError::Io {
+        action: "read",
+        path: file.to_path_buf(),
+        source,
+    })?;
+    if bytes.len() as u64 > MAX_PATCH_FILE {
+        return Err(PatchError::Unreadable { path: file.to_path_buf(), reason: format!("it is larger than {MAX_PATCH_FILE} bytes") });
+    }
+    Ok(Some(bytes))
 }
 
 /// The One that the app finds.
@@ -134,6 +258,12 @@ pub struct Written {
     /// The path of the patch file relative to the workspace root (the directory of `pnpm-workspace.yaml`, else the
     /// app), with `/`: the value of `patchedDependencies` in `pnpm-workspace.yaml`.
     pub entry: String,
+    /// The paths of the app's own sections that the file keeps (files that the embedded patch does not change), in
+    /// path order.
+    pub kept: Vec<String>,
+    /// The files of the embedded patch whose old section had other text, which the embedded text replaced, in path
+    /// order.
+    pub replaced: Vec<String>,
 }
 
 /// The nearest directory from `app` up that has a `pnpm-workspace.yaml` (pnpm's workspace root), else `app`.
@@ -143,7 +273,7 @@ fn workspace_root(app: &Path) -> PathBuf {
 
 /// The entries of `pnpm.patchedDependencies` of a `package.json`. No such key: no entries.
 fn package_patched_dependencies(text: &str) -> Result<Vec<(String, String)>, String> {
-    let package: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("it is not JSON: {error}"))?;
+    let package: serde_json::Value = ferrobase_json::from_str(text).map_err(|error| format!("it is not JSON: {error}"))?;
     let Some(map) = package.get("pnpm").and_then(|pnpm| pnpm.get("patchedDependencies")) else { return Ok(vec![]) };
     let wrong = || "pnpm.patchedDependencies must map package names to patch files".to_string();
     map.as_object().ok_or_else(wrong)?.iter().map(|(key, value)| Ok((key.clone(), value.as_str().ok_or_else(wrong)?.to_string()))).collect()
@@ -216,9 +346,14 @@ fn check_no_other_patch(root: &Path, entry: &str, ours: &Path) -> Result<(), Pat
 /// app has no One; [`PatchError::Package`] when One's `package.json` cannot be read; [`PatchError::Conflict`] when the
 /// workspace's `patchedDependencies` names another patch of this One; [`PatchError::Workspace`] when the workspace's
 /// `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it; [`PatchError::OutsideApp`] when `patches` is a
-/// link out of the app; [`PatchError::Io`] (also for a read-only patch file of other bytes). Nothing is written on an
-/// error.
-pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
+/// link out of the app; [`PatchError::Unreadable`] when the old patch file cannot be split into file sections;
+/// [`PatchError::Io`] (also for a read-only patch file of other bytes). Nothing is written on an error.
+///
+/// The app's own sections of an old patch file (of files that the embedded patch does not change) are kept, after the
+/// embedded patch. A section of a file of the embedded patch is replaced: an older ferrobase wrote it. `before_write`
+/// gets the paths of the replaced sections (in path order) before the file is written, so that a write that fails or
+/// stops does not lose the warning; it is not called when nothing is replaced.
+pub fn write_patch(app: &Path, before_write: &mut dyn FnMut(&[String])) -> Result<Written, PatchError> {
     let one = installed_one(app)?.ok_or_else(|| PatchError::NotInstalled { app: app.to_path_buf() })?;
     if one.version != ONE_VERSION {
         return Err(PatchError::UnsupportedVersion { found: one.version });
@@ -246,22 +381,28 @@ pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
         Err(source) => return Err(PatchError::Io { action: "read", path: dir, source }),
     }
     let file = app.join(PATCH_FILE);
-    match std::fs::read(&file) {
-        Ok(bytes) if bytes == PATCH.as_bytes() => return Ok(Written { file, entry }),
-        Ok(_) => {
+    let (text, kept, replaced) = match read_patch_file(&file)? {
+        None => (PATCH.to_string(), vec![], vec![]),
+        Some(old) => {
+            let (text, kept, replaced) = merged(&file, &old)?;
+            if text.as_bytes() == old.as_slice() {
+                return Ok(Written { file, entry, kept, replaced: vec![] });
+            }
             // A rename would replace a read-only file: the owner of the file made it so, and it is not ours to replace.
             let read_only = std::fs::metadata(&file).map_err(io("read", &file))?.permissions().readonly();
             if read_only {
                 let source = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the file is read-only and has other bytes");
                 return Err(PatchError::Io { action: "replace", path: file, source });
             }
+            (text, kept, replaced)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => return Err(PatchError::Io { action: "read", path: file, source }),
+    };
+    if !replaced.is_empty() {
+        before_write(&replaced);
     }
     // A temporary file and a rename: a stopped write leaves the old file or the new one, never a part.
     let tmp = dir.join(format!(".one@{ONE_VERSION}.patch.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, PATCH).map_err(|source| {
+    std::fs::write(&tmp, &text).map_err(|source| {
         let _ = std::fs::remove_file(&tmp);
         PatchError::Io { action: "write", path: tmp.clone(), source }
     })?;
@@ -269,11 +410,12 @@ pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
         let _ = std::fs::remove_file(&tmp);
         PatchError::Io { action: "rename", path: file.clone(), source }
     })?;
-    Ok(Written { file, entry })
+    Ok(Written { file, entry, kept, replaced })
 }
 
-/// Ok when One is not installed in the app (an app with no One has no launcher), or when each file of the lock has
-/// the patched SHA-256 of the lock and each launcher file has the marker line.
+/// Ok when One is not installed in the app (an app with no One has no launcher), or when each file of the embedded
+/// patch has a line in the lock, each file of the lock has its patched SHA-256 and each launcher file has the marker
+/// line.
 ///
 /// # Errors
 ///
@@ -291,6 +433,17 @@ pub fn check_installed(app: &Path) -> Result<(), PatchError> {
             reason: format!(
                 "the installed one is {}; this ferrobase has the patch of one {ONE_VERSION} only, so the app's launcher has no patch: install one {ONE_VERSION}, then {fix}",
                 one.version
+            ),
+        });
+    }
+    // Each file of the embedded patch must have a line of the lock: a file that the patch changes and the lock does not
+    // name is refused, never passed. Then each line of the lock is checked, in its order (the launchers first).
+    let embedded = embedded_sections()?;
+    if let Some(section) = embedded.iter().find(|section| !lock_entries().any(|(locked, _, _)| locked == section.path)) {
+        return Err(PatchError::Missing {
+            reason: format!(
+                "the lock of this ferrobase has no SHA-256 for {}, a file of its patch: this ferrobase build is faulty",
+                section.path
             ),
         });
     }
@@ -363,6 +516,37 @@ mod tests {
             assert!(lock_entries().any(|(path, _, _)| path == launcher), "{launcher}");
         }
         assert_eq!(PATCH_FILE, format!("patches/one@{ONE_VERSION}.patch"));
+    }
+
+    /// Task 26: the files that `--check` checks (the files of the embedded patch) are the files of the lock.
+    #[test]
+    fn the_lock_lists_every_file_of_the_patch() {
+        use std::collections::BTreeSet;
+        let patched: BTreeSet<&str> = embedded_sections().unwrap().iter().map(|section| section.path).collect();
+        let locked: BTreeSet<&str> = lock_entries().map(|(path, _, _)| path).collect();
+        assert_eq!(patched, locked);
+        let texts: String = embedded_sections().unwrap().iter().map(|section| section.text).collect();
+        assert_eq!(texts, PATCH, "the sections are the whole patch");
+    }
+
+    #[test]
+    fn a_diff_line_names_one_path() {
+        assert_eq!(section_path("diff --git a/x/y.ts b/x/y.ts"), Some("x/y.ts"));
+        assert_eq!(section_path("diff --git a/a b c b/a b c"), Some("a b c"));
+        for line in ["diff --git a/x b/y", "diff --git a/ b/", "diff --git \"a/x\" \"b/x\"", "diff --git a/xx b/x", "diff --git a/x b/x "] {
+            assert_eq!(section_path(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_sections_of_a_patch() {
+        let one = "diff --git a/p b/p\n+x\n";
+        let two = "diff --git a/q b/q\n+y";
+        let text = format!("\n{one}{two}");
+        let found = sections(&text).unwrap();
+        assert_eq!(found, [Section { path: "p", text: one }, Section { path: "q", text: two }]);
+        assert_eq!(sections("").unwrap(), []);
+        assert!(sections("x\ndiff --git a/p b/p\n").unwrap_err().contains("line 1"));
     }
 
     #[test]

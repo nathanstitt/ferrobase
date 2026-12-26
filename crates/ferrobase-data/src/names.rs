@@ -153,6 +153,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "migrations",
     "new",
     "oauth",
+    "operator",
     "ota",
     "otp",
     "package",
@@ -465,6 +466,22 @@ pub fn job_ulid(job: &str, label: &str) -> Option<String> {
     Some(new_ulid(time, random))
 }
 
+/// The ULID that stands for the `after` row `id` in [`job_ulid`] (plan g88, ruling 7): an `after` id is no ULID, so a run
+/// of it makes its ids from this ULID. Its time part is `created_at_ms` (the time of the commit of the row, or 0 for a
+/// time before the epoch), and its 80 random bits are the first 80 bits of the SHA-256 of `id`. Each attempt of the row
+/// gives the same ULID, so each attempt makes the same ids at the same places; two rows give other ULIDs.
+#[must_use]
+pub fn after_run_ulid(id: &str, created_at_ms: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferrobase after ids\0");
+    hasher.update(id.as_bytes());
+    let hash = hasher.finalize();
+    let mut random = [0_u8; 10];
+    random.copy_from_slice(&hash[..10]);
+    new_ulid(u64::try_from(created_at_ms).unwrap_or(0), random)
+}
+
 /// A maker of ULIDs that go up, as `newId` of the client makes them: a new millisecond draws new random bytes; the
 /// same millisecond, or a clock that went back, adds one to the random part of the last id.
 #[derive(Debug, Default)]
@@ -522,7 +539,8 @@ pub fn test_id(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CollectionName, NameError, PackageName, RESERVED_PACKAGE_NAMES, UlidMaker, first_table_word, is_ulid, job_ulid, new_ulid, test_id,
+        CollectionName, NameError, PackageName, RESERVED_PACKAGE_NAMES, UlidMaker, after_run_ulid, first_table_word, is_ulid, job_ulid,
+        new_ulid, test_id,
     };
 
     /// The app project owns the app's migrations: it is reserved, so no package parses to it, and it is not the built-in
@@ -619,6 +637,19 @@ mod tests {
         assert_eq!(job_ulid(&job, "w:0:0"), Some(first.clone()));
         assert_ne!(job_ulid(&other, "w:0:0"), Some(first));
         assert_eq!(job_ulid("not a ulid", "w:0:0"), None);
+    }
+
+    /// The ULID of an `after` row has the time of its commit, is the same for the same row, and differs for another row.
+    /// Mutation: the time part is not `created_at_ms` → its time part is not that of `new_ulid` at the same time.
+    #[test]
+    fn the_ulid_of_an_after_row_comes_from_its_id_and_its_time() {
+        let (one, two) = ("0000000000000001-00000000-1d56dddb", "0000000000000001-00000001-1d56dddb");
+        let ulid = after_run_ulid(one, 1_700_000_000_000);
+        assert!(is_ulid(&ulid), "{ulid}");
+        assert_eq!(ulid[..10], new_ulid(1_700_000_000_000, [0; 10])[..10]);
+        assert_eq!(after_run_ulid(one, 1_700_000_000_000), ulid);
+        assert_ne!(after_run_ulid(two, 1_700_000_000_000), ulid);
+        assert!(job_ulid(&ulid, "w:0:0").is_some(), "a run makes its ids from it");
     }
 
     #[test]

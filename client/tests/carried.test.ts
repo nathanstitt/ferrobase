@@ -119,6 +119,9 @@ function recordingConnection() {
         channel: () => {
             throw new Error('this connection takes no channel')
         },
+        watch: () => {
+            throw new Error('this connection takes no watch')
+        },
         subscribe: (_collection, _query, subscription) => {
             handlers.push(subscription)
             return () => {}

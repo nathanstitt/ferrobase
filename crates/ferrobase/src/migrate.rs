@@ -11,7 +11,7 @@
 //! `generate` and `check` touch no data directory. The current shape of a package comes from its
 //! migration files: core's embedded migrations, the files of each required peer of the package (the closure, in the
 //! dependency order of the app) and the package's files run through the real runner
-//! ([`up`]) into a new in-memory database. The package's part of that shape is what its own
+//! (`up`) into a new in-memory database. The package's part of that shape is what its own
 //! migrations made (the tables that are new after its files, never a core table or a table of a peer: the runner
 //! refuses a package file that changes one), and the tables of its collections. So a package whose `schema.ts` declares
 //! no collection still owns the tables that its migrations made, and its last collection can be dropped.
@@ -296,7 +296,7 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
         let package = find_package(&packages, &args.app, &args.package)?;
         (package.name.clone(), migrations_of(package)?, package.local_dir(), format!("packages/{}/migrations", package.name))
     };
-    let schema = crate::schema::compiled_schemas(&args.app, &packages, &[]).await?.0;
+    let schema = crate::schema::compiled_schemas(&args.app, &packages, &crate::core_package::ManagerRoles::NONE).await?.0;
     let all = all_migrations(&args.app, &packages)?;
     let mut current = Current::build(owners(&packages), &all)?;
     let generated = if app_owned {
@@ -351,6 +351,12 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     Ok(Outcome { code: 0, stdout, stderr })
 }
 
+/// The name of the temporary file of [`write_new`] for `file_name`. The dev watcher gives a name that starts with
+/// `.~` no class. A batch for this file before the link exists would run the backend procedure with the old migrations.
+pub(crate) fn temporary_name(file_name: &str) -> String {
+    format!(".~{file_name}.{}.tmp", std::process::id())
+}
+
 /// Writes a new file in `dir`; an existing file is never overwritten. The text goes to a temporary
 /// file first (its name does not end in `.sql`, so the runner ignores it), is synced, and is then
 /// linked to its name, which fails when the name exists. So a crash or a full disk never leaves a
@@ -358,7 +364,7 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
 fn write_new(dir: &Path, file_name: &str, text: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let target = dir.join(file_name);
-    let temporary = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    let temporary = dir.join(temporary_name(file_name));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -487,7 +493,7 @@ pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Res
         Some(name) => vec![find_package(&packages, app, name)?],
         None => packages.iter().collect(),
     };
-    let schema = crate::schema::compiled_schemas(app, &packages, &[]).await?.0;
+    let schema = crate::schema::compiled_schemas(app, &packages, &crate::core_package::ManagerRoles::NONE).await?.0;
     let all = all_migrations(app, &packages)?;
     let app_has_files = all.iter().any(|migrations| migrations.package.is_app() && !migrations.files.is_empty());
     let current = Current::build(owners(&packages), &all)?;
@@ -661,17 +667,21 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
 /// The pool of the data steps of `migrate down`: the server code of the app, built and loaded as `serve` loads it, with
 /// no database. It has two write runtimes and a server session, because the pool refuses a bundle with jobs or `after`
 /// hooks when it has none (as `backend::check_load`).
-async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
+pub(crate) async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
     // The operator packages of the data directory are in the set, as `serve` loads it (ruling 36 of plan 4c); the npm ones
     // load from the tree of the lock, which `down` made before it opened the database.
     let operator = crate::operation::record::operator_rows(data)?;
-    let app = crate::app::App::load_in(app, data, &[], crate::rust_packages::compiled_in()?, &operator).await?;
+    let app =
+        crate::app::App::load_in(app, data, &crate::core_package::ManagerRoles::NONE, crate::rust_packages::compiled_in()?, &operator)
+            .await?;
     let mut read = BTreeSet::new();
     let bundle = crate::backend::build_server(&app, &mut read).await?;
     let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
     // The catalogue only: a data step loads against it; the settings of the packages are not needed. `migrate down` runs
     // with no server, so its pool has counts of its own.
     let settings = app.pool_settings(settings, Default::default(), &ferrobase_js::EngineCounts::new())?;
+    // The data steps run on the write runtimes, never as a route call: the pool has no route memory to cut.
+    let bundle = crate::backend::without_route_memory(bundle);
     crate::backend::start_pool(bundle, app.schema.clone(), settings, std::sync::Arc::new(ferrobase_data::SystemTimer)).await
 }
 
@@ -777,8 +787,10 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
 /// The connection of `down`. No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure,
 /// which turns recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
 fn open_for_down(file: &Path) -> anyhow::Result<Connection> {
-    connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .with_context(|| format!("cannot open {}", file.display()))
+    let conn = connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("cannot open {}", file.display()))?;
+    connection::limit_stored_values(&conn).with_context(|| format!("cannot set the limits of {}", file.display()))?;
+    Ok(conn)
 }
 
 /// `migrate down --package app`: reverses the app's files (`<app>/migrations`). An app file has no data step (the runner
@@ -824,12 +836,12 @@ pub async fn print_schema(app: &Path, package: &str, pretty: bool) -> anyhow::Re
     refuse_core(package)?;
     let package = packages.iter().find(|candidate| candidate.name.as_str() == package).ok_or_else(|| no_such_package(app, package))?;
     // The text of a Rust package can hold the manager marker: with no roles given, the print fills it with an empty list.
-    let (_, texts) = crate::schema::compiled_schemas(app, &packages, &[]).await?;
+    let (_, texts) = crate::schema::compiled_schemas(app, &packages, &crate::core_package::ManagerRoles::NONE).await?;
     let Some((_, text)) = texts.into_iter().find(|(name, _)| *name == package.name) else {
         bail!("the package {} has no packages/{}/schema.ts", package.name, package.name);
     };
     let stdout = if pretty {
-        let value: Value = serde_json::from_str(&text).context("the compiled schema is not JSON")?;
+        let value: Value = ferrobase_json::from_str(&text).context("the compiled schema is not JSON")?;
         format!("{}\n", serde_json::to_string_pretty(&value)?)
     } else {
         format!("{}\n", text.trim_end())

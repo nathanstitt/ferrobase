@@ -68,6 +68,17 @@ impl Handshakes {
         &self.probes
     }
 
+    /// The handshake limit; `start_tls` also uses it as one deadline for its reply and its wait for a place.
+    pub(crate) fn limit(&self) -> Duration {
+        self.limit
+    }
+
+    /// A handshake place if one is free, with no wait (feature `test-support`): a test holds a place with no handshake.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn try_place(&self) -> Option<OwnedSemaphorePermit> {
+        self.places.clone().try_acquire_owned().ok()
+    }
+
     /// A handshake place; it waits while each place is taken. `None` only when the places are closed, which they never
     /// are.
     pub(crate) async fn place(&self) -> Option<OwnedSemaphorePermit> {

@@ -160,9 +160,41 @@
           "type": "bool",
           "required": true,
           "default": false
+        },
+        "demo_package": {
+          "type": "text",
+          "required": false,
+          "read": {
+            "_or": [
+              {
+                "id": {
+                  "_eq": {
+                    "_user": "id"
+                  }
+                }
+              },
+              {
+                "_user": {
+                  "role": {
+                    "_in": [
+                      "$managerRoles"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
         }
       },
-      "indexes": [],
+      "indexes": [
+        {
+          "fields": [
+            "role",
+            "id"
+          ],
+          "unique": false
+        }
+      ],
       "rules": {
         "read": {},
         "create": null,
@@ -356,17 +388,18 @@
           "values": [
             "create",
             "update",
-            "delete"
+            "delete",
+            "event"
           ],
           "required": true
         },
         "collection": {
           "type": "text",
-          "required": true
+          "required": false
         },
         "record": {
           "type": "text",
-          "required": true
+          "required": false
         },
         "parent": {
           "type": "text",
@@ -388,7 +421,19 @@
         },
         "changes": {
           "type": "json",
-          "required": true
+          "required": false
+        },
+        "kind": {
+          "type": "text",
+          "required": false
+        },
+        "detail": {
+          "type": "json",
+          "required": false
+        },
+        "package": {
+          "type": "text",
+          "required": false
         }
       },
       "indexes": [
@@ -410,7 +455,37 @@
         },
         {
           "fields": [
-            "at"
+            "at",
+            "_seq",
+            "collection",
+            "op"
+          ],
+          "unique": false
+        },
+        {
+          "fields": [
+            "collection",
+            "at",
+            "_seq",
+            "id",
+            "op"
+          ],
+          "unique": false
+        },
+        {
+          "fields": [
+            "actor",
+            "at",
+            "_seq",
+            "collection"
+          ],
+          "unique": false
+        },
+        {
+          "fields": [
+            "kind",
+            "at",
+            "_seq"
           ],
           "unique": false
         }

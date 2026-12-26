@@ -114,6 +114,11 @@ impl Seen {
 
 /// Opens the fixture in `dir` with the tables and the private objects, and with the guard on when `guard` is set.
 pub fn open(dir: &Path, guard: bool) -> (Database, Seen) {
+    open_with(dir, guard, schema())
+}
+
+/// [`open`] on `schema`: that of [`schema`] with more fields.
+pub fn open_with(dir: &Path, guard: bool, schema: Schema) -> (Database, Seen) {
     let seen = Seen::default();
     let (commits, changes) = (seen.commits.clone(), seen.user_changes.clone());
     let options = Options {
@@ -122,7 +127,6 @@ pub fn open(dir: &Path, guard: bool) -> (Database, Seen) {
         durability: ferrobase_data::Durability::Off,
         ..Options::default()
     };
-    let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).unwrap();
     let ddl = crate::support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(PRIVATE_DDL))).unwrap().unwrap();

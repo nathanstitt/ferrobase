@@ -206,6 +206,12 @@ impl Auth {
                         "UPDATE _api_tokens SET revoked_at = ?1 WHERE user = ?2 AND kind = 'personal' AND revoked_at = ?3",
                         params![now, user.as_str(), DISABLE_REVOKED],
                     )?;
+                    // A device that a revoked token registered ends with the token.
+                    tx.execute(
+                        "DELETE FROM _push_devices WHERE user = ?1 AND session IN \
+                         (SELECT id FROM _api_tokens WHERE user = ?1 AND revoked_at IS NOT NULL)",
+                        [user.as_str()],
+                    )?;
                     let enabled: Option<bool> = tx
                         .query_row("SELECT \"disabled\" = 0 FROM \"users\" WHERE \"id\" = ?1", [user.as_str()], |row| row.get(0))
                         .optional()?;

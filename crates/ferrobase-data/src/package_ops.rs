@@ -9,7 +9,7 @@ use crate::database::{Database, QueryError, WriteError, write_storage};
 
 /// The table of the operations. The generated column `active` is 1 for a `planned` and a `running` row and NULL for the
 /// others, and its unique index lets at most one row be active: one operation at a time is a fact of the database too
-/// (two processes, or a crash), not only of the one-run mutex. **[hard]**
+/// (two processes, or a crash), not only of the one-run mutex. **\[hard\]**
 pub const PACKAGE_OPS_DDL: &str = "CREATE TABLE IF NOT EXISTS _package_ops (id TEXT PRIMARY KEY NOT NULL, \
   kind TEXT NOT NULL CHECK (kind IN ('install','upgrade','downgrade','uninstall','base_set')), plan TEXT NOT NULL, \
   state TEXT NOT NULL CHECK (state IN ('planned','running','done','done_with_errors','failed','interrupted')), \
@@ -231,12 +231,39 @@ pub fn ops_on(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<OpRow>> {
     statement.query_map([limit], row_of)?.collect()
 }
 
+/// The largest page of operations.
+pub const OPS_PAGE_MAX: u32 = 100;
+
+/// A page of operations on a connection, newest start first, as [`ops_on`] gives them (ruling 19). `before` keeps only
+/// the operations that started before the operation with that id. The page has 1 to [`OPS_PAGE_MAX`] rows (`limit`).
+/// The second value is the `before` of the next page, or `None` on the last page. The order is the rowid: an id (a
+/// ULID) does not keep the order of the starts.
+///
+/// # Errors
+/// The error of SQLite.
+pub fn ops_page_on(conn: &Connection, before: Option<&str>, limit: u32) -> rusqlite::Result<(Vec<OpRow>, Option<String>)> {
+    let limit = limit.clamp(1, OPS_PAGE_MAX);
+    // One row more than the page tells if a next page exists.
+    let mut rows: Vec<OpRow> = conn
+        .prepare(
+            "SELECT id, kind, plan, state, error, backup, started_at, ended_at, actor, step FROM _package_ops \
+             WHERE (?1 IS NULL OR rowid < (SELECT rowid FROM _package_ops WHERE id = ?1)) ORDER BY rowid DESC LIMIT ?2",
+        )?
+        .query_map(params![before, limit + 1], row_of)?
+        .collect::<rusqlite::Result<_>>()?;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = if more { rows.last().map(|row| row.id.clone()) } else { None };
+    Ok((rows, next))
+}
+
 fn conversion(index: usize, cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, cause.into())
 }
 
 fn json_of(index: usize, text: &str) -> rusqlite::Result<serde_json::Value> {
-    serde_json::from_str(text).map_err(|error| conversion(index, error))
+    ferrobase_json::from_str(text).map_err(|error| conversion(index, error))
 }
 
 fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<OpRow> {
@@ -335,6 +362,14 @@ impl Database {
                 .collect::<rusqlite::Result<_>>()
                 .map_err(crate::database::storage)
         })
+    }
+
+    /// A page of operations; see [`ops_page_on`].
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn ops_page(&self, before: Option<&str>, limit: u32) -> Result<(Vec<OpRow>, Option<String>), QueryError> {
+        self.with_reader(|conn| ops_page_on(conn, before, limit).map_err(crate::database::storage))
     }
 
     /// Ends each operation that a stop left `planned` or `running` (ruling 28); gives their ids. The start of a server

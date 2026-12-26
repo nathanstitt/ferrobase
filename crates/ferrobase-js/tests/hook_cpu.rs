@@ -9,17 +9,18 @@
 use crate::support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use ferrobase_data::{
-    HookCall, HookDeadline, HookError, HookLimits, HookOutcome, HookReply, HookSession, HookTimer, Limit, Op, Operation, ServerCode,
-    SystemTimer, TimeoutKind, WriteError,
+    HookCall, HookDeadline, HookError, HookInput, HookLimits, HookOutcome, HookReply, HookSession, HookTimer, Limit, Op, OpKind, Operation,
+    RecordChange, RowId, ServerCode, SystemTimer, TimeoutKind, WriteError, test_id,
 };
 use ferrobase_js::{EngineCounts, Lease, Pool, PoolSettings};
 use support::{
-    MemoryTx, Nest, POOL_PRELUDE, TestTimer, alice, before_at, before_create, bundle, far, note, notes, on_thread, pool_schema,
-    pool_settings, pool_timed, seen, within_guard,
+    MemoryTx, Nest, POOL_PRELUDE, TestTimer, alice, before_at, before_commit_at, before_create, bundle, far, note, notes, on_thread,
+    pool_schema, pool_settings, pool_timed, seen, within_guard,
 };
 
 /// The name of the thread that serves the requests of a hook in a test with a moved CPU clock: in these tests the
@@ -291,7 +292,13 @@ fn guards_on_thread(pool: &Arc<Pool>) -> Receiver<Result<(), WriteError>> {
     let (guards, session) = (pool.clone(), lease(pool));
     on_thread(move || {
         let mut session = session;
-        guards.guard(&mut session, &alice(), "hook-cpu-test", &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None])
+        guards.guard(
+            &mut session,
+            &alice(),
+            &support::client_origin("hook-cpu-test", &alice()),
+            &[Op::Insert { collection: notes(), row: note("n", "x") }],
+            &[None],
+        )
     })
 }
 
@@ -303,7 +310,7 @@ fn a_guard_that_runs_on_the_cpu_ends_at_the_guard_limit() {
         PoolSettings { guard_limits: limits, ..pool_settings(1) },
     );
     let result = within_guard(&guards_on_thread(&pool), "the end of the guards");
-    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
 }
 
 #[test]
@@ -333,7 +340,7 @@ fn the_guards_of_a_batch_end_at_the_wall_limit() {
     seen(&pool, "wait:g");
     timer.advance_wall(Duration::from_secs(1));
     pool.open_for_tests("g");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write }));
 }
 
 /// The guard limit is a CPU budget of the guards of one op together: the first guard's CPU time leaves the second
@@ -356,7 +363,8 @@ hooks.guard('notes/notes', 'create', async () => { await __test.wait('second') }
             .spawn(move || {
                 let mut session = session;
                 let op = Op::Insert { collection: notes(), row: note("n", "x") };
-                let _ = sender.send(guards.guard(&mut session, &alice(), "hook-cpu-test", &[op], &[None]));
+                let _ =
+                    sender.send(guards.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &[op], &[None]));
             })
             .unwrap();
         receiver
@@ -368,7 +376,7 @@ hooks.guard('notes/notes', 'create', async () => { await __test.wait('second') }
     seen(&pool, "wait:second");
     timer.advance_cpu_of(SERVING, SHORT / 2);
     pool.open_for_tests("second");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
 }
 
 /// A session with the table of `inner` that answers each call `Done` at once and reports `cpu` of CPU time for it.
@@ -400,8 +408,8 @@ fn a_guard_after_its_op_used_the_guard_limit_is_refused_before_its_call() {
     );
     let mut session = Spender { inner: lease(&pool), cpu: SHORT, calls: 0 };
     let op = Op::Insert { collection: notes(), row: note("n", "x") };
-    let result = pool.guard(&mut session, &alice(), "hook-cpu-test", &[op], &[None]);
-    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    let result = pool.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &[op], &[None]);
+    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
     assert_eq!(session.calls, 1, "the second guard of the op was called");
 }
 
@@ -414,7 +422,7 @@ fn a_guard_call_gets_a_cpu_budget_and_a_wall_end() {
     let mut session = Recorder { inner: lease(&pool), deadlines: Vec::new() };
     let before = pool.hook_timer().now();
     let op = Op::Insert { collection: notes(), row: note("n", "x") };
-    assert_eq!(pool.guard(&mut session, &alice(), "hook-cpu-test", &[op], &[None]), Ok(()));
+    assert_eq!(pool.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &[op], &[None]), Ok(()));
     let [deadline] = session.deadlines.as_slice() else { panic!("expected one guard call, got {:?}", session.deadlines) };
     assert_eq!(deadline.cpu, Some(SHORT));
     assert_eq!(deadline.wall, before + Duration::from_secs(2));
@@ -462,7 +470,7 @@ fn two_ops_serving(pool: &Arc<Pool>, until: Option<std::time::Instant>) -> Recei
             ];
             let result = match until {
                 Some(until) => guards.guard_until_for_tests(&mut session, &alice(), &ops, &[None, None], until),
-                None => guards.guard(&mut session, &alice(), "hook-cpu-test", &ops, &[None, None]),
+                None => guards.guard(&mut session, &alice(), &support::client_origin("hook-cpu-test", &alice()), &ops, &[None, None]),
             };
             let _ = sender.send(result);
         })
@@ -483,7 +491,10 @@ fn the_guards_of_a_batch_share_a_cpu_budget() {
     seen(&pool, "wait:second");
     timer.advance_cpu_of(SERVING, transaction * 6 / 10);
     pool.open_for_tests("second");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::GuardBatch }));
+    assert_eq!(
+        within_guard(&running, "the end of the guards"),
+        Err(WriteError::HookTimeout { limit: Limit::GuardBatch, op: OpKind::Write })
+    );
 }
 
 /// The guards of a batch share the wall limit for hooks: each op's guard waits 60% of it off the CPU, so the guard of
@@ -499,7 +510,7 @@ fn the_guards_of_a_batch_share_the_wall_limit() {
     seen(&pool, "wait:second");
     timer.advance_wall(wall * 6 / 10);
     pool.open_for_tests("second");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write }));
 }
 
 /// The guards of a batch sum their wall time on the clock of the pool's timer, as the writer does, also when the timer
@@ -526,7 +537,7 @@ fn the_guards_of_a_batch_sum_their_wall_time_on_the_clock_of_the_pool() {
     seen(&pool, "wait:second");
     timer.advance_wall(WALL * 6 / 10);
     pool.open_for_tests("second");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall, op: OpKind::Write }));
 }
 
 /// The end of the call of a `db.as(user)` write ends its guards when it comes before the wall limit for hooks.
@@ -540,5 +551,138 @@ fn the_end_of_the_call_ends_the_guards_before_the_wall_limit() {
     // Both gates open: guards that the end of the call did not stop would end with no time-out.
     pool.open_for_tests("second");
     pool.open_for_tests("first");
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::GuardBatch }));
+    assert_eq!(
+        within_guard(&running, "the end of the guards"),
+        Err(WriteError::HookTimeout { limit: Limit::GuardBatch, op: OpKind::Write })
+    );
+}
+
+/// The CPU time of the parse of the changes on a `ParseTimer`: more than the budget of the call.
+const PARSE: Duration = Duration::from_millis(50);
+
+/// A held test timer that counts the parses of the changes of a `beforeCommit` hook, and moves itself by
+/// `during_parse` at each one.
+struct ParseTimer {
+    timer: Arc<TestTimer>,
+    parses: AtomicUsize,
+    during_parse: fn(&TestTimer),
+}
+
+impl ParseTimer {
+    fn new(timer: &Arc<TestTimer>, during_parse: fn(&TestTimer)) -> Arc<ParseTimer> {
+        Arc::new(ParseTimer { timer: timer.clone(), parses: AtomicUsize::new(0), during_parse })
+    }
+
+    fn parses(&self) -> usize {
+        self.parses.load(Ordering::SeqCst)
+    }
+}
+
+impl HookTimer for ParseTimer {
+    fn now(&self) -> std::time::Instant {
+        self.timer.now()
+    }
+
+    fn thread_cpu(&self) -> Option<Duration> {
+        self.timer.thread_cpu()
+    }
+
+    fn held(&self) -> bool {
+        self.timer.held()
+    }
+
+    fn input_parsed(&self) {
+        self.parses.fetch_add(1, Ordering::SeqCst);
+        (self.during_parse)(&self.timer);
+    }
+}
+
+/// A pool of one write runtime for `POOL_PRELUDE` + `body` on `clock`.
+fn parse_pool(body: &str, settings: PoolSettings, clock: Arc<ParseTimer>) -> Arc<Pool> {
+    Pool::start_with_timer(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), settings, clock).unwrap()
+}
+
+/// A `beforeCommit` call of the registration 0 over `count` created notes.
+fn before_commit_over(count: usize) -> HookCall {
+    let changes = (0..count)
+        .map(|at| RecordChange {
+            operation: Operation::Create,
+            id: RowId::from(test_id(&format!("n{at}"))),
+            record: Some(note(&format!("n{at}"), "title")),
+            old: None,
+        })
+        .collect();
+    HookCall { input: HookInput::BeforeCommit { changes }, ..before_commit_at(0) }
+}
+
+/// G115b: the changes of a `beforeCommit` hook are parsed before the CPU time of the call starts to count.
+#[test]
+fn the_parse_of_before_commit_changes_does_not_count_in_its_cpu() {
+    let timer = TestTimer::held();
+    let clock = ParseTimer::new(&timer, |timer| timer.advance(PARSE));
+    let body = "hooks.beforeCommit('notes/notes', ({ changes }) => { if (changes.length !== 20000) throw new Error('changes') })\n";
+    let pool = parse_pool(body, pool_settings(1), clock.clone());
+    let deadline = HookDeadline { cpu: Some(Duration::from_millis(20)), wall: timer.now() + WALL };
+    let outcome = lease(&pool).call(before_commit_over(20_000), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Ok(HookReply::Done));
+    assert_eq!(clock.parses(), 1, "the changes were not parsed before the call");
+    assert_eq!(outcome.cpu, Duration::ZERO, "the parse counted in the CPU time of the call");
+}
+
+/// The wall end of the call still holds the parse of the changes.
+#[test]
+fn a_parse_of_before_commit_changes_past_the_wall_end_ends_the_call() {
+    let timer = TestTimer::held();
+    let clock = ParseTimer::new(&timer, |timer| timer.advance_wall(WALL));
+    let pool = parse_pool("hooks.beforeCommit('notes/notes', () => {})\n", pool_settings(1), clock.clone());
+    let deadline = HookDeadline { cpu: Some(SHORT), wall: timer.now() + WALL };
+    let outcome = lease(&pool).call(before_commit_over(1), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Err(HookError::Timeout(TimeoutKind::Wall)));
+}
+
+/// The memory limit of the write runtime still holds the parse of the changes, and the runtime that it ends is made
+/// again for the next call.
+#[test]
+fn a_parse_of_before_commit_changes_past_the_memory_limit_ends_the_call() {
+    let timer = TestTimer::held();
+    let clock = ParseTimer::new(&timer, |_| {});
+    let mut settings = pool_settings(1);
+    settings.runtime.memory_bytes = 4 * 1024 * 1024;
+    let pool = parse_pool("hooks.beforeCommit('notes/notes', () => {})\n", settings, clock.clone());
+    let deadline = HookDeadline { cpu: None, wall: timer.now() + WALL };
+    let outcome = lease(&pool).call(before_commit_over(50_000), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Err(HookError::OutOfMemory));
+    let outcome = lease(&pool).call(before_commit_over(1), &mut MemoryTx::default(), deadline);
+    assert_eq!(outcome.reply, Ok(HookReply::Done));
+    assert_eq!(clock.parses(), 2);
+}
+
+/// A call whose wall end is past at its first turn ends there, and its changes are not parsed.
+#[test]
+fn a_call_past_its_wall_end_parses_no_changes() {
+    let timer = TestTimer::held();
+    let clock = ParseTimer::new(&timer, |_| {});
+    let thread = support::start(
+        "import { hooks } from 'ferrobase:server'\nhooks.beforeCommit('notes/notes', () => {})\n",
+        ferrobase_js::RuntimeKind::Write,
+        clock.clone(),
+    );
+    let mut driver = support::Driver::new(clock.clone());
+    let target = ferrobase_js::CallTarget::Hook { kind: ferrobase_data::HookKind::BeforeCommit, index: 0 };
+    let call = driver.call(1, None, target, "{\"changes\":[]}", timer.now());
+    assert!(thread.begin(call).is_ok());
+    driver.started(1);
+    assert_eq!(driver.ended(1), ferrobase_js::CallEnd::Timeout(ferrobase_js::TimeoutOf::Call));
+    assert_eq!(clock.parses(), 0);
+}
+
+/// The body of a `beforeCommit` hook counts in its CPU budget.
+#[test]
+fn a_before_commit_hook_that_spins_still_times_out() {
+    let pool = system_pool("hooks.beforeCommit('notes/notes', () => { for (;;) {} })\n", pool_settings(1));
+    let budget = Duration::from_millis(20);
+    // The wall end is the hang guard: only the CPU budget can end the loop in a passing run.
+    let outcome = lease(&pool).call(before_commit_over(1), &mut MemoryTx::default(), HookDeadline { cpu: Some(budget), wall: far() });
+    assert_eq!(outcome.reply, Err(HookError::Timeout(TimeoutKind::Cpu)));
+    assert!(outcome.cpu >= budget, "the call used {:?} of CPU time, less than its budget", outcome.cpu);
 }

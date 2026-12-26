@@ -60,6 +60,7 @@ import {
 import type { QueueScope, QueueStorage, StoredMutation } from './queue-storage.ts'
 import type { UnknownRpc } from './rpc.ts'
 import { type ChannelHandle, type ChannelHandlers, createChannels } from './channel.ts'
+import { createWatches, type WatchHandlers } from './watch.ts'
 import type { Auth } from './auth/index.ts'
 import { type AuthLink, authLinkOf, type TokenReason } from './auth/link.ts'
 
@@ -276,6 +277,14 @@ export interface Connection<R extends UnknownRpc = UnknownRpc> {
      */
     channel(name: string, key: string | null, handlers: ChannelHandlers): ChannelHandle
     /**
+     * Watches `collections` (`<package>/<name>`, at most 64) for commits (protocol 9): a change signal with no row data.
+     * The result ends the watch, and no handler runs after it. After each reconnect the `watch` goes again with a new id,
+     * and `onChange` gets every accepted name once. It gets them also at the first answer of a watch that was made while
+     * the socket was down, or that the message rate refused. A refusal of the whole watch calls `onError` once and ends it.
+     * On a connection that is closed for good, `onError` gets the error after the call returns, and nothing is sent.
+     */
+    watch(collections: readonly string[], handlers: WatchHandlers): () => void
+    /**
      * Subscribes to the rows of a collection that `query` selects; the result ends the subscription. On a connection
      * that is closed for good (`close()`, or a refusal of the server) it fails at once: `onError` gets the error
      * (`offline` after `close()`), and nothing is sent. A subscription that waits for its first answer when the app
@@ -446,6 +455,11 @@ export interface ConnectBase {
     pongTimeoutMs?: number
     /** A number from 0 (included) to 1 (not included) for the jitter of each back-off. `Math.random` when left out. A test seam. */
     random?: () => number
+    /**
+     * The waits of the back-off before each new attempt to connect ({@link RECONNECT_DELAYS_MS}): the last one repeats.
+     * A test seam, for a test against a real server whose waits would be real time.
+     */
+    reconnectDelaysMs?: readonly number[]
     /** The time in ms for the pacing of frames. `Date.now` when left out. A test seam. */
     now?: () => number
     /**
@@ -578,6 +592,24 @@ interface PendingWrite {
  */
 export const RECONNECT_DELAYS_MS: readonly number[] = Object.freeze([250, 500, 1000, 2000, 5000, 10_000])
 
+/**
+ * The waits of the back-off of `connect`: {@link RECONNECT_DELAYS_MS} when `given` is left out, else a copy of `given`
+ * (a later change of the caller's array does not reach the connection). A list that is empty or holds a value that is
+ * not a finite number of 0 or more throws a `RangeError`: the back-off would have no wait to take, or a wait that
+ * `setTimeout` reads as another one.
+ */
+function reconnectDelaysOf(given: readonly number[] | undefined): readonly number[] {
+    if (given === undefined) return RECONNECT_DELAYS_MS
+    if (!Array.isArray(given) || given.length === 0) {
+        throw new RangeError('connect: reconnectDelaysMs must be a list of at least one wait in ms')
+    }
+    const bad = given.findIndex((wait) => typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0)
+    if (bad >= 0) {
+        throw new RangeError(`connect: each wait of reconnectDelaysMs must be a finite number of 0 or more ms, not ${String(given[bad])}`)
+    }
+    return Object.freeze([...given])
+}
+
 /** The jitter of each back-off: a wait is its value in {@link RECONNECT_DELAYS_MS}, times 0.8 to 1.2. */
 export const RECONNECT_JITTER = 0.2
 
@@ -589,7 +621,8 @@ export const SESSION_CHANGED_JITTER_MS = 1000
 
 /**
  * The share of the server's message rate and burst (`ready.limits.ratePerSecond`, `rateBurst`) that the
- * client uses to pace its `sub` and `write` frames. The rest is a margin for the time that frames take on
+ * client uses to pace the frames of its send queue (`sub`, `agg`, `keys`, `write`, `call`, `token`, `chsub`
+ * and `chpub`). The rest is a margin for the time that frames take on
  * the network, so that the server refuses none with `rate_limited`.
  */
 export const RATE_MARGIN = 0.8
@@ -608,8 +641,10 @@ const BUSY_RETRY_ATTEMPTS = STORAGE_RETRY_ATTEMPTS
 // The refusals of a write that the server does not keep with the write key, and that load can clear (spec section 14.2
 // of the JS runtime): the write goes again with its key after a wait that doubles each time, BUSY_RETRY_ATTEMPTS times
 // at most in a row. `rate_limited` goes again with no such bound. `server_error` is not sent again: a hook that throws
-// throws again, and retries would only delay the app's error.
-const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy', 'hook_timeout'])
+// throws again, and retries would only delay the app's error. `hook_timeout` is not sent again either: the hook limits
+// count CPU time, so the same write runs past the same limit again. `write_conflict`: a row that a guard read changed
+// in each attempt of the server (Ferrobase plan dav-4, Task 3e).
+const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy', 'write_conflict'])
 
 // The refusal of a write by a server in read-only mode (Ferrobase plan 9-1, ruling 14): the server did not run the write
 // and did not keep the refusal with the key. The write stays in the queue, with the later writes behind it, and goes out
@@ -719,6 +754,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         { sub: Subscription } | { write: PendingWrite } | { agg: LiveAggregate } | KeyUnanswered
     >()
     const random = options.random ?? Math.random
+    const reconnectDelays = reconnectDelaysOf(options.reconnectDelaysMs)
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
     // An error with no id that came before `ready` on the current socket: the server's refusal of the `hello`
@@ -853,7 +889,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     })
     // The limits of the last `ready`, for the Yjs documents.
     let readyLimits: WireLimits | null = null
-    // The Yjs documents (protocol 8): their binary frames go at once, with no place in the paced send queue.
+    // The Yjs documents (protocol 9): their binary frames go at once, with no place in the paced send queue.
     const yjs = createYjsSlot({
         ready: () => (isReady && socket !== null && readyLimits !== null && readyUser !== null ? { limits: readyLimits, user: readyUser } : null),
         user: () => readyUser?.id ?? null,
@@ -882,6 +918,19 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             })
     )
 
+    // The change signal watches of the app (protocol 9). A `watch` takes a token of the send queue; an `unwatch` takes
+    // none. As the channels, they need no load of the queue's store.
+    const watches = createWatches({
+        ready: () => isReady && socket !== null,
+        newId,
+        sendPaced: (prepare) => sendPaced({ prepare }),
+        sendNow: (text) => socket?.send(text),
+        callHandler: (run) => {
+            callHandler(run)
+        },
+        afterRateRetry: (then) => afterRateRetry(then),
+    })
+
     function newId(prefix: string): string {
         return `${prefix}${nextId++}`
     }
@@ -890,7 +939,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         socket?.send(JSON.stringify(message))
     }
 
-    // Puts a `sub` or `write` frame in the send queue and sends what the bucket allows.
+    // Puts a frame (`sub`, `agg`, `keys`, `write`, `call`, `token`, `chsub`, `chpub`) in the send queue and sends what
+    // the bucket allows.
     // INVARIANT (write order): the client never has a write on the wire, or sends one, while an earlier write
     // (by creation order) is refused for rate and not yet sent again; and it never sends a refused write again
     // while a later write is on the wire. So the server applies writes in creation order. A refused write
@@ -2385,6 +2435,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         rejectCalls()
         channels.socketClosed()
         yjs.sink()?.socketClosed()
+        watches.socketClosed()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
             return
@@ -2542,7 +2593,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     function retryLater(delay?: number) {
         let wait = delay
         if (wait === undefined) {
-            const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)] ?? 0
+            const base = reconnectDelays[Math.min(attempt, reconnectDelays.length - 1)] ?? 0
             wait = Math.round(base * (1 - RECONNECT_JITTER + 2 * RECONNECT_JITTER * random()))
             attempt += 1
         }
@@ -2567,8 +2618,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
 
     // The connection stops for good and keeps the store: the queued writes reject with `closed` (`message`), the store
     // closes, and the rest fails with `error`.
-    function stopEnded(error: FerrobaseError, message: string) {
-        endQueuedWrites(new FerrobaseError('closed', message))
+    function stopEnded(error: FerrobaseError, message: string, queuedCode = 'closed') {
+        endQueuedWrites(new FerrobaseError(queuedCode, message))
         failPermanently(error)
         void core
             ?.close()
@@ -2713,6 +2764,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 channels.socketReady()
                 // Each open Yjs document sends its `state_request` again.
                 yjs.sink()?.ready()
+                watches.socketReady()
                 for (const listener of [...readyListeners]) {
                     callHandler(() => listener(resumed))
                 }
@@ -2928,6 +2980,12 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             case 'chclosed':
                 channels.chclosed(message.id, new FerrobaseError(message.code, message.message))
                 break
+            case 'watching':
+                watches.watching(message.id, message.refused)
+                break
+            case 'changed':
+                watches.changed(message.id, message.collections)
+                break
             case 'token': {
                 const request = tokenRequests.get(message.id)
                 tokenRequests.delete(message.id)
@@ -2994,6 +3052,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         keys.fail(error)
         channels.endAll(error)
         yjs.sink()?.stopped(error)
+        watches.endAll(error)
         const failedAggs = [...aggs.values()]
         aggs.clear()
         aggByWireId.clear()
@@ -3061,6 +3120,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         // A refusal of a `chsub` or a `chpub`, with the id of the channel subscription.
         if (message.id !== undefined && channels.error(message.id, error)) {
+            return
+        }
+        if (message.id !== undefined && watches.error(message.id, error)) {
             return
         }
         const agg = message.id === undefined ? undefined : aggByWireId.get(message.id)
@@ -3284,6 +3346,13 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             // `@ferrobase/client/yjs` declares the members of this type and makes them (see `ConnectionYjs`).
             return yjs.api() as ConnectionYjs
         },
+        watch: entered((collections: readonly string[], handlers: WatchHandlers): (() => void) => {
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
+            if (failure !== null) {
+                return watches.failed(handlers, failure, later)
+            }
+            return watches.open(collections, handlers)
+        }),
         get user() {
             return readyUser
         },
@@ -3556,6 +3625,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         keys.fail(ended)
         channels.endAll(new FerrobaseError('closed', 'The connection was closed'))
         yjs.sink()?.stopped(new FerrobaseError('closed', 'The connection was closed'))
+        watches.endAll(new FerrobaseError('closed', 'The connection was closed'))
         for (const listener of [...closeListeners]) {
             callHandler(listener)
         }
@@ -3620,7 +3690,17 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         })
         // An impersonation starts or ends (1c spec section 25): the connection connects again with the new token.
         const stopIdentity = link?.onIdentityChange(switchIdentity)
+        const stopLost = link?.onUserChanged(() => {
+            if (!stopped) {
+                stopEnded(
+                    new FerrobaseError('user_changed', 'A refresh gave the session of another user; the connection of the user before stopped'),
+                    'A refresh gave the session of another user; the write stays in the queue of its own user',
+                    'user_changed'
+                )
+            }
+        })
         stopUserWatch = () => {
+            stopLost?.()
             stopSubscription()
             stopIdentity?.()
         }

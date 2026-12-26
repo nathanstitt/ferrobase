@@ -51,28 +51,29 @@ fn seeded(seed_body: &str) -> Seeded {
     let source = Arc::new(SeedSource::new(SEED_EPOCH_MS, "test"));
     let settings = PoolSettings { seed: Some(source.clone()), ..shared_settings(1, 4) };
     let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
-    let code = format!("import {{ __registerSeed }} from 'ferrobase:server'\n{seed_body}");
+    // The seed of a test is in the entry: its loader gives it at once.
+    let code = format!(
+        "import {{ __registerSeed as registerLoader }} from 'ferrobase:server'
+const __registerSeed = (run) => registerLoader(async () => ({{ default: run }}))
+{seed_body}"
+    );
     let bundle = Bundle {
         modules: vec![BundleModule { name: "server/demo.js".to_string(), code, map: None }],
         packages: vec![BundlePackage { package: name("demo"), entry: "server/demo.js".to_string() }],
         access: PackageAccess::new([(name("demo"), ferrobase_data::Peers::default())].into_iter().collect()),
         grants: ferrobase_data::PackageGrants::app_code([name("demo")]),
         build_id: "seed".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer,
-        clock: source.clock(),
-        seed: Some(source),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options =
+        Options { durability: Durability::Off, hook_timer: timer, clock: source.clock(), seed: Some(source), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
     let ddl = data_support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

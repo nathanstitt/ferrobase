@@ -19,6 +19,7 @@ use tokio::{
 };
 
 use crate::{
+    binaries::BinaryHash,
     build_key::{BuildName, SealedBuild},
     cgroup::CgroupRoot,
     child::{ChildExit, Sig},
@@ -201,15 +202,15 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Opens the root `root` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+/// Opens the root `root` by descriptors from `/`, with no follow of a link at any component
+/// ([`crate::fsat::open_dir_path`]): a link in the path gives an error that names it. Each later step uses this
+/// descriptor, not the path.
 ///
 /// # Errors
 ///
-/// The error of the system.
+/// `InvalidInput` for a link in the path; the error of the system.
 pub fn open_root(root: &Path) -> io::Result<OwnedFd> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW).open(root)?;
-    Ok(OwnedFd::from(file))
+    crate::fsat::open_dir_path(root)
 }
 
 impl Privileged {
@@ -261,7 +262,7 @@ impl Privileged {
     /// A [`PrivError`].
     pub async fn spawn(&self, form: SpawnForm) -> Result<ChildHandle, PrivError> {
         match self {
-            Privileged::Direct(direct) => direct.spawn(&form),
+            Privileged::Direct(direct) => direct.spawn(&form).await,
             Privileged::Helper(client) => client.spawn(form).await,
         }
     }
@@ -342,6 +343,22 @@ impl Privileged {
         }
     }
 
+    /// The binaries of `bin/` that pass their checks (plan 9-3, ruling 32): at most 64. The helper reads `bin/` as
+    /// root; `Direct` mode reads it with the same checks, with the router's uid as the owner.
+    ///
+    /// # Errors
+    ///
+    /// A [`PrivError`].
+    pub async fn list_binaries(&self) -> Result<Vec<BinaryHash>, PrivError> {
+        match self {
+            Privileged::Direct(direct) => direct.engine.list_binaries().await,
+            Privileged::Helper(client) => match client.request(Request::ListBinaries {}).await? {
+                Answer::Binaries { names } => Ok(names),
+                other => Err(unexpected(&other)),
+            },
+        }
+    }
+
     /// The reap of leftover shards (rulings 19 and 46) and, in `Direct` mode, of leftover jobs (R-9-2): `Direct` runs it;
     /// `Helper` gives the `reaped` pids of the last `Hello` (the helper ran it before that answer, and it ends its jobs
     /// itself when the router dies, ruling 40). The start runs it before the resume, so before any restore.
@@ -353,8 +370,8 @@ impl Privileged {
         match self {
             Privileged::Direct(direct) => {
                 let mut reaped = direct.engine.reap().await;
-                let root = Arc::clone(&direct.engine.root);
-                match ferrobase_spawn::spawn_blocking(move || crate::jobs::reap(&root)).await {
+                let (root, stats) = (Arc::clone(&direct.engine.root), direct.engine.read_stats());
+                match ferrobase_spawn::spawn_blocking(move || crate::jobs::reap(&root, stats.as_deref())).await {
                     Ok(jobs) => {
                         crate::reap::wait_gone(&jobs).await;
                         reaped.extend(jobs.into_iter().map(|one| one.pid));
@@ -465,6 +482,21 @@ impl Direct {
         Direct { engine: self.engine.with_seal_entries(most) }
     }
 
+    /// This `Direct` mode with the counts of its directory reads in `stats`, which the test owns (a test seam of A8).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_read_stats(self, stats: Arc<crate::fsat::ReadStats>) -> Direct {
+        Direct { engine: self.engine.with_read_stats(Some(stats)) }
+    }
+
+    /// This `Direct` mode with the owner `owner` that each binary of `bin/` must have in place of the router's uid (a
+    /// test seam of the owner check of plan 9-3, ruling 29).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_binary_owner(self, owner: u32) -> Direct {
+        Direct { engine: self.engine.with_binary_owner(Some(owner)) }
+    }
+
     /// The events of the children, for a test of the order of the steps.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -473,8 +505,8 @@ impl Direct {
     }
 
     /// Starts the child of `form`; a drop of its handle stops it.
-    fn spawn(&self, form: &SpawnForm) -> Result<ChildHandle, PrivError> {
-        let (id, started) = self.engine.spawn(0, form)?;
+    async fn spawn(&self, form: &SpawnForm) -> Result<ChildHandle, PrivError> {
+        let (id, started) = self.engine.spawn(0, form).await?;
         // R-9-2: a build or a package job gets a pid file, so the next start kills it when this router is killed. (A
         // shard has its own pid file, `run/<shard>/<generation>.pid`.) In `Helper` mode the helper ends its children
         // when the router dies (ruling 40).
@@ -965,7 +997,7 @@ fn lost(error: io::Error) -> PrivError {
 /// Reads one answer of the helper.
 async fn read_answer(stream: &mut UnixStream) -> Result<Answer, PrivError> {
     let body = wire::read_frame(stream, MAX_HELPER_FRAME, None).await.map_err(|error| PrivError::Lost(error.to_string()))?;
-    serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
+    ferrobase_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
 }
 
 /// The held control connection of one exchange. Its drop discards the connection (sets it to `None`, which closes
@@ -1020,7 +1052,7 @@ async fn read_answer_in(stream: &mut UnixStream, timer: &dyn Timer, seams: &Read
         }
         let body =
             wire::read_frame_rest(stream, first[0], MAX_HELPER_FRAME, timer).await.map_err(|error| PrivError::Lost(error.to_string()))?;
-        match serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))? {
+        match ferrobase_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))? {
             Answer::Progress {} => count(seams.progress.as_ref()),
             answer => return Ok(answer),
         }
@@ -1042,4 +1074,42 @@ async fn open_stream(root: &Path, expect: Expect) -> Result<UnixStream, PrivErro
         return Err(PrivError::PeerNotRoot(peer));
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    const BUILD_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// The answer of the control connection for a `sealed` frame whose inputs are `inputs` (JSON text).
+    async fn sealed_answer(inputs: &str) -> Result<Answer, PrivError> {
+        let body = format!(r#"{{"answer":"sealed","key":"{BUILD_ID}-0123456789abcdef","buildId":"{BUILD_ID}","inputs":{inputs}}}"#);
+        let (mut helper, mut router) = UnixStream::pair().unwrap();
+        let length = u32::try_from(body.len()).unwrap();
+        helper.write_all(&length.to_be_bytes()).await.unwrap();
+        helper.write_all(body.as_bytes()).await.unwrap();
+        read_answer_in(&mut router, &SystemTimer, &ReadSeams::default()).await
+    }
+
+    // The helper runs as root, but its answer still goes through the one JSON boundary: a `Sealed.inputs` with a
+    // serde_json token key is refused, not parsed a second time.
+    #[tokio::test]
+    async fn a_sealed_answer_with_a_token_key_in_its_inputs_is_refused() {
+        let twin = sealed_answer(r#"{"app":"[1]"}"#).await;
+        assert!(matches!(twin, Ok(Answer::Sealed { .. })), "the twin passes: {twin:?}");
+        // A key that only looks like the token (a space at its end) is an ordinary key, kept as it is.
+        let near = sealed_answer(r#"{"$serde_json::private::RawValue ":"[1]"}"#).await;
+        assert!(
+            matches!(&near, Ok(Answer::Sealed { inputs, .. }) if *inputs == serde_json::json!({"$serde_json::private::RawValue ": "[1]"})),
+            "a near-miss key passes unchanged: {near:?}"
+        );
+        let answer = sealed_answer(r#"{"$serde_json::private::RawValue":"[1]"}"#).await;
+        assert!(
+            matches!(&answer, Err(PrivError::Lost(message)) if message.contains("reserved")),
+            "a token key in the inputs is refused: {answer:?}"
+        );
+    }
 }

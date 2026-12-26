@@ -304,8 +304,12 @@ test('the First five list is right after a cut while Bob adds a note that sorts 
 })
 
 test.describe('a sync problem after the first load', () => {
-    // A server of its own: the test writes more than 10 000 notes, which the shared server must not hold.
+    // A server of its own, with a small row limit (the hidden test flag `--row-limit`: the most rows of a snapshot and the
+    // most entries of a delta), so that one small write of Bob passes it. A write of more than 10 000 notes (the production
+    // limit) made about 20 000 hook calls in batches of 1000, whose wall time passed the wall limit for hooks (5 s) on a
+    // loaded host: the write failed with `hook_timeout` (Task 12 of plan test-e2e).
     const ownPort = port + 7
+    const rowLimit = 10
     const binary = join(import.meta.dirname, '..', 'target/release/ferrobase')
     let server: ChildProcess
     let work: string
@@ -318,7 +322,19 @@ test.describe('a sync problem after the first load', () => {
         const env = { ...testHome(), PATH: emptyPath }
         createUsers(binary, join(work, 'data'), env, ['alice', 'bob'])
         // `serve` needs the dev flag until plan Task 19; the pages and Bob's socket sign in with tokens.
-        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--public-url', `http://localhost:${ownPort}`]
+        const args = [
+            'serve',
+            '--app',
+            join(root, 'example'),
+            '--data',
+            join(work, 'data'),
+            '--port',
+            String(ownPort),
+            '--public-url',
+            `http://localhost:${ownPort}`,
+            '--row-limit',
+            String(rowLimit),
+        ]
         server = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
         let log = ''
         server.stderr!.on('data', (chunk) => (log += chunk))
@@ -339,7 +355,7 @@ test.describe('a sync problem after the first load', () => {
         rmSync(work, { recursive: true, force: true })
     })
 
-    /** Writes `count` public notes of bob over one WebSocket of Node, in batches of 1000, and waits for each answer. */
+    /** Writes `count` public notes of bob in one write over one WebSocket of Node, and waits for its answer. */
     async function bobWrites(count: number): Promise<void> {
         const socket = new globalThis.WebSocket(`ws://127.0.0.1:${ownPort}/ws`)
         const frames: { t: string; id?: string; ok?: boolean }[] = []
@@ -353,20 +369,16 @@ test.describe('a sync problem after the first load', () => {
             })
         socket.addEventListener('message', (event) => frames.push(JSON.parse(String(event.data))))
         await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }))
-        socket.send(JSON.stringify({ t: 'hello', protocol: 8, token: tokenFor(binary, join(work, 'data'), 'bob') }))
+        socket.send(JSON.stringify({ t: 'hello', protocol: 9, token: tokenFor(binary, join(work, 'data'), 'bob') }))
         await next((frame) => frame.t === 'ready')
-        for (let batch = 0; batch * 1000 < count; batch += 1) {
-            const size = Math.min(1000, count - batch * 1000)
-            const ops = Array.from({ length: size }, (_, index) => ({
-                op: 'insert',
-                collection: 'notes/notes',
-                row: { id: testId(`bulk-${batch}-${index}`), title: `zz bulk ${batch} ${index}`, private: false, owner: testId('bob') },
-            }))
-            const id = `w${batch}`
-            socket.send(JSON.stringify({ t: 'write', id, key: `bulk-key-${batch}-0000000000`, ops }))
-            await next((frame) => frame.t === 'writeResult' && frame.id === id)
-            expect(frames.find((frame) => frame.t === 'writeResult' && frame.id === id)?.ok).toBe(true)
-        }
+        const ops = Array.from({ length: count }, (_, index) => ({
+            op: 'insert',
+            collection: 'notes/notes',
+            row: { id: testId(`bulk-${index}`), title: `zz bulk ${index}`, private: false, owner: testId('bob') },
+        }))
+        socket.send(JSON.stringify({ t: 'write', id: 'w0', key: 'bulk-key-0000000000', ops }))
+        await next((frame) => frame.t === 'writeResult' && frame.id === 'w0')
+        expect(frames.find((frame) => frame.t === 'writeResult' && frame.id === 'w0')).toMatchObject({ ok: true })
         socket.close()
     }
 
@@ -385,14 +397,14 @@ test.describe('a sync problem after the first load', () => {
         const count = await alice.page.getByTestId('notes-count').textContent()
         expect(count).toBe('1')
         await cut(alice)
-        // More than 10 000 changed rows: the delta of the full list falls back to a snapshot, which is above
+        // More changed rows than the row limit: the delta of the full list falls back to a snapshot, which is above
         // the snapshot limit, so the server refuses its resumed sub with too_many_rows.
-        await bobWrites(10_001)
+        await bobWrites(rowLimit + 1)
         proxy.release()
         // The reconnected socket is the one whose `sub` frames carry `since`.
         const resumedSocket = () => alice.sockets.find((socket) => socket.sent.some((frame) => frame.t === 'sub' && frame.since !== undefined))
         await expect.poll(() => resumedSocket() !== undefined).toBe(true)
-        await expect(alice.page.getByTestId('sync-problem')).toContainText('more than 10000 rows')
+        await expect(alice.page.getByTestId('sync-problem')).toContainText(`more than ${rowLimit} rows`)
         // The rows stay: the page still shows the notes it held.
         await expect(alice.page.getByTestId('notes-count')).toHaveText(count ?? '')
         await expect(rowWithTitle(alice.page, 'R5 kept')).toBeVisible()
@@ -406,6 +418,6 @@ test.describe('a sync problem after the first load', () => {
         // The connection reports each error that ends rows that the app shows (the example has no handler
         // of its own, so it goes to `reportError`): those errors, and no other.
         await expect.poll(() => alice.errors.length).toBe(refused)
-        for (const error of alice.errors) expect(error).toContain('more than 10000 rows')
+        for (const error of alice.errors) expect(error).toContain(`more than ${rowLimit} rows`)
     })
 })

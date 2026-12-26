@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use sha2::{Digest, Sha256};
 
-const CORE: [(&str, &str); 8] = [
+const CORE: [(&str, &str); 10] = [
     ("0001_users.sql", "7278373422e0b100ece70c13a1c8a6c2da50f2f9d249f9699b5f5b38b160b1d3"),
     ("0002_role.sql", "85a0b6612393a73413088a60c6ad216cd6a155d655933d97a1f64bb3279d9727"),
     ("0003_seq.sql", "902da430241e81e650cb5fa294eb1d3e174a9be67d5b69435dd52dc3c4e86a2f"),
@@ -16,8 +16,17 @@ const CORE: [(&str, &str); 8] = [
     ("0006_app_passwords.sql", "ee3b894c3cd02bd24bae4a3ba7806b53c3b0c8f603d65d082e2660532de47f70"),
     // user-deleted-state: the column users.deleted (spec 1c, section 6a).
     ("0007_users_deleted.sql", "dd74bf08ca92ef2140873b68588e257eaeaf9d0a8ef97feb42528786f075e14d"),
-    // audit-core: the core collection audit.
-    ("0008_audit.sql", "cbc88dc1601e6a6a30e58b6f0fa8fead77c012e070fef5ab4ab7d6b18f28ab9e"),
+    // audit-core: the core collection audit. audit-read edited it in place (ruling R-S1: the op `event`, the columns
+    // `kind`, `detail` and `package`, a null `collection`, `record` and `changes`, and the (`at`, `_seq`) indexes; then,
+    // in Task 3, the index (`kind`, `at`, `_seq`) of the read API, `collection` after `_seq` in the indexes of the time
+    // and of the actor, `id` after `_seq` in the index of the collection, and `op` last in the indexes of the time and
+    // of the collection). 0008 is not released yet, so this pin can change; a dev database that applied the old 0008
+    // must be made again.
+    ("0008_audit.sql", "f793b59eebfca4b874ff3be73d54d2656be382266112d61621776304b455298b"),
+    // package-sessions: the column users.demo_package (the demo marker, R10).
+    ("0009_users_demo_package.sql", "4c3225ecf414a263add0b392c483fb69f3ffdc0e8f1b749a51d949fb6b6ff54e"),
+    // small-fixes-7: the index users(role, id), for a read of one role in pages.
+    ("0010_users_role_id.sql", "bf4f80f99e0129c978344183ba5482121159b058aa0c008c4f5dd8bc46e36b95"),
 ];
 
 const EXAMPLE: [(&str, &str); 5] = [

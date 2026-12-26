@@ -328,7 +328,7 @@ async fn api_token_limits() {
     let routes: Vec<_> = ROUTES
         .iter()
         .filter(|route| {
-            matches!(route.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::Superuser)
+            matches!(route.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::EventReader | RouteAuth::Superuser)
                 || ["R4", "R25", "R26"].contains(&route.id)
         })
         .collect();
@@ -725,7 +725,7 @@ async fn api_token_session_values() {
     let (_, made) = token_of(&auth, &user, &["write", "read"]).await;
     let (mut client, ready) = auth.socket(&made.token).await;
     assert_eq!(ready["t"], "ready", "{ready}");
-    assert_eq!(ready["auth"], json!({"kind": "api_token", "mfa": false, "scopes": ["read", "write"]}));
+    assert_eq!(ready["auth"], json!({"kind": "api_token", "mfa": false, "scopes": ["read", "write"], "package": null, "reason": null}));
     assert_eq!(ready["user"], json!({"id": user.id, "role": "member"}));
     client.send(json!({"t": "token", "id": "t1"})).await;
     let refused = client.next().await;

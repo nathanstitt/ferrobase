@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 ferrobase-data = { path = "../ferrobase-data" }
+# The one JSON parse boundary: the arguments of a Rust package function read through its `from_value`.
+ferrobase-json = { path = "../ferrobase-json" }
 # `RegistryDecl` and `Catalogue`: a Rust package declares its registries (`rust.rs`).
 ferrobase-js = { path = "../ferrobase-js" }
 # `PackageAuth` wraps the Basic verify handle of `Auth` (`package_auth.rs`, plan dav-1a, ruling 20).

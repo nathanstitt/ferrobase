@@ -2,10 +2,10 @@
 //! coordinator correction of Task 9).
 //!
 //! The order of the checks: the source (a file or a folder row; else 403), `Depth` and `Overwrite` (400 for a bad value),
-//! the `Destination` ([`destination`]), a target that is the source or lies below it (403), the place at the target (a
+//! the `Destination` (`destination`), a target that is the source or lies below it (403), the place at the target (a
 //! missing parent is 409, a shown name is 409, a row there with `Overwrite: F` is 412), the lock check of the write
 //! (spec 13.4: 412 or 423; a MOVE drops the locks of its source), the rule of the write as the user (403
-//! `need-privileges`), the `beforeWrite` hook of the target, and with `Overwrite: T` the checks of a DELETE of the row that is there ([`crate::methods::delete::removal`]). The removal
+//! `need-privileges`), the `beforeWrite` hook of the target, and with `Overwrite: T` the checks of a DELETE of the row that is there (`crate::methods::delete::removal`). The removal
 //! goes into the transaction of the write; a removed folder gets the durable walk of a DELETE.
 //!
 //! - COPY of a file: a new row with a `duplicate` of the stored file (one blob, two `_files` rows). COPY of a folder
@@ -82,6 +82,12 @@ struct Request<'a> {
 }
 
 async fn run(target: &Target<'_>, headers: &HeaderMap, method: Method) -> Result<Response, DavError> {
+    if let Resource::CalObject(..) | Resource::Card(..) = target.resource {
+        let overwrite = overwrite(headers)?;
+        let path = destination_path(headers, &target.mapping.roots())?;
+        let moved = method == Method::Move;
+        return crate::object::copymove::copy_or_move(target, headers, path, overwrite, moved).await;
+    }
     let (entry, _, folder) = source_of(target.resource, method)?;
     let DavPath::Files { names: source_names, .. } = target.path else { return Err(not_this(method)) };
     let deep = depth(headers, method, folder)?;
@@ -163,9 +169,34 @@ fn overwrite(headers: &HeaderMap) -> Result<bool, DavError> {
 /// another host; 502 `dav_cross_entry` for a path outside the file tree or in another entry; 403 `dav_bad_destination`
 /// for a path in the tree of another user or the root folder of the entry.
 pub(crate) fn destination(headers: &HeaderMap, roots: &[String], entry: &FileEntry, own: &str) -> Result<DavPath, DavError> {
+    let parsed = destination_path(headers, roots)?;
+    match &parsed {
+        DavPath::Files { entry: name, .. } if *name != entry.name => Err(cross_entry()),
+        DavPath::Files { user, names, .. } if user != own || names.is_empty() => Err(refusal(403, "dav_bad_destination")),
+        DavPath::Files { .. } => Ok(parsed),
+        _ => Err(cross_entry()),
+    }
+}
+
+/// The parsed path of the `Destination` header, of any kind (the checks of [`destination`] before its file checks).
+///
+/// # Errors
+/// 400 `dav_bad_destination` for no header, a value that is no URL or path, or a bad segment; 502 `dav_cross_host` for
+/// another host; 502 `dav_cross_entry` for a path outside each root of `dav`.
+pub(crate) fn destination_path(headers: &HeaderMap, roots: &[String]) -> Result<DavPath, DavError> {
     let Some(value) = headers.get("destination").and_then(|value| value.to_str().ok()).map(str::trim) else {
         return Err(bad_destination());
     };
+    url_path(value, headers, roots)
+}
+
+/// The parsed path of an href of the request (the `Destination` header, a `DAV:href` of a body): an absolute URL of the
+/// host of the request, or an absolute path, below a root of `dav`.
+///
+/// # Errors
+/// 400 `dav_bad_destination` for a value that is no URL or path, or a bad segment; 502 `dav_cross_host` for another host;
+/// 502 `dav_cross_entry` for a path outside each root of `dav`.
+pub(crate) fn url_path(value: &str, headers: &HeaderMap, roots: &[String]) -> Result<DavPath, DavError> {
     let path = match value.strip_prefix('/') {
         Some(_) => value,
         None => {
@@ -189,12 +220,7 @@ pub(crate) fn destination(headers: &HeaderMap, roots: &[String], entry: &FileEnt
         return Err(cross_entry());
     }
     let Some((_, parsed)) = parse(path, roots) else { return Err(bad_destination()) };
-    match &parsed {
-        DavPath::Files { entry: name, .. } if *name != entry.name => Err(cross_entry()),
-        DavPath::Files { user, names, .. } if user != own || names.is_empty() => Err(refusal(403, "dav_bad_destination")),
-        DavPath::Files { .. } => Ok(parsed),
-        _ => Err(cross_entry()),
-    }
+    Ok(parsed)
 }
 
 impl Request<'_> {
@@ -250,7 +276,7 @@ impl Request<'_> {
             _ => Err(refusal(409, "dav_parent_missing")),
         };
         let resource = resolve(state, user, mapping, &self.path).await?;
-        let etag = lock::etag_pair(&self.path, &resource).map(|(_, etag)| etag);
+        let etag = lock::etag_pair(self.target, self.headers, &self.path, &resource).await?.map(|(_, etag)| etag);
         match resource {
             Resource::Missing { parent: Some(parent) } => Ok(Place { parent: parent_of(&parent)?, name, existing: None, etag }),
             Resource::Missing { parent: None } => Err(refusal(409, "dav_parent_missing")),
@@ -286,7 +312,8 @@ impl Request<'_> {
         if let Some(parent) = lock::parent_path(&self.path) {
             writes.push(Written::folder(&parent, entry, place.parent.as_deref()));
         }
-        let mut etags: Vec<(String, String)> = lock::etag_pair(self.target.path, source).into_iter().collect();
+        let mut etags: Vec<(String, String)> =
+            lock::etag_pair(self.target, self.headers, self.target.path, source).await?.into_iter().collect();
         // Fix round 1, M3: a tagged entity tag of the target is judged on the file that is there.
         etags.extend(place.etag.clone().map(|etag| (lock_path(&self.path), etag)));
         let checked = lock::check(self.target, self.headers, writes, &etags).await?;
@@ -407,7 +434,7 @@ impl Request<'_> {
         let removal = removal.as_ref();
         // One folder MOVE at a time in this instance: the check of the folders above the target and the write go under one
         // gate, so two MOVEs cannot each pass the check and then make a loop together (fix round 1, M1).
-        let _gate = state.moves.lock().await;
+        let gate = state.moves.enter().await;
         let id = id_of(row)?;
         if matches!(row.get(&entry.folder), Some(Value::Bool(true))) {
             self.check_cycle(entry, &id, place).await?;
@@ -417,15 +444,16 @@ impl Request<'_> {
         set.extend(hooked);
         ops.push(DataOp::Update { collection: entry.items.clone(), id, set, version: version_of(row) });
         let (data, also) = (user_data(state, user)?, removal.cloned());
-        let written = blocking(move || {
-            Ok(data.batch_also(ops, move |tx| {
-                if let Some(removal) = &also {
-                    removal.also_in(tx)?;
-                }
-                Ok(Ok::<(), ()>(()))
-            }))
-        })
-        .await?;
+        let written = gate
+            .run(move || {
+                Ok(data.batch_also(ops, move |tx| {
+                    if let Some(removal) = &also {
+                        removal.also_in(tx)?;
+                    }
+                    Ok(Ok::<(), ()>(()))
+                }))
+            })
+            .await?;
         self.after_write(entry, written.map(drop), removal)
     }
 

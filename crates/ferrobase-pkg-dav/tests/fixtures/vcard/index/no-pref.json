@@ -1,0 +1,15 @@
+{
+  "version": "4.0",
+  "values": {
+    "uid": "urn:uuid:0e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b",
+    "fullName": "Nina, No Pref",
+    "givenName": "Nina",
+    "familyName": "Pref",
+    "email": "nina.work@example.test",
+    "phone": "+1 555 0111",
+    "org": null,
+    "title": null,
+    "note": "Line one\nLine two; with a semicolon",
+    "kind": "individual"
+  }
+}

@@ -683,7 +683,8 @@ async fn enters_and_leaves_of_one_org_run_one_at_a_time() {
     assert_eq!(guarded("the leave", leaving).await.unwrap(), None);
     let read_only = app.read_only().unwrap();
     assert!(!read_only.is_on() && !read_only.is_held(), "the leave came last");
-    assert_eq!(write_note(&app, "after").await.status, 200);
+    let after = write_note(&app, "after").await;
+    assert_eq!(after.status, 200, "{after:?}");
     // The enter of the close runs the hook again.
     gate.add_permits(1);
     stop(&shard).await;
@@ -930,6 +931,42 @@ fn a_failed_stop_ends_the_shard_with_70() {
     assert_eq!(exit.code(), Some(70), "{}", shard.stderr.text());
     assert_eq!(shard.stderr.count(&["event=\"org_stop_failed\"", "org=acme"]), 1, "{}", shard.stderr.text());
     assert_eq!(shard.stderr.count(&["event=\"org_closed\"", "org=beta"]), 1, "the other org closed:\n{}", shard.stderr.text());
+}
+
+/// Ruling 10: the answer `stop_failed` goes out before the shard exits, also when it is ready only after the stop of
+/// the other orgs ended (the seam `--test-late-close-answer`). Mutation: the shard does not await the connections of its
+/// config socket → no answer.
+#[test]
+fn the_answer_of_a_failed_close_goes_out_before_the_shard_exits() {
+    let (acme, beta) = (Org::new("acme"), Org::new("beta"));
+    let mut shard = ShardChild::start_with(&[("FERROBASE_TEST_STOP_FAULT", "acme")], &["--test-late-close-answer"]);
+    for org in [&acme, &beta] {
+        assert_eq!(shard.request("/shard/open", &org.body()), (200, json!({"opened": true})), "{}", shard.stderr.text());
+    }
+    let (status, answer) = shard.request("/shard/close", &json!({"org": "acme"}));
+    assert_eq!((status, answer["error"]["code"].as_str()), (500, Some("stop_failed")), "{answer}");
+    let exit = shard.wait();
+    assert_eq!(exit.code(), Some(70), "{}", shard.stderr.text());
+}
+
+/// A long poll of the events ends when the stop of the shard ends, so that its connection does not hold the exit of the
+/// shard. The clock never moves: only the stop can end the poll. Mutation: the poll waits for its events and its time
+/// only → the poll is still pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_ends_a_poll_of_the_events() {
+    let (shard, _clock) = shard();
+    let acme = Org::new("acme");
+    open(&shard, &acme).await;
+    let name = acme.org();
+    // The events that the boot sent go first.
+    while {
+        let mut first = std::pin::pin!(shard.next_events(&name));
+        poll_once(&mut first).await.is_ready()
+    } {}
+    let mut poll = std::pin::pin!(shard.next_events(&name));
+    assert!(poll_once(&mut poll).await.is_pending(), "no event waits");
+    stop(&shard).await;
+    assert!(poll_once(&mut poll).await.is_ready(), "the stop ended the poll");
 }
 
 /// The review I2: a close that panics, whose caller went away, still quarantines its org and fails the shard: the

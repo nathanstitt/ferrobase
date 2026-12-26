@@ -177,9 +177,31 @@ fn app_password_cli_lists_and_revokes() {
     }
 }
 
+/// With no server, a write has the cap of the configuration (`writes.maxChangeBytes`), not the default: the disable of
+/// a user with a 1 MiB name is over a cap of 1 MiB.
+#[test]
+fn the_direct_path_takes_the_configured_change_cap() {
+    let data = ferrobase_testlog::private_tempdir();
+    create(data.path(), "alice@example.test", "member");
+    {
+        // Raw SQL: no CLI command makes a user of this size.
+        let conn =
+            ferrobase_data::connection::open_with_flags(data.path().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .expect("the database");
+        conn.execute("UPDATE users SET name = ?1", ["x".repeat(1024 * 1024)]).expect("the name");
+    }
+    let mut command = ferrobase(&["auth", "disable", "--user", "alice@example.test", "--json"]);
+    command.args(["--data", data.path().to_str().expect("a path"), "--public-url", PUBLIC_URL]);
+    let output = command.env("FERROBASE_WRITES_MAX_CHANGE_BYTES", "1048576").output().expect("the command");
+    assert_eq!(failed(&output), "write_too_large");
+    let disabled: bool = read_db(data.path()).query_row("SELECT disabled FROM users", [], |row| row.get(0)).expect("alice");
+    assert!(!disabled, "nothing of the write is stored");
+}
+
 /// Spec 26.1 and spec 28 `cli_without_server`: `create-user`, `disable` and `settings set` with no server. The rows
 /// have `_seq` and a tombstone as a system write gives; the events have the actor `cli`; a server that starts then
-/// serves the result.
+/// serves the result. `delete-user` needs the server (plan offboard, F7): with none it is `offboard_unavailable`, and
+/// the user stays.
 #[test]
 fn cli_without_server() {
     let data = ferrobase_testlog::private_tempdir();
@@ -190,7 +212,7 @@ fn cli_without_server() {
     let bob_id = bob["user"]["id"].as_str().expect("id").to_string();
     assert_eq!(carol["created"], true);
     ok(&auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], ""));
-    ok(&auth(data.path(), &["delete-user", "--user", &bob_id, "--json"], ""));
+    assert_eq!(failed(&auth(data.path(), &["delete-user", "--user", &bob_id, "--json"], "")), "offboard_unavailable");
     // `--app` gives the settings of the app's package.json on the direct path.
     let app = example_copy();
     ok(&auth(data.path(), &["settings", "set", "requireMfa", "true", "--json", "--app", app.path().to_str().expect("a path")], ""));
@@ -201,14 +223,13 @@ fn cli_without_server() {
             .expect("alice");
         assert!(seq > 0, "the system write gave the row a _seq");
         assert!(disabled);
-        // The delete keeps the row in the state "deleted" (spec 1c, section 6a), as a system write: a new `_seq`.
-        let deleted: (i64, bool, bool, Option<String>) = db
-            .query_row("SELECT _seq, deleted, disabled, email FROM users WHERE id = ?1", [&bob_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        // The refused delete changed nothing.
+        let kept: (bool, bool, Option<String>) = db
+            .query_row("SELECT deleted, disabled, email FROM users WHERE id = ?1", [&bob_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .expect("bob stays");
-        assert!(deleted.0 > 0, "the system write gave the row a _seq");
-        assert_eq!((deleted.1, deleted.2, deleted.3), (true, true, None), "the delete is the state deleted");
+        assert_eq!(kept, (false, false, Some("bob@example.test".to_string())), "bob is live");
         let actors: Vec<(String, Option<String>)> = db
             .prepare("SELECT event, actor FROM _auth_events ORDER BY id")
             .expect("events")
@@ -216,14 +237,20 @@ fn cli_without_server() {
             .expect("events")
             .collect::<rusqlite::Result<_>>()
             .expect("events");
-        for name in ["password.set", "user.disabled", "user.deleted", "mfa.required_changed"] {
+        for name in ["password.set", "user.disabled", "mfa.required_changed"] {
             let rows: Vec<_> = actors.iter().filter(|(event, _)| event == name).collect();
             assert!(!rows.is_empty(), "{name}: {actors:?}");
             assert!(rows.iter().all(|(_, actor)| actor.as_deref() == Some("cli")), "{name}: {actors:?}");
         }
+        assert!(actors.iter().all(|(event, _)| event != "user.deleted"), "no delete: {actors:?}");
     }
     let server = start_app(app.path(), data.path());
     assert!(data.path().join("control.sock").exists(), "the server made the control socket");
+    // The positive control: beside the server, the same delete runs.
+    ok(&auth(data.path(), &["delete-user", "--user", &bob_id, "--json"], ""));
+    let deleted: bool =
+        read_db(data.path()).query_row("SELECT deleted FROM users WHERE id = ?1", [&bob_id], |row| row.get(0)).expect("bob");
+    assert!(deleted, "the delete is the state deleted");
     let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "carol@example.test", "password": PASSWORD}));
     assert_eq!(status, 200, "{body}");
     // The org setting of the CLI: carol has no enrolment, so she must enrol (spec 19.1, rule 2).
@@ -409,6 +436,8 @@ fn setup_token_on_stderr() {
     let mut ready = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().expect("stdout")), &mut ready).expect("a line");
     assert!(ready.contains("\"ready\""), "{ready}");
+    // Only `ferrobase test-server` gives the token on stdout (plan test-e2e, ruling 5).
+    assert!(!ready.contains("setupToken"), "serve has no setup token in its ready line: {ready}");
     // The line is written before the ready line: it is in the pipe now. The server stops, and stderr ends.
     let stopped = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status().expect("kill");
     assert!(stopped.success());
@@ -608,6 +637,33 @@ fn cli_token_beside_server() {
     assert_eq!(status, 200);
 }
 
+/// Plan offboard, D4 and rulings C1, C2, C5: `delete-user` beside a server takes `--transfer-to` (an email, which the
+/// op resolves), `--options` and `--dry-run`, and prints the counts. A dry run changes nothing; an unknown target is
+/// `transfer_target_invalid`; `--options` that are no JSON object are refused.
+#[test]
+fn the_socket_op_and_the_cli_take_transfer_to() {
+    let data = ferrobase_testlog::private_tempdir();
+    let _server = start_app(Path::new(EXAMPLE), data.path());
+    let leaver = create(data.path(), "leaver@example.test", "member")["user"]["id"].as_str().expect("id").to_string();
+    create(data.path(), "heir@example.test", "member");
+    let deleted = |id: &str| -> bool {
+        read_db(data.path()).query_row("SELECT deleted FROM users WHERE id = ?1", [id], |row| row.get(0)).expect("a user")
+    };
+    let base = ["delete-user", "--user", "leaver@example.test", "--transfer-to", "heir@example.test", "--json"];
+    let dry = ok(&auth(data.path(), &[&base[..], &["--dry-run", "--options", r#"{"keep":true}"#]].concat(), ""));
+    assert_eq!(dry, json!({"reassigned": {}, "packages": {}, "dryRun": true}));
+    assert!(!deleted(&leaver), "the dry run changed nothing");
+    let unknown = ["delete-user", "--user", "leaver@example.test", "--transfer-to", "nobody@example.test", "--json"];
+    assert_eq!(failed(&auth(data.path(), &unknown, "")), "transfer_target_invalid");
+    assert_eq!(failed(&auth(data.path(), &[&base[..], &["--options", "[1]"]].concat(), "")), "invalid_request");
+    assert!(!deleted(&leaver));
+    assert_eq!(ok(&auth(data.path(), &base, "")), json!({"reassigned": {}, "packages": {}, "dryRun": false}));
+    assert!(deleted(&leaver));
+    let events = ok(&auth(data.path(), &["events", "--event", "user.deleted", "--json"], ""));
+    let detail = &events["events"][0]["detail"];
+    assert_eq!(detail["transfer_to"].as_str().map(str::len), Some(26), "the id of the heir: {events}");
+}
+
 /// An enrolment of the user `id` with 10 recovery codes, written with no server (a test fixture: the values are not a
 /// real secret or hash; `reset-mfa` only deletes them).
 fn enrol_rows(data: &Path, id: &str) {
@@ -669,7 +725,7 @@ async fn the_server_takes_a_token_in_hello() {
     let access = token["accessToken"].as_str().expect("accessToken");
     let (_client, ready) = ferrobase_sync::test_support::Client::connect_with_token(server.port(), access).await;
     assert_eq!(ready["user"], json!({"id": id, "role": "member"}), "{ready}");
-    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
     let (mut client, refused) = ferrobase_sync::test_support::Client::hello_with_token(server.port(), "not-a-token").await;
     assert_eq!(refused["code"], "invalid_token", "{refused}");
     assert_eq!(client.close_code().await, Some(4002));
@@ -740,6 +796,49 @@ fn cli_json_errors() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "{:?}", String::from_utf8_lossy(&output.stdout));
     assert!(String::from_utf8_lossy(&output.stderr).contains("not_found"));
+}
+
+/// The package-sessions design, R10: `ferrobase auth set-demo --user <email> --package demo` sets the demo marker,
+/// `--clear` clears it, each with its event of the actor `cli`. `--package` with `--clear`, and neither, is a usage error
+/// that writes nothing.
+#[test]
+fn set_demo_sets_and_clears() {
+    let data = ferrobase_testlog::private_tempdir();
+    // The default first role is the first of `auth.roles`, and a demo user cannot have it.
+    common::seed::write_private(&data.path().join("ferrobase.toml"), "[auth]\nroles = [\"owner\", \"member\"]\n");
+    let id = create(data.path(), "ann@example.test", "member")["user"]["id"].as_str().expect("an id").to_string();
+    let marker = |data: &Path| -> Option<String> {
+        read_db(data).query_row("SELECT demo_package FROM users WHERE id = ?1", [&id], |row| row.get(0)).expect("the row")
+    };
+    let set = ok(&auth(data.path(), &["set-demo", "--user", "ann@example.test", "--package", "demo", "--json"], ""));
+    assert_eq!(set["user"]["id"].as_str(), Some(id.as_str()), "{set}");
+    assert_eq!(marker(data.path()).as_deref(), Some("demo"));
+    for args in
+        [&["set-demo", "--user", "ann@example.test", "--package", "demo", "--clear"][..], &["set-demo", "--user", "ann@example.test"][..]]
+    {
+        let output = auth(data.path(), args, "");
+        assert_eq!(output.status.code(), Some(2), "{args:?}: a usage error: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert_eq!(marker(data.path()).as_deref(), Some("demo"), "a usage error writes nothing");
+    ok(&auth(data.path(), &["set-demo", "--user", "ann@example.test", "--clear", "--json"], ""));
+    assert_eq!(marker(data.path()), None);
+    let events = ok(&auth(data.path(), &["events", "--user", "ann@example.test", "--json"], ""));
+    let demo: Vec<(&str, &str, &str)> = events["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| event["event"].as_str().is_some_and(|name| name.starts_with("user.demo_")))
+        .map(|event| {
+            (
+                event["event"].as_str().unwrap_or_default(),
+                event["actor"].as_str().unwrap_or_default(),
+                event["detail"]["package"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let mut sorted = demo.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, [("user.demo_cleared", "cli", "demo"), ("user.demo_set", "cli", "demo")], "{events}");
 }
 
 /// Spec 26.3: `auth events` reads `_auth_events` with its filters.
@@ -1008,10 +1107,12 @@ fn cli_last_superuser_without_server() {
     for args in [
         &["set-superuser", "--user", "root@example.test", "--off", "--json"][..],
         &["disable", "--user", "root@example.test", "--json"][..],
-        &["delete-user", "--user", "root@example.test", "--json"][..],
     ] {
         assert_eq!(failed(&auth(data.path(), args, "")), "last_superuser", "{args:?}");
     }
+    // A delete needs the server (plan offboard, F7): it is refused before any check of the last superuser.
+    let args = ["delete-user", "--user", "root@example.test", "--json"];
+    assert_eq!(failed(&auth(data.path(), &args, "")), "offboard_unavailable");
     made("second@example.test");
     ok(&auth(data.path(), &["disable", "--user", "root@example.test", "--json"], ""));
 }

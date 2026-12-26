@@ -43,7 +43,10 @@ fn demo() -> PackageName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &audit_fixture::core_audit()).unwrap();
     schema.merge(Schema::from_compiled(&demo(), DEMO).unwrap()).unwrap();
-    schema.set_audit(AuditSet::new([(items(), AuditEntry { fields: vec!["title".into()], parent: None })]));
+    schema.set_audit(AuditSet::new([(
+        items(),
+        AuditEntry { fields: vec!["title".into()], redact: Vec::new(), parent: None, readers: ferrobase_data::AuditReaders::Rule },
+    )]));
     schema.validate().unwrap();
     schema
 }
@@ -86,19 +89,30 @@ fn origin() -> Origin {
 }
 
 impl Fx {
-    /// The `(op, record)` of each stored audit row, in id order, read on a reader.
+    /// The `(op, record)` of each stored audit row, in commit order (`_seq`, rowid), read on a reader. Not in id order:
+    /// the random part of an id puts two rows of the same millisecond in either order.
     fn audit_rows(&self) -> Vec<(String, String)> {
         self.db
             .read_for_tests(|conn| {
-                let mut statement = conn.prepare("SELECT op, record FROM audit ORDER BY id")?;
+                let mut statement = conn.prepare("SELECT op, record FROM audit ORDER BY _seq, rowid")?;
                 statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+            })
+            .unwrap()
+    }
+
+    /// The `changes` text of each stored audit row, in commit order.
+    fn audit_changes(&self) -> Vec<String> {
+        self.db
+            .read_for_tests(|conn| {
+                let mut statement = conn.prepare("SELECT changes FROM audit ORDER BY _seq, rowid")?;
+                statement.query_map([], |r| r.get(0))?.collect()
             })
             .unwrap()
     }
 
     /// The id of the first audit row.
     fn first_audit_id(&self) -> String {
-        self.db.read_for_tests(|conn| conn.query_row("SELECT id FROM audit ORDER BY id LIMIT 1", [], |r| r.get(0))).unwrap()
+        self.db.read_for_tests(|conn| conn.query_row("SELECT id FROM audit ORDER BY _seq, rowid LIMIT 1", [], |r| r.get(0))).unwrap()
     }
 
     fn title(&self, short: &str) -> Option<String> {
@@ -320,6 +334,8 @@ fn the_audit_writer_and_the_trim_still_write() {
     let (seq, step) = fx.db.system_write(Vec::new(), move |tx| trim_step(tx, cap, 1000)).unwrap();
     assert_eq!((step.deleted, step.examined, step.more), (2, 1, false));
     assert_eq!(fx.audit_rows(), [all("update")]);
+    let kept = fx.audit_changes();
+    assert!(kept.len() == 1 && kept[0].contains("third"), "the row of the last write stays: {kept:?}");
     let commits = fx.commits.lock().unwrap().clone();
     let commit = commits.iter().find(|commit| commit.seq == seq).expect("the trim commits");
     let gone = commit.changes.iter().filter(|change| change.collection == audit() && change.new.is_none()).count();

@@ -1,12 +1,12 @@
 // `push` of server code (plan 1e-7, Task 9; ruling 14). This text is part of the module `ferrobase:server` (see `web.rs`).
 //
 // `push.send` is one side request `{ op: 'push.send', h, users, devices, title, body, data, badge, sound, collapseKey,
-// ttlSeconds }` that `sideRequest` builds: the object has no prototype and every field is a primitive (`users`, `devices`
+// tag, ttlSeconds }` that `sideRequest` builds: the object has no prototype and every field is a primitive (`users`, `devices`
 // and `data` are JSON text of a copy with no prototype), so that no `toJSON` of the app can rewrite it. Each option is an
 // own data property: a getter or an inherited value is never read. This half checks the types, the counts and the
 // one-of rule; Rust checks them again, on the bytes that arrived.
 
-const PUSH_OPTIONS = ['users', 'devices', 'title', 'body', 'data', 'badge', 'sound', 'collapseKey', 'ttlSeconds']
+const PUSH_OPTIONS = ['users', 'devices', 'title', 'body', 'data', 'badge', 'sound', 'collapseKey', 'tag', 'ttlSeconds']
 const MAX_PUSH_USERS = 100
 const MAX_PUSH_DEVICES = 500
 const MAX_PUSH_DATA_PAIRS = 64
@@ -113,6 +113,7 @@ function pushFields(options) {
         badge: pushCount(options, 'badge'),
         sound: pushText(options, 'sound'),
         collapseKey: pushText(options, 'collapseKey'),
+        tag: pushText(options, 'tag'),
         ttlSeconds: pushCount(options, 'ttlSeconds'),
     }
 }
@@ -128,5 +129,33 @@ async function sendPush(P, options) {
     const fields = pushFields(options)
     // `askIn` throws the `FerrobaseError` of an answer with an error.
     const answer = await askIn(P, sideRequest('push.send', newSideHandle(), fields))
-    return { sent: answer.sent, failed: answer.failed, disabled: answer.disabled }
+    return { sent: answer.sent, failed: answer.failed, disabled: answer.disabled, devices: answer.devices }
+}
+
+/** The checked fields of `push.removeDevices`: exactly one of `users` and `devices`, with the counts of `push.send`. */
+function pushRemoveFields(options) {
+    if (!isPlainObject(options)) throw invalidPush('the options must be an object')
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && own[i] !== 'users' && own[i] !== 'devices') {
+            throw invalidPush(`${StringSlice(own[i], 0, 64)} is not an option of push.removeDevices`)
+        }
+    }
+    const users = pushIds(options, 'users', MAX_PUSH_USERS)
+    const devices = pushIds(options, 'devices', MAX_PUSH_DEVICES)
+    if ((users === null) === (devices === null)) throw invalidPush('give users or devices, and not both')
+    return { users, devices }
+}
+
+function pushRemoveDevices(P, options) {
+    // As `push.send`: it throws at once where that one does.
+    checkNotInSeed('push.removeDevices')
+    checkTimers('push.removeDevices')
+    return removeDevices(P, options)
+}
+
+async function removeDevices(P, options) {
+    const fields = pushRemoveFields(options)
+    const answer = await askIn(P, sideRequest('push.removeDevices', newSideHandle(), fields))
+    return { removed: answer.removed }
 }

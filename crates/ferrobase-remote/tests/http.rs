@@ -350,6 +350,38 @@ async fn retry_rules_of_once() {
     assert_eq!(paths(&cut), ["/call"]);
 }
 
+/// A 503 `hook_timeout` is not sent again, for a keyed write and for a read: the hook limits count CPU time, so a repeat
+/// passes the same limit again. The error comes at once with its code, its status and the limit of `reason` in the hint;
+/// the next answer of the server (a success) is never asked for.
+#[tokio::test]
+async fn a_hook_timeout_is_not_sent_again() {
+    let late = json!({"error": {"code": "hook_timeout", "message": "the server could not do this write in time", "reason": "record"}});
+    for kind in [RequestKind::Keyed, RequestKind::Read] {
+        let server = FakeServer::start(vec![Reply::json(503, &late, "req-late"), Reply::json(200, &json!({"seq": 4}), "req-ok")]).await;
+        let waits = Waits::default();
+        let client = client_with(&server.url(), None, &waits).unwrap();
+        let result = guarded(client.json(Method::POST, "/write", Some(json!({"ops": []})), kind, HeaderMap::new())).await;
+        let error = error_of(result);
+        assert_eq!(
+            (error.code.as_str(), error.exit, error.status, error.hint.as_deref()),
+            ("hook_timeout", Exit::Unavailable, Some(503), Some("reason: record")),
+            "{kind:?}"
+        );
+        assert_eq!(paths(&server), ["/write"], "{kind:?}");
+        assert_eq!(waits.taken(), Vec::<Duration>::new(), "{kind:?}");
+    }
+    // The rule is by code: a 503 `server_busy` is still sent again, and the next answer comes.
+    let busy = json!({"error": {"code": "server_busy", "message": "the server is busy; send the write again"}});
+    for kind in [RequestKind::Keyed, RequestKind::Read] {
+        let server = FakeServer::start(vec![Reply::json(503, &busy, "req-busy"), Reply::json(200, &json!({"seq": 4}), "req-ok")]).await;
+        let waits = Waits::default();
+        let client = client_with(&server.url(), None, &waits).unwrap();
+        let result = guarded(client.json(Method::POST, "/write", Some(json!({"ops": []})), kind, HeaderMap::new())).await;
+        assert_eq!(result.map(|answer| answer.body).map_err(|error| error.code), Ok(json!({"seq": 4})), "{kind:?}");
+        assert_eq!(paths(&server), ["/write", "/write"], "{kind:?}");
+    }
+}
+
 /// H4 on the wire, `Keyed`: a 429 and then an answer gives the answer; three cuts give `unknown_outcome`, and each try
 /// has the same key.
 #[tokio::test]
@@ -454,6 +486,15 @@ async fn answers() {
 
     let small = get(&url, "/g", RequestKind::Read).await.map(|answer| answer.body);
     assert_eq!(small.map_err(|error| error.code), Ok(json!({"a": 1})));
+}
+
+/// The error body of a route that committed can be too large to read; the header still names the commit.
+#[tokio::test]
+async fn an_error_answer_that_is_too_large_keeps_its_seq() {
+    let large = vec![b' '; 16 * 1024 * 1024 + 1];
+    let server = FakeServer::start(vec![Reply::raw(422, &[("ferrobase-seq", "7")], &large)]).await;
+    let error = error_of(get(&server.url(), "/a", RequestKind::Read).await);
+    assert_eq!((error.code.as_str(), error.status, error.seq), ("invalid_answer", Some(422), Some(7)));
 }
 
 /// H10: `Debug` of a request body shows its length and type, never its bytes (a sign-in body holds a password).

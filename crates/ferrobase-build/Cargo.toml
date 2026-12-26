@@ -39,6 +39,8 @@ oxc_resolver.workspace = true
 # `semantic`: the scope analysis of the importer search of dev mode (`dev/exports.rs`).
 oxc = { workspace = true, features = ["ast_visit", "semantic"] }
 serde_json.workspace = true
+# The one JSON parse boundary: the JSON files of an app and of its packages parse through it.
+ferrobase-json = { path = "../ferrobase-json" }
 # The comments and trailing commas of a tsconfig, for its `extends` chain (`schema_bundle::read_files`). The version
 # of `oxc_resolver`'s, which reads the same files.
 json-strip-comments = "=3.1.3"
@@ -100,6 +102,10 @@ oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+# `mkfifo`: a `HEAD` that is a FIFO, as a safe call (the build identity tests). The version of Cargo.lock.
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs"] }
 
 # All integration tests in one binary: each test binary links the whole dependency tree.
 [[test]]

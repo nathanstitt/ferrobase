@@ -125,7 +125,7 @@ impl Auth {
 
     /// R8 (spec 19.3): the first factor of the caller's user, and for a user with a complete TOTP enrolment the second
     /// factor too, set `proved_at` of the caller's session; a proof with the second factor also sets `mfa_at`, so that
-    /// R27 and R28 take it (review 24, item 2). The second factor is checked by [`check_second_factor`] in the write:
+    /// R27 and R28 take it (review 24, item 2). The second factor is checked by `check_second_factor` in the write:
     /// a used recovery code writes `mfa.recovery_used` and sends the notice mail; a wrong code counts in the user's
     /// counter in the database (review 25, items 1 and 4). Class A counts a failure by the account name and by the
     /// client address, and a failure is the event `sign_in.failed`. An impersonation session and an API token cannot
@@ -341,6 +341,36 @@ impl Auth {
         if caller.kind != SessionKind::User {
             return Err(AuthError::new("reauth_required", 403, "this kind of session has no proof of the user"));
         }
+        match self.proof_check(caller)? {
+            ProofCheck::Valid(_) => Ok(()),
+            ProofCheck::NoSecondFactor => Err(AuthError::new(
+                "reauth_required",
+                403,
+                "the route needs a proof of the second factor in the last minutes; call /reauth",
+            )),
+            ProofCheck::Stale => Err(AuthError::new("reauth_required", 403, "the route needs a proof of the last minutes; call /reauth")),
+        }
+    }
+
+    /// The end of the step-up proof of `caller` (plan G16 PR 2, ruling 21). When [`Auth::require_step_up`] passes, it
+    /// is `proved_at + auth.stepUpMinutes`. It is `None` when the proof is stale or has no second factor. It is also
+    /// `None` when the caller is not the session of a user.
+    ///
+    /// # Errors
+    ///
+    /// `session_ended`, `storage`.
+    pub fn step_up_until(&self, caller: &Caller) -> AuthResult<Option<i64>> {
+        if caller.kind != SessionKind::User {
+            return Ok(None);
+        }
+        Ok(match self.proof_check(caller)? {
+            ProofCheck::Valid(until) => Some(until),
+            ProofCheck::NoSecondFactor | ProofCheck::Stale => None,
+        })
+    }
+
+    /// The read and the checks of a step-up proof of a session of a user.
+    fn proof_check(&self, caller: &Caller) -> AuthResult<ProofCheck> {
         let (session, user) = (caller.session.clone(), caller.user.to_string());
         let found: Option<(i64, Option<i64>, bool)> = self
             .db
@@ -359,18 +389,24 @@ impl Auth {
         // For a user with TOTP, the last proof must have had the second factor too, on each `step` route (review 26,
         // item 1): a proof of the password only, from before the enrolment, is no proof.
         if enrolled && mfa_at.is_none_or(|mfa_at| mfa_at < proved_at) {
-            return Err(AuthError::new(
-                "reauth_required",
-                403,
-                "the route needs a proof of the second factor in the last minutes; call /reauth",
-            ));
+            return Ok(ProofCheck::NoSecondFactor);
         }
         // A proof "in the future" (the clock went back after it) is no proof: its age is never negative (review 10,
         // item 5).
         let age = self.timer.now_ms().saturating_sub(proved_at);
         if !(0..=self.step_up_ms()).contains(&age) {
-            return Err(AuthError::new("reauth_required", 403, "the route needs a proof of the last minutes; call /reauth"));
+            return Ok(ProofCheck::Stale);
         }
-        Ok(())
+        Ok(ProofCheck::Valid(proved_at.saturating_add(self.step_up_ms())))
     }
+}
+
+/// What the check of a step-up proof found.
+enum ProofCheck {
+    /// The proof is valid until this time, in milliseconds.
+    Valid(i64),
+    /// The user has TOTP, and the last proof had no second factor.
+    NoSecondFactor,
+    /// The proof is older than `auth.stepUpMinutes`, or in the future.
+    Stale,
 }

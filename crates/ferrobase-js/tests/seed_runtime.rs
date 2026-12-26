@@ -138,7 +138,9 @@ fn two_package_pool() -> Arc<Pool> {
         access,
         grants: Default::default(),
         build_id: "seed-runtime".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     match Pool::start_with_timer(bundle, Arc::new(support::pool_schema()), seeded(), support::TestTimer::held()) {
         Ok(pool) => pool,
@@ -194,13 +196,8 @@ jobs.define('issue', async () => codes.issue({ purpose: 'login', subject: 'u', t
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer,
-        clock: Arc::new(TestClock::at(SEED_EPOCH_MS)),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options =
+        Options { durability: Durability::Off, hook_timer: timer, clock: Arc::new(TestClock::at(SEED_EPOCH_MS)), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), Schema::clone(&schema), options).unwrap_or_else(|error| panic!("{error:?}"));
     let ddl = data_support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl))

@@ -279,7 +279,8 @@ pub(crate) fn setting(app: &Path, option: ReactCompiler) -> Result<Setting, Buil
     let path = app.join("package.json");
     match std::fs::read_to_string(&path) {
         Ok(text) => {
-            let package: serde_json::Value = serde_json::from_str(&text).map_err(|error| config(&format!("not valid JSON: {error}")))?;
+            let package: serde_json::Value =
+                ferrobase_json::from_str(&text).map_err(|error| config(&format!("not valid JSON: {error}")))?;
             match ferrobase_config::app_key(&package, ferrobase_config::AppKey::ReactCompiler)
                 .map_err(|_| config("ferrobase must be an object"))?
             {
@@ -381,7 +382,7 @@ fn runtime_problem(root: &Path, entry: &Path) -> Result<Option<String>, BuildErr
 fn compiler_runtime(root: &Path) -> Result<Option<PathBuf>, BuildError> {
     let path = root.join("package.json");
     let text = std::fs::read_to_string(&path).map_err(|source| BuildError::Io { action: "read", path: path.clone(), source })?;
-    let package: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let package: serde_json::Value = ferrobase_json::from_str(&text).unwrap_or_default();
     let file = match package.get("exports") {
         Some(exports) => {
             let mut target = exports.get("./compiler-runtime");
@@ -539,7 +540,7 @@ fn root_version(root: &Path, name: &str) -> Result<String, VersionError> {
     let path = root.join("package.json");
     let text = std::fs::read_to_string(&path).map_err(|source| VersionError::Read { path: path.clone(), source })?;
     let invalid = |reason: String| VersionError::Invalid { path: path.clone(), reason };
-    let package: serde_json::Value = serde_json::from_str(&text).map_err(|e| invalid(format!("is not JSON: {e}")))?;
+    let package: serde_json::Value = ferrobase_json::from_str(&text).map_err(|e| invalid(format!("is not JSON: {e}")))?;
     match package.get("version").and_then(serde_json::Value::as_str) {
         Some(version) => Ok(version.to_string()),
         None => Err(invalid(format!("has no version; reinstall {name}"))),
@@ -1283,6 +1284,7 @@ mod tests {
             companion: Some("@acme/x-client".into()),
             companion_missing: None,
             routes: Some("routes".into()),
+            public_routes: None,
             nav: None,
             settings: Vec::new(),
             help: None,

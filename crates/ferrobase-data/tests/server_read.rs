@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Direction, Expr, ExprError, MAX_FIND_ROWS, Nulls, Op, Options, OrderError, OrderTerm, PackageName,
-    QueryError, Row, RowId, Scalar, Schema, User, Value, test_id,
+    Authority, ByteStop, CollectionName, Database, Direction, Expr, ExprError, MAX_FIND_ROWS, Nulls, Op, Options, OrderError, OrderTerm,
+    PackageName, QueryError, Row, RowId, Scalar, Schema, User, Value, test_id,
 };
 use serde_json::json;
 
@@ -488,4 +488,143 @@ fn stored_rows_gives_none_for_a_row_that_the_user_cannot_read() {
     write(&db, vec![Op::Insert { collection: hidden(), row: title }]);
     let rows = db.stored_rows(&alice(), &[(hidden(), RowId::from(test_id("h1").as_str()))]).unwrap();
     assert_eq!(rows, vec![None]);
+}
+
+/// The stored bytes of a row read with full authority (every column, and `_version`): the byte length of a text, 8 for
+/// an integer or a boolean (SQLite stores it as an integer), 0 for null.
+fn stored_bytes(row: &Row) -> u64 {
+    row.values()
+        .map(|value| match value {
+            Value::Null => 0,
+            Value::Bool(_) | Value::Int(_) | Value::Real(_) => 8,
+            Value::Text(text) => text.len() as u64,
+            Value::Json(json) => panic!("the tests of find_within write no json value: {json}"),
+            Value::StoredJson(json) => panic!("the tests of find_within write no json value: {}", json.text()),
+        })
+        .sum()
+}
+
+/// The stored bytes of the note `name`, from a read with full authority.
+fn bytes_of(db: &Database, name: &str) -> u64 {
+    let row = db.get_record(&Authority::Full, &notes(), &RowId::from(test_id(name).as_str())).unwrap();
+    stored_bytes(&row.unwrap_or_else(|| panic!("the note {name} is stored")))
+}
+
+fn bound(bytes: u64) -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(bytes).unwrap()
+}
+
+/// The notes `w1`, `w2`, `w3` of alice, each with a `title` of 1,000 bytes.
+fn wide_notes(db: &Database) {
+    let title = "a".repeat(1_000);
+    write(db, ["w1", "w2", "w3"].iter().map(|name| note(name, &alice(), &[("title", text(&title))])).collect());
+}
+
+/// Y1: the read adds rows while the sum of their stored bytes is at most the bound; the first row that does not fit is
+/// named. Twin: a bound of all the bytes gives all the rows and no stop.
+#[test]
+fn find_within_stops_before_the_byte_bound() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    wide_notes(&db);
+    let [w1, w2, w3] = ["w1", "w2", "w3"].map(|name| bytes_of(&db, name));
+    assert!(w1 > 1_000 && w2 > 1_000 && w3 > 1_000, "{w1} {w2} {w3}");
+    let read = db.find_records_within(&Authority::Full, &notes(), None, &[], 50, bound(w1 + w2 + 1)).unwrap();
+    assert_eq!(ids(&read.rows), sorted(&["w1", "w2"]));
+    assert_eq!(read.stop, Some(ByteStop { next: RowId::from(test_id("w3").as_str()), next_bytes: w3 }));
+    let read = db.find_records_within(&Authority::Full, &notes(), None, &[], 50, bound(w1 + w2 + w3)).unwrap();
+    assert_eq!(ids(&read.rows), sorted(&["w1", "w2", "w3"]));
+    assert_eq!(read.stop, None);
+}
+
+/// Y2: a row alone above the bound gives no row and a stop that names it.
+#[test]
+fn a_row_alone_above_the_bound_is_named() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    wide_notes(&db);
+    let w1 = bytes_of(&db, "w1");
+    let read = db.find_records_within(&Authority::Full, &notes(), None, &[], 50, bound(w1 - 1)).unwrap();
+    assert!(read.rows.is_empty(), "{:?}", ids(&read.rows));
+    let stop = read.stop.expect("the bound stops the read at the first row");
+    assert_eq!(stop.next, RowId::from(test_id("w1").as_str()));
+    assert_eq!(stop.next_bytes, w1);
+    assert!(stop.next_bytes > w1 - 1);
+}
+
+/// Y3: a read that stops at `limit` has no byte stop.
+#[test]
+fn the_limit_is_not_a_byte_stop() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    wide_notes(&db);
+    let read = db.find_records_within(&Authority::Full, &notes(), None, &[], 2, bound(u64::MAX)).unwrap();
+    assert_eq!(ids(&read.rows), sorted(&["w1", "w2"]));
+    assert_eq!(read.stop, None);
+}
+
+/// Y4: the measure is of stored bytes, not of characters: a `title` of 500 `é` counts 1,000.
+#[test]
+fn the_bytes_are_stored_bytes() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let title = "é".repeat(500);
+    assert_eq!(title.len(), 1_000);
+    write(&db, vec![note("e1", &alice(), &[("title", text(&title))])]);
+    let e1 = bytes_of(&db, "e1");
+    assert!(e1 > 1_000, "{e1}");
+    // Between the bytes with the title as 500 characters and as 1,000 bytes.
+    let read = db.find_records_within(&Authority::Full, &notes(), None, &[], 50, bound(e1 - 1)).unwrap();
+    assert!(read.rows.is_empty(), "{:?}", ids(&read.rows));
+    assert_eq!(read.stop, Some(ByteStop { next: RowId::from(test_id("e1").as_str()), next_bytes: e1 }));
+    let read = db.find_records_within(&Authority::Full, &notes(), None, &[], 50, bound(e1)).unwrap();
+    assert_eq!(ids(&read.rows), sorted(&["e1"]));
+    assert_eq!(read.stop, None);
+}
+
+/// Y5 (S36): a member's read. Bob's private note between two readable notes is not read, not counted and not named; a
+/// field that the field read rule hides is counted (the bound is the bytes of the full rows) but not returned.
+#[test]
+fn find_within_keeps_the_rules() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let wide = "b".repeat(1_000);
+    write(
+        &db,
+        vec![
+            note("r1", &alice(), &[]),
+            note("r2", &bob(), &[("private", Value::Bool(true)), ("title", text(&wide)), ("secret", text("hidden"))]),
+            note("r3", &bob(), &[("secret", text("sb"))]),
+        ],
+    );
+    let visible = bytes_of(&db, "r1") + bytes_of(&db, "r3");
+    let read = db.find_records_within(&as_alice(), &notes(), None, &[], 50, bound(visible)).unwrap();
+    assert_eq!(ids(&read.rows), sorted(&["r1", "r3"]));
+    assert_eq!(read.stop, None);
+    let r3 = read.rows.iter().find(|row| row["id"] == text(&test_id("r3"))).expect("alice reads bob's public note");
+    assert!(!r3.contains_key("secret") && !r3.contains_key("vault"), "{r3:?}");
+    // Twin: one byte less stops at r3, and the stop names r3, never r2.
+    let read = db.find_records_within(&as_alice(), &notes(), None, &[], 50, bound(visible - 1)).unwrap();
+    assert_eq!(ids(&read.rows), sorted(&["r1"]));
+    assert_eq!(read.stop.map(|stop| stop.next), Some(RowId::from(test_id("r3").as_str())));
+}
+
+/// Y8: a `limit` of 0 or above `MAX_FIND_ROWS` is `invalid_order`; twin: 1 and `MAX_FIND_ROWS` pass.
+#[test]
+fn a_limit_out_of_range_is_refused() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    wide_notes(&db);
+    for limit in [0, MAX_FIND_ROWS + 1] {
+        for authority in [Authority::Full, as_alice()] {
+            let read = db.find_records_within(&authority, &notes(), None, &[], limit, bound(u64::MAX));
+            let refused = QueryError::InvalidOrder(OrderError::LimitOutOfRange { max: MAX_FIND_ROWS });
+            assert_eq!(read.as_ref().err(), Some(&refused), "{limit}: {:?}", read.as_ref().map(|read| ids(&read.rows)));
+            assert_eq!(refused.code(), "invalid_order");
+        }
+    }
+    let read = db.find_records_within(&Authority::Full, &notes(), None, &[], 1, bound(u64::MAX)).unwrap();
+    assert_eq!(ids(&read.rows), sorted(&["w1"]));
+    let read = db.find_records_within(&Authority::Full, &notes(), None, &[], MAX_FIND_ROWS, bound(u64::MAX)).unwrap();
+    assert_eq!(ids(&read.rows), sorted(&["w1", "w2", "w3"]));
 }

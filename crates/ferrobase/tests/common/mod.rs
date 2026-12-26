@@ -15,6 +15,10 @@ pub mod in_process;
 #[allow(dead_code, reason = "a part of the test binaries write the manifest of a package")]
 pub mod manifest;
 
+pub mod operator_scene;
+
+pub mod raw_http;
+
 #[allow(dead_code, reason = "only tests/seed_run.rs runs the seed command")]
 pub mod seed;
 
@@ -191,6 +195,22 @@ pub fn start_test_server(app: &Path, data: &Path) -> Server {
     start_command(&mut command)
 }
 
+/// The control token of the ready line `ready` of `ferrobase test-server`: the prefix `fbc_` and 43 characters of
+/// base64url (32 random bytes).
+pub fn control_token_of(ready: &serde_json::Value) -> &str {
+    let token = ready["controlToken"].as_str().unwrap_or_else(|| panic!("no controlToken: {ready}"));
+    assert!(token.strip_prefix("fbc_").is_some_and(|rest| rest.len() == 43), "{token}");
+    token
+}
+
+/// A `POST` of the control route `path` of the `ferrobase test-server` at `url`, with the headers that its control guard
+/// wants: JSON and the control token of its ready line `ready`.
+pub fn control_post(url: &str, ready: &serde_json::Value, path: &str) -> ureq::Request {
+    ureq::post(&format!("{url}{path}"))
+        .set("Content-Type", "application/json")
+        .set(ferrobase::test_server::CONTROL_HEADER, control_token_of(ready))
+}
+
 /// The public URL of the test servers: the port is 0, so the URL has none. A local origin, which the sync server
 /// lets in anyway.
 pub const PUBLIC_URL: &str = "http://localhost";
@@ -271,6 +291,70 @@ pub fn token_for(data: &Path, name: &str) -> String {
     }
     assert_eq!(answer["ok"], true, "{answer}");
     answer["result"]["accessToken"].as_str().unwrap().to_string()
+}
+
+/// The settings of a test of package sessions: the roles `owner, admin, member, guest`, the manager role `admin` and the
+/// first role `owner`, so that `guest` is a role that a package session may have. Written to `<data>/ferrobase.toml`.
+pub fn write_session_roles(data: &Path) {
+    let settings = data.join("ferrobase.toml");
+    let text = "[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [\"admin\"]\nfirstRole = \"owner\"\n";
+    std::fs::write(&settings, text).unwrap();
+    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+/// A live demo session of `package` for a new `guest` with the test id of `name`, on the server at `url` of `data`
+/// (with the roles of [`write_session_roles`]): `create-user`, `set-demo`, then the route `POST /api/<package>/start`
+/// of the package starts the session. Returns the session id and the refresh token.
+pub fn demo_session(url: &str, data: &Path, package: &str, name: &str) -> (String, String) {
+    let id = demo_user(data, package, name);
+    let body = serde_json::json!({"user": id}).to_string();
+    let answer = ureq::post(&format!("{url}/api/{package}/start")).set("content-type", "application/json").send_string(&body);
+    let text = answer.unwrap_or_else(|error| panic!("the start of {package}: {error}")).into_string().unwrap();
+    let started: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"));
+    let session = started["session"]["id"].as_str().unwrap_or_else(|| panic!("no session: {started}")).to_string();
+    let refresh = started["refreshToken"].as_str().unwrap_or_else(|| panic!("no refresh token: {started}")).to_string();
+    (session, refresh)
+}
+
+/// A new `guest` with the test id of `name` and the demo marker of `package`, in `data` (with the roles of
+/// [`write_session_roles`]): `create-user`, then `set-demo`. Returns the id.
+pub fn demo_user(data: &Path, package: &str, name: &str) -> String {
+    let id = test_id(name);
+    let email = format!("{name}@example.test");
+    let created = auth_json(
+        data,
+        &["create-user", "--id", &id, "--email", &email, "--role", "guest", "--password-stdin"],
+        "a long password of a test user\n",
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let marked = auth_json(data, &["set-demo", "--user", &id, "--package", package], "");
+    assert_eq!(marked["ok"], true, "{marked}");
+    id
+}
+
+/// The `ended_reason` of the session row `id` in the database of `data`; `None` while the session is live.
+pub fn session_end(data: &Path, id: &str) -> Option<String> {
+    let conn =
+        ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.query_row("SELECT ended_reason FROM _sessions WHERE id = ?1", [id], |row| row.get(0)).unwrap()
+}
+
+/// The status and the error code of R3 (`POST /api/auth/refresh`) of `refresh` on the server at `url`.
+pub fn refresh_code(url: &str, refresh: &str) -> (u16, String) {
+    let (status, value) = refresh_answer(url, refresh);
+    (status, value["error"]["code"].as_str().unwrap_or_default().to_string())
+}
+
+/// The status and the JSON body of R3 (`POST /api/auth/refresh`) of `refresh` on the server at `url`.
+pub fn refresh_answer(url: &str, refresh: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({"refreshToken": refresh}).to_string();
+    let answer = ureq::post(&format!("{url}/api/auth/refresh")).set("content-type", "application/json").send_string(&body);
+    let (status, text) = match answer {
+        Ok(response) => (response.status(), response.into_string().unwrap()),
+        Err(ureq::Error::Status(status, response)) => (status, response.into_string().unwrap()),
+        Err(error) => panic!("R3: {error}"),
+    };
+    (status, serde_json::from_str(&text).unwrap_or_default())
 }
 
 /// A socket of the user with the test id of `name` to the server on `port` of `data`: `hello` with a token of

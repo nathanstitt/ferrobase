@@ -4,7 +4,7 @@
 //! - A relative wait, [`Timer::sleep`]: a length of time, such as a limit of 10 s or the period of a trim or of a
 //!   reload. The system timer measures it on the monotonic clock, so a change of the wall clock does not stretch it
 //!   or cut it. [`every`] and each relative limit use it.
-//! - An absolute wait, [`Timer::sleep_until`]: a point of the wall clock, such as the expiry of a token. The system
+//! - An absolute wait, `Timer::sleep_until`: a point of the wall clock, such as the expiry of a token. The system
 //!   timer sleeps in steps of at most [`MAX_STEP`] and reads the wall clock after each, so a jump forward or a
 //!   suspend ends it at the next step, and a clock that goes back never ends it early.
 use std::{future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc, time::Duration};
@@ -58,6 +58,24 @@ impl<C: Clock + Clone + 'static> Clock for WallTimer<C> {
 }
 
 impl<C: Clock + Clone + 'static> Timer for WallTimer<C> {
+    fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(tokio::time::sleep(length))
+    }
+}
+
+/// The timer of `test-server` (plan test-e2e, Task 5b): the wall time and the absolute waits of the shifted clock, so an
+/// advance moves the expiry of a token and ends a wait for it at once. A relative wait (a limit, a period) stays on
+/// tokio's monotonic clock: an advance does not cut it.
+impl Timer for ferrobase_data::ShiftedClock {
+    fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(tokio::time::sleep(length))
+    }
+}
+
+/// The timer of the auth of a fresh seed run (plan test-e2e, Task 5b fix round 1): the time and the absolute waits of the
+/// seed clock, so each auth row of the snapshot carries a seed-clock time. A relative wait (the period of the trim) stays
+/// on tokio's monotonic clock.
+impl Timer for ferrobase_data::seed::SeedClock {
     fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         Box::pin(tokio::time::sleep(length))
     }

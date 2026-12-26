@@ -3,7 +3,7 @@
 //! transaction server over a map of rows (`MemoryTx`).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{
@@ -17,6 +17,33 @@ use ferrobase_js::{
 
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
 pub const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The wait of a helper of this module that runs now, and its call site, for the line of the watchdog of a child
+/// (`in_child`): that watchdog starts first, so with the same guard it fires before the guard of the wait, and without
+/// this label its line does not say which wait hung. A static, not a value passed to each helper: the helpers record it
+/// with no new parameter at their many call sites, and a child runs one test (`--test-threads 1`), so the label is the
+/// wait of that test. In the parent the tests of the binary share it, and nothing reads it there.
+static WAITING: Mutex<Option<String>> = Mutex::new(None);
+
+/// The record of a wait in [`WAITING`]; its drop puts back the wait around it.
+#[must_use]
+pub struct Waiting {
+    around: Option<String>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        *WAITING.lock().unwrap_or_else(PoisonError::into_inner) = self.around.take();
+    }
+}
+
+/// Records the wait `what` at the call site of the helper, until the drop of the value.
+#[track_caller]
+pub fn waiting(what: &str) -> Waiting {
+    let at = std::panic::Location::caller();
+    let label = format!("{what} at {}:{}", at.file(), at.line());
+    Waiting { around: WAITING.lock().unwrap_or_else(PoisonError::into_inner).replace(label) }
+}
 
 /// The name of each runtime thread (`ferrobase_log::thread` in `runtime.rs`): `TestTimer::advance` moves its CPU clock.
 pub const RUNTIME_THREAD: &str = "ferrobase-js";
@@ -89,7 +116,18 @@ impl HookTimer for TestTimer {
 
 /// A bundle of the text `code`.
 pub fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
+    single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
+}
+
+/// `Bundle::single` of `code` after the fingerprint step of the server build (ruling B of g88): each `hooks.after` call
+/// gets the hash of its function, as a built bundle gives it. A test of the code with no hash calls `Bundle::single`.
+pub fn single(package: ferrobase_data::PackageName, code: impl Into<String>, map: Option<String>, build_id: &str) -> Bundle {
+    Bundle::single(package, fingerprinted(&code.into()), map, build_id)
+}
+
+/// The text `code` after the fingerprint step of the server build. A refusal of the step fails the test.
+pub fn fingerprinted(code: &str) -> String {
+    ferrobase_build::fingerprint_server_code(code).unwrap_or_else(|refusal| panic!("the build refuses the test code: {refusal}"))
 }
 
 /// The shared kind of the tests: 8 calls, 16 MiB for each call, a turn limit of 1 h, no idle runtime. A test names
@@ -131,6 +169,26 @@ pub fn call_runtime_end(code: &str) -> (Vec<ferrobase_js::RawRegistration>, Call
 
 /// The input of a call: an empty context object.
 pub const NO_INPUT: &str = "{}";
+
+/// JS that fills the heap inside `try`, then queues a promise job when `resolve` is true, frees the fill and awaits a
+/// promise that never settles. Before G125 QuickJS threw `null` at the limit, which `catch` took, and dropped the job
+/// that did not fit. Now the first refusal ends the script.
+pub fn dropped_job(resolve: bool) -> String {
+    let resolve = if resolve { "resolve()\n" } else { "" };
+    format!(
+        "let resolve
+const gate = new Promise((done) => {{ resolve = done }})
+const after = gate.then(() => 'ran')
+const slots = new Array(4096).fill(0)
+let chain = null
+for (;;) {{ try {{ chain = {{ next: chain }} }} catch {{ break }} }}
+for (let i = 0; i < slots.length; i++) {{ try {{ slots[i] = 'x' + i }} catch {{ break }} }}
+{resolve}chain = null
+slots.fill(0)
+await after
+"
+    )
+}
 
 /// The job function at `index` of the registrations.
 pub fn job(index: usize) -> CallTarget {
@@ -181,6 +239,7 @@ impl Driver {
             input: input.to_string(),
             origin: Origin::new(format!("call-{id}"), None),
             deadline,
+            run_limit: None,
             cpu: None,
             events: events.into(),
             // The context of the test thread: the events of the turns of the call go to its capture.
@@ -188,6 +247,8 @@ impl Driver {
             clock: None,
             permits: None,
             turn_limit: None,
+            memory_bytes: None,
+            ahead: false,
         }
     }
 
@@ -205,6 +266,14 @@ impl Driver {
         assert!(thread.begin(call).is_ok(), "the thread ended before the begin of call {id}");
     }
 
+    /// Begins the top-level call `id` of `target` with the memory limit `memory` (`CallStart::memory_bytes`).
+    pub fn begin_with_memory(&mut self, thread: &RuntimeThread, id: u64, target: CallTarget, memory: Option<usize>) {
+        let deadline = self.far();
+        let mut call = self.call(id, None, target, NO_INPUT, deadline);
+        call.memory_bytes = memory;
+        assert!(thread.begin(call).is_ok(), "the thread ended before the begin of call {id}");
+    }
+
     /// Begins a call.
     pub fn begin_with(&mut self, thread: &RuntimeThread, id: u64, parent: Option<u64>, target: CallTarget, input: &str, deadline: Instant) {
         let call = self.call(id, parent, target, input, deadline);
@@ -212,7 +281,9 @@ impl Driver {
     }
 
     /// The next event of the call `id`; `None` when its channel disconnected. A wait past `HANG_GUARD` fails the test.
+    #[track_caller]
     pub fn next(&mut self, id: u64) -> Option<CallEvent> {
+        let _waiting = waiting(&format!("Driver::next of call {id}"));
         let receiver = self.receivers.get(&id).unwrap_or_else(|| panic!("no call {id}"));
         let seen = match receiver.recv_timeout(HANG_GUARD) {
             Ok(event) => Some(event),
@@ -349,6 +420,12 @@ pub fn in_child(name: &str) -> bool {
 
 /// As `in_child`, with the environment variable `variable`.
 pub fn in_child_of(variable: &str, name: &str) -> bool {
+    in_child_guarded(variable, name, HANG_GUARD)
+}
+
+/// As `in_child_of`, with the watchdog `guard` in place of `HANG_GUARD`: for a child whose step waits longer than
+/// `HANG_GUARD` by design (the wait of the host for a load is the wall backstop of its limit plus `THREAD_GRACE`).
+pub fn in_child_guarded(variable: &str, name: &str, guard: Duration) -> bool {
     if std::env::var(variable).ok().as_deref() != Some(name) {
         return false;
     }
@@ -357,8 +434,10 @@ pub fn in_child_of(variable: &str, name: &str) -> bool {
     let (keep, never) = std::sync::mpsc::channel::<()>();
     std::mem::forget(keep);
     ferrobase_log::spawn_thread(move || {
-        if never.recv_timeout(HANG_GUARD).is_err() {
-            println!("WATCHDOG: a step of the child did not return");
+        if never.recv_timeout(guard).is_err() {
+            let wait = WAITING.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let wait = wait.unwrap_or_else(|| "no wait of the support module".to_string());
+            println!("WATCHDOG: a step of the child did not return; the wait in progress: {wait}");
             std::process::exit(3);
         }
     });
@@ -513,6 +592,7 @@ impl TxServer for MemoryTx {
             }
             TxRequest::Sql { text, .. } if self.gate.as_ref().is_some_and(|(name, _)| *name == text) => {
                 if let Some((_, gate)) = self.gate.take() {
+                    let _waiting = waiting(&format!("the gate of {text} of a MemoryTx"));
                     assert!(gate.recv_timeout(HANG_GUARD).is_ok(), "the gate of {text} was not opened in {HANG_GUARD:?}");
                 }
                 TxReply::Done
@@ -590,6 +670,30 @@ pub fn pool_timed(body: &str, settings: PoolSettings) -> (Arc<Pool>, Arc<TestTim
     }
 }
 
+/// Starts the after runner of `pool` on `db` (ruling 8 of g88): it runs the `after` rows that the commits of `db` store,
+/// with `JobSettings::for_after` of the pool's settings. Call it in a tokio runtime.
+pub fn after_runner(pool: &Arc<Pool>, db: &Arc<ferrobase_data::Database>) -> Arc<ferrobase_js::Jobs> {
+    after_runner_with(pool, db, ferrobase_js::JobSettings::for_after(pool.settings()))
+}
+
+/// `after_runner` with `settings` (a test of the attempts or the backlog level gives its own).
+pub fn after_runner_with(
+    pool: &Arc<Pool>,
+    db: &Arc<ferrobase_data::Database>,
+    settings: ferrobase_js::JobSettings,
+) -> Arc<ferrobase_js::Jobs> {
+    ferrobase_js::Jobs::start(pool.clone(), db.clone(), settings)
+        .unwrap_or_else(|error| panic!("the after runner did not start: {error:?}"))
+}
+
+/// Waits until `after` has no `after` row that runs or is due (`server.hooks.settled()`); a wait past `HANG_GUARD`
+/// fails the test.
+pub async fn settle(after: &ferrobase_js::Jobs) {
+    if tokio::time::timeout(HANG_GUARD, after.idle()).await.is_err() {
+        panic!("the after runs did not settle in {HANG_GUARD:?}");
+    }
+}
+
 /// The collection `notes/notes`.
 pub fn notes() -> CollectionName {
     CollectionName::parse("notes/notes").unwrap()
@@ -613,7 +717,12 @@ pub fn note(id: &str, title: &str) -> Row {
 
 /// The origin of a client write of alice.
 pub fn origin() -> Origin {
-    Origin::new("pool-test".to_string(), Some(alice()))
+    Origin::client("pool-test".to_string(), alice())
+}
+
+/// The origin of a client batch of `user` with the request id `request_id`, as the sync server makes it.
+pub fn client_origin(request_id: &str, user: &User) -> Origin {
+    Origin::client(request_id.to_string(), user.clone())
 }
 
 /// A call of the `before` hook `index` of a create of `record` in `notes/notes`.
@@ -625,6 +734,7 @@ pub fn before_at(index: usize, record: Row) -> HookCall {
         operation: Some(Operation::Create),
         input: HookInput::Before { record, old: None },
         origin: origin(),
+        authority: ferrobase_data::HookAuthority::User,
     }
 }
 
@@ -642,6 +752,7 @@ pub fn guard_at(index: usize, values: Row) -> HookCall {
         operation: Some(Operation::Create),
         input: HookInput::Guard { user: alice(), values: Some(values), old: None },
         origin: origin(),
+        authority: ferrobase_data::HookAuthority::User,
     }
 }
 
@@ -654,6 +765,7 @@ pub fn before_commit_at(index: usize) -> HookCall {
         operation: None,
         input: HookInput::BeforeCommit { changes: Vec::new() },
         origin: origin(),
+        authority: ferrobase_data::HookAuthority::User,
     }
 }
 
@@ -672,7 +784,9 @@ pub trait CallUntil {
 }
 
 impl<S: HookSession + ?Sized> CallUntil for S {
+    #[track_caller]
     fn call_until(&mut self, call: HookCall, tx: &mut dyn TxServer, wall: Instant) -> Result<HookReply, HookError> {
+        let _waiting = waiting("call_until");
         self.call(call, tx, HookDeadline { cpu: None, wall }).reply
     }
 }
@@ -701,7 +815,9 @@ pub fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
 }
 
 /// The value of `receiver`; a wait past `HANG_GUARD` fails the test with `what`.
+#[track_caller]
 pub fn within_guard<T>(receiver: &Receiver<T>, what: &str) -> T {
+    let _waiting = waiting(&format!("within_guard: {what}"));
     match receiver.recv_timeout(HANG_GUARD) {
         Ok(value) => value,
         Err(error) => panic!("{what} did not happen in {HANG_GUARD:?}: {error}"),
@@ -709,17 +825,29 @@ pub fn within_guard<T>(receiver: &Receiver<T>, what: &str) -> T {
 }
 
 /// Blocks until `done` is true for the counts of `pool`; a wait past `HANG_GUARD` fails the test with the counts.
+#[track_caller]
 pub fn wait_for(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
+    let _waiting = waiting("wait_for (the counts of the pool)");
     let waiter = pool.clone();
     let reached = on_thread(move || waiter.wait_for_counts(done));
     if reached.recv_timeout(HANG_GUARD).is_err() {
-        panic!("the counts of the pool did not come in {HANG_GUARD:?}; now {:?}", pool.counts());
+        panic!("wait_for: the counts of the pool did not come in {HANG_GUARD:?}; now {:?}", pool.counts());
     }
+}
+
+/// Blocks until the thread of the write slot `slot` of `pool` started `count` reloads of its runtime; a wait past
+/// `WAIT_GUARD` fails the test.
+#[track_caller]
+pub fn wait_for_write_reloads(pool: &Pool, slot: usize, count: u64) {
+    let _waiting = waiting(&format!("wait_for_write_reloads (slot {slot}, {count} reloads)"));
+    pool.wait_for_write_reloads_for_tests(slot, count);
 }
 
 /// Blocks until `done` is true for the test counts of the shared threads of `pool` (restarts and held calls); a wait
 /// past `HANG_GUARD` fails the test with the counts.
+#[track_caller]
 pub fn wait_for_shared(pool: &Arc<Pool>, done: impl Fn(&SharedTestCounts) -> bool + Send + 'static) {
+    let _waiting = waiting("wait_for_shared (the test counts of the shared threads)");
     let waiter = pool.clone();
     let reached = on_thread(move || waiter.wait_for_shared_counts_for_tests(done));
     if reached.recv_timeout(HANG_GUARD).is_err() {
@@ -728,7 +856,9 @@ pub fn wait_for_shared(pool: &Arc<Pool>, done: impl Fn(&SharedTestCounts) -> boo
 }
 
 /// Blocks until a shared call of `pool` made the request `text`; a wait past `HANG_GUARD` fails the test.
+#[track_caller]
 pub fn seen(pool: &Arc<Pool>, text: &str) {
+    let _waiting = waiting(&format!("seen (the request {text})"));
     let (waiter, wanted) = (pool.clone(), text.to_string());
     let reached = on_thread(move || waiter.wait_for_request_for_tests(&wanted));
     if reached.recv_timeout(HANG_GUARD).is_err() {
@@ -748,16 +878,123 @@ pub fn shared_settings(threads: usize, places: usize) -> PoolSettings {
         server_sessions: 1,
         shared_threads: threads,
         shared_call_memory_bytes: CALL_MEMORY,
-        shared_thread_memory_bytes: places * CALL_MEMORY,
+        shared_thread_memory_bytes: thread_memory(places),
         turn_limit: Duration::from_secs(3600),
         after_calls: 1000,
         ..PoolSettings::default()
     }
 }
 
+/// The memory of a shared thread with room for `places` runtimes of `CALL_MEMORY` that have a loaded size of at most
+/// 2 MiB (G125). Up to 9 places, the settings give the same count of places.
+pub fn thread_memory(places: usize) -> usize {
+    places * ferrobase_js::place_bytes(0, CALL_MEMORY) + (places * 2 * 1024 * 1024).min(CALL_MEMORY)
+}
+
 /// The tokio runtime of a test of the shared threads: the calls run on it, and the test thread waits on their results.
 pub fn tokio_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// One hour: no limit of the calls of a `RoutePool` comes.
+pub const HOUR: Duration = Duration::from_secs(3600);
+
+/// A pool for the tests of the memory of a call (ruling 16 of user-sql-read): one shared thread of `places` places of
+/// 16 MiB, a held timer and no idle runtime. Each package has the route memory that the test gives (its
+/// `routeMemoryMb`), the route `GET /big/:gate`, which waits at its gate, and the job `hold`, which waits at the gate
+/// `job`; a body of the test follows in the entry of each package. The log of the pool and of its calls goes to
+/// `events`.
+pub struct RoutePool {
+    pub pool: Arc<Pool>,
+    pub runtime: tokio::runtime::Runtime,
+    pub events: Events,
+}
+
+impl RoutePool {
+    /// The pool of the packages `packages` (a name and its route memory in bytes), with `places` places and `body` in
+    /// each entry.
+    pub fn start(packages: &[(&str, Option<usize>)], places: usize, body: &str) -> RoutePool {
+        RoutePool::start_with(packages, PoolSettings { idle_runtimes: 0, ..shared_settings(1, places) }, body)
+    }
+
+    /// As `start`, with the settings `settings`.
+    pub fn start_with(packages: &[(&str, Option<usize>)], settings: PoolSettings, body: &str) -> RoutePool {
+        let code = format!(
+            "import {{ routes, jobs }} from 'ferrobase:server'
+routes.get('/big/:gate', async (request, ctx) => {{ await __test.wait(ctx.params.gate); return new Response('big') }}, {{ public: true }})
+jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
+{body}"
+        );
+        let names: Vec<PackageName> = packages.iter().map(|(name, _)| PackageName::parse(name).unwrap()).collect();
+        let bundle = Bundle {
+            modules: names
+                .iter()
+                .map(|name| ferrobase_js::BundleModule { name: ferrobase_js::module_of(name), code: code.clone(), map: None })
+                .collect(),
+            packages: names
+                .iter()
+                .map(|name| ferrobase_js::BundlePackage { package: name.clone(), entry: ferrobase_js::module_of(name) })
+                .collect(),
+            access: ferrobase_data::PackageAccess::new(names.iter().map(|name| (name.clone(), Default::default())).collect()),
+            grants: ferrobase_data::PackageGrants::app_code(names.clone()),
+            build_id: "route-memory".to_string(),
+            build: ferrobase_data::BuildIdentity::unknown(),
+            step_modules: Default::default(),
+            route_memory: names
+                .iter()
+                .zip(packages)
+                .filter_map(|(name, (_, memory))| memory.map(|memory| (name.clone(), memory)))
+                .collect(),
+        };
+        let events = collect_events();
+        let pool = Pool::start_with_timer(bundle, Arc::new(pool_schema()), settings, TestTimer::held())
+            .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        let runtime = tokio_runtime_with(&events);
+        RoutePool { pool, runtime, events }
+    }
+
+    /// The route call `GET path` of the package `package` as a task. It waits for its place with no bound (a held
+    /// timer), and no limit of the call comes.
+    pub fn spawn_route(&self, package: &str, path: &str) -> tokio::task::JoinHandle<ferrobase_js::RouteResponse> {
+        self.spawn_route_waiting(package, path, HOUR)
+    }
+
+    /// As `spawn_route`, with the longest wait for a place `wait` (`Duration::ZERO`: the call takes a place at once or
+    /// gets `server_busy`).
+    pub fn spawn_route_waiting(&self, package: &str, path: &str, wait: Duration) -> tokio::task::JoinHandle<ferrobase_js::RouteResponse> {
+        let matched = match self.pool.find_route(package, "GET", path) {
+            ferrobase_js::RouteLookup::Found(found) => found,
+            other => panic!("GET {path} of {package} finds no route: {other:?}"),
+        };
+        let request = ferrobase_js::RouteRequest {
+            matched,
+            method: "GET".to_string(),
+            url: format!("https://app.test{path}"),
+            headers: Vec::new(),
+            caller: None,
+            client: None,
+            body: None,
+            request_id: format!("request-{package}-{path}"),
+            session_slot: None,
+        };
+        let limits = ferrobase_js::RouteLimits { call: HOUR, call_wall: HOUR, stream_call: HOUR, wait };
+        let pool = self.pool.clone();
+        ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits).await })
+    }
+
+    /// The answer of a route task.
+    pub fn answer(&self, call: tokio::task::JoinHandle<ferrobase_js::RouteResponse>) -> ferrobase_js::RouteResponse {
+        self.runtime
+            .block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer in HANG_GUARD").expect("the task ended") })
+    }
+
+    /// The status of the answer of a route task; an error answer fails the test.
+    pub fn status(&self, call: tokio::task::JoinHandle<ferrobase_js::RouteResponse>) -> u16 {
+        match self.answer(call) {
+            ferrobase_js::RouteResponse::Head { status, .. } => status,
+            ferrobase_js::RouteResponse::Error { status, code, message, .. } => panic!("an error answer: {status} {code}: {message}"),
+        }
+    }
 }
 
 /// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`. It is not a job run:
@@ -770,6 +1007,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
         origin: Origin::new(format!("job-{name}"), None),
         limit,
+        wall_limit: ferrobase_js::call_backstop(limit),
         job: None,
         route: None,
         seq: None,
@@ -810,11 +1048,12 @@ pub fn spawn_call(
 }
 
 /// The result of a job of `spawn_job`; a wait past `HANG_GUARD`, or no place, fails the test.
+#[track_caller]
 pub fn job_result(receiver: &Receiver<Option<Result<String, CallError>>>, what: &str) -> Result<String, CallError> {
     within_guard(receiver, what).unwrap_or_else(|| panic!("{what}: the pool gave no place"))
 }
 
-/// The read of the audit log of the tests of `ctx.auth.events`: it records each call (the caller and the filter), and
+/// The read of the auth event log of the tests of `ctx.auth.events`: it records each call (the caller and the filter), and
 /// answers a caller of the role `admin` with one row and each other caller `forbidden`, as the binary does for a manager
 /// and a member.
 pub struct RecordingEvents {
@@ -849,6 +1088,7 @@ impl RecordingEvents {
 
     /// Waits until `count` calls have reached the service (an event, not a time).
     pub async fn arrived(&self, count: usize) {
+        let _waiting = waiting(&format!("RecordingEvents::arrived ({count} calls)"));
         let mut arrivals = self.arrivals.subscribe();
         if tokio::time::timeout(HANG_GUARD, arrivals.wait_for(|arrived| *arrived >= count)).await.is_err() {
             panic!("{count} calls did not reach the service in {HANG_GUARD:?}");
@@ -875,7 +1115,7 @@ impl ferrobase_js::auth_events::AppAuthEvents for RecordingEvents {
             } else {
                 Err(ferrobase_js::auth_events::AuthEventsRefusal {
                     code: "forbidden",
-                    message: "only a superuser or a manager can read the auth event log".to_string(),
+                    message: "only a superuser, a manager or a role with an operator group can read the auth event log".to_string(),
                 })
             }
         })

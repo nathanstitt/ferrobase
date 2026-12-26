@@ -9,12 +9,10 @@ use crate::common;
 use crate::dav_support;
 use crate::dev;
 
-use std::path::Path;
-
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, header};
-use dav_support::{DavAnswer, DavApp, DavClient, SEED_PASSWORD};
+use dav_support::{DavAnswer, DavApp, DavClient, SEED_PASSWORD, replace_in};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -218,14 +216,6 @@ fn a_duplicate_name_is_shown_with_its_id() {
 /// The `dav_mapping_invalid` lines of `lines`.
 fn invalid_lines(lines: &[Value]) -> Vec<&Value> {
     lines.iter().filter(|line| line["fields"]["event"] == "dav_mapping_invalid").collect()
-}
-
-/// `text` of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
-fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
-    let file = app.join(path);
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains(from), "{path} has no {from}");
-    std::fs::write(&file, text.replace(from, to)).unwrap();
 }
 
 /// S6 (spec 9.6, ruling 19): an entry whose `folder` names a text field is left out with one `dav_mapping_invalid` line

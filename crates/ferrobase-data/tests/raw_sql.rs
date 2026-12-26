@@ -2,6 +2,7 @@
 //! their bounds, the progress handler, and the capture of raw changes for the change feed. A test that needs time
 //! uses a `SteppingTimer`: each read of the time moves it one minute, so no real time passes and a statement that
 //! never ends is stopped by the reads of its progress handler.
+use crate::auth_fixture;
 use crate::events;
 use crate::scripted;
 use crate::support;
@@ -188,7 +189,7 @@ impl Fx {
     }
 
     fn transaction(&self) -> ferrobase_data::TxHandle {
-        self.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
+        crate::scripted::full_transaction(&self.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
     }
 }
 
@@ -414,7 +415,10 @@ fn a_write_to_the_schema_table_is_refused_by_sqlite_before_the_authorizer() {
     }
     let tx = fx.transaction();
     assert!(matches!(tx.request(sql("DELETE FROM sqlite_master", Vec::new())), TxReply::Failed(DbError { code: "storage", .. })));
-    assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("n2", "two")] }), TxReply::Written(_)));
+    assert!(matches!(
+        tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![note("n2", "two")] }),
+        TxReply::Written(_)
+    ));
     assert!(matches!(tx.request(TxRequest::Rollback), TxReply::Done));
     assert_eq!(dump(&fx.db), before);
 }
@@ -494,7 +498,7 @@ fn a_raw_write_feeds_the_commit_and_runs_no_hook() {
     // The `beforeCommit` hook never ends: a call of it would fail the commit.
     let (session, seen) = hooked(never_ends());
     let version = fx.version("n1");
-    let tx = fx.db.transaction(origin(), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), session).unwrap();
     let reply = tx.request(sql("UPDATE demo_notes SET n = 5 WHERE id = ?", vec![SqlValue::Text(test_id("n1"))]));
     assert_eq!(reply, TxReply::SqlRows(Vec::new()));
     let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
@@ -529,9 +533,13 @@ fn a_raw_write_feeds_the_commit_and_runs_no_hook() {
 fn a_row_that_a_record_write_and_raw_sql_both_changed_is_a_record_change() {
     let fx = open();
     let (session, seen) = hooked(done());
-    let tx = fx.db.transaction(origin(), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), session).unwrap();
     let set: Row = [("n".to_string(), Value::Int(1))].into();
-    let write = TxRequest::Write { authority: Authority::Full, ops: vec![Op::Update { collection: name("notes"), id: id("n1"), set }] };
+    let write = TxRequest::Write {
+        records: true,
+        authority: Authority::Full,
+        ops: vec![Op::Update { collection: name("notes"), id: id("n1"), set }],
+    };
     assert!(matches!(tx.request(write), TxReply::Written(_)));
     assert_eq!(tx.request(sql("UPDATE demo_notes SET n = n + 1", Vec::new())), TxReply::SqlRows(Vec::new()));
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
@@ -575,7 +583,10 @@ fn a_read_only_statement_runs_on_a_reader_and_makes_no_commit() {
     let fx = open();
     let seq = fx.db.seq().unwrap();
     let tx = fx.transaction();
-    assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("n2", "two")] }), TxReply::Written(_)));
+    assert!(matches!(
+        tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![note("n2", "two")] }),
+        TxReply::Written(_)
+    ));
     let db = fx.db.clone();
     let (sent, answer) = mpsc::channel();
     ferrobase_spawn::spawn_thread(move || {
@@ -620,7 +631,12 @@ fn answer_of<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T 
 /// a statement in an explicit transaction are stopped too.
 #[test]
 fn a_statement_that_never_ends_is_stopped_at_the_limit_and_the_writer_serves_the_next_write() {
-    let fx = open_stepping(HookLimits { db_transaction: Duration::from_secs(3600), ..long_limits() });
+    // The CPU of this timer lags its wall clock: the wall backstop is far above the CPU limit, which ends first.
+    let fx = open_stepping(HookLimits {
+        db_transaction: Duration::from_secs(3600),
+        db_transaction_wall: Duration::from_secs(4 * 3600),
+        ..long_limits()
+    });
     let db = fx.db.clone();
     let error = answer_of(move || db.sql(origin(), FOR_EVER, &[])).unwrap_err();
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "{}", error.message);
@@ -1021,7 +1037,10 @@ fn the_authorizer_is_off_for_the_servers_own_statements() {
     assert!(fx.tombstone("notes", "n1").is_some());
     let tx = fx.transaction();
     assert!(matches!(tx.request(sql("PRAGMA foreign_keys = OFF", Vec::new())), TxReply::Failed(DbError { code: "forbidden_sql", .. })));
-    assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("n2", "two")] }), TxReply::Written(_)));
+    assert!(matches!(
+        tx.request(TxRequest::Write { records: true, authority: Authority::Full, ops: vec![note("n2", "two")] }),
+        TxReply::Written(_)
+    ));
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
 }
 
@@ -1051,8 +1070,8 @@ fn a_guard_cannot_run_raw_sql() {
         *sink.lock().unwrap() = Some(tx.serve(sql("SELECT 1 AS one", Vec::new()), session));
         Ok(HookReply::Done)
     });
-    let tx = fx.db.transaction(origin(), Scripted::boxed(table, vec![script]).0).unwrap();
-    let write = TxRequest::Write { authority: Authority::User(alice()), ops: vec![note("n2", "two")] };
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(table, vec![script]).0).unwrap();
+    let write = TxRequest::Write { records: true, authority: Authority::User(alice()), ops: vec![note("n2", "two")] };
     assert!(matches!(tx.request(write), TxReply::Written(_)));
     let Some(TxReply::Failed(error)) = seen.lock().unwrap().clone() else { panic!("the guard ran no statement") };
     assert_eq!(error.code, "unavailable_here");
@@ -1303,7 +1322,11 @@ fn the_commit_writes_the_version_of_each_raw_row_whatever_the_statement_wrote() 
 /// does: the commit is `hook_timeout` and nothing is stored; outside and inside a transaction.
 #[test]
 fn the_stamp_of_many_raw_rows_stops_at_the_end_of_the_time() {
-    let fx = open_stepping(HookLimits { db_transaction: Duration::from_secs(3600), ..long_limits() });
+    let fx = open_stepping(HookLimits {
+        db_transaction: Duration::from_secs(3600),
+        db_transaction_wall: Duration::from_secs(4 * 3600),
+        ..long_limits()
+    });
     let many = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200) \
                 INSERT INTO demo_audit (id, note) SELECT printf('7%025d', x), 'n' FROM c";
     let db = fx.db.clone();
@@ -1315,4 +1338,55 @@ fn the_stamp_of_many_raw_rows_stops_at_the_end_of_the_time() {
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
     assert_eq!(fx.rows("SELECT count(*) AS n FROM demo_audit", &[]), vec![row_of(&[("n", 0.into())])]);
     assert_eq!(fx.commits().len(), 1);
+}
+
+/// `maxBytes` of a text field binds raw SQL too, by the `CHECK` of its column: a raw statement of server code, and a
+/// write inside the auth scope to an extra field of `users`, as the auth crate writes. Both pass the authorizer of the
+/// auth guard at the limit, so it does not refuse the `octet_length` of the `CHECK`.
+#[test]
+fn a_raw_write_above_the_max_bytes_of_a_text_field_fails_and_keeps_the_value() {
+    let mut schema = auth_fixture::schema();
+    for (collection, field) in [(auth_fixture::notes(), "body"), (auth_fixture::users(), "nick")] {
+        let limited = ferrobase_data::Field {
+            field_type: ferrobase_data::FieldType::Text,
+            required: false,
+            default: None,
+            read: None,
+            write: None,
+            derived: false,
+            max_bytes: Some(10),
+        };
+        schema.collections.get_mut(&collection).expect("in the fixture").fields.insert(field.into(), limited);
+    }
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = auth_fixture::open_with(dir.path(), true, schema);
+    let note = auth_fixture::row(&[("id", text(&test_id("n1"))), ("title", text("t")), ("owner", text(&test_id("alice")))]);
+    db.system_write(vec![auth_fixture::insert_user("alice", &[])], |_| Ok(())).unwrap();
+    db.system_write(vec![Op::Insert { collection: auth_fixture::notes(), row: note }], |_| Ok(())).unwrap();
+    // Ten bytes; and six characters of two bytes each, and three of four bytes each, which are twelve.
+    let (fits, too_long) = ("0123456789", ["0123456789x".to_string(), "é".repeat(6), "😀".repeat(3)]);
+
+    for (update, read) in [
+        ("UPDATE demo_notes SET body = ?", "SELECT body AS v FROM demo_notes"),
+        ("UPDATE users SET nick = ?", "SELECT nick AS v FROM users"),
+    ] {
+        db.sql(origin(), update, &[SqlValue::Text(fits.into())]).unwrap_or_else(|e| panic!("{update}: {e:?}"));
+        for value in &too_long {
+            let error = db.sql(origin(), update, &[SqlValue::Text(value.clone())]).expect_err(update);
+            assert_eq!(error.code, "invalid_row", "{update}: {}", error.message);
+        }
+        assert_eq!(db.sql(origin(), read, &[]).unwrap(), vec![row_of(&[("v", fits.into())])], "{update}");
+    }
+
+    let set_nick = |value: String| {
+        db.system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET nick = ?1", [value])?;
+            Ok(())
+        })
+    };
+    set_nick("abcdefghij".into()).expect("at the limit, in the auth scope");
+    let error = set_nick("abcdefghijk".into()).expect_err("above the limit, in the auth scope");
+    assert!(format!("{error:?}").contains("ck_users_nick"), "{error:?}");
+    let nick = db.sql(origin(), "SELECT nick AS v FROM users", &[]).unwrap();
+    assert_eq!(nick, vec![row_of(&[("v", "abcdefghij".into())])]);
 }

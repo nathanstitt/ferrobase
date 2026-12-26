@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::xml::names::{NS_DAV, NS_FERROBASE};
+use crate::xml::names::{NS_CALDAV, NS_CARDDAV, NS_DAV, NS_FERROBASE};
 use crate::xml::text::esc;
 use crate::xml::write::{PROLOG, XML_CONTENT_TYPE, write_precondition};
 use axum::body::Body;
@@ -26,6 +26,18 @@ impl Precondition {
     #[must_use]
     pub fn dav(local: &'static str) -> Precondition {
         Precondition { ns: NS_DAV, local, hrefs: Vec::new() }
+    }
+
+    /// A precondition of the namespace of CalDAV (RFC 4791) with no href.
+    #[must_use]
+    pub fn caldav(local: &'static str) -> Precondition {
+        Precondition { ns: NS_CALDAV, local, hrefs: Vec::new() }
+    }
+
+    /// A precondition of the namespace of CardDAV (RFC 6352) with no href.
+    #[must_use]
+    pub fn carddav(local: &'static str) -> Precondition {
+        Precondition { ns: NS_CARDDAV, local, hrefs: Vec::new() }
     }
 }
 

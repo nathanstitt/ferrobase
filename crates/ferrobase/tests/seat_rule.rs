@@ -37,10 +37,10 @@ fn data_dir() -> tempfile::TempDir {
     data
 }
 
-/// `ferrobase seed --data <data> --app <app> --env <env> --json`.
+/// `ferrobase seed --data <data> --app <app> --env <env> --json --test-held-limits`.
 fn seed(app: &Path, data: &Path, env: &str) -> Output {
     let mut command = ferrobase(&["seed", "--data", data.to_str().unwrap(), "--app", app.to_str().unwrap(), "--env", env, "--json"]);
-    command.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL);
+    command.arg("--test-held-limits").env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL);
     run(&mut command)
 }
 

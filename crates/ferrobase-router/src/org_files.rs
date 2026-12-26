@@ -1,9 +1,10 @@
 //! The org files (plan 9-2, rulings 7, 10, 11 and 53): `<root>/orgs/<slug>/runtime/set.json` and
 //! `<root>/orgs/<slug>/runtime/operator.env`, which the build and the open of an org read.
 //!
-//! `set` holds the plan's `set`, `http.publicUrl` of the slug, the S3 prefixes of the org, and each process ceiling that
-//! is a key of the org ([`CEILINGS`]): the plan's value, else the default of the core with the sizes of the shard, so
-//! that a file of the org cannot raise it (prep R-4). `operator.env` is `FERROBASE_AUTH_URLS_RESET` of the app's
+//! `set` holds the plan's `set`, `http.publicUrl` (the verified primary custom host name of the org, else the slug host;
+//! plan 9-3, ruling 13), `supervisor.verifyName` (the slug host, plan 9-3 Q9), the S3 prefixes of the org, and each
+//! process ceiling that is a key of the org ([`CEILINGS`]): the plan's value, else the default of the core with the
+//! sizes of the shard, so that a file of the org cannot raise it (prep R-4). `operator.env` is `FERROBASE_AUTH_URLS_RESET` of the app's
 //! `resetPath` on the origin of the org (when the app has one; ruling R-9-3), then `<root>/operator.env` (all orgs),
 //! then `<root>/control/orgs/<slug>.env` (it wins; ruling 53), with the `FERROBASE_*` names only; the master key
 //! `FERROBASE_SECRET_KEY` is refused in both. The core takes the last line of a name, so each source wins over the
@@ -14,14 +15,19 @@ use std::{
     io::{self, Read as _, Write as _},
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use sha2::{Digest as _, Sha256};
 
 use crate::{
+    fsat,
     settings::{PlanSettings, RouterSettings, Scheme, ShardsSettings},
     store::OrgRow,
 };
+
+/// The core key of the name that the DNS proof of a custom host name points to (plan 9-3, Q9). Only the router sets it.
+pub const VERIFY_NAME_KEY: &str = "supervisor.verifyName";
 
 /// The key of the URL template of a password reset link of the core.
 pub const RESET_URL_KEY: &str = "auth.urls.reset";
@@ -99,19 +105,53 @@ pub enum Ceiling {
     Fixed(&'static str),
     /// `routes.calls`: half of the places of the shared threads, at least 1 (`server_code_settings.rs`).
     RouteCalls,
-    /// `serverCode.afterHookConcurrency`: half of the places of the shared threads, at least 1.
+    /// `serverCode.afterHookConcurrency`: two for each shared thread, at most half of the places of the shared threads,
+    /// at least 1.
     AfterHookConcurrency,
     /// `serverCode.jobConcurrency`: four for each shared thread, at least 1.
     JobConcurrency,
-    /// `serverCode.sharedIdleRuntimes`: the core's default for an app with a JS listener.
+    /// `serverCode.sharedIdleRuntimes`: the core's default.
     IdleRuntimes,
+    /// `serverCode.callWallLimitMs`: the core's default for the effective `serverCode.callLimitMs` of the set
+    /// ([`ferrobase_data::call_backstop`], ruling 16 of g88).
+    CallWall,
+    /// `serverCode.hookWallLimitMs`: the core's default for the effective `serverCode.transactionHookLimitMs` of the set
+    /// ([`ferrobase_data::hook_wall_default`], ruling 5 of lane hook-limit-cpu).
+    HookWall,
+    /// `serverCode.transactionWallLimitMs`: the core's default for the effective `serverCode.transactionLimitMs` of the
+    /// set ([`ferrobase_data::transaction_wall_default`], G112).
+    TransactionWall,
+}
+
+/// The core's rule of the default of a wall backstop for the effective value of its limit.
+type BackstopRule = fn(Duration) -> Duration;
+
+impl Ceiling {
+    /// The key whose effective value a wall backstop follows, and the core's rule of its default: `None` for a ceiling
+    /// that is no backstop.
+    fn backstop(self) -> Option<(&'static str, BackstopRule)> {
+        match self {
+            Ceiling::CallWall => Some(("serverCode.callLimitMs", ferrobase_data::call_backstop)),
+            Ceiling::HookWall => Some(("serverCode.transactionHookLimitMs", ferrobase_data::hook_wall_default)),
+            Ceiling::TransactionWall => Some(("serverCode.transactionLimitMs", ferrobase_data::transaction_wall_default)),
+            Ceiling::Fixed(_) | Ceiling::RouteCalls | Ceiling::AfterHookConcurrency | Ceiling::JobConcurrency | Ceiling::IdleRuntimes => {
+                None
+            }
+        }
+    }
+}
+
+/// The value of a backstop by the rule `rule` for the limit text `limit` (ms), as the core resolves it; `None` for a
+/// text that is no count of ms (the core refuses that limit itself).
+fn backstop_text(rule: BackstopRule, limit: &str) -> Option<String> {
+    let limit = limit.parse::<u64>().ok()?;
+    Some(u64::try_from(rule(Duration::from_millis(limit)).as_millis()).unwrap_or(u64::MAX).to_string())
 }
 
 /// The process ceilings that are keys of an org (prep R-4): each bounds the memory, the CPU time, the connections or
 /// the work at one time that one org takes from the shared process. A file of the org could raise each of them, so the
-/// router always gives each in `set`. `serverCode.sharedIdleRuntimes` is pinned to the core's default for an app with a
-/// JS listener (ruling R-5-1): a package with a `listen` grant then has its idle runtime, and an org file cannot hold
-/// more runtimes in memory; an app with no listener also keeps one idle runtime. Not here: `serverCode.serverSessions`
+/// router always gives each in `set`. `serverCode.sharedIdleRuntimes` is pinned to the core's default (ruling R-5-1,
+/// g105): each app keeps its idle runtimes, and an org file cannot hold more runtimes in memory. Not here: `serverCode.serverSessions`
 /// (the shard's `writeRuntimes` bounds it) and the keys of level `Shard` (the shard gives them itself). The fixed
 /// defaults are those of the core (`ferrobase config show`; the test O2 compares them).
 pub const CEILINGS: &[(&str, Ceiling)] = &[
@@ -128,6 +168,12 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("files.maxUploadMb", Ceiling::Fixed("100")),
     ("files.uploads", Ceiling::Fixed("64")),
     ("files.uploadsPerUser", Ceiling::Fixed("8")),
+    ("mail.maxAttachmentBytes", Ceiling::Fixed("10485760")),
+    ("mail.maxAttachments", Ceiling::Fixed("10")),
+    ("mail.maxMessageBytes", Ceiling::Fixed("20971520")),
+    ("mail.maxRecipients", Ceiling::Fixed("50")),
+    // The core derives it from `mail.sendsPerMinute` (half, at least 1); the router pins that key at 60, so 30.
+    ("mail.packageSendsPerMinute", Ceiling::Fixed("30")),
     ("mail.sendsPerMinute", Ceiling::Fixed("60")),
     ("mail.smtp.pool", Ceiling::Fixed("2")),
     ("push.sendsPerMinute", Ceiling::Fixed("600")),
@@ -141,9 +187,13 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("serverCode.afterHookConcurrency", Ceiling::AfterHookConcurrency),
     ("serverCode.beforeCommitLimitMs", Ceiling::Fixed("100")),
     ("serverCode.callLimitMs", Ceiling::Fixed("10000")),
+    // The wall backstops: a file of the org could raise them to hold a place or the writer long. When the plan does not
+    // give one, it follows the plan's limit, so that the core does not refuse the pair.
+    ("serverCode.callWallLimitMs", Ceiling::CallWall),
     ("serverCode.guardLimitMs", Ceiling::Fixed("100")),
     ("serverCode.hookDepth", Ceiling::Fixed("8")),
     ("serverCode.hookLimitMs", Ceiling::Fixed("100")),
+    ("serverCode.hookWallLimitMs", Ceiling::HookWall),
     ("serverCode.jobConcurrency", Ceiling::JobConcurrency),
     ("serverCode.migrationStepLimitMs", Ceiling::Fixed("600000")),
     ("serverCode.runtimeLoadLimitMs", Ceiling::Fixed("5000")),
@@ -153,26 +203,34 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("serverCode.sharedTurnLimitMs", Ceiling::Fixed("1000")),
     ("serverCode.transactionHookLimitMs", Ceiling::Fixed("5000")),
     ("serverCode.transactionLimitMs", Ceiling::Fixed("1000")),
+    ("serverCode.transactionWallLimitMs", Ceiling::TransactionWall),
     ("sync.maxClosingSockets", Ceiling::Fixed("1024")),
     ("sync.maxConnections", Ceiling::Fixed("10000")),
     ("sync.maxConnectionsPerUser", Ceiling::Fixed("32")),
+    ("writes.maxChangeBytes", Ceiling::Fixed("268435456")),
 ];
 
-/// The defaults of the core of the two `shard.org.*` sizes that the derived ceilings read.
-const CORE_SHARED_THREADS: u64 = 1;
+/// The default of the core of `shard.org.sharedThreads`. The derived ceilings and the memory of an org
+/// (`ShardsSettings::org_memory_mb`) read it.
+pub(crate) const CORE_SHARED_THREADS: u64 = 1;
 
 /// The default of the core of `shard.org.sharedCallMemoryMb`.
-const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
+pub(crate) const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
 
 /// The default of the core of `shard.org.sharedThreadMemoryMb`.
-const CORE_SHARED_THREAD_MEMORY_MB: u64 = 64;
+pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 80;
 
 /// The bound of the core of `routes.calls` and `serverCode.afterHookConcurrency`.
 const MOST_CALLS: u64 = 1_000_000;
 
-/// The core's `IDLE_RUNTIMES_WITH_LISTENERS` (`crates/ferrobase/src/server_code_settings.rs`): the default of
-/// `serverCode.sharedIdleRuntimes` for an app that can define a JS listener.
-const CORE_IDLE_RUNTIMES_WITH_LISTENERS: u64 = 1;
+/// The core's `DEFAULT_IDLE_RUNTIMES` (`crates/ferrobase-js/src/pool.rs`): the default of
+/// `serverCode.sharedIdleRuntimes`. The pin of the ceiling and the memory of an org (`ShardsSettings::org_memory_mb`)
+/// both read it, so the two follow one value; the test O2 compares it with the core's default.
+pub(crate) const CORE_IDLE_RUNTIMES: u64 = 2;
+
+/// The core's `AFTER_RUNS_PER_THREAD` (`crates/ferrobase-js/src/pool.rs`): the `after` runs at one time for
+/// each shared thread in the default of `serverCode.afterHookConcurrency`.
+const CORE_AFTER_RUNS_PER_THREAD: u64 = 2;
 
 /// The bound of the core of `serverCode.jobConcurrency`.
 const MOST_JOBS: u64 = 100_000;
@@ -260,15 +318,24 @@ pub enum OrgFilesError {
 pub struct OrgFiles;
 
 impl OrgFiles {
-    /// The public URL of the org `slug`: `<router.publicScheme>://<slug>.<base>[:<router.publicPort>]`.
+    /// The public URL of the org `row`: `<router.publicScheme>://<host>[:<router.publicPort>]`, where the host is its
+    /// verified primary custom host name (plan 9-3, ruling 13), else `<slug>.<base>`.
     #[must_use]
-    pub fn public_url(slug: &str, settings: &RouterSettings) -> String {
+    pub fn public_url(row: &OrgRow, settings: &RouterSettings) -> String {
         let scheme = match settings.public_scheme {
             Scheme::Http => "http",
             Scheme::Https => "https",
         };
         let port = settings.public_port.map_or_default(|port| format!(":{port}"));
-        format!("{scheme}://{slug}.{}{port}", settings.base_domain)
+        let host = row.primary_host.clone().unwrap_or_else(|| OrgFiles::verify_name(row, settings));
+        format!("{scheme}://{host}{port}")
+    }
+
+    /// The slug host `<slug>.<base>` of the org `row`: the name that the DNS proof of each custom host name of the org
+    /// points to, given to the org as the core key `supervisor.verifyName` (plan 9-3, Q9).
+    #[must_use]
+    pub fn verify_name(row: &OrgRow, settings: &RouterSettings) -> String {
+        format!("{}.{}", row.slug, settings.base_domain)
     }
 
     /// The `set` of the org `row` of the plan `plan`, with the values `env` of its env sources (by env name).
@@ -282,6 +349,7 @@ impl OrgFiles {
         let mut set: BTreeMap<String, String> =
             ceiling_defaults(&settings.shards).into_iter().map(|(key, value)| (key.to_string(), value)).collect();
         set.extend(plan.set.iter().map(|(key, value)| (key.clone(), value.clone())));
+        follow_backstops(&mut set, &plan.set);
         // Ruling 7 (prep D5): a plan's prefix is a base only, and each org that can use the operator's S3 keys gets its
         // own prefix, so that those keys never reach the objects of another org. R-11-3: a group that the plan and the
         // env sources do not name gets no prefix, so that the core does not warn that its S3 keys are unused.
@@ -293,7 +361,8 @@ impl OrgFiles {
             let prefix = if base.is_empty() { row.id.clone() } else { format!("{base}/{}", row.id) };
             set.insert(group.prefix_key.to_string(), prefix);
         }
-        set.insert("http.publicUrl".to_string(), OrgFiles::public_url(&row.slug, settings));
+        set.insert("http.publicUrl".to_string(), OrgFiles::public_url(row, settings));
+        set.insert(VERIFY_NAME_KEY.to_string(), OrgFiles::verify_name(row, settings));
         set
     }
 
@@ -321,7 +390,7 @@ impl OrgFiles {
         // `<root>/operator.env` or `control/orgs/<slug>.env` after it wins, and the plan's `set` (a flag) wins over both.
         let mut env = String::new();
         if let Some(path) = settings.app_reset_paths.get(&row.app) {
-            env.push_str(&format!("{RESET_URL_ENV}={}{path}\n", OrgFiles::public_url(&row.slug, settings)));
+            env.push_str(&format!("{RESET_URL_ENV}={}{path}\n", OrgFiles::public_url(row, settings)));
         }
         env.extend(values.iter().map(|(name, value)| format!("{name}={value}\n")));
         Ok(OrgFilesContents { set: OrgFiles::set_of(row, plan, settings, &values), env })
@@ -360,13 +429,14 @@ impl OrgFiles {
             && same_file(&runtime.join(SET_FILE), set.as_bytes())
             && same_file(&runtime.join(ENV_FILE), contents.env.as_bytes());
         if same {
-            return Ok(false);
+            return empty_move_dir(&org);
         }
         for dir in &dirs {
             private_dir(dir)?;
         }
         write_atomic(&runtime.join(SET_FILE), set.as_bytes(), None)?;
         write_atomic(&runtime.join(ENV_FILE), contents.env.as_bytes(), None)?;
+        empty_move_dir(&org)?;
         Ok(true)
     }
 
@@ -424,8 +494,44 @@ impl OrgFiles {
         }
         write_atomic(&runtime.join(SET_FILE), set_text(&contents.set).as_bytes(), fault)?;
         write_atomic(&runtime.join(ENV_FILE), contents.env.as_bytes(), fault)?;
+        empty_move_dir(&org)?;
         Ok((hash_of(&contents), contents))
     }
+}
+
+/// The name of the directory of the snapshot of a move in `orgs/<slug>/tmp/` (9-3 ruling 24 (b)).
+const MOVE_DIR: &str = "move";
+
+/// Makes `<org>/tmp/move/` an empty directory of the router's uid with mode 0700, before the give of an open (9-3
+/// ruling 24 (b)): the give takes it to the slot with the tree, and the snapshot of a move into it then passes the check
+/// of the shard (`check_snapshot_dir`: an empty 0700 directory of the shard's uid). A `move/` that is not such a
+/// directory (one that holds files, a link, a file) is removed first, by descriptor with no follow of a link. True
+/// when it wrote.
+///
+/// # Errors
+///
+/// [`OrgFilesError::Dir`].
+fn empty_move_dir(org: &Path) -> Result<bool, OrgFilesError> {
+    let tmp = org.join("tmp");
+    let bad = |source: io::Error| OrgFilesError::Dir { path: tmp.join(MOVE_DIR), source };
+    let name = std::ffi::OsStr::new(MOVE_DIR);
+    let parent = fsat::open_dir_path(&tmp).map_err(bad)?;
+    let found = fsat::facts_at(&parent, name).map_err(bad)?;
+    let euid = nix::unistd::geteuid().as_raw();
+    if let Some(facts) = found
+        && facts.kind == fsat::Kind::Dir
+        && facts.mode & 0o7777 == 0o700
+        && facts.uid == euid
+        && fsat::names_first(&fsat::open_dir(&parent, name).map_err(bad)?, 1).map_err(bad)?.is_empty()
+    {
+        return Ok(false);
+    }
+    fsat::remove_tree(&parent, name).map_err(bad)?;
+    fsat::mkdir_at(&parent, name, 0o700).map_err(bad)?;
+    // `mkdir` takes the umask off; the mode is set again on the new directory, by its descriptor.
+    fsat::chmod_fd(fsat::open_dir(&parent, name).map_err(bad)?, 0o700).map_err(bad)?;
+    std::fs::File::from(parent).sync_all().map_err(bad)?;
+    Ok(true)
 }
 
 /// The directory `orgs/<slug>/runtime/` of `root`.
@@ -440,27 +546,66 @@ pub fn org_env_source(root: &Path, slug: &str) -> PathBuf {
     root.join("control").join("orgs").join(format!("{slug}.env"))
 }
 
+/// The places of a shared thread of `thread` MiB for calls of `call` MiB, by the rule of the core's
+/// `ferrobase_js::places_in`: a place holds the call memory and the growth cap (a quarter of it), and a thread that
+/// holds the memory of one call has at least 1 place.
+pub(crate) fn places_of_a_thread(thread: u64, call: u64) -> u64 {
+    if call == 0 || thread < call {
+        return 0;
+    }
+    (thread.saturating_mul(4) / call.saturating_mul(5)).max(1)
+}
+
 /// The value of each ceiling for the shard sizes of `shards`, before the plan's values.
 #[must_use]
 pub fn ceiling_defaults(shards: &ShardsSettings) -> BTreeMap<&'static str, String> {
     let size = |key: &str, default: u64| shards.set.get(key).and_then(|value| value.parse::<u64>().ok()).unwrap_or(default);
     let threads = size("shard.org.sharedThreads", CORE_SHARED_THREADS);
     let call = size("shard.org.sharedCallMemoryMb", CORE_SHARED_CALL_MEMORY_MB).max(1);
-    let places = size("shard.org.sharedThreadMemoryMb", CORE_SHARED_THREAD_MEMORY_MB) / call;
-    let calls = (threads.saturating_mul(places) / 2).clamp(1, MOST_CALLS);
+    let places = places_of_a_thread(size("shard.org.sharedThreadMemoryMb", CORE_SHARED_THREAD_MEMORY_MB), call);
+    let half_of_the_places = threads.saturating_mul(places) / 2;
+    let calls = half_of_the_places.clamp(1, MOST_CALLS);
+    let after = CORE_AFTER_RUNS_PER_THREAD.saturating_mul(threads).min(half_of_the_places).clamp(1, MOST_CALLS);
     let jobs = threads.saturating_mul(4).clamp(1, MOST_JOBS);
-    CEILINGS
+    let mut defaults: BTreeMap<&'static str, String> = CEILINGS
         .iter()
-        .map(|(key, ceiling)| {
+        .filter_map(|(key, ceiling)| {
             let value = match ceiling {
                 Ceiling::Fixed(value) => (*value).to_string(),
-                Ceiling::RouteCalls | Ceiling::AfterHookConcurrency => calls.to_string(),
+                Ceiling::RouteCalls => calls.to_string(),
+                Ceiling::AfterHookConcurrency => after.to_string(),
                 Ceiling::JobConcurrency => jobs.to_string(),
-                Ceiling::IdleRuntimes => CORE_IDLE_RUNTIMES_WITH_LISTENERS.to_string(),
+                Ceiling::IdleRuntimes => CORE_IDLE_RUNTIMES.to_string(),
+                // A backstop follows the default of its limit, below.
+                Ceiling::CallWall | Ceiling::HookWall | Ceiling::TransactionWall => return None,
             };
-            (*key, value)
+            Some((*key, value))
         })
-        .collect()
+        .collect();
+    for (key, ceiling) in CEILINGS {
+        if let Some((limit, rule)) = ceiling.backstop()
+            && let Some(value) = defaults.get(limit).and_then(|limit| backstop_text(rule, limit))
+        {
+            defaults.insert(key, value);
+        }
+    }
+    defaults
+}
+
+/// Sets in `set` each wall backstop that the plan `given` does not give from the effective value of its limit in `set`,
+/// with the core's rule of its default: so a plan that raises a limit and not its backstop gets a pair that the core
+/// takes, and a file of the org still cannot raise the backstop.
+fn follow_backstops(set: &mut BTreeMap<String, String>, given: &BTreeMap<String, String>) {
+    for (key, ceiling) in CEILINGS {
+        if given.contains_key(*key) {
+            continue;
+        }
+        if let Some((limit, rule)) = ceiling.backstop()
+            && let Some(value) = set.get(limit).and_then(|limit| backstop_text(rule, limit))
+        {
+            set.insert((*key).to_string(), value);
+        }
+    }
 }
 
 /// The text of `set.json`.

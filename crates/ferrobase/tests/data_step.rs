@@ -4,7 +4,8 @@
 //!
 //! The tests run the real binary on a copy of `tests/fixtures/data-step`: the package `notes`, whose migration 0001 makes
 //! `notes_notes` with two rows and whose migration 0002 adds the column `slug`, which its data step fills from the title.
-//! No test sleeps or bounds a time; a process that does not end fails at the hang guard of `exit_output`.
+//! No test sleeps or bounds a time. The wait for a stopped server (`wait_guarded`) and the seed run (`common::seed::run`)
+//! fail at `HANG_GUARD`; `exit_output` has no guard: it ends at the exit of its command or at a ready line.
 use crate::common;
 use crate::dev;
 use crate::server_code::package_server;
@@ -459,6 +460,7 @@ async fn each_bundle_path_carries_the_step_modules() {
         "--env",
         "test",
         "--json",
+        "--test-held-limits",
     ]);
     seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
     common::seed::report_of(&common::seed::run(&mut seed));

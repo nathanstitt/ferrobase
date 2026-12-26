@@ -35,7 +35,9 @@ const SCHEMA: &str = r#"{
 
 /// The jobs of the tests: a job that sends the request of the seed as the test names it, inside `db.transaction`, and a job
 /// that reads `_seeded` with raw SQL.
-const PRELUDE: &str = "import { jobs, hooks, db, kv, __registerSeed } from 'ferrobase:server'
+const PRELUDE: &str = "import { jobs, hooks, db, kv, __registerSeed as registerLoader } from 'ferrobase:server'
+// The seed of a test is in the entry: its loader gives it at once.
+const __registerSeed = (run) => registerLoader(async () => ({ default: run }))
 // A hook of the table runs for a put: it changes the title `hook-me`.
 hooks.before('demo/notes', 'create', ({ record }) => { if (record.title === 'hook-me') record.title = 'hooked' })
 jobs.define('seed_in_tx', async ({ payload }) => {
@@ -113,21 +115,17 @@ fn seeded(seed_body: &str, env: &'static str) -> Seeded {
         ),
         grants: ferrobase_data::PackageGrants::app_code([name("demo"), name("other")]),
         build_id: "seed".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer,
-        clock: source.clock(),
-        seed: Some(source),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options =
+        Options { durability: Durability::Off, hook_timer: timer, clock: source.clock(), seed: Some(source), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
     let ddl = data_support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

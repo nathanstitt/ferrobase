@@ -1,0 +1,12 @@
+{
+  "uid": "web-2@example.test",
+  "fullName": null,
+  "givenName": "Gina",
+  "familyName": "Group",
+  "email": null,
+  "phone": null,
+  "org": null,
+  "title": null,
+  "note": null,
+  "kind": "group"
+}

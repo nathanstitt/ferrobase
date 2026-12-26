@@ -106,7 +106,7 @@ pub fn installed_package(app: &Path, name: &str) -> Result<Option<InstalledPacka
     Ok(Some(InstalledPackage { root, version }))
 }
 
-/// The output directories of Gradle and CocoaPods that have no dot ([`is_build_output`]). (`.cxx/`, `.gradle/` and
+/// The output directories of Gradle and CocoaPods that have no dot (`is_build_output`). (`.cxx/`, `.gradle/` and
 /// `.build/` are hidden names, skipped anywhere; `DerivedData/` is skipped anywhere. The app's own trees keep build
 /// names: op-sqlite compiles every `*.cpp` and `*.h` below `c_sources/`.)
 const BUILD_OUTPUT: [&str; 2] = ["build", "Pods"];
@@ -269,10 +269,10 @@ impl PackageRules<'_> {
 /// `android/build.gradle.kts`. A dependency that is not installed is not linked, so it is no input.
 ///
 /// A package's hash covers every file of the package, wherever it is, unless the deny list names it
-/// ([`PackageRules::denied`]): JavaScript and TypeScript sources and their maps (not the codegen specs),
+/// (`PackageRules::denied`): JavaScript and TypeScript sources and their maps (not the codegen specs),
 /// `package.json`, Markdown, and licence and document texts (`LICENSE*`, `README*`, …). When in doubt, a file is an
-/// input. Skipped too: hidden names, editor, IDE and patch copies, `node_modules`, `DerivedData` ([`skipped_name`])
-/// and Gradle and CocoaPods build output ([`PackageRules::is_build_output`]). A file below a platform's own top
+/// input. Skipped too: hidden names, editor, IDE and patch copies, `node_modules`, `DerivedData` (`skipped_name`)
+/// and Gradle and CocoaPods build output (`PackageRules::is_build_output`). A file below a platform's own top
 /// directory (`ios/`, `apple/`, `android/`, `ReactAndroid/`, and in `react-native` itself `React/`, `ReactApple/`,
 /// `Libraries/`; in any case) is an input of that platform only; elsewhere a file of an iOS or Android kind
 /// (`*.swift`, `Podfile`, `*.plist`, …; `*.kt`, `*.gradle`, `*.aar`, `*.pro`, …) is an input of that platform, and any
@@ -287,7 +287,7 @@ impl PackageRules<'_> {
 /// fan of links is named as such).
 ///
 /// Each fixed name (`package.json`, `node_modules/<name>`, `android/build.gradle`, `vite.config.*`, a listed path,
-/// …) is looked up with the case of the name on the disk ([`exact`]), so a file system that ignores case gives
+/// …) is looked up with the case of the name on the disk (`exact`), so a file system that ignores case gives
 /// the value of one that does not.
 ///
 /// # Errors
@@ -498,7 +498,7 @@ fn read_json(app: &Path, path: &Path) -> Result<serde_json::Value, BuildError> {
 }
 
 fn parse_json(app: &Path, path: &Path, bytes: Vec<u8>) -> Result<serde_json::Value, BuildError> {
-    serde_json::from_slice(&bytes).map_err(|error| fail(format!("{} is not valid JSON: {error}", sources::display(app, path))))
+    ferrobase_json::from_slice(&bytes).map_err(|error| fail(format!("{} is not valid JSON: {error}", sources::display(app, path))))
 }
 
 /// Whether each part of `rel` below `base` is an entry of its directory with exactly that name, as read from the

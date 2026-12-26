@@ -7,14 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    expr::{Expr, ExprError, MAX_NODES, is_nan},
+    expr::{Expr, ExprError, Folded, MAX_NODES, Truth, is_nan},
     names::CollectionName,
-    scalar::Scalar,
+    scalar::{Scalar, User},
     schema::{Field, FieldType},
     wire::{self, Json},
 };
 
-/// The most `exists` nodes that one rule can have, as [`RuleTree::exists_count`] counts them: an `exists` with a join step
+/// The most `exists` nodes that one rule can have, as `RuleTree::exists_count` counts them: an `exists` with a join step
 /// (`_through`) counts 2. The limit bounds the tables that one rule reads for each row (ruling 49 of plan mail-2).
 pub const MAX_EXISTS: usize = 8;
 
@@ -220,6 +220,18 @@ impl RowRule {
         }
     }
 
+    /// False when the rule reads no row field and is not true for `user`: then no row passes it. Also false for a pure
+    /// rule that the shape check refuses (fail closed, as `Expr::to_sql`). A rule that reads a row field, or that has an
+    /// `exists` or an `_auditTarget`, gives true: its answer depends on rows.
+    #[must_use]
+    pub fn can_pass(&self, user: &User) -> bool {
+        self.pure().is_none_or(|expr| match expr.fold_user(user) {
+            Folded::Known(truth) => truth == Truth::True,
+            // `fold_user` also gives this for a tree that fails the check.
+            Folded::Row => expr.check_shape().is_ok(),
+        })
+    }
+
     /// The rule as an `Expr`, for the in-memory evaluator; `None` for a rule with `exists`.
     #[must_use]
     pub fn pure(&self) -> Option<&Expr> {
@@ -402,6 +414,18 @@ pub(crate) fn parse_field_rule(json: &Json) -> Result<Expr, String> {
 mod tests {
     use super::*;
 
+    /// A compiled schema holds no tree that the shape check refuses; `can_pass` still fails closed on one.
+    #[test]
+    fn can_pass_is_false_for_a_rule_that_fails_the_shape_check() {
+        let user = crate::test_user("u1", "member");
+        let one = || Box::new(Expr::Value(Scalar::Int(1)));
+        // A condition where an operand must be.
+        let bad = Expr::Eq(Box::new(Expr::And(vec![])), one());
+        assert!(!RowRule::Pure(bad).can_pass(&user));
+        // The twin: the same shape with operands passes.
+        assert!(RowRule::Pure(Expr::Eq(one(), one())).can_pass(&user));
+    }
+
     fn members() -> CollectionName {
         CollectionName::parse("demo/members").unwrap()
     }
@@ -435,7 +459,8 @@ mod tests {
             rule.check_targets(&notes, |_| None, |_| true).unwrap_err(),
             r#""_exists" names the collection "demo/members", which does not exist"#
         );
-        let json = Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, derived: false };
+        let json =
+            Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, derived: false, max_bytes: None };
         let json_fields = BTreeMap::from([("f0".to_string(), json)]);
         assert_eq!(
             rule.check_targets(&notes, |_| Some(&json_fields), |_| true).unwrap_err(),

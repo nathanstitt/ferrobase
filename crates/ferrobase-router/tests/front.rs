@@ -31,7 +31,7 @@ use ferrobase_router::{
     settings::{PrivMode, RouterSettings},
     store::{NewOrg, OrgStatus, Store},
     supervise::{ShardHandle, Shards},
-    test_support::{FakeShard, HttpScript},
+    test_support::{FakeShard, HttpScript, SmtpScript},
 };
 use ferrobase_sync::{
     test_support::{HANG_GUARD, TestClock},
@@ -60,23 +60,25 @@ exit 1"#;
 const TEN_MIB: usize = 10 * 1024 * 1024;
 
 /// A started shard and the fake that serves its sockets.
-struct Attached {
-    _handle: ShardHandle,
-    fake: FakeShard,
+pub(crate) struct Attached {
+    pub(crate) handle: ShardHandle,
+    pub(crate) fake: FakeShard,
 }
 
-/// The lifecycle of a test, with its root, clock and fake shards.
-struct World {
+/// The lifecycle of a test, with its root, clock and fake shards. `tests/tls.rs` uses it too.
+pub(crate) struct World {
     _parent: tempfile::TempDir,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     bin: PathBuf,
     app: PathBuf,
-    clock: TestClock,
-    timer: Arc<dyn Timer>,
-    settings: Arc<RouterSettings>,
-    store: Store,
-    lifecycle: Lifecycle,
-    open_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
+    pub(crate) clock: TestClock,
+    pub(crate) timer: Arc<dyn Timer>,
+    pub(crate) settings: Arc<RouterSettings>,
+    pub(crate) store: Store,
+    pub(crate) lifecycle: Lifecycle,
+    pub(crate) open_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
+    /// The script of the small SMTP server of each fake shard that starts after a change (plan 9-3, Task 8).
+    pub(crate) smtp: Arc<Mutex<SmtpScript>>,
     attached: Arc<Mutex<Vec<Arc<Attached>>>>,
     count: watch::Receiver<usize>,
 }
@@ -104,7 +106,7 @@ fn key_for(n: u8) -> String {
 }
 
 impl World {
-    async fn start() -> World {
+    pub(crate) async fn start() -> World {
         let parent = private_dir();
         let root = parent.path().join("root");
         let app = parent.path().join("app");
@@ -130,23 +132,26 @@ impl World {
         let lifecycle =
             Lifecycle::new(Arc::clone(&settings), store.clone(), placement, builds, privileged, shards.clone(), Arc::clone(&timer));
         let open_gate: Arc<Mutex<Option<Arc<Semaphore>>>> = Arc::new(Mutex::new(None));
+        let smtp: Arc<Mutex<SmtpScript>> = Arc::new(Mutex::new(SmtpScript::default()));
         let attached = Arc::new(Mutex::new(Vec::new()));
         let (counter, count) = watch::channel(0usize);
         {
             let (open_gate, attached, timer) = (Arc::clone(&open_gate), Arc::clone(&attached), Arc::clone(&timer));
+            let smtp = Arc::clone(&smtp);
             shards.on_ready(Arc::new(move |handle: &ShardHandle| {
                 let fake = FakeShard::bind(&handle.config, &handle.http, &handle.listen, Arc::clone(&timer)).unwrap();
                 fake.state().open_gate = open_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                fake.state().smtp = smtp.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let mut attached = attached.lock().unwrap_or_else(PoisonError::into_inner);
-                attached.push(Arc::new(Attached { _handle: handle.clone(), fake }));
+                attached.push(Arc::new(Attached { handle: handle.clone(), fake }));
                 counter.send_replace(attached.len());
             }));
         }
-        World { _parent: parent, root, bin, app, clock, timer, settings, store, lifecycle, open_gate, attached, count }
+        World { _parent: parent, root, bin, app, clock, timer, settings, store, lifecycle, open_gate, smtp, attached, count }
     }
 
     /// Makes the org `slug` of the plan `shared`, `active`, with a valid build.
-    async fn ready(&self, slug: &str, n: u8) {
+    pub(crate) async fn ready(&self, slug: &str, n: u8) {
         self.add(slug, false).await;
         self.store.set_status(slug, OrgStatus::Active).await.unwrap();
         let row = self.store.org_by_slug(slug).await.unwrap().unwrap();
@@ -162,19 +167,19 @@ impl World {
     }
 
     /// The `i`th shard that started (from 0), after it started.
-    async fn shard(&self, i: usize) -> Arc<Attached> {
+    pub(crate) async fn shard(&self, i: usize) -> Arc<Attached> {
         let mut count = self.count.clone();
         tokio::time::timeout(HANG_GUARD, count.wait_for(|count| *count > i)).await.expect("the shard started").unwrap();
         Arc::clone(&self.attached.lock().unwrap_or_else(PoisonError::into_inner)[i])
     }
 
     /// The count of shards that started.
-    fn started(&self) -> usize {
+    pub(crate) fn started(&self) -> usize {
         self.attached.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// The settings with more lines of `[router]` and `[router.http]`.
-    fn settings_with(&self, router: &str, http: &str) -> Result<RouterSettings, ferrobase_router::settings::SettingsError> {
+    pub(crate) fn settings_with(&self, router: &str, http: &str) -> Result<RouterSettings, ferrobase_router::settings::SettingsError> {
         RouterSettings::parse(self.root.clone(), &settings_text(&self.bin, &self.app, router, http))
     }
 
@@ -205,16 +210,16 @@ impl Drop for Served {
 
 /// An answer of the front, read from its bytes.
 #[derive(Debug)]
-struct Answer {
+pub(crate) struct Answer {
     raw: Vec<u8>,
-    status: u16,
+    pub(crate) status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Answer {
     /// Parses one answer (`Connection: close`, so the body is the rest, or chunked).
-    fn parse(raw: Vec<u8>) -> Answer {
+    pub(crate) fn parse(raw: Vec<u8>) -> Answer {
         let end = raw
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -235,7 +240,7 @@ impl Answer {
     }
 
     /// The values of the header `name`.
-    fn header(&self, name: &str) -> Vec<&str> {
+    pub(crate) fn header(&self, name: &str) -> Vec<&str> {
         self.headers.iter().filter(|(one, _)| one == name).map(|(_, value)| value.as_str()).collect()
     }
 
@@ -247,7 +252,7 @@ impl Answer {
     }
 
     /// The echo of the fake shard.
-    fn echo(&self) -> Echo {
+    pub(crate) fn echo(&self) -> Echo {
         assert_eq!(self.status, 200, "an echo: {}", String::from_utf8_lossy(&self.raw));
         let value: Value = serde_json::from_slice(&self.body).unwrap();
         let pairs = |value: &Value| -> Vec<(String, String)> {
@@ -267,7 +272,7 @@ impl Answer {
     }
 
     /// The code of a JSON error answer; an empty text for another body.
-    fn code(&self) -> String {
+    pub(crate) fn code(&self) -> String {
         let value: Value = serde_json::from_slice(&self.body).unwrap_or_default();
         value["error"]["code"].as_str().unwrap_or_default().to_string()
     }
@@ -290,7 +295,7 @@ fn dechunk(mut bytes: &[u8]) -> Vec<u8> {
 
 /// What the fake shard saw of one request.
 #[derive(Debug)]
-struct Echo {
+pub(crate) struct Echo {
     line: String,
     headers: Vec<(String, String)>,
     body: String,
@@ -299,13 +304,13 @@ struct Echo {
 
 impl Echo {
     /// The values of the header `name` (the names are in lower case).
-    fn values(&self, name: &str) -> Vec<&str> {
+    pub(crate) fn values(&self, name: &str) -> Vec<&str> {
         self.headers.iter().filter(|(one, _)| one == name).map(|(_, value)| value.as_str()).collect()
     }
 }
 
 /// Writes `request` on `stream` and reads to the end of the connection.
-async fn exchange_on(mut stream: impl AsyncRead + AsyncWrite + Unpin, request: &[u8]) -> Vec<u8> {
+pub(crate) async fn exchange_on(mut stream: impl AsyncRead + AsyncWrite + Unpin, request: &[u8]) -> Vec<u8> {
     tokio::time::timeout(HANG_GUARD, async {
         stream.write_all(request).await.unwrap();
         let mut raw = Vec::new();
@@ -330,12 +335,12 @@ async fn exchange_as(front: &Front, peer: &str, request: &[u8]) -> Answer {
 }
 
 /// A GET of `path` on the host `host`, with the more header lines `more` (each ends with `\r\n`).
-fn get(host: &str, path: &str, more: &str) -> Vec<u8> {
+pub(crate) fn get(host: &str, path: &str, more: &str) -> Vec<u8> {
     format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{more}Connection: close\r\n\r\n").into_bytes()
 }
 
 /// Waits for `future` with the hang guard.
-async fn guarded<T>(future: impl std::future::Future<Output = T>) -> T {
+pub(crate) async fn guarded<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.expect("the wait ended")
 }
 
@@ -732,7 +737,8 @@ async fn f12_the_host_is_one_valid_host() {
     assert_eq!(echo.line, "GET /abs?q HTTP/1.1", "an absolute URI that names the host passes in origin form");
     let fake = &world.shard(0).await.fake;
     let before = fake.state().http_requests.len();
-    let bad: [&[u8]; 7] = [
+    let bad: [&[u8]; 8] = [
+        b"GET / HTTP/1.1\r\nHost: x-.example.test\r\nConnection: close\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: a.example.test\r\nHost: a.example.test\r\nConnection: close\r\n\r\n",
         b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: a_b.example.test\r\nConnection: close\r\n\r\n",

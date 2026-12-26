@@ -10,7 +10,7 @@ const base = Number(process.env.FERROBASE_E2E_PORT ?? '4200')
 
 test('a start whose edit throws removes its directory', async () => {
     let app = ''
-    const started = startDev(base + 12, [], (copy) => {
+    const started = startDev('fixture-dev', base + 12, [], (copy) => {
         app = copy
         throw new Error('the edit failed')
     })
@@ -21,7 +21,7 @@ test('a start whose edit throws removes its directory', async () => {
 
 test('a server that ends before its ready line removes its directory', async () => {
     let app = ''
-    const started = startDev(base + 12, ['--no-such-flag'], (copy) => {
+    const started = startDev('fixture-dev', base + 12, ['--no-such-flag'], (copy) => {
         app = copy
     })
     await expect(started).rejects.toThrow('before its ready line')

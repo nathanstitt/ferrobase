@@ -58,13 +58,20 @@ pub fn free_with_cgroup(meminfo: &str, root: &Path, proc_cgroup: &str) -> Option
     Some(cgroup_free(root, proc_cgroup).map_or(available, |free| available.min(free)))
 }
 
-/// The need of a loaded idle pool of `settings` (ruling 23): one runtime of each write runtime and one call place of
-/// each shared thread. It is not a cap of the calls.
+/// The need of a loaded idle pool of `settings` (ruling 23): one runtime of each write runtime, and on each shared thread
+/// one call place for each runtime that the thread keeps (`PoolSettings::kept_runtimes`; g105), at least one (a call)
+/// and at most the places of the thread. It is not a cap of the calls.
+///
+/// Each runtime counts its call memory, the growth cap and the loaded size (`ferrobase_js::place_bytes`; G125). The
+/// loaded size is the largest one of the runtimes that this start loaded: 0 before the first load, as at the open of an
+/// org of a shard.
 #[must_use]
 pub fn pool_need_bytes(settings: &ferrobase_js::PoolSettings) -> u64 {
     let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
-    let runtimes = wide(settings.write_runtimes).saturating_mul(wide(settings.runtime.memory_bytes));
-    let calls = wide(settings.shared_threads).saturating_mul(wide(settings.shared_call_memory_bytes));
+    let place = |call_memory: usize| wide(ferrobase_js::place_bytes(settings.counts.loaded_bytes(), call_memory));
+    let runtimes = wide(settings.write_runtimes).saturating_mul(place(settings.runtime.memory_bytes));
+    let places = settings.kept_runtimes().min(settings.places_of_a_thread()).max(1);
+    let calls = wide(settings.shared_threads).saturating_mul(wide(places)).saturating_mul(place(settings.shared_call_memory_bytes));
     runtimes.saturating_add(calls)
 }
 
@@ -83,12 +90,22 @@ pub fn check_memory(need: u64, free: Option<u64>) -> Result<(), String> {
     }
 }
 
-/// The highest resident set size that this process has had, in bytes, from the operating system
-/// (`getrusage`, `ru_maxrss`: bytes on macOS, KiB elsewhere). `None` where the platform gives no such
-/// value (not Unix) or the call fails; the caller then reports no number.
+/// The highest resident set size that this process has had since its exec, in bytes, from the operating system.
+/// On Linux it is `VmHWM` of `/proc/self/status`, not `ru_maxrss`: Linux keeps the peak of the parent across the fork
+/// and the exec in `ru_maxrss`, so the child of a large router (or of a large test process) looked like a large build
+/// and failed `--max-memory` at once. `VmHWM` can count too low for memory that an allocator gave back with
+/// `madvise(MADV_DONTNEED)` or `MADV_FREE` between two samples: the kernel does not raise the high-water mark for
+/// it. The cgroup memory limit is the real bound of a build, so that gap is accepted. Elsewhere it is `getrusage`
+/// (`ru_maxrss`: bytes on macOS, KiB on the other systems). `None` where the platform gives no such value (not Unix)
+/// or the read fails (a Linux sandbox with no `/proc`); the caller then reports no number, and a build with
+/// `--max-memory` refuses to run (`memory_limit_unsupported`) and never runs with no check.
 #[must_use]
 pub fn peak_resident_bytes() -> Option<u64> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        high_water_bytes(&std::fs::read_to_string("/proc/self/status").ok()?)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let usage = nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_SELF).ok()?;
         let raw = u64::try_from(usage.max_rss()).ok()?;
@@ -100,6 +117,14 @@ pub fn peak_resident_bytes() -> Option<u64> {
     }
 }
 
+/// The `VmHWM` line of a `/proc/<pid>/status` text (`VmHWM:\t  1234 kB`), in bytes.
+#[cfg(any(test, target_os = "linux"))]
+fn high_water_bytes(status: &str) -> Option<u64> {
+    let value = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?;
+    let kib = value.trim().strip_suffix("kB")?.trim_end().parse::<u64>().ok()?;
+    kib.checked_mul(1024)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -107,5 +132,13 @@ mod tests {
     fn a_running_test_process_has_a_peak_of_some_megabytes() {
         let peak = super::peak_resident_bytes().unwrap();
         assert!((1 << 20..1 << 40).contains(&peak), "{peak}");
+    }
+
+    #[test]
+    fn the_peak_is_the_vmhwm_line() {
+        let status = "Name:\tferrobase\nVmPeak:\t  900000 kB\nVmHWM:\t   28672 kB\nVmRSS:\t   20000 kB\n";
+        assert_eq!(super::high_water_bytes(status), Some(28672 * 1024));
+        assert_eq!(super::high_water_bytes("VmRSS:\t 1 kB\n"), None, "no VmHWM line");
+        assert_eq!(super::high_water_bytes("VmHWM:\t many kB\n"), None, "no number");
     }
 }

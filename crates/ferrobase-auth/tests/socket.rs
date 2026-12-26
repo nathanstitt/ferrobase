@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 fn assert_ready(answer: &Value, user: &str) {
     assert_eq!(answer["t"], "ready", "{answer}");
     assert_eq!(answer["user"], json!({"id": user, "role": "member"}), "{answer}");
-    assert_eq!(answer["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{answer}");
+    assert_eq!(answer["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{answer}");
 }
 
 /// The refusal of a `hello`: the `error` with `code`, then the close with `close`.
@@ -288,12 +288,12 @@ async fn socket_ignores_cookie() {
     let access = signed.json()["accessToken"].as_str().expect("accessToken").to_string();
     let headers = [("Cookie", cookie.as_str())];
     let mut client = Client::connect_raw_with_headers(auth.port(), &headers).await;
-    client.send(json!({"t": "hello", "protocol": 8})).await;
+    client.send(json!({"t": "hello", "protocol": 9})).await;
     let answer = client.next().await;
     assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_message")), "{answer}");
     client.send(json!({"t": "ping"})).await;
     assert_eq!(client.next().await["code"], "not_ready", "no ready came");
     let mut client = Client::connect_raw_with_headers(auth.port(), &headers).await;
-    client.send(json!({"t": "hello", "protocol": 8, "token": access})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": access})).await;
     assert_ready(&client.next().await, &user.id);
 }

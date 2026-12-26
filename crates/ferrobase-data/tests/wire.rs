@@ -407,7 +407,8 @@ fn a_user() -> impl Strategy<Value = Expr> {
 }
 
 fn a_session() -> impl Strategy<Value = Expr> {
-    proptest::sample::select(vec![SessionField::Mfa, SessionField::Kind]).prop_map(Expr::Session)
+    proptest::sample::select(vec![SessionField::Mfa, SessionField::Kind, SessionField::Package, SessionField::Reason])
+        .prop_map(Expr::Session)
 }
 
 fn compare(op: u8, a: Expr, b: Expr) -> Expr {
@@ -478,17 +479,28 @@ fn row() -> impl Strategy<Value = Row> {
 }
 
 fn the_user() -> impl Strategy<Value = User> {
-    let kinds = vec![SessionKindValue::User, SessionKindValue::ApiToken, SessionKindValue::Impersonation, SessionKindValue::Server];
+    let kinds = vec![
+        SessionKindValue::User,
+        SessionKindValue::ApiToken,
+        SessionKindValue::Impersonation,
+        SessionKindValue::Package,
+        SessionKindValue::Server,
+    ];
     (
         proptest::sample::select(vec!["alice", "bob"]),
         proptest::sample::select(vec!["member", "admin", "x"]),
         proptest::sample::select(kinds),
         any::<bool>(),
+        proptest::sample::select(vec!["demo", "x"]),
+        proptest::sample::select(vec!["support", "member"]),
     )
-        .prop_map(|(id, role, kind, mfa)| User {
-            id: test_id(id).as_str().into(),
-            role: role.into(),
-            session: SessionValues { kind, mfa },
+        .prop_map(|(id, role, kind, mfa, package, reason)| {
+            // Only a package session has a package and a reason, and it has no second factor.
+            let session = match kind {
+                SessionKindValue::Package => SessionValues { kind, mfa: false, package: Some(package.into()), reason: Some(reason.into()) },
+                _ => SessionValues::of(kind, mfa),
+            };
+            User { id: test_id(id).as_str().into(), role: role.into(), session }
         })
 }
 
@@ -532,10 +544,10 @@ fn the_session_values_read_and_write() {
 #[test]
 fn an_unknown_session_field_and_a_session_value_in_a_filter_are_refused() {
     for json in [r#"{"_session":{"verified":{"_eq":true}}}"#, r#"{"_session":"mfa"}"#, r#"{"_session":{}}"#] {
-        assert_refused(json, r#""_session" takes "mfa" or "kind""#);
+        assert_refused(json, r#""_session" takes "mfa", "kind", "package" or "reason""#);
     }
     for json in [r#"{"a":{"_eq":{"_session":"verified"}}}"#, r#"{"a":{"_eq":{"_session":1}}}"#] {
-        assert_refused(json, r#""_session" takes "mfa" or "kind""#);
+        assert_refused(json, r#""_session" takes "mfa", "kind", "package" or "reason""#);
     }
     let fields: std::collections::BTreeMap<String, ferrobase_data::Field> = [(
         "a".to_string(),
@@ -546,6 +558,7 @@ fn an_unknown_session_field_and_a_session_value_in_a_filter_are_refused() {
             read: None,
             write: None,
             derived: false,
+            max_bytes: None,
         },
     )]
     .into();
@@ -567,6 +580,67 @@ fn an_unknown_session_field_and_a_session_value_in_a_filter_are_refused() {
     }
     for json in [r#"{"_session":{"kind":{"_neq":"user"}}}"#, r#"{"_session":{"kind":{"_in":["user"]}}}"#, r#"{"a":{"_lt":"z"}}"#] {
         assert_eq!(condition_from_str(json).unwrap().check(&fields, true), Ok(()), "{json}: the positive control");
+    }
+}
+
+/// The package-sessions plan, Task 2: `session.package` and `session.reason` read and write back in both spellings,
+/// as `session.kind` does. An unknown name gives the message that names the four keys, and an ordering on either is
+/// refused by the check. `_eq` and `_is_null` are the positive controls of the check.
+#[test]
+fn session_package_and_reason_parse_and_print() {
+    let session = |field| Box::new(Expr::Session(field));
+    let cases = [
+        (r#"{"_session":{"package":{"_eq":"demo"}}}"#, Expr::Eq(session(SessionField::Package), text("demo"))),
+        (r#"{"_session":{"reason":{"_eq":"support"}}}"#, Expr::Eq(session(SessionField::Reason), text("support"))),
+        (r#"{"a":{"_eq":{"_session":"package"}}}"#, Expr::Eq(field("a"), session(SessionField::Package))),
+        (r#"{"a":{"_neq":{"_session":"reason"}}}"#, Expr::Ne(field("a"), session(SessionField::Reason))),
+        (r#"{"_session":{"package":{"_is_null":true}}}"#, Expr::IsNull(session(SessionField::Package))),
+        (r#"{"_session":{"reason":{"_is_null":false}}}"#, Expr::Not(bx(Expr::IsNull(session(SessionField::Reason))))),
+        (
+            r#"{"_session":{"package":{"_in":["demo","other"]}}}"#,
+            Expr::In(session(SessionField::Package), vec![Scalar::Text("demo".into()), Scalar::Text("other".into())]),
+        ),
+    ];
+    for (json, tree) in cases {
+        assert_eq!(condition_from_str(json), Ok(tree.clone()), "{json}");
+        let written = write_condition(&tree).unwrap_or_else(|e| panic!("{json}: {e}"));
+        assert_eq!(written, serde_json::from_str::<serde_json::Value>(json).unwrap(), "{json}");
+    }
+    let message = r#""_session" takes "mfa", "kind", "package" or "reason""#;
+    for json in [r#"{"_session":{"other":{"_eq":"x"}}}"#, r#"{"a":{"_eq":{"_session":"other"}}}"#] {
+        assert_refused(json, message);
+    }
+    let fields: std::collections::BTreeMap<String, ferrobase_data::Field> = [(
+        "a".to_string(),
+        ferrobase_data::Field {
+            field_type: ferrobase_data::FieldType::Text,
+            required: false,
+            default: None,
+            read: None,
+            write: None,
+            derived: false,
+            max_bytes: None,
+        },
+    )]
+    .into();
+    for (json, operator) in [
+        (r#"{"_session":{"package":{"_lt":"z"}}}"#, "_lt"),
+        (r#"{"_session":{"reason":{"_lt":"z"}}}"#, "_lt"),
+        (r#"{"a":{"_gte":{"_session":"package"}}}"#, "_gte"),
+    ] {
+        let tree = condition_from_str(json).unwrap();
+        assert_eq!(tree.check(&fields, true), Err(ExprError::SessionOrdering { operator: operator.into() }), "{json}");
+    }
+    for json in [r#"{"_session":{"package":{"_eq":"demo"}}}"#, r#"{"_session":{"reason":{"_is_null":true}}}"#] {
+        assert_eq!(condition_from_str(json).unwrap().check(&fields, true), Ok(()), "{json}: the positive control");
+    }
+    // In a filter (`allow_user` false), as for `kind` and `mfa`: the check refuses both spellings.
+    for json in [
+        r#"{"_session":{"package":{"_eq":"demo"}}}"#,
+        r#"{"a":{"_eq":{"_session":"package"}}}"#,
+        r#"{"_session":{"reason":{"_is_null":true}}}"#,
+    ] {
+        assert_eq!(condition_from_str(json).unwrap().check(&fields, false), Err(ExprError::SessionNotAllowed), "{json}");
     }
 }
 

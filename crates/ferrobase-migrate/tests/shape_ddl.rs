@@ -106,6 +106,22 @@ fn every_writable_shape_reads_back_as_the_same_shape() {
     assert_eq!(written_back(&wanted), wanted);
 }
 
+/// A plain index that ends with `_seq` (a column, not a field) is written as any index, and its table reads back as
+/// the wanted shape.
+#[test]
+fn an_index_that_ends_with_seq_is_written_and_reads_back() {
+    let collection = r#""log":{"fields":{"at":{"type":"date","required":true}},"indexes":[{"fields":["at","_seq"],"unique":false}],"rules":{"read":null,"create":null,"update":null,"delete":null}}"#;
+    let json = format!(r#"{{"formatVersion":7,"collections":{{{collection}}}}}"#);
+    let parsed = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("demo").expect("package"), &json);
+    assert!(parsed.is_ok(), "the schema check takes the index: {parsed:?}");
+    let schema = parsed.expect("schema");
+    let statements = create_statements(&schema, "demo_log").expect("ddl");
+    assert!(statements.contains(&r#"CREATE INDEX "ix_demo_log:at,_seq" ON "demo_log" ("at", "_seq");"#.to_string()), "{statements:?}");
+    let wanted = wanted_shape(&schema).expect("wanted");
+    assert_eq!(shape_of(&statements.join("\n")).tables["demo_log"], wanted.tables["demo_log"]);
+    assert_eq!(written_back(&wanted), wanted);
+}
+
 #[test]
 fn the_shape_of_the_canonical_ddl_is_written_back_as_the_canonical_ddl() {
     let wanted = wanted_shape(&things()).expect("wanted");

@@ -5,7 +5,7 @@ use quick_xml::name::{NamespaceResolver, ResolveResult};
 use quick_xml::reader::NsReader;
 
 use crate::error::DavError;
-use crate::xml::names::{NS_DAV, PropName};
+use crate::xml::names::{NS_CALDAV, NS_DAV, PropName};
 use crate::xml::text::{esc, is_xml_char};
 
 /// The limits of the reader: the settings `maxXmlBytes` and `maxXmlDepth`.
@@ -110,8 +110,8 @@ struct Attr {
 }
 
 /// An element of the parsed body.
-struct Element {
-    name: PropName,
+pub(crate) struct Element {
+    pub(crate) name: PropName,
     /// Each attribute but a namespace declaration.
     attrs: Vec<Attr>,
     /// The `xml:lang` in scope: the own one, or the one of the nearest ancestor that has one.
@@ -125,7 +125,13 @@ enum Node {
 }
 
 impl Element {
-    fn elements(&self) -> impl Iterator<Item = &Element> {
+    /// The value of the attribute `local` with no namespace.
+    pub(crate) fn attr(&self, local: &str) -> Option<&str> {
+        self.attrs.iter().find(|attr| attr.ns.is_empty() && attr.local == local).map(|attr| attr.value.as_str())
+    }
+
+    /// The child elements, in document order.
+    pub(crate) fn elements(&self) -> impl Iterator<Item = &Element> {
         self.children.iter().filter_map(|node| match node {
             Node::Element(element) => Some(element),
             Node::Text(_) => None,
@@ -137,7 +143,7 @@ impl Element {
     }
 
     /// The text of the element with no element inside, trimmed.
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let mut text = String::new();
         for node in &self.children {
             if let Node::Text(part) = node {
@@ -426,10 +432,7 @@ pub fn read_body(bytes: &[u8], limits: XmlLimits) -> Result<Option<RequestBody>,
     }
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if !text.chars().all(is_xml_char) {
-        return Err(invalid());
-    }
-    let root = parse(text, limits.max_depth)?;
+    let root = parse_raw(text, limits)?;
     let body = if root.name.ns == NS_DAV {
         match root.name.local.as_str() {
             "propfind" => propfind(&root)?,
@@ -439,8 +442,38 @@ pub fn read_body(bytes: &[u8], limits: XmlLimits) -> Result<Option<RequestBody>,
             "mkcol" => mkcol(&root)?,
             _ => RequestBody::Other { root: root.name.clone(), raw: text.to_string() },
         }
+    } else if root.name.ns == NS_CALDAV && root.name.local == "mkcalendar" {
+        // A MKCALENDAR body (RFC 4791 section 5.3.1) is the `set` of an extended MKCOL of a calendar.
+        let RequestBody::Mkcol { mut resource_types, set } = mkcol(&root)? else { return Err(invalid()) };
+        resource_types.retain(|kind| *kind != PropName::dav("collection") && *kind != PropName::new(NS_CALDAV, "calendar"));
+        resource_types.splice(0..0, [PropName::dav("collection"), PropName::new(NS_CALDAV, "calendar")]);
+        RequestBody::Mkcol { resource_types, set }
     } else {
         RequestBody::Other { root: root.name.clone(), raw: text.to_string() }
     };
     Ok(Some(body))
+}
+
+/// The root element of the text of a body, with the limits of [`read_body`]: a reader of a later task parses the `raw`
+/// of [`RequestBody::Other`] with it (plan dav-3, D16: `PropRequest::Prop` drops the child elements of a property).
+///
+/// # Errors
+/// 400 `dav_xml_too_large`, `dav_xml_too_deep` or `dav_xml_invalid`.
+pub(crate) fn parse_raw(text: &str, limits: XmlLimits) -> Result<Element, DavError> {
+    if text.len() > limits.max_bytes {
+        return Err(refusal("dav_xml_too_large"));
+    }
+    if !text.chars().all(is_xml_char) {
+        return Err(invalid());
+    }
+    parse(text, limits.max_depth)
+}
+
+/// What a REPORT body asks for (`DAV:prop`, `DAV:allprop` or `DAV:propname` below its root), as a PROPFIND does; `None`
+/// when it has none of them.
+pub(crate) fn prop_request_of(root: &Element) -> Option<PropRequest> {
+    match propfind(root) {
+        Ok(RequestBody::Propfind(request)) => Some(request),
+        _ => None,
+    }
 }

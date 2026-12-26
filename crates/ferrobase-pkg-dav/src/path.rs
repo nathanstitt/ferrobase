@@ -12,6 +12,8 @@ pub struct Root(pub String);
 pub enum DavPath {
     /// `/dav/`: the context root.
     Context,
+    /// `/dav/principals/`: the principal collection (RFC 3744 5.8). It lists only the principal of the signed-in user.
+    Principals,
     /// `/dav/principals/<user>/`.
     Principal {
         /// The user id of the path.
@@ -168,6 +170,7 @@ pub fn parse(path: &str, roots: &[String]) -> Option<(Root, DavPath)> {
     let owned = |text: &str| text.to_string();
     let parsed = match parts.as_slice() {
         [] => DavPath::Context,
+        ["principals"] => DavPath::Principals,
         ["principals", user] => DavPath::Principal { user: owned(user) },
         ["cal", user] => DavPath::CalHome { user: owned(user) },
         ["cal", user, "inbox"] => DavPath::Inbox { user: owned(user) },
@@ -228,6 +231,7 @@ impl Href {
 fn segments(path: &DavPath) -> (Vec<&str>, bool) {
     match path {
         DavPath::Context => (vec![], true),
+        DavPath::Principals => (vec!["principals"], true),
         DavPath::Principal { user } => (vec!["principals", user], true),
         DavPath::CalHome { user } => (vec!["cal", user], true),
         DavPath::CardHome { user } => (vec!["card", user], true),

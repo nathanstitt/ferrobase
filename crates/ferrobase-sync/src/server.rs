@@ -89,9 +89,9 @@ use crate::{
     limits::{AllowedOrigin, HubConfig, Limits, MAX_CHANNEL_KEY_BYTES, TokenBucket},
     matching::{change_id, changed_ids, diff, event_for, event_with, expire_derived, fingerprint, id_of},
     protocol::{
-        ClientMessage, ClientPlatform, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION,
-        PROTOCOL_VERSION, ReadyAuth, ReadyUser, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol,
-        parse_failure, rate_limited,
+        ClientMessage, ClientPlatform, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MAX_WATCH_NAMES,
+        MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyAuth, ReadyUser, RefusedName, ServerMessage, Supported, UntilValue, WireLimits,
+        collection_name, hello_protocol, parse_failure, rate_limited,
     },
     rooms::{Rooms, socket::ConnYjs},
     time::Timer,
@@ -160,23 +160,26 @@ pub const CLOSE_TRY_AGAIN: u16 = 1013;
 pub const CLOSE_IDLE: u16 = 4000;
 
 /// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
-pub const SESSION_TAG: &[u8] = b"ferrobase-session-2";
+pub const SESSION_TAG: &[u8] = b"ferrobase-session-3";
 
 /// The session fingerprint of `ready`: the first 16 bytes, as 32 lower-case hex characters, of SHA-256 over
-/// the bytes of `"ferrobase-session-2"`, the database id (8 bytes, big endian), then the schema version, the
-/// user id, the user's role, the kind of the session (`user`, `api_token` or `impersonation`) and its MFA state (`1`
-/// or `0`), each as its length in bytes (8 bytes, big endian) and then its UTF-8 bytes (1c spec section 9.2). The
-/// lengths keep the fields apart: no split of the same bytes between two fields gives the same input.
+/// the bytes of `"ferrobase-session-3"`, the database id (8 bytes, big endian), then the schema version, the
+/// user id, the user's role, the kind of the session (`user`, `api_token`, `impersonation` or `package`), its MFA
+/// state (`1` or `0`), and the package and the reason of the session values (empty text for none), each as its length
+/// in bytes (8 bytes, big endian) and then its UTF-8 bytes (1c spec section 9.2). The lengths keep the fields apart:
+/// no split of the same bytes between two fields gives the same input.
 ///
-/// Two connections get the same fingerprint when the database, the schema version, the user id, the role, the kind
-/// and the MFA state are the same. It is a hash: it holds no input in clear.
+/// Two connections get the same fingerprint when the database, the schema version, the user id, the role, the kind,
+/// the MFA state, the package and the reason are the same. It is a hash: it holds no input in clear.
 #[must_use]
 pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User, kind: SessionKind, mfa: bool) -> String {
     let mut hash = Sha256::new();
     hash.update(SESSION_TAG);
     hash.update(database_id.to_be_bytes());
     let mfa = if mfa { "1" } else { "0" };
-    for field in [schema_version, user.id.as_str(), user.role.as_str(), kind.as_str(), mfa] {
+    let package = user.session.package.as_deref().unwrap_or_default();
+    let reason = user.session.reason.as_deref().unwrap_or_default();
+    for field in [schema_version, user.id.as_str(), user.role.as_str(), kind.as_str(), mfa, package, reason] {
         // A usize fits in a u64 on every target that Rust supports.
         hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
         hash.update(field.as_bytes());
@@ -347,6 +350,11 @@ struct Probe {
     at_binary_send: AtomicUsize,
     /// The decisions that wait at that gate now.
     at_decision: AtomicUsize,
+    /// Each turn takes a read guard after it made its frames (with the channel messages it drained), before it sends
+    /// them; `Hub::hold_turn_sends` holds the write guard.
+    sends: Arc<tokio::sync::RwLock<()>>,
+    /// The turns that wait at that gate now.
+    at_send: AtomicUsize,
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -389,6 +397,13 @@ async fn next_room_frame(hub: &Hub, out: &mut tokio::sync::mpsc::Receiver<crate:
 async fn wait_at_decision(hub: &Hub) {
     let probe = &hub.slots.probe;
     wait_at_gate(hub, &probe.decisions, &probe.at_decision).await;
+}
+
+/// Waits while a test holds the gate of the turn sends (`Hub::hold_turn_sends`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_send(hub: &Hub) {
+    let probe = &hub.slots.probe;
+    wait_at_gate(hub, &probe.sends, &probe.at_send).await;
 }
 
 /// Waits while a test holds `gate`, with one more in `count` for the time of the wait.
@@ -687,6 +702,8 @@ pub struct Hub {
     channel_defs: watch::Sender<u64>,
     /// One more at each read rule change with no operation (`Hub::on_rules`). Each connection task watches it.
     rule_changes: Arc<watch::Sender<u64>>,
+    /// One more at each `end_signal_windows` of a test. Each connection task watches it.
+    signal_ends: watch::Sender<u64>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -939,6 +956,7 @@ impl Hub {
             generation_closes: watch::Sender::new(0),
             channel_defs: watch::Sender::new(0),
             rule_changes: Arc::new(watch::Sender::new(0)),
+            signal_ends: watch::Sender::new(0),
             counters: Arc::default(),
             slots: Arc::default(),
             authenticator: OnceLock::new(),
@@ -1211,6 +1229,22 @@ impl Hub {
         self.slots.probe.at_join.load(Ordering::SeqCst)
     }
 
+    /// Makes each turn of each connection wait after it made its frames (with the channel messages it drained), before
+    /// it sends them, until the guard is dropped. The gate stops every turn (the `hello` turn too), not only the turn
+    /// that a test aims at. A test hook: a revoke in that gap must keep the data of the turn from the client (1c spec
+    /// section 9.4).
+    #[cfg(feature = "test-support")]
+    pub async fn hold_turn_sends(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.sends.clone().write_owned().await
+    }
+
+    /// The turns that wait at the gate of [`Hub::hold_turn_sends`] now. A test reading; [`Hub::until`] sees each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn turns_at_send(&self) -> usize {
+        self.slots.probe.at_send.load(Ordering::SeqCst)
+    }
+
     /// Makes each client text or binary frame wait between its read (from the socket or from the queue of frames) and
     /// its handling, until the guard is dropped. A test hook: a revoke in that gap must still refuse the frame.
     #[cfg(feature = "test-support")]
@@ -1412,6 +1446,12 @@ impl Hub {
         let changes = self.rule_changes.clone();
         // `send_modify` takes the value's own lock for the increment only, and works with no receiver.
         Box::new(move || changes.send_modify(|count| *count += 1))
+    }
+
+    /// Ends now each open window of change signals: a test with a long `Limits::signal_window` decides the end.
+    #[cfg(feature = "test-support")]
+    pub fn end_signal_windows(&self) {
+        self.signal_ends.send_modify(|count| *count += 1);
     }
 
     /// Gives the hub the database it reads and writes, and the schema version that `ready` reports. The
@@ -2032,6 +2072,53 @@ enum Tracking {
     Queried { sent: BTreeMap<RowId, u64>, held: BTreeMap<RowId, String> },
 }
 
+/// One watch of change signals.
+#[derive(Default)]
+struct Watch {
+    /// The watched collections: at most `MAX_WATCH_NAMES`.
+    names: BTreeSet<CollectionName>,
+    /// Those of `names` with a commit in the open window.
+    pending: BTreeSet<CollectionName>,
+}
+
+/// Why `user` cannot watch `collection` under `schema` (the code and the message of `watching.refused`), or `None`.
+/// `watch` and each commit ask here: a socket that an operation spares keeps its watches, and the rules can change.
+fn watch_refusal(schema: &ferrobase_data::Schema, collection: &CollectionName, user: &User) -> Option<(&'static str, &'static str)> {
+    let Some(definition) = schema.collections.get(collection) else {
+        return Some(("unknown_collection", "the schema has no such collection"));
+    };
+    match &definition.rules.read {
+        None => Some(("not_allowed", "the collection has no read rule")),
+        Some(rule) if !rule.can_pass(user) => Some(("forbidden", "the read rule of the collection refuses this user")),
+        Some(_) => None,
+    }
+}
+
+/// Marks in each watch the collections that `commit` changed and that `user` can still watch. True when a watch has one.
+fn mark_watches(watches: &mut BTreeMap<String, Watch>, commit: &Commit, schema: &ferrobase_data::Schema, user: &User) -> bool {
+    if watches.is_empty() {
+        return false;
+    }
+    // A bulk commit has many rows of one collection: each watched collection is checked one time.
+    let touched: BTreeSet<&CollectionName> = commit
+        .changes
+        .iter()
+        .map(|change| &change.collection)
+        .filter(|collection| watches.values().any(|watch| watch.names.contains(*collection)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|collection| watch_refusal(schema, collection, user).is_none())
+        .collect();
+    let mut marked = false;
+    for watch in watches.values_mut() {
+        for collection in watch.names.iter().filter(|name| touched.contains(name)) {
+            marked = true;
+            watch.pending.insert(collection.clone());
+        }
+    }
+    marked
+}
+
 struct Subscription {
     collection: CollectionName,
     /// The client's filter as it came. `Database::query` and `query_ids` mask it themselves.
@@ -2242,10 +2329,12 @@ type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i
 /// The session values of the rules come from the kind and the MFA state of the identity (1c spec section 22a), whatever
 /// the authenticator put in `user.session`: the rules, `ready.auth` and the fingerprint read one source. So `mfa` is
 /// false for an impersonation session also when its row says that a second factor was proved (the ruling after Task
-/// 30).
+/// 30). The package and the reason of a package session come from `user.session`: the kind alone does not hold them,
+/// and `session_user` drops them for any other kind.
 fn identity_parts(identity: Identity) -> IdentityParts {
     let Identity { user, kind, mfa, scopes, binding, expires_at, mark } = identity;
-    let user = crate::auth::session_user(user.id, user.role, kind, mfa);
+    let User { id, role, session } = user;
+    let user = crate::auth::session_user(id, role, kind, mfa, session.package, session.reason);
     let mfa = user.session.mfa;
     (user, kind, mfa, scopes, binding, expires_at, mark)
 }
@@ -2290,6 +2379,9 @@ pub(crate) struct Session {
     /// The live aggregates. An id is in `subscriptions` or here, never in both. Each counts against
     /// `MAX_SUBSCRIPTIONS` with the subscriptions, and against `MAX_AGGREGATES`.
     pub(crate) aggregates: BTreeMap<String, LiveAggregate>,
+    /// The watches of change signals. An id is in one of `subscriptions`, `aggregates` and `watches` only, and each
+    /// watch counts against `MAX_SUBSCRIPTIONS`.
+    watches: BTreeMap<String, Watch>,
     /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
     rows: usize,
     /// The sum of the values of the key subscriptions (`KeySet::len`): at most `Limits::connection_key_values`.
@@ -2331,20 +2423,22 @@ impl Session {
             && self.subscriptions.values().all(|subscription| subscription.keys.as_ref().is_none_or(|set| set.rows() == subscription.rows))
     }
 
-    /// What holds `id` (a subscription or an aggregate), or `None` when the id is free.
+    /// What holds `id` (a subscription, an aggregate or a watch), or `None` when the id is free.
     fn holder(&self, id: &str) -> Option<&'static str> {
         if self.subscriptions.contains_key(id) {
             Some("subscription")
         } else if self.aggregates.contains_key(id) {
             Some("aggregate")
+        } else if self.watches.contains_key(id) {
+            Some("watch")
         } else {
             None
         }
     }
 
-    /// The places that `MAX_SUBSCRIPTIONS` counts: the subscriptions and the aggregates.
+    /// The places that `MAX_SUBSCRIPTIONS` counts: the subscriptions, the aggregates and the watches.
     fn live(&self) -> usize {
-        self.subscriptions.len() + self.aggregates.len()
+        self.subscriptions.len() + self.aggregates.len() + self.watches.len()
     }
 
     /// The live subscriptions with `search`, which `Limits::search_subscriptions` counts.
@@ -2609,6 +2703,8 @@ pub(crate) struct Connection {
     /// `channel_subs`, each with its `chsub` id, its number and its use. The drop of the connection drops the set, which
     /// aborts them.
     channel_rules: JoinSet<RuleEnd>,
+    /// The end of the open window of change signals; `None` when no watch has a commit to tell.
+    signal_due: Option<tokio::time::Instant>,
     /// The number of the next run in `channel_rules`.
     next_channel_rule: u64,
     /// The serial of the next channel subscription of this connection.
@@ -2914,7 +3010,7 @@ impl Connection {
                 Some(HelloProtocol::Version(_)) | None => {}
             }
         }
-        let message = match serde_json::from_str::<ClientMessage>(text) {
+        let message = match ferrobase_json::from_str::<ClientMessage>(text) {
             Ok(message) => message,
             Err(parse_error) => {
                 // The position only: the error text can quote the frame, which may hold user data.
@@ -2928,9 +3024,12 @@ impl Connection {
         };
         // After `hello`, `unsub` and `ping` are never refused: a client can always lower its load and show
         // that it is alive. Before `hello` every message takes a token, so a refused frame is never free work.
-        // A share connection refuses `unsub` and `chunsub` with an answer, so only its `ping` is free.
+        // A share connection refuses `unsub`, `chunsub` and `unwatch` with an answer, so only its `ping` is free.
         let free = (self.session.is_some()
-            && matches!(message, ClientMessage::Unsub { .. } | ClientMessage::ChUnsub { .. } | ClientMessage::Ping {}))
+            && matches!(
+                message,
+                ClientMessage::Unsub { .. } | ClientMessage::ChUnsub { .. } | ClientMessage::Unwatch { .. } | ClientMessage::Ping {}
+            ))
             || (self.share.is_some() && matches!(message, ClientMessage::Ping {}));
         if !free && !self.take_token() {
             return vec![self.refuse_rate(text)];
@@ -2945,6 +3044,8 @@ impl Connection {
         | ClientMessage::ChSub { id, .. }
         | ClientMessage::ChUnsub { id }
         | ClientMessage::ChPub { id, .. }
+        | ClientMessage::Watch { id, .. }
+        | ClientMessage::Unwatch { id }
         | ClientMessage::Token { id }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.len() > MAX_ID_BYTES
@@ -2966,6 +3067,8 @@ impl Connection {
         | ClientMessage::ChSub { id, .. }
         | ClientMessage::ChUnsub { id }
         | ClientMessage::ChPub { id, .. }
+        | ClientMessage::Watch { id, .. }
+        | ClientMessage::Unwatch { id }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
         {
@@ -2986,6 +3089,8 @@ impl Connection {
                 | ClientMessage::ChSub { id, .. }
                 | ClientMessage::ChUnsub { id }
                 | ClientMessage::ChPub { id, .. }
+                | ClientMessage::Watch { id, .. }
+                | ClientMessage::Unwatch { id }
                 | ClientMessage::Token { id }
                 | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
                 ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
@@ -3131,6 +3236,17 @@ impl Connection {
                 // The data is never logged; the id is the client's text, cut and quoted.
                 let span = tracing::debug_span!("chpub", id = %shown(&id), code = Empty);
                 self.channel_publish(id, data).instrument(span).await
+            }
+            ClientMessage::Watch { id, collections } => {
+                // The names are never logged, only their number; the id is the client's text, cut and quoted.
+                let span = tracing::debug_span!("watch", id = %shown(&id), names = collections.len(), code = Empty);
+                span.in_scope(|| self.watch(id, &collections))
+            }
+            ClientMessage::Unwatch { id } => {
+                if let Some(session) = self.session.as_mut() {
+                    session.watches.remove(&id);
+                }
+                Vec::new()
             }
         }
     }
@@ -3564,15 +3680,18 @@ impl Connection {
             mark: session.mark.clone(),
             binding: session.binding.clone(),
             client: self.client,
+            commits: Arc::default(),
         };
-        // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
+        // A panic of the call future is caught here: the client gets `server_error` with a fixed message, and the `seq`
+        // of what the call committed before.
+        let commits = request.commits.clone();
         let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
         self.call_ids.insert(id.clone());
         // The task runs in the current span (the connection, in the `org` span of its org).
         ferrobase_spawn::spawn_in(&mut self.calls, async move {
             let answer = running.await.unwrap_or_else(|_| {
                 tracing::error!(call = %shown(&id), "the future of a call panicked");
-                CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), None)
+                CallAnswer::of(Err(ErrorBody::new("server_error", "the function failed".into())), commits.get())
             });
             (id, answer)
         });
@@ -3761,7 +3880,13 @@ impl Connection {
         let resumed = resume.as_deref() == Some(session.as_str());
         tracing::debug!(seq, resumed, kind = kind.as_str(), mfa, "ready");
         let ready_user = ReadyUser { id: user.id.clone(), role: user.role.clone() };
-        let auth = ReadyAuth { kind: kind.as_str(), mfa, scopes: scopes.map(Scopes::names) };
+        let auth = ReadyAuth {
+            kind: kind.as_str(),
+            mfa,
+            scopes: scopes.map(Scopes::names),
+            package: user.session.package.clone(),
+            reason: user.session.reason.clone(),
+        };
         self.session = Some(Session {
             user,
             kind,
@@ -3773,6 +3898,7 @@ impl Connection {
             resumed,
             subscriptions: BTreeMap::new(),
             aggregates: BTreeMap::new(),
+            watches: BTreeMap::new(),
             next_generation: 1,
             rows: 0,
             key_values: 0,
@@ -3877,7 +4003,7 @@ impl Connection {
             resumed: false,
             time,
             user: None,
-            auth: ReadyAuth { kind: "share", mfa: false, scopes: None },
+            auth: ReadyAuth { kind: "share", mfa: false, scopes: None, package: None, reason: None },
             limits: self.hub.wire_limits(),
         }]
     }
@@ -3939,13 +4065,15 @@ impl Connection {
             | ClientMessage::Call { id, .. }
             | ClientMessage::ChSub { id, .. }
             | ClientMessage::ChPub { id, .. }
+            | ClientMessage::Watch { id, .. }
             | ClientMessage::Keys { sub: id, .. } => id.clone(),
-            // A `chunsub`, as an `unsub`, only lowers the load: it is never refused.
+            // A `chunsub` or an `unwatch`, as an `unsub`, only lowers the load: it is never refused.
             ClientMessage::Hello { .. }
             | ClientMessage::Token { .. }
             | ClientMessage::Ping {}
             | ClientMessage::Unsub { .. }
-            | ClientMessage::ChUnsub { .. } => {
+            | ClientMessage::ChUnsub { .. }
+            | ClientMessage::Unwatch { .. } => {
                 return None;
             }
         };
@@ -4009,6 +4137,8 @@ impl Connection {
             | ClientMessage::ChSub { id, .. }
             | ClientMessage::ChUnsub { id }
             | ClientMessage::ChPub { id, .. }
+            | ClientMessage::Watch { id, .. }
+            | ClientMessage::Unwatch { id }
             | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
             ClientMessage::Hello { .. } => None,
         };
@@ -4018,7 +4148,7 @@ impl Connection {
     }
 
     /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,
-    /// an `agg`, a `keys`, a `chsub` or a `call` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K:
+    /// an `agg`, a `keys`, a `chsub`, a `watch` or a `call` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K:
     /// a channel delivers data, and a publish changes what others see; `chunsub` is free; fix H: a call answers data). A
     /// `write` gets a `writeResult`, a `call` a `callResult` (before its name is looked up, so no function-name probe),
     /// another frame an `error` with its id. The connection stays open. A connection of a session has no scopes, and
@@ -4045,6 +4175,7 @@ impl Connection {
             | ClientMessage::Agg { id, .. }
             | ClientMessage::Keys { sub: id, .. }
             | ClientMessage::ChSub { id, .. }
+            | ClientMessage::Watch { id, .. }
                 if !scopes.read =>
             {
                 (id.clone(), refused("read"))
@@ -4058,11 +4189,13 @@ impl Connection {
     }
 
     /// The `token` frame (1c spec section 9.2): a new access token of the connection's session from the
-    /// authenticator. It does not rotate a refresh token. A connection of an API token or of an impersonation session
-    /// gets `not_allowed`, and stays open. An ended session is `session_ended` and closes with 4003.
+    /// authenticator. It does not rotate a refresh token. A connection of a `user` or a `package` session renews this way
+    /// (a package session: ruling R2 of the package-sessions design). A connection of an API token or of an
+    /// impersonation session gets `not_allowed`, and stays open. An ended session is `session_ended` and closes with
+    /// 4003.
     async fn token(&mut self, id: String) -> Vec<ServerMessage> {
         let binding = match self.session.as_ref().map(|session| (session.kind, &session.binding)) {
-            Some((SessionKind::User, binding @ Binding::Session(_))) => binding.clone(),
+            Some((SessionKind::User | SessionKind::Package, binding @ Binding::Session(_))) => binding.clone(),
             _ => {
                 let message = "this connection cannot get a new access token: only a signed-in session can";
                 tracing::debug!(code = "not_allowed", "refused");
@@ -4704,7 +4837,7 @@ impl Connection {
     /// (it is never refused, and the client counts the socket dead without an answer); every other frame
     /// waits in `queued_frames`, in order.
     fn on_busy_text(&mut self, text: &str) -> Vec<ServerMessage> {
-        if self.session.is_some() && matches!(serde_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
+        if self.session.is_some() && matches!(ferrobase_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
             return vec![ServerMessage::Pong];
         }
         self.queued_frames.push_back(QueuedFrame::Text(text.to_string()));
@@ -4712,7 +4845,7 @@ impl Connection {
     }
 
     /// Drops all that the connection holds but its socket, when the connection ends: the queues, the pending
-    /// query and the waiting commit (and the permits they wait for), the re-run, the session (its
+    /// query and the waiting commit (and the permits they wait for), the re-run, the calls in flight, the session (its
     /// subscriptions and its registration in the hub), the channel of commits, its Yjs rooms and transfers, and its
     /// places in the limits. A second call finds nothing left.
     fn release(&mut self) {
@@ -4723,7 +4856,12 @@ impl Connection {
         self.channel_subs.clear();
         self.pending_channels.clear();
         self.channel_rules.abort_all();
+        // A call that started before a revoke must not run on after the connection ended. The drop of the connection
+        // aborts them too (its `JoinSet`); this is earlier, before the close frame and its handshake.
+        self.calls.abort_all();
+        self.call_ids.clear();
         self.session = None;
+        self.signal_due = None;
         self.new_commits = None;
         self.commits = None;
         self.places.give_back();
@@ -4868,6 +5006,14 @@ impl Connection {
         if commit.seq <= session.last_commit {
             return Vec::new();
         }
+        // A signal ignores the row rules: a watch takes each commit of a collection that the user can watch now
+        // (`watch_refusal`). The first such commit opens the window.
+        if !session.watches.is_empty()
+            && mark_watches(&mut session.watches, commit, &database.schema(), &session.user)
+            && self.signal_due.is_none()
+        {
+            self.signal_due = Some(tokio::time::Instant::now() + hub.limits.signal_window);
+        }
         // The collections whose read rule reads a touched collection: their subscriptions need a full
         // query. Only a connection with a queried subscription needs them.
         // The same set marks the aggregates of those collections dirty.
@@ -4971,6 +5117,78 @@ impl Connection {
         out.extend(self.release_held());
         out.extend(self.recheck_channels(&database, commit).await);
         out
+    }
+
+    /// A `watch`: the id must be free in the space of `sub`, `agg` and `chsub`, the frame must name 1 to
+    /// `MAX_WATCH_NAMES` collections, and the watch takes one place of `MAX_SUBSCRIPTIONS`. A name that the schema does
+    /// not have, or whose collection has no read rule, is refused alone; a refused name is never watched later.
+    fn watch(&mut self, id: String, names: &[String]) -> Vec<ServerMessage> {
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => return vec![*message],
+        };
+        let Some(session) = self.session.as_mut() else {
+            return vec![error("not_ready", "send hello first", Some(id))];
+        };
+        let refuse = |code: &str, message: String, id: String| {
+            record_failure(code, &message);
+            vec![error(code, message, Some(id))]
+        };
+        if let Some(holder) = session.holder(&id).or_else(|| channel_holder(&self.channel_subs, &self.pending_channels, &id)) {
+            let message = format!("{holder} \"{id}\" exists already");
+            return refuse("invalid_message", message, id);
+        }
+        let mut seen = BTreeSet::new();
+        let names: Vec<&String> = names.iter().filter(|name| seen.insert(name.as_str())).collect();
+        if names.is_empty() || names.len() > MAX_WATCH_NAMES {
+            let message = format!("a watch names 1 to {MAX_WATCH_NAMES} collections");
+            return refuse("invalid_message", message, id);
+        }
+        if session.live() >= MAX_SUBSCRIPTIONS {
+            let message = format!("a connection holds at most {MAX_SUBSCRIPTIONS} subscriptions; send unsub or unwatch for one first");
+            return refuse("too_many_subscriptions", message, id);
+        }
+        let schema = database.schema();
+        let mut watch = Watch::default();
+        let mut refused = Vec::new();
+        for name in names {
+            let (code, message) = match collection_name(name) {
+                Ok(collection) => match watch_refusal(&schema, &collection, &session.user) {
+                    Some(refusal) => refusal,
+                    None => {
+                        watch.names.insert(collection);
+                        continue;
+                    }
+                },
+                Err(_) => ("unknown_collection", "the schema has no such collection"),
+            };
+            refused.push(RefusedName { collection: name.clone(), code, message });
+        }
+        session.watches.insert(id.clone(), watch);
+        vec![ServerMessage::Watching { id, refused }]
+    }
+
+    /// The end of a window of change signals: one `changed` for each watch with a commit in it. The rules can change
+    /// while the window is open, so each name is checked again (`watch_refusal`); with no database, nothing goes out.
+    fn signal_frames(&mut self) -> Vec<ServerMessage> {
+        self.signal_due = None;
+        let Ok(database) = self.database() else { return Vec::new() };
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        let schema = database.schema();
+        let user = &session.user;
+        session
+            .watches
+            .iter_mut()
+            .filter_map(|(id, watch)| {
+                let mut collections: Vec<String> = std::mem::take(&mut watch.pending)
+                    .iter()
+                    .filter(|name| watch_refusal(&schema, name, user).is_none())
+                    .map(ToString::to_string)
+                    .collect();
+                collections.sort_unstable();
+                (!collections.is_empty()).then(|| ServerMessage::Changed { id: id.clone(), collections })
+            })
+            .collect()
     }
 
     /// The recheck of the row rules of the channel subscriptions after `commit` (plan ruling 10, spec 9.2 step 5). Each
@@ -5551,6 +5769,18 @@ async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<HubClose>>) -> Opt
     }
 }
 
+/// The frames of a turn after a hub close (fail closed): only the `error`s of an auth refusal with a frame id (a
+/// refused `token` frame, or a frame that the actor check refused), which tell the client why it closes. Commits,
+/// results, channel messages and all other frames, other errors too, are dropped: data that the turn made must not reach
+/// a revoked client.
+fn only_auth_refusals(mut outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
+    let refusals = [AuthRefusal::SessionEnded, AuthRefusal::UserDisabled, AuthRefusal::InvalidToken, AuthRefusal::TokenExpired];
+    outgoing.retain(
+        |frame| matches!(frame, ServerMessage::Error { code, id: Some(_), .. } if refusals.iter().any(|refusal| refusal.code() == code)),
+    );
+    outgoing
+}
+
 /// The close of a connection that the hub dropped: the code of a revoke, or 1013 for one that fell behind.
 async fn close_dropped(socket: &mut Socket, connection: &mut Connection, revoke: Option<HubClose>, commit_buffer: usize) {
     match revoke {
@@ -5820,6 +6050,7 @@ async fn serve(
         channel_subs: HashMap::new(),
         pending_channels: HashMap::new(),
         channel_rules: JoinSet::new(),
+        signal_due: None,
         next_channel_rule: 0,
         next_channel_serial: 0,
         places: Places { socket: Some(slot), user: None, share: None },
@@ -5837,6 +6068,8 @@ async fn serve(
     let mut channel_defs = connection.hub.channel_defs.subscribe();
     // `Hub::on_rules`; a change before this point is not one for this connection (it has no subscription).
     let mut rule_changes = connection.hub.rule_changes.subscribe();
+    // `Hub::end_signal_windows`, which only a test calls.
+    let mut signal_ends = connection.hub.signal_ends.subscribe();
     let commit_buffer = limits.commit_buffer;
     // The client frames that wait while the connection is busy; past it the task stops reading the socket.
     let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
@@ -5987,6 +6220,14 @@ async fn serve(
             Some(done) = connection.yjs.updates.next(), if !connection.yjs.updates.is_empty() => {
                 connection.finish_update(done).await
             }
+            // The end of a window of change signals, before the socket and the commits, as the re-run timer: a stream
+            // that is always ready must not hold a signal back.
+            () = tokio::time::sleep_until(connection.signal_due.unwrap_or_else(tokio::time::Instant::now)), if connection.signal_due.is_some() => {
+                connection.signal_frames()
+            }
+            Ok(()) = signal_ends.changed() => {
+                connection.signal_frames()
+            }
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
                 let client_frame = matches!(frame, Some(Ok(Message::Text(_) | Message::Binary(_))));
@@ -6089,11 +6330,31 @@ async fn serve(
         if connection.closing {
             break;
         }
-        let outgoing = connection.with_channel_frames_first(outgoing);
+        // The channel messages are drained first, then the check of a drop: a message published after a revoke can be in
+        // the queue (a channel subscription stays in the hub's table until `release`), and the select may have polled
+        // the hub close before the end. After the hub dropped the connection the turn fails closed: only the `error` of
+        // an auth refusal with a frame id goes out, before the close; no data that the turn made reaches the client. The
+        // feed of a `hello` that joined the hub in this turn is installed before the check, so an end after the join
+        // also drops its `ready`. A drop during the send is the filter of `send_all`.
         if let Some(feed) = connection.new_commits.take() {
             connection.commits = Some(feed.commits);
             closed = Some(feed.closed);
             connection.dropped = Some(feed.dropped);
+        }
+        let outgoing = connection.with_channel_frames_first(outgoing);
+        #[cfg(feature = "test-support")]
+        wait_at_send(&connection.hub).await;
+        let dropped = connection.dropped.as_deref().is_some_and(|dropped| dropped.load(Ordering::SeqCst));
+        if dropped
+            && let Some(end) =
+                HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections)
+        {
+            let outgoing = only_auth_refusals(outgoing);
+            // No room frame goes out after the drop: only the auth refusals.
+            if send_all(&mut socket, outgoing, Vec::new(), limits.idle_timeout, connection.dropped.as_deref()).await {
+                end.close(&mut socket, &mut connection, commit_buffer).await;
+            }
+            break;
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         let binary = std::mem::take(&mut connection.yjs.pending);

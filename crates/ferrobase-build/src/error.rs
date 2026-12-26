@@ -19,6 +19,68 @@ pub struct CrossPackageImport {
     pub other: String,
 }
 
+/// The facts of an import by npm name that the rule of spec 14.4.3 refuses (boxed in its variant).
+#[derive(Debug)]
+pub struct PackageImportFacts {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written.
+    pub import: String,
+    /// The importing package; `the app` for a file of the shell.
+    pub package: String,
+    /// The package that the import names: its package name, or its npm name when the map has no package of it.
+    pub peer: String,
+}
+
+/// The facts of `BuildError::PackageExportMissing` (boxed there).
+#[derive(Debug)]
+pub struct ExportMissing {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written.
+    pub import: String,
+    /// The package that the import names.
+    pub peer: String,
+    /// The entry that the import asks for: `.` or `./…`.
+    pub entry: String,
+    /// The member of the entry that the importer uses and the entry does not export; `None` for a missing entry.
+    pub member: Option<String>,
+    /// The line and column of the use of the member, from 1; `None` for a missing entry.
+    pub at: Option<(usize, usize)>,
+}
+
+/// The facts of `BuildError::PackageImportOptionalForm` (boxed there).
+#[derive(Debug)]
+pub struct OptionalForm {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written.
+    pub import: String,
+    /// The line of the import, from 1.
+    pub line: usize,
+    /// The column of the import, from 1.
+    pub column: usize,
+    /// The form, in words: `a named import`, `import * as`, `export *`, `import()`, ….
+    pub form: String,
+}
+
+/// The facts of `BuildError::PackageImportOptionalUse` (boxed there).
+#[derive(Debug)]
+pub struct OptionalUse {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written.
+    pub import: String,
+    /// The default binding of the import.
+    pub binding: String,
+    /// The line of the use, from 1.
+    pub line: usize,
+    /// The column of the use, from 1.
+    pub column: usize,
+    /// The text of the expression that uses the binding, shortened.
+    pub form: String,
+}
+
 /// Why a native module of a package is missing (`BuildError::NativeModuleMissing`, ruling 13 of plan 4e).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeModuleReason {
@@ -121,6 +183,27 @@ pub enum BuildError {
         /// What is wrong with the file: the text after the file name in the message.
         reason: String,
     },
+    /// A `hooks.after` call whose function the build cannot fingerprint (plan g88, ruling B and fix round 2).
+    #[error("after_hook_function: {file}:{line}:{column}: {reason}")]
+    AfterHookFunction {
+        /// The file of the call, relative to the app.
+        file: String,
+        /// The line of the argument, from 1.
+        line: usize,
+        /// The column of the argument, from 1.
+        column: usize,
+        /// What is wrong, with the words of the fix.
+        reason: String,
+    },
+    /// A package has `client.publicRoutes`, and the app's `package.json` has no `ferrobase.packageRoutes.publicDir` to
+    /// mount them below (ruling 3 of plan package-mounts): a public page must not get the session layouts by accident.
+    #[error(
+        "route_public_dir_missing: the package {package} has client.publicRoutes, but the app's package.json has no ferrobase.packageRoutes.publicDir; add one (\"p\") or remove the public routes"
+    )]
+    RoutePublicDirMissing {
+        /// The package.
+        package: String,
+    },
     /// A native module that a package needs (spec 14.3, ruling 13) is not in the app's `package.json` or is not
     /// installed.
     #[error("native_module_missing: the package {package} needs the native module {module}, which {}", reason.text())]
@@ -136,6 +219,15 @@ pub enum BuildError {
     #[error("package.json: {reason}")]
     AppPackageJson {
         /// What is wrong.
+        reason: String,
+    },
+    /// `ferrobase.packageRoutes` of the app's `package.json` is not an object of route directories that the packages
+    /// can mount below (ruling 4 of plan package-mounts). The load gives the same code as a `ManifestError`.
+    #[error("app_package_routes: package.json: {reason}")]
+    AppPackageRoutes {
+        /// The JSON path of the bad value: `ferrobase.packageRoutes`, or `ferrobase.packageRoutes.<key>`.
+        field: String,
+        /// What is wrong: at most 40 characters of a bad part, escaped.
         reason: String,
     },
     /// The app installs a Rust package whose client parts are in a companion npm package that the app does not have
@@ -188,14 +280,15 @@ pub enum BuildError {
         /// `the app`, or the name of the other package.
         other: String,
     },
-    /// The `routes` or `help` of a Rust package's client part is not a directory inside its companion (ruling 39).
+    /// The `routes`, `publicRoutes` or `help` of a Rust package's client part is not a directory inside its companion
+    /// (ruling 39).
     #[error(
         "rust_client_path: the {field} directory of the package {package} is not a directory inside its companion npm package; publish the companion with it, or remove it from the decl"
     )]
     RustClientPath {
         /// The Rust package.
         package: String,
-        /// `routes` or `help`.
+        /// `routes`, `publicRoutes` or `help`.
         field: &'static str,
     },
     /// A file under `app/` that One's router refuses, for example `+name.tsx` or `(group).tsx`.
@@ -254,8 +347,8 @@ pub enum BuildError {
     ServerExternalImport {
         /// The import as written.
         import: String,
-        /// The first import chain: from the entry file of the app to the importing module; empty when the build cannot
-        /// name the importer.
+        /// The first import chain: from the entry file of the app to the importing module; the output module
+        /// (`server/<file>`) when the map names no source file. Never empty.
         chain: Vec<String>,
     },
     /// A call of `require` stays in the server module outside a `try` block of its function: a computed name, or a
@@ -315,19 +408,84 @@ pub enum BuildError {
         file: String,
     },
     /// A file of one package imports a file of another package, by a path, by a link, or through a file that belongs to
-    /// no package. Packages meet through collections and registries only.
+    /// no package. A package may import a published pure module of a peer by its npm name (spec 14.4), and packages
+    /// also meet through collections and registries.
     #[error(
-        "server_cross_package_import: {} (package {}) imports {}, a file of the package {}; packages meet through collections and registries",
+        "server_cross_package_import: {} (package {}) imports {}, a file of the package {}; import a published pure module of a peer by its npm name (an entry of the exports of its package.json, spec 14.4), or meet it through collections and registries",
         .0.importer, .0.package, .0.import, .0.other
     )]
     ServerCrossPackageImport(Box<CrossPackageImport>),
     /// A client file of one package imports a file of another package, or a file of the app outside `packages/`
-    /// (`other` is `the app` then). The schema of a required peer is the one file graph that a package may read.
+    /// (`other` is `the app` then). The schema of a required peer, and the exports of a required peer by its npm name
+    /// (spec 14.4), are what a package may read of another package.
     #[error(
-        "client_cross_package_import: {} (package {}) imports {}, a file of {}; a client file of a package may import its own files, npm modules and the schema of a required peer",
+        "client_cross_package_import: {} (package {}) imports {}, a file of {}; a client file of a package may import its own files, npm modules, the schema of a required peer, or the exports of a peer by its npm name",
         .0.importer, .0.package, .0.import, .0.other
     )]
     ClientCrossPackageImport(Box<CrossPackageImport>),
+    /// A file of a package imports, by its npm name, a package that is not its peer (spec 14.4.3).
+    #[error(
+        "package_not_a_peer: {} (package {}) imports {}, and {} is not a peer of {}; name it in peerVersions to import its exports",
+        .0.importer, .0.package, .0.import, .0.peer, .0.package
+    )]
+    PackageNotAPeer(Box<PackageImportFacts>),
+    /// A file of a package imports an optional peer with no `?optional` (spec 14.4.3).
+    #[error(
+        "package_import_optional: {} (package {}) imports {}, and {} is an optional peer of {}; import it with ?optional (import x from '{}?optional')",
+        .0.importer, .0.package, .0.import, .0.peer, .0.package, .0.import
+    )]
+    PackageImportOptional(Box<PackageImportFacts>),
+    /// A `?optional` import names an npm name that is no optional peer with a `peerSources` entry of the package (in the
+    /// shell: no entry of `ferrobase.optionalPackages`), also when the package is installed (spec 14.4.2).
+    #[error(
+        "package_import_unknown: {} ({}) imports {}, and {} is not an optional peer that peerSources names (for the shell: a package of ferrobase.optionalPackages)",
+        .0.importer, .0.package, .0.import, .0.peer
+    )]
+    PackageImportUnknown(Box<PackageImportFacts>),
+    /// An import by npm name asks for an entry that the `exports` of the package's `package.json` does not give, or a
+    /// member that the entry does not export (spec 14.4.1).
+    #[error(
+        "package_export_missing: {} imports {}, and {} does not export {}{}; the exports of its package.json give its public entries",
+        .0.importer, .0.import, .0.peer, .0.entry, member_words(.0.member.as_deref())
+    )]
+    PackageExportMissing(Box<ExportMissing>),
+    /// A `?optional` import that is not one default import: a named import, `import * as`, a re-export or `import()`
+    /// (spec 14.4.4).
+    #[error(
+        "package_import_optional_form: {}:{}:{}: {} is {}; a ?optional import is only a default import (import x from '{}')",
+        .0.importer, .0.line, .0.column, .0.import, .0.form, .0.import
+    )]
+    PackageImportOptionalForm(Box<OptionalForm>),
+    /// A use of the binding of a `?optional` import that is neither a member with a fixed name nor a presence test
+    /// (spec 14.4.4).
+    #[error(
+        "package_import_optional_use: {}:{}:{}: `{}` uses {}, the binding of {}; use only a member with a fixed name ({b}.name, {b}?.name, <{b}.Name />) or a presence test ({b} ? … : …, if ({b}), !{b}, {b} && …, {b} === undefined, {b} != null)",
+        .0.importer, .0.line, .0.column, .0.form, .0.binding, .0.import, b = .0.binding
+    )]
+    PackageImportOptionalUse(Box<OptionalUse>),
+    /// Two installed packages have one npm name, or the shell's `ferrobase.optionalPackages` gives an installed package
+    /// another npm name than it has (spec 14.4.2, 14.4.5).
+    #[error("package_npm_name_taken: {npm}: {first}, and {second}; one npm name names one package, and a package has one npm name")]
+    PackageNpmNameTaken {
+        /// The npm name.
+        npm: String,
+        /// The first claim of it.
+        first: String,
+        /// The second claim of it.
+        second: String,
+    },
+    /// A server file imports an entry of another package whose import closure reaches `ferrobase:server` (spec 14.4.3):
+    /// the code of that package would run with its instance for a call of the importer.
+    #[error(
+        "package_import_not_pure: the server import {entry} reaches ferrobase:server ({}); a server file imports only pure modules of another package, whose imports never reach ferrobase:server",
+        path.join(" -> ")
+    )]
+    PackageImportNotPure {
+        /// The import as written.
+        entry: String,
+        /// The files from the file of the entry to the module that imports `ferrobase:server`, as errors name them.
+        path: Vec<String>,
+    },
     /// A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports
     /// `ferrobase:server`: the module is the instance of one package.
     #[error(
@@ -341,12 +499,40 @@ pub enum BuildError {
     #[error("server_dir_removed: the app has the directory server/; move its code to packages/<name>/server/")]
     ServerDirRemoved,
     /// Web code imports a file under `packages/<p>/server/` or the `ferrobase:server` module.
-    #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]
+    #[error(
+        "{importer} imports {import}: server code cannot be imported by the app (it runs on the server only){}{}",
+        chain_text(chain),
+        hint.as_deref().map_or_else(String::new, |hint| format!("; hint: {hint}"))
+    )]
     ServerCodeImported {
         /// The importing file, relative to the app.
         importer: String,
         /// The import as written.
         import: String,
+        /// The import chain: from the route or client file at the start of the graph to the importer, then the server
+        /// file or `ferrobase:server`, each as an error names it. Empty when the importer is no module of the graph (the
+        /// entry, or the `load` hook, which knows no importer).
+        chain: Vec<String>,
+        /// How to fix it, when the build knows: a file that server code reaches only by an inline type import is fixed
+        /// by `import type` in that server file, and one that it reaches only by an inline type re-export by
+        /// `export type`.
+        hint: Option<Box<str>>,
+    },
+    /// Server code imports client code (G77 of plan wrong-side-imports): a fixed client module (`react-native`, `one`,
+    /// `react-dom` but its `server` and `static` forms, `ferrobase:packages`), or a file in a client-only folder. The
+    /// build judges the import before the target loads, so this error comes before an error of the target's text.
+    #[error("{importer} imports {import}: client code cannot be imported by server code ({why}){}", chain_text(chain))]
+    ClientCodeImported {
+        /// The importing file, as an error names it.
+        importer: String,
+        /// The import as written, escaped.
+        import: String,
+        /// Why the target is client code: `react-native is a client module`, or the client-only folder. A `Box<str>`
+        /// keeps the variant smaller than `FileRefused`, so that `BuildError` keeps its size.
+        why: Box<str>,
+        /// The import chain: from the first file of the entry to the importer, then the target (a file as an error
+        /// names it, else the import as written).
+        chain: Vec<String>,
     },
     /// App code reads `process.env` or `import.meta.env` as a whole object, which the web build cannot define safely.
     #[error(
@@ -703,7 +889,7 @@ pub enum BuildError {
     /// worklets transform of a module, or the lowering of block scoping in the final chunk.
     #[error("{file}: the native step {step} failed: {reason}")]
     NativeTransform {
-        /// The step: `codegen`, `flow-strip`, `worklets` or `block-scoping`.
+        /// The step: `codegen`, `flow-strip`, `class-fields`, `worklets` or `block-scoping`.
         step: &'static str,
         /// The file as the app shows it (relative to the app, or from its `node_modules` part), or
         /// `bundle.js` for the final chunk.
@@ -850,6 +1036,14 @@ pub enum BuildError {
     /// (spec section 6). The build stops before it replaces the output.
     #[error("the bundle cannot be an update: {0}")]
     Update(crate::native::UpdateError),
+    /// The process environment has a `FERROBASE_BUILD_COMMIT` that is not 40 or 64 lower-case hex characters. The
+    /// message does not hold the value.
+    #[error("the environment variable FERROBASE_BUILD_COMMIT must be 40 or 64 lower-case hex characters")]
+    InvalidBuildCommit,
+    /// The process environment has a `SOURCE_DATE_EPOCH` that is not whole seconds from 0 to 253402300799. The
+    /// message does not hold the value.
+    #[error("the environment variable SOURCE_DATE_EPOCH must be whole seconds since 1970, from 0 to 253402300799")]
+    InvalidSourceDateEpoch,
 }
 
 impl BuildError {
@@ -876,14 +1070,24 @@ impl BuildError {
             BuildError::ServerFieldsStale { .. } => "server_fields_stale",
             BuildError::ServerCrossPackageImport(_) => "server_cross_package_import",
             BuildError::ClientCrossPackageImport(_) => "client_cross_package_import",
+            BuildError::PackageNotAPeer(_) => "package_not_a_peer",
+            BuildError::PackageImportOptional(_) => "package_import_optional",
+            BuildError::PackageImportUnknown(_) => "package_import_unknown",
+            BuildError::PackageExportMissing(_) => "package_export_missing",
+            BuildError::PackageImportOptionalForm(_) => "package_import_optional_form",
+            BuildError::PackageImportOptionalUse(_) => "package_import_optional_use",
+            BuildError::PackageNpmNameTaken { .. } => "package_npm_name_taken",
+            BuildError::PackageImportNotPure { .. } => "package_import_not_pure",
             BuildError::ServerImportOutsidePackage { .. } => "server_import_outside_package",
             BuildError::ServerDirRemoved => "server_dir_removed",
             BuildError::ServerExternalImport { .. } => "server_external_import",
             BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::RouteConflictPackage { .. } => "route_conflict_package",
+            BuildError::RoutePublicDirMissing { .. } => "route_public_dir_missing",
             BuildError::NativeModuleMissing { .. } => "native_module_missing",
             BuildError::AppPackageJson { .. } => "package_json_invalid",
+            BuildError::AppPackageRoutes { .. } => "app_package_routes",
             BuildError::RustClientMissing { .. } => "rust_client_missing",
             BuildError::RustClientMoved { .. } => "rust_client_moved",
             BuildError::ClientPackageTwoCopies { .. } => "client_package_two_copies",
@@ -892,7 +1096,9 @@ impl BuildError {
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
             BuildError::ServerCodeImported { .. } => "server_code_imported",
+            BuildError::ClientCodeImported { .. } => "client_code_imported",
             BuildError::EnvObject { .. } => "env_object",
+            BuildError::AfterHookFunction { .. } => "after_hook_function",
             BuildError::EnvFile { .. } => "env_file_invalid",
             BuildError::Tsconfig { .. } => "tsconfig_unreadable",
             BuildError::TsconfigOutsideApp { .. } => "tsconfig_outside_app",
@@ -944,6 +1150,8 @@ impl BuildError {
             BuildError::IosLinkSetMissing => "ios_link_set_missing",
             BuildError::FingerprintMismatch { .. } => "fingerprint_mismatch",
             BuildError::Update(_) => "ota_bundle_invalid",
+            BuildError::InvalidBuildCommit => "invalid_build_commit",
+            BuildError::InvalidSourceDateEpoch => "invalid_source_date_epoch",
         }
     }
 
@@ -977,7 +1185,7 @@ impl BuildError {
                 let message = text.strip_prefix(&format!("{file}:{line}:{column}: ")).unwrap_or(&text);
                 vec![Diagnostic::new(self.code(), message).in_file(file.clone()).at(*line, *column)]
             }
-            BuildError::EnvObject { file, line, column, .. } => {
+            BuildError::EnvObject { file, line, column, .. } | BuildError::AfterHookFunction { file, line, column, .. } => {
                 let text = self.to_string();
                 let message = text.strip_prefix(&format!("{file}:{line}:{column}: ")).unwrap_or(&text);
                 vec![Diagnostic::new(self.code(), message).in_file(file.clone()).at(*line, *column)]
@@ -1019,21 +1227,36 @@ impl BuildError {
             BuildError::SlotNotAPeer { package, .. } | BuildError::SlotUnknown { package, .. } => {
                 vec![whole(Some(&format!("packages/{package}/manifest.ts")))]
             }
-            BuildError::RustClientMissing { .. } | BuildError::RustClientMoved { .. } | BuildError::AppPackageJson { .. } => {
+            BuildError::RustClientMissing { .. }
+            | BuildError::RustClientMoved { .. }
+            | BuildError::AppPackageJson { .. }
+            | BuildError::AppPackageRoutes { .. }
+            | BuildError::RoutePublicDirMissing { .. } => {
                 vec![whole(Some("package.json"))]
             }
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
-            | BuildError::ServerRequire { chain, .. } => {
+            | BuildError::ServerRequire { chain, .. }
+            | BuildError::PackageImportNotPure { path: chain, .. } => {
                 vec![whole(chain.first().map(String::as_str))]
             }
             BuildError::ServerCodeImported { importer, .. }
+            | BuildError::ClientCodeImported { importer, .. }
             | BuildError::ServerImportsSchema { importer, .. }
             | BuildError::ServerImportOutsidePackage { importer }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
             BuildError::ServerCrossPackageImport(found) | BuildError::ClientCrossPackageImport(found) => vec![whole(Some(&found.importer))],
+            BuildError::PackageNotAPeer(found) | BuildError::PackageImportOptional(found) | BuildError::PackageImportUnknown(found) => {
+                vec![whole(Some(&found.importer))]
+            }
+            BuildError::PackageExportMissing(found) => match found.at {
+                Some((line, column)) => vec![whole(Some(&found.importer)).at(line, column)],
+                None => vec![whole(Some(&found.importer))],
+            },
+            BuildError::PackageImportOptionalForm(found) => vec![whole(Some(&found.importer)).at(found.line, found.column)],
+            BuildError::PackageImportOptionalUse(found) => vec![whole(Some(&found.importer)).at(found.line, found.column)],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
             BuildError::ServerFieldsStale { file, .. } => vec![whole(Some(file))],
             BuildError::ServerDirRemoved => vec![whole(Some("server"))],
@@ -1043,6 +1266,7 @@ impl BuildError {
             | BuildError::NoEntryChunk
             | BuildError::Cancelled
             | BuildError::PackageMissing { .. }
+            | BuildError::PackageNpmNameTaken { .. }
             | BuildError::NativeModuleMissing { .. }
             // The decl of a Rust package is in the binary: no file of the app names the path.
             | BuildError::RustClientPath { .. }
@@ -1058,6 +1282,8 @@ impl BuildError {
             | BuildError::IosLinkSetMissing
             | BuildError::FingerprintMismatch { .. }
             | BuildError::Update(_)
+            | BuildError::InvalidBuildCommit
+            | BuildError::InvalidSourceDateEpoch
             | BuildError::HelpTokenTaken { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
@@ -1072,6 +1298,16 @@ impl BuildError {
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
     }
+}
+
+/// The words of the message of `BuildError::ServerCodeImported` for its import chain: none for an empty chain.
+fn chain_text(chain: &[String]) -> String {
+    if chain.is_empty() { String::new() } else { format!("; import chain: {}", chain.join(" > ")) }
+}
+
+/// The words of the message of `BuildError::PackageExportMissing` for a missing member.
+fn member_words(member: Option<&str>) -> String {
+    member.map_or_else(String::new, |member| format!(" with a member {member}"))
 }
 
 /// The words of the message of `BuildError::ServerFieldsStale` for its reason.
@@ -1139,6 +1375,7 @@ mod tests {
     fn one_of_each() -> Vec<BuildError> {
         let text = || "x".to_string();
         let io = || std::io::Error::other("cause");
+        let facts = || PackageImportFacts { importer: text(), import: text(), package: text(), peer: text() };
         let all = vec![
             BuildError::AppDir { path: "a".into(), source: io() },
             BuildError::Io { action: "read", path: "a".into(), source: io() },
@@ -1166,14 +1403,44 @@ mod tests {
                 package: text(),
                 other: text(),
             })),
+            BuildError::PackageNotAPeer(Box::new(facts())),
+            BuildError::PackageImportOptional(Box::new(facts())),
+            BuildError::PackageImportUnknown(Box::new(facts())),
+            BuildError::PackageExportMissing(Box::new(ExportMissing {
+                importer: text(),
+                import: text(),
+                peer: text(),
+                entry: text(),
+                member: None,
+                at: None,
+            })),
+            BuildError::PackageNpmNameTaken { npm: text(), first: text(), second: text() },
+            BuildError::PackageImportNotPure { entry: text(), path: vec![text()] },
+            BuildError::PackageImportOptionalForm(Box::new(OptionalForm {
+                importer: text(),
+                import: text(),
+                line: 1,
+                column: 1,
+                form: text(),
+            })),
+            BuildError::PackageImportOptionalUse(Box::new(OptionalUse {
+                importer: text(),
+                import: text(),
+                binding: text(),
+                line: 1,
+                column: 1,
+                form: text(),
+            })),
             BuildError::ServerImportOutsidePackage { importer: text() },
             BuildError::ServerDirRemoved,
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
+            BuildError::RoutePublicDirMissing { package: text() },
             BuildError::NativeModuleMissing { package: text(), module: text(), reason: NativeModuleReason::NotListed },
             BuildError::AppPackageJson { reason: text() },
+            BuildError::AppPackageRoutes { field: text(), reason: text() },
             BuildError::RustClientMissing { package: text(), npm: text() },
             BuildError::RustClientMoved { package: text(), npm: text() },
             BuildError::ClientPackageTwoCopies { package: text(), copies: text(), importer: text() },
@@ -1181,8 +1448,10 @@ mod tests {
             BuildError::RustClientDir { package: text(), other: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
-            BuildError::ServerCodeImported { importer: text(), import: text() },
+            BuildError::ServerCodeImported { importer: text(), import: text(), chain: vec![text()], hint: None },
+            BuildError::ClientCodeImported { importer: text(), import: text(), why: "x".into(), chain: vec![text()] },
             BuildError::EnvObject { file: text(), line: 1, column: 1, object: "process.env" },
+            BuildError::AfterHookFunction { file: text(), line: 1, column: 1, reason: text() },
             BuildError::EnvFile { file: text(), line: 1, reason: text() },
             BuildError::Tsconfig { file: text(), reason: text() },
             BuildError::TsconfigOutsideApp { file: text(), alias: text(), target: text() },
@@ -1234,6 +1503,8 @@ mod tests {
             BuildError::IosLinkSetMissing,
             BuildError::FingerprintMismatch { given: text(), computed: text(), link_set: text() },
             BuildError::Update(crate::native::UpdateError::NoFingerprint),
+            BuildError::InvalidBuildCommit,
+            BuildError::InvalidSourceDateEpoch,
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -1254,14 +1525,24 @@ mod tests {
                 | BuildError::ServerFieldsStale { .. }
                 | BuildError::ServerCrossPackageImport(_)
                 | BuildError::ClientCrossPackageImport(_)
+                | BuildError::PackageNotAPeer(_)
+                | BuildError::PackageImportOptional(_)
+                | BuildError::PackageImportUnknown(_)
+                | BuildError::PackageExportMissing(_)
+                | BuildError::PackageImportOptionalForm(_)
+                | BuildError::PackageImportOptionalUse(_)
+                | BuildError::PackageNpmNameTaken { .. }
+                | BuildError::PackageImportNotPure { .. }
                 | BuildError::ServerImportOutsidePackage { .. }
                 | BuildError::ServerDirRemoved
                 | BuildError::ServerExternalImport { .. }
                 | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }
                 | BuildError::RouteConflictPackage { .. }
+                | BuildError::RoutePublicDirMissing { .. }
                 | BuildError::NativeModuleMissing { .. }
                 | BuildError::AppPackageJson { .. }
+                | BuildError::AppPackageRoutes { .. }
                 | BuildError::RustClientMissing { .. }
                 | BuildError::RustClientMoved { .. }
                 | BuildError::ClientPackageTwoCopies { .. }
@@ -1270,7 +1551,9 @@ mod tests {
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
                 | BuildError::ServerCodeImported { .. }
+                | BuildError::ClientCodeImported { .. }
                 | BuildError::EnvObject { .. }
+                | BuildError::AfterHookFunction { .. }
                 | BuildError::EnvFile { .. }
                 | BuildError::Tsconfig { .. }
                 | BuildError::TsconfigOutsideApp { .. }
@@ -1321,7 +1604,9 @@ mod tests {
                 | BuildError::IosLinkSetInvalid { .. }
                 | BuildError::IosLinkSetMissing
                 | BuildError::FingerprintMismatch { .. }
-                | BuildError::Update(_) => {}
+                | BuildError::Update(_)
+                | BuildError::InvalidBuildCommit
+                | BuildError::InvalidSourceDateEpoch => {}
             }
         }
         all

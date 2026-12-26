@@ -245,7 +245,7 @@ impl LiveSeed {
     /// ends (ruling 49).
     async fn run(&self, args: Value) -> Result<Value, AuthError> {
         let RunArguments { app, env, production_seed, limit_ms } =
-            serde_json::from_value(args).map_err(|_| invalid("seed.run", "the arguments are app, env, productionSeed and limitMs"))?;
+            ferrobase_json::from_value(args).map_err(|_| invalid("seed.run", "the arguments are app, env, productionSeed and limitMs"))?;
         let stopping = || AuthError::new("unavailable_here", 503, "the server is stopping");
         let start = (self.current)().ok_or_else(stopping)?;
         let own = std::fs::canonicalize(&start.inputs.app.dir)
@@ -297,7 +297,7 @@ impl LiveSeed {
             env: plan.env,
             start_ms: plan.start_ms,
             utc_offset_minutes: plan.utc_offset_minutes,
-            limit: plan.limit,
+            limit: crate::seed_run::SeedLimit::timer(plan.limit),
             server_code: self.server_code.clone(),
             counts: self.counts.clone(),
         };
@@ -428,6 +428,7 @@ impl ServerOps {
                     badge: None,
                     sound: None,
                     collapse_key: None,
+                    tag: None,
                     ttl_seconds: None,
                 };
                 let counts = service.send(request).await.map_err(refusal)?;

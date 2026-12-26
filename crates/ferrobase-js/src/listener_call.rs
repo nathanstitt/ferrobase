@@ -268,7 +268,7 @@ fn authenticate(side: Arc<ListenerCallSide>, text: &str) -> Prepared {
     let invalid = || Prepared::Now(refusal("invalid_token", "ctx.authenticate: the token is not valid".to_string()), None);
     // The token is borrowed from the request text: the one copy of it that Rust makes is the `Zeroizing` one. A token with
     // a JSON escape cannot be borrowed; no bearer of the server has one, so it is not valid.
-    let Ok(request) = serde_json::from_str::<AuthRequest<'_>>(text) else { return invalid() };
+    let Ok(request) = ferrobase_json::from_str::<AuthRequest<'_>>(text) else { return invalid() };
     // A peer address that does not parse has no key of the throttle, so it is not counted.
     let Some(peer) = side.peer else { return invalid() };
     if request.token.is_empty() || request.token.len() > MAX_TOKEN_BYTES {
@@ -382,6 +382,8 @@ impl Pool {
             user: identity.user,
             scopes: identity.scopes,
             mark: identity.mark,
+            // The recheck gives the session: a self-delete reads the identity again first.
+            session: None,
             recheck: Some(identity.recheck),
         });
         let top = TopCall {
@@ -389,6 +391,7 @@ impl Pool {
             input: context.to_string(),
             origin: Origin { mark, ..Origin::new(connection, user) },
             limit,
+            wall_limit: crate::call_backstop(limit),
             job: None,
             route: Some(Arc::new(RouteChannels::for_listener(caller))),
             seq: Some(seq.clone()),
@@ -457,7 +460,7 @@ async fn recheck(slot: &ListenerSlot) -> Option<ConnIdentity> {
 /// or `{ fault: { path, why } }`), read as untrusted JSON. `Err` names the member at fault.
 fn read_result(text: &str, max_frame: usize) -> Result<ListenerAnswer, String> {
     let whole = || "$".to_string();
-    let wrapper: Value = serde_json::from_str(text).map_err(|_| whole())?;
+    let wrapper: Value = ferrobase_json::from_str(text).map_err(|_| whole())?;
     let Some(wrapper) = wrapper.as_object().filter(|object| object.len() == 1) else { return Err(whole()) };
     if wrapper.get("empty") == Some(&Value::Bool(true)) {
         return Ok(ListenerAnswer { state: None, next: NextFrame::Line, close: false });

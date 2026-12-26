@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use ferrobase_build::dev::{DevOptions, DevWeb, LazyError};
 use ferrobase_build::{
     BuildOptions, Bytecode, Cancel, ClientNav, ClientPackage, ClientSettings, ClientSlotEntry, CompileWatch, DevNative, Diagnostic,
-    HelpTopic, NativeOptions, NativeOutput, Platform, build_native, build_web, help_module_for_tests, packages_module_for_tests,
-    read_help_topics,
+    HelpTopic, NativeOptions, NativeOutput, PackageMounts, Platform, build_native, build_web, help_module_for_tests,
+    packages_module_for_tests, read_help_topics,
 };
 use native_app::{App, options};
 
@@ -31,6 +31,28 @@ fn png(root: &Path, relative: &str) {
 
 /// The route of a test app: it imports `ferrobase:packages` and calls each `load`, so each lazy part is in the build.
 const PROBE: &str = "import { packages } from 'ferrobase:packages'\nexport default function Probe() {\n  return packages.map((p) => [p.name, p.settings.map((s) => s.load()), p.help.map((h) => h.load())])\n}\n";
+
+/// The route of a test app that reads the build identity (G85).
+const PROBE_BUILD: &str = "import { build } from 'ferrobase:packages'\nexport default function Probe() { return build.app.commit }\n";
+
+/// Two commits of the identity tests.
+const COMMIT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const COMMIT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A build identity with the app commit `commit`: built at 1,700,000,000,000 ms, server 9.9.9, the package `notes` with
+/// no commit and `zeta` with `commit`.
+fn identity_of(commit: &str) -> ferrobase_data::BuildIdentity {
+    ferrobase_data::BuildIdentity {
+        app: ferrobase_data::AppBuild { built_at: Some(1_700_000_000_000), commit: Some(commit.into()) },
+        packages: [
+            ("zeta".to_string(), ferrobase_data::PackageBuild { commit: Some(commit.into()), version: "2.0.0".into() }),
+            ("notes".to_string(), ferrobase_data::PackageBuild { commit: None, version: "1.0.0".into() }),
+        ]
+        .into_iter()
+        .collect(),
+        server: ferrobase_data::ServerBuild { version: "9.9.9".into() },
+    }
+}
 
 /// The topic of P1 and P2.
 const GETTING_STARTED: &str = "---\ntitle: Getting started\nsummary: How to write a note\ntags: [notes]\norder: 1\n---\nMARKER_HELP_BODY\n";
@@ -70,6 +92,7 @@ fn notes(dir: &Path) -> ClientPackage {
         companion: None,
         companion_missing: None,
         routes: Some("routes".into()),
+        public_routes: None,
         nav: Some(ClientNav { label: "Notes".into(), icon: "notebook".into(), order: 10 }),
         settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
         help: Some("help".into()),
@@ -191,6 +214,48 @@ fn assert_web_serves_notes(out: &Path, manifest: &serde_json::Value) {
     assert!(!list.is_empty() && list.iter().all(|name| **name != entry), "the list is in {list:?}, the entry is {entry}");
 }
 
+/// Writes a client package's companion `@acme/notes-client` in `node_modules` of `root` and a plain package `plainfields`,
+/// each with a class field with no value, and a route `app/fields.tsx` that imports both. Gives the client package.
+fn write_fields_packages(root: &Path) -> ClientPackage {
+    let companion = root.join("node_modules/@acme/notes-client");
+    write(&companion, "package.json", "{\"name\": \"@acme/notes-client\", \"version\": \"1.0.0\", \"main\": \"lib.js\"}");
+    write(&companion, "lib.js", "export class P { pkgSourceField; marker = 'MARKER_PKG_SOURCE' }\n");
+    write(root, "node_modules/plainfields/package.json", "{\"name\": \"plainfields\", \"version\": \"1.0.0\", \"main\": \"index.js\"}");
+    write(root, "node_modules/plainfields/index.js", "export class Q { plainOnlyField; marker = 'MARKER_PLAIN' }\n");
+    write(
+        root,
+        "app/fields.tsx",
+        "import { P } from '@acme/notes-client'\nimport { Q } from 'plainfields'\nexport default function Fields() { return String([new P().marker, new Q().marker]) }\n",
+    );
+    let dir = companion.canonicalize().unwrap();
+    ClientPackage { companion: Some("@acme/notes-client".into()), ..extra(&dir) }
+}
+
+/// The class-field rule of Metro's Babel is for third-party scripts of `node_modules`: package source installed there
+/// (a client package's companion) keeps its standard fields, as the app's own source does.
+fn assert_fields(code: &str) {
+    assert!(code.contains("MARKER_PKG_SOURCE") && code.contains("MARKER_PLAIN"), "the packages are not in the output");
+    assert!(code.contains("pkgSourceField"), "the field of package source was removed");
+    assert!(!code.contains("plainOnlyField"), "the field of the plain package is in the output");
+}
+
+#[tokio::test]
+async fn a_companion_in_node_modules_keeps_its_fields_on_the_web() {
+    let fixture = web_app();
+    let package = write_fields_packages(&fixture.root);
+    let (out, _) = web(&fixture.root, vec![package]).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let code: String = texts(out.path()).into_iter().filter(|(name, _)| name.ends_with(".js")).map(|(_, text)| text).collect();
+    assert_fields(&code);
+}
+
+#[tokio::test]
+async fn a_companion_in_node_modules_keeps_its_fields_on_native() {
+    let fixture = native_app();
+    let package = write_fields_packages(&fixture.root);
+    let (_out, _, code) = native(&fixture.root, Platform::Ios, vec![package]).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+    assert_fields(&code);
+}
+
 /// B3, Q3: a settings component resolves with the platform files of each build: `.web` on the web, `.ios` before
 /// `.native` on iOS, `.native` on Android.
 #[tokio::test]
@@ -226,12 +291,14 @@ fn the_module_text() {
     // Ruling 9 (final pass of Task 7): a package whose only part is a help directory with no topic is not listed.
     let empty_help = ClientPackage { help: Some("help".into()), name: "quiet".into(), ..extra(&root.join("packages/quiet")) };
     let packages = vec![extra(&root.join("packages/extra")), notes(&root.join("packages/notes")), empty_help];
+    let identity = identity_of(COMMIT_A);
     let expected = r#"// The client parts of the packages (spec 14.2). Generated by ferrobase.
 export const packages = [
   {
     name: "notes",
     version: "1.0.0",
     mount: "/notes",
+    publicMount: null,
     nav: { label: "Notes", icon: "notebook", order: 10 },
     settings: [
       { id: "general", label: "General", load: () => import("ferrobase:packages/file/notes/settings/general") },
@@ -246,18 +313,56 @@ export const slots = Object.freeze(Object.assign(Object.create(null), {
 export function slot(name) {
   return Object.hasOwn(slots, name) ? slots[name] : []
 }
+export const build = Object.freeze({
+  app: Object.freeze({ commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", builtAt: 1700000000000 }),
+  server: Object.freeze({ version: "9.9.9" }),
+  packages: Object.freeze(Object.assign(Object.create(null), {
+    "notes": Object.freeze({ version: "1.0.0", commit: null }),
+    "zeta": Object.freeze({ version: "2.0.0", commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+  })),
+})
 export default packages
 "#;
-    assert_eq!(packages_module_for_tests(&packages, &topics), expected);
-    assert_eq!(packages_module_for_tests(&packages, &topics), packages_module_for_tests(&packages, &topics));
+    let none = PackageMounts::default();
+    assert_eq!(packages_module_for_tests(&packages, &topics, &none, &identity), expected);
+    assert_eq!(
+        packages_module_for_tests(&packages, &topics, &none, &identity),
+        packages_module_for_tests(&packages, &topics, &none, &identity)
+    );
     assert!(!expected.contains(root.to_str().unwrap()));
 
     let label = "Say \"hi\" </script>";
     let mut quoted = notes(&root.join("packages/notes"));
     quoted.nav = Some(ClientNav { label: label.into(), icon: "notebook".into(), order: 10 });
-    let text = packages_module_for_tests(&[quoted], &topics);
+    let text = packages_module_for_tests(&[quoted], &topics, &none, &identity);
     assert!(text.contains(&format!("label: {}", serde_json::to_string(label).unwrap())), "{text}");
     assert!(!text.contains(label), "{text}");
+}
+
+/// Ruling 6 of plan package-mounts: `mount` and `publicMount` are the real paths (groups left out); a package with only
+/// `publicRoutes` is listed, with `mount: null` (Review Focus 3); with no `ferrobase.packageRoutes` the mount is
+/// `/<package>` and there is no public mount.
+#[test]
+fn the_mounts_of_the_module() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let root = dir.path().canonicalize().unwrap();
+    let both = ClientPackage { public_routes: Some("public-routes".into()), ..notes(&root.join("packages/notes")) };
+    let public_only = ClientPackage { name: "drive".into(), public_routes: Some("public".into()), ..extra(&root.join("packages/drive")) };
+    let mounts = PackageMounts { dir: Some("a/(app)".into()), public_dir: Some("p".into()) };
+    let unknown = ferrobase_data::BuildIdentity::unknown();
+    let text = packages_module_for_tests(&[both, public_only.clone()], &BTreeMap::new(), &mounts, &unknown);
+    let entry = |name: &str, mount: &str, public: &str| {
+        format!("    name: \"{name}\",\n    version: \"1.0.0\",\n    mount: {mount},\n    publicMount: {public},\n")
+    };
+    assert!(text.contains(&entry("notes", "\"/a/notes\"", "\"/p/notes\"")), "{text}");
+    assert!(text.contains(&entry("drive", "null", "\"/p/drive\"")), "{text}");
+    // The twin: with no client part at all, the package is not listed.
+    let quiet = ClientPackage { public_routes: None, ..public_only };
+    let text = packages_module_for_tests(&[quiet], &BTreeMap::new(), &mounts, &unknown);
+    assert!(!text.contains("\"drive\""), "{text}");
+
+    let text = packages_module_for_tests(&[notes(&root.join("packages/notes"))], &BTreeMap::new(), &PackageMounts::default(), &unknown);
+    assert!(text.contains(&entry("notes", "\"/notes\"", "null")), "{text}");
 }
 
 /// P2.
@@ -281,6 +386,51 @@ async fn a_native_build_serves_the_module() {
     assert!(code.contains("MARKER_HELP_BODY"));
     assert!(code.contains("MARKER_GENERAL_NATIVE") && !code.contains("MARKER_SETTINGS_GENERAL"));
     assert!(code.contains("notes:getting-started"));
+}
+
+/// G85 ruling 8 and 9: a web build exports the identity of the watch and writes it to `build.json`; a native build holds
+/// it in its bundle; a dev full build reads it again from the watch.
+#[tokio::test]
+async fn each_build_exports_the_identity() {
+    let identity = identity_of(COMMIT_A);
+
+    let fixture = web_app();
+    write(&fixture.root, "app/index.tsx", PROBE_BUILD);
+    let out = ferrobase_testlog::private_tempdir();
+    let watch = CompileWatch::default().with_client_packages(Vec::new()).with_build_identity(identity.clone());
+    let options = BuildOptions { minify: false, watch, ..Default::default() };
+    build_web(&fixture.root, out.path(), &options).await.unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(out.path().join("build.json")).unwrap()).unwrap();
+    assert_eq!(manifest["build"], serde_json::to_value(&identity).unwrap());
+    let files = texts(out.path());
+    assert!(files.iter().any(|(name, text)| name.starts_with("assets/") && name.ends_with(".js") && text.contains(COMMIT_A)));
+
+    let native = native_app();
+    write(&native.root, "app/probe.tsx", PROBE_BUILD);
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let watch = CompileWatch::default().with_build_identity(identity.clone());
+    build_native(&native.root, &dir, &native_options(Platform::Ios, watch)).await.unwrap();
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains(COMMIT_A));
+
+    let watch = CompileWatch::default().with_build_identity(identity);
+    let (dev, first) = DevWeb::start(&fixture.root, DevOptions { watch: watch.clone(), ..DevOptions::default() }).await.unwrap();
+    first.build.unwrap();
+    let home = async |client: &str| -> String {
+        dev.register_client(client).await;
+        match dev.lazy("app/index.tsx?rolldown-lazy=1", client).await {
+            Ok(chunk) => chunk.code.clone(),
+            Err(LazyError::Failed(errors)) => panic!("{errors:#?}"),
+            Err(LazyError::Unknown) => panic!("the home route is unknown"),
+        }
+    };
+    assert!(home("c1").await.contains(COMMIT_A));
+    watch.set_build_identity(identity_of(COMMIT_B));
+    dev.full_build().await.unwrap().build.unwrap();
+    let after = home("c2").await;
+    assert!(after.contains(COMMIT_B) && !after.contains(COMMIT_A), "{after}");
+    dev.close().await.unwrap();
 }
 
 /// P4: a settings component that resolves to no file stops the web and the native build; twin: with the file, they build.

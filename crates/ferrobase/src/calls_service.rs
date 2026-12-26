@@ -1,6 +1,7 @@
 //! The call service of the sync socket (plan 2d-1, Tasks 5 and 8; spec 2d section 8): a `call` frame runs a function of the
 //! live generation on the pool, as a route runs, with the caller of the connection. A function of a Rust package runs
-//! as a task of the runtime of the binary, with the same scope, limit, recheck and commit sequence.
+//! as a task of the runtime of the binary, with the same scope, recheck and commit sequence; it has no CPU meter, so its
+//! limit is the wall backstop of the call limit.
 //!
 //! The pool comes from a source, as for the route service (`RouteService::pool`): `serve` gives the pool of the live
 //! generation, which holds the live value weakly (the hub is held by the start, and the live value holds the pool, which
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use ferrobase_data::{NoServerCode, PackageName, ServerCode};
+use ferrobase_data::{Clock, NoServerCode, PackageName, ServerCode, SystemClock};
 use ferrobase_js::rpc::{FunctionFound, FunctionScope as JsScope, RpcFailure, RpcRequest, thrown_failure};
 use ferrobase_js::{CallError, Pool, RouteIdentity, RouteLimits, RouteResponse, RouteScopes, answer_of};
 use ferrobase_packages::package_rpc::{CallRecord, RustCall, RustFunction};
@@ -18,7 +19,7 @@ use ferrobase_sync::auth::Authenticator;
 use ferrobase_sync::calls::{CallAnswer, CallFuture, CallRequest, Calls, FunctionScope};
 use ferrobase_sync::protocol::ErrorBody;
 
-use crate::routes_http::{RouteSettings, binding_recheck_of, client_of};
+use crate::routes_http::{RouteSettings, binding_recheck_of, client_of, session_of, within_wall_limit};
 
 /// Where the service reads the pool of now: the pool of the live generation; `None` when the server stops.
 pub type PoolSource = Arc<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>;
@@ -73,6 +74,8 @@ pub struct LiveCalls {
     limits: RouteLimits,
     rust: RustFunctions,
     code: Arc<dyn ServerCode>,
+    /// The clock of the wall limit of a Rust function.
+    clock: Arc<dyn Clock>,
 }
 
 impl LiveCalls {
@@ -80,7 +83,22 @@ impl LiveCalls {
     /// `settings` gives the call limit and the wait for a place (a function is a route call: spec 8.2 steps 4 and 5).
     #[must_use]
     pub fn new(pool: PoolSource, authenticator: Arc<dyn Authenticator>, settings: &RouteSettings) -> LiveCalls {
-        LiveCalls { pool, authenticator, limits: settings.limits, rust: RustFunctions::default(), code: Arc::new(NoServerCode) }
+        LiveCalls {
+            pool,
+            authenticator,
+            limits: settings.limits,
+            rust: RustFunctions::default(),
+            code: Arc::new(NoServerCode),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// The service whose Rust functions read their wall limit on `clock`. The default is the clock of the system; a test
+    /// gives a `TestClock`, so that the limit comes only when the test moves the clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> LiveCalls {
+        self.clock = clock;
+        self
     }
 
     /// The service with the functions of the Rust packages in `rust`: it reads the JS table first, then this one.
@@ -143,30 +161,31 @@ impl Drop for AbandonOnDrop {
     }
 }
 
-/// Runs the function of `entry` as a task under `limit` (spec 2d, ruling 15): the limit drops the handler at an `.await`
-/// (each write that committed before stays), a panic of the task is `server_error` with a log line, and the commit
-/// sequence is the largest one that the call recorded.
+/// Runs the function of `entry` as a task under the wall limit `limit` on `clock` (spec 2d, ruling 15): the limit drops
+/// the handler at an `.await` (each write that committed before stays), a panic of the task is `server_error` with a log
+/// line, and the commit sequence is the largest one that the call recorded.
 async fn call_rust(
     entry: RustEntry,
     request: CallRequest,
     (authenticator, code): (Arc<dyn Authenticator>, Arc<dyn ServerCode>),
-    limit: Duration,
+    (clock, limit): (Arc<dyn Clock>, Duration),
 ) -> CallAnswer {
-    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, .. } = request;
+    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, commits, .. } = request;
     // Arguments that do not fit the type of the function are the client's mistake: the answer is `invalid_request`, and the
     // handler does not run. It is no throw of server code, so it does not go through the whitelist of a route.
     if !(entry.function.args_fit)(&args) {
         return refusal("invalid_request", "the arguments do not fit this function");
     }
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
-    let record = CallRecord::new();
+    let session = session_of(&binding);
+    let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
+    let record = CallRecord::recording(commits);
     let call = RustCall::new(identity, client.map(client_of), call_id, request_id, args, entry.cx, (record.clone(), code));
     // A call whose connection went away drops this future: a write that the writer has not begun then does not run, and a
     // begun one rolls back at its commit step (spec 8.9).
     let _abandon = AbandonOnDrop(record.clone());
     let handler = entry.function.handler.clone();
-    let mut task = Aborting(ferrobase_log::spawn(async move { tokio::time::timeout(limit, handler(call)).await }));
+    let mut task = Aborting(ferrobase_log::spawn(within_wall_limit(clock, limit, async move { handler(call).await })));
     let ended = (&mut task.0).await;
     // The call is over (it answered, or its limit dropped the handler): no write commits after this point, and a write that
     // the writer has begun is waited for, so `seq` covers each commit of the call (spec 8.9).
@@ -204,11 +223,12 @@ async fn call_js(
     authenticator: Arc<dyn Authenticator>,
     limits: RouteLimits,
 ) -> CallAnswer {
-    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, .. } = request;
+    let CallRequest { args, call_id, request_id, user, scopes, mark, binding, client, commits, .. } = request;
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
+    let session = session_of(&binding);
+    let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
     let client = client.map(client_of);
-    match pool.rpc(found, RpcRequest { args, call_id, request_id, identity, client }, limits).await {
+    match pool.rpc_recording(found, RpcRequest { args, call_id, request_id, identity, client }, limits, commits).await {
         // A caller that a recheck found gone ends the call whatever the function returned or threw, as for a Rust function.
         Ok(answer) if answer.session_ended => gone_answer(answer.seq),
         Err(failure) if failure.session_ended => gone_answer(failure.seq),
@@ -238,7 +258,8 @@ impl Calls for LiveCalls {
             return Box::pin(call_js(pool, found, request, authenticator, limits));
         }
         if let Some(entry) = self.rust.find(&request.name) {
-            return Box::pin(call_rust(entry, request, (authenticator, self.code.clone()), limits.call));
+            // A Rust function has no CPU meter: it ends at the wall backstop of the call limit (ruling 15 of g88).
+            return Box::pin(call_rust(entry, request, (authenticator, self.code.clone()), (self.clock.clone(), limits.call_wall)));
         }
         // A pool that is gone is a server that stops; a pool with no such function is a swap that took it away.
         let stopping = pool.is_none();

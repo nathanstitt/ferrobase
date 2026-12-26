@@ -375,7 +375,16 @@ fn an_operation_that_changes_a_row_moves_the_number_the_horizon_and_the_watch() 
 fn stamped_write(db: &Database, key: &str, ops: Vec<Op>, stamp: u64) -> Result<u64, WriteError> {
     let origin = ferrobase_data::Origin::new("stamped".into(), Some(member()));
     let key = ferrobase_data::WriteKey::parse(key).unwrap();
-    db.write_keyed_marked_stamped(&Authority::User(member()), origin, Some(&key), ops, None, None, Some(stamp)).map(|written| written.seq)
+    db.write_keyed_marked_stamped(
+        &Authority::User(member()),
+        origin,
+        Some(&key),
+        ops,
+        None,
+        None,
+        ferrobase_data::Decided::generation(Some(stamp)),
+    )
+    .map(|written| written.seq)
 }
 
 /// I1 of the review of Task 12 (controller ruling): a write that the hub decided under an older generation of the writer

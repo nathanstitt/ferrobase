@@ -82,13 +82,22 @@ fn write_each(db: &Database, tag: &str) -> Vec<(&'static str, String)> {
         // A batch with no op whose `also` step writes (`Database::write_checked_also`) is a write too.
         (
             "write_also",
-            code(db.write_checked_also(&Authority::Full, origin(), (Vec::new(), Vec::new()), (None, None), also_write), write_code),
+            code(
+                db.write_checked_also(
+                    &Authority::Full,
+                    origin(),
+                    (Vec::new(), Vec::new()),
+                    (None, ferrobase_data::Decided::default()),
+                    &ferrobase_data::WriteAlso::step(also_write),
+                ),
+                write_code,
+            ),
         ),
         ("system", code(db.system_write(insert(&format!("{tag}-s")), |_| Ok(())), write_code)),
         ("kv", code(db.kv(kv_set(tag), None), |e| e.code.to_string())),
         ("enqueue", code(db.enqueue_job(&origin(), job, None), |e| e.code.to_string())),
-        ("jobs", code(db.claim_job(), write_code)),
-        ("code", code(db.code_issue("demo", &format!("{tag}-code"), "p", "s", [7; 32], i64::MAX, None), |e| e.code.to_string())),
+        ("jobs", code(db.claim_job(ferrobase_data::JobKind::Job, "[]"), write_code)),
+        ("code", code(db.code_issue("demo", &format!("{tag}-code"), "p", "s", [7; 32], i64::MAX, None, None), |e| e.code.to_string())),
         ("cron", code(db.cron_sync("demo", Vec::new()), |e| e.code.to_string())),
         ("sql", code(db.sql(origin(), "UPDATE demo_notes SET title = 'raw'", &[]), |e| e.code.to_string())),
         ("watch", code(db.watch(&demo, vec![watch], &|_| true), |e| e.code().to_string())),

@@ -44,6 +44,7 @@ fn x1_show_prints_each_key_with_its_source() {
     let plain: Vec<&str> = registry.keys().filter(|spec| spec.place != ferrobase_config::Place::Secret).map(|spec| spec.key).collect();
     assert_eq!(shown, plain, "{stdout}");
     assert!(stdout.lines().any(|line| line == "storage.readers = 4  # the default"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "writes.maxChangeBytes = 268435456  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "shard.org.readers = 2  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "rpc.maxInFlight = 16  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "packages.npmRegistry = \"https://registry.npmjs.org/\"  # the default"), "{stdout}");
@@ -62,8 +63,59 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.lines().any(|line| line == "backup.keep = 7  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "files.store = \"local\"  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "mail.smtp.password: not set"), "{stdout}");
+    for line in [
+        "mail.maxRecipients = 50  # the default",
+        "mail.maxAttachments = 10  # the default",
+        "mail.maxAttachmentBytes = 10485760  # the default",
+        "mail.maxMessageBytes = 20971520  # the default",
+        "mail.packageSendsPerMinute = <derived: 30>  # the default",
+    ] {
+        assert!(stdout.lines().any(|shown| shown == line), "{line}: {stdout}");
+    }
     assert!(stdout.lines().any(|line| line == "log.sentry.dsn: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "log.sqliteLevel = \"info\"  # the default"), "{stdout}");
+}
+
+/// The settings and secrets of each installed package are listed, as `GET operator/settings` lists them. A setting that
+/// no layer gives has the default of its manifest.
+#[test]
+fn show_lists_the_package_settings() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (app, data) = (dir.path().join("app"), dir.path().join("data"));
+    crate::common::copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys"), &app.join("packages/withkeys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let extra = ["--app", app.to_str().unwrap()];
+    let shown = |data: &Path| {
+        let output = show_with(data, &extra, &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let package_lines = |stdout: &str| stdout.lines().filter(|line| line.starts_with("pkg.")).map(str::to_string).collect::<Vec<_>>();
+    let stdout = shown(&data);
+    assert_eq!(package_lines(&stdout), ["pkg.withkeys.apiKey: not set", "pkg.withkeys.color = \"blue\"  # the default"], "{stdout}");
+
+    let path = config(&data, "[pkg.withkeys]\ncolor = \"red\"\n");
+    let stdout = shown(&data);
+    let color = format!("pkg.withkeys.color = \"red\"  # {} (the configuration file)", path.display());
+    assert_eq!(package_lines(&stdout), ["pkg.withkeys.apiKey: not set".to_string(), color], "{stdout}");
+}
+
+/// An app that does not load gives the core settings and one warning, and no key of a package.
+#[test]
+fn show_warns_and_lists_the_core_settings_when_the_app_does_not_load() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (app, data) = (dir.path().join("app"), dir.path().join("data"));
+    let package = app.join("packages/withkeys");
+    crate::common::copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys"), &package);
+    std::fs::write(package.join("manifest.ts"), "not a manifest").unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let output = show_with(&data, &["--app", app.to_str().unwrap()], &[]);
+    let (stdout, stderr) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.lines().any(|line| line == "backup.keep = 7  # the default"), "{stdout}");
+    assert!(!stdout.lines().any(|line| line.starts_with("pkg.")), "{stdout}");
+    assert_eq!(stderr.matches("the keys of the packages are not listed, as the app does not load").count(), 1, "{stderr}");
 }
 
 /// S1: `ferrobase config show` lists the six keys of the convert service with their defaults, and a value of the file
@@ -339,11 +391,11 @@ fn key_line(output: &std::process::Output, key: &str) -> String {
     found.unwrap_or_else(|| panic!("no line of {key}: {stdout}")).to_string()
 }
 
-/// Ruling 20 of plan 3c-2: `show` gives the value of `serverCode.sharedIdleRuntimes` that the pool of `serve` takes. It is
-/// 1 for an app with a JS package that has a `listen` grant and no given value, and a given value wins. The twin: an app
-/// with no such package shows 0.
+/// Owner ruling 2 of g105: `show` gives the value of `serverCode.sharedIdleRuntimes` that the pool of `serve` takes. It is
+/// a plain default of 2, for an app with a JS package that has a `listen` grant and for an app with none (the listener
+/// rule of plan 3c-2 is gone). A given value, also 0, wins.
 #[test]
-fn x12_the_idle_runtimes_follow_a_listen_grant() {
+fn x12_the_idle_runtimes_default_is_two_with_or_without_a_listen_grant() {
     let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/listeners/packages/notes");
@@ -361,10 +413,11 @@ fn x12_the_idle_runtimes_follow_a_listen_grant() {
     std::fs::create_dir_all(&data).unwrap();
     let key = "serverCode.sharedIdleRuntimes";
     let shown = |app: &Path| key_line(&show_with(&data, &["--app", app.to_str().unwrap()], &[]), key);
-    assert_eq!(shown(&listening), format!("{key} = <derived: 1>  # the default"));
-    assert_eq!(shown(&plain), format!("{key} = <derived: 0>  # the default"), "the twin: no listen grant");
+    assert_eq!(shown(&listening), format!("{key} = 2  # the default"));
+    assert_eq!(shown(&plain), format!("{key} = 2  # the default"), "the twin: no listen grant, the same default");
     let path = config(&data, "[serverCode]\nsharedIdleRuntimes = 0\n");
     assert_eq!(shown(&listening), format!("{key} = 0  # {} (the configuration file)", path.display()), "a given 0 wins");
+    assert_eq!(shown(&plain), format!("{key} = 0  # {} (the configuration file)", path.display()), "a given 0 wins");
 }
 
 /// Ruling 5 of lane hook-limit-cpu: `show` gives the wall limit for hooks that `serve` takes. With no value it follows
@@ -378,4 +431,34 @@ fn x13_the_wall_limit_for_hooks_follows_the_transaction_limit_for_hooks() {
     assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 5000>  # the default"));
     config(&data, "[serverCode]\ntransactionHookLimitMs = 6000\n");
     assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 6000>  # the default"));
+}
+
+/// Review Focus 5 of g105: `--always-reuse-runtimes` is a flag of `dev` and `test-server` only. `serve` refuses it as an
+/// unknown flag (exit 2), so no deployment can turn it on.
+#[test]
+fn serve_has_no_always_reuse_runtimes_flag() {
+    let serve = crate::common::ferrobase(&["serve", "--always-reuse-runtimes"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&serve.stderr);
+    assert_eq!(serve.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("unexpected argument '--always-reuse-runtimes'"), "{stderr}");
+    for command in ["dev", "test-server"] {
+        let help = crate::common::ferrobase(&[command, "--help"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(stdout.contains("--always-reuse-runtimes"), "ferrobase {command} --help: {stdout}");
+    }
+}
+
+/// Ruling 16 of g88: `show` gives the wall backstop of the call limit that `serve` takes. With no value it is three
+/// times `serverCode.callLimitMs`, and it is marked derived. A given value wins.
+#[test]
+fn x13b_the_wall_limit_of_a_call_follows_the_call_limit() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = dir.path().join("data");
+    let key = "serverCode.callWallLimitMs";
+    std::fs::create_dir_all(&data).unwrap();
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 30000>  # the default"));
+    config(&data, "[serverCode]\ncallLimitMs = 4000\n");
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 12000>  # the default"));
+    let path = config(&data, "[serverCode]\ncallLimitMs = 4000\ncallWallLimitMs = 5000\n");
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = 5000  # {} (the configuration file)", path.display()));
 }

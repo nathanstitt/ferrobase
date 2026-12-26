@@ -1,0 +1,19 @@
+Message-ID: <exe-1@b.test>
+Date: Wed, 23 Dec 2026 10:00:00 +0000
+From: Bob Sender <bob@b.test>
+To: Ann <ann@a.test>
+Subject: Invoice
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix"
+
+--mix
+Content-Type: text/plain; charset=utf-8
+
+The invoice is attached.
+--mix
+Content-Type: application/octet-stream; name="invoice.exe"
+Content-Disposition: attachment; filename="invoice.exe"
+Content-Transfer-Encoding: base64
+
+TVqQAGZha2UgZXhlIGZvciBhIHRlc3Q=
+--mix--

@@ -17,6 +17,7 @@ use ferrobase_auth::{
     http::{ROUTES, StepUp},
     mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind},
     manage::ACTS_BY_ROUTE,
+    operator::OPERATOR_EVENTS,
     ops,
     secrets::WRAPPED,
     test_provider::{Browser, TEST_OAUTH_RETURN, TestEcKey, TestProvider, fragment, pkce},
@@ -62,10 +63,14 @@ fn quoted(cell: &str) -> Vec<String> {
     cell.split('`').skip(1).step_by(2).map(ToString::to_string).collect()
 }
 
-/// The routes of spec 12: the number, the method and the path (`:id` as `{id}`, with no query).
+/// The routes of spec 12: the number, the method and the path (`:id` as `{id}`, with no query). Only the lines of
+/// section 12 count, because other tables of the spec start a row with a route number too (the actor table of 6c).
+/// Each number is in one row only, and the count of rows is the count of the line "There are N routes".
 fn spec_routes() -> BTreeSet<(String, String, String)> {
-    spec()
-        .lines()
+    let spec = spec();
+    let lines = section(&spec, "## 12.", "## 13.");
+    let rows: Vec<(String, String, String)> = lines
+        .iter()
         .filter_map(|line| {
             let cells = cells(line);
             let id = cells.first()?;
@@ -77,13 +82,24 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
             let path = path.split('?').next()?.replace(":id", "{id}");
             Some((id.clone(), method, path))
         })
-        .collect()
+        .collect();
+    let ids: BTreeSet<&str> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(ids.len(), rows.len(), "each route of spec 12 has one row: {rows:?}");
+    let stated: Vec<usize> =
+        lines.iter().filter_map(|line| line.strip_prefix("There are ")?.split_once(" routes")?.0.parse().ok()).collect();
+    assert_eq!(stated, [rows.len()], "the line \"There are N routes\" of spec 12 and its rows: {ids:?}");
+    rows.into_iter().collect()
 }
 
-/// The routes that later specs add after the 53 of spec 12 (spec 12 is of part 1c). They are routes of a later
-/// spec, not routes that are built later: the create of an app password (the spec of the DAV package, section 8.1;
-/// plan dav-1a, ruling 12), and the describe and the revoke of the calling API token (the remote CLI spec, section 2b;
-/// plan remote-cli-1, rulings 15 to 17).
+/// The numbers of the routes of spec 12: R1 to R53 of part 1c and the self-delete R57 (plan offboard, ruling C6).
+fn spec_route_ids() -> BTreeSet<String> {
+    (1..=53).chain([57]).map(|n| format!("R{n}")).collect()
+}
+
+/// The routes that later specs add to spec 12 (spec 12 is of part 1c). They are routes of a later spec, not routes
+/// that are built later: the create of an app password (the spec of the DAV package, section 8.1; plan dav-1a,
+/// ruling 12), and the describe and the revoke of the calling API token (the remote CLI spec, section 2b; plan
+/// remote-cli-1, rulings 15 to 17). The self-delete R57 is a row of spec 12 (plan offboard, ruling C6).
 const LATER_ROUTES: [(&str, &str, &str); 3] =
     [("R54", "POST", "/app-passwords"), ("R55", "GET", "/tokens/current"), ("R56", "DELETE", "/tokens/current")];
 
@@ -92,23 +108,31 @@ const LATER_ROUTES: [(&str, &str, &str); 3] =
 const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
 
 /// The control ops that later specs add to the 22 of spec 26.2 (plan dav-1a, ruling 13; the remote CLI spec, the
-/// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1).
-const LATER_OPS: [&str; 6] =
-    ["app_password.list", "app_password.revoke", "api_token.create", "api_token.list", "api_token.revoke", "user.password_reset_link"];
+/// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1; the package-sessions plan, Task 5).
+const LATER_OPS: [&str; 7] = [
+    "app_password.list",
+    "app_password.revoke",
+    "api_token.create",
+    "api_token.list",
+    "api_token.revoke",
+    "user.password_reset_link",
+    "user.set_demo",
+];
 
-/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 56 rows, R1 to R56: the method and the path of
-/// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54 to R56.
+/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 57 rows, R1 to R57: the method and the path of
+/// spec 12 for R1 to R53 and R57, and of [`LATER_ROUTES`] for R54 to R56.
 #[test]
 fn routes_table_is_the_spec() {
     let mut spec = spec_routes();
-    assert_eq!(spec.len(), 53, "spec 12 has 53 routes: {spec:?}");
+    let ids: BTreeSet<String> = spec.iter().map(|(id, _, _)| id.clone()).collect();
+    assert_eq!(ids, spec_route_ids(), "the routes of spec 12: {spec:?}");
     spec.extend(LATER_ROUTES.iter().map(|(id, method, path)| ((*id).to_string(), (*method).to_string(), (*path).to_string())));
     let code: BTreeSet<(String, String, String)> =
         ROUTES.iter().map(|route| (route.id.to_string(), route.method.as_str().to_string(), route.path.to_string())).collect();
-    assert_eq!(ROUTES.len(), 56, "one row for each route");
-    let expected: BTreeSet<String> = (1..=56).map(|n| format!("R{n}")).collect();
+    assert_eq!(ROUTES.len(), 57, "one row for each route");
+    let expected: BTreeSet<String> = (1..=57).map(|n| format!("R{n}")).collect();
     let ids: BTreeSet<String> = code.iter().map(|(id, _, _)| id.clone()).collect();
-    assert_eq!(ids, expected, "R1 to R56");
+    assert_eq!(ids, expected, "R1 to R57");
     let missing: Vec<_> = spec.difference(&code).collect();
     let extra: Vec<_> = code.difference(&spec).collect();
     assert!(missing.is_empty() && extra.is_empty(), "missing in ROUTES: {missing:?}; not in spec 12: {extra:?}");
@@ -126,7 +150,8 @@ const NO_ROUTE: [&str; 2] = ["no route has this path", "no route has this method
 async fn the_router_serves_each_route_of_the_spec() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let mut routes = spec_routes();
-    assert_eq!(routes.len(), 53);
+    let ids: BTreeSet<String> = routes.iter().map(|(id, _, _)| id.clone()).collect();
+    assert_eq!(ids, spec_route_ids(), "the routes of spec 12");
     routes.extend(LATER_ROUTES.iter().map(|(id, method, path)| ((*id).to_string(), (*method).to_string(), (*path).to_string())));
     let message = |reply: &Reply| serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null)["error"]["message"].clone();
     let mut unserved = Vec::new();
@@ -208,7 +233,15 @@ const REVOCATION: &[(&str, &[(&str, &str)])] = &[
         "User disabled (R43, the control socket, the CLI)",
         &[("revoke.rs", "users_commit_closes_sockets"), ("api_tokens.rs", "a_disable_revokes_api_tokens")],
     ),
-    ("User deleted (R44, the control socket, the CLI)", &[("revoke.rs", "revoke_delete")]),
+    (
+        "User deleted (R44, R57, the control socket, the CLI, server code)",
+        &[
+            ("revoke.rs", "revoke_delete"),
+            ("revoke.rs", "revoke_self_delete"),
+            ("revoke.rs", "revoke_server_delete"),
+            ("revoke.rs", "revoke_server_self_delete"),
+        ],
+    ),
     ("Role change (R43, the control socket, the CLI)", &[("revoke.rs", "control_role_change_reconnects")]),
     ("`superuser` removed", &[("impersonation.rs", "impersonation_ends_with_the_superuser_flag")]),
     ("MFA reset by a manager (R46) or the CLI", &[("revoke.rs", "revoke_mfa_reset"), ("mfa.rs", "mfa_reset_of_a_superuser")]),
@@ -220,6 +253,23 @@ const REVOCATION: &[(&str, &[(&str, &str)])] = &[
     ("API token revoked or expired", &[("api_tokens.rs", "api_token_revoke"), ("api_tokens.rs", "revoke_api_token_at_expiry")]),
     ("Signing key rotated", &[("secrets.rs", "rotate_key")]),
     ("`reset-secrets`", &[("rotate_master.rs", "reset_secrets_offline")]),
+    (
+        "A package is removed (section 22b)",
+        &[
+            ("package_sessions.rs", "a_start_needs_an_installed_package"),
+            ("package_sessions.rs", "the_installed_packages_end_the_sessions_of_the_others"),
+        ],
+    ),
+    ("The demo marker of a user is cleared or changed (section 22b)", &[("package_sessions.rs", "a_marker_clear_ends_demo_sessions")]),
+    ("A package start at the cap `auth.packageSessions.maxPerUser`", &[("package_sessions.rs", "the_cap_ends_the_oldest")]),
+    (
+        "A route that started a session fails, or its answer does not carry the session",
+        // The route calls are in the server crate: the auth crate has no JavaScript engine.
+        &[
+            ("../../ferrobase/tests/package_sessions.rs", "a_route_that_throws_after_start_ends_the_session"),
+            ("../../ferrobase/tests/package_sessions.rs", "a_start_that_finishes_after_the_answer_is_ended"),
+        ],
+    ),
 ];
 
 /// Spec 29a and plan Task 36 `revocation_table_is_covered`: each row of spec 29a has a row of `REVOCATION`, and each
@@ -626,6 +676,36 @@ async fn scripted_run() -> (TestAuth, Seen) {
     seen.secret(&impersonation);
     assert_eq!(seen.post(&http.clone().with_bearer(&impersonation), "/api/auth/sign-out", json!({})).await.status, 204);
 
+    // A session from the route of a package (session.package_start), started by the test helper of the grant; its
+    // tokens are secrets. R4 ends it (sign_out).
+    let package_user = auth.make_user("member").await;
+    let package = auth.package_session(&package_user, "demo", "a visit", ferrobase_auth::package_sessions::Proof::Email).await;
+    let package = serde_json::to_value(&package).expect("the answer as JSON");
+    seen.session(&package);
+    assert_eq!(seen.post(&http.clone().with_bearer(&access(&package)), "/api/auth/sign-out", json!({})).await.status, 204);
+    // The demo marker of the package (user.demo_set, user.demo_cleared), set and cleared with the CLI op.
+    seen.control(&auth, "user.set_demo", json!({"user": package_user.id, "package": "demo"})).await;
+    seen.control(&auth, "user.set_demo", json!({"user": package_user.id, "package": null})).await;
+    // A user that the route of a package makes for a proved email (user.created).
+    let service = auth.auth().clone();
+    let ensured = ferrobase_spawn::spawn_blocking(move || {
+        let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+        let proof = Some(ferrobase_auth::package_sessions::ProvedEmail { package: &package, email: "made@example.test" });
+        let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+        service.package_ensure(ferrobase_auth::package_sessions::EnsureArgs {
+            package: &package,
+            proof,
+            email: "made@example.test",
+            role: "member",
+            name: None,
+            ip,
+            user_agent: "a browser",
+        })
+    })
+    .await
+    .expect("the call ends");
+    assert!(ensured.is_ok_and(|ensured| ensured.created), "a user made by a package");
+
     // A provider with a stored client secret (provider.changed), a link (identity.linked), its removal
     // (identity.unlinked), and the removal of the provider (provider.removed).
     let provider = TestProvider::start().await;
@@ -702,7 +782,7 @@ async fn scripted_run() -> (TestAuth, Seen) {
     // ends at its idle limit (session.expired).
     let root = seen.sign_in(&auth, root_email, ROOT_PASSWORD).await;
     let root = http.clone().with_bearer(&access(&root));
-    assert_eq!(seen.send(&root, "DELETE", &format!("/api/auth/admin/users/{other_id}"), Value::Null).await.status, 204);
+    assert_eq!(seen.send(&root, "DELETE", &format!("/api/auth/admin/users/{other_id}"), Value::Null).await.status, 200);
     let member = seen.sign_in(&auth, &email, CLI_PASSWORD).await;
     assert_eq!(seen.post(&http.clone().with_bearer(&access(&member)), "/api/auth/sign-out", json!({})).await.status, 204);
     let member = seen.sign_in(&auth, &email, CLI_PASSWORD).await;
@@ -731,17 +811,23 @@ async fn scripted_run() -> (TestAuth, Seen) {
 }
 
 /// Spec 23 and plan Task 36 `events_table_is_the_spec`: a scripted run of each flow writes each event of `EVENTS`, and
-/// no other; `EVENTS` equals the names of spec 23 and [`LATER_EVENTS`].
+/// no other; `EVENTS` equals the names of spec 23, [`LATER_EVENTS`] and the kinds of `OPERATOR_EVENTS`.
+///
+/// The run does not write the operator kinds. Their writer and its rules have their own tests
+/// (`tests/operator_grants.rs`). Plan G16 PR 3 adds the first writer of `operator.grant.used`.
 #[tokio::test]
 async fn events_table_is_the_spec() {
     let mut names = spec_events();
     assert!(names.len() > 40, "{names:?}");
     names.extend(LATER_EVENTS.iter().map(ToString::to_string));
+    let operator: BTreeSet<String> = OPERATOR_EVENTS.iter().map(|(kind, _)| (*kind).to_string()).collect();
+    names.extend(operator.iter().cloned());
     let code: BTreeSet<String> = EVENTS.iter().map(ToString::to_string).collect();
     assert_eq!(EVENTS.len(), code.len(), "no event two times");
-    assert_eq!(code, names, "EVENTS and spec 23");
+    assert_eq!(code, names, "EVENTS, spec 23 and the operator kinds");
     let (auth, _) = scripted_run().await;
     let written: BTreeSet<String> = auth.events().into_iter().map(|event| event.event).collect();
+    let code: BTreeSet<String> = code.difference(&operator).cloned().collect();
     let missing: Vec<&String> = code.difference(&written).collect();
     let extra: Vec<&String> = written.difference(&code).collect();
     assert!(missing.is_empty() && extra.is_empty(), "not written by the run: {missing:?}; not in EVENTS: {extra:?}");

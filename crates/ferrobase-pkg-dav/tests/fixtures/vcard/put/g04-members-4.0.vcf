@@ -1,0 +1,8 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:group-4@example.test
+KIND:group
+FN:Two Of Ann
+MEMBER:urn:uuid:7d1c3a52-5b0e-4f7a-9a64-0c2f1e8b4a11
+MEMBER:urn:uuid:c4e8a1f3-6d2b-4e9c-8f70-1a3b5c7d9e33
+END:VCARD

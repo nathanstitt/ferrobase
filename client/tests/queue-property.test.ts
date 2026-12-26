@@ -49,6 +49,11 @@ import { startServer, type TestServer } from './server.ts'
 const SEEDS = Array.from({ length: 40 }, (_, index) => 7000 + index)
 const STEPS = 30
 const POOL = 6
+// The back-off of a client of the run. The product's waits (250 ms, then 500 ms, 1 s, 2 s, ...) are real time against a
+// real server: each cut cost 250 ms, and a server restart (0.6 to 1 s under load) cost failed attempts and a wait of up
+// to 2 s after the server was up again. Over the file that was more than 70 s of a run of 170 s under load. The order of
+// the frames and the cases of a run do not depend on the length of a wait.
+const RUN_RECONNECT_DELAYS_MS = [20, 40, 80]
 const FAILURE_DIR = join(import.meta.dirname, '../.vitest')
 
 /** A small linear congruential generator: one seed gives one list of numbers in [0, 1). */
@@ -425,6 +430,28 @@ function logOf(seed: number, options: RunOptions): { file: string; replay: strin
     return { file: `queue-property-${seed}.txt`, replay: `seed ${seed}; replay: ${command(`seed ${seed}`)}` }
 }
 
+/** The letters at the start of the ids of a run: one for each option, so that two runs of one seed share no row. */
+function runLetters(options: RunOptions): string {
+    return Object.values(OPTION_LETTERS)
+        .map((letter) => letter(options))
+        .join('')
+}
+
+// One letter for each option, at its own place, with a letter of its own for each value: two runs with other options have
+// other ids. `satisfies` makes a new option of `RunOptions` fail to compile until it has its letter.
+const OPTION_LETTERS = {
+    newKeys: (options: RunOptions) => (options.newKeys === true ? 'k' : 'n'),
+    design: (options: RunOptions) => ((options.design ?? 'queue') === 'wait' ? 'w' : 'q'),
+    heldMark: (options: RunOptions) => (options.heldMark === true ? 'h' : 's'),
+} satisfies Record<keyof Required<RunOptions>, (options: RunOptions) => string>
+
+/** The ids of the runs of every combination of the options are apart: no two combinations give the same letters. */
+function allRunLetters(): string[] {
+    const combinations: RunOptions[] = []
+    for (const newKeys of [false, true]) for (const design of ['queue', 'wait'] as const) for (const heldMark of [false, true]) combinations.push({ newKeys, design, heldMark })
+    return combinations.map(runLetters)
+}
+
 describe('the property of the offline queue against the real server', () => {
     let server: TestServer
     const connections: Connection[] = []
@@ -452,6 +479,19 @@ describe('the property of the offline queue against the real server', () => {
         await server.stop()
     })
 
+    // The runs of each id prefix so far. The server of the file keeps the rows of each run, and the models start with no
+    // row, so no two runs share an id: each combination of the options has letters of its own (a run with a planted defect
+    // would read the rows of the seed's own run), and a second run of a prefix gets its count. The first run of a prefix
+    // has the same ids in each run of the file, so a replay (`-t`) has the ids of the log.
+    const prefixes = new Map<string, number>()
+
+    function idPrefix(seed: number, options: RunOptions): string {
+        const letter = runLetters(options)
+        const count = (prefixes.get(`${letter}${seed}`) ?? 0) + 1
+        prefixes.set(`${letter}${seed}`, count)
+        return count === 1 ? `${letter}${seed}` : `${letter}${count}-${seed}`
+    }
+
     async function run(seed: number, options: RunOptions = {}): Promise<Counts> {
         const pick = random(seed)
         // A second stream, for a choice that a later change added (the choices of `pick` stay those of the seed).
@@ -459,7 +499,8 @@ describe('the property of the offline queue against the real server', () => {
         const design = options.design ?? 'queue'
         const counts = noCounts()
         const steps: string[] = []
-        const ids =(user: string) => Array.from({ length: POOL }, (_, index) => testId(`q${seed}${user[0]}${index}`))
+        const prefix = idPrefix(seed, options)
+        const ids = (user: string) => Array.from({ length: POOL }, (_, index) => testId(`${prefix}${user[0]}${index}`))
         const allIds = [...ids('alice'), ...ids('bob')]
         let titles = 0
         let violation: string | null = null
@@ -480,7 +521,7 @@ describe('the property of the offline queue against the real server', () => {
             const watch = watchAbove(failing)
             const gateOptions = { pass: () => client.passing, holdWrites: false }
             const gate = new FrameGate(gateOptions)
-            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
+            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, reconnectDelaysMs: RUN_RECONNECT_DELAYS_MS, queue: watch.storage })
             connections.push(connection)
             let notes: NotesLike
             let view: Changing
@@ -596,6 +637,12 @@ describe('the property of the offline queue against the real server', () => {
                 settling = incarnation.notes.delete(id)
                 steps.push(`${client.user}: delete ${id}`)
             } else {
+                // An update that changes nothing makes no transaction with a mutation, so no add: the run would count an
+                // add that never comes and wait for it at a later step. Titles are unique in a run, so a row with this
+                // title is one that the run did not write.
+                if (incarnation.notes.get(id)?.title === title) {
+                    throw new Error(`${client.user}: an update of ${id} to ${title} changes nothing: the row has that title already (a row of another run?)`)
+                }
                 settling = incarnation.notes.update(id, (draft) => {
                     draft.title = title
                 })
@@ -935,6 +982,17 @@ describe('the property of the offline queue against the real server', () => {
         })
     }
 
+    it('each combination of the options gives other id letters, and the ids of a run fit a test id', () => {
+        const letters = allRunLetters()
+        expect(letters).toHaveLength(8)
+        expect(new Set(letters).size).toBe(letters.length)
+        for (const each of letters) {
+            expect(() => testId(`${each}7100b5`)).not.toThrow()
+            // The prefix of a second run of a seed (`idPrefix`).
+            expect(() => testId(`${each}2-7100b5`)).not.toThrow()
+        }
+    })
+
     // The log of a run with a planted defect names the meta-test that replays it (the seed alone runs with no defect),
     // and has a file of its own (else it writes over the log of the seed's own run).
     it('the log of a run with a planted defect has a replay line and a file of that run', () => {
@@ -971,6 +1029,14 @@ describe('the property of the offline queue against the real server', () => {
     // Seed 7004 of CI: a held mark with a later add behind it, while the commits of the other user came.
     it(HELD_MARK, async () => {
         await run(7100, { heldMark: true })
+    })
+
+    // The server of the file keeps the rows of each run, and the models start with no row. A run that read the rows of
+    // an earlier run would fail the property with no defect (or hang: an update to the title that the row has already
+    // makes no write, and the run waits for its add), and a planted defect would then seem to be found.
+    it('a second run of a seed on the same server holds the property: no run reads the rows of an earlier run', async () => {
+        await run(7005)
+        await run(7005)
     })
 
     it('the runs made refusals, lost answers, client restarts, server restarts with a new id, and checks of the hold while entries waited', () => {

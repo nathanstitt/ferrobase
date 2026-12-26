@@ -1,0 +1,17 @@
+{
+  "uid": "i6-duration@example.test",
+  "component": "VTODO",
+  "summary": "Two hours of review",
+  "description": null,
+  "location": null,
+  "start": 1775466000000,
+  "end": 1775473200000,
+  "allDay": false,
+  "tz": null,
+  "rrule": null,
+  "recurrenceEnd": null,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

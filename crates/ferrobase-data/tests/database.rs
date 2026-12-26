@@ -143,7 +143,8 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
 }
 
 fn hand_built(collection: &str, field: &str) -> Schema {
-    let text = Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, derived: false };
+    let text =
+        Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, derived: false, max_bytes: None };
     let fields = BTreeMap::from([("id".to_string(), text.clone()), (field.to_string(), text)]);
     let name = CollectionName::parse(collection).unwrap();
     let mut schema = Schema::default();

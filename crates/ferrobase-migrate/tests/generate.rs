@@ -304,6 +304,42 @@ fn a_type_change_rebuilds_the_table_with_a_cast() {
 }
 
 #[test]
+fn a_new_max_bytes_of_a_text_field_rebuilds_the_table_and_copies_the_column() {
+    let old = notes(r#""body": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""body": {"type": "text", "required": false, "maxBytes": 10}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, body) VALUES ('06E31000000000000000000000', 'ab');");
+    let m = migration(&conn, &new, &[]);
+    let starting = |start: &str| m.up.iter().filter(|statement| statement.starts_with(start)).collect::<Vec<_>>();
+    let (created, copies) = (starting("CREATE TABLE"), starting("INSERT INTO"));
+    assert_eq!((created.len(), copies.len()), (1, 1), "{:?}", m.up);
+    assert!(created[0].contains(r#"CHECK (octet_length("body") <= 10)"#), "{}", created[0]);
+    assert!(copies[0].contains(r#""body""#) && !copies[0].contains("CAST"), "{}", copies[0]);
+    assert!(starting("ALTER TABLE").iter().all(|statement| statement.contains("RENAME")), "{:?}", m.up);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(rows(&conn, "SELECT body FROM notes_notes"), [[text("ab")]]);
+    // The column with its CHECK is still read as text: taking the limit away needs no decision.
+    let back = migration(&conn, &old, &[]);
+    apply(&conn, &back.up).expect("the limit taken away");
+    assert_shape(&conn, &old);
+}
+
+#[test]
+fn a_new_text_field_with_max_bytes_is_added_in_place_with_its_check() {
+    let old = notes(TITLE, "");
+    let new = notes(&format!(r#"{TITLE}, "body": {{"type": "text", "required": false, "maxBytes": 10}}"#), "");
+    let conn = database(&old, "");
+    let m = migration(&conn, &new, &[]);
+    assert_eq!(
+        m.up,
+        [r#"ALTER TABLE "notes_notes" ADD COLUMN "body" TEXT CONSTRAINT "ck_notes_notes_body" CHECK (octet_length("body") <= 10);"#]
+    );
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    down_case(&conn, &m, &old);
+}
+
+#[test]
 fn a_field_that_becomes_required_is_backfilled() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, "");
     let new = notes(TITLE, "");
@@ -872,6 +908,18 @@ fn flags_parse_and_refuse_bad_text() {
     assert_eq!(parse(&["--allow-drop", "a.b.c"]).expect_err("path"), "--allow-drop a.b.c: a path is collection or collection.field");
     assert_eq!(parse(&["--allow-drop", "a", "--allow-drop", "a"]).expect_err("twice"), "--allow-drop a is given twice");
     assert_eq!(parse(&["--backfill", "a.b=1", "--backfill", "a.b=2"]).expect_err("twice"), "--backfill a.b=2 is given twice");
+}
+
+/// A backfill value with a token key of serde_json is refused: a parse would read it as other JSON, and as plain text
+/// it would fill a json field with a string that nobody asked for. The twin: the token as a string value is a value.
+#[test]
+fn a_backfill_with_a_token_key_is_refused() {
+    let parse = |value: &str| Decisions::from_args(["--backfill", &format!("a.b={value}")]).map_err(|e| e.to_string());
+    for marker in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+        let value = format!(r#"{{"{marker}":"1"}}"#);
+        assert_eq!(parse(&value).expect_err(marker), format!("--backfill a.b={value}: the value has a key that is reserved"), "{marker}");
+        parse(&format!(r#"["{marker}"]"#)).expect("the token as a value");
+    }
 }
 
 #[test]
@@ -1748,4 +1796,12 @@ fn the_down_of_search_added_gives_the_plain_layout_back() {
     apply(&conn, down_statements(&m)).expect("down");
     assert_eq!(read_shape(&conn).expect("read"), shape);
     assert_eq!(table_rows(&conn, "notes_notes"), before);
+}
+
+#[test]
+fn the_offboard_option_needs_no_migration() {
+    let plain = r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false}"#;
+    let reassign = r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false, "offboard": "reassign"}"#;
+    let conn = database(&notes(plain, ""), "");
+    assert_eq!(generated(&conn, &notes(reassign, ""), &[]).expect("generate"), None, "the option is not a column");
 }

@@ -27,7 +27,10 @@
 //   bridge of a primitive); Rust holds the resolve and reject functions, and resolves the promise in a turn of the call.
 // - setEntry(run): gives Rust the entry function of the calls, `run(kind, index, input)`, one time at the load.
 // - newId(): a ULID that Rust makes; the ids of one runtime go up.
+// - utf8Length(text): the bytes of the UTF-8 of `text`, with no copy in JS (`jsonBytes` and the size checks).
+// - buildJson: not a function; the JSON text of the build identity of the bundle, which this module parses one time.
 // - inCall(): true while the JS of a call runs (false at the load).
+// - compress(target, view, finish): the compressors of `CompressionStream` (`State::compress` of `runtime.rs`).
 // - test: the natives of the object `__test`, only in a build with the feature `test-support`.
 
 // The functions of `ctx.clock` of a seed (plan seed dates, ruling 9). The module `ferrobase:seed-clock` is the file
@@ -44,6 +47,8 @@ const ReflectDeleteProperty = Reflect.deleteProperty
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor
 const ReflectGetPrototypeOf = Reflect.getPrototypeOf
 const ObjectFreeze = Object.freeze
+const ObjectCreate = Object.create
+const ObjectKeys = Object.keys
 const StringConstructor = String
 const StringFromCharCode = String.fromCharCode
 const JSONStringify = JSON.stringify
@@ -60,12 +65,40 @@ const ArrayBufferIsView = ArrayBuffer.isView
 const ArrayIsArray = Array.isArray
 const TypedArrayPrototype = ReflectGetPrototypeOf(Uint8Array.prototype)
 
+/**
+ * The build identity of the bundle (`native.buildJson`, the JSON text of `BuildIdentity`) as one deep-frozen object.
+ * `packages` has no prototype, so a package name such as `__proto__` or `constructor` is only a key. Each package gets this
+ * one object (`bind`): no package can change what another one reads.
+ */
+function freezeBuild(parsed) {
+    const packages = ObjectCreate(null)
+    const names = ObjectKeys(parsed.packages)
+    for (let i = 0; i < names.length; i++) {
+        const entry = parsed.packages[names[i]]
+        packages[names[i]] = ObjectFreeze({ version: entry.version, commit: entry.commit })
+    }
+    return ObjectFreeze({
+        app: ObjectFreeze({ commit: parsed.app.commit, builtAt: parsed.app.builtAt }),
+        server: ObjectFreeze({ version: parsed.server.version }),
+        packages: ObjectFreeze(packages),
+    })
+}
+
+// `set_natives` always gives the text. A host without it is a fault of the glue: the load fails here and says so, and
+// never gives server code a made-up identity.
+if (typeof native.buildJson !== 'string') {
+    throw new ErrorConstructor('ferrobase:runtime: the natives have no buildJson (the JSON text of the build identity)')
+}
+const buildIdentity = freezeBuild(JSONParse(native.buildJson))
+
 /** `fn` as a function that takes its receiver as the first argument. */
 const uncurry = (fn) => (self, ...args) => ReflectApply(fn, self, args)
 const getter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).get)
 const setter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).set)
 
+const PromisePrototypeThen = uncurry(Promise.prototype.then)
 const StringSlice = uncurry(String.prototype.slice)
+const StringIndexOf = uncurry(String.prototype.indexOf)
 const StringStartsWith = uncurry(String.prototype.startsWith)
 const StringTrim = uncurry(String.prototype.trim)
 const StringToLowerCase = uncurry(String.prototype.toLowerCase)
@@ -143,6 +176,10 @@ function packageContext(natives) {
         request: natives.request,
         requestBytes: natives.requestBytes,
         seedRowId: natives.seedRowId,
+        seeded: natives.seeded,
+        schemaHas: natives.schemaHas,
+        isTableName: natives.isTableName,
+        readHoldMaxMs: natives.readHoldMaxMs,
         log: natives.log,
         jobNames: new MapConstructor(),
         txDb: null,
@@ -167,7 +204,10 @@ const MAX_CRON_PAYLOAD_UNITS = 256 * 1024
 // The longest text of one log field, in UTF-16 units. Rust also cuts each field to 8 KiB of UTF-8.
 const MAX_LOG_UNITS = 8 * 1024
 
-/** The error of a primitive (spec 14.1): an `Error` with `code`, `message`, and `field` and `reason` when they apply. */
+/**
+ * The error of a primitive (spec 14.1): an `Error` with `code`, `message`, and `field` and `reason` when they apply.
+ * `seq` is the sequence of the commit of a write whose record was not sent (`written_not_sent`), and only there.
+ */
 class FerrobaseError extends ErrorConstructor {
     constructor(code, message, options) {
         super(message)
@@ -175,6 +215,7 @@ class FerrobaseError extends ErrorConstructor {
         defineValue(this, 'code', code)
         if (options !== undefined && options.field !== undefined) defineValue(this, 'field', options.field)
         if (options !== undefined && options.reason !== undefined) defineValue(this, 'reason', options.reason)
+        if (options !== undefined && options.seq !== undefined) defineValue(this, 'seq', options.seq)
     }
 }
 
@@ -229,7 +270,7 @@ function putText(record, key, value, limit) {
 }
 
 // `connect` is the `onConnect` of a listener (undefined for each other kind); the table entry keeps it beside `run`.
-function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope, connect) {
+function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope, connect, concurrency) {
     const record = {
         __proto__: null,
         kind,
@@ -245,6 +286,7 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
         stream: isStream === undefined ? null : isStream,
         scope: null,
         attempts,
+        concurrency: concurrency === undefined ? null : concurrency,
         function: typeof run === 'function',
         position: callerPosition(),
         tooLong: null,
@@ -294,13 +336,30 @@ function registerMigrationStep(P, key, up, down) {
 
 /**
  * The hidden registration of the seed of a package (plan 4d, ruling 23): the entry that the build generates calls it with
- * the default export of `seed.ts`. It is not in `server.d.ts`; a call after the load throws `unavailable_here`.
+ * a function that imports `seed.ts`. It is not in `server.d.ts`; a call after the load throws `unavailable_here`.
+ *
+ * Only a runtime of a pool that runs seeds (`P.seeded`) calls `load`, during the load of the package (G125): the top-level
+ * code of the seed runs under the limits of the load and sees no seed value, and another runtime does not hold the seed.
+ * It gives the promise of that load, which the entry awaits: a seed module that does not settle fails the load.
  */
-function registerSeed(P, run) {
-    if (typeof run !== 'function') {
-        throw new TypeErrorConstructor('the default export of a seed is not a function')
+function registerSeed(P, load) {
+    if (typeof load !== 'function') {
+        throw new TypeErrorConstructor('a seed registration needs the function that loads the seed module')
     }
-    register(P, 'seed', 'a seed', null, null, null, null, run)
+    const seed = { __proto__: null, run: null }
+    register(P, 'seed', 'a seed', null, null, null, null, (ctx) => {
+        if (seed.run === null) throw new FerrobaseError('unavailable_here', 'the seed module did not load in this runtime')
+        return seed.run(ctx)
+    })
+    if (!P.seeded) return
+    // A default that is no function, and a module that does not load, reject the entry: the load of the package fails
+    // with their reason.
+    return PromisePrototypeThen(load(), (module) => {
+        if (typeof module.default !== 'function') {
+            throw new TypeErrorConstructor('the default export of a seed is not a function')
+        }
+        seed.run = module.default
+    })
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -310,6 +369,14 @@ function attemptsOf(options) {
     const attempts = options.attempts
     if (attempts === undefined) return null
     return typeof attempts === 'number' ? attempts : NaN
+}
+
+/** The `concurrency` option as Rust reads it, as `attemptsOf`. */
+function concurrencyOf(options) {
+    if (options === null || typeof options !== 'object') return null
+    const concurrency = options.concurrency
+    if (concurrency === undefined) return null
+    return typeof concurrency === 'number' ? concurrency : NaN
 }
 
 /** The text of a log argument. A log call must never change a result, so each failure gives a fixed text. */
@@ -404,8 +471,29 @@ function emit(write, level, context, message, extra, fromConsole) {
     }
 }
 
+/**
+ * `hooks.offboard(run)` and `hooks.offboard.before(run)`: the offboard hooks of the package, which a user delete calls in
+ * its transaction (`before` runs before the core reassign, the main hook after it). Each has no collection: the operation
+ * names the phase. Rust refuses a second hook of one phase in one package (`offboard_twice`).
+ */
+function offboardOf(P) {
+    function offboard(run) {
+        register(P, 'offboard', 'hooks.offboard', null, 'main', null, null, run)
+    }
+    defineValue(offboard, 'before', (run) => {
+        register(P, 'offboard', 'hooks.offboard.before', null, 'before', null, null, run)
+    })
+    return ObjectFreeze(offboard)
+}
+
 function hooksOf(P) {
     return ObjectFreeze({
+        offboard: offboardOf(P),
+        // The build hook of the package: it has no collection and no operation. The server calls it one time at the first
+        // start of a new build, in one transaction with full authority. Rust refuses a second one (`build_twice`).
+        build(run) {
+            register(P, 'build', 'hooks.build', null, null, null, null, run)
+        },
         guard(collection, operation, run) {
             register(P, 'guard', 'hooks.guard', collection, operation, null, null, run)
         },
@@ -420,8 +508,11 @@ function hooksOf(P) {
         beforeSeat(run) {
             register(P, 'seat', 'hooks.beforeSeat', null, null, null, null, run)
         },
-        after(collection, operation, run) {
-            register(P, 'after', 'hooks.after', collection, operation, null, null, run)
+        // `fingerprint`: the hash of the source text of `run` that the build adds to the call (ruling B of g88). It goes in
+        // the `name` field of the record; a value that is no hash is no fingerprint, and Rust checks it again.
+        after(collection, operation, run, fingerprint) {
+            const hash = typeof fingerprint === 'string' && /^[0-9a-f]{64}$/.test(fingerprint) ? fingerprint : null
+            register(P, 'after', 'hooks.after', collection, operation, null, null, run, hash)
         },
     })
 }
@@ -429,7 +520,11 @@ function hooksOf(P) {
 function jobsOf(P) {
     return ObjectFreeze({
         define(name, run, options) {
-            register(P, 'job', 'jobs.define', null, null, name, attemptsOf(options), run)
+            register(
+                P, 'job', 'jobs.define', null, null, name, attemptsOf(options), run,
+                null, null, null, null, null, undefined, undefined, null, undefined,
+                concurrencyOf(options)
+            )
         },
         enqueue: inCallOnly('jobs.enqueue', (name, payload, options) => enqueue(P, name, payload, options)),
     })
@@ -447,8 +542,7 @@ function cronPayloadText(options) {
     const payload = options === undefined ? undefined : ownOption('cron.schedule', options, 'payload')
     if (payload === undefined) return 'null'
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-        JSONStringify(payload)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         const text = JSONStringify(plainValue(payload, 'payload'))
         if (typeof text === 'string') return text
     } catch {}
@@ -735,8 +829,7 @@ async function channelsPublish(P, channel, data) {
     if (typeof channel !== 'string') throw typeError(fn, 'the channel must be a string')
     let json
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict copy would recurse or pass.
-        JSONStringify(data)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         json = JSONStringify(plainValue(data, 'data'))
     } catch {
         throw typeError(fn, 'the data must be JSON')
@@ -793,6 +886,16 @@ function listenerApiOf(P) {
     })
 }
 
+// `pages.frameAncestors(pattern, fn)`: the function gives the `frame-ancestors` sources of each page document whose path
+// matches the pattern. Rust checks the pattern; a call after the load throws `unavailable_here`.
+function pagesOf(P) {
+    return ObjectFreeze({
+        frameAncestors(pattern, run) {
+            register(P, 'frameAncestors', 'pages.frameAncestors', null, null, null, null, run, null, null, null, null, pattern)
+        },
+    })
+}
+
 function routesOf(P) {
     return ObjectFreeze({
         get(path, run, options) {
@@ -829,15 +932,20 @@ function utf8Over(text, limit) {
 }
 
 /**
- * `jobs.enqueue(name, payload, { delay, key })`: the id of the job (or of the waiting job with the same name and key).
- * The checks come in this order: the name (a string, else `TypeError`; a defined job, else `unknown_job`), the delay (a
- * finite number of milliseconds from 0 to 30 days, else `TypeError`), the key (a text of 1 to 255 bytes, else
- * `TypeError`), the payload (JSON, else `invalid_row`). In a transaction (a hook, `db.transaction`) the job is part of
- * it; else it is its own small write.
+ * `jobs.enqueue(name, payload, { delay, key, package })`: the id of the job (or of the waiting job with the same
+ * package, name and key). The checks come in this order: the name (a string, else `TypeError`), the package (a string,
+ * else `TypeError`), with no package a defined job (else `unknown_job`), the delay (a finite number of milliseconds from
+ * 0 to 30 days, else `TypeError`), the key (a text of 1 to 255 bytes, else `TypeError`), the payload (JSON, else
+ * `invalid_row`). Only Rust knows the jobs of the other packages, so it checks the job of a `package`. In a transaction
+ * (a hook, `db.transaction`) the job is part of it; else it is its own small write.
  */
 async function enqueue(P, name, payload, options) {
     if (typeof name !== 'string') throw typeError('jobs.enqueue', 'the name must be a string')
-    if (MapGet(P.jobNames, name) !== true) throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    const target = options?.package ?? null
+    if (target !== null && typeof target !== 'string') throw typeError('jobs.enqueue', 'the package must be a string')
+    if (target === null && MapGet(P.jobNames, name) !== true) {
+        throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    }
     if (options !== undefined && (options === null || typeof options !== 'object')) {
         throw typeError('jobs.enqueue', 'the options must be an object')
     }
@@ -846,13 +954,13 @@ async function enqueue(P, name, payload, options) {
         throw typeError('jobs.enqueue', `the delay must be a number of milliseconds from 0 to ${MAX_JOB_DELAY} (30 days)`)
     }
     const key = options === undefined || options.key === undefined ? null : options.key
-    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_JOB_KEY_BYTES))) {
-        throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes`)
+    // A NUL separates the sender from the key of an enqueue for another package.
+    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_JOB_KEY_BYTES) || StringIndexOf(key, '\0') !== -1)) {
+        throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes, with no NUL`)
     }
     let json
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-        JSONStringify(payload)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         json = JSONStringify(plainValue(payload, 'payload'))
     } catch {
         throw new FerrobaseError('invalid_row', 'the payload of a job must be JSON')
@@ -863,11 +971,12 @@ async function enqueue(P, name, payload, options) {
         view: openTransactions > 0 ? 'tx' : 'ctx',
         as: null,
         job: name,
-        payload: json,
         key,
         delay: delay - (delay % 1),
+        package: target,
     }
-    return (await askIn(P, message)).enqueued
+    // The payload goes beside the request, so it is not escaped in the request JSON and Rust does not unescape it (G115a).
+    return (await askWithBytes(P, message, native.utf8Encode(json))).enqueued
 }
 
 // `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set,
@@ -901,16 +1010,16 @@ function kvOf(P) {
 function filesOf(P) {
     return ObjectFreeze({
         put: (body, options) => filesPut(P, body, options),
-        get: (id) => filesGet(P, id),
+        get: (id, options) => filesGet(P, id, options),
         url: (id, options) => filesUrl(P, id, options),
         delete: (id) => filesDelete(P, id),
     })
 }
 
-// `mail` (plan 1e-3, ruling 17): the function is in `web/mail.js`. It is a side request of full authority and throws
+// `mail` (plan 1e-3, ruling 17): the functions are in `web/mail.js`. Each is a side request of full authority and throws
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
 function mailOf(P) {
-    return ObjectFreeze({ send: (options) => mailSend(P, options) })
+    return ObjectFreeze({ send: (options) => mailSend(P, options), limits: () => mailLimits(P) })
 }
 
 // `ctx.auth` of a route call and of a call of `rpc.define` (the read of the auth event log by managers, Task 4): `events`
@@ -960,9 +1069,166 @@ async function authEvents(P, filter) {
     return { events: answer.events, next: answer.next }
 }
 
+// `ctx.auth.users.ensure({ email, role, name? })` (the package-sessions design, R12): the side request
+// `auth.users.ensure`. Rust serves it only in a route call, outside a transaction, with the email proof of the call: the
+// package and the proof come from the call, never from this request. This half checks that the options are a plain
+// object of `email`, `role` and `name` with string values; Rust checks them again, and the role bound.
+const ENSURE_OPTIONS = ObjectFreeze(['email', 'role', 'name'])
+
+function isEnsureOption(key) {
+    for (let i = 0; i < ENSURE_OPTIONS.length; i++) if (ENSURE_OPTIONS[i] === key) return true
+    return false
+}
+
+async function authEnsure(P, options) {
+    const name = 'ctx.auth.users.ensure'
+    if (!isPlainObject(options)) throw typeError(name, 'the options must be a plain object')
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && !isEnsureOption(own[i])) {
+            throw new FerrobaseError('invalid_request', `${StringSlice(own[i], 0, 64)} is not an option of ${name}`)
+        }
+    }
+    const fields = {}
+    const email = ownOption(name, options, 'email')
+    if (typeof email !== 'string') throw typeError(name, 'email must be a string')
+    defineValue(fields, 'email', email)
+    const role = ownOption(name, options, 'role')
+    if (typeof role !== 'string') throw typeError(name, 'role must be a string')
+    defineValue(fields, 'role', role)
+    const userName = ownOption(name, options, 'name')
+    if (userName !== undefined && userName !== null) {
+        if (typeof userName !== 'string') throw typeError(name, 'name must be a string')
+        defineValue(fields, 'name', userName)
+    }
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('auth.users.ensure', newSideHandle(), fields))
+    const user = answer.user
+    return { user: { id: user.id, role: user.role, name: user.name, email: user.email }, created: answer.created }
+}
+
+// `ctx.auth.sessions.start(userId, { reason, ttlMs?, demo? })` (the package-sessions design, R13): the side request
+// `auth.sessions.start`. Rust serves it only in a route call, outside a transaction, before the answer, one time for each
+// call, with the email proof of the call. `demo: true` asks for a demo start (no proof; the demo marker of the user must
+// be the package). This half checks the types; Rust checks them again, and the rest.
+const START_OPTIONS = ObjectFreeze(['reason', 'ttlMs', 'demo'])
+
+function isStartOption(key) {
+    for (let i = 0; i < START_OPTIONS.length; i++) if (START_OPTIONS[i] === key) return true
+    return false
+}
+
+async function authStart(P, userId, options) {
+    const name = 'ctx.auth.sessions.start'
+    if (typeof userId !== 'string') throw typeError(name, 'userId must be a string')
+    if (!isPlainObject(options)) throw typeError(name, 'the options must be a plain object')
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && !isStartOption(own[i])) {
+            throw new FerrobaseError('invalid_request', `${StringSlice(own[i], 0, 64)} is not an option of ${name}`)
+        }
+    }
+    const fields = {}
+    defineValue(fields, 'user', userId)
+    const reason = ownOption(name, options, 'reason')
+    if (typeof reason !== 'string') throw typeError(name, 'reason must be a string')
+    defineValue(fields, 'reason', reason)
+    const ttlMs = ownOption(name, options, 'ttlMs')
+    if (ttlMs !== undefined && ttlMs !== null) {
+        if (typeof ttlMs !== 'number' || !NumberIsInteger(ttlMs)) throw typeError(name, 'ttlMs must be a whole number')
+        defineValue(fields, 'ttlMs', ttlMs)
+    }
+    const demo = ownOption(name, options, 'demo')
+    if (demo !== undefined && demo !== null) {
+        if (typeof demo !== 'boolean') throw typeError(name, 'demo must be a boolean')
+        defineValue(fields, 'demo', demo)
+    }
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    return await askIn(P, sideRequest('auth.sessions.start', newSideHandle(), fields))
+}
+
 /** The `ctx.auth` of a route call or an rpc call. `ctx.admin` has no read of the auth event log (ruling 7). */
 function authOf(P) {
-    return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter) })
+    const users = ObjectFreeze({ __proto__: null, ensure: (options) => authEnsure(P, options) })
+    const sessions = ObjectFreeze({ __proto__: null, start: (userId, options) => authStart(P, userId, options) })
+    return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter), users, sessions })
+}
+
+// `auth.admin.remove` and `auth.removeSelf` of the module (plan offboard, rulings C4 and C6): the side request `auth.delete`.
+// Rust serves it only in a route call with a caller, an rpc call and a listener call with a user, as that user; it takes
+// the user and the session from the call, never from this request. This half checks the form; Rust checks it again.
+const AUTH_REMOVE_KEYS = ObjectFreeze(['transferTo', 'options', 'dryRun'])
+const AUTH_REMOVE_SELF_KEYS = ObjectFreeze(['options', 'dryRun'])
+const AUTH_DELETE_IN_A_HOOK = 'a guard or a hook holds a write runtime, and the delete needs the writer'
+
+/** Throws `unavailable_here` where a user delete cannot run: at the load, in a hook, a seat rule and a transaction. */
+function checkAuthDelete(name) {
+    if (!native.inCall()) throw unavailable(name, AT_LOAD)
+    if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
+    // Defence in depth: `Lease::serve` and the route scope of the side request refuse a delete in a hook too, so no
+    // test can see this check alone. It gives the clearest message.
+    if (callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit' || callKind === 'offboard') {
+        throw unavailable(name, AUTH_DELETE_IN_A_HOOK)
+    }
+    if (openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
+}
+
+/** The fields of the request of `name` from its `options`, which may have the keys `keys` only. */
+function authDeleteFields(name, options, keys) {
+    const fields = {}
+    if (options === undefined || options === null) return fields
+    if (!isPlainObject(options)) throw typeError(name, 'the options must be a plain object')
+    const unknown = unknownKey(options, keys)
+    if (unknown !== null) throw new FerrobaseError('invalid_request', `${StringSlice(unknown, 0, 64)} is not an option of ${name}`)
+    const transferTo = ownOption(name, options, 'transferTo')
+    if (transferTo !== undefined && transferTo !== null) {
+        if (typeof transferTo !== 'string') throw typeError(name, 'transferTo must be a string')
+        defineValue(fields, 'transferTo', transferTo)
+    }
+    const given = ownOption(name, options, 'options')
+    if (given !== undefined && given !== null) {
+        if (!isPlainObject(given)) throw typeError(name, 'options.options must be a plain object')
+        // A side request carries primitives only: the options go as their JSON text.
+        defineValue(fields, 'options', JSONStringify(given))
+    }
+    const dryRun = ownOption(name, options, 'dryRun')
+    if (dryRun !== undefined && dryRun !== null) {
+        if (typeof dryRun !== 'boolean') throw typeError(name, 'dryRun must be a boolean')
+        defineValue(fields, 'dryRun', dryRun)
+    }
+    return fields
+}
+
+async function authDelete(P, fields) {
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('auth.delete', newSideHandle(), fields))
+    return { reassigned: answer.reassigned, packages: answer.packages, dryRun: answer.dryRun }
+}
+
+function authApiOf(P) {
+    const admin = ObjectFreeze({
+        __proto__: null,
+        remove(userId, options) {
+            const name = 'auth.admin.remove'
+            checkAuthDelete(name)
+            if (typeof userId !== 'string') throw typeError(name, 'the user id must be a string')
+            const fields = authDeleteFields(name, options, AUTH_REMOVE_KEYS)
+            defineValue(fields, 'self', false)
+            defineValue(fields, 'user', userId)
+            return authDelete(P, fields)
+        },
+    })
+    return ObjectFreeze({
+        __proto__: null,
+        admin,
+        removeSelf(options) {
+            const name = 'auth.removeSelf'
+            checkAuthDelete(name)
+            const fields = authDeleteFields(name, options, AUTH_REMOVE_SELF_KEYS)
+            defineValue(fields, 'self', true)
+            return authDelete(P, fields)
+        },
+    })
 }
 
 /** The error of `config.get`: Rust throws `config_unknown_key: …` as a plain `Error`, and this gives it its `code`. */
@@ -1002,7 +1268,7 @@ function secretsOf(P) {
 // `push` (plan 1e-7, ruling 14): the function is in `web/push.js`. It is a side request of full authority and throws
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
 function pushOf(P) {
-    return ObjectFreeze({ send: (options) => pushSend(P, options) })
+    return ObjectFreeze({ send: (options) => pushSend(P, options), removeDevices: (options) => pushRemoveDevices(P, options) })
 }
 
 // `yjs` (spec 2d section 15): each function is a request of the database primitive with the op `yjs.<name>`, with the
@@ -1241,13 +1507,17 @@ async function kvList(P, options) {
 }
 
 /**
- * `kv.limit({ key, max, windowMs })`: one hit on the fixed-window counter `key` of the package. The hit counts only when
- * the window has fewer than `max` hits; a refused hit does not count. The answer is `{ allowed, remaining, retryAfterMs }`.
+ * `kv.limit({ key, max, windowMs, cost })`: one hit on the fixed-window counter `key` of the package that counts `cost`
+ * hits (default 1). The hit counts only when the count of the window plus `cost` is at most `max`; a refused hit counts
+ * nothing. The answer is `{ allowed, remaining, retryAfterMs }`.
  * Each option out of its range is a `TypeError` (ruling 5), also a bad key, and no request goes to Rust.
  */
 async function kvLimit(P, options) {
     if (options === null || typeof options !== 'object') throw typeError('kv.limit', 'the options must be an object')
     const { key, max, windowMs } = options
+    // An own option only: a `cost` on `Object.prototype` must not change each limit of the realm.
+    const ownCost = ownOption('kv.limit', options, 'cost')
+    const cost = ownCost === undefined ? 1 : ownCost
     if (!kvTextOk(key) || key.length === 0) throw typeError('kv.limit', `the key must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`)
     if (typeof max !== 'number' || !NumberIsInteger(max) || max < 1 || max > MAX_KV_LIMIT) {
         throw typeError('kv.limit', `max must be a whole number from 1 to ${MAX_KV_LIMIT}`)
@@ -1255,7 +1525,10 @@ async function kvLimit(P, options) {
     if (typeof windowMs !== 'number' || !NumberIsInteger(windowMs) || windowMs < 1 || windowMs > MAX_KV_TTL) {
         throw typeError('kv.limit', `windowMs must be a whole number of milliseconds from 1 to ${MAX_KV_TTL} (30 days)`)
     }
-    const answer = (await askIn(P, kvRequest('kv.limit', 'limit', { key, max, windowMs }))).limit
+    if (typeof cost !== 'number' || !NumberIsInteger(cost) || cost < 0 || cost > MAX_KV_LIMIT) {
+        throw typeError('kv.limit', `cost must be a whole number from 0 to ${MAX_KV_LIMIT}`)
+    }
+    const answer = (await askIn(P, kvRequest('kv.limit', 'limit', { key, max, windowMs, cost }))).limit
     return { allowed: answer.allowed, remaining: answer.remaining, retryAfterMs: answer.retryAfterMs }
 }
 
@@ -1271,6 +1544,11 @@ const MAX_TOKEN_DATA_BYTES = 2048
 const MIN_TOKEN_TTL = 1000
 const MAX_TOKEN_TTL = 30 * 86_400_000
 const MAX_CODE_TTL = 3_600_000
+// An email-proof code (the package-sessions design, R7, R8): at most 15 minutes, and a mail that the server sends.
+const MAX_PROOF_CODE_TTL = 900_000
+const CODE_PLACE = '{code}'
+const MAX_MAIL_SUBJECT_BYTES = 512
+const MAX_MAIL_BODY_BYTES = 1024 * 1024
 const MIN_CODE_DIGITS = 6
 const MAX_CODE_DIGITS = 10
 const MAX_CODE_ID_BYTES = 64
@@ -1343,8 +1621,7 @@ async function tokenSign(P, options) {
     let data = 'null'
     if (given !== undefined) {
         try {
-            // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-            JSONStringify(given)
+            // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
             data = JSONStringify(plainValue(given, 'data'))
         } catch {
             throw typeError(name, 'the data must be JSON')
@@ -1370,20 +1647,73 @@ async function tokenVerify(P, text, options) {
     return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
 }
 
-/** `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6). */
+/** True for the code unit of a character that may stand next to `{code}`: a space, a tab, a line feed or a carriage return (as `code_space` in Rust). */
+function codeSpace(unit) {
+    return unit === 0x20 || unit === 0x09 || unit === 0x0a || unit === 0x0d
+}
+
+/**
+ * True when `text` holds `{code}` exactly one time, as a word of its own: the character before it and the one after it
+ * are each a `codeSpace` or the start or the end of the text. So no URL, tag or word holds the code.
+ */
+function oneCodePlace(text) {
+    const first = StringIndexOf(text, CODE_PLACE)
+    if (first === -1 || StringIndexOf(text, CODE_PLACE, first + CODE_PLACE.length) !== -1) return false
+    const end = first + CODE_PLACE.length
+    return (first === 0 || codeSpace(StringCharCodeAt(text, first - 1))) && (end === text.length || codeSpace(StringCharCodeAt(text, end)))
+}
+
+/**
+ * The `mail` of an email-proof code: a plain object with `subject` (one line of 1 to 512 bytes) and `text` (at most
+ * 1 MiB, with `{code}` one time, as a word of its own). It is plain text only: an `html` could put the code in a URL that
+ * a remote image load or a link scanner opens. Each other value is a `TypeError`.
+ */
+function proofMail(name, mail) {
+    if (!isPlainObject(mail)) throw typeError(name, 'the mail must be a plain object { subject, text }')
+    const keys = ReflectOwnKeys(mail)
+    for (let i = 0; i < keys.length; i++) {
+        if (keys[i] === 'html') throw typeError(name, 'an email-proof mail is plain text: it has no html')
+        if (keys[i] !== 'subject' && keys[i] !== 'text') throw typeError(name, 'the mail has only subject and text')
+    }
+    const subject = ownOption(name, mail, 'subject')
+    const text = ownOption(name, mail, 'text')
+    if (typeof subject !== 'string' || subject.length === 0 || utf8Over(subject, MAX_MAIL_SUBJECT_BYTES) || StringIndexOf(subject, '\n') !== -1 || StringIndexOf(subject, '\r') !== -1) {
+        throw typeError(name, `the mail subject must be one line of 1 to ${MAX_MAIL_SUBJECT_BYTES} bytes`)
+    }
+    if (typeof text !== 'string' || utf8Over(text, MAX_MAIL_BODY_BYTES) || !oneCodePlace(text)) {
+        throw typeError(name, 'the mail text must hold {code} one time, as a word of its own, in at most 1 MiB')
+    }
+    // No prototype: a `toJSON` that app code put on `Object.prototype` cannot rewrite the request.
+    return { __proto__: null, subject, text }
+}
+
+/**
+ * `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6).
+ * With `proof: 'email'` and `mail`, the server checks that `subject` is an email, keeps its normal form, and mails the
+ * code itself: the answer is `{ id }` only, and `ttl` is at most 15 minutes. `mail` without `proof` is a `TypeError`.
+ */
 async function codeIssue(P, options) {
     const name = 'codes.issue'
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
     const subject = secretSubject(name, options)
-    const ttl = secretTtl(name, options, MAX_CODE_TTL, '1 hour')
+    const proof = ownOption(name, options, 'proof')
+    const mail = ownOption(name, options, 'mail')
+    if (proof !== undefined && proof !== 'email') throw typeError(name, "the proof must be 'email'")
+    if (proof === undefined && mail !== undefined) throw typeError(name, "a mail needs proof: 'email'")
+    const ttl = proof === undefined ? secretTtl(name, options, MAX_CODE_TTL, '1 hour') : secretTtl(name, options, MAX_PROOF_CODE_TTL, '15 minutes')
     const given = ownOption(name, options, 'digits')
     const digits = given === undefined ? MIN_CODE_DIGITS : given
     if (typeof digits !== 'number' || !NumberIsInteger(digits) || digits < MIN_CODE_DIGITS || digits > MAX_CODE_DIGITS) {
         throw typeError(name, `the digits must be a whole number from ${MIN_CODE_DIGITS} to ${MAX_CODE_DIGITS}`)
     }
-    const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
-    return { id: answer.id, code: answer.code }
+    if (proof === undefined) {
+        const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
+        return { id: answer.id, code: answer.code }
+    }
+    const fields = proofMail(name, mail)
+    const answer = await askIn(P, secretRequest(name, 'code.issue', { purpose, subject, ttl, digits, proof, mail: fields }))
+    return { id: answer.id }
 }
 
 /**
@@ -1461,8 +1791,8 @@ function sideRequest(op, h, fields) {
     return request
 }
 
-// True while the call is a job run (a job with a job id): only its writes have keys (plan 2, Task 2B). `runCall` sets
-// it for each call of the runtime.
+// True while the call is a job run (a job with a job id, or an `after` run with a run id): only its writes have keys
+// (plan 2, Task 2B; ruling 7 of g88). `runCall` sets it for each call of the runtime.
 let jobRun = false
 
 // The ids of a job run (spec 11.4). `jobRunId` is the job id, or null outside a job run and after a divergence. An id
@@ -1477,16 +1807,10 @@ let newIdCount = 0
 let txScope = null
 let txIndex = 0
 
-// The ids that this job run made from its job id (`makeId` with a label), so that a create with such an id says so
-// (`generated`): after a divergence Rust turns the create into an update of the row that an earlier run made with it.
-let runIds = new MapConstructor()
-
 /** A new id: the id of `label` in a job run, else a random ULID that Rust makes. */
 function makeId(label) {
     if (jobRunId === null || label === null) return native.newId()
-    const id = native.jobId(jobRunId, label)
-    MapSet(runIds, id, true)
-    return id
+    return native.jobId(jobRunId, label)
 }
 
 /**
@@ -1502,23 +1826,19 @@ function writeScope(view, key) {
 
 /**
  * Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from
- * its label. In a job run a create whose id the run made (here, or by `newId()`) says so (`generated`): after a
- * divergence Rust turns it into an update of the row that an earlier run made with that id (spec 11.4).
+ * its label. In a job run such a create says so (`generated`): at a place whose key a diverged run replaced, Rust gives
+ * it the id of that run (spec 11.4).
  */
 function assignIds(view, ops, scope) {
     let index = 0
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i]
-        if (op.create === undefined) continue
-        if (op.record.id !== undefined) {
-            if (jobRun && MapGet(runIds, op.record.id) === true) defineValue(op, 'generated', true)
-            continue
-        }
+        if (op.create === undefined || op.record.id !== undefined) continue
         let label = null
         if (view === 'tx') label = txScope === null ? null : `${txScope}:${txIndex++}`
         else if (scope !== null) label = `${scope}:${index++}`
         defineValue(op.record, 'id', makeId(label))
-        if (label !== null && jobRunId !== null) defineValue(op, 'generated', true)
+        if (jobRun) defineValue(op, 'generated', true)
     }
 }
 
@@ -1529,14 +1849,44 @@ function typeError(name, message) {
     return new TypeErrorConstructor(`${name}: ${message}`)
 }
 
+// The options of a write: `key` for each write, and `record` only for a write that gives a record (create, update).
+const KEY_OPTION = ObjectFreeze(['key'])
+const RECORD_OPTIONS = ObjectFreeze(['key', 'record'])
+
+/** The names of `allowed` as text: `key`, or `key and record`. */
+function optionNames(allowed) {
+    let text = ''
+    for (let i = 0; i < allowed.length; i++) text = i === 0 ? allowed[i] : `${text} and ${allowed[i]}`
+    return text
+}
+
+/**
+ * Refuses each own key of the write options `options` that is not in `allowed`, with a `TypeError` that names it and
+ * the options (decision D4 of G121): a typo such as `records` must not be ignored, or the record comes back after all.
+ * `record` on a write that gives no record (delete, batch, a transaction) has its own text (ruling R18).
+ */
+function checkWriteOptions(name, options, allowed) {
+    const own = ReflectOwnKeys(options)
+    for (let i = 0; i < own.length; i++) {
+        let known = false
+        for (let j = 0; j < allowed.length; j++) if (allowed[j] === own[i]) known = true
+        if (known) continue
+        if (own[i] === 'record') throw typeError(name, `record is not an option here: it gives no record; the options are ${optionNames(allowed)}`)
+        throw typeError(name, `${StringSlice(StringConstructor(own[i]), 0, 64)} is not an option of a write; the options are ${optionNames(allowed)}`)
+    }
+}
+
 /**
  * The own key of a write of a job run, from the options of the write (`{ key }`), or null. A key outside a job run, a
- * key of a write in a transaction, and a key that is not a write key are a `TypeError` that names `key`.
+ * key of a write in a transaction, and a key that is not a write key are a `TypeError` that names `key`. An option
+ * that is not in `allowed` is a `TypeError` too (`checkWriteOptions`).
  */
-function writeKeyOption(name, view, options) {
+function writeKeyOption(name, view, options, allowed) {
     if (options === undefined) return null
     if (options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
-    const key = options.key
+    checkWriteOptions(name, options, allowed)
+    // An own data property only, as the other options: a key on the prototype or a getter is no key of this write.
+    const key = ownOption(name, options, 'key')
     if (key === undefined) return null
     if (!jobRun) throw typeError(name, 'only a job run has write keys: key works in a job only')
     if (view === 'tx') throw typeError(name, 'a write in a transaction has the key of its transaction: give key to db.transaction')
@@ -1544,6 +1894,19 @@ function writeKeyOption(name, view, options) {
         throw typeError(name, 'the key must be 16 to 64 characters of A-Z, a-z, 0-9, "_" and "-"')
     }
     return key
+}
+
+/**
+ * Whether a create or an update gives its record (decision D1 of G121): true with no options and with no `record`;
+ * `{ record: false }` reads and gives none, so a write beside a large row does not parse that row into the call. A
+ * `record` that is not a boolean is a `TypeError` that names it. `writeKeyOption` checked the options object first.
+ */
+function recordOption(name, options) {
+    if (options === undefined) return true
+    const record = ownOption(name, options, 'record')
+    if (record === undefined) return true
+    if (typeof record !== 'boolean') throw typeError(name, 'record must be true or false')
+    return record
 }
 
 /** Appends `value` to the array `list` with no call of a replaceable method. */
@@ -1581,9 +1944,11 @@ function nullList() {
  * writer of `plainValue`: only JSON values, else `invalid_row`); with no field it is the copy of `ask`, which keeps the
  * result of `JSON.stringify` as it was: an `undefined`, a function or a symbol is left out of an object and is `null` in
  * an array, and a value of another kind (a `Date`, a `bigint`) is kept as it is. A value nested deeper than
- * `MAX_VALUE_DEPTH` (also a cycle) is `invalid_row`.
+ * `MAX_VALUE_DEPTH`, or that holds one of its own ancestors (a cycle), is `invalid_row`. `path` holds the ancestors at
+ * the indexes 0 to `depth - 1`: a cycle stops at its first repeat, so a cycle with many paths back cannot make the walk
+ * exponential before the depth bound.
  */
-function safeCopy(value, depth, field) {
+function safeCopy(value, depth, field, path = nullList()) {
     if (value === null) return null
     const type = typeof value
     if (type === 'string' || type === 'boolean') return value
@@ -1600,11 +1965,14 @@ function safeCopy(value, depth, field) {
         if (field !== null) throw invalidRow(field, 'is not a plain object or an array')
         return value
     }
-    if (depth > MAX_VALUE_DEPTH) throw invalidRow(field === null ? 'request' : field, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+    let refused = depth > MAX_VALUE_DEPTH
+    for (let i = 0; i < depth && !refused; i++) refused = path[i] === value
+    if (refused) throw invalidRow(field === null ? 'request' : field, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+    defineValue(path, depth, value)
     if (isArray) {
         const list = nullList()
         for (let i = 0; i < value.length; i++) {
-            const item = safeCopy(value[i], depth + 1, field)
+            const item = safeCopy(value[i], depth + 1, field, path)
             append(list, field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol') ? null : item)
         }
         return list
@@ -1613,7 +1981,7 @@ function safeCopy(value, depth, field) {
     const keys = ReflectOwnKeys(value)
     for (let i = 0; i < keys.length; i++) {
         if (typeof keys[i] !== 'string') continue
-        const item = safeCopy(value[keys[i]], depth + 1, field)
+        const item = safeCopy(value[keys[i]], depth + 1, field, path)
         if (field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol')) continue
         defineValue(object, keys[i], item)
     }
@@ -1639,6 +2007,141 @@ function writeValue(name, record) {
     const out = recordValue(name, record)
     ReflectDeleteProperty(out, '_version')
     return out
+}
+
+// The state of each `json` field of a hook row, by its getter, so that `jsonBytes` can take the size of a field that no
+// code read.
+const lazyFields = new WeakMap()
+const LazyFieldGet = uncurry(WeakMap.prototype.get)
+const LazyFieldSet = uncurry(WeakMap.prototype.set)
+
+/** The `json` field `key` of a hook row as an accessor: `text` is parsed at the first read, and each read gives one value. */
+function lazyField(record, key, text) {
+    const field = { __proto__: null, text, read: false, value: undefined }
+    const get = () => {
+        if (!field.read) {
+            field.value = JSONParse(field.text)
+            field.read = true
+        }
+        return field.value
+    }
+    // As a write of a data property: a frozen record refuses it, and an object that inherits the record gets its own.
+    function set(value) {
+        if (this !== record) return defineValue(this, key, value)
+        if (ObjectIsFrozen(record)) throw new TypeErrorConstructor(`'${key}' is read-only`)
+        field.value = value
+        field.read = true
+    }
+    LazyFieldSet(lazyFields, get, field)
+    ReflectDefineProperty(record, key, { __proto__: null, get, set, enumerable: true, configurable: true })
+}
+
+/** A row of a hook input: each `{ t: i }` (no other value of a row is an object) is the field of the text `texts[i]`. */
+function hookRecord(wire, texts) {
+    if (!isPlainObject(wire)) return
+    const keys = ObjectKeys(wire)
+    for (let i = 0; i < keys.length; i++) {
+        const value = wire[keys[i]]
+        if (value !== null && typeof value === 'object') lazyField(wire, keys[i], texts[value.t])
+    }
+}
+
+/** The rows of the context of a `guard`, `before`, `beforeCommit` or `after` call (`hook_input.rs`). */
+function hookRows(context) {
+    const texts = context.texts
+    if (texts === undefined) return
+    ReflectDeleteProperty(context, 'texts')
+    hookRecord(context.record, texts)
+    hookRecord(context.old, texts)
+    hookRecord(context.values, texts)
+    const changes = context.changes
+    if (!ArrayIsArray(changes)) return
+    for (let i = 0; i < changes.length; i++) {
+        hookRecord(changes[i].record, texts)
+        hookRecord(changes[i].old, texts)
+    }
+}
+
+/** The own getter of a property descriptor; a `get` that app code put on `Object.prototype` is not one. */
+function getterOf(property) {
+    return ReflectGetOwnPropertyDescriptor(property, 'get') === undefined ? undefined : property.get
+}
+
+/**
+ * The record of a create or update `before` hook as it is before the hook runs, for `recordPatch`: `was` holds the getter
+ * of each `json` field and the value of each other field, which is a primitive.
+ */
+function recordBefore(record) {
+    const was = { __proto__: null }
+    const keys = ObjectKeys(record)
+    for (let i = 0; i < keys.length; i++) {
+        const property = ReflectGetOwnPropertyDescriptor(record, keys[i])
+        const get = getterOf(property)
+        defineValue(was, keys[i], get === undefined ? property.value : get)
+    }
+    return { __proto__: null, record, keys, was }
+}
+
+/**
+ * Whether the JSON of `value` is `text`. It is compared before the strict copy of `plainValue`, which costs more than
+ * the parse: a value that did not change is not copied. A value with no JSON (a cycle) is not `text`.
+ */
+function writesAs(value, text) {
+    try {
+        return JSONStringify(value) === text
+    } catch {
+        return false
+    }
+}
+
+/**
+ * The answer of a create or update `before` hook: `{ set, removed }`, the fields that the hook set and the names of those
+ * it deleted; Rust keeps each other field as it was, so a `json` field that no code read is not parsed or written again.
+ * A read field whose JSON is its text did not change. A record that the hook replaced is sent whole.
+ */
+function recordPatch(before, record) {
+    const set = { __proto__: null }
+    const removed = nullList()
+    const whole = record === before.record ? null : recordValue('the record of a before hook', record)
+    const keys = ReflectOwnKeys(whole === null ? record : whole)
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]
+        if (typeof key !== 'string') continue
+        if (whole !== null) {
+            defineValue(set, key, whole[key])
+            continue
+        }
+        const had = ReflectGetOwnPropertyDescriptor(before.was, key) !== undefined
+        const was = had ? before.was[key] : undefined
+        if (typeof was === 'function' && getterOf(ReflectGetOwnPropertyDescriptor(record, key)) === was) {
+            const field = LazyFieldGet(lazyFields, was)
+            if (field.read && !writesAs(field.value, field.text)) defineValue(set, key, plainValue(field.value, key))
+            continue
+        }
+        const value = record[key]
+        if (had && value === was) continue
+        defineValue(set, key, plainValue(value, key))
+    }
+    const kept = whole === null ? record : whole
+    for (let i = 0; i < before.keys.length; i++) {
+        if (ReflectGetOwnPropertyDescriptor(kept, before.keys[i]) === undefined) append(removed, before.keys[i])
+    }
+    return { __proto__: null, set, removed }
+}
+
+/**
+ * The UTF-8 bytes of the JSON of `record[field]`: of a `json` field of a hook row that no code read or set, those of its
+ * text, with no parse; of each other value, those of `JSON.stringify`. A field that the record does not have is 0.
+ */
+function jsonBytes(record, field) {
+    if (record === null || typeof record !== 'object') throw typeError('jsonBytes', 'the record must be an object')
+    if (typeof field !== 'string') throw typeError('jsonBytes', 'the field must be a string')
+    const property = ReflectGetOwnPropertyDescriptor(record, field)
+    if (property === undefined) return 0
+    const get = getterOf(property)
+    const lazy = get === undefined ? undefined : LazyFieldGet(lazyFields, get)
+    const text = lazy !== undefined && !lazy.read ? lazy.text : JSONStringify(record[field])
+    return text === undefined ? 0 : native.utf8Length(text)
 }
 
 function collectionArg(name, collection) {
@@ -1716,19 +2219,120 @@ function listOption(name, options, key, nullAllowed) {
     return plainValue(list, key)
 }
 
+/**
+ * The value of the own property `key` of `object`, which must be a data property (`label` names it in the error); a
+ * missing property gives `undefined`. A getter is never run: it would run app code while the request is half made.
+ */
+function ownData(name, object, key, label) {
+    const descriptor = ReflectGetOwnPropertyDescriptor(object, key)
+    if (descriptor === undefined) return undefined
+    if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) throw typeError(name, `${label} must be a data property`)
+    return descriptor.value
+}
+
+/** The kind of a value that is not a field name, for an error message. The value itself is not shown. */
+function kindOf(value) {
+    if (value === undefined || value === null) return StringConstructor(value)
+    return `a ${typeof value}`
+}
+
+/**
+ * The length of the array `list`, from its own `length` descriptor, so that a Proxy's `get` is never asked; `label`
+ * names the list in the error.
+ */
+function ownLength(name, list, label) {
+    const length = ownData(name, list, 'length', `${label}.length`)
+    if (typeof length !== 'number') throw typeError(name, `${label} must be an array`)
+    return length
+}
+
+/**
+ * The copy of a list of field names, made in ONE pass over the original: each entry is read once, from its own data
+ * descriptor, checked to be a string, and that same value goes into the copy (an array with no prototype). A second read
+ * (the copy of `plainValue`) could get another value from a Proxy than the check saw. An error names the entry.
+ */
+function copyFieldNames(name, list, label) {
+    if (!ArrayIsArray(list)) throw typeError(name, `${label} must be an array of field names`)
+    const length = ownLength(name, list, label)
+    const out = nullList()
+    for (let i = 0; i < length; i++) {
+        const entry = ownData(name, list, StringConstructor(i), `${label}[${i}]`)
+        if (typeof entry !== 'string') throw typeError(name, `${label}[${i}] is ${kindOf(entry)}, not a field name`)
+        append(out, entry)
+    }
+    return out
+}
+
+/** The `fields` option of a read: a list of field names, or null when it is not given. The data core checks each name. */
+function fieldsOption(name, options) {
+    const fields = ownOption(name, options, 'fields')
+    if (fields === undefined || fields === null) return null
+    return copyFieldNames(name, fields, 'fields')
+}
+
+/**
+ * The copy of one item of `expand`, made in one pass as `copyFieldNames`: a path, or a plain object whose own keys are
+ * exactly `path` (a string) and `fields` (an array of field names), both data properties, for the fields of the last
+ * node of the path. A symbol key, another key and an accessor are refused.
+ */
+function copyExpandItem(name, item, label) {
+    if (typeof item === 'string') return item
+    const why = 'an expand item is a path or an object { path, fields }'
+    if (!isPlainObject(item)) throw typeError(name, `${label} is ${kindOf(item)}: ${why}`)
+    const keys = ReflectOwnKeys(item)
+    for (let k = 0; k < keys.length; k++) {
+        if (typeof keys[k] !== 'string') throw typeError(name, `${label} has a symbol key: ${why}`)
+        if (keys[k] !== 'path' && keys[k] !== 'fields') throw typeError(name, `${label} has the key ${StringSlice(keys[k], 0, 64)}: ${why}`)
+    }
+    const path = ownData(name, item, 'path', `${label}.path`)
+    if (typeof path !== 'string') throw typeError(name, `${label}.path must be a string`)
+    const fields = ownData(name, item, 'fields', `${label}.fields`)
+    if (fields === undefined) throw typeError(name, `${label} has no fields: ${why}`)
+    return { __proto__: null, path, fields: copyFieldNames(name, fields, `${label}.fields`) }
+}
+
+/** The `expand` option of `db.find`: a list of paths and `{ path, fields }` objects, or null when it is not given. */
+function expandOption(name, options) {
+    const expand = ownOption(name, options, 'expand')
+    if (expand === undefined || expand === null) return null
+    if (!ArrayIsArray(expand)) throw typeError(name, 'expand must be an array')
+    const length = ownLength(name, expand, 'expand')
+    const out = nullList()
+    for (let i = 0; i < length; i++) {
+        const label = `expand[${i}]`
+        append(out, copyExpandItem(name, ownData(name, expand, StringConstructor(i), label), label))
+    }
+    return out
+}
+
 function findOptions(name, collection, options) {
-    const out = { where: null, orderBy: null, limit: null, expand: null }
+    const out = { where: null, orderBy: null, limit: null, expand: null, fields: null, maxBytes: null }
     if (options === undefined || options === null) return out
     if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
     out.where = whereOption(name, collection, options)
     out.orderBy = listOption(name, options, 'orderBy', false)
-    out.expand = listOption(name, options, 'expand', true)
+    out.expand = expandOption(name, options)
+    out.fields = fieldsOption(name, options)
     const limit = ownOption(name, options, 'limit')
     if (limit !== undefined) {
         if (typeof limit !== 'number' || !NumberIsFinite(limit)) throw typeError(name, 'limit must be a number')
         out.limit = limit
     }
+    const maxBytes = ownOption(name, options, 'maxBytes')
+    if (maxBytes !== undefined && maxBytes !== null) {
+        if (typeof maxBytes !== 'number' || !NumberIsFinite(maxBytes)) throw typeError(name, 'maxBytes must be a number')
+        // The expand path bounds its related rows by their JSON bytes, a second unit (ruling R8).
+        if (out.expand !== null) throw typeError(name, 'maxBytes cannot be given with expand')
+        out.maxBytes = maxBytes
+    }
     return out
+}
+
+/** The options of `db.get`: `fields`, or `{ fields: null }` when no options are given. */
+function getOptions(name, options) {
+    if (options === undefined || options === null) return { fields: null }
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    return { fields: fieldsOption(name, options) }
 }
 
 /** The options of `db.aggregate`: `where`, `groupBy` and `measures`, as the `agg` frame has them. */
@@ -1741,6 +2345,7 @@ function aggregateOptions(name, collection, options) {
     }
 }
 
+// The op is a new object with these fields only: the item cannot set `generated`, which only `assignIds` sets.
 function opValue(name, item) {
     if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
     if (item.create !== undefined) {
@@ -1754,19 +2359,34 @@ function opValue(name, item) {
 
 /**
  * Sends one request and gives the answer object; an answer with an error throws its `FerrobaseError`. An answer that
- * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
+ * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random. `parse` reads the answer
+ * text: `JSONParse`, or `native.parseWritten` for a committed write, whose answer `{ notSent: true }` says that the
+ * rows did not fit in the call.
  */
-async function askVia(send, message) {
-    // The request and each value nested in it are copied into objects and arrays with no prototype, so that a `toJSON` that
-    // the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
-    const request = safeCopy(message, 0, null)
-    const answer = JSONParse(await send(JSONStringify(request)))
+async function askVia(send, message, parse = JSONParse) {
+    return answerOf(await send(requestText(message)), parse)
+}
+
+/**
+ * The JSON text of one request. The request and each value nested in it are copied into objects and arrays with no
+ * prototype, so that a `toJSON` that the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
+ */
+function requestText(message) {
+    return JSONStringify(safeCopy(message, 0, null))
+}
+
+/** The answer object of the answer text `text`, as `askVia` gives it. */
+function answerOf(text, parse = JSONParse) {
+    const answer = parse(text)
     if (answer.diverged === true) jobRunId = null
+    // The message comes from Rust, as the message of the guard of a reply too long to send does.
+    if (answer.notSent === true) throw new FerrobaseError('written_not_sent', answer.message, { seq: answer.seq })
     if (answer.error !== undefined) {
         const error = answer.error
         throw new FerrobaseError(error.code, error.message, {
             field: error.field === null ? undefined : error.field,
             reason: error.reason === null ? undefined : error.reason,
+            seq: typeof error.seq === 'number' ? error.seq : undefined,
         })
     }
     return answer
@@ -1781,8 +2401,13 @@ function ask(message) {
 }
 
 /** `askVia` with the native of the package `P`: Rust knows the package of the request, and the JS does not say it. */
-function askIn(P, message) {
-    return askVia(P.request, message)
+function askIn(P, message, parse) {
+    return askVia(P.request, message, parse)
+}
+
+/** `askIn` with the bytes of `buffer` beside the request. Such a request has no bytes in its answer. */
+async function askWithBytes(P, message, buffer) {
+    return answerOf((await P.requestBytes(requestText(message), buffer))[0])
 }
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
@@ -1790,8 +2415,11 @@ function checkScope(name, view) {
     // A seat rule has no view of the database at all: not the module's `db`, not `ctx.db`.
     if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
-    // A listener call has the same two views.
-    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener')) {
+    // A listener call has the same two views, and a frame function (`pages.frameAncestors`) has `ctx.admin.db` only.
+    if (
+        view === 'global' &&
+        (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener' || callKind === 'frameAncestors')
+    ) {
         throw unavailable(name, IN_A_ROUTE)
     }
     if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
@@ -1827,6 +2455,316 @@ function sqlRequest(name, strings, values) {
     return { text, params }
 }
 
+// `db.read(fn)` (plan user-sql-read): a read with SQL as a user, in one snapshot. Rust is the authority: each check here
+// (the names, the peers, the ranges, the places) is an early error only, and the data core checks each one again. A
+// statement goes to Rust as pieces and values, never as one text: a text piece is scanned there like any other text, and
+// no value of JS becomes part of the SQL text.
+
+const NO_READ_IN_A_LEASE =
+    'a guard, a before hook, a beforeCommit hook and a data step have no db.read: they read on the connection of their write'
+const NO_READ_WITH_FULL_AUTHORITY = 'a read with SQL acts for a user: use ctx.db.read, or db.as(user).read; full authority has db.sql'
+const NO_READ_IN_A_TRANSACTION = 'db.read is not available while a transaction is open: a transaction reads on the writer'
+const READ_ALIAS = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+const MAX_READ_TIMEOUT_MS = 30000
+const MAX_STREAM_BATCH = 1000
+const FragmentGet = uncurry(WeakMap.prototype.get)
+const FragmentSet = uncurry(WeakMap.prototype.set)
+
+// The parts of each fragment, by fragment. A fragment is a frozen object with no prototype and no property: only this
+// table gives it a meaning, so server code cannot make one by hand, and a fragment is no promise (it has no `then`).
+const readFragments = new WeakMap()
+
+function invalidRequest(name, why) {
+    return new FerrobaseError('invalid_request', `${name}: ${why}`)
+}
+
+/** Throws `unavailable_here` where a read has no place: a guard, a hook, a data step, full authority, a transaction. */
+function checkReadPlace(name, view, as) {
+    if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
+    const inALease = callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit' || callKind === 'migrationStep'
+    if (inALease || view === 'ctx') throw unavailable(name, NO_READ_IN_A_LEASE)
+    if (view === 'tx' || openTransactions > 0) throw unavailable(name, NO_READ_IN_A_TRANSACTION)
+    if (as === null && view !== 'route') throw unavailable(name, NO_READ_WITH_FULL_AUTHORITY)
+}
+
+/** The `holdMs` of the options of `db.read`, or undefined: 1 to the operator's maximum (ruling 30). */
+function readHoldOption(P, name, options) {
+    if (options === undefined || options === null) return undefined
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    const hold = ownOption(name, options, 'holdMs')
+    if (hold === undefined) return undefined
+    if (typeof hold !== 'number' || !NumberIsInteger(hold) || hold < 1 || hold > P.readHoldMaxMs) {
+        throw invalidRequest(name, `holdMs must be a whole number of milliseconds from 1 to ${P.readHoldMaxMs}`)
+    }
+    return hold
+}
+
+/** A new frozen fragment of the parts `parts`. */
+function makeFragment(parts) {
+    const fragment = ObjectFreeze({ __proto__: null })
+    FragmentSet(readFragments, fragment, ObjectFreeze(parts))
+    return fragment
+}
+
+/** The parts of the fragment `value`; anything else is a `TypeError`. */
+function partsOf(name, value) {
+    const parts = value !== null && typeof value === 'object' ? FragmentGet(readFragments, value) : undefined
+    if (parts === undefined) throw typeError(name, 'the argument must be a fragment of read.sql, read.table, read.field, read.alias or read.join')
+    return parts
+}
+
+function textPart(text) {
+    return ObjectFreeze({ __proto__: null, kind: 'text', text })
+}
+
+/** Appends each part of `parts` to `list`. */
+function appendParts(list, parts) {
+    for (let i = 0; i < parts.length; i++) append(list, parts[i])
+}
+
+/** `read.sql`: the text parts of the template, and each `${}`: a fragment is joined, any other value is bound. */
+function readSql(name, strings, values) {
+    if (!ArrayIsArray(strings) || !ObjectIsFrozen(strings) || !ArrayIsArray(strings.raw) || strings.length !== values.length + 1) {
+        throw typeError(name, 'read.sql takes a tagged template only: read.sql`SELECT ... ${value}`')
+    }
+    const parts = []
+    for (let i = 0; i < strings.length; i++) {
+        if (typeof strings[i] !== 'string') throw typeError(name, 'read.sql takes a tagged template only')
+        if (strings[i] !== '') append(parts, textPart(strings[i]))
+        if (i < values.length) {
+            const value = values[i]
+            const inner = value !== null && typeof value === 'object' ? FragmentGet(readFragments, value) : undefined
+            if (inner !== undefined) appendParts(parts, inner)
+            else append(parts, ObjectFreeze({ __proto__: null, kind: 'value', value: sqlParam(name, value) }))
+        }
+    }
+    return makeFragment(parts)
+}
+
+/** The early check of a collection and a field (ruling 1): `collection_not_a_peer`, or `invalid_request` for an unknown name. */
+function checkReadName(P, name, collection, field) {
+    const found = P.schemaHas(collection, field)
+    if (found === 'not_a_peer') {
+        throw new FerrobaseError('collection_not_a_peer', `${name}: the package cannot name the collection ${collection}: its package is not a peer`)
+    }
+    if (found !== 'known') {
+        throw invalidRequest(name, field === null ? `the collection ${collection} is unknown` : `the collection ${collection} has no field "${field}"`)
+    }
+}
+
+/** The pieces and the values of the parts of a statement, as Rust takes them (design section 3). */
+function statementOf(parts) {
+    const pieces = []
+    const values = []
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]
+        if (part.kind === 'text') append(pieces, part.text)
+        else if (part.kind === 'value') {
+            append(pieces, { p: values.length })
+            append(values, part.value)
+        } else if (part.kind === 'table') append(pieces, part.where === null ? { t: part.collection } : { tw: [part.collection, part.where] })
+        else if (part.kind === 'field') append(pieces, { f: [part.collection, part.field] })
+        else append(pieces, { a: part.alias })
+    }
+    return { pieces, values }
+}
+
+/** The options of `read.all` and `read.stream`: `timeoutMs` (1 to 30,000), `signal`, and for a stream `batch` (1 to 1,000). */
+function statementOptions(name, options, stream) {
+    const out = { timeoutMs: undefined, signal: null, batch: undefined }
+    if (options === undefined || options === null) return out
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    const timeout = ownOption(name, options, 'timeoutMs')
+    if (timeout !== undefined) {
+        if (typeof timeout !== 'number' || !NumberIsInteger(timeout) || timeout < 1 || timeout > MAX_READ_TIMEOUT_MS) {
+            throw invalidRequest(name, `timeoutMs must be a whole number of milliseconds from 1 to ${MAX_READ_TIMEOUT_MS}`)
+        }
+        out.timeoutMs = timeout
+    }
+    const signal = ownOption(name, options, 'signal')
+    if (signal !== undefined && signal !== null) {
+        signalState(signal, name)
+        out.signal = signal
+    }
+    if (stream) {
+        const batch = ownOption(name, options, 'batch')
+        if (batch !== undefined) {
+            if (typeof batch !== 'number' || !NumberIsInteger(batch) || batch < 1 || batch > MAX_STREAM_BATCH) {
+                throw invalidRequest(name, `batch must be a whole number of rows from 1 to ${MAX_STREAM_BATCH}`)
+            }
+            out.batch = batch
+        }
+    }
+    return out
+}
+
+/**
+ * The side request that interrupts the statement of the read `read` that works now (ruling 2). Rust cancels only a read
+ * that the package of the request began as the user `as`.
+ */
+async function cancelRead(P, read, as) {
+    try {
+        await P.request(JSONStringify(sideRequest('read.cancel', newSideHandle(), { read, as: { id: as.id } })))
+    } catch {}
+}
+
+/**
+ * The `read` object of one read: `send(fields)` sends a request of the read `id` through its view, which reads as the
+ * user `as`. The read ends when the function of `db.read` settles (`state.ended`); each later use is `invalid_request`.
+ */
+function newReadSession(P, id, as, send) {
+    const state = { ended: false, collections: [] }
+    const live = (name) => {
+        if (state.ended) throw invalidRequest(name, 'the read has ended: a read ends when the function of db.read settles')
+        if (openTransactions > 0) throw unavailable(name, NO_READ_IN_A_TRANSACTION)
+    }
+    // A request with the `signal` of its call: an abort sends `read.cancel`, and the call gets `signal.reason`.
+    const ask = async (fields, signal) => {
+        if (signal === null) return send(fields)
+        const record = signalState(signal, 'read')
+        const onAbort = () => {
+            cancelRead(P, id, as)
+        }
+        addListener(signal, 'abort', onAbort, false, false, undefined)
+        let answer
+        try {
+            answer = await send(fields)
+        } catch (error) {
+            if (record.aborted) throw record.reason
+            throw error
+        } finally {
+            removeListener(signal, 'abort', onAbort, false)
+        }
+        if (record.aborted) throw record.reason
+        return answer
+    }
+    const withStatement = (fields, parts) => {
+        const statement = statementOf(parts)
+        defineValue(fields, 'read', id)
+        defineValue(fields, 'pieces', statement.pieces)
+        defineValue(fields, 'values', statement.values)
+        return fields
+    }
+    const stream = (first, rest) => {
+        const name = 'read.stream'
+        const template = ArrayIsArray(first) && ObjectIsFrozen(first) && ArrayIsArray(first.raw)
+        const parts = template ? partsOf(name, readSql(name, first, rest)) : partsOf(name, first)
+        const options = statementOptions(name, template ? undefined : rest[0], true)
+        live(name)
+        const open = withStatement({ kind: 'open' }, parts)
+        if (options.timeoutMs !== undefined) defineValue(open, 'timeoutMs', options.timeoutMs)
+        const next = { kind: 'next', read: id }
+        if (options.batch !== undefined) defineValue(next, 'batch', options.batch)
+        // `new`: no request yet; `open`: the statement is open in Rust; `done`: closed or ended.
+        let phase = 'new'
+        const close = async () => {
+            const wasOpen = phase === 'open'
+            phase = 'done'
+            if (wasOpen) await send({ kind: 'close', read: id })
+        }
+        const iterator = {
+            async next() {
+                if (phase === 'done') return { value: undefined, done: true }
+                if (phase === 'new' && options.signal !== null && signalState(options.signal, name).aborted) {
+                    phase = 'done'
+                    throw signalState(options.signal, name).reason
+                }
+                live(name)
+                try {
+                    if (phase === 'new') {
+                        phase = 'open'
+                        state.collections = (await ask(open, options.signal)).collections
+                    }
+                    const answer = await ask(next, options.signal)
+                    state.collections = answer.collections
+                    if (answer.rows === null) {
+                        phase = 'done'
+                        return { value: undefined, done: true }
+                    }
+                    return { value: answer.rows, done: false }
+                } catch (error) {
+                    // A failed step closed the stream in Rust; an abort after a batch did not: close it, so the next
+                    // stream of the read can open.
+                    try {
+                        await close()
+                    } catch {}
+                    throw error
+                }
+            },
+            async return(value) {
+                await close()
+                return { value, done: true }
+            },
+            [SymbolAsyncIterator]() {
+                return iterator
+            },
+        }
+        return ObjectFreeze(iterator)
+    }
+    const api = ObjectFreeze({
+        sql(strings, ...values) {
+            return readSql('read.sql', strings, values)
+        },
+        table(collection, where) {
+            if (typeof collection !== 'string') throw typeError('read.table', "the collection must be a text: read.table('pkg/name')")
+            checkReadName(P, 'read.table', collection, null)
+            const filter = where === undefined || where === null ? null : whereValue('read.table', collection, where)
+            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'table', collection, where: filter })])
+        },
+        field(collection, field) {
+            if (typeof collection !== 'string' || typeof field !== 'string') {
+                throw typeError('read.field', "the collection and the field must be texts: read.field('pkg/name', 'field')")
+            }
+            checkReadName(P, 'read.field', collection, field)
+            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'field', collection, field })])
+        },
+        alias(alias) {
+            if (typeof alias !== 'string') throw typeError('read.alias', 'the alias must be a text')
+            const lower = StringToLowerCase(alias)
+            const internal = StringStartsWith(lower, 'sqlite_') || StringStartsWith(lower, 'pragma_') || StringStartsWith(lower, '_')
+            if (!RegExpTest(READ_ALIAS, alias) || internal || P.isTableName(alias)) {
+                throw invalidRequest('read.alias', 'an alias matches [A-Za-z_][A-Za-z0-9_]{0,63}, is not the name of a table and does not start with _')
+            }
+            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'alias', alias })])
+        },
+        join(fragments, separator) {
+            if (!ArrayIsArray(fragments)) throw typeError('read.join', 'the first argument must be an array of fragments')
+            const between = typeof separator === 'string' ? (separator === '' ? [] : [textPart(separator)]) : partsOf('read.join', separator)
+            const parts = []
+            for (let i = 0; i < fragments.length; i++) {
+                if (i > 0) appendParts(parts, between)
+                appendParts(parts, partsOf('read.join', fragments[i]))
+            }
+            return makeFragment(parts)
+        },
+        async all(fragment, options) {
+            const parts = partsOf('read.all', fragment)
+            const given = statementOptions('read.all', options, false)
+            live('read.all')
+            if (given.signal !== null && signalState(given.signal, 'read.all').aborted) throw signalState(given.signal, 'read.all').reason
+            const fields = withStatement({ kind: 'all' }, parts)
+            if (given.timeoutMs !== undefined) defineValue(fields, 'timeoutMs', given.timeoutMs)
+            const answer = await ask(fields, given.signal)
+            state.collections = answer.collections
+            return answer.rows
+        },
+        stream(first, ...rest) {
+            return stream(first, rest)
+        },
+        async explain(fragment) {
+            const parts = partsOf('read.explain', fragment)
+            live('read.explain')
+            return (await send(withStatement({ kind: 'explain' }, parts))).rows
+        },
+        collections() {
+            const out = []
+            for (let i = 0; i < state.collections.length; i++) append(out, state.collections[i])
+            return out
+        },
+    })
+    return { state, api }
+}
+
 /**
  * A view of the database: `view` is `global`, `ctx` or `tx`; `as` is the user of `db.as(user)`, or null. `prefix`
  * names the functions in messages (`db` or `tx`). `actor` is the user id of `db.withActor(userId)`, or null: Rust records
@@ -1834,24 +2772,30 @@ function sqlRequest(name, strings, values) {
  */
 function makeView(P, view, as, prefix, actor = null) {
     const name = (fn) => `${prefix}${as === null || view === 'route' ? '' : '.as(user)'}${actor === null ? '' : '.withActor(userId)'}.${fn}`
-    const request = (fn, op, fields) => {
+    const request = (fn, op, fields, parse) => {
         const message = { op, name: name(fn), view, as }
         if (actor !== null) defineValue(message, 'actor', actor)
         const keys = ReflectOwnKeys(fields)
         for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
-        return askIn(P, message)
+        return askIn(P, message, parse)
     }
-    // `key` is the own key of a write of a job run, or null (`writeKeyOption`).
+    // A write of these views is committed when its answer comes, so a record that does not fit in the call is the
+    // catchable `written_not_sent` (G121-(2)). In `tx` and `ctx` the write is not committed yet: running out of memory
+    // there ends the call, and the transaction rolls back (ruling R16).
+    const committed = view === 'global' || view === 'route' || view === 'admin'
+    // `key` is the own key of a write of a job run, or null (`writeKeyOption`). With `records` false the answer has no
+    // record: Rust reads none, and a key of a job stores none.
     // The checks of the write are done: it takes its order number and its ids (`writeScope`, `assignIds`), then sends.
-    const write = async (fn, ops, key) => {
+    const write = async (fn, ops, key, records) => {
         assignIds(view, ops, writeScope(view, key))
-        return (await request(fn, 'write', { ops, key })).written
+        return (await request(fn, 'write', { ops, key, records }, committed ? native.parseWritten : JSONParse)).written
     }
     // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
     const functions = {
-        async get(collection, id) {
+        async get(collection, id, options) {
             checkScope(name('get'), view)
             const fields = { collection: collectionArg(name('get'), collection), id: idArg(name('get'), id) }
+            defineValue(fields, 'fields', getOptions(name('get'), options).fields)
             return (await request('get', 'get', fields)).record
         },
         async find(collection, options) {
@@ -1872,31 +2816,84 @@ function makeView(P, view, as, prefix, actor = null) {
             checkScope(name('create'), view)
             collectionArg(name('create'), collection)
             const row = writeValue(name('create'), record)
-            const key = writeKeyOption(name('create'), view, options)
-            return (await write('create', [{ create: collection, record: row }], key))[0]
+            const key = writeKeyOption(name('create'), view, options, RECORD_OPTIONS)
+            const records = recordOption(name('create'), options)
+            const written = await write('create', [{ create: collection, record: row }], key, records)
+            return records ? written[0] : undefined
         },
         async update(collection, target, set, options) {
             checkScope(name('update'), view)
             const op = { update: collectionArg(name('update'), collection), id: idArg(name('update'), target), set: writeValue(name('update'), set) }
-            return (await write('update', [op], writeKeyOption(name('update'), view, options)))[0]
+            const key = writeKeyOption(name('update'), view, options, RECORD_OPTIONS)
+            const records = recordOption(name('update'), options)
+            const written = await write('update', [op], key, records)
+            return records ? written[0] : undefined
         },
         async delete(collection, target, options) {
             checkScope(name('delete'), view)
             const op = { delete: collectionArg(name('delete'), collection), id: idArg(name('delete'), target) }
-            await write('delete', [op], writeKeyOption(name('delete'), view, options))
+            await write('delete', [op], writeKeyOption(name('delete'), view, options, KEY_OPTION), false)
         },
+        // A batch reads and gives no record (G118): its rows can be many and large, and the caller has the ids.
         async batch(items, options) {
             checkScope(name('batch'), view)
             if (!ArrayIsArray(items)) throw typeError(name('batch'), 'the argument must be an array of ops')
             const ops = []
             for (let i = 0; i < items.length; i++) append(ops, opValue(name('batch'), items[i]))
-            await write('batch', ops, writeKeyOption(name('batch'), view, options))
+            await write('batch', ops, writeKeyOption(name('batch'), view, options, KEY_OPTION), false)
         },
         async sql(strings, ...values) {
             if (as !== null) throw unavailable(name('sql'), 'raw SQL needs full authority; db.as(user) has no sql')
             checkScope(name('sql'), view)
             return (await request('sql', 'sql', sqlRequest(name('sql'), strings, values))).rows
         },
+        async read(fn, options) {
+            // The place first, so that a read in a transaction gets the text of a read, not the text of the module's db.
+            checkReadPlace(name('read'), view, as)
+            checkScope(name('read'), view)
+            if (typeof fn !== 'function') throw typeError(name('read'), 'the argument must be a function: db.read(async (read) => ...)')
+            const hold = readHoldOption(P, name('read'), options)
+            const begin = { kind: 'begin' }
+            if (hold !== undefined) defineValue(begin, 'holdMs', hold)
+            const id = (await request('read', 'read', begin)).read
+            const session = newReadSession(P, id, as, (fields) => request('read', 'read', fields))
+            try {
+                return await fn(session.api)
+            } finally {
+                // The read ends when `fn` settles, also on a throw; a failed end does not hide the result or the throw (the
+                // end of the call drops the read in any case).
+                session.state.ended = true
+                try {
+                    await request('read', 'read', { kind: 'end', read: id })
+                } catch {}
+            }
+        },
+    }
+    // `db.auditLog(query)`: the module's `db` (and `db.as(user)`), `ctx.db` of a route and `ctx.admin.db`. A transaction
+    // has none: the call holds the writer. Rust reads each field of the query again.
+    if (view === 'global' || view === 'admin' || view === 'route') {
+        defineValue(functions, 'auditLog', async (query) => {
+            checkScope(name('auditLog'), view)
+            if (query !== undefined && query !== null && !isPlainObject(query)) {
+                throw typeError(name('auditLog'), 'the query must be a plain object')
+            }
+            const fields = { query: query === undefined || query === null ? null : plainValue(query, 'query') }
+            const page = await request('auditLog', 'auditLog', fields)
+            return { rows: page.rows, next: page.next }
+        })
+    }
+    // `db.audit.event(event)` (audit design 12): the global `db`, `ctx.admin.db` (each also with `withActor`) and the handle
+    // of a transaction, never with `as`. Outside a transaction it is a commit of its own; in one it joins that commit. The
+    // package of the row is the package of this module: Rust takes it from the natives, never from the event. Rust checks
+    // each value again.
+    const events = (view === 'global' || view === 'admin' || view === 'tx') && as === null
+    const event = async (fields) => {
+        checkScope(name('audit.event'), view)
+        if (!isPlainObject(fields)) throw typeError(name('audit.event'), 'the event must be a plain object: { kind, collection, record, detail }')
+        const value = plainValue(fields, 'event')
+        // Outside a transaction of a job run the event takes the next order number, as Rust gives it a key.
+        writeScope(view, null)
+        await request('audit.event', 'auditEvent', { event: value })
     }
     if (as === null && actor === null) {
         defineValue(functions, 'as', (user) => makeView(P, view, userArg(`${prefix}.as`, user), prefix))
@@ -1914,6 +2911,11 @@ function makeView(P, view, as, prefix, actor = null) {
     const guarded = {}
     const keys = ReflectOwnKeys(functions)
     for (let i = 0; i < keys.length; i++) defineValue(guarded, keys[i], inCallOnly(name(keys[i]), functions[keys[i]]))
+    if (events) {
+        const audit = {}
+        defineValue(audit, 'event', inCallOnly(name('audit.event'), event))
+        defineValue(guarded, 'audit', ObjectFreeze(audit))
+    }
     return ObjectFreeze(guarded)
 }
 
@@ -1930,9 +2932,11 @@ function inCallOnly(name, run) {
 /**
  * `db.transaction(run)` (spec 6.4 and 8.5): Rust takes the write runtime of the hooks and then opens the transaction;
  * `run(tx)`'s result commits it, a throw rolls it back and is thrown again. In a job run the transaction is one write
- * with a key (`{ key }` in `options`, or its order number; plan 2, Task 2B), which Rust looks up at the begin: when the
- * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
- * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
+ * with a key (`{ key }` in `options`, or its order number; plan 2, Task 2B; spec 11.4). When an own key holds an
+ * answer, `run` does not run again. At an order number `run` runs again, and Rust compares its writes at the commit
+ * (G130): the same writes are rolled back, and other writes commit. In both replays the result is the JSON value of
+ * `run`'s result in the run that committed. So in a job run the result of `run` must be JSON: the commit stores it with
+ * the key.
  */
 function transactionOf(P, view, caller, fullName, actor = null) {
     // The handle of the callback: for `ctx.db` of a route it acts for the caller, and Rust holds each request of it to that
@@ -1942,7 +2946,7 @@ function transactionOf(P, view, caller, fullName, actor = null) {
     return async function (run, options) {
         if (typeof run !== 'function') throw typeError(fullName, 'the argument must be a function')
         checkScope(fullName, view)
-        const key = writeKeyOption(fullName, view, options)
+        const key = writeKeyOption(fullName, view, options, KEY_OPTION)
         // The transaction takes its order number as the first run did, also when its key holds an answer.
         const scope = writeScope(view, key)
         // The actor of `db.withActor` goes with the begin: the commit of the transaction records it.
@@ -1968,7 +2972,9 @@ function transactionOf(P, view, caller, fullName, actor = null) {
         }
         openTransactions--
         txScope = null
-        await askIn(P, { op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        const committed = await askIn(P, { op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        // A run again that wrote what the first run wrote was rolled back: the result is that of the first run.
+        if (committed.replayed !== undefined) return JSONParse(committed.replayed)
         return result
     }
 }
@@ -2044,7 +3050,8 @@ function makeViews(P) {
     P.txDb = makeView(P, 'tx', null, 'tx')
     P.db = makeView(P, 'global', null, 'db')
     const guarded = makeView(P, 'ctx', null, 'db')
-    P.guardDb = ObjectFreeze({ get: guarded.get, find: guarded.find })
+    // `read` of a guard throws `unavailable_here`: a guard reads on the connection of its write.
+    P.guardDb = ObjectFreeze({ get: guarded.get, find: guarded.find, read: guarded.read })
     P.hookDb = makeView(P, 'ctx', null, 'db')
     P.stepSql = makeView(P, 'ctx', null, 'ctx').sql
     P.adminDb = makeView(P, 'admin', null, 'ctx.admin.db')
@@ -2052,7 +3059,7 @@ function makeViews(P) {
 
 /** A `db` whose each function throws `unavailable_here` with the text `why`. */
 function stubDb(why) {
-    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'withActor', 'transaction']
+    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'read', 'as', 'withActor', 'transaction', 'auditLog']
     const stub = {}
     for (let i = 0; i < names.length; i++) {
         const name = `db.${names[i]}`
@@ -2060,6 +3067,11 @@ function stubDb(why) {
             throw unavailable(name, why)
         })
     }
+    const audit = {}
+    defineValue(audit, 'event', () => {
+        throw unavailable('db.audit.event', why)
+    })
+    defineValue(stub, 'audit', ObjectFreeze(audit))
     return ObjectFreeze(stub)
 }
 
@@ -2074,7 +3086,7 @@ function dbFor(P, kind) {
     if (kind === 'route') return routeStubDb
     if (kind === 'seat') return seatStubDb
     if (kind === 'guard') return P.guardDb
-    if (kind === 'before' || kind === 'beforeCommit') return P.hookDb
+    if (kind === 'before' || kind === 'beforeCommit' || kind === 'offboard') return P.hookDb
     return P.db
 }
 
@@ -2112,7 +3124,7 @@ async function seedAsk(P, op, fields) {
 function seedUserFields(user) {
     if (user === null || typeof user !== 'object') throw new TypeErrorConstructor('ctx.users.create: the user must be an object')
     const fields = {}
-    const names = ['email', 'role', 'password', 'name', 'username', 'superuser', 'id']
+    const names = ['email', 'role', 'password', 'name', 'username', 'superuser', 'demo', 'id']
     for (let i = 0; i < names.length; i++) {
         const value = user[names[i]]
         if (value !== undefined) defineValue(fields, names[i], value)
@@ -2291,8 +3303,8 @@ async function runSeed(entry, context) {
 /**
  * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
  * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
- * update `before` hook the JSON text of the record after the call. The function of the registration runs at once, so
- * that its synchronous part is in the first turn of the call.
+ * update `before` hook the JSON text of `recordPatch`. The function of the registration runs at once, so that its
+ * synchronous part is in the first turn of the call.
  */
 async function runCall(kind, index, input) {
     const entry = MapGet(table, index)
@@ -2302,13 +3314,24 @@ async function runCall(kind, index, input) {
     if (typeof entry.run !== 'function') {
         throw new TypeErrorConstructor(`the ${kind} registration ${index} has no function`)
     }
-    const context = JSONParse(input)
+    // Rust parses the context of a `beforeCommit` hook before the call, and passes the value.
+    const context = typeof input === 'string' ? JSONParse(input) : input
     // A seat call can be nested in a `before` hook: it leaves the state of the outer call as it is.
     if (kind === 'seat') return runSeat(entry, context)
+    if (kind === 'guard' || kind === 'before' || kind === 'beforeCommit' || kind === 'after') hookRows(context)
+    const answers = kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')
+    const given = answers && isPlainObject(context.record) ? recordBefore(context.record) : null
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
-    jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
-    jobRunId = jobRun ? context.job.id : null
-    runIds = new MapConstructor()
+    // An `after` run is a stored run too (ruling 7 of g88): its id is `run.id`, and its writes have keys as a job's. An
+    // `after` id is no ULID, so its ids come from the ULID that Rust gives in `__afterIds` (`after::IDS_FIELD`), which
+    // the hook does not see.
+    const stored = kind === 'job' ? context.job : kind === 'after' ? context.run : null
+    jobRun = stored !== null && stored !== undefined && typeof stored === 'object' && typeof stored.id === 'string'
+    jobRunId = jobRun ? stored.id : null
+    if (kind === 'after') {
+        jobRunId = jobRun && typeof context.__afterIds === 'string' ? context.__afterIds : null
+        delete context.__afterIds
+    }
     callKind = kind
     resetTimers()
     nextOrder = 0
@@ -2320,9 +3343,12 @@ async function runCall(kind, index, input) {
     if (kind === 'route') return runRoute(entry, context)
     if (kind === 'rpc') return runRpc(entry, context)
     if (kind === 'channelRule') return runChannelRule(entry, context)
+    if (kind === 'frameAncestors') return runFrameAncestors(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
     if (kind === 'listener') return runListener(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
+    if (kind === 'offboard') return runOffboard(entry, context)
+    if (kind === 'build') return runBuild(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
@@ -2335,11 +3361,49 @@ async function runCall(kind, index, input) {
     const value = await entry.run(context)
     const result = JSONStringify(value)
     let record = null
-    if (kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')) {
-        // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
-        if (isPlainObject(context.record)) record = JSONStringify(recordValue('the record of a before hook', context.record))
-    }
+    // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
+    if (given !== null && isPlainObject(context.record)) record = JSONStringify(recordPatch(given, context.record))
     return { __proto__: null, result: result === undefined ? 'null' : result, record }
+}
+
+/** `value` and each object and array in it, frozen. `value` comes from `JSON.parse`, so it has no cycle. */
+function deepFreeze(value) {
+    if (value === null || typeof value !== 'object') return value
+    const keys = ReflectOwnKeys(value)
+    for (let i = 0; i < keys.length; i++) deepFreeze(value[keys[i]])
+    return ObjectFreeze(value)
+}
+
+/**
+ * A build hook (`hooks.build`): `run(ctx)` with `ctx = { db, buildId, previousBuildId, package }`, inside one
+ * `db.transaction` of the global `db` (full authority). `build.done` then writes the done-mark in that transaction, so
+ * the mark and the work of the hook commit together, or neither does.
+ */
+async function runBuild(entry, context) {
+    const P = entry.P
+    await P.db.transaction(async (tx) => {
+        defineValue(context, 'db', tx)
+        await entry.run(ObjectFreeze(context))
+        await askIn(P, { __proto__: null, op: 'build.done', name: 'build.done', view: 'tx', as: null })
+    })
+    return { __proto__: null, result: 'null', record: null }
+}
+
+/**
+ * An offboard hook (`hooks.offboard` or `hooks.offboard.before`): `run(ctx)` with `ctx = { user, to, actor, options,
+ * dryRun, self, db }`, where `db` is the hook `Tx` on the transaction of the delete. `options` is frozen. The result is
+ * nothing (`undefined` or `null`) or a plain object of counts; each other value fails the delete. Rust checks the keys
+ * and the counts (ruling C2).
+ */
+async function runOffboard(entry, context) {
+    defineValue(context, 'options', deepFreeze(isPlainObject(context.options) ? context.options : {}))
+    defineValue(context, 'db', entry.P.hookDb)
+    const value = await entry.run(ObjectFreeze(context))
+    if (value === undefined || value === null) return { __proto__: null, result: 'null', record: null }
+    if (!isPlainObject(value)) {
+        throw new TypeErrorConstructor('an offboard hook returns nothing or a plain object of counts')
+    }
+    return { __proto__: null, result: JSONStringify(value), record: null }
 }
 
 /**
@@ -2378,6 +3442,20 @@ function logOf(P) {
     })
 }
 
+// A longer text is no web origin (`MAX_ORIGIN_BYTES` of pages.rs), so it is not copied to Rust.
+const MAX_ORIGIN_UNITS = 300
+
+function originRule(name, rule, origin) {
+    if (typeof origin !== 'string') throw typeError(name, 'the origin must be a text')
+    return origin.length <= MAX_ORIGIN_UNITS && rule(StringToWellFormed(origin))
+}
+
+const isSameSite = (origin) => originRule('isSameSite', native.isSameSite, origin)
+
+const isAllowedFrameOrigin = (origin) => originRule('isAllowedFrameOrigin', native.isAllowedFrameOrigin, origin)
+
+const publicUrl = () => native.publicUrl ?? null
+
 // The natives of the package that loads next: a binding of this module, which no global or other module reaches.
 let staged = null
 
@@ -2410,6 +3488,7 @@ export function bind() {
         cron: cronOf(P),
         registries: registriesOf(P),
         routes: routesOf(P),
+        pages: pagesOf(P),
         rpc: rpcOf(P),
         channels: channelsOf(P),
         yjs: yjsOf(P),
@@ -2426,11 +3505,17 @@ export function bind() {
         db: P.db,
         can: canOf(P),
         authorize: authorizeOf(P),
+        auth: authApiOf(P),
         reject,
         newId,
+        jsonBytes,
         log: logOf(P),
+        build: buildIdentity,
+        isSameSite,
+        isAllowedFrameOrigin,
+        publicUrl,
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),
-        __registerSeed: (run) => registerSeed(P, run),
+        __registerSeed: (load) => registerSeed(P, load),
     })
 }
 
@@ -2659,6 +3744,10 @@ if (native.test !== undefined) {
         },
         // A stream that Rust backs (`Incoming`) with the given chunks: a number (that many bytes), a string, or
         // `{ error: 'cut' }`; `options` has `limit` (bytes) and `open` (the stream does not end after its chunks).
+        // proof(): the email proof of this attempt of the call (`{ package, email }`), or null.
+        async proof() {
+            return (await ask(sideRequest('test.proof', newSideHandle()))).proof
+        },
         async incoming(chunks, options) {
             const fields = { chunks }
             if (options !== undefined && options.limit !== undefined) fields.limit = options.limit
@@ -2669,10 +3758,12 @@ if (native.test !== undefined) {
         async outgoing() {
             return outgoingSink((await ask(sideRequest('test.outgoing', newSideHandle()))).stream)
         },
-        // request(text): the database request `text`, as it is, with no check of the JS half; a promise of the JSON text of
-        // the answer (a refusal is in the text as `{ error }`, not thrown).
-        request(text) {
-            return test.request(StringConstructor(text))
+        // request(text, payload): the database request `text`, as it is, with no check of the JS half; a promise of the
+        // JSON text of the answer (a refusal is in the text as `{ error }`, not thrown). `payload` is a text that goes as
+        // bytes beside the request, as the payload of an `enqueue` does.
+        request(text, payload) {
+            const raw = StringConstructor(text)
+            return payload === undefined ? test.request(raw) : test.request(raw, StringConstructor(payload))
         },
         // sharedRequest(text) and sharedRequestBytes(text, view): the text through the shared natives that a global uses, so
         // that a test shows that Rust refuses the request of a primitive that comes through them.

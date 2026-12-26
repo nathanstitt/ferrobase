@@ -218,7 +218,7 @@ fn token_ended() -> AuthError {
 
 /// A new token id: 12 characters of `[a-z0-9]`, each from a random byte by rejection (a byte at or above 252 is drawn
 /// again), so each character has the same chance.
-fn new_id() -> AuthResult<String> {
+pub(crate) fn new_id() -> AuthResult<String> {
     const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut id = String::with_capacity(ID_LENGTH);
     while id.len() < ID_LENGTH {
@@ -470,7 +470,7 @@ impl Auth {
             self.note_token_use(id, now);
         }
         let identity = Identity {
-            user: session_user(UserId::from(user), role, SessionKind::ApiToken, false),
+            user: session_user(UserId::from(user), role, SessionKind::ApiToken, false, None, None),
             kind: SessionKind::ApiToken,
             mfa: false,
             scopes: Some(scopes_of(&scopes)),
@@ -657,6 +657,8 @@ pub(crate) fn revoke_in(tx: &Transaction<'_>, user: &str, one: Option<&str>, act
     let mut revoked = Vec::new();
     for (id, name, scopes) in tokens {
         tx.execute("UPDATE _api_tokens SET revoked_at = ?1 WHERE id = ?2", params![now, id])?;
+        // A device that the token registered ends with it.
+        tx.execute("DELETE FROM _push_devices WHERE session = ?1", [&id])?;
         let fields = EventFields {
             at: now,
             user: Some(user),

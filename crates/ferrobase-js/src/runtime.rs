@@ -8,9 +8,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,14 +20,16 @@ use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
 
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
-use crate::engine::{Engine, Fired};
-use crate::error::{Thrown, cut, escape_control};
+use crate::engine::{Engine, Fired, Next};
+use crate::error::{Text, Thrown, cut, escape_control, with_cause};
+use crate::heap::Heap;
 use crate::package_config::PackageConfig;
 use crate::routes::MAX_ROUTE_PATH_BYTES;
 use crate::side::Taken;
 use crate::table::{
     MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
 };
+use crate::user_reads::SchemaNames;
 use crate::{Bundle, LoadError, RawRegistration, RegistrationKind, StackMap};
 
 /// The memory limit of the runtime of `evaluate_pure`.
@@ -82,12 +84,16 @@ pub struct EngineCounts {
     full_logged: AtomicBool,
     /// Wakes the futures of [`EngineCounts::full`].
     full: tokio::sync::Notify,
+    /// The compressors of `CompressionStream` in the runtimes of this start, for the tests.
+    pub(crate) compressors: Arc<crate::compress::CompressorCounts>,
     /// The calls of the interrupt handlers of the runtimes (see [`EngineCounts::interrupt_polls`]).
     #[cfg(feature = "test-support")]
     interrupt_polls: AtomicU64,
     /// The reads of the thread CPU clock in the interrupt handlers (see [`EngineCounts::interrupt_cpu_reads`]).
     #[cfg(feature = "test-support")]
     interrupt_cpu_reads: AtomicU64,
+    /// The largest loaded size of the runtimes of this start (see [`EngineCounts::loaded_bytes`]).
+    loaded_bytes: AtomicUsize,
 }
 
 impl EngineCounts {
@@ -99,11 +105,20 @@ impl EngineCounts {
             kept: AtomicUsize::new(0),
             full_logged: AtomicBool::new(false),
             full: tokio::sync::Notify::new(),
+            compressors: Arc::default(),
             #[cfg(feature = "test-support")]
             interrupt_polls: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             interrupt_cpu_reads: AtomicU64::new(0),
+            loaded_bytes: AtomicUsize::new(0),
         })
+    }
+
+    /// The largest size of a runtime after the load of the server code, of the threads that this start loaded; 0 before
+    /// the first load. The memory need of a pool counts it for each runtime (G125).
+    #[must_use]
+    pub fn loaded_bytes(&self) -> usize {
+        self.loaded_bytes.load(Ordering::SeqCst)
     }
 
     /// The reads of the thread CPU clock that the interrupt handlers of the runtimes of this start made, so far (feature
@@ -196,7 +211,9 @@ impl EngineCounts {
 
 /// Counts a runtime that `control`'s thread kept aside in the counts of its start, logs it, and wakes
 /// [`EngineCounts::full`] past the bound.
-pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64) {
+/// `places` is the count of the places of a shared thread that the runtime holds (1 for a write runtime).
+pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64, places: usize) {
+    control.kept_places.fetch_add(places, Ordering::SeqCst);
     let of_thread = control.kept.fetch_add(1, Ordering::SeqCst) + 1;
     control.counts.note_kept(kind, obj_count, of_thread);
 }
@@ -204,7 +221,8 @@ pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64) {
 /// The limits of one runtime (spec section 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeSettings {
-    /// The memory limit of the runtime, in bytes: 128 MiB by default.
+    /// The memory of one call of a write runtime, in bytes: 128 MiB by default. It is the memory limit of the load, and
+    /// after the load the limit is this much above the size of the runtime (G125).
     pub memory_bytes: usize,
     /// The CPU time of the runtime thread that the load of the bundle can take, from the start of the entry module of
     /// the first package: 5 s by default. A wall backstop of two times this limit counts from the same point.
@@ -228,6 +246,9 @@ pub(crate) enum Message {
     Answer { call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>, charge: Duration },
     /// Ends a call.
     Cut { call: u64 },
+    /// Asks the thread to try the start of a waiting call again: a hold of the writer by one of its calls ended while the
+    /// thread can be parked (G107).
+    Wake,
     /// Evaluates a script and replies with its value as text, or the text of its error.
     #[cfg(feature = "test-support")]
     Eval { script: String, limit: Duration, reply: std::sync::mpsc::Sender<Result<String, String>> },
@@ -237,17 +258,68 @@ pub(crate) enum Message {
     /// Replies with the `malloc_size` of the runtime of the call `call`; `None` when the call has no runtime.
     #[cfg(feature = "test-support")]
     CallMemory { call: u64, reply: std::sync::mpsc::Sender<Option<i64>> },
+    /// Loads the write runtime again when its last load failed, and replies true when the runtime is ready: the take of
+    /// a slot of `Settle::LoadFailed` sends it before it gives the lease.
+    Prepare { reply: PrepareReply },
 }
+
+/// The answer of a `Message::Prepare`: true when the runtime is ready. The take that waits for it is woken by the call,
+/// or by its drop when the thread ends with no answer.
+pub(crate) type PrepareReply = Box<dyn FnOnce(bool) + Send>;
+
+/// The state of a write thread between its calls (spec 7.5): the queue gives its slot to a new session only when the
+/// runtime is settled. Only the engine thread changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settle {
+    /// A call runs, or the runtime loads again after the end of a call.
+    Busy,
+    /// No call runs, and the runtime is loaded.
+    Ready,
+    /// No call runs, and the last load of the runtime failed: the take of the slot loads it again first.
+    LoadFailed,
+}
+
+impl Settle {
+    fn code(self) -> u8 {
+        match self {
+            Settle::Busy => 0,
+            Settle::Ready => 1,
+            Settle::LoadFailed => 2,
+        }
+    }
+
+    /// The state of `code`; `None` for a code that is not known (the queue gives no such slot: fail closed).
+    fn of(code: u8) -> Option<Settle> {
+        match code {
+            0 => Some(Settle::Busy),
+            1 => Some(Settle::Ready),
+            2 => Some(Settle::LoadFailed),
+            _ => None,
+        }
+    }
+}
+
+/// What the queue of the pool does when a write thread settles: it takes the lock of the queue and wakes the sessions
+/// that wait.
+pub(crate) type SettleWake = Box<dyn Fn() + Send + Sync>;
 
 /// What each runtime thread of one pool gets from the pool at its start.
 #[derive(Clone)]
 pub(crate) struct PoolShares {
+    /// The server bundle of one generation: the threads of the generation hold one copy of it.
+    pub(crate) bundle: Arc<Bundle>,
+    /// The import table of `bundle`.
+    pub(crate) imports: Arc<crate::resolver::ImportTable>,
     /// The settings of the packages, for `config.get`.
     pub(crate) package_config: Arc<PackageConfig>,
     /// The seed source of the pool, for the natives of `Date`, `newId`, `Math.random` and `crypto`.
     pub(crate) seed: Option<Arc<SeedSource>>,
     /// The engine counts of the start of the server that the pool belongs to.
     pub(crate) counts: Arc<EngineCounts>,
+    /// The schema names of the pool, for the early checks of `ctx.db.read` (ruling 1 of plan user-sql-read).
+    pub(crate) schema_names: Arc<SchemaNames>,
+    /// The public URL of the server (`PoolSettings::public_url`), for `publicUrl()` and the frame rule.
+    pub(crate) public_url: Option<Arc<url::Url>>,
 }
 
 /// What a runtime thread does at its start.
@@ -255,6 +327,8 @@ pub(crate) struct PoolShares {
 pub(crate) struct Start {
     /// The server bundle of the thread: each load of the thread loads it.
     pub(crate) bundle: Arc<Bundle>,
+    /// The import table of `bundle`.
+    pub(crate) imports: Arc<crate::resolver::ImportTable>,
     pub(crate) settings: RuntimeSettings,
     pub(crate) kind: RuntimeKind,
     pub(crate) timer: Arc<dyn HookTimer>,
@@ -266,6 +340,10 @@ pub(crate) struct Start {
     pub(crate) seed: Option<Arc<SeedSource>>,
     /// The counts of the start of the server that the thread belongs to.
     pub(crate) counts: Arc<EngineCounts>,
+    /// The schema names of the pool: the natives `schemaHas` and `isTableName` read them.
+    pub(crate) schema_names: Arc<SchemaNames>,
+    /// The public URL of the server: the natives `publicUrl`, `isSameSite` and `isAllowedFrameOrigin` read it.
+    pub(crate) public_url: Option<Arc<url::Url>>,
 }
 
 /// What the owner of a runtime thread and the thread share.
@@ -276,6 +354,15 @@ pub(crate) struct Control {
     pub(crate) recreations: AtomicU64,
     /// The runtimes that the thread kept aside.
     pub(crate) kept: AtomicUsize,
+    /// The places of a shared thread that its kept runtimes hold: each one holds the places of its memory
+    /// (`call::places_of`), as a call of that memory does.
+    pub(crate) kept_places: AtomicUsize,
+    /// The size of a runtime of the thread after its first load; 0 before it.
+    loaded_bytes: AtomicUsize,
+    /// The most memory that the runtimes of a shared thread held at one time, by their memory limits (feature
+    /// `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) memory_peak: AtomicUsize,
     /// The counts of the start of the server: a kept runtime and an abandoned thread count there too.
     counts: Arc<EngineCounts>,
     /// The loads of the bundle on the thread.
@@ -289,10 +376,17 @@ pub(crate) struct Control {
     /// and then finds no event in its channel knows that nothing of the call is in flight (plan 4d, ruling 33).
     pending: tokio::sync::watch::Sender<usize>,
     state: Mutex<ControlState>,
+    /// The code of the `Settle` state of a write thread. A thread starts with its runtime loaded and no call.
+    settle: AtomicU8,
+    /// The wake of the queue for a settle, which the queue sets when the thread goes into a slot.
+    settle_wake: OnceLock<SettleWake>,
     /// The reloads of the write runtime whose limits started (feature `test-support`): a test waits for one before it
     /// moves the clock past the wall backstop of the load, as the end of the load is read at the start of its limits.
     #[cfg(feature = "test-support")]
     pub(crate) reload_starts: ReloadStarts,
+    /// Wakes the waits of `wait_for_gate_taken` when the JS takes a gate of `__test.block` (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    gate_taken: std::sync::Condvar,
     /// Gets the name of the thread on which the owner of the thread drops it (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub(crate) drop_witness: Mutex<Option<std::sync::mpsc::Sender<String>>>,
@@ -325,6 +419,17 @@ impl ReloadStarts {
 /// came through the shared natives of a global).
 pub(crate) type Sent = (u64, u64, String, Option<::bytes::Bytes>, Option<PackageName>);
 
+/// What `Control::queue_request` did with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    /// The request waits for the end of the turn.
+    Yes,
+    /// The call is over its memory limit: it ends `OutOfMemory`.
+    Over,
+    /// The request does not fit the free bytes of the call (whose limit it holds), which goes on.
+    NoRoom(usize),
+}
+
 /// The part of [`Control`] behind its lock.
 #[derive(Default)]
 struct ControlState {
@@ -354,10 +459,20 @@ struct ControlState {
     over: HashSet<u64>,
     /// The in-flight permits of each call that has them (`CallStart::permits`).
     call_permits: HashMap<u64, Arc<tokio::sync::Semaphore>>,
+    /// The limit of the bytes in Rust of each call with a memory limit of its own (`CallStart::memory_bytes`), in place
+    /// of `answer_limit`.
+    answer_limits: HashMap<u64, usize>,
     /// The permit that each request of a kind that takes one (`SideKind::takes_permit`) took when the JS made it; `None`
     /// when the call had none left. The caller takes it when it serves the request (`take_permit`); each end of the call
     /// drops what is left (`drop_permits`).
     taken: HashMap<(u64, u64), Taken>,
+    /// The calls of this shared thread that hold an open transaction (the writer), as the pool task set them, each with
+    /// the serial of its hold: while one of them is a started call of the thread, the thread starts no new call (G107).
+    /// More than one, because a writer scope can outlive its transaction for a short time (fact 10g). The serial tells
+    /// two holds of one call apart (transactions back to back), so that one start comes between them (ruling R16).
+    writer_holds: BTreeMap<u64, WriterHold>,
+    /// The serial of the last hold of the writer.
+    hold_serial: u64,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
     gates: HashMap<String, Receiver<()>>,
@@ -366,27 +481,45 @@ struct ControlState {
     flags: HashSet<String>,
 }
 
+/// The hold of the writer of one call.
+struct WriterHold {
+    serial: u64,
+    /// The CPU meter of the transaction of the call (`TxHandle::cpu_meter`): the engine adds each turn of the call.
+    js_cpu: Arc<AtomicU64>,
+}
+
 impl ControlState {
     /// Drops the permits of the call `call`: its semaphore and the permits of the requests that the caller did not take.
     fn drop_permits(&mut self, call: u64) {
         self.call_permits.remove(&call);
+        // Each end of a call comes here: its own limit of bytes goes with it, and so does its hold of the writer.
+        self.answer_limits.remove(&call);
+        self.writer_holds.remove(&call);
         self.taken.retain(|(of, _), _| *of != call);
     }
 }
 
 impl Control {
-    fn new(answer_limit: usize, counts: Arc<EngineCounts>) -> Control {
+    pub(crate) fn new(answer_limit: usize, counts: Arc<EngineCounts>) -> Control {
         Control {
             stop: AtomicBool::new(false),
             recreations: AtomicU64::new(0),
             kept: AtomicUsize::new(0),
+            kept_places: AtomicUsize::new(0),
+            loaded_bytes: AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
+            memory_peak: AtomicUsize::new(0),
             counts,
             loads: AtomicU64::new(0),
             answer_limit,
             pending: tokio::sync::watch::Sender::new(0),
             state: Mutex::new(ControlState::default()),
+            settle: AtomicU8::new(Settle::Ready.code()),
+            settle_wake: OnceLock::new(),
             #[cfg(feature = "test-support")]
             reload_starts: ReloadStarts::default(),
+            #[cfg(feature = "test-support")]
+            gate_taken: std::sync::Condvar::new(),
             #[cfg(feature = "test-support")]
             drop_witness: Mutex::new(None),
         }
@@ -404,9 +537,10 @@ impl Control {
         if state.over.contains(&call) {
             return false;
         }
+        let limit = state.answer_limits.get(&call).copied().unwrap_or(self.answer_limit);
         let queued = state.queued.entry(call).or_default();
         *queued = queued.saturating_add(bytes);
-        if *queued > self.answer_limit {
+        if *queued > limit {
             state.queued.remove(&call);
             state.requests.retain(|(of, _), _| *of != call);
             state.over.insert(call);
@@ -486,19 +620,38 @@ impl Control {
         self.state().senders.get(&call).is_some_and(|sender| sender.send(event))
     }
 
+    /// The bytes that Rust may still hold for the call `call` (0 for a call over its limit), and its limit.
+    fn free_bytes(&self, call: u64) -> (usize, usize) {
+        let state = self.state();
+        let limit = state.answer_limits.get(&call).copied().unwrap_or(self.answer_limit);
+        if state.over.contains(&call) {
+            return (0, limit);
+        }
+        (limit.saturating_sub(state.queued.get(&call).copied().unwrap_or(0)), limit)
+    }
+
     /// Keeps a request of the turn that runs, for `take_outbox`. Its text and its buffer count against the memory limit
-    /// of its call until its answer (`answered`). False when the call is over the limit (now or before): they are
+    /// of its call until its answer (`answered`). `Over` when the call is over the limit (now or before): they are
     /// dropped, and the call ends `OutOfMemory` (the interrupt handler fires while its JS runs; else at the end of the
-    /// turn).
-    fn queue_request(&self, call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>, package: Option<PackageName>) -> bool {
+    /// turn). With `fit`, a request that does not fit the free bytes of the call is `NoRoom`: it is dropped, and the
+    /// call is not marked over (the native refuses it with an error that the JS can catch, ruling C16).
+    fn queue_request(&self, call: u64, request: u64, sent: (String, Option<::bytes::Bytes>, Option<PackageName>), fit: bool) -> Queued {
+        let (text, bytes, package) = sent;
         let held = text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len));
         let mut state = self.state();
+        if fit && !state.over.contains(&call) {
+            let limit = state.answer_limits.get(&call).copied().unwrap_or(self.answer_limit);
+            let queued = state.queued.get(&call).copied().unwrap_or(0);
+            if queued.saturating_add(held) > limit {
+                return Queued::NoRoom(limit);
+            }
+        }
         if !self.count_bytes(&mut state, call, held) {
-            return false;
+            return Queued::Over;
         }
         state.requests.insert((call, request), held);
         state.outbox.push((call, request, text, bytes, package));
-        true
+        Queued::Yes
     }
 
     /// The requests that the turn made, in order.
@@ -516,11 +669,35 @@ impl Control {
         }
     }
 
-    /// Drops the channel and the permits of the call `call` with no end.
+    /// Drops the channel, the permits and the hold of the writer of the call `call` with no end.
     pub(crate) fn forget(&self, call: u64) {
         let mut state = self.state();
         state.senders.remove(&call);
         state.drop_permits(call);
+    }
+
+    /// Notes that the call `call` holds the writer (G107), with a new serial and the CPU meter of its transaction.
+    fn hold_writer(&self, call: u64, js_cpu: Arc<AtomicU64>) {
+        let mut state = self.state();
+        state.hold_serial = state.hold_serial.wrapping_add(1);
+        let serial = state.hold_serial;
+        state.writer_holds.insert(call, WriterHold { serial, js_cpu });
+    }
+
+    /// The CPU meter of the transaction that the call `call` holds the writer for (G112).
+    pub(crate) fn writer_meter(&self, call: u64) -> Option<Arc<AtomicU64>> {
+        self.state().writer_holds.get(&call).map(|hold| hold.js_cpu.clone())
+    }
+
+    /// Ends the hold of the writer of the call `call`; true when the call held it.
+    fn release_writer(&self, call: u64) -> bool {
+        self.state().writer_holds.remove(&call).is_some()
+    }
+
+    /// The serial of the hold of the smallest call that holds the writer and for which `started` is true (a started call
+    /// of the thread). The hold of any other call is ignored.
+    pub(crate) fn writer_hold(&self, started: impl Fn(u64) -> bool) -> Option<u64> {
+        self.state().writer_holds.iter().find(|(call, _)| started(**call)).map(|(_, hold)| hold.serial)
     }
 
     /// Drops the channel of each call.
@@ -528,6 +705,8 @@ impl Control {
         let mut state = self.state();
         let senders = std::mem::take(&mut state.senders);
         state.call_permits.clear();
+        state.answer_limits.clear();
+        state.writer_holds.clear();
         let taken = std::mem::take(&mut state.taken);
         drop(state);
         drop(senders);
@@ -576,6 +755,12 @@ impl Control {
         self.counts.interrupt_cpu_reads.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Takes the loaded size of the first load of the thread, for the thread and for the counts of the start.
+    pub(crate) fn note_loaded(&self, bytes: usize) {
+        self.loaded_bytes.store(bytes, Ordering::SeqCst);
+        self.counts.loaded_bytes.fetch_max(bytes, Ordering::SeqCst);
+    }
+
     /// `Stop` when the stop flag is set, `Cut` when the owner cut the call whose JS runs now.
     pub(crate) fn halt(&self) -> Option<Fired> {
         if self.stop.load(Ordering::SeqCst) {
@@ -594,6 +779,24 @@ impl Control {
         self.stop.load(Ordering::SeqCst)
     }
 
+    /// Sets the `Settle` state of the write thread; the engine thread calls it. A change to a state that settles the
+    /// thread (`Ready`, `LoadFailed`) wakes the queue, which may give the slot now. The state is stored before the wake,
+    /// so a session that the queue wakes later (a give back) reads it too.
+    pub(crate) fn settle(&self, settle: Settle) {
+        let before = self.settle.swap(settle.code(), Ordering::SeqCst);
+        if settle != Settle::Busy
+            && before != settle.code()
+            && let Some(wake) = self.settle_wake.get()
+        {
+            wake();
+        }
+    }
+
+    /// The `Settle` state of the write thread; `None` for a code that is not known.
+    pub(crate) fn settled(&self) -> Option<Settle> {
+        Settle::of(self.settle.load(Ordering::SeqCst))
+    }
+
     /// Takes the cut of the call `call` (the thread serves it now).
     pub(crate) fn take_cut(&self, call: u64) {
         self.state().cut.remove(&call);
@@ -602,7 +805,19 @@ impl Control {
     /// The receiver of the gate `name`.
     #[cfg(feature = "test-support")]
     fn take_gate(&self, name: &str) -> Option<Receiver<()>> {
-        self.state().gates.remove(name)
+        let gate = self.state().gates.remove(name);
+        self.gate_taken.notify_all();
+        gate
+    }
+
+    /// Blocks until the JS took the gate `name` of `__test.block` (it waits at the gate from then on, in native code, so
+    /// no limit of its interrupt handler ends it); false when it did not in `guard`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn wait_for_gate_taken(&self, name: &str, guard: Duration) -> bool {
+        let state = self.state();
+        self.gate_taken
+            .wait_timeout_while(state, guard, |state| state.gates.contains_key(name))
+            .is_ok_and(|(_, timeout)| !timeout.timed_out())
     }
 
     /// True when the flag `name` is set on this thread or for the process (`set_process_flag_for_tests`).
@@ -766,23 +981,42 @@ impl RuntimeThread {
         counts: Arc<EngineCounts>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
         let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
-        let shares = PoolShares { package_config: Arc::default(), seed: None, counts };
-        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks, shares)
+        let bundle = Arc::new(bundle.clone());
+        let shares = PoolShares {
+            imports: Arc::new(crate::resolver::ImportTable::of(&bundle)),
+            bundle,
+            package_config: Arc::default(),
+            seed: None,
+            counts,
+            schema_names: Arc::default(),
+            public_url: None,
+        };
+        RuntimeThread::start_mapped(settings, kind, timer, stacks, shares)
     }
 
     /// As `start_counted`, with the source map that the pool read one time for its generation, and what the threads of
     /// the pool share.
     pub(crate) fn start_mapped(
-        bundle: &Bundle,
         settings: &RuntimeSettings,
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
         stacks: Option<Arc<StackMap>>,
         shares: PoolShares,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        let PoolShares { package_config, seed, counts } = shares;
-        let bundle = Arc::new(bundle.clone());
-        RuntimeThread::spawn(Start { bundle, settings: *settings, kind, timer, stacks, package_config, seed, counts })
+        let PoolShares { bundle, imports, package_config, seed, counts, schema_names, public_url } = shares;
+        RuntimeThread::spawn(Start {
+            imports,
+            bundle,
+            settings: *settings,
+            kind,
+            timer,
+            stacks,
+            package_config,
+            seed,
+            counts,
+            schema_names,
+            public_url,
+        })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -850,15 +1084,36 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, cpu, events, trace, clock, permits, turn_limit } = call;
+        let CallStart {
+            id,
+            parent,
+            target,
+            input,
+            origin: _,
+            deadline,
+            run_limit,
+            cpu,
+            events,
+            trace,
+            clock,
+            permits,
+            turn_limit,
+            memory_bytes,
+            ahead,
+        } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
         state.senders.insert(id, events);
         if let Some(permits) = permits {
             state.call_permits.insert(id, permits);
         }
+        // A call with a memory limit of its own: the bytes that Rust holds for it have that limit too.
+        if let Some(memory) = memory_bytes {
+            state.answer_limits.insert(id, memory);
+        }
         drop(state);
-        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, cpu, trace, clock, turn_limit }));
+        let begun = Begun { id, parent, target, input, deadline, run_limit, cpu, trace, clock, turn_limit, memory_bytes, ahead };
+        let sent = self.message(Message::Begin(begun));
         if sent.is_err() {
             self.control.forget(id);
         }
@@ -956,6 +1211,21 @@ impl RuntimeThread {
         self.message(Message::Cut { call })
     }
 
+    /// Notes that the call `call` of this shared thread holds the writer: the thread starts no new call until the hold
+    /// ends (G107). The pool task sets it before it sends the answer "begun" of the transaction.
+    pub(crate) fn hold_writer(&self, call: u64, js_cpu: Arc<AtomicU64>) {
+        self.control.hold_writer(call, js_cpu);
+    }
+
+    /// Ends the hold of the writer of the call `call`. With `wake`, a thread that can be parked tries a start again
+    /// (`Message::Wake`); without it, a message that follows (the answer of the commit or of the rollback) does that.
+    pub(crate) fn release_writer(&self, call: u64, wake: bool) {
+        // A thread that ended gets no wake, and needs none.
+        if self.control.release_writer(call) && wake {
+            let _ = self.message(Message::Wake);
+        }
+    }
+
     /// The call and the end of the turn that runs now; `None` when the thread runs no JS. For the watchdog.
     #[must_use]
     pub fn running(&self) -> Option<(u64, Instant)> {
@@ -973,6 +1243,13 @@ impl RuntimeThread {
         self.control.clone()
     }
 
+    /// The loads of the bundle on the thread so far.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn loads_for_tests(&self) -> u64 {
+        self.control.loads.load(Ordering::SeqCst)
+    }
+
     /// How many times the thread made its runtime again (a write thread only; a shared thread gives 0).
     #[must_use]
     pub fn recreations(&self) -> u64 {
@@ -983,6 +1260,42 @@ impl RuntimeThread {
     #[must_use]
     pub fn kept(&self) -> usize {
         self.control.kept.load(Ordering::SeqCst)
+    }
+
+    /// The `Settle` state of the write thread, for the queue; `None` for a code that is not known.
+    pub(crate) fn settled(&self) -> Option<Settle> {
+        self.control.settled()
+    }
+
+    /// Sets the wake of the queue for a settle of this thread. A second wake is ignored: a thread goes into one slot.
+    pub(crate) fn on_settle(&self, wake: SettleWake) {
+        let _ = self.control.settle_wake.set(wake);
+    }
+
+    /// Asks the thread to load its write runtime again when its last load failed (`Message::Prepare`). The thread calls
+    /// `reply` with true when the runtime is ready; it drops `reply` with no call when it ends first.
+    ///
+    /// # Errors
+    ///
+    /// The thread ended (`reply` is dropped).
+    pub(crate) fn prepare(&self, reply: PrepareReply) -> Result<(), ThreadGone> {
+        self.message(Message::Prepare { reply })
+    }
+
+    /// The size of a runtime of this thread after its first load.
+    pub(crate) fn loaded_bytes(&self) -> usize {
+        self.control.loaded_bytes.load(Ordering::SeqCst)
+    }
+
+    /// The places of this shared thread that its kept runtimes hold.
+    pub(crate) fn kept_places(&self) -> usize {
+        self.control.kept_places.load(Ordering::SeqCst)
+    }
+
+    /// The most memory that the runtimes of this shared thread held at one time (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn memory_peak(&self) -> usize {
+        self.control.memory_peak.load(Ordering::SeqCst)
     }
 
     fn message(&self, message: Message) -> Result<(), ThreadGone> {
@@ -1138,24 +1451,71 @@ fn serve(
             return;
         }
     };
-    loop {
-        // The owner always sends `Stop` before it drops the mailbox.
-        let message = inbox.recv().unwrap_or(Message::Stop);
-        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.handle(message))));
-        control.pending.send_modify(|count| *count = count.saturating_sub(1));
+    // The thread serves the messages in its mailbox before each start of a waiting call (G105), so that the answers of
+    // the started calls do not wait behind the loads of the calls that begin after them. Two rules:
+    // 1. `pending` goes down only when the thread has nothing to do, just before the blocking `recv`: it reads 0 only
+    //    while the thread is parked (a serial pool reads 0 as a stall, `RuntimeThread::parked`). `taken` counts the
+    //    messages taken since then.
+    // 2. A drain takes at most the messages that were in the mailbox when it began (`budget`), then one start runs:
+    //    a steady stream of answers cannot keep each waiting call from its start.
+    let mut taken = 0usize;
+    let mut budget = 0usize;
+    let panicked = loop {
+        let (message, refill) = if budget > 0 {
+            budget -= 1;
+            match inbox.try_recv() {
+                Ok(message) => (message, false),
+                // A closed mailbox is a `Stop` that never came: `taken` does not count it.
+                Err(TryRecvError::Disconnected) => break false,
+                Err(TryRecvError::Empty) => {
+                    budget = 0;
+                    continue;
+                }
+            }
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.start_next()))) {
+                Ok(Next::Started) => {
+                    budget = control.pending.borrow().saturating_sub(taken);
+                    continue;
+                }
+                Ok(Next::Stop) => break false,
+                Ok(Next::Idle) => {
+                    control.pending.send_modify(|count| *count = count.saturating_sub(taken));
+                    taken = 0;
+                    // The owner always sends `Stop` before it drops the mailbox; a closed mailbox ends the thread as
+                    // that `Stop` would, and `taken` does not count it.
+                    match inbox.recv() {
+                        Ok(message) => (message, true),
+                        Err(_) => break false,
+                    }
+                }
+                Err(_) => break true,
+            }
+        };
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.take(message))));
+        taken = taken.saturating_add(1);
         match served {
             Ok(true) => {}
-            Ok(false) => break,
-            Err(_) => {
-                // The Rust state of the thread is not trusted after a panic: each started call ends, and the thread
-                // ends with its runtimes, which it forgets (a drop after a panic can abort).
-                engine.after_panic();
-                drop(inbox);
-                control.disconnect_all();
-                std::mem::forget(engine);
-                return;
-            }
+            Ok(false) => break false,
+            Err(_) => break true,
         }
+        // After a wait for the mailbox: the messages that came with this one are the next drain.
+        if refill {
+            budget = control.pending.borrow().saturating_sub(taken);
+        }
+    };
+    control.pending.send_modify(|count| *count = count.saturating_sub(taken));
+    if panicked {
+        // The Rust state of the thread is not trusted after a panic: each started call ends, and the thread ends with its
+        // runtimes, which it forgets (a drop after a panic can abort).
+        engine.after_panic();
+        drop(inbox);
+        control.disconnect_all();
+        std::mem::forget(engine);
+        // A lease that ended before the panic (at its wall end) left a free slot that waits for this thread to settle.
+        // The take of the slot then finds the thread gone, and the slot becomes dead.
+        control.settle(Settle::LoadFailed);
+        return;
     }
     tokio.block_on(engine.stop());
     drop(inbox);
@@ -1188,9 +1548,16 @@ type Requests = BTreeMap<(u64, u64), Open>;
 /// What the native functions of `ferrobase:server` of one runtime share with the engine.
 ///
 /// The native closures of the runtime hold this state, and it holds JS values of the runtime: the resolve and reject
-/// functions of open requests and the entry function of the calls. These are a cycle that the GC of QuickJS cannot
+/// functions of open requests, the promise of each call, the entry function of the calls, the getters of `DataView`
+/// and the original `Object.getOwnPropertyDescriptor` (`descriptor`). These are a cycle that the GC of QuickJS cannot
 /// see. The engine removes each of them before the drop of the context (`clear_values`), so the drop of the runtime
 /// finds none.
+///
+/// This is the one owner of the JS values that Rust holds of a runtime across an end of a call or a drop: no other
+/// value of the engine (a call, an action of a turn, a local of a frame) holds one then. (A load keeps its module
+/// promises in its own frame, which returns before any drop.) So an end of a call at
+/// any point (a limit at the start of a turn, a cut, the memory limit) leaves no value outside this state, and the
+/// drop that follows finds none (G132).
 pub(crate) struct State {
     /// True while the entry module loads: only then does a registration count.
     pub(crate) open: Cell<bool>,
@@ -1206,6 +1573,8 @@ pub(crate) struct State {
     pub(crate) rejection: RefCell<Option<String>>,
     /// True when a rejection that nothing handled was the out-of-memory error.
     pub(crate) out_of_memory: Cell<bool>,
+    /// The heap of the runtime.
+    heap: Arc<Heap>,
     /// The call whose JS runs now.
     pub(crate) call: Cell<Option<u64>>,
     /// The package of each registration of the load, by its index.
@@ -1217,21 +1586,35 @@ pub(crate) struct State {
     next_request: Cell<u64>,
     /// The open requests.
     requests: RefCell<Requests>,
+    /// The promise of the function of each call that started on this runtime, by call.
+    promises: RefCell<BTreeMap<u64, Persistent<Promise<'static>>>>,
+    /// The parsed context of each call that waits for its first turn, by call: the changes of a `beforeCommit` hook
+    /// (`Engine::parse_changes`).
+    parsed: RefCell<BTreeMap<u64, Persistent<Value<'static>>>>,
     /// The entry function of the calls, which `ferrobase:server` gives at its load.
     entry: RefCell<Option<Persistent<Function<'static>>>>,
     /// The original getters of `DataView.prototype`, taken before any script ran (`set_natives`).
     views: RefCell<Option<crate::bytes::SavedGetters>>,
+    /// The original `Object.getOwnPropertyDescriptor`, taken before any script ran (`set_natives`): `bytes_of_parts`
+    /// reads each part through it, so no getter of the app runs.
+    descriptor: RefCell<Option<Persistent<Function<'static>>>>,
     /// The clock of the call whose JS runs now (`CallStart::clock`), for `native.nowMs()`.
     pub(crate) clock: RefCell<Option<Arc<dyn ferrobase_data::Clock>>>,
     /// The maker of the ids of `newId()`: they go up within the runtime.
     ids: RefCell<ferrobase_data::UlidMaker>,
     /// The `CryptoKey`s of `crypto.subtle`. The key bytes stay here; it is dropped with the runtime.
     keys: RefCell<crate::web_crypto::KeyTable>,
+    /// The compressors of `CompressionStream`, each of one call: freed at its end, and with the runtime.
+    compressors: RefCell<crate::compress::Compressors>,
     control: Arc<Control>,
     /// The settings of the packages (`config.get`): the pool's, one value for the pool's life.
     package_config: Arc<PackageConfig>,
     /// The seed source of the pool: one `Arc` for each runtime and each call runtime of a shared thread.
     seed: Option<Arc<SeedSource>>,
+    /// The schema names of the pool (`schemaHas`, `isTableName`, `readHoldMaxMs`).
+    schema_names: Arc<SchemaNames>,
+    /// The public URL of the server (`publicUrl`, `isSameSite`, `isAllowedFrameOrigin`): the pool's, set one time.
+    public_url: Option<Arc<url::Url>>,
     /// The imports that the resolver of the load refused (the structured source of `ImportRefused`).
     pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
@@ -1265,7 +1648,7 @@ fn bounded(value: &Value<'_>, limit: usize) -> rquickjs::Result<Bounded> {
     let Some(text) = value.as_string() else {
         return Ok(Bounded::Absent);
     };
-    let converted = text.clone().to_cstring()?;
+    let converted = text.clone().to_cstring().map_err(|error| with_cause(value.ctx(), error))?;
     let bytes = converted.as_bytes();
     if bytes.len() > limit {
         return Ok(Bounded::TooLong);
@@ -1278,7 +1661,7 @@ fn cut_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<String>>
     let Some(text) = value.as_string() else {
         return Ok(None);
     };
-    let converted = text.clone().to_cstring()?;
+    let converted = text.clone().to_cstring().map_err(|error| with_cause(value.ctx(), error))?;
     let bytes = converted.as_bytes();
     Ok(Some(crate::error::wtf8_lossy(&bytes[..bytes.len().min(limit)])))
 }
@@ -1289,7 +1672,7 @@ fn log_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<(String,
     let Some(text) = value.as_string() else {
         return Ok(None);
     };
-    let converted = text.clone().to_cstring()?;
+    let converted = text.clone().to_cstring().map_err(|error| with_cause(value.ctx(), error))?;
     let bytes = converted.as_bytes();
     let cut = bytes.len() > limit;
     let head = &bytes[..bytes.len().min(limit)];
@@ -1315,8 +1698,16 @@ fn field_text(record: &Object<'_>, name: &'static str) -> rquickjs::Result<Strin
 const MAX_FIELD_NAME_BYTES: usize = 16;
 
 impl State {
-    pub(crate) fn new(control: Arc<Control>, package_config: Arc<PackageConfig>, seed: Option<Arc<SeedSource>>) -> State {
+    pub(crate) fn new(
+        control: Arc<Control>,
+        package_config: Arc<PackageConfig>,
+        seed: Option<Arc<SeedSource>>,
+        schema_names: Arc<SchemaNames>,
+        public_url: Option<Arc<url::Url>>,
+        heap: Arc<Heap>,
+    ) -> State {
         State {
+            heap,
             open: Cell::new(false),
             raw: RefCell::default(),
             too_many: RefCell::default(),
@@ -1329,14 +1720,20 @@ impl State {
             call_package: RefCell::default(),
             next_request: Cell::new(0),
             requests: RefCell::default(),
+            promises: RefCell::default(),
+            parsed: RefCell::default(),
             entry: RefCell::default(),
             views: RefCell::default(),
+            descriptor: RefCell::default(),
             clock: RefCell::default(),
             ids: RefCell::default(),
             keys: RefCell::default(),
+            compressors: RefCell::default(),
             control,
             package_config,
             seed,
+            schema_names,
+            public_url,
             refusals: Arc::default(),
         }
     }
@@ -1450,6 +1847,7 @@ impl State {
         let path = text("path", MAX_ROUTE_PATH_BYTES)?;
         let scope = text("scope", MAX_FIELD_NAME_BYTES)?;
         let attempts: Option<f64> = record.get::<_, Value>("attempts")?.as_number();
+        let concurrency: Option<f64> = record.get::<_, Value>("concurrency")?.as_number();
         let public: Option<f64> = record.get::<_, Value>("public")?.as_number();
         let stream: Option<f64> = record.get::<_, Value>("stream")?.as_number();
         let function = record.get::<_, Value>("function")?.as_bool().unwrap_or(false);
@@ -1465,6 +1863,7 @@ impl State {
             spec,
             payload,
             attempts,
+            concurrency,
             method,
             path,
             public,
@@ -1572,16 +1971,65 @@ impl State {
     /// the end of the turn, and only while its call lives: a request of a call that ended in the same turn (a promise
     /// that the call did not await) is never served (spec 7.3).
     fn request<'js>(&self, ctx: &Ctx<'js>, text: String, asker: Asker) -> rquickjs::Result<Promise<'js>> {
-        self.send_request(ctx, "request", text, None, (false, asker))
+        let kind = self.check_request("request", &text, &asker)?;
+        self.send_request(ctx, "request", (text, None, kind), (false, asker, false))
     }
 
     /// The native `requestBytes(text, view)`: as `request`, with the bytes of `view` (an `ArrayBuffer`, a typed array or
-    /// a `DataView`; `undefined` for none) attached. They are copied out of JS here, and count against the memory limit
-    /// of the call. The promise resolves with `[text, buffer]`: the buffer is an `ArrayBuffer`, or `null` when the
-    /// answer has no bytes.
+    /// a `DataView`; `undefined` for none) attached, or of each view of an array of views, in order, as one buffer
+    /// (`bytes_of_parts`, ruling C9). They are copied out of JS here, and count against the memory limit of the call.
+    /// The promise resolves with `[text, buffer]`: the buffer is an `ArrayBuffer`, or `null` when the answer has no
+    /// bytes.
     fn request_bytes<'js>(&self, ctx: &Ctx<'js>, text: String, view: Value<'js>, asker: Asker) -> rquickjs::Result<Promise<'js>> {
-        let bytes = self.bytes_of("requestBytes", ctx, &view)?.map(::bytes::Bytes::from);
-        self.send_request(ctx, "requestBytes", text, bytes, (true, asker))
+        let kind = self.check_request("requestBytes", &text, &asker)?;
+        let (bytes, fit) = match self.bytes_of_parts(ctx, text.len(), &view)? {
+            Parts::Copied(bytes) => (Some(::bytes::Bytes::from(bytes)), true),
+            Parts::TooLarge(limit) => return parts_too_large(ctx, kind, limit),
+            Parts::NotAList => (self.bytes_of("requestBytes", ctx, &view)?.map(::bytes::Bytes::from), false),
+        };
+        self.send_request(ctx, "requestBytes", (text, bytes, kind), (true, asker, fit))
+    }
+
+    /// The bytes of the views of `list`, in order, in one buffer, when `list` is a real `Array` (not a `Proxy`) of at
+    /// most `MAX_PARTS` views; `NotAList` for any other value. Each element is read as an own data property through the
+    /// original `Object.getOwnPropertyDescriptor` (`descriptor`), and each length from the engine (`js_bytes_len`), so
+    /// no code of the app runs: a hole, a getter and an element that is not a view are refused. The sum of the lengths
+    /// (with the text of `text_len` bytes) is checked against the free bytes of the call before any allocation
+    /// (`TooLarge`): views can share one `ArrayBuffer`, so their sum can be far past the JS heap. Then each part is copied
+    /// through `js_bytes_to_vec` and appended (Rust holds one part twice for a moment; no new `unsafe`).
+    fn bytes_of_parts<'js>(&self, ctx: &Ctx<'js>, text_len: usize, list: &Value<'js>) -> rquickjs::Result<Parts> {
+        if list.is_proxy() || !list.is_array() {
+            return Ok(Parts::NotAList);
+        }
+        let Some(array) = list.as_object().and_then(|object| object.clone().into_array()) else { return Ok(Parts::NotAList) };
+        let not_bytes = || native_error("requestBytes", "the buffer is not an ArrayBuffer, a typed array or a DataView, or it is detached");
+        let count = array.len();
+        if count > MAX_PARTS {
+            return Err(native_error("requestBytes", "a list of buffers has at most 64 parts"));
+        }
+        let views = self.views.borrow().as_ref().and_then(|saved| saved.restore(ctx)).ok_or_else(not_bytes)?;
+        let describe = self.descriptor.borrow().clone().and_then(|saved| saved.restore(ctx).ok()).ok_or_else(not_bytes)?;
+        let mut parts = Vec::with_capacity(count);
+        let mut sum = 0_usize;
+        for index in 0..count {
+            let part = own_data_element(&describe, &array, index)?;
+            let length = crate::bytes::js_bytes_len(&part, &views).ok_or_else(not_bytes)?;
+            sum = sum.checked_add(length).ok_or_else(not_bytes)?;
+            parts.push(part);
+        }
+        let call = self.call.get().ok_or_else(|| native_error("requestBytes", "no call runs"))?;
+        let (free, limit) = self.control.free_bytes(call);
+        if sum.saturating_add(text_len) > free {
+            return Ok(Parts::TooLarge(limit));
+        }
+        let mut bytes = Vec::with_capacity(sum);
+        for part in &parts {
+            bytes.extend_from_slice(&crate::js_bytes_to_vec(part, &views).ok_or_else(not_bytes)?);
+        }
+        if bytes.len() != sum {
+            return Err(not_bytes());
+        }
+        Ok(Parts::Copied(bytes))
     }
 
     /// A copy of the bytes of `view` (an `ArrayBuffer`, a typed array or a `DataView`); `None` for `undefined` or `null`.
@@ -1627,33 +2075,97 @@ impl State {
         Ok(pair)
     }
 
-    /// The body of `request` and `request_bytes`.
+    /// The native `compress(target, view, finish)` of `CompressionStream` (`compress.rs`). A format as `target` opens a
+    /// compressor and gives its handle. A handle with a view gives the output of that piece as an `ArrayBuffer`; a
+    /// handle with no view frees the compressor. A refusal is the word of `Refusal::code` (or `load`, `memory`) as a
+    /// text. It is synchronous: a piece is at most `CHUNK_BYTES`.
+    fn compress<'js>(&self, ctx: &Ctx<'js>, target: &Value<'js>, view: &Value<'js>, finish: &Value<'js>) -> rquickjs::Result<Value<'js>> {
+        let refuse =
+            |code: &'static str| -> rquickjs::Result<Value<'js>> { Ok(rquickjs::String::from_str(ctx.clone(), code)?.into_value()) };
+        let Some(call) = self.call.get().filter(|_| !self.open.get()) else {
+            return refuse("load");
+        };
+        let counts = &self.control.counts.compressors;
+        if let Some(format) = target.as_string() {
+            let format = format.to_string()?;
+            let opened = self.compressors.borrow_mut().open(call, &format, counts);
+            let handle = match opened {
+                Ok(handle) => handle,
+                Err(refusal) => return refuse(refusal.code()),
+            };
+            // The state of zlib is outside the memory of JS: it counts in the bytes that Rust holds for the call.
+            if !self.control.queue_answer(call, crate::compress::COMPRESSOR_BYTES) {
+                self.compressors.borrow_mut().release(call, handle);
+                return refuse("memory");
+            }
+            // A runtime does not open 2^31 compressors in its life.
+            return i32::try_from(handle).map_or_else(|_| refuse("limit"), |handle| Ok(Value::new_int(ctx.clone(), handle)));
+        }
+        let Some(handle) = target.as_int().and_then(|handle| u32::try_from(handle).ok()) else {
+            return refuse("handle");
+        };
+        let input = self.bytes_of("compress", ctx, view)?;
+        let (output, freed) = {
+            let mut compressors = self.compressors.borrow_mut();
+            let before = compressors.len();
+            let output = match input {
+                Some(input) => compressors.push(call, handle, &input, finish.as_bool() == Some(true)).map(Some),
+                None => {
+                    compressors.release(call, handle);
+                    Ok(None)
+                }
+            };
+            (output, before - compressors.len())
+        };
+        if freed > 0 {
+            self.control.took_answer(call, crate::compress::COMPRESSOR_BYTES);
+        }
+        match output {
+            // A copy, as in `answer_pair`: a buffer that Rust holds is not in the memory limit of the call, and it keeps
+            // the room that the output had. The copy counts, and Rust frees its own here.
+            Ok(Some(output)) => Ok(ArrayBuffer::new_copy(ctx.clone(), &output)?.into_value()),
+            Ok(None) => Ok(Value::new_undefined(ctx.clone())),
+            Err(refusal) => refuse(refusal.code()),
+        }
+    }
+
+    /// The checks of a request before any work: no primitive while the entry module loads, and no request of a primitive
+    /// of a package through the natives of a global. Gives the side kind of `text`.
+    fn check_request(&self, function: &'static str, text: &str, asker: &Asker) -> rquickjs::Result<Option<crate::side::SideKind>> {
+        if self.open.get() {
+            return Err(native_error(function, "a primitive does not work while the entry module loads"));
+        }
+        let kind = crate::side::side_kind(text);
+        // The shared natives serve the globals (`fetch`, the timers, the body streams, the answer of a route). A request of a
+        // primitive of a package (the database, `kv`, the tokens and codes, `jobs.enqueue`, `files`, `mail`, `push`) that
+        // comes through them has no package, so Rust refuses it (ruling 2 of plan 4a-2): a package asks through its own natives.
+        if *asker == Asker::Global && !kind.is_some_and(crate::side::SideKind::is_global) {
+            return Err(native_error(function, "glue: a request of a primitive of a package came through the natives of a global"));
+        }
+        Ok(kind)
+    }
+
+    /// The body of `request` and `request_bytes`, after `check_request` gave `kind`, the side kind of `text`. With `fit`
+    /// (a buffer of parts), a request that does not fit the free bytes of the call is refused (`parts_too_large`) and the
+    /// call goes on.
     fn send_request<'js>(
         &self,
         ctx: &Ctx<'js>,
         function: &'static str,
-        text: String,
-        bytes: Option<::bytes::Bytes>,
-        (pair, asker): (bool, Asker),
+        (text, bytes, kind): (String, Option<::bytes::Bytes>, Option<crate::side::SideKind>),
+        (pair, asker, fit): (bool, Asker, bool),
     ) -> rquickjs::Result<Promise<'js>> {
-        if self.open.get() {
-            return Err(native_error(function, "a primitive does not work while the entry module loads"));
-        }
-        let kind = crate::side::side_kind(&text);
-        // The shared natives serve the globals (`fetch`, the timers, the body streams, the answer of a route). A request of a
-        // primitive of a package (the database, `kv`, the tokens and codes, `jobs.enqueue`, `files`, `mail`, `push`) that
-        // comes through them has no package, so Rust refuses it (ruling 2 of plan 4a-2): a package asks through its own natives.
-        if asker == Asker::Global && !kind.is_some_and(crate::side::SideKind::is_global) {
-            return Err(native_error(function, "glue: a request of a primitive of a package came through the natives of a global"));
-        }
         let (call, request) = self.new_request(function)?;
         let package = asker.package();
-        let quiet = matches!(kind, Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel));
+        // A cancel of a read statement (`read.cancel`) is answered at once, as a `cancel` is: it is no work in flight.
+        let quiet = matches!(kind, Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel | crate::side::SideKind::ReadCancel));
         let counted = kind.is_some_and(crate::side::SideKind::takes_permit);
         // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
         // the limit it is dropped here, and the call ends `OutOfMemory`.
-        if !self.control.queue_request(call, request, text, bytes, package) {
-            return Err(native_error(function, "the call is over its memory limit"));
+        match self.control.queue_request(call, request, (text, bytes, package), fit) {
+            Queued::Yes => {}
+            Queued::Over => return Err(native_error(function, "the call is over its memory limit")),
+            Queued::NoRoom(limit) => return parts_too_large(ctx, kind, limit),
         }
         let (promise, resolve, reject) = ctx.promise()?;
         let open = Open { resolve: Persistent::save(ctx, resolve), reject: Persistent::save(ctx, reject), pair, quiet };
@@ -1687,8 +2199,9 @@ impl State {
         self.requests.borrow_mut().remove(&(call, request))
     }
 
-    /// Drops the open requests of the call `call`: no JS that awaits them runs again.
+    /// Drops the open requests of the call `call`: no JS that awaits them runs again. Its compressors go with them.
     pub(crate) fn drop_requests(&self, call: u64) {
+        self.compressors.borrow_mut().end_call(call);
         let dropped: Vec<_> = {
             let mut requests = self.requests.borrow_mut();
             let keys: Vec<(u64, u64)> = requests.range((call, 0)..=(call, u64::MAX)).map(|(key, _)| *key).collect();
@@ -1697,20 +2210,57 @@ impl State {
         drop(dropped);
     }
 
+    /// Keeps `promise`, the promise of the function of the call `call`.
+    pub(crate) fn set_promise(&self, call: u64, promise: Persistent<Promise<'static>>) {
+        let old = self.promises.borrow_mut().insert(call, promise);
+        drop(old);
+    }
+
+    /// The promise of the function of the call `call`, when its first turn started the function.
+    pub(crate) fn promise(&self, call: u64) -> Option<Persistent<Promise<'static>>> {
+        self.promises.borrow().get(&call).cloned()
+    }
+
+    /// Keeps `value`, the parsed context of the call `call`, for its first turn.
+    pub(crate) fn set_parsed(&self, call: u64, value: Persistent<Value<'static>>) {
+        let old = self.parsed.borrow_mut().insert(call, value);
+        drop(old);
+    }
+
+    /// Takes the parsed context of the call `call`, when it has one.
+    pub(crate) fn take_parsed(&self, call: u64) -> Option<Persistent<Value<'static>>> {
+        self.parsed.borrow_mut().remove(&call)
+    }
+
+    /// Drops each JS value of the call `call`: its promise, its parsed context and its open requests. No JS that awaits
+    /// them runs again.
+    pub(crate) fn drop_call(&self, call: u64) {
+        drop(self.take_parsed(call));
+        let promise = self.promises.borrow_mut().remove(&call);
+        drop(promise);
+        self.drop_requests(call);
+    }
+
     /// The entry function of the calls.
     pub(crate) fn entry(&self) -> Option<Persistent<Function<'static>>> {
         self.entry.borrow().clone()
     }
 
-    /// Drops each JS value that this state holds: the open requests and the entry function (the rule of the drop,
-    /// step 1).
+    /// Drops each JS value that this state holds: the open requests, the promises of the calls, the entry function, the
+    /// getters of `DataView` and the saved `Object.getOwnPropertyDescriptor` (the rule of the drop, step 1).
     pub(crate) fn clear_values(&self) {
         let requests = std::mem::take(&mut *self.requests.borrow_mut());
         drop(requests);
+        let promises = std::mem::take(&mut *self.promises.borrow_mut());
+        drop(promises);
+        let parsed = std::mem::take(&mut *self.parsed.borrow_mut());
+        drop(parsed);
         let entry = self.entry.borrow_mut().take();
         drop(entry);
         let views = self.views.borrow_mut().take();
         drop(views);
+        let descriptor = self.descriptor.borrow_mut().take();
+        drop(descriptor);
     }
 }
 
@@ -1751,13 +2301,87 @@ impl Asker {
     }
 }
 
+/// The most parts of one buffer of `requestBytes` (an array of views).
+const MAX_PARTS: usize = 64;
+
+/// The bytes of an array of views (`State::bytes_of_parts`).
+enum Parts {
+    /// The parts, copied in order into one buffer.
+    Copied(Vec<u8>),
+    /// The parts do not fit the free bytes of the call, whose limit this is: nothing was copied.
+    TooLarge(usize),
+    /// The value is not a real `Array`: it is read as one view.
+    NotAList,
+}
+
+/// The element `index` of the real `Array` `array`, read as an own data property through the original
+/// `Object.getOwnPropertyDescriptor` (`describe`): no getter and no trap of the app runs. A hole or a getter is refused.
+fn own_data_element<'js>(describe: &Function<'js>, array: &rquickjs::Array<'js>, index: usize) -> rquickjs::Result<Value<'js>> {
+    let refused = || native_error("requestBytes", "a list of buffers has a hole or a getter");
+    let key = u32::try_from(index).map_err(|_| refused())?;
+    let descriptor: Value<'js> = describe.call((array.clone(), key))?;
+    let Some(descriptor) = descriptor.into_object() else { return Err(refused()) };
+    // A data property has an own `value`; an accessor has `get` and `set` in its place.
+    let value: Value<'js> = describe.call((descriptor.clone(), "value"))?;
+    if value.is_undefined() {
+        return Err(refused());
+    }
+    descriptor.get("value")
+}
+
+/// The refusal of a request whose buffer of parts does not fit the free bytes of the call (its limit `limit`). For
+/// `mail.send` it is the answer of the catchable error `attachment_too_large` (ruling C16), so the call goes on and never
+/// ends `OutOfMemory`; for another request it is the error of the native.
+fn parts_too_large<'js>(ctx: &Ctx<'js>, kind: Option<crate::side::SideKind>, limit: usize) -> rquickjs::Result<Promise<'js>> {
+    if kind != Some(crate::side::SideKind::MailSend) {
+        return Err(native_error("requestBytes", "the parts of the buffer do not fit the memory of this call"));
+    }
+    let (promise, resolve, _reject) = ctx.promise()?;
+    let pair = rquickjs::Array::new(ctx.clone())?;
+    pair.prop(0, Property::from(crate::side::error_message("attachment_too_large", &too_large_message(limit))))?;
+    pair.prop(1, Property::from(Value::new_null(ctx.clone())))?;
+    resolve.call::<_, ()>((pair,))?;
+    Ok(promise)
+}
+
+/// The message of `attachment_too_large` for a call whose limit is `limit` bytes. The MiB are rounded up, so the text
+/// never names less memory than the call has.
+fn too_large_message(limit: usize) -> String {
+    format!(
+        "the attachments of mail.send do not fit the memory of this call ({} MiB); send less, or raise routeMemoryMb for a route or rpc function",
+        limit.div_ceil(1024 * 1024)
+    )
+}
+
 pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::Error {
     rquickjs::Error::new_from_js_message("ferrobase:server", function, message)
 }
 
-/// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes.
-pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<()> {
+/// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes. `build_json` is the JSON text
+/// of the build identity of the bundle (`buildJson`).
+pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &str) -> rquickjs::Result<()> {
     let natives = Object::new(ctx.clone())?;
+    natives.set("buildJson", build_json)?;
+    natives.set("publicUrl", state.public_url.as_ref().map(|url| url.as_str().to_string()))?;
+    // `isSameSite` and `isAllowedFrameOrigin` run in Rust, so that server code and the header have one rule. Both are
+    // pure: they work at load too.
+    let public = state.public_url.clone();
+    natives.set(
+        "isSameSite",
+        Function::new(ctx.clone(), move |origin: String| {
+            public.as_deref().is_some_and(|public| {
+                crate::pages::web_origin(&origin, &["http", "https"]).is_some_and(|origin| crate::pages::same_site(&origin, public))
+            })
+        })?,
+    )?;
+    let public = state.public_url.clone();
+    natives.set(
+        "isAllowedFrameOrigin",
+        Function::new(ctx.clone(), move |origin: String| crate::pages::frame_origin_check(&origin, public.as_deref()).is_ok())?,
+    )?;
+    // No script of the app ran in `ctx` yet: `Object.getOwnPropertyDescriptor` is the original one.
+    let describe: Function<'js> = ctx.globals().get::<_, Object>("Object")?.get("getOwnPropertyDescriptor")?;
+    state.descriptor.borrow_mut().get_or_insert_with(|| Persistent::save(ctx, describe));
     // The original getters of `DataView.prototype`, which `ferrobase:server` gives before any script of the app runs:
     // `js_bytes_to_vec` reads a `DataView` only through these. (No JS runs here: a cut in this load must not fail it.)
     let views = state.clone();
@@ -1785,9 +2409,12 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     let log = state.clone();
     natives.set(
         "log",
-        Function::new(ctx.clone(), move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
-            log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), None)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |Text(level): Text, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
+                log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), None)
+            },
+        )?,
     )?;
     let bytes = state.clone();
     natives.set("randomBytes", Function::new(ctx.clone(), move |ctx: Ctx<'js>, count: usize| bytes.random_bytes(ctx, count))?)?;
@@ -1798,12 +2425,14 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
         "mathRandom",
         Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |seed| seed.source.next_f64(seed.stream())) })?,
     )?;
+    // The parse of the reply of a committed write (G121-(2)). Its rows may not fit in the call.
+    natives.set("parseWritten", parse_written_native(ctx, state.heap.clone())?)?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
     // The ids of a job run (spec 11.4): the same in each run of the job.
     natives.set(
         "jobId",
-        Function::new(ctx.clone(), |job: String, label: String| {
+        Function::new(ctx.clone(), |Text(job): Text, Text(label): Text| {
             ferrobase_data::job_ulid(&job, &label).ok_or_else(|| native_error("newId", "the id of the job run is not a ULID"))
         })?,
     )?;
@@ -1845,14 +2474,14 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     let requests = state.clone();
     natives.set(
         "request",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| -> rquickjs::Result<Promise<'js>> {
             requests.request(&ctx, text, Asker::Global)
         })?,
     )?;
     let with_bytes = state.clone();
     natives.set(
         "requestBytes",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
             with_bytes.request_bytes(&ctx, text, view, Asker::Global)
         })?,
     )?;
@@ -1861,10 +2490,17 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
         "subtle",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, op: String, json: String, view: Value<'js>, slot: Option<u32>, generation: Option<u32>| {
+            move |ctx: Ctx<'js>, Text(op): Text, Text(json): Text, view: Value<'js>, slot: Option<u32>, generation: Option<u32>| {
                 subtle.subtle(&ctx, &op, json, &view, (slot, generation))
             },
         )?,
+    )?;
+    let compress = state.clone();
+    natives.set(
+        "compress",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, target: Value<'js>, view: Value<'js>, finish: Value<'js>| {
+            compress.compress(&ctx, &target, &view, &finish)
+        })?,
     )?;
     let entry = state.clone();
     natives.set(
@@ -1877,6 +2513,58 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     natives.set("test", test_natives(ctx, state)?)?;
     crate::web_natives::set_web_natives(ctx, &natives)?;
     ctx.globals().set("__ferrobaseNative", natives)
+}
+
+/// The fields of a write reply that `parse_written` reads when the parse fails. serde skips `written` with `IgnoredAny`,
+/// so no row is built.
+#[derive(serde::Deserialize)]
+struct WrittenHead {
+    seq: Option<u64>,
+    #[serde(default)]
+    diverged: bool,
+}
+
+/// The native `parseWritten(text)` (`parse_written`). Its argument is a [`Text`]: a copy of the text that does not fit
+/// ends the call `out_of_memory`.
+fn parse_written_native<'js>(ctx: &Ctx<'js>, heap: Arc<Heap>) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| parse_written(&ctx, &heap, &text))
+}
+
+/// `JSON.parse` of the reply text of a committed write (`{"seq":N,"written":[…]}`). QuickJS marks its out-of-memory
+/// error as uncatchable, so a parse that runs out of memory would end the call. Here Rust takes that error from the
+/// context; the mark goes with the error object, and the partial tree is freed. The answer is then
+/// `{ notSent: true, seq, diverged, message }`, with no prototype and read-only fields: the write is stored, its rows are not
+/// sent. Each other exception is thrown again as it was (facts test
+/// `a_native_parse_that_runs_out_of_memory_can_be_taken_in_rust`; ruling R22).
+///
+/// This is the one refusal of an allocation that does not end the call (G125): no JS saw it, so Rust takes it back
+/// from `heap`. A refusal from before the parse stays.
+fn parse_written<'js>(ctx: &Ctx<'js>, heap: &Heap, text: &str) -> rquickjs::Result<Value<'js>> {
+    let refused_before = heap.refused();
+    match ctx.json_parse(text) {
+        Err(rquickjs::Error::Exception) => {
+            let thrown = ctx.catch();
+            if !matches!(Thrown::read(thrown.clone(), false), Thrown::OutOfMemory) {
+                return Err(ctx.throw(thrown));
+            }
+            // Only a reply with a seq is of a committed write.
+            let Some((seq, head)) = serde_json::from_str::<WrittenHead>(text).ok().and_then(|head| Some((head.seq?, head))) else {
+                return Err(ctx.throw(thrown));
+            };
+            drop(thrown);
+            if !refused_before {
+                heap.take_back_refusal();
+            }
+            let not_sent = Object::new(ctx.clone())?;
+            not_sent.set_prototype(None)?;
+            not_sent.prop("notSent", Property::from(true))?;
+            not_sent.prop("seq", Property::from(seq))?;
+            not_sent.prop("diverged", Property::from(head.diverged))?;
+            not_sent.prop("message", Property::from(crate::primitives::WRITTEN_NOT_SENT_MESSAGE))?;
+            Ok(not_sent.into_value())
+        }
+        parsed => parsed,
+    }
 }
 
 /// The natives of the package `package` (`register`, `request`, `requestBytes` and `log`), which Rust gives to the
@@ -1897,7 +2585,7 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
         "log",
         Property::from(Function::new(
             ctx.clone(),
-            move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
+            move |Text(level): Text, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
                 log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), Some(&owner))
             },
         )?),
@@ -1906,24 +2594,39 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
     let owner = package.clone();
     natives.prop(
         "request",
-        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| -> rquickjs::Result<Promise<'js>> {
             requests.request(&ctx, text, Asker::Package(owner.clone()))
         })?),
     )?;
+    // True in a pool that runs seeds: its load loads the seed module of each package (G125, `registerSeed`).
+    natives.prop("seeded", Property::from(state.seed.is_some()))?;
     // `config.get` (ruling 15): the settings are the pool's and do not change in the life of the runtime, so the read is sync.
     let settings = state.clone();
     let owner = package.clone();
     natives.prop(
         "configGet",
-        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
+        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(key): Text| -> rquickjs::Result<Value<'js>> {
             settings.config_get(&ctx, &owner, &key)
         })?),
     )?;
+    // The early checks of `ctx.db.read` (ruling 1 of plan user-sql-read): the names of the pool's schema and the peers of
+    // this package. Sync, and only an early error: Rust checks each name and each peer again.
+    let names = state.clone();
+    let owner = package.clone();
+    natives.prop(
+        "schemaHas",
+        Property::from(Function::new(ctx.clone(), move |Text(collection): Text, field: Option<Text>| -> &'static str {
+            names.schema_names.has(&owner, &collection, field.as_ref().map(|Text(field)| field.as_str())).text()
+        })?),
+    )?;
+    let names = state.clone();
+    natives.prop("isTableName", Property::from(Function::new(ctx.clone(), move |Text(name): Text| names.schema_names.is_table(&name))?))?;
+    natives.prop("readHoldMaxMs", Property::from(state.schema_names.hold_max_ms()))?;
     // `ctx.id(key)` of a seed (ruling 31): the package is the one that bound, so a seed cannot name the id of another's row.
     let owner = package.clone();
     natives.prop(
         "seedRowId",
-        Property::from(Function::new(ctx.clone(), move |env: String, key: String| -> Option<String> {
+        Property::from(Function::new(ctx.clone(), move |Text(env): Text, Text(key): Text| -> Option<String> {
             ferrobase_data::seed::seed_row_id(owner.as_str(), &env, &key)
         })?),
     )?;
@@ -1933,7 +2636,7 @@ pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, packag
         "requestBytes",
         Property::from(Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
+            move |ctx: Ctx<'js>, Text(text): Text, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
                 with_bytes.request_bytes(&ctx, text, view, Asker::Package(owner.clone()))
             },
         )?),
@@ -1948,7 +2651,7 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
     let mark = state.clone();
     test.set(
         "mark",
-        Function::new(ctx.clone(), move |text: String| -> rquickjs::Result<()> {
+        Function::new(ctx.clone(), move |Text(text): Text| -> rquickjs::Result<()> {
             let (call, request) = mark.new_request("mark")?;
             mark.control.send(call, CallEvent::Request { request, text, bytes: None, package: None });
             Ok(())
@@ -1957,25 +2660,37 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
     let block = state.clone();
     test.set(
         "block",
-        Function::new(ctx.clone(), move |name: String| -> rquickjs::Result<()> {
-            let (call, request) = block.new_request("block")?;
+        Function::new(ctx.clone(), move |Text(name): Text| -> rquickjs::Result<()> {
+            // A load has no call: its block sends no request (a test waits for the start of the reload instead).
+            let request = match block.call.get() {
+                Some(_) => Some(block.new_request("block")?),
+                None => None,
+            };
             let gate = block.control.take_gate(&name).ok_or_else(|| native_error("block", "no gate of this name"))?;
-            block.control.send(call, CallEvent::Request { request, text: format!("block:{name}"), bytes: None, package: None });
+            if let Some((call, request)) = request {
+                block.control.send(call, CallEvent::Request { request, text: format!("block:{name}"), bytes: None, package: None });
+            }
             gate.recv().map_err(|_| native_error("block", "the gate was dropped"))
         })?,
     )?;
-    // A raw request (a database request as it is, or `wait:<name>`) that no check of a package applies to.
+    // A raw request (a database request as it is, or `wait:<name>`) that no check of a package applies to. `payload` is
+    // the bytes beside the request, as an `enqueue` has them.
     let raw = state.clone();
     test.set(
         "request",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
-            raw.request(&ctx, text, Asker::Test)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, Text(text): Text, payload: rquickjs::function::Opt<Text>| -> rquickjs::Result<Promise<'js>> {
+                let kind = raw.check_request("request", &text, &Asker::Test)?;
+                let payload = payload.0.map(|Text(payload)| ::bytes::Bytes::from(payload));
+                raw.send_request(&ctx, "request", (text, payload, kind), (false, Asker::Test, false))
+            },
+        )?,
     )?;
     let loads = state.clone();
     test.set("loads", Function::new(ctx.clone(), move || loads.control.loads.load(Ordering::SeqCst))?)?;
     let flags = state.clone();
-    test.set("flag", Function::new(ctx.clone(), move |name: String| flags.control.flag(&name))?)?;
+    test.set("flag", Function::new(ctx.clone(), move |Text(name): Text| flags.control.flag(&name))?)?;
     test.set("panic", Function::new(ctx.clone(), || -> rquickjs::Result<()> { panic!("__test.panic() in a native function") })?)?;
     test.set(
         "leak",
@@ -2023,6 +2738,9 @@ pub(crate) type Deadline = Arc<Mutex<Option<Instant>>>;
 
 /// A runtime with the memory limit of `evaluate_pure`, and an interrupt handler that stops a script
 /// at the deadline and sets the flag, so that a timeout is told apart from a thrown error.
+///
+/// Its limit is the one of QuickJS, not of a `heap::Heap`, so a script of it can catch an out of memory (G125 does not
+/// cover it). Such a script writes nothing: it only gives a value.
 pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), LoadError> {
     let runtime = Runtime::new()?;
     runtime.set_memory_limit(MEMORY_LIMIT);
@@ -2043,6 +2761,25 @@ pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), 
 }
 
 #[cfg(test)]
+mod writer_hold_tests {
+    use super::{Control, EngineCounts};
+
+    /// G107, ruling R16: two holds of one call back to back (two transactions) are two holds, so that the thread lets one
+    /// call start between them; the hold of a call that is not started is ignored.
+    #[test]
+    fn two_holds_of_one_call_have_two_serials() {
+        let control = Control::new(0, EngineCounts::new());
+        control.hold_writer(7, Default::default());
+        let first = control.writer_hold(|call| call == 7);
+        assert!(control.release_writer(7));
+        control.hold_writer(7, Default::default());
+        let second = control.writer_hold(|call| call == 7);
+        assert!(first.is_some() && second.is_some() && first != second, "{first:?} {second:?}");
+        assert_eq!(control.writer_hold(|call| call != 7), None, "the hold of a call that is not started is ignored");
+    }
+}
+
+#[cfg(test)]
 mod first_load_wait_tests {
     use std::time::{Duration, Instant};
 
@@ -2060,5 +2797,63 @@ mod first_load_wait_tests {
         assert_eq!(first_load_wait_end(spawned, limit, Some(Some(late))), Some(late + THREAD_GRACE));
         assert_eq!(first_load_wait_end(spawned, limit, Some(None)), None);
         assert_eq!(first_load_wait_end(spawned, Duration::MAX, None), None);
+    }
+}
+
+/// The conversion of a native's argument (G121 fix round 2): a failure has a name, never rquickjs's "unknown error".
+#[cfg(test)]
+mod native_argument_tests {
+    use rquickjs::{Context, Runtime};
+
+    use super::parse_written_native;
+    use crate::call::CallEnd;
+    use crate::error::call_end_of_error;
+    use crate::heap::Heap;
+
+    /// A runtime of 8 MiB whose global `parseWritten` is the native of the module.
+    fn context() -> (Runtime, Context) {
+        let runtime = Runtime::new().unwrap();
+        runtime.set_memory_limit(8 * 1024 * 1024);
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| ctx.globals().set("parseWritten", parse_written_native(&ctx, Heap::new()).unwrap()).unwrap());
+        (runtime, context)
+    }
+
+    /// A text of 2 Mi characters `€` is a wide JS string of 4 MiB, and its UTF-8 copy for the native is 6 MiB: the copy
+    /// does not fit. The call ends `out_of_memory`, as each other memory end does.
+    #[test]
+    fn a_native_string_argument_that_does_not_fit_ends_the_call_out_of_memory() {
+        let (_runtime, context) = context();
+        let end = context.with(|ctx| {
+            let source = "const text = '€'.repeat(2 * 1024 * 1024); try { parseWritten(text) } catch (e) { 'caught ' + e }";
+            match ctx.eval::<rquickjs::Value, _>(source) {
+                Ok(value) => panic!("the call went on: {value:?}"),
+                Err(error) => call_end_of_error(&ctx, error),
+            }
+        });
+        assert_eq!(end, CallEnd::OutOfMemory);
+    }
+
+    /// An argument of the wrong type is a `TypeError` that JS catches and that names the types.
+    #[test]
+    fn a_native_argument_of_the_wrong_type_is_a_type_error() {
+        let (_runtime, context) = context();
+        let caught: String = context.with(|ctx| ctx.eval("try { parseWritten(42) } catch (e) { e.name + ': ' + e.message }").unwrap());
+        assert!(caught.starts_with("TypeError: "), "{caught}");
+        assert!(caught.contains("string"), "{caught}");
+    }
+}
+
+#[cfg(test)]
+mod too_large_message_tests {
+    use super::too_large_message;
+
+    /// The MiB of the `attachment_too_large` message are rounded up: a limit one byte over 16 MiB is never "16 MiB".
+    #[test]
+    fn the_memory_of_the_message_is_rounded_up() {
+        let mib = 1024 * 1024;
+        assert!(too_large_message(16 * mib).contains("(16 MiB)"));
+        assert!(too_large_message(16 * mib + 1).contains("(17 MiB)"), "{}", too_large_message(16 * mib + 1));
+        assert!(too_large_message(1).contains("(1 MiB)"));
     }
 }

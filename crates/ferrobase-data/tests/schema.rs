@@ -732,6 +732,61 @@ fn a_plain_index_can_end_with_id() {
     assert_eq!(things.indexes[0].fields, ["title", "id"]);
 }
 
+/// `_seq` (the sequence number of the commit, not a field) is allowed by the rule of `id`: only as the last field of a
+/// plain index of two or more fields. Rows of one ms then read in commit order from the index.
+#[test]
+fn a_plain_index_can_end_with_seq() {
+    let fields = r#""title":{"type":"text","required":false},"x":{"type":"text","required":false}"#;
+    let accepted = Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","x","_seq"],"unique":false}"#, "null"));
+    assert!(accepted.is_ok(), "{accepted:?}");
+    let schema = accepted.unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    assert_eq!(things.indexes[0].fields, ["title", "x", "_seq"]);
+    for index in [
+        r#"{"fields":["_seq"],"unique":false}"#,
+        r#"{"fields":["_seq","title"],"unique":false}"#,
+        r#"{"fields":["title","_seq"],"unique":true}"#,
+        r#"{"fields":["title","_seq","x"],"unique":true}"#,
+        r#"{"fields":["title","id","_seq"],"unique":false}"#,
+        r#"{"fields":["title","_seq","x","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id"],"unique":true}"#,
+        r#"{"fields":["title","_seq","_seq"],"unique":false}"#,
+    ] {
+        let error = refused(&one(fields, index, "null"));
+        assert!(error.contains("notes/things") && error.contains("a plain index"), "{index}: {error}");
+    }
+}
+
+/// A plain index can hold fields after `_seq`: they cover a term of a read (the read takes their values from the index,
+/// with no read of the row), and they are not a key of the order. Each is a field of the collection, by the rules of
+/// each field of an index. `id` can come right after `_seq` ((`_seq`, `id`) ends the full order), and fields can cover
+/// after it.
+#[test]
+fn a_plain_index_can_cover_fields_after_seq() {
+    let fields = r#""title":{"type":"text","required":false},"x":{"type":"text","required":false},"y":{"type":"text","required":false},"j":{"type":"json","required":false}"#;
+    for index in [
+        r#"{"fields":["title","_seq","x"],"unique":false}"#,
+        r#"{"fields":["title","x","_seq","y"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id","x"],"unique":false}"#,
+    ] {
+        let accepted = Schema::from_compiled(&package("notes"), &one(fields, index, "null"));
+        assert!(accepted.is_ok(), "{index}: {accepted:?}");
+    }
+    let schema =
+        Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","_seq","x"],"unique":false}"#, "null")).unwrap();
+    assert_eq!(schema.collections[&address("notes/things")].indexes[0].fields, ["title", "_seq", "x"]);
+    for (index, reason) in [
+        (r#"{"fields":["title","_seq","nope"],"unique":false}"#, "does not exist"),
+        (r#"{"fields":["title","_seq","j"],"unique":false}"#, "json"),
+        (r#"{"fields":["title","_seq","title"],"unique":false}"#, "more than once"),
+    ] {
+        let error = refused(&one(fields, index, "null"));
+        assert!(error.contains(reason), "{index}: {error}");
+    }
+}
+
 #[test]
 fn an_empty_enum_value_is_refused() {
     refused_field(r#""state":{"type":"enum","values":["a",""],"required":false}"#, "state", "empty");
@@ -1468,4 +1523,165 @@ fn validate_refuses_a_search_index_that_code_set() {
         }
         other => panic!("merge did not refuse: {other:?}"),
     }
+}
+
+/// A compiled schema of collections, each `(name, fields)` with the fields as the JSON text inside their braces.
+fn collections(list: &[(&str, &str)]) -> String {
+    let body: Vec<String> = list
+        .iter()
+        .map(|(name, fields)| {
+            format!(r#""{name}":{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}"#)
+        })
+        .collect();
+    format!(r#"{{"formatVersion":7,"collections":{{{}}}}}"#, body.join(","))
+}
+
+const REASSIGN: &str = r#"{"type":"relation","target":"users","onDelete":"restrict","required":false,"offboard":"reassign"}"#;
+const PLAIN_USER: &str = r#"{"type":"relation","target":"users","onDelete":"restrict","required":false}"#;
+
+#[test]
+fn offboard_fields_are_listed_in_package_table_field_order() {
+    let mut schema = core_users();
+    // The packages, tables and fields are given out of order, so the order of the list comes from the schema.
+    let tasks = collections(&[
+        ("tasks", &format!(r#""owner":{REASSIGN},"assignee":{REASSIGN},"author":{PLAIN_USER}"#)),
+        ("boards", &format!(r#""lead":{REASSIGN}"#)),
+    ]);
+    let billing = collections(&[("invoices", &format!(r#""clerk":{REASSIGN}"#))]);
+    schema.merge(Schema::from_compiled(&package("tasks"), &tasks).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&package("billing"), &billing).unwrap()).unwrap();
+    schema.validate().unwrap();
+    let listed: Vec<(String, String)> = schema.offboard_fields().map(|(c, f)| (c.to_string(), f.to_string())).collect();
+    let expected: Vec<(String, String)> =
+        [("billing/invoices", "clerk"), ("tasks/boards", "lead"), ("tasks/tasks", "assignee"), ("tasks/tasks", "owner")]
+            .iter()
+            .map(|(c, f)| (c.to_string(), f.to_string()))
+            .collect();
+    assert_eq!(listed, expected);
+}
+
+#[test]
+fn offboard_needs_a_relation_to_core_users() {
+    let cases = [
+        // A local collection named users shadows the core one: the relation names the package's own table.
+        ("a relation to a local users", collections(&[("users", ""), ("things", &format!(r#""who":{REASSIGN}"#))])),
+        (
+            "a relation to notes",
+            collections(&[
+                ("notes", ""),
+                ("things", r#""who":{"type":"relation","target":"notes","onDelete":"restrict","required":false,"offboard":"reassign"}"#),
+            ]),
+        ),
+        // A target of the built-in package that is not users: only the name clause refuses it.
+        (
+            "a relation to another core collection",
+            collections(&[(
+                "things",
+                r#""who":{"type":"relation","target":"ferrobase/other","onDelete":"restrict","required":false,"offboard":"reassign"}"#,
+            )]),
+        ),
+        ("a text field", collections(&[("things", r#""who":{"type":"text","required":false,"offboard":"reassign"}"#)])),
+        (
+            "the value keep",
+            collections(&[(
+                "things",
+                r#""who":{"type":"relation","target":"users","onDelete":"restrict","required":false,"offboard":"keep"}"#,
+            )]),
+        ),
+    ];
+    for (case, json) in cases {
+        let error = match Schema::from_compiled(&package("notes"), &json) {
+            Ok(schema) => panic!("{case}: accepted: {schema:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "offboard_field_invalid", "{case}: {error}");
+        let text = error.to_string();
+        assert!(text.starts_with("offboard_field_invalid"), "{case}: {text}");
+        match error {
+            SchemaError::OffboardField { collection, field, .. } => {
+                assert_eq!((collection.as_str(), field.as_str()), ("notes/things", "who"), "{case}");
+            }
+            other => panic!("{case}: not refused with OffboardField: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn offboard_does_not_change_the_field() {
+    let json = collections(&[("things", &format!(r#""marked":{REASSIGN},"plain":{PLAIN_USER}"#))]);
+    let schema = Schema::from_compiled(&package("notes"), &json).unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    assert_eq!(things.fields["marked"], things.fields["plain"]);
+    let listed: BTreeSet<(String, String)> = schema.offboard_fields().map(|(c, f)| (c.to_string(), f.to_string())).collect();
+    assert_eq!(listed, BTreeSet::from([("notes/things".to_string(), "marked".to_string())]));
+}
+
+#[test]
+fn a_text_or_json_field_takes_max_bytes_up_to_the_row_limit_and_another_type_does_not() {
+    for kind in ["text", "json"] {
+        let limited = |max: &str| format!(r#""body":{{"type":"{kind}","required":false,"maxBytes":{max}}}"#);
+        for max in ["1", "null", "16777216"] {
+            let result = Schema::from_compiled(&package("notes"), &one(&limited(max), "", "null"));
+            assert!(result.is_ok(), "{kind}, maxBytes {max}: {result:?}");
+        }
+        // 16 MiB and one byte: a value of that size is in no row of the store.
+        for max in ["0", "-1", "1.5", "\"10\"", "16777217", "9007199254740991"] {
+            refused_field(
+                &limited(max),
+                "body",
+                "\"maxBytes\" must be null or an integer from 1 to 16777216, the most bytes that a row of the store holds",
+            );
+        }
+    }
+    let only = "\"maxBytes\" is only for a field of type text, json or file";
+    refused_field(r#""size":{"type":"int","required":false,"maxBytes":10}"#, "size", only);
+    refused_field(r#""flag":{"type":"bool","required":false,"maxBytes":null}"#, "flag", only);
+}
+
+#[test]
+fn a_json_default_longer_than_max_bytes_is_refused() {
+    // The JSON text of the default is `["éé"]`: 8 bytes.
+    let data = |max: u32| format!(r#""data":{{"type":"json","required":false,"maxBytes":{max},"default":["éé"]}}"#);
+    let at_the_limit = Schema::from_compiled(&package("notes"), &one(&data(8), "", "null"));
+    assert!(at_the_limit.is_ok(), "{at_the_limit:?}");
+    refused_field(&data(7), "data", "the default is 8 bytes of JSON text; the most is 7");
+}
+
+#[test]
+fn a_field_built_in_code_with_a_bad_max_bytes_is_refused_by_validate() {
+    let fields = concat!(
+        r#""body":{"type":"text","required":false},"size":{"type":"int","required":false},"#,
+        r#""cover":{"type":"file","required":false,"public":false,"maxBytes":null,"types":[],"thumbs":[]}"#,
+    );
+    let json = one(fields, "", "null");
+    let loaded = Schema::from_compiled(&package("notes"), &json).unwrap();
+    let validated = |field: &str, max_bytes: u64| {
+        let mut schema = loaded.clone();
+        let collection = schema.collections.get_mut(&address("notes/things")).unwrap();
+        collection.fields.get_mut(field).unwrap().max_bytes = Some(max_bytes);
+        schema.validate().map_err(|error| chain(&error))
+    };
+    assert_eq!(validated("body", 1), Ok(()));
+    for (field, max_bytes, what) in [
+        ("size", 10, "\"maxBytes\" is only for a field of type text or json"),
+        // The limit of a file is in its options, so a limit here would bind nothing.
+        ("cover", 10, "\"maxBytes\" is only for a field of type text or json"),
+        ("body", 0, "\"maxBytes\" must be null or an integer from 1 to 16777216"),
+        ("body", 16_777_217, "\"maxBytes\" must be null or an integer from 1 to 16777216"),
+    ] {
+        let error = validated(field, max_bytes).expect_err(field);
+        assert!(error.contains("notes/things") && error.contains(&format!("\"{field}\"")) && error.contains(what), "{error}");
+    }
+}
+
+#[test]
+fn a_default_longer_than_max_bytes_is_refused() {
+    refused_field(
+        r#""body":{"type":"text","required":false,"maxBytes":4,"default":"ééé"}"#,
+        "body",
+        "the default is 6 bytes of text; the most is 4",
+    );
+    let at_the_limit = one(r#""body":{"type":"text","required":false,"maxBytes":4,"default":"éé"}"#, "", "null");
+    let result = Schema::from_compiled(&package("notes"), &at_the_limit);
+    assert!(result.is_ok(), "{result:?}");
 }

@@ -99,12 +99,7 @@ fn server_of(bundle: Bundle, egress: EgressSettings) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        on_commit: Box::new(pool.after_listener()),
-        hook_timer: timer.clone(),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -135,11 +130,11 @@ impl Server {
         .into();
         let ops = vec![Op::Insert { collection: CollectionName::parse("notes/notes").unwrap(), row }];
         let mut session = self.pool.session(&ops).map_err(|_| ferrobase_data::WriteError::Busy)?;
+        let origin = Origin::client("fetch-test".to_string(), user.clone());
         if let Some(session) = session.as_mut() {
             let old = vec![None];
-            self.pool.guard(session.as_mut(), &user, "fetch-test", &ops, &old)?;
+            self.pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
         }
-        let origin = Origin::new("fetch-test".to_string(), Some(user.clone()));
         self.db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
     }
 }
@@ -754,10 +749,11 @@ jobs.define('self', async () => {
     server.pool.open_for_tests("release");
     assert_eq!(within_guard(&holder, "the holder"), Ok("1".to_string()));
     assert_eq!(within_guard(&waiter, "the waiter"), Ok("200".to_string()));
-    // A call that waits for a permit that only it holds ends at its own deadline.
+    // A call that waits for a permit that only it holds ends at its own deadline: the wall backstop of its limit (30 s),
+    // as it waits off the CPU (ruling 14 of g88).
     let own = server.job(&runtime, "self");
     server.pool.wait_for_requests_containing_for_tests("/hello", 2);
-    server.timer.advance(std::time::Duration::from_secs(11));
+    server.timer.advance(std::time::Duration::from_secs(31));
     server.pool.wake_limits_for_tests();
     assert_eq!(within_guard(&own, "the end of the call"), Err(CallError::Timeout(ferrobase_js::TimeoutOf::Call)));
 }

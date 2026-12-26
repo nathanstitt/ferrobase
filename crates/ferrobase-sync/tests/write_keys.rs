@@ -51,7 +51,14 @@ impl ServerCode for Counting {
         Ok(Some(Box::new(CountingSession { calls: self.0.clone(), table })))
     }
 
-    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _id: &str, _ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(
+        &self,
+        _session: &mut dyn HookSession,
+        _user: &User,
+        _origin: &ferrobase_data::Origin,
+        _ops: &[Op],
+        _old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
         Ok(())
     }
 }
@@ -264,7 +271,14 @@ impl ServerCode for Racing {
         Ok(Some(Box::new(EmptySession(HookTable::default()))))
     }
 
-    fn guard(&self, _session: &mut dyn HookSession, user: &User, _id: &str, ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(
+        &self,
+        _session: &mut dyn HookSession,
+        user: &User,
+        _origin: &ferrobase_data::Origin,
+        ops: &[Op],
+        _old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
         let racer = self.racer.lock().unwrap().take();
         if let Some(database) = racer {
             database.write_keyed(user, &WriteKey::parse(KEY).unwrap(), ops.to_vec()).unwrap();

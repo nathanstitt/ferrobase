@@ -39,6 +39,27 @@ const SCHEMA: &str = r#"{
                 "delete": { "owner": { "_eq": { "_user": "id" } } }
             }
         },
+        "invoices": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true },
+                "total": { "type": "int", "required": false, "write": { "_or": [] } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "owner": { "_eq": { "_user": "id" } } },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } }
+            }
+        },
+        "ledger": {
+            "fields": {
+                "title": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
         "vault": {
             "fields": { "title": { "type": "text", "required": false } },
             "indexes": [],
@@ -78,11 +99,16 @@ fn user(name: &str, role: &str) -> User {
 
 /// Alice, a member, who signed in with a session (no scopes).
 fn alice() -> RouteIdentity {
-    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 fn settings() -> PoolSettings {
@@ -93,6 +119,7 @@ struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<ferrobase_js::Jobs>,
     runtime: tokio::runtime::Runtime,
     events: support::Events,
 }
@@ -113,19 +140,18 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let db = Arc::new(db);
     pool.attach(db.clone());
     let runtime = tokio_runtime_with(&events);
-    Server { _dir: dir, db, pool, runtime, events }
+    let after = {
+        let _in = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Server { _dir: dir, db, pool, after, runtime, events }
 }
 
 impl Server {
@@ -144,6 +170,7 @@ impl Server {
             client: None,
             body,
             request_id: "request-1".to_string(),
+            session_slot: None,
         }
     }
 
@@ -205,7 +232,7 @@ impl Server {
 /// The status, the headers and the whole body of a `Head` answer.
 fn head(server: &Server, answer: RouteResponse) -> (u16, Vec<(String, String)>, Vec<u8>) {
     match answer {
-        RouteResponse::Head { status, headers, body } => {
+        RouteResponse::Head { status, headers, body, .. } => {
             let bytes = server.runtime.block_on(read_all(body)).expect("the body of the answer is whole");
             (status, headers, bytes)
         }
@@ -280,6 +307,25 @@ fn ctx_db_reads_as_the_caller_and_admin_db_reads_all() {
     server.insert("notes/notes", "n1", "bob's note", Some(&bob_id()));
     let body = json_of(&server, server.route("GET", &format!("/read/{}", test_id("n1")), Some(alice())), 200);
     assert_eq!(body, json!({ "caller": null, "admin": "bob's note", "own": 0 }));
+}
+
+/// Lane g123, R11: `ctx.db` of a route aggregates as the caller, so a field with a field read rule is refused, also for the
+/// owner of each row; `ctx.admin.db` has full authority and groups by it.
+#[test]
+fn ctx_db_cannot_aggregate_a_field_with_a_read_rule_and_admin_db_can() {
+    let server = server(
+        "routes.get('/agg', async (request, ctx) => {
+    const query = { groupBy: ['title'], measures: [{ fn: 'count', as: 'n' }] }
+    let caller = 'none'
+    try { await ctx.db.aggregate('notes/ledger', query) } catch (error) { caller = error.code }
+    let admin
+    try { admin = await ctx.admin.db.aggregate('notes/ledger', query) } catch (error) { admin = error.code }
+    return Response.json({ caller, admin })
+})",
+    );
+    server.insert("notes/ledger", "l1", "mine", Some(&alice_id()));
+    let body = json_of(&server, server.route("GET", "/agg", Some(alice())), 200);
+    assert_eq!(body, json!({ "caller": "invalid_aggregate", "admin": [{ "group": ["mine"], "values": { "n": 1 } }] }));
 }
 
 /// Plan 4d, Task 5: raw SQL of a route (full authority) cannot read the record of seeding, and a seed request of a route is
@@ -408,8 +454,10 @@ fn each_error_code_maps_to_its_status_and_the_error_body() {
         ("server_busy", 503),
         ("hook_timeout", 503),
         ("too_large", 413),
+        // Plan dav-4, Task 3e: a write whose guarded row changed in each attempt.
+        ("write_conflict", 409),
     ];
-    assert_eq!(table.len(), 12, "the table covers each code of ruling 13");
+    assert_eq!(table.len(), 13, "the table covers each code of ruling 13 and write_conflict");
     for (code, status) in table {
         let (got, got_code, message, field, reason) = error_of(server.route("GET", &format!("/e/{code}"), Some(alice())));
         assert_eq!((got, got_code.as_str()), (status, code));
@@ -641,6 +689,56 @@ fn the_request_body_streams_in_and_the_response_streams_out() {
     let expected: Vec<u8> = (0..5).flat_map(|n| vec![n; 64 * 1024]).collect();
     assert_eq!(all.len(), 5 * 64 * 1024);
     assert!(all == expected, "the bytes of the answer are the bytes of the request, in order");
+}
+
+/// G65: the answer body can be a stream that `pipeThrough` gives.
+#[test]
+fn a_route_body_from_pipe_through_streams_out() {
+    let server = server(
+        "routes.get('/upper', async () => {
+    const source = new ReadableStream({ start(c) { c.enqueue('one '); c.enqueue('two'); c.close() } })
+    const encoder = new TextEncoder()
+    return new Response(source.pipeThrough(new TransformStream({
+        transform(chunk, controller) { controller.enqueue(encoder.encode(chunk.toUpperCase())) },
+    })))
+})",
+    );
+    let answer = server.route("GET", "/upper", Some(alice()));
+    let (status, _, body) = head(&server, answer);
+    assert_eq!((status, body.as_slice()), (200, b"ONE TWO".as_slice()));
+}
+
+/// G65: a gzip body streams out while the request body streams in, and the head comes before the last chunk is fed.
+#[test]
+fn a_route_streams_a_gzip_body() {
+    let server = server(
+        "routes.post('/gzip', async (request) => new Response(request.body.pipeThrough(new CompressionStream('gzip'))), { stream: true })",
+    );
+    let (feeder, chunks) = tokio::sync::mpsc::channel(8);
+    let body = RouteBody { chunks, limit: 1024 * 1024 };
+    let request = server.request("POST", "/gzip", Some(alice()), Some(body));
+    let call = server.spawn_route(request);
+    let chunk = |n: u8| Bytes::from(vec![n; 64 * 1024]);
+    server.runtime.block_on(async {
+        for n in 0..4 {
+            feeder.send(Ok(chunk(n))).await.unwrap();
+        }
+    });
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("the head came").unwrap() });
+    let RouteResponse::Head { status, body: RouteResponseBody::Stream(mut out), .. } = answer else { panic!("not a stream head") };
+    assert_eq!(status, 200);
+    let mut compressed = Vec::new();
+    server.runtime.block_on(async {
+        feeder.send(Ok(chunk(4))).await.unwrap();
+        drop(feeder);
+        while let Some(piece) = tokio::time::timeout(HANG_GUARD, out.recv()).await.expect("the body goes on") {
+            compressed.extend_from_slice(&piece.expect("a whole body"));
+        }
+    });
+    let mut all = Vec::new();
+    io::Read::read_to_end(&mut flate2::read::GzDecoder::new(compressed.as_slice()), &mut all).unwrap();
+    let expected: Vec<u8> = (0..5).flat_map(|n| vec![n; 64 * 1024]).collect();
+    assert!(all == expected, "the body inflates to the bytes of the request");
 }
 
 /// R11.
@@ -987,7 +1085,7 @@ routes.get('/use', async (request, ctx) => {{
     ));
     server.insert("notes/notes", "x", "alice's", Some(&alice_id()));
     head(&server, server.route("GET", "/save", Some(alice())));
-    let bob = RouteIdentity { user: user("bob", "member"), scopes: None, mark: None, recheck: None };
+    let bob = RouteIdentity { user: user("bob", "member"), scopes: None, mark: None, session: None, recheck: None };
     for caller in [Some(bob), None] {
         let (_, _, body) = head(&server, server.route("GET", "/use", caller));
         assert!(!String::from_utf8_lossy(&body).contains("alice's"), "{}", String::from_utf8_lossy(&body));
@@ -1066,6 +1164,65 @@ fn a_fault_of_the_recheck_of_a_route_is_503_server_busy() {
 
     json_of(&server, server.route("POST", "/w", Some(rechecked(Ok(())))), 200);
     assert_eq!(server.count_notes_of(&alice_id()), 1, "a caller that is there writes");
+}
+
+/// A test guard that covers the updates of `notes/notes` and lets each pass: a `ctx.db` update then records the
+/// version of its row, and the writer checks it.
+struct PassUpdates;
+
+impl ferrobase_data::WriteGuard for PassUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == self::collection("notes/notes") && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), ferrobase_data::WriteError> {
+        Ok(())
+    }
+}
+
+/// The answer of `POST /up/<n1>` (a `ctx.db` update of alice's note `n1`) when the note changes after the guards of
+/// each of the first `conflicts` attempts of the write: a full-authority write between the hold after the guards and
+/// the writer.
+fn route_update_with_conflicts(conflicts: usize) -> (Server, RouteResponse) {
+    let server = server(
+        "routes.post('/up/:id', async (request, ctx) => Response.json(await ctx.db.update('notes/notes', ctx.params.id, { title: 'mine' })))",
+    );
+    server.insert("notes/notes", "n1", "first", Some(&alice_id()));
+    server.db.write_guards().add(&PackageName::parse("passes").unwrap(), Arc::new(PassUpdates));
+    let hold = server.db.hold_after_guards_for_tests(conflicts);
+    let call = server.spawn_route(server.request("POST", &format!("/up/{}", test_id("n1")), Some(alice()), None));
+    for number in 0..conflicts {
+        hold.reached.recv_timeout(HANG_GUARD).expect("the write reaches the hold after its guards");
+        let set: Row = [("title".to_string(), Value::Text(format!("between {number}")))].into();
+        server
+            .db
+            .write_as(&Authority::Full, vec![Op::Update { collection: collection("notes/notes"), id: RowId::from(test_id("n1")), set }])
+            .unwrap();
+        hold.release.send(()).unwrap();
+    }
+    let answer = server.runtime.block_on(async {
+        match tokio::time::timeout(HANG_GUARD, call).await {
+            Ok(joined) => joined.unwrap(),
+            Err(_) => panic!("the route did not answer in {HANG_GUARD:?}"),
+        }
+    });
+    (server, answer)
+}
+
+/// Plan dav-4, Task 3e: the guarded row of a `ctx.db` write of a route changes in each of its 3 attempts. The write
+/// throws `write_conflict`, and the route that does not catch it answers 409 with that code. Nothing of the route is
+/// written. The twin: with one conflict, attempt 2 commits and the route answers 200.
+#[test]
+fn a_route_write_whose_guarded_row_changes_in_each_attempt_is_409_write_conflict() {
+    let (server, answer) = route_update_with_conflicts(3);
+    let RouteResponse::Error { status, code, retry_after, .. } = answer else { panic!("not an error answer") };
+    assert_eq!((status, code.as_str(), retry_after), (409, "write_conflict", None));
+    assert_eq!(server.row_text("notes/notes", &test_id("n1"), "title"), Some("between 2".to_string()));
+
+    let (server, answer) = route_update_with_conflicts(1);
+    let body = json_of(&server, answer, 200);
+    assert_eq!(body["title"], "mine", "{body}");
+    assert_eq!(server.row_text("notes/notes", &test_id("n1"), "title"), Some("mine".to_string()));
 }
 
 /// The text encodes of a body (owner decision of 2026-12-21): `new Response(text)`, `Response.json(text)`,
@@ -1549,6 +1706,218 @@ fn no_decode_runs_a_js_loop_over_the_bytes() {
     assert!(over.is_empty(), "{over:?}");
 }
 
+/// The hooks of the tests of the hook context: each records the `user`, the `authority` and the `origin` of its context. A
+/// `before` hook of `notes/notes` puts them in the title and writes a row of `notes/vault`; a `beforeCommit` and an `after`
+/// hook of `notes/notes` write a row of `notes/vault` too. Each of these writes has full authority, and the `before` hook
+/// of `notes/vault` adds what it sees (the context of a hook's own write). The guard refuses each write whose context
+/// does not have the authority `user` (a guard runs only for a user's op), whose `user` is not the owner of the note (the
+/// user whose rules the op has: each write here makes a note of it), or whose `origin` is not `client` for the note of a
+/// client write (title `from-client`) and `server` for the others.
+/// `/as` and `/as-db` write as bob for the caller alice: `tx.as(bob)` in a transaction of `ctx.admin.db`, and
+/// `ctx.admin.db.as(bob)` outside a transaction.
+fn context_hooks() -> String {
+    let bob = bob_id();
+    let routes = format!(
+        "const bob = {{ id: '{bob}', role: 'member' }}
+routes.post('/as', async (request, ctx) =>
+    Response.json(await ctx.admin.db.transaction((tx) => tx.as(bob).create('notes/notes', {{ owner: bob.id }}))))
+routes.post('/as-db', async (request, ctx) => Response.json(await ctx.admin.db.as(bob).create('notes/notes', {{ owner: bob.id }})))
+"
+    );
+    format!("{CONTEXT_HOOKS}{routes}")
+}
+
+/// The part of [`context_hooks`] that names no test id.
+const CONTEXT_HOOKS: &str =
+    "const seen = (ctx) => JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority, origin: ctx.origin })
+hooks.guard('notes/notes', 'create', (ctx) => {
+    const origin = ctx.values.title === 'from-client' ? 'client' : 'server'
+    if (ctx.authority !== 'user' || ctx.user === null || ctx.user.id !== ctx.values.owner || ctx.origin !== origin) {
+        throw reject('bad_context', seen(ctx))
+    }
+})
+hooks.before('notes/notes', 'create', async (ctx) => {
+    ctx.record.title = 'before:' + seen(ctx)
+    await ctx.db.create('notes/vault', { title: 'nested:' + seen(ctx) })
+})
+hooks.beforeCommit('notes/notes', async (ctx) => { await ctx.db.create('notes/vault', { title: 'commit:' + seen(ctx) }) })
+hooks.after('notes/notes', 'create', async (ctx) => { await ctx.db.create('notes/vault', { title: 'after:' + seen(ctx) }) })
+hooks.before('notes/vault', 'create', (ctx) => { ctx.record.title = ctx.record.title + '|vault:' + seen(ctx) })
+routes.post('/user', async (request, ctx) => Response.json(await ctx.db.create('notes/notes', { owner: ctx.user.id })))
+routes.post('/admin', async (request, ctx) => Response.json(await ctx.admin.db.create('notes/notes', { owner: ctx.user.id })))
+routes.post('/user-tx', async (request, ctx) =>
+    Response.json(await ctx.db.transaction((tx) => tx.create('notes/notes', { owner: ctx.user.id }))))
+routes.post('/admin-tx', async (request, ctx) =>
+    Response.json(await ctx.admin.db.transaction((tx) => tx.create('notes/notes', { owner: ctx.user.id }))))
+";
+
+/// What a hook context records: `{"user":…,"authority":…,"origin":…}`.
+fn seen(user: Option<&str>, authority: &str, origin: &str) -> String {
+    json!({ "user": user, "authority": authority, "origin": origin }).to_string()
+}
+
+impl Server {
+    /// A client write of `user`, as the sync server makes it: the session, the guards, then the write.
+    fn client_write(&self, user: &User, ops: Vec<Op>) -> Result<(), ferrobase_data::WriteError> {
+        use ferrobase_data::ServerCode;
+        let mut session = self.pool.session(&ops).map_err(|_| ferrobase_data::WriteError::Busy)?;
+        let origin = ferrobase_data::Origin::client("context-test".to_string(), user.clone());
+        if let Some(session) = session.as_mut() {
+            let old = vec![None; ops.len()];
+            self.pool.guard(session.as_mut(), user, &origin, &ops, &old)?;
+        }
+        self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session).map(|_| ())
+    }
+
+    /// The titles of the rows of `notes/vault` after the `after` runs settled.
+    fn vault_titles(&self) -> std::collections::BTreeSet<String> {
+        self.runtime.block_on(support::settle(&self.after));
+        let rows = self.db.find_records(&Authority::Full, &collection("notes/vault"), None, &[], None).unwrap();
+        rows.into_iter()
+            .map(|row| match row.get("title") {
+                Some(Value::Text(title)) => title.clone(),
+                other => panic!("a vault row with the title {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// The note title and the vault titles of one write by alice from `origin` whose `before` hook sees the authority `before`
+/// and whose `beforeCommit` and `after` hooks see the authority `commit`; each of the three sees `origin`. The `before`
+/// hooks of the writes of the `before` and the `beforeCommit` hook (full authority) keep the caller and see the origin
+/// `hook`; that of the write of the `after` run has no caller and sees the origin `server` (a new transaction).
+fn expected(before: &str, commit: &str, origin: &str) -> (String, std::collections::BTreeSet<String>) {
+    let alice = alice_id();
+    let title = format!("before:{}", seen(Some(&alice), before, origin));
+    let vault = [
+        format!("nested:{}|vault:{}", seen(Some(&alice), before, origin), seen(Some(&alice), "full", "hook")),
+        format!("commit:{}|vault:{}", seen(Some(&alice), commit, origin), seen(Some(&alice), "full", "hook")),
+        format!("after:{}|vault:{}", seen(Some(&alice), commit, origin), seen(None, "full", "server")),
+    ];
+    (title, vault.into_iter().collect())
+}
+
+/// The hook context of a client write: the caller as `user`, the authority `user`, the origin `client`.
+#[test]
+fn the_hooks_of_a_client_write_see_the_caller_and_user_authority() {
+    let server = server(&context_hooks());
+    let row: Row = [
+        ("id".to_string(), Value::Text(test_id("c1"))),
+        ("owner".to_string(), Value::Text(alice_id())),
+        ("title".to_string(), Value::Text("from-client".to_string())),
+    ]
+    .into();
+    let written = server.client_write(&alice().user, vec![Op::Insert { collection: collection("notes/notes"), row }]);
+    assert_eq!(written, Ok(()), "the guard sees the authority user, alice as its user and the origin client");
+    let title = server.row_text("notes/notes", &test_id("c1"), "title").unwrap();
+    assert_eq!((title, server.vault_titles()), expected("user", "user", "client"));
+}
+
+/// The hook context of the writes of a route: `user` is the caller of the route for `ctx.db` and also for `ctx.admin.db`;
+/// `authority` says how the write ran. A transaction of `ctx.db` is the caller's (`user`); one of `ctx.admin.db` is
+/// `full`, also when its op runs through `tx.as(bob)`, whose `before` hook sees `user`. An op of `as(bob)` keeps the caller
+/// alice as `user`, not bob; outside a transaction (`db.as(bob)`) it is the write at depth 0, so its `beforeCommit` and
+/// `after` hooks see `user` too. Each is a write of server code: its hooks see the origin `server`.
+#[test]
+fn the_hooks_of_a_route_write_see_the_caller_and_the_authority_of_the_write() {
+    let cases = [
+        ("/user", "user", "user"),
+        ("/admin", "full", "full"),
+        ("/user-tx", "user", "user"),
+        ("/admin-tx", "full", "full"),
+        ("/as", "user", "full"),
+        ("/as-db", "user", "user"),
+    ];
+    for (path, before, commit) in cases {
+        let server = server(&context_hooks());
+        let body = json_of(&server, server.route("POST", path, Some(alice())), 200);
+        let title = server.row_text("notes/notes", body["id"].as_str().unwrap(), "title").unwrap();
+        assert_eq!((title, server.vault_titles()), expected(before, commit, "server"), "{path}");
+    }
+}
+
+/// The code of the README example of a field that server code computes ("Rules"): `total` of `notes/invoices` has the
+/// write rule `or()`. A `before` hook sets it for a create titled `before`; a `beforeCommit` hook writes it through its
+/// `db` for a create titled `commit`. The route `/total/:id` writes it through `ctx.db`, then through `ctx.admin.db`.
+const COMPUTED_FIELD: &str =
+    "hooks.before('notes/invoices', 'create', (ctx) => { if (ctx.record.title === 'before') ctx.record.total = 7 })
+hooks.beforeCommit('notes/invoices', async (ctx) => {
+    for (const change of ctx.changes) {
+        if (change.record !== null && change.record.title === 'commit' && change.record.total !== 9) {
+            await ctx.db.update('notes/invoices', change.id, { total: 9 })
+        }
+    }
+})
+const attempt = async (run) => { try { await run(); return 'ok' } catch (error) { return `${error.code} ${error.message}` } }
+routes.post('/total/:id', async (request, ctx) => Response.json({
+    user: await attempt(() => ctx.db.update('notes/invoices', ctx.params.id, { total: 5 })),
+    admin: await attempt(() => ctx.admin.db.update('notes/invoices', ctx.params.id, { total: 6 })),
+}))
+";
+
+impl Server {
+    /// The integer of the field `field` of the row `id`, or `None` for no row or no integer.
+    fn row_int(&self, name: &str, id: &str, field: &str) -> Option<i64> {
+        let row = self.db.get_record(&Authority::Full, &collection(name), &RowId::from(id)).unwrap()?;
+        match row.get(field) {
+            Some(Value::Int(number)) => Some(*number),
+            _ => None,
+        }
+    }
+}
+
+/// A row of `notes/invoices` of alice with the title `title` and, when given, the total `total`.
+fn invoice(id: &str, title: &str, total: Option<i64>) -> Row {
+    let mut row: Row = [
+        ("id".to_string(), Value::Text(test_id(id))),
+        ("owner".to_string(), Value::Text(alice_id())),
+        ("title".to_string(), Value::Text(title.to_string())),
+    ]
+    .into();
+    if let Some(total) = total {
+        row.insert("total".to_string(), Value::Int(total));
+    }
+    row
+}
+
+/// The claims of the README for a field that server code computes: a client write of `total` is `rule_denied` and names
+/// the field, a client create that leaves it out passes; `ctx.db` of a route is refused and `ctx.admin.db` passes; a
+/// `before` hook that sets `record.total` in a client write and a `beforeCommit` hook that writes it through its `db` pass.
+#[test]
+fn a_field_that_server_code_computes_is_refused_to_a_client_and_to_ctx_db_and_written_by_hooks_and_admin_db() {
+    let server = server(COMPUTED_FIELD);
+    let invoices = collection("notes/invoices");
+    let user = alice().user;
+
+    let denied = server.client_write(&user, vec![Op::Insert { collection: invoices.clone(), row: invoice("i1", "client", Some(3)) }]);
+    let Err(error) = denied else { panic!("a client create that sets total passed") };
+    assert_eq!(error.code(), "rule_denied", "{error}");
+    assert!(error.to_string().contains("\"total\""), "the message names the field: {error}");
+    assert!(server.row_text("notes/invoices", &test_id("i1"), "title").is_none());
+
+    let created = server.client_write(&user, vec![Op::Insert { collection: invoices.clone(), row: invoice("i2", "client", None) }]);
+    assert_eq!(created, Ok(()), "a client create that leaves total out passes");
+    let set: Row = [("total".to_string(), Value::Int(4))].into();
+    let denied = server.client_write(&user, vec![Op::Update { collection: invoices.clone(), id: RowId::from(test_id("i2")), set }]);
+    let Err(error) = denied else { panic!("a client update of total passed") };
+    assert_eq!(error.code(), "rule_denied", "{error}");
+    assert!(error.to_string().contains("\"total\""), "{error}");
+
+    let body = json_of(&server, server.route("POST", &format!("/total/{}", test_id("i2")), Some(alice())), 200);
+    let refused = body["user"].as_str().unwrap();
+    assert!(refused.starts_with("rule_denied ") && refused.contains("total"), "ctx.db is refused and names the field: {body}");
+    assert_eq!(body["admin"], "ok", "ctx.admin.db writes total: {body}");
+    assert_eq!(server.row_int("notes/invoices", &test_id("i2"), "total"), Some(6));
+
+    let hooked = server.client_write(&user, vec![Op::Insert { collection: invoices.clone(), row: invoice("i3", "before", None) }]);
+    assert_eq!(hooked, Ok(()), "a before hook sets total in a client write");
+    assert_eq!(server.row_int("notes/invoices", &test_id("i3"), "total"), Some(7));
+
+    let committed = server.client_write(&user, vec![Op::Insert { collection: invoices, row: invoice("i4", "commit", None) }]);
+    assert_eq!(committed, Ok(()), "a beforeCommit hook writes total through its db");
+    assert_eq!(server.row_int("notes/invoices", &test_id("i4"), "total"), Some(9));
+}
+
 /// The routes of the tests of `ctx.client`: the client as the route sees it, and the sorted names of the request headers.
 const CLIENT_ROUTES: &str = "routes.get('/client', async (_request, ctx) => Response.json({
     client: ctx.client, frozen: ctx.client === null || Object.isFrozen(ctx.client),
@@ -1610,4 +1979,92 @@ fn the_pool_drops_the_forwarded_chain_too() {
     ];
     let answer = server.route_request(client_request(&server, "/headers", None, &headers));
     assert_eq!(json_of(&server, answer, 200), json!(["x-test"]));
+}
+
+/// G121-(3), owner decision D5: the error answer of a route call that committed has the seq of its last commit, the
+/// same rule as the RPC error body. A route that throws before any write has none; a `rejected` after a write keeps its
+/// status 400 and has the seq.
+#[test]
+fn a_route_that_fails_after_a_commit_answers_its_seq() {
+    let server = server(&format!(
+        "routes.post('/written/:how', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    if (ctx.params.how === 'rejected') throw reject('bad_title', 'the title is bad')
+    throw new Error('x')
+}})
+routes.post('/early', async () => {{ throw new Error('x') }})",
+        bob = bob_id()
+    ));
+    let seq_of = |answer: RouteResponse| match answer {
+        RouteResponse::Error { status, code, seq, .. } => (status, code, seq),
+        RouteResponse::Head { status, .. } => panic!("a head answer: {status}"),
+    };
+    let thrown = seq_of(server.route("POST", "/written/thrown", Some(alice())));
+    assert_eq!(thrown, (500, "server_error".to_string(), Some(server.db.seq().unwrap())), "the seq of the create");
+    assert_eq!(seq_of(server.route("POST", "/early", Some(alice()))), (500, "server_error".to_string(), None));
+    let rejected = seq_of(server.route("POST", "/written/rejected", Some(alice())));
+    assert_eq!(rejected, (400, "rejected".to_string(), Some(server.db.seq().unwrap())));
+    assert_eq!(server.count_notes_of(&bob_id()), 2, "both creates are stored");
+}
+
+/// Owner ruling (4) of Task 5: the route's own `Response` of any status, after a commit, has the seq of the last commit
+/// before its head; one with no commit has none.
+#[test]
+fn a_route_response_after_a_commit_has_its_seq() {
+    let server = server(&format!(
+        "routes.post('/answer/:status', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    return new Response('done', {{ status: Number(ctx.params.status) }})
+}})
+routes.post('/quiet', async () => new Response('quiet'))",
+        bob = bob_id()
+    ));
+    let seq_of = |answer: RouteResponse| match answer {
+        RouteResponse::Head { status, seq, .. } => (status, seq),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    };
+    for status in [200_u16, 409] {
+        let answer = seq_of(server.route("POST", &format!("/answer/{status}"), Some(alice())));
+        assert_eq!(answer, (status, Some(server.db.seq().unwrap())), "the seq of the create, status {status}");
+    }
+    assert_eq!(seq_of(server.route("POST", "/quiet", Some(alice()))), (200, None));
+}
+
+/// Owner ruling Q1 of Task 5: a call with no signed-in caller never names its commits. A public route with no caller
+/// that writes through `ctx.admin.db` has no seq in its own answer, and none in its error answer.
+#[test]
+fn a_route_with_no_caller_names_no_seq() {
+    let server = server(&format!(
+        "routes.post('/public/:how', async (request, ctx) => {{
+    await ctx.admin.db.create('notes/notes', {{ owner: '{bob}', title: 'stored' }})
+    if (ctx.params.how === 'fails') throw new Error('x')
+    return new Response('done')
+}}, {{ public: true }})",
+        bob = bob_id()
+    ));
+    match server.route("POST", "/public/answers", None) {
+        RouteResponse::Head { status, seq, .. } => assert_eq!((status, seq), (200, None)),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    }
+    match server.route("POST", "/public/fails", None) {
+        RouteResponse::Error { status, seq, .. } => assert_eq!((status, seq), (500, None)),
+        RouteResponse::Head { status, .. } => panic!("a head answer: {status}"),
+    }
+    assert_eq!(server.count_notes_of(&bob_id()), 2, "both creates are stored");
+}
+
+/// The seq of a route answer can come from the commit of a `db.transaction`, not only from a write outside one.
+#[test]
+fn a_route_answer_has_the_seq_of_a_transaction_commit() {
+    let server = server(&format!(
+        "routes.post('/tx', async (request, ctx) => {{
+    await ctx.admin.db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ owner: '{bob}', title: 'in tx' }}) }})
+    return new Response('done')
+}})",
+        bob = bob_id()
+    ));
+    match server.route("POST", "/tx", Some(alice())) {
+        RouteResponse::Head { status, seq, .. } => assert_eq!((status, seq), (200, Some(server.db.seq().unwrap()))),
+        RouteResponse::Error { status, code, .. } => panic!("an error answer: {status} {code}"),
+    }
 }

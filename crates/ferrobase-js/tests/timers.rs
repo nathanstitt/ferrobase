@@ -72,13 +72,7 @@ fn server(body: &str) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(0);
-    let options = Options {
-        durability: Durability::Off,
-        on_commit: Box::new(pool.after_listener()),
-        hook_timer: timer.clone(),
-        clock: Arc::new(clock.clone()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(clock.clone()), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -119,11 +113,11 @@ impl Server {
         .into();
         let ops = vec![Op::Insert { collection: ferrobase_data::CollectionName::parse("notes/notes").unwrap(), row }];
         let mut session = self.pool.session(&ops).map_err(|_| ferrobase_data::WriteError::Busy)?;
+        let origin = Origin::client("timers-test".to_string(), user.clone());
         if let Some(session) = session.as_mut() {
             let old = vec![None];
-            self.pool.guard(session.as_mut(), &user, "timers-test", &ops, &old)?;
+            self.pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
         }
-        let origin = Origin::new("timers-test".to_string(), Some(user.clone()));
         self.db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
     }
 }

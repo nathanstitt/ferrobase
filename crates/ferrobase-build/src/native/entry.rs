@@ -41,13 +41,21 @@ pub(crate) struct NativeEntry {
 }
 
 impl NativeEntry {
-    /// The entry of the routes of `scan` in `app`, for the packages `client`.
+    /// The entry of the routes of `scan` in `app`, for the packages `client` and the build identity `build`, with the map
+    /// of the imports by npm name `imports`.
     ///
     /// # Errors
     ///
     /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
-    pub(crate) fn of(app: &Path, scan: &RouteScan, mode: NativeMode, client: &[ClientPackage]) -> Result<Self, BuildError> {
-        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client)?;
+    pub(crate) fn of(
+        app: &Path,
+        scan: &RouteScan,
+        mode: NativeMode,
+        client: &[ClientPackage],
+        build: &ferrobase_data::BuildIdentity,
+        imports: crate::PackageImports,
+    ) -> Result<Self, BuildError> {
+        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client, &scan.mounts, build)?;
         Ok(Self {
             packages_code: code,
             schemas_code: schemas,
@@ -55,8 +63,8 @@ impl NativeEntry {
             package_ids: ids,
             help_warnings: warnings,
             code: entry_module(&scan.routes, mode),
-            mounts: RouteMounts::of(app, &scan.routes, client)?,
-            owners: ClientOwners::new(app, client)?,
+            mounts: RouteMounts::of(app, &scan.routes, client, &scan.mounts)?,
+            owners: ClientOwners::new(app, client, imports)?,
         })
     }
 }

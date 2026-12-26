@@ -2,8 +2,10 @@
 //! started and of the orgs that each holds.
 //!
 //! The shard key is `(app, binary)`: the canonical path of the app directory of the org (`app_dirs[row.app]`), and the
-//! SHA-256 of the `ferrobase` binary that the router read at its start. An org of a shared plan goes to the shard of its
-//! key with the fewest orgs below its cap; when none has room, a new shard starts (one start at a time for each key). An
+//! SHA-256 of the binary of the org (`orgs.binary`, a file of `bin/`, plan 9-3 ruling 29), or of the `ferrobase` binary
+//! that the router read at its start when the org has none. An org of a shared plan goes to the shard of its key with
+//! the fewest orgs below its cap whose `shard.memoryMb` still holds the org (each org counts the MiB of its plan, with
+//! the plan's idle runtimes); when none has room, a new shard starts (one start at a time for each key). An
 //! org of a plan that does not share gets a shard of its own (cap 1). The decision is made at each open and is never
 //! stored (ruling 9).
 //!
@@ -22,7 +24,8 @@ use std::{
 use ferrobase_sync::time::Timer;
 
 use crate::{
-    settings::{PlanSettings, RouterSettings},
+    binaries::BinaryHash,
+    settings::{PlanSettings, RouterSettings, ShardsSettings},
     store::OrgRow,
     supervise::{ShardHandle, ShardKey, Shards, SuperviseError},
 };
@@ -63,6 +66,31 @@ pub enum PlaceError {
     /// A shard holds the org already: the caller must close it there first.
     #[error("the shard {0} holds the org")]
     Held(String),
+    /// The named shard of a move does not run, drains, or has no room for the org (9-3 ruling 24 (d)).
+    #[error("the shard {0} does not run, drains, or has no room for the org")]
+    NamedShard(String),
+}
+
+/// Which shards an open may use (9-3 ruling 24 (d)). A shard that drains is never used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShardChoice {
+    /// Each shard of the key of the org.
+    Any,
+    /// Each shard of the key of the org but the shard of this generation (the source of a move); a new shard can start.
+    Except(u64),
+    /// Only the running shard with this name; no new shard starts.
+    Named(String),
+}
+
+impl ShardChoice {
+    /// True when the shard `placed` of `generation` is one of this choice.
+    fn takes(&self, generation: u64, placed: &Placed) -> bool {
+        match self {
+            ShardChoice::Any => true,
+            ShardChoice::Except(source) => generation != *source,
+            ShardChoice::Named(name) => placed.handle.name == *name,
+        }
+    }
 }
 
 /// The 32 bytes of the lower hex SHA-256 `hex` (as `privileged::sha256_file` gives it), or `None` for another text.
@@ -92,10 +120,44 @@ struct Placed {
     solo_for: Option<String>,
     /// The orgs that the shard holds or opens now.
     orgs: BTreeSet<String>,
+    /// The memory that each org of `orgs` counts in the shard, in MiB (`ShardsSettings::plan_org_memory_mb`).
+    org_mb: BTreeMap<String, u64>,
     /// True after a `shard_full` or `memory_full` answer, until an org leaves the shard.
     full: bool,
     /// True when the shard ended or ends: no org goes there, and the entry goes when it holds no org.
     ending: bool,
+    /// True while `shard drain` moves its orgs away (9-3 ruling 26): no new org goes there.
+    draining: bool,
+}
+
+impl Placed {
+    /// True when this shard can take the org `slug`, which counts `need_mb`, of the key `key` of a plan that shares or
+    /// not (`shared`): it runs (no end began, it does not drain), it has the key, it is of the same kind (for a plan that
+    /// does not share, the shard of this org), and it has room ([`Placed::has_room`]). The one rule of
+    /// [`Placement::pick`] and [`Placement::fits`].
+    fn takes_org(&self, key: &ShardKey, slug: &str, shared: bool, need_mb: u64, shard_memory_mb: u64) -> bool {
+        self.shared == shared
+            && (shared || self.solo_for.as_deref() == Some(slug))
+            && self.handle.key == *key
+            && !self.ending
+            && !self.draining
+            && !self.handle.has_ended()
+            && !self.full
+            && self.has_room(need_mb, shard_memory_mb)
+    }
+
+    /// True when the shard can take one more org that counts `need_mb`: it holds fewer than its cap, and for a shared
+    /// shard its orgs and the new one fit in `shard_memory_mb`, as the shard counts them at the open.
+    fn has_room(&self, need_mb: u64, shard_memory_mb: u64) -> bool {
+        let used = self.org_mb.values().fold(0_u64, |sum, mb| sum.saturating_add(*mb));
+        self.orgs.len() < self.handle.cap && (!self.shared || used.saturating_add(need_mb) <= shard_memory_mb)
+    }
+
+    /// The shard holds `slug`, which counts `need_mb`.
+    fn hold(&mut self, slug: &str, need_mb: u64) {
+        self.orgs.insert(slug.to_string());
+        self.org_mb.insert(slug.to_string(), need_mb);
+    }
 }
 
 /// One shard of the table as `shard list` shows it (R-11-2).
@@ -120,10 +182,14 @@ pub struct ShardView {
     pub cap: usize,
     /// The orgs that it holds or opens now.
     pub orgs: BTreeSet<String>,
-    /// True when it holds `cap` orgs, or after a `shard_full` or `memory_full` answer until an org leaves it.
+    /// True when it holds `cap` orgs, or after a `shard_full` or `memory_full` answer until an org leaves it: the view sets
+    /// it to `full || orgs >= cap`, and it does not count the memory room of the shard (an org of a larger plan can still
+    /// find no room in a shard that is not `full`).
     pub full: bool,
     /// True when it ended or ends: no org goes there.
     pub ending: bool,
+    /// True while `shard drain` moves its orgs away: no new org goes there.
+    pub draining: bool,
 }
 
 /// The table of the placement.
@@ -144,6 +210,8 @@ struct Inner {
     shards: Shards,
     timer: Arc<dyn Timer>,
     cap: usize,
+    /// The sizes of the shards: the memory of an org of a plan, and `shard.memoryMb`.
+    sizes: ShardsSettings,
     binary: [u8; 32],
     /// The canonical path of each app directory, by app name.
     apps: BTreeMap<String, PathBuf>,
@@ -161,6 +229,7 @@ impl State {
     fn drop_org(&mut self, slug: &str, generation: u64) {
         let Some(placed) = self.live.get_mut(&generation) else { return };
         placed.orgs.remove(slug);
+        placed.org_mb.remove(slug);
         if placed.ending && placed.orgs.is_empty() {
             self.live.remove(&generation);
             for excluded in self.excluded.values_mut() {
@@ -214,6 +283,7 @@ impl Placement {
             shards,
             timer,
             cap: settings.shards.cap,
+            sizes: settings.shards.clone(),
             binary,
             apps,
             state: Mutex::new(State::default()),
@@ -254,8 +324,44 @@ impl Placement {
                 orgs: placed.orgs.clone(),
                 full: placed.full || placed.orgs.len() >= placed.handle.cap,
                 ending: placed.ending || placed.handle.has_ended(),
+                draining: placed.draining,
             })
             .collect()
+    }
+
+    /// Marks the running shard `name` as draining (9-3 ruling 26): from now on no org goes there. Gives its handle and
+    /// the orgs that it holds now; `None` when no running shard has the name.
+    #[must_use]
+    pub fn drain(&self, name: &str) -> Option<(ShardHandle, BTreeSet<String>)> {
+        let mut state = lock(&self.inner.state);
+        let placed = state.live.values_mut().find(|placed| placed.handle.name == name && !placed.ending && !placed.handle.has_ended())?;
+        placed.draining = true;
+        Some((placed.handle.clone(), placed.orgs.clone()))
+    }
+
+    /// True when a shard named `name` runs and does not drain: the named target of a move.
+    #[must_use]
+    pub fn runs(&self, name: &str) -> bool {
+        self.named(name, |_| true)
+    }
+
+    /// True when the running shard `name` (not ending, not draining) can take the org `row` of the plan `plan`: the key
+    /// of the org, a shard of the same kind (for a plan that does not share, the shard of this org), and room by its cap
+    /// and its memory (9-3 ruling 24 (d)). The open checks it again in [`Placement::shard_for_in`].
+    #[must_use]
+    pub fn fits(&self, name: &str, row: &OrgRow, plan: &PlanSettings) -> bool {
+        let Ok(key) = self.key_of(row) else { return false };
+        let need_mb = self.inner.sizes.plan_org_memory_mb(plan);
+        let shard_memory_mb = self.inner.sizes.shard_memory_mb();
+        self.named(name, |placed| placed.takes_org(&key, &row.slug, plan.shared, need_mb, shard_memory_mb))
+    }
+
+    /// True when the running shard `name` (not ending, not draining) passes `check`.
+    fn named(&self, name: &str, check: impl Fn(&Placed) -> bool) -> bool {
+        lock(&self.inner.state)
+            .live
+            .values()
+            .any(|placed| placed.handle.name == name && !placed.ending && !placed.draining && !placed.handle.has_ended() && check(placed))
     }
 
     /// The shard `generation` when it runs and holds no org: it leaves the table, so no org goes there again, and the
@@ -312,14 +418,16 @@ impl Placement {
         Some(Duration::from_millis(u64::try_from(until.saturating_sub(now)).unwrap_or(0)))
     }
 
-    /// The shard key of the org `row` (ruling 44).
+    /// The shard key of the org `row` (ruling 44): its app, and its binary (`orgs.binary`, 9-3 ruling 29) or the default
+    /// binary.
     ///
     /// # Errors
     ///
     /// [`PlaceError::UnknownApp`].
     pub fn key_of(&self, row: &OrgRow) -> Result<ShardKey, PlaceError> {
         let app = self.inner.apps.get(&row.app).ok_or_else(|| PlaceError::UnknownApp(row.app.clone()))?;
-        Ok(ShardKey { app: app.clone(), binary: self.inner.binary })
+        let binary = row.binary.as_deref().and_then(binary_key).unwrap_or(self.inner.binary);
+        Ok(ShardKey { app: app.clone(), binary })
     }
 
     /// The shard for the org `row` of the plan `plan` (ruling 8): the shared shard of its key with the fewest orgs below
@@ -330,6 +438,17 @@ impl Placement {
     ///
     /// A [`PlaceError`]; then the table does not hold the org.
     pub async fn shard_for(&self, row: &OrgRow, plan: &PlanSettings) -> Result<ShardHandle, PlaceError> {
+        self.shard_for_in(row, plan, &ShardChoice::Any).await
+    }
+
+    /// [`Placement::shard_for`] with only the shards of `choice` (9-3 ruling 24 (d)): a move excludes its source, or
+    /// names its target. A [`ShardChoice::Named`] shard that has no room is [`PlaceError::NamedShard`]; no shard starts
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// A [`PlaceError`]; then the table does not hold the org.
+    pub async fn shard_for_in(&self, row: &OrgRow, plan: &PlanSettings, choice: &ShardChoice) -> Result<ShardHandle, PlaceError> {
         let slug = row.slug.as_str();
         if let Some(retry_after) = self.backing_off(slug) {
             return Err(PlaceError::BackOff { retry_after });
@@ -338,8 +457,14 @@ impl Placement {
             return Err(PlaceError::Held(holder.name));
         }
         let key = self.key_of(row)?;
-        if let Some(handle) = self.pick(&key, slug, plan.shared) {
+        // The org counts its plan's idle runtimes, as the shard counts them at the open: a shard that is full for that
+        // size does not get the org (no `memory_full` later).
+        let need_mb = self.inner.sizes.plan_org_memory_mb(plan);
+        if let Some(handle) = self.pick(&key, slug, plan.shared, need_mb, choice) {
             return Ok(handle);
+        }
+        if let ShardChoice::Named(name) = choice {
+            return Err(PlaceError::NamedShard(name.clone()));
         }
         let start = {
             let mut starts = lock(&self.inner.starts);
@@ -347,13 +472,15 @@ impl Placement {
         };
         let _start = start.lock().await;
         // A start of the same key that ended while this one waited can have made room.
-        if let Some(handle) = self.pick(&key, slug, plan.shared) {
+        if let Some(handle) = self.pick(&key, slug, plan.shared, need_mb, choice) {
             return Ok(handle);
         }
         let cap = if plan.shared { self.inner.cap } else { 1 };
-        let handle = match self.inner.shards.start(&key, cap).await {
+        // A key of another binary than the default one starts `bin/ferrobase-<hex>` (9-3 ruling 29).
+        let file = (key.binary != self.inner.binary).then(|| BinaryHash::of_bytes(&key.binary));
+        let handle = match self.inner.shards.start_with(&key, cap, file).await {
             Ok(handle) => handle,
-            Err(error) => return Err(self.start_error(&key, slug, error)),
+            Err(error) => return Err(self.start_error(&key, slug, need_mb, error)),
         };
         {
             let mut state = lock(&self.inner.state);
@@ -362,8 +489,10 @@ impl Placement {
                 shared: plan.shared,
                 solo_for: (!plan.shared).then(|| slug.to_string()),
                 orgs: BTreeSet::from([slug.to_string()]),
+                org_mb: BTreeMap::from([(slug.to_string(), need_mb)]),
                 full: false,
                 ending: false,
+                draining: false,
             };
             state.live.insert(handle.generation, placed);
         }
@@ -378,32 +507,30 @@ impl Placement {
 
     /// The live shard of `key` for `slug` with room and the fewest orgs, which then holds `slug`: for a plan that
     /// shares (`shared`), a shared shard; else the empty shard of its own that `slug` had before (M1). A shard whose end
-    /// began is never picked (checklist 8).
-    fn pick(&self, key: &ShardKey, slug: &str, shared: bool) -> Option<ShardHandle> {
+    /// began is never picked (checklist 8), nor a shard that drains or that `choice` does not take. The org counts
+    /// `need_mb` in the room of the shard.
+    fn pick(&self, key: &ShardKey, slug: &str, shared: bool, need_mb: u64, choice: &ShardChoice) -> Option<ShardHandle> {
+        let shard_memory_mb = self.inner.sizes.shard_memory_mb();
         let mut state = lock(&self.inner.state);
         let excluded = state.excluded.get(slug).cloned().unwrap_or_default();
         let generation = state
             .live
             .iter()
             .filter(|(generation, placed)| {
-                placed.shared == shared
-                    && (shared || placed.solo_for.as_deref() == Some(slug))
-                    && placed.handle.key == *key
-                    && !placed.ending
-                    && !placed.handle.has_ended()
-                    && !placed.full
-                    && placed.orgs.len() < placed.handle.cap
+                placed.takes_org(key, slug, shared, need_mb, shard_memory_mb)
+                    && choice.takes(**generation, placed)
                     && !excluded.contains(*generation)
             })
             .min_by_key(|(generation, placed)| (placed.orgs.len(), **generation))
             .map(|(generation, _)| *generation)?;
         let placed = state.live.get_mut(&generation)?;
-        placed.orgs.insert(slug.to_string());
+        placed.hold(slug, need_mb);
         Some(placed.handle.clone())
     }
 
-    /// The error of a failed start of a shard of `key` for `slug`.
-    fn start_error(&self, key: &ShardKey, slug: &str, error: SuperviseError) -> PlaceError {
+    /// The error of a failed start of a shard of `key` for `slug`, which counts `need_mb`.
+    fn start_error(&self, key: &ShardKey, slug: &str, need_mb: u64, error: SuperviseError) -> PlaceError {
+        let shard_memory_mb = self.inner.sizes.shard_memory_mb();
         match error {
             SuperviseError::BackOff { retry_after } => PlaceError::BackOff { retry_after },
             SuperviseError::NoSlot => PlaceError::NoSlot,
@@ -413,7 +540,7 @@ impl Placement {
                 let room_excluded = state.live.iter().any(|(generation, placed)| {
                     placed.shared
                         && placed.handle.key == *key
-                        && placed.orgs.len() < placed.handle.cap
+                        && placed.has_room(need_mb, shard_memory_mb)
                         && excluded.is_some_and(|excluded| excluded.contains(generation))
                 });
                 if room_excluded { PlaceError::Excluded } else { PlaceError::StartFailed(error.to_string()) }

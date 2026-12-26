@@ -6,9 +6,6 @@ use hyper::{HeaderMap, Uri, header::HOST};
 
 use crate::store::{ARCHIVED_PREFIX, RESERVED_SLUGS};
 
-/// The longest host name, in bytes.
-const MAX_HOST: usize = 253;
-
 /// The route of a host name (ruling 13).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostRoute {
@@ -84,15 +81,7 @@ pub fn normal_host(text: &str) -> Option<String> {
         return Some(name.to_ascii_lowercase());
     }
     let name = name.strip_suffix('.').unwrap_or(name);
-    let valid = !name.is_empty()
-        && name.len() <= MAX_HOST
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                && !label.starts_with('-')
-        });
-    valid.then(|| name.to_ascii_lowercase())
+    ferrobase_shard_protocol::is_dns_name(name).then(|| name.to_ascii_lowercase())
 }
 
 /// The route of the normal host `host` below the base domain `base` (ruling 13).

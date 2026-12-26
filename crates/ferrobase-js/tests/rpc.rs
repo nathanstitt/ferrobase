@@ -26,7 +26,8 @@ const SCHEMA: &str = r#"{
         "notes": {
             "fields": {
                 "title": { "type": "text", "required": false },
-                "owner": { "type": "text", "required": true }
+                "owner": { "type": "text", "required": true },
+                "data": { "type": "json", "required": false }
             },
             "indexes": [],
             "rules": {
@@ -66,11 +67,16 @@ fn user(name: &str, role: &str) -> User {
 
 /// Alice, a member, who signed in with a session (no scopes).
 fn alice() -> RouteIdentity {
-    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 fn settings() -> PoolSettings {
@@ -81,6 +87,7 @@ struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<ferrobase_js::Jobs>,
     runtime: tokio::runtime::Runtime,
     events: support::Events,
 }
@@ -90,20 +97,19 @@ fn server(code: &str) -> Server {
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
+    server_on(bundle(&format!("{PRELUDE}{code}")), settings)
+}
+
+fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -111,7 +117,11 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
     pool.attach(db.clone());
     pool.attach_token_key(Arc::new(FixedKey));
     let runtime = tokio_runtime_with(&events);
-    Server { _dir: dir, db, pool, runtime, events }
+    let after = {
+        let _in = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Server { _dir: dir, db, pool, after, runtime, events }
 }
 
 /// The keys of `codes` and `tokens`: a keyed hash with fixed keys.
@@ -249,16 +259,38 @@ rpc.define('notes.ping', () => 'pong')",
     assert_eq!(server.ok("notes.ping", Json::Null).value, json!("pong"));
 }
 
-/// P2: the context has the caller, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.
+/// Ruling 16 of user-sql-read: a function of `rpc.define` reads with `ctx.db.read` as a route does, so it has the route
+/// memory of its package (`routeMemoryMb`): its runtime and its `read.all` cap are 64 MiB in a package with
+/// `routeMemoryMb: 64`. A function of a package with no value has the memory of a call (16 MiB).
+#[test]
+fn a_function_has_the_route_memory_of_its_package() {
+    const MEMORY: &str =
+        "rpc.define('notes.memory', async () => JSON.parse(await __test.request(JSON.stringify({ op: 'test.memory' }))).memoryBytes)";
+    let mut raised = bundle(&format!("{PRELUDE}{MEMORY}"));
+    raised.route_memory.insert(PackageName::parse("notes").unwrap(), 64 * 1024 * 1024);
+    let raised = server_on(raised, settings());
+    assert_eq!(raised.ok("notes.memory", Json::Null).value, json!(64 * 1024 * 1024), "a function of a package with routeMemoryMb: 64");
+    let normal = server(MEMORY);
+    assert_eq!(normal.ok("notes.memory", Json::Null).value, json!(support::CALL_MEMORY), "a function of a package with no routeMemoryMb");
+}
+
+/// P2: the context has the caller, its session, `db`, `admin`, `auth` and the call id, and no `params` and no `route`.
 #[test]
 fn ctx_has_the_route_fields_and_the_call_id() {
     let server = server(
-        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, keys: Object.keys(ctx).sort(), args }))",
+        "rpc.define('notes.ctx', (args, ctx) => ({ id: ctx.user.id, role: ctx.user.role, call: ctx.call.id, session: ctx.session, keys: Object.keys(ctx).sort(), args }))",
     );
     let answer = server.ok("notes.ctx", json!({ "a": [1, 2] }));
     assert_eq!(
         answer.value,
-        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "auth", "call", "client", "db", "limit", "user"], "args": { "a": [1, 2] } })
+        json!({
+            "id": alice_id(),
+            "role": "member",
+            "call": "call-1",
+            "session": { "kind": "user", "package": null, "reason": null },
+            "keys": ["admin", "auth", "call", "client", "db", "limit", "session", "user"],
+            "args": { "a": [1, 2] },
+        })
     );
     assert_eq!(answer.seq, None);
 }
@@ -406,6 +438,25 @@ fn a_throw_is_server_error() {
     assert!(server.events.named("route_failed").is_empty(), "{:?}", server.events.all());
 }
 
+/// G121-(3), ruling R21: a function that runs out of memory after a write ends `OutOfMemory` with the seq of the write,
+/// and the log has one `error` event `rpc_failed`, as a route has `route_failed`.
+#[test]
+fn an_rpc_that_runs_out_of_memory_logs_rpc_failed() {
+    let server = server(
+        "rpc.define('notes.fills', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { owner: ctx.user.id, title: 'stored' })
+    const a = []
+    for (;;) a.push({ i: a.length })
+})",
+    );
+    let failure = server.failed("notes.fills", Json::Null);
+    assert_eq!((&*failure.error, failure.seq), (&CallError::OutOfMemory, Some(server.db_seq())));
+    let failed = server.events.named("rpc_failed");
+    assert_eq!(failed.len(), 1, "{:?}", server.events.all());
+    assert_eq!(failed[0].level, tracing::Level::ERROR);
+    assert_eq!(failed[0].message, "rpc_failed: the function ran out of memory");
+}
+
 const LEAKS: &str = "
 rpc.define('notes.badSql', async (args, ctx) => { await ctx.admin.db.sql`SELECT * FROM secret_table_name` })
 rpc.define('notes.storage', () => { throw __test.fail('storage', 'disk I/O error at /var/secret/path') })
@@ -475,7 +526,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
-    let bundle = Bundle::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
+    let bundle = support::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
     RuntimeThread::start(&bundle, &untimed()).unwrap_or_else(|error| panic!("the load failed: {error}"))
 }
 
@@ -931,4 +982,145 @@ fn two_loads_that_differ_only_in_a_scope_are_registration_differs() {
         ferrobase_js::CallEnd::LoadFailed("registration_differs".to_string()),
         "the scope of the thread: {drawn}; the call load draws a scope in [2000, 3000)"
     );
+}
+
+/// `ctx.db.read` of a function (plan user-sql-read): a read with SQL as the caller, with the read rule of the caller. The
+/// twin: `ctx.admin.db` sees both notes.
+#[test]
+fn a_function_reads_with_sql_as_its_caller() {
+    let server = server(
+        "rpc.define('notes.titles', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { title: 'mine', owner: ctx.user.id })
+    await ctx.admin.db.create('notes/notes', { title: 'theirs', owner: args.other })
+    const own = await ctx.db.read(async (read) => read.all(read.sql`SELECT title FROM ${read.table('notes/notes')} ORDER BY title`))
+    return { own: own.map((row) => row.title), all: (await ctx.admin.db.find('notes/notes', {})).length }
+})",
+    );
+    let answer = server.ok("notes.titles", json!({ "other": test_id("bob") }));
+    assert_eq!(answer.value, json!({ "own": ["mine"], "all": 2 }));
+}
+
+/// The hooks of the test of the hook context of `rpc.define`, as `CONTEXT_HOOKS` of `route_calls.rs`: the `before` hook of
+/// `notes/notes` puts the `user`, the `authority` and the `origin` of its context in the title and writes a row of
+/// `notes/vault`; the `beforeCommit` and the `after` hook write a row of `notes/vault` too. Each of these writes has full
+/// authority, and the `before` hook of `notes/vault` adds what it sees. Each function answers the title of its note.
+const RPC_CONTEXT_HOOKS: &str = "import { hooks } from 'ferrobase:server'
+const seen = (ctx) => JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority, origin: ctx.origin })
+hooks.before('notes/notes', 'create', async (ctx) => {
+    ctx.record.title = 'before:' + seen(ctx)
+    await ctx.db.create('notes/vault', { title: 'nested:' + seen(ctx) })
+})
+hooks.beforeCommit('notes/notes', async (ctx) => { await ctx.db.create('notes/vault', { title: 'commit:' + seen(ctx) }) })
+hooks.after('notes/notes', 'create', async (ctx) => { await ctx.db.create('notes/vault', { title: 'after:' + seen(ctx) }) })
+hooks.before('notes/vault', 'create', (ctx) => { ctx.record.title = ctx.record.title + '|vault:' + seen(ctx) })
+rpc.define('notes.userMake', async (args, ctx) => (await ctx.db.create('notes/notes', { owner: ctx.user.id })).title)
+rpc.define('notes.adminMake', async (args, ctx) => (await ctx.admin.db.create('notes/notes', { owner: ctx.user.id })).title)
+rpc.define('notes.userTx', async (args, ctx) =>
+    (await ctx.db.transaction((tx) => tx.create('notes/notes', { owner: ctx.user.id }))).title)
+";
+
+impl Server {
+    /// The titles of the rows of `notes/vault` after the `after` runs settled.
+    fn vault_titles(&self) -> std::collections::BTreeSet<String> {
+        self.runtime.block_on(support::settle(&self.after));
+        let rows = self.db.find_records(&Authority::Full, &collection("notes/vault"), None, &[], None).unwrap();
+        rows.into_iter()
+            .map(|row| match row.get("title") {
+                Some(Value::Text(title)) => title.clone(),
+                other => panic!("a vault row with the title {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// The hook context of a write of `rpc.define`: `user` is the caller for `ctx.db`, for `ctx.db.transaction` and for
+/// `ctx.admin.db`; `authority` is `user` for the first two and `full` for the last, in the `before`, the `beforeCommit`
+/// and the `after` hook; each of the three sees the origin `server` (a write of server code). The `before` hooks of the
+/// writes of the `before` and the `beforeCommit` hook (full authority) keep the caller and see the origin `hook`; that of
+/// the write of the `after` run has no caller and sees the origin `server`.
+#[test]
+fn the_hooks_of_an_rpc_write_see_the_caller_and_the_authority_of_the_write() {
+    let alice = alice_id();
+    let seen =
+        |user: Option<&str>, authority: &str, origin: &str| json!({ "user": user, "authority": authority, "origin": origin }).to_string();
+    for (name, authority) in [("notes.userMake", "user"), ("notes.adminMake", "full"), ("notes.userTx", "user")] {
+        let server = server(RPC_CONTEXT_HOOKS);
+        let title = format!("before:{}", seen(Some(&alice), authority, "server"));
+        assert_eq!(server.ok(name, Json::Null).value, json!(title), "{name}");
+        let vault: std::collections::BTreeSet<String> = [
+            format!("nested:{}|vault:{}", seen(Some(&alice), authority, "server"), seen(Some(&alice), "full", "hook")),
+            format!("commit:{}|vault:{}", seen(Some(&alice), authority, "server"), seen(Some(&alice), "full", "hook")),
+            format!("after:{}|vault:{}", seen(Some(&alice), authority, "server"), seen(None, "full", "server")),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(server.vault_titles(), vault, "{name}");
+    }
+}
+
+/// The functions of the token tests: each builds an object in JS whose key is `key`, with the JSON text of `{"a":1}` as
+/// its value. `notes.tokenRow` writes it in the json field `data` and gives the code and the message of a refusal;
+/// `notes.tokenResult` gives it as the result.
+const TOKENS: &str = "
+rpc.define('notes.tokenRow', async ({ key, title }, ctx) => {
+    try {
+        await ctx.db.create('notes/notes', { owner: ctx.user.id, title, data: { [key]: '{\"a\":1}' } })
+        return 'stored'
+    } catch (error) {
+        return { code: error.code, message: error.message }
+    }
+})
+rpc.define('notes.tokenResult', ({ key }) => ({ [key]: '{\"a\":1}' }))
+";
+
+impl Server {
+    /// The stored text of the json field `data` of each row of the title `title`.
+    fn data_of(&self, title: &str) -> Vec<Option<String>> {
+        let title = title.to_string();
+        self.db
+            .read_for_tests(move |conn| {
+                let mut statement = conn.prepare("SELECT data FROM \"notes_notes\" WHERE title = ?1")?;
+                statement.query_map([title], |row| row.get(0))?.collect::<Result<Vec<Option<String>>, _>>()
+            })
+            .unwrap()
+    }
+}
+
+/// A row whose json field holds the serde_json `RawValue` token object, built in JS, is refused as each db request that
+/// is not a JSON object is (`server_error`, a defect of the request), and no row is stored: the parse of the request must
+/// not put the JSON of the string in its place. A key that only looks like the token is stored as it is.
+#[test]
+fn a_db_request_with_the_raw_value_token_key_is_refused() {
+    let server = server(TOKENS);
+    let refused = server.ok("notes.tokenRow", json!({ "key": "$serde_json::private::RawValue", "title": "token" })).value;
+    assert_eq!(refused["code"], "server_error", "the token key: {refused}");
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(message.contains("the request is not a JSON object"), "{message}");
+    assert!(message.contains("the JSON has a key that is reserved"), "{message}");
+    assert!(server.data_of("token").is_empty(), "the token key stored no row");
+
+    let similar = server.ok("notes.tokenRow", json!({ "key": "$serde_json::private::RawValue ", "title": "similar" })).value;
+    assert_eq!(similar, json!("stored"));
+    let stored = server.data_of("similar");
+    let values: Vec<Json> = stored.iter().flatten().map(|text| serde_json::from_str(text).unwrap()).collect();
+    assert_eq!(values, vec![json!({ "$serde_json::private::RawValue ": "{\"a\":1}" })], "a similar key is stored as it is");
+}
+
+/// An rpc result that holds the `RawValue` token object reaches the caller as the failure of a result that cannot be
+/// read (`server_error` with the fixed message, a `rpc_failed` line), never as the JSON of its string. A key that only
+/// looks like the token is the result as it is.
+#[test]
+fn an_rpc_result_with_the_raw_value_token_key_is_a_failure() {
+    let server = server(TOKENS);
+    let result = server.call("notes.tokenResult", json!({ "key": "$serde_json::private::RawValue" }), alice());
+    assert!(result.is_err(), "the token key must fail; it gave {result:?}");
+    let (code, reason, field, message) = thrown(&result.unwrap_err());
+    assert_eq!(code.as_deref(), Some("server_error"));
+    assert_eq!((reason, field), (None, None));
+    assert_eq!(message, "the server could not answer this request");
+    let failed = server.events.named("rpc_failed");
+    assert!(failed.iter().any(|event| event.message.contains("the result of a function is not JSON")), "{:?}", server.events.all());
+
+    let similar = server.ok("notes.tokenResult", json!({ "key": "$serde_json::private::RawValue " })).value;
+    assert_eq!(similar, json!({ "$serde_json::private::RawValue ": "{\"a\":1}" }));
 }

@@ -11,7 +11,7 @@ use crate::dav_support;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use dav_support::{DavAnswer, DavApp, DavClient};
+use dav_support::{DavAnswer, DavApp, DavClient, replace_in};
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 use sha2::Digest as _;
@@ -36,14 +36,6 @@ fn etag_of(bytes: &[u8]) -> String {
     let etag = format!("\"{hash}\"");
     assert_eq!(etag.len(), 34);
     etag
-}
-
-/// `text` of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
-fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
-    let file = app.join(path);
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains(from), "{path} has no {from}");
-    std::fs::write(&file, text.replace(from, to)).unwrap();
 }
 
 /// A copy whose `drive` package starts no `drive-mark` job: the marks below a folder that DAV deletes come from `dav`

@@ -29,7 +29,7 @@ use axum::response::Response;
 use axum::routing::{any, get, post};
 use bytes::{Bytes, BytesMut};
 use ferrobase_auth::http::PlainHttpPeers;
-use ferrobase_data::{Clock, CollectionName, Database, ServerCode, User};
+use ferrobase_data::{BuildIdentity, Clock, CollectionName, Database, ServerCode, User};
 use ferrobase_js::{RouteScopes, ScopeNeed};
 use ferrobase_sync::auth::{Binding, Identity};
 use ferrobase_sync::calls::Calls;
@@ -44,6 +44,7 @@ use ferrobase_packages::package_auth::BearerRefusal;
 use zeroize::Zeroizing;
 
 use crate::files_http::FileService;
+use crate::operator_http::OperatorService;
 use crate::routes_http::{
     AnswerCode, DrainLimits, RouteCaller, admit_request, api_caller, bearer, before, busy, closing, drain_later_with, finish, refuse,
     refused_in,
@@ -62,7 +63,7 @@ const BODY_WAIT: Duration = Duration::from_secs(60);
 const DRAIN: DrainLimits = DrainLimits { bytes: 2 * 1024 * 1024, wait: Duration::from_secs(5), idle: Duration::from_secs(5) };
 
 /// The name of the header of the request id.
-const REQUEST_ID: &str = "x-request-id";
+pub(crate) const REQUEST_ID: &str = "x-request-id";
 
 /// What a request of the API works on: the values of the backend of now.
 #[derive(Clone)]
@@ -73,6 +74,8 @@ pub struct ApiBackend {
     pub code: Arc<dyn ServerCode>,
     /// The functions of the server code.
     pub calls: Arc<dyn Calls>,
+    /// The build of the server code.
+    pub build: BuildIdentity,
 }
 
 /// Where a request reads the backend of now: the live generation of `serve`, or the backend that runs in `dev`; `None`
@@ -82,15 +85,17 @@ pub type BackendSource = Arc<dyn Fn() -> Option<ApiBackend> + Send + Sync>;
 /// The v1 data API of one server.
 pub struct DataApi {
     backend: BackendSource,
-    caller: Arc<dyn RouteCaller>,
-    plain_http: PlainHttpPeers,
-    clock: Arc<dyn Clock>,
-    limits: CredentialLimits,
+    pub(crate) caller: Arc<dyn RouteCaller>,
+    pub(crate) plain_http: PlainHttpPeers,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) limits: CredentialLimits,
     /// The time of the limits: monotonic, not the clock of the database.
     limit_time: Arc<dyn LimitTime>,
     next_request: AtomicU64,
     /// The file service of the two file paths; with none, each file path is `503 server_busy`.
     files: Option<Arc<FileService>>,
+    /// The operator functions; with none, each operator path is `404 not_found`.
+    pub(crate) operator: Option<Arc<OperatorService>>,
 }
 
 impl DataApi {
@@ -107,13 +112,26 @@ impl DataApi {
             limit_time: Arc::new(SinceStart::now()),
             next_request: AtomicU64::new(1),
             files: None,
+            operator: None,
         }
+    }
+
+    /// The backend of now; `None` while no backend runs.
+    pub(crate) fn backend(&self) -> Option<ApiBackend> {
+        (self.backend)()
     }
 
     /// The API with the file service `files` for the two file paths (the service of the routes of `/api/files`).
     #[must_use]
     pub fn with_files(mut self, files: Arc<FileService>) -> DataApi {
         self.files = Some(files);
+        self
+    }
+
+    /// The API with the operator functions `operator` below `operator/`.
+    #[must_use]
+    pub fn with_operator(mut self, operator: Arc<OperatorService>) -> DataApi {
+        self.operator = Some(operator);
         self
     }
 
@@ -132,12 +150,12 @@ impl DataApi {
     }
 
     /// The id of the next request, as `api-1`.
-    fn request_id(&self) -> String {
+    pub(crate) fn request_id(&self) -> String {
         format!("api-{}", self.next_request.fetch_add(1, Ordering::Relaxed))
     }
 
     /// The monotonic time, for the bucket of a credential.
-    fn now(&self) -> Duration {
+    pub(crate) fn now(&self) -> Duration {
         self.limit_time.elapsed()
     }
 }
@@ -154,6 +172,7 @@ pub fn router(api: Arc<DataApi>) -> Router {
         .route(&format!("{PREFIX}/files/{{id}}"), get(download_file).fallback(other_method_get))
         .route(&format!("{PREFIX}/records/{{a}}/{{id}}"), get(get_record).fallback(other_method_get))
         .route(&format!("{PREFIX}/records/{{a}}/{{b}}/{{id}}"), get(get_record).fallback(other_method_get))
+        .merge(crate::operator_http::routes())
         .route(PREFIX, any(unknown))
         .route(&format!("{PREFIX}/"), any(unknown))
         .route(&rest, any(unknown))
@@ -295,7 +314,10 @@ fn record_target(path: &str) -> Result<(String, String), ApiError> {
 
 /// Runs `job` on a blocking thread and holds `place` until the job ends: an answer that the client drops (a closed
 /// connection drops the handler) does not give the place back while the work still runs (ruling 21).
-async fn run_held<T: Send + 'static>(place: InFlight, job: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+pub(crate) async fn run_held<T: Send + 'static>(
+    place: InFlight,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
     ferrobase_log::spawn_blocking(move || {
         let _held = place;
         job()
@@ -321,7 +343,12 @@ async fn serve(api: &Arc<DataApi>, route: Route, peer: SocketAddr, request: Requ
 
 /// The caller of a request: with the scope of the route, or any credential for a path that gives no data. A 500 refusal
 /// has `request_id` in its body.
-async fn caller_of(api: &DataApi, headers: &axum::http::HeaderMap, need: Option<ScopeNeed>, request_id: &str) -> Result<Identity, Refusal> {
+pub(crate) async fn caller_of(
+    api: &DataApi,
+    headers: &axum::http::HeaderMap,
+    need: Option<ScopeNeed>,
+    request_id: &str,
+) -> Result<Identity, Refusal> {
     if let Some(need) = need {
         return api_caller(api.caller.as_ref(), headers, need, request_id).await;
     }
@@ -333,7 +360,7 @@ async fn caller_of(api: &DataApi, headers: &axum::http::HeaderMap, need: Option<
 }
 
 /// An answer that ends a request before its work (boxed: an answer is large).
-type Refusal = Box<Response>;
+pub(crate) type Refusal = Box<Response>;
 
 /// The checks of rulings 21, 23 and 30 in order, then the work.
 async fn checked(
@@ -424,7 +451,8 @@ async fn called(
         return Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}"))));
     }
     let request = call::request_of(name, args, request_id, identity, client);
-    Ok(call::run(place, backend.calls.call(request), request_id).await)
+    let commits = request.commits.clone();
+    Ok(call::run(place, backend.calls.call(request), commits, request_id).await)
 }
 
 /// The rest of a file path after the caller check and the limit (ruling 26): the answer of `files_http`, which does its
@@ -468,7 +496,7 @@ fn held_to_end(response: Response, place: InFlight) -> Response {
 }
 
 /// The key of the limit of a credential: its kind and the binding id (never the token text).
-fn credential_of(identity: &Identity) -> String {
+pub(crate) fn credential_of(identity: &Identity) -> String {
     match &identity.binding {
         Binding::Session(id) => format!("session:{id}"),
         Binding::ApiToken(id) => format!("token:{id}"),
@@ -476,7 +504,7 @@ fn credential_of(identity: &Identity) -> String {
 }
 
 /// `429 rate_limited` with `Retry-After: 1` (ruling 21).
-fn rate_limited() -> Response {
+pub(crate) fn rate_limited() -> Response {
     let mut error = ApiError::new(429, "rate_limited", "this credential sends too many requests; send the request again later");
     error.retry_after = Some(1);
     error.response()
@@ -488,7 +516,7 @@ fn rate_limited() -> Response {
 ///
 /// `413 too_large` (the connection closes) for a larger body, `408 request_timeout` for a body that does not arrive in
 /// time, `400 invalid_request` for a cut body.
-async fn read_body(api: &DataApi, headers: &axum::http::HeaderMap, body: &mut Option<Body>) -> Result<Bytes, Refusal> {
+pub(crate) async fn read_body(api: &DataApi, headers: &axum::http::HeaderMap, body: &mut Option<Body>) -> Result<Bytes, Refusal> {
     let Some(taken) = body.take() else { return Ok(Bytes::new()) };
     let too_large = || Box::new(closing(refuse(413, "too_large", "the body is larger than the limit of this route")));
     let declared = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
@@ -522,7 +550,7 @@ async fn read_body(api: &DataApi, headers: &axum::http::HeaderMap, body: &mut Op
 }
 
 /// A body that the answer did not read is read and dropped, and the connection closes after the answer.
-fn finish_unread(api: &DataApi, body: Option<Body>, response: Response) -> Response {
+pub(crate) fn finish_unread(api: &DataApi, body: Option<Body>, response: Response) -> Response {
     match body {
         Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
             drain_later_with(BodyStream::new(body), api.clock.clone(), DRAIN);
@@ -532,7 +560,7 @@ fn finish_unread(api: &DataApi, body: Option<Body>, response: Response) -> Respo
     }
 }
 
-fn json_answer(answer: &Value) -> Response {
+pub(crate) fn json_answer(answer: &Value) -> Response {
     let mut response = Response::new(Body::from(answer.to_string()));
     response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
@@ -561,7 +589,7 @@ fn log_line(request_id: &str, route: Route, logged: &Logged, response: &Response
 }
 
 /// The code of an error answer, which `routes_http::error_answer` keeps on the answer (a code of the server).
-fn error_code(response: &Response) -> Option<&str> {
+pub(crate) fn error_code(response: &Response) -> Option<&str> {
     response.extensions().get::<AnswerCode>().map(|code| code.0.as_str())
 }
 
@@ -582,8 +610,11 @@ mod tests {
 
     use crate::routes_http::{CallerRefusal, NoCallers};
 
-    /// A caller source that gives one API token with the scope `read` for each bearer.
-    struct OneToken;
+    /// A caller source that gives one API token with the scope `read` (and `write` when the field is true) for each
+    /// bearer.
+    struct OneToken {
+        write: bool,
+    }
 
     impl RouteCaller for OneToken {
         fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
@@ -592,8 +623,8 @@ mod tests {
 
         fn identity<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
             let kind = SessionKind::ApiToken;
-            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false);
-            let scopes = Some(Scopes { read: true, write: false, admin: false });
+            let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
+            let scopes = Some(Scopes { read: true, write: self.write, admin: false });
             let binding = Binding::ApiToken("t1".to_owned());
             Box::pin(async move { Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None }) })
         }
@@ -602,7 +633,17 @@ mod tests {
     /// An API with no backend (each request that passes the checks is `503 server_busy`), the limit `settings` and `clock`.
     fn api_of(settings: LimitSettings, clock: TestClock) -> Arc<DataApi> {
         let backend: BackendSource = Arc::new(|| None);
-        Arc::new(DataApi::new(backend, Arc::new(OneToken), PlainHttpPeers::loopback_only(), Arc::new(clock)).with_limits(settings))
+        let caller = Arc::new(OneToken { write: false });
+        Arc::new(DataApi::new(backend, caller, PlainHttpPeers::loopback_only(), Arc::new(clock)).with_limits(settings))
+    }
+
+    /// An API with no backend and the standard limits, for a token that also has the scope `write`.
+    fn write_api() -> Arc<DataApi> {
+        let backend: BackendSource = Arc::new(|| None);
+        let caller = Arc::new(OneToken { write: true });
+        Arc::new(
+            DataApi::new(backend, caller, PlainHttpPeers::loopback_only(), Arc::new(TestClock::at(0))).with_limits(LimitSettings::STANDARD),
+        )
     }
 
     /// A request from a loopback peer with a bearer.
@@ -673,7 +714,7 @@ mod tests {
         let clock = TestClock::at(1_000_000);
         let time = StepTime::default();
         let backend: BackendSource = Arc::new(|| None);
-        let api = DataApi::new(backend, Arc::new(OneToken), PlainHttpPeers::loopback_only(), Arc::new(clock.clone()))
+        let api = DataApi::new(backend, Arc::new(OneToken { write: false }), PlainHttpPeers::loopback_only(), Arc::new(clock.clone()))
             .with_limits(one)
             .with_limit_time(Arc::new(time.clone()));
         let api = Arc::new(api);
@@ -683,6 +724,67 @@ mod tests {
         assert_eq!(answer_of(&api, query()).await.0, 429, "a step of the clock gives no refill");
         time.advance(Duration::from_secs(1));
         assert_eq!(answer_of(&api, query()).await.0, 503, "one second of the monotonic time gives one request");
+    }
+
+    /// The JSON text of `levels` objects with serde_json's `RawValue` token key, each under `inner` arrays. With the
+    /// `raw_value` feature on, a `Value` parse reads the string of a token key as JSON again, with a new depth limit.
+    fn token_nested(levels: usize, inner: usize) -> String {
+        (0..levels).fold("1".to_owned(), |text, _| {
+            let quoted = Value::String(text).to_string();
+            format!("{}{{\"$serde_json::private::RawValue\":{quoted}}}{}", "[".repeat(inner), "]".repeat(inner))
+        })
+    }
+
+    /// The answer of `POST call/notes.x` with `body`, on a thread with the stack of a tokio worker (2 MiB), as in the
+    /// binary.
+    fn call_answer_on_worker_stack(body: String) -> (u16, Option<String>, Option<String>) {
+        std::thread::scope(|scope| {
+            let worker = ferrobase_spawn::thread("token-call").stack_size(2 * 1024 * 1024).spawn_scoped(scope, move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let api = api_of(LimitSettings::STANDARD, TestClock::at(0));
+                runtime.block_on(answer_of(&api, request("POST", "/api/ferrobase/v1/call/notes.x", Body::from(body))))
+            });
+            worker.unwrap().join().unwrap()
+        })
+    }
+
+    /// A call body nested deeper than serde_json's limit of 128 through the `RawValue` token key is `400
+    /// invalid_request`, as a body nested 130 deep is (no backend: a body that parses is `503 server_busy`).
+    #[test]
+    fn a_call_body_nested_through_the_raw_value_token_is_invalid_request() {
+        let refused = (400, Some("invalid_request".to_owned()), None);
+        let plain = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+        assert_eq!(call_answer_on_worker_stack(plain), refused, "the twin: 130 plain levels");
+        let body = token_nested(17, 126);
+        assert!(body.len() as u64 <= BODY_LIMIT, "{} bytes", body.len());
+        assert_eq!(call_answer_on_worker_stack(body), refused, "17 token levels, about 2 150 deep");
+    }
+
+    /// A call body that is one `RawValue` token object is `400 invalid_request`: the parse must not put the JSON of
+    /// its string in its place.
+    #[test]
+    fn a_call_body_with_the_raw_value_token_key_is_invalid_request() {
+        let body = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#.to_owned();
+        assert_eq!(call_answer_on_worker_stack(body), (400, Some("invalid_request".to_owned()), None));
+    }
+
+    /// A keyed `records/write` of one insert whose row field `body` is `field`.
+    fn write_of(field: &str) -> Request {
+        let body = format!(r#"{{"ops":[{{"op":"insert","collection":"notes","row":{{"id":"r1","body":{field}}}}}]}}"#);
+        let mut request = request("POST", "/api/ferrobase/v1/records/write", Body::from(body));
+        request.headers_mut().insert(write::IDEMPOTENCY_KEY, HeaderValue::from_static("key-0000000000001"));
+        request
+    }
+
+    /// A write whose row field holds the `RawValue` token object is `400 invalid_request`: the parse must not put the
+    /// JSON of its string in its place. A key that only looks like the token passes the parse (no backend: `503`).
+    #[tokio::test]
+    async fn a_write_row_field_with_the_raw_value_token_key_is_invalid_request() {
+        let api = write_api();
+        let answer = answer_of(&api, write_of(r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#)).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (400, Some("invalid_request")), "the token key");
+        let answer = answer_of(&api, write_of(r#"{"$serde_json::private::RawValue ":"{\"a\":1}"}"#)).await;
+        assert_eq!((answer.0, answer.1.as_deref()), (503, Some("server_busy")), "a key that only looks like the token");
     }
 
     /// M2: a GET path that does not decode to UTF-8 is the JSON `invalid_request`, after the caller check.

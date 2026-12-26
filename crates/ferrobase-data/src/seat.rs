@@ -303,6 +303,7 @@ fn cause_of(error: &HookError) -> &'static str {
         HookError::Rejected { .. } => "rejected",
         HookError::Denied => "the hook threw a forbidden error",
         HookError::InvalidRow { .. } => "the hook threw an invalid_row error",
+        HookError::RowTooLarge { .. } => "the hook threw a row_too_large error",
         HookError::Failed(_) => "the hook failed",
         HookError::Threw { .. } => "the hook threw",
         HookError::OutOfMemory => "the runtime reached its memory limit",
@@ -372,6 +373,8 @@ pub(crate) fn check_seat(
             operation: None,
             input: HookInput::Seat(Box::new(input.clone())),
             origin: place.origin.clone(),
+            // The seat context has no `authority` (its `actor` says who wrote); the call carries it as the other calls do.
+            authority: crate::session::HookAuthority::of(authority),
         };
         // A nested write keeps the deadline of the hook that made it, as `op_deadline` gives it.
         let deadline = if outermost {
@@ -508,7 +511,7 @@ impl ServerCode for SeatScript {
         &self,
         _session: &mut dyn HookSession,
         _user: &crate::scalar::User,
-        _request_id: &str,
+        _origin: &crate::session::Origin,
         _ops: &[Op],
         _old: &[Option<Row>],
     ) -> Result<(), WriteError> {

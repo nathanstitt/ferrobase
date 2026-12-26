@@ -489,6 +489,39 @@ describe('the overlay of a queued write', () => {
         expect(refusals).toEqual(['rule_denied'])
     })
 
+    // Plan dav-4, Task 3e: `write_conflict` is transient. The change stays on the screen with no error for the app, the
+    // write goes again with its key after the first wait, and its `ok` settles the overlay. The twin is the test above:
+    // a refusal rolls the overlay back.
+    it('write_conflict keeps the overlay, gives the app no refusal, and the write goes again with its key', async () => {
+        vi.useFakeTimers()
+        const opened = openedWithNotes(memoryQueue())
+        const socket = socketAt(opened.sockets, 0)
+        const query = allNotes(opened)
+        await snapshotOf(socket, [NOTE_1])
+        await at('the snapshot row', untilChanged([query], () => rowIn(query, NOTE_1.id) !== undefined))
+        const refusals: string[] = []
+        opened.queue.onRefused((write) => {
+            refusals.push(write.code)
+        })
+        const transaction = opened.notes.update(NOTE_1.id, (draft) => {
+            draft.title = 'local'
+        })
+        await at('the settle of the transaction', transaction.when('settled'))
+        const first = await writeFrame(socket, 0)
+        refuse(socket, first, 'write_conflict')
+        const next = writeFrame(socket, 1)
+        advance(socket, transientDelay(1))
+        const again = await next
+        expect(again.key).toBe(first.key)
+        expect(rowIn(query, NOTE_1.id)).toMatchObject({ title: 'local', $hasPendingWrites: true })
+        expect({ refusals, refused: await opened.queue.refused(), state: transaction.state }).toEqual({ refusals: [], refused: [], state: 'completed' })
+        ok(socket, again, 2)
+        changeOf(socket, 'update', { ...NOTE_1, title: 'local', _version: 2 }, 2)
+        await at('the answer', opened.queue.answered(transaction))
+        expect(rowIn(query, NOTE_1.id)).toMatchObject({ ...NOTE_1, title: 'local', _version: 2, $hasPendingWrites: false })
+        expect(refusals).toEqual([])
+    })
+
     it('the refusal of one entry leaves the overlay of a later entry on the same row', async () => {
         const opened = openedWithNotes(memoryQueue())
         const socket = socketAt(opened.sockets, 0)

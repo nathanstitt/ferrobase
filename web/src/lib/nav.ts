@@ -83,6 +83,11 @@ export const docsNav: DocSection[] = [
                 label: 'Seed data',
                 description: 'Fill a database with data for development, tests and demos.',
             },
+            {
+                slug: 'web-e2e-ferrobase-test-e2e',
+                label: 'Web e2e',
+                description: 'Run the Playwright tests of an app, with one test server for each worker.',
+            },
         ],
     },
     {
@@ -102,6 +107,11 @@ export const docsNav: DocSection[] = [
                 slug: 'related-rows',
                 label: 'Related rows',
                 description: 'Read rows together with the rows that they refer to.',
+            },
+            {
+                slug: 'the-size-limit-of-a-text-or-a-json-value',
+                label: 'The size limit of a text or a json value',
+                description: 'Set the most bytes that a text or a json field can have.',
             },
             {
                 slug: 'aggregates',
@@ -202,6 +212,11 @@ export const docsNav: DocSection[] = [
                 slug: 'packages-client-code',
                 label: 'Client code',
                 description: 'Add client code and help topics to a package.',
+            },
+            {
+                slug: 'imports-between-packages',
+                label: 'Imports between packages',
+                description: 'Import the published modules of a peer by its npm name.',
             },
             {
                 slug: 'rust-packages',

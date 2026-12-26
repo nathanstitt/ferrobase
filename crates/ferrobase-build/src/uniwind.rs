@@ -131,7 +131,7 @@ impl Uniwind {
     /// not valid (`BuildError::Uniwind`).
     pub(crate) fn detect(app: &Path) -> Result<Option<Self>, BuildError> {
         let Ok(text) = std::fs::read_to_string(app.join("package.json")) else { return Ok(None) };
-        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(None) };
+        let Ok(manifest) = ferrobase_json::from_str::<serde_json::Value>(&text) else { return Ok(None) };
         let listed = ["dependencies", "devDependencies"].iter().any(|key| manifest.get(*key).and_then(|d| d.get("uniwind")).is_some());
         if !listed {
             return Ok(None);
@@ -140,7 +140,7 @@ impl Uniwind {
         check_version(app, "tailwindcss", TAILWIND_VERSION)?;
         let options: Options = match manifest.get("uniwind") {
             None => Options::default(),
-            Some(value) => serde_json::from_value(value.clone()).map_err(|e| BuildError::Uniwind {
+            Some(value) => ferrobase_json::from_value(value.clone()).map_err(|e| BuildError::Uniwind {
                 reason: format!(
                     "the \"uniwind\" key of package.json is not valid ({e}); the only option is \"extraThemes\": [\"<name>\", ...]"
                 ),
@@ -207,7 +207,7 @@ impl Uniwind {
             .find(|file| file.is_file())
             .ok_or_else(|| BuildError::PackageMissing { package: NODE.to_string() })?;
         let text = std::fs::read_to_string(&manifest).map_err(io("read", &manifest))?;
-        let dependency = serde_json::from_str::<serde_json::Value>(&text)
+        let dependency = ferrobase_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|json| json.pointer("/dependencies/tailwindcss").and_then(serde_json::Value::as_str).map(String::from))
             .unwrap_or_default();
@@ -292,7 +292,7 @@ impl Uniwind {
         // `null` for them is another value, which uniwind's `removeNulls` drops.
         let ast = npm_form::marked_json(&stylesheet).map_err(|e| fail(e.to_string()))?;
         let visited = run.call("uniwind's CSS visitor", "__uniwindVisit", ast)?;
-        let visited: Vec<serde_json::Value> = serde_json::from_str(&visited).map_err(|e| fail(format!("the visitor's rules: {e}")))?;
+        let visited: Vec<serde_json::Value> = ferrobase_json::from_str(&visited).map_err(|e| fail(format!("the visitor's rules: {e}")))?;
         stylesheet.rules = rebuild(visited, &stylesheet.rules).map_err(fail)?;
         let targets = vite_targets();
         stylesheet.minify(MinifyOptions { targets, ..MinifyOptions::default() }).map_err(|e| fail(e.to_string()))?;
@@ -322,7 +322,7 @@ pub(crate) struct UniwindRun {
     package: PathBuf,
     /// `extraThemes` of the app's options, in order.
     extra_themes: Vec<String>,
-    /// How [`Self::tailwind`] compiles, and which version `__tailwindDependencies` compiles as.
+    /// How `Self::tailwind` compiles, and which version `__tailwindDependencies` compiles as.
     settings: TailwindSettings,
 }
 
@@ -872,7 +872,7 @@ fn rebuild<'i>(entries: Vec<serde_json::Value>, parsed: &CssRuleList<'i>) -> Res
             Some(path) => {
                 let mut rule = at_path(parsed, &path)?;
                 if let Some(children) = entry.get_mut("rules").map(serde_json::Value::take) {
-                    let children: Vec<serde_json::Value> = serde_json::from_value(children).map_err(|e| e.to_string())?;
+                    let children: Vec<serde_json::Value> = ferrobase_json::from_value(children).map_err(|e| e.to_string())?;
                     let rebuilt = rebuild(children, parsed)?;
                     *children_mut(&mut rule).ok_or("children for a rule without children")? = rebuilt;
                 }

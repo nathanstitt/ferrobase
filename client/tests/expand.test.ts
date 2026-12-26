@@ -492,6 +492,19 @@ describe('expand on a fake socket', () => {
             expect(keysFrames(s, subs[0]?.id)).toEqual([{ t: 'keys', sub: subs[0]?.id, n: 2, add: [testId('n2')], since: 3 }])
         })
 
+        it('a node that the server left out of expanded is not prefetched: its values go with no since, and the key subscription gives the related rows', async () => {
+            const s = setup()
+            await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: [] }))
+            await tick()
+            expect(stored(s.authors)).toEqual({})
+            const subs = keySubs(s, AUTHORS)
+            expect(subs.map((frame) => [[...(frame.keys?.values ?? [])].sort(), frame.since])).toEqual([[[testId('a1'), testId('a2')].sort(), undefined]])
+            s.socket().receive({ t: 'snapshot', sub: subs[0]?.id, seq: 4, rows: [author(testId('a1')), author(testId('a2'))] })
+            await tick()
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
+            expect(s.reported).toEqual([])
+        })
+
         it('a prefetched row that no need claims does not go in; an unknown delete is nothing', async () => {
             const s = setup()
             s.watch()

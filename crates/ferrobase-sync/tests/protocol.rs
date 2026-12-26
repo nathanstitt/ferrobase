@@ -73,7 +73,7 @@ async fn a_message_before_hello_gets_not_ready() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
-    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 }
 
@@ -198,7 +198,7 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
     client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"nope": {"_eq": 1}}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
-    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token("alice")})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
     assert_eq!(subscribe(&mut client, "s4", Value::Null).await["t"], "snapshot");
 }
@@ -238,10 +238,10 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
 async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice"), "other": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token("alice"), "other": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
-    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
@@ -284,7 +284,12 @@ hooks.before('notes/notes', 'create', ({ record }) => { if (record.title === 'lo
     let (server, _pool) = start_with_pool(SCHEMA, BUNDLE, settings).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let stuck = alice.write("w1", insert(&test_id("n1"), "loop", &test_id("alice"), false)).await;
-    assert_eq!((stuck["ok"].clone(), stuck["error"]["code"].clone()), (json!(false), json!("hook_timeout")), "{stuck}");
+    // The reason is the name of the limit that ended the hook: here the CPU limit of one record.
+    assert_eq!(
+        (stuck["ok"].clone(), stuck["error"]["code"].clone(), stuck["error"]["reason"].clone()),
+        (json!(false), json!("hook_timeout"), json!("record")),
+        "{stuck}"
+    );
     let fine = alice.write("w2", insert(&test_id("n2"), "fine", &test_id("alice"), false)).await;
     assert_eq!(fine["ok"], true, "{fine}");
 }
@@ -619,6 +624,63 @@ async fn a_json_value_nested_too_deep_gets_a_write_result_and_64_deep_is_stored(
     assert_eq!(snapshot["rows"][0]["data"], nested(64));
 }
 
+/// The text of `levels` objects with serde_json's `RawValue` token key, each under `inner` arrays. With the `raw_value`
+/// feature on, a `Value` parse reads the string of a token key as JSON again, with a new depth limit.
+fn token_nested(levels: usize, inner: usize) -> String {
+    (0..levels).fold("1".to_owned(), |text, _| {
+        let quoted = Value::String(text).to_string();
+        format!("{}{{\"$serde_json::private::RawValue\":{quoted}}}{}", "[".repeat(inner), "]".repeat(inner))
+    })
+}
+
+/// A write frame whose json value is nested about 2 000 deep through the `RawValue` token key does not parse, as a
+/// frame nested deeper than 128 does not: `invalid_message`. The server runs on the test thread (2 MiB, the stack of a
+/// tokio worker).
+#[tokio::test]
+async fn a_json_value_nested_through_the_raw_value_token_gets_invalid_message() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let data = token_nested(17, 120);
+    let frame = format!(
+        r#"{{"t":"write","id":"w1","key":"{}","ops":[{{"op":"insert","collection":"notes/docs","row":{{"id":"{}","data":{data}}}}}]}}"#,
+        ferrobase_sync::test_support::fresh_key(),
+        test_id("d1")
+    );
+    assert!(frame.len() <= ferrobase_sync::limits::MAX_FRAME_BYTES, "{} bytes", frame.len());
+    client.send_text(frame).await;
+    let result = client.next().await;
+    assert_eq!((result["t"].clone(), result["error"]["code"].clone()), (json!("writeResult"), json!("invalid_message")), "{result}");
+}
+
+/// A json value that is one object with a serde_json token key (`RawValue` or `Number`) is refused with
+/// `invalid_message`; the server must not store the JSON or the number of its string in its place. A key that only
+/// looks like one is stored as it is.
+#[tokio::test]
+async fn a_json_value_with_a_serde_json_token_key_gets_invalid_message() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let insert_doc = |id: &str, data: Value| json!([{"op": "insert", "collection": "notes/docs", "row": {"id": id, "data": data}}]);
+    let raw = json!({"$serde_json::private::RawValue": "{\"a\":1}"});
+    let result = client.write("w1", insert_doc(&test_id("d1"), raw)).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_message")), "{result}");
+    let number = json!({"$serde_json::private::Number": "12"});
+    let result = client.write("w2", insert_doc(&test_id("d2"), number)).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_message")), "{result}");
+    let similar = json!({"$serde_json::private::RawValue ": "{\"a\":1}", "b": {"$serde_json::private::number": "12"}});
+    let result = client.write("w3", insert_doc(&test_id("d3"), similar.clone())).await;
+    assert_eq!(result["ok"], true, "{result}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": null})).await;
+    let snapshot = loop {
+        let message = client.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    let stored: Vec<(Value, Value)> =
+        snapshot["rows"].as_array().unwrap().iter().map(|row| (row["id"].clone(), row["data"].clone())).collect();
+    assert_eq!(stored, vec![(json!(test_id("d3")), similar)]);
+}
+
 #[tokio::test]
 async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
     let server = serve().await;
@@ -831,7 +893,7 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 
 /// Sends `hello` with `token` and returns the first answer.
 async fn hello_error(client: &mut Client, token: &str) -> Value {
-    client.send(json!({"t": "hello", "protocol": 8, "token": token})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token})).await;
     client.next().await
 }
 
@@ -917,11 +979,13 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
     assert_eq!(with_role, vec![&json!(test_id("alice"))], "{snapshot}");
 }
 
-/// The whole `users` row of `id` with `role`, as its own user reads it: the defaults of part 1c.
+/// The whole `users` row of `id` with `role`, as its own user reads it: the defaults of part 1c and the demo marker
+/// `demo_package` of section 22b (null: not a demo user).
 fn own_users_row(id: &str, role: &str) -> Value {
     json!({
         "id": id, "name": "", "role": role, "email": null, "username": null,
-        "email_verified": false, "disabled": false, "superuser": false, "deleted": false, "_version": 1
+        "email_verified": false, "disabled": false, "superuser": false, "deleted": false, "demo_package": null,
+        "_version": 1
     })
 }
 
@@ -1022,7 +1086,13 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
     let on_commit = server.hub.on_commit();
     // Above the number of the snapshot: the raw SQL of the start moved it with no commit.
     let base = base(&server);
-    on_commit(Arc::new(Commit { seq: base + 1, changes: vec![change(&test_id("bob"))], origin: origin(), generation: None }));
+    let commit = |seq, name: &str| Commit {
+        seq,
+        changes: vec![change(&test_id(name))],
+        origin: origin(),
+        authority: ferrobase_data::HookAuthority::Full,
+    };
+    on_commit(Arc::new(commit(base + 1, "bob")));
     let other = alice.next().await;
     assert_eq!(
         (other["t"].as_str(), &other["row"]),
@@ -1030,7 +1100,7 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
         "{other}"
     );
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": base + 1}));
-    on_commit(Arc::new(Commit { seq: base + 2, changes: vec![change(&test_id("alice"))], origin: origin(), generation: None }));
+    on_commit(Arc::new(commit(base + 2, "alice")));
     let own = alice.next().await;
     assert_eq!(
         (own["t"].as_str(), own["row"]["id"].as_str(), own["row"]["role"].as_str()),
@@ -1350,22 +1420,23 @@ async fn a_number_that_is_not_finite_in_a_where_fails_the_whole_frame() {
 }
 
 #[tokio::test]
-async fn a_hello_with_protocol_1_to_7_gets_unsupported_protocol() {
+async fn a_hello_with_protocol_1_to_8_gets_unsupported_protocol() {
     let server = serve().await;
     // Version 4 read a comparison with null as false; version 5 reads it as unknown. Version 6 adds `search` to `sub`,
     // `ready.time`, and the `field` and `reason` of the error of a write. Version 7 adds `build` and `platform` to
-    // `hello` and the close 4005. Version 8 adds `call` and `callResult`. No server serves two of them.
-    for protocol in [1, 2, 3, 4, 5, 6, 7] {
+    // `hello` and the close 4005. Version 8 adds `call` and `callResult`. Version 9 adds `watch`. No server serves two of
+    // them.
+    for protocol in [1, 2, 3, 4, 5, 6, 7, 8] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(json!({"t": "hello", "protocol": protocol, "token": token("alice")})).await;
         let error = client.next().await;
         assert_eq!(error["code"], "unsupported_protocol", "{error}");
-        assert_eq!(error["supported"], json!({"min": 8, "max": 8}), "{error}");
+        assert_eq!(error["supported"], json!({"min": 9, "max": 9}), "{error}");
         // The README quotes this text.
-        assert_eq!(error["message"], format!("this server speaks protocol 8 to 8; the client sent protocol {protocol}"), "{error}");
+        assert_eq!(error["message"], format!("this server speaks protocol 9 to 9; the client sent protocol {protocol}"), "{error}");
     }
-    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 8).await;
-    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(8)), "{ready}");
+    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 9).await;
+    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(9)), "{ready}");
 }
 
 #[tokio::test]

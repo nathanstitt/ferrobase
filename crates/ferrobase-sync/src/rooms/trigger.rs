@@ -227,7 +227,7 @@ impl Rooms {
         locked(&self.triggers.tried).seqs.get(document).copied().unwrap_or(0)
     }
 
-    /// The number of the server code of the runs: [`Rooms::forget_trigger_tried`] makes the next one.
+    /// The number of the server code of the runs: `Rooms::forget_trigger_tried` makes the next one.
     #[must_use]
     pub fn trigger_epoch(&self) -> u64 {
         locked(&self.triggers.tried).epoch

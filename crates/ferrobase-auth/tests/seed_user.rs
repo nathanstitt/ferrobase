@@ -23,7 +23,7 @@ fn values(email: &str, role: &str) -> SeedUserValues {
         username: None,
         role: role.to_string(),
         superuser: false,
-        password: Zeroizing::new(PASSWORD.to_string()),
+        password: Some(Zeroizing::new(PASSWORD.to_string())),
     }
 }
 
@@ -73,6 +73,43 @@ async fn a_reset_sets_each_value_back() {
     assert_eq!(credential_email(&auth, &user.id).as_deref(), Some("ann@example.test"), "the sign-in name follows");
     assert_eq!(count(&auth, "SELECT count(*) FROM _totp WHERE user = ?1", &user.id), 0, "the MFA is reset");
     assert!(!reset.password_set, "the stored password accepted the seed password");
+}
+
+/// The package-sessions design, R10 (fix round 1, item 4): a reset that gives a user with the demo marker a manager role,
+/// the first role or the superuser flag is `demo_user_role` (409) inside the write, and the row does not change. The
+/// positive control: a reset to `guest` passes.
+#[tokio::test]
+async fn a_reset_does_not_make_a_demo_user_a_manager() {
+    let auth = TestAuth::start(tinycld()).await;
+    let user = seeded(&auth, "ann@example.test").await;
+    let (service, id) = (auth.auth().clone(), user.id.clone());
+    let demo = ferrobase_data::PackageName::parse("demo").expect("a package name");
+    ferrobase_spawn::spawn_blocking(move || service.set_demo_package(&ferrobase_auth::service::Actor::System, &id, Some(&demo)))
+        .await
+        .expect("the call ends")
+        .expect("the marker");
+    let row = |auth: &TestAuth| -> (String, bool, String) {
+        let id = user.id.clone();
+        auth.database()
+            .auth_read(move |conn| {
+                conn.query_row("SELECT role, superuser, email FROM users WHERE id = ?1", [&id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+            })
+            .expect("the user row")
+    };
+    let before = row(&auth);
+    let mut superuser = values("new@example.test", "member");
+    superuser.superuser = true;
+    for (name, given) in
+        [("admin", values("new@example.test", "admin")), ("owner", values("new@example.test", "owner")), ("superuser", superuser)]
+    {
+        let refused = seed_user_reset(auth.auth(), &user.id, given).await.expect_err(name);
+        assert_eq!((refused.code, refused.status), ("demo_user_role", 409), "{name}");
+        assert_eq!(row(&auth), before, "{name}: the row does not change");
+    }
+    seed_user_reset(auth.auth(), &user.id, values("ann@example.test", "guest")).await.expect("the positive control");
+    assert_eq!(row(&auth).0, "guest");
 }
 
 /// The twin: a user that already has the values changes nothing, and its sessions stay.
@@ -128,7 +165,7 @@ async fn refusals() {
     different.username = Some("annie".to_string());
     assert_eq!(seed_user_reset(auth.auth(), &user.id, different).await.expect_err("another username").code, "conflict");
     let mut weak = values("ann@example.test", "member");
-    weak.password = Zeroizing::new("password".to_string());
+    weak.password = Some(Zeroizing::new("password".to_string()));
     assert_eq!(seed_user_reset(auth.auth(), &user.id, weak).await.expect_err("a weak password").code, "weak_password");
     assert_eq!(
         seed_user_reset(auth.auth(), &user.id, values("not an email", "member")).await.expect_err("bad email").code,

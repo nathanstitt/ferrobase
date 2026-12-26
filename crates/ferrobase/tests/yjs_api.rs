@@ -37,7 +37,7 @@ struct TestCaller;
 impl RouteCaller for TestCaller {
     fn caller<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
         let user = ferrobase_data::test_user(test_id("alice"), "member");
-        Box::pin(async move { Ok(RouteIdentity { user, scopes: None, mark: None, recheck: None }) })
+        Box::pin(async move { Ok(RouteIdentity { user, scopes: None, mark: None, session: None, recheck: None }) })
     }
 }
 

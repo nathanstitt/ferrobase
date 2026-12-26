@@ -1,11 +1,12 @@
 //! The mailer (spec 15.1, decision P9): the trait [`Mailer`] and its one implementation in part 1c, the
 //! [`CaptureMailer`], which sends nothing. It adds each mail as one JSON line to `<data>/captured-mail.jsonl` (mode
-//! 0600), for the e2e tests and for an operator. With the feature `test-support` it also keeps the last [`KEPT`] mails
+//! 0600), for the e2e tests and for an operator. With the feature `test-support` it also keeps the last `KEPT` mails
 //! in memory, for the tests in the process; a server keeps none.
 //! A mail holds a live link or token, so its text and its link never go to a log line.
 #[cfg(feature = "test-support")]
 use std::collections::VecDeque;
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::{File, OpenOptions},
     io::Write as _,
@@ -227,6 +228,99 @@ pub struct Mail {
     /// The address for a reply, when the sender of a mail of server code gave one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// The name of the reply address, when the sender of a mail of server code gave one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_name: Option<String>,
+    /// Each recipient of a mail of server code (`bcc` is the envelope only); `to` above is the first `to` address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipients: Option<CapturedRecipients>,
+    /// The name that replaces the name of `mail.from`, in a mail of server code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    /// The headers of a mail of server code: `Auto-Submitted`, `X-Ferrobase-Origin` and the one app header, if any.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// The attachments of a mail of server code: what they are, never their content.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<CapturedAttachment>,
+}
+
+impl Mail {
+    /// A mail of auth: one address, and none of the fields of a mail of server code.
+    #[must_use]
+    pub fn auth(to: String, kind: MailKind, subject: String, text: String, html: Option<String>, link: Option<String>) -> Mail {
+        Mail {
+            to,
+            kind,
+            subject,
+            text,
+            html,
+            link,
+            reply_to: None,
+            reply_to_name: None,
+            recipients: None,
+            from_name: None,
+            headers: BTreeMap::new(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// The recipients of a captured mail of server code. `Debug` prints the counts only.
+#[derive(Clone, Serialize)]
+pub struct CapturedRecipients {
+    /// The `To` recipients.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<CapturedAddress>,
+    /// The `Cc` recipients.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cc: Vec<CapturedAddress>,
+    /// The `Bcc` recipients: the envelope only, never a header.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bcc: Vec<CapturedAddress>,
+}
+
+impl fmt::Debug for CapturedRecipients {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapturedRecipients").field("to", &self.to.len()).field("cc", &self.cc.len()).field("bcc", &self.bcc.len()).finish()
+    }
+}
+
+/// One captured recipient: an address and an optional name. `Debug` prints no value.
+#[derive(Clone, Serialize)]
+pub struct CapturedAddress {
+    /// The address.
+    pub address: String,
+    /// The display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl fmt::Debug for CapturedAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapturedAddress").field("name", &self.name.is_some()).finish_non_exhaustive()
+    }
+}
+
+/// One captured attachment: its filename, its type, its length and the lower-hex SHA-256 of its bytes, never the
+/// bytes. `Debug` prints the length only.
+#[derive(Clone, Serialize)]
+pub struct CapturedAttachment {
+    /// The filename.
+    pub name: String,
+    /// The content type (the key `type` of the capture line).
+    #[serde(rename = "type")]
+    pub content_type: String,
+    /// The number of bytes.
+    pub bytes: u64,
+    /// The SHA-256 of the bytes, in lower-case hex.
+    pub sha256: String,
+}
+
+impl fmt::Debug for CapturedAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapturedAttachment").field("bytes", &self.bytes).finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for Mail {
@@ -279,6 +373,46 @@ pub trait Mailer: Send + Sync {
     fn transport(&self) -> &'static str {
         "capture"
     }
+
+    /// Notes a mail that auth did not send and that no error reports (plan test-e2e, Task 5c), for each
+    /// [`DropReason`]: a throttle stopped it, no user can take it, the mail queue was full, R22 got no task, the
+    /// templates did not render it, or the lookup after the answer failed. It runs on the thread of the flow, before or
+    /// after its answer, and never changes that answer. Only the mail service of `ferrobase test-server` keeps a record;
+    /// each other mailer ignores it.
+    fn dropped(&self, _mail: DroppedMail) {}
+}
+
+/// A mail that auth did not send, and no error reports it ([`Mailer::dropped`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DroppedMail {
+    /// The address that the mail would have gone to, in its normal form; `None` when the request named no valid one, or
+    /// the user has no address.
+    pub to: Option<String>,
+    /// What the mail was for.
+    pub kind: MailKind,
+    /// Why it did not go.
+    pub reason: DropReason,
+}
+
+/// Why auth did not send a mail ([`DroppedMail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropReason {
+    /// A limit of class M (spec 14.2): the client address, or the target address in the last hour.
+    Throttled,
+    /// No user can take the mail at this address (none has it, or the user is disabled or has no way to sign in): R13 and
+    /// R22 then send none, and their answer does not show it (spec 14.1). Also a request that named no valid address,
+    /// and an R15, or an R41 or R45 with `sendMail` and no `sendTo`, of a user with no address (`to` is `None`).
+    UnknownTarget,
+    /// The mail queue was full ([`MAIL_QUEUE`]): the job was not queued.
+    QueueFull,
+    /// R22 got no task: the bound of the lookups ([`OTP_LOOKUPS`], [`OTP_LOOKUPS_PER_CLIENT`]) was reached.
+    LookupBound,
+    /// The templates did not render the mail.
+    RenderFailed,
+    /// The lookup of R13 or R22, after the answer, failed (a storage error or a failure of the random source): no mail
+    /// went.
+    Failed,
 }
 
 /// The mailer of part 1c: it captures each mail and sends none.
@@ -351,5 +485,32 @@ impl Mailer for CaptureMailer {
             kept.push_back(mail);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The captured fields of a mail of server code, with a marker value in each: `Debug` prints no value, and a mail
+    /// of auth (`Mail::auth`) serializes none of the new fields, so its capture line does not change.
+    #[test]
+    fn debug_prints_no_captured_value_and_a_mail_of_auth_adds_no_field() {
+        let address = CapturedAddress { address: "mk-address".to_owned(), name: Some("mk-name".to_owned()) };
+        let recipients = CapturedRecipients { to: vec![address.clone()], cc: vec![address.clone()], bcc: vec![address.clone()] };
+        let attachment =
+            CapturedAttachment { name: "mk-file".to_owned(), content_type: "mk-type".to_owned(), bytes: 2, sha256: "mk-sha".to_owned() };
+        let mut mail = Mail::auth("mk-to".to_owned(), MailKind::App, "mk-subject".to_owned(), "mk-text".to_owned(), None, None);
+        mail.reply_to_name = Some("mk-reply".to_owned());
+        mail.from_name = Some("mk-from".to_owned());
+        mail.headers.insert("X-Ferrobase-Origin".to_owned(), "package/mkpackage".to_owned());
+        mail.recipients = Some(recipients.clone());
+        mail.attachments = vec![attachment.clone()];
+        for text in [format!("{address:?}"), format!("{recipients:?}"), format!("{attachment:?}"), format!("{mail:?}")] {
+            assert!(!text.contains("mk"), "{text}");
+        }
+        let auth = Mail::auth("a@b.example".to_owned(), MailKind::Reset, "s".to_owned(), "t".to_owned(), None, None);
+        let keys: std::collections::BTreeSet<String> = serde_json::to_value(&auth).unwrap().as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["to", "kind", "subject", "text", "link"].into_iter().map(str::to_owned).collect());
     }
 }

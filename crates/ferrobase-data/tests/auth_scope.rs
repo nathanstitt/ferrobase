@@ -286,7 +286,11 @@ fn an_impersonation_write_through_a_before_hook_commits_with_its_mark() {
         let first = record.get("id") == Some(&auth_fixture::text(&id("n1")));
         if first {
             let caller = call.origin.caller.clone().expect("the caller");
-            let request = ferrobase_data::TxRequest::Write { authority: ferrobase_data::Authority::User(caller), ops: vec![note("n9")] };
+            let request = ferrobase_data::TxRequest::Write {
+                records: true,
+                authority: ferrobase_data::Authority::User(caller),
+                ops: vec![note("n9")],
+            };
             match tx.serve(request, session) {
                 ferrobase_data::TxReply::Written(_) => {}
                 other => panic!("the write of the hook: {other:?}"),
@@ -357,7 +361,7 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
     assert_eq!(commit.origin.mark, Some(mark.clone()), "an after run takes the mark from the origin of the commit");
     db.enqueue_job(&origin(None), job("system"), None).expect("the system job");
     let mut claimed = Vec::new();
-    while let Some(job) = db.claim_job().expect("a claim") {
+    while let Some(job) = db.claim_job(ferrobase_data::JobKind::Job, "[]").expect("a claim") {
         claimed.push(job);
     }
     claimed.sort_by(|a, b| a.name.cmp(&b.name));
@@ -375,8 +379,8 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
     // An `after` run of the client write: a transaction with the mark of the commit, and a raw statement.
     let after = ferrobase_data::Origin { depth: 1, ..origin(commit.origin.mark.clone()) };
     let (session, _) = scripted::Scripted::boxed(ferrobase_data::HookTable::default(), Vec::new());
-    let tx = db.transaction(after.clone(), session).expect("a transaction");
-    let write = ferrobase_data::TxRequest::Write { authority: ferrobase_data::Authority::Full, ops: vec![note("n4")] };
+    let tx = crate::scripted::full_transaction(&db, after.clone(), session).expect("a transaction");
+    let write = ferrobase_data::TxRequest::Write { records: true, authority: ferrobase_data::Authority::Full, ops: vec![note("n4")] };
     assert!(matches!(tx.request(write), ferrobase_data::TxReply::Written(_)));
     let ferrobase_data::TxReply::Committed(in_tx) = tx.request(ferrobase_data::TxRequest::Commit { key: None }) else {
         panic!("the commit of the transaction")
@@ -392,7 +396,7 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
 /// `user` as the user of an impersonation session.
 fn impersonating(user: &ferrobase_data::User) -> ferrobase_data::User {
     ferrobase_data::User {
-        session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false },
+        session: ferrobase_data::SessionValues::of(ferrobase_data::SessionKindValue::Impersonation, false),
         ..user.clone()
     }
 }

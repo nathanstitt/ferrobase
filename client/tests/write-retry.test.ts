@@ -108,10 +108,10 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         vi.useRealTimers()
     })
 
-    function openFake(maxWriteWaitMs = WAIT_MS) {
+    function openFake(maxWriteWaitMs = WAIT_MS, onProtocolError?: (error: FerrobaseError) => void) {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, maxWriteWaitMs })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, maxWriteWaitMs, onProtocolError })
         connections.push(connection)
         const at = (index: number) => {
             const socket = fakes.sockets[index]
@@ -353,7 +353,9 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
     })
 
     it('a refused connection fails the waiting writes at once: a sent one with unknown_outcome, an unsent one with the error', async () => {
-        const { connection, at } = openFake()
+        // The refusal goes to `onProtocolError` too; the test takes it, so the default reporter does not print it.
+        const reported: string[] = []
+        const { connection, at } = openFake(WAIT_MS, (error) => reported.push(error.code))
         at(0).fireOpen()
         at(0).receive(ready())
         const sent = connection.write(insert('n1'))
@@ -366,6 +368,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         at(1).receive({ t: 'error', code: 'unsupported_protocol', message: 'protocol 6 is not served' })
         await sentRejection
         await unsentRejection
+        expect(reported).toEqual(['unsupported_protocol'])
     })
 
     it('a write answered with a refusal after the reconnect rejects with that refusal', async () => {
@@ -396,7 +399,46 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         expect(writeFrames(at(0))).toHaveLength(1)
     })
 
-    for (const code of ['server_busy', 'hook_timeout']) {
+    it('a write refused with write_too_large is not sent again: the same write is too large again', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(failure('write_too_large'))
+        const [first] = writeFrames(at(0))
+        at(0).receive({ t: 'writeResult', id: first?.id, ok: false, error: { code: 'write_too_large', message: 'too large' } })
+        await rejection
+        vi.advanceTimersByTime(10 * RATE_RETRY_MS)
+        expect(writeFrames(at(0))).toHaveLength(1)
+    })
+
+    it('hook_timeout rejects a direct write at once, with no second send', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'hook_timeout' && error.reason === 'commit'
+        )
+        const [first] = writeFrames(at(0))
+        at(0).receive({
+            t: 'writeResult',
+            id: first?.id,
+            ok: false,
+            error: { code: 'hook_timeout', message: 'the server could not do this write in time', reason: 'commit' },
+        })
+        vi.advanceTimersByTime(10 * RATE_RETRY_MS)
+        expect(writeFrames(at(0))).toHaveLength(1)
+        await rejection
+        const later = connection.write(insert('n2'))
+        const [, second] = writeFrames(at(0))
+        expect(second?.key).not.toBe(first?.key)
+        at(0).receive({ t: 'writeResult', id: second?.id, ok: true, seq: 1 })
+        at(0).receive({ t: 'commit', seq: 1 })
+        await expect(later).resolves.toBeUndefined()
+    })
+
+    for (const code of ['server_busy', 'write_conflict']) {
         it(`a write refused with ${code} (not stored with its key) is sent again with the same key, and resolves`, async () => {
             const { connection, at } = openFake()
             at(0).fireOpen()

@@ -21,10 +21,13 @@ use ferrobase_router::{
     admin::AdminHooks as _,
     builds::{Builds, build_stamp},
     child::{KILL_AFTER, RunEvent},
-    front::Front,
+    front::{Drained, Front},
     helper::{self, GiveFault, HelperConfig, checks::HelloFields, wire::Request},
+    hostnames::HostTable,
     idle::{Idle, IdleEvent},
     lifecycle::{GetError, LifeEvent, Lifecycle, OrgRequest, RETRY_AFTER, RouteState},
+    mail::MailFront,
+    mail_domains::DomainTable,
     org_files::OrgFiles,
     place::Placement,
     privileged::{Direct, Expect, HelperClient, Privileged, sha256_file},
@@ -34,6 +37,7 @@ use ferrobase_router::{
     store::{NewOrg, OrgStatus, Store},
     supervise::{STOP_GRACE, ShardHandle, Shards},
     test_support::FakeShard,
+    tls::RouterTls,
     uids::{GiveTarget, Owner},
 };
 use ferrobase_sync::{
@@ -42,7 +46,11 @@ use ferrobase_sync::{
 };
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 
-use crate::common::{fake_bin, private_dir};
+use crate::{
+    common::{fake_bin, private_dir},
+    tls::{Files, LEAF_KEY_PEM, NOW_MS, good_chain},
+};
+use ferrobase_tls::acme_http::Roots;
 
 /// The first uid of the range of the in-process helper (`HelperConfig::for_test`).
 const UID_BASE: u32 = 3_999_100;
@@ -163,6 +171,11 @@ async fn start_helper_with(
 impl World {
     /// A world in `mode` with the keys `shards` of `[shards]`.
     async fn start(mode: Mode, shards: &str) -> World {
+        World::start_with(mode, shards, "").await
+    }
+
+    /// [`World::start`] with the more tables `tables` after `[router]` (for example `[router.tls]` and `[router.mail]`).
+    async fn start_with(mode: Mode, shards: &str, tables: &str) -> World {
         let parent = private_dir();
         let fault = GiveFault::default();
         let root = parent.path().join("root");
@@ -176,7 +189,7 @@ impl World {
             shards_toml.push_str(&format!("\nuidBase = {UID_BASE}\nuidRange = {UID_RANGE}\n"));
         }
         let text = format!(
-            "[router]\nbaseDomain = \"example.test\"\npublicScheme = \"http\"\npublicPort = 8080\nferrobaseBin = \"{}\"\n\n\
+            "[router]\nbaseDomain = \"example.test\"\npublicScheme = \"http\"\npublicPort = 8080\nferrobaseBin = \"{}\"\n{tables}\n\
              [router.http]\nbind = \"127.0.0.1:0\"\n\n[apps]\none = \"{}\"\n\n\
              [plans.shared]\nshared = true\nidleMinutes = {IDLE_MINUTES}\n\n\
              [plans.never]\nshared = true\nidleMinutes = 0\n\n[shards]\n{shards_toml}\n",
@@ -513,6 +526,67 @@ async fn k4_an_open_sync_socket_keeps_the_org_open() {
     assert_eq!(world.sweep().await.parked, BTreeSet::from(["a".to_string()]), "the twin: no socket, parked");
 }
 
+/// K5b (9-3 Task 7, checklist 30): the stop drains the mail front with the web front, and the shards stop only after
+/// the mail drain: a mail connection that stays open keeps the shards up for `MAIL_DRAIN` on the clock, then the drain
+/// cuts it. The stop gives the counts of the mail drain and names them in its `info` line.
+#[tokio::test]
+async fn k5b_the_stop_drains_the_mail_front_before_the_shards_stop() {
+    use tokio::io::AsyncReadExt as _;
+    let capture = ferrobase_testlog::Capturing::start();
+    let files = Files::new();
+    files.write(&good_chain(1), LEAF_KEY_PEM);
+    let mail_table = "[router.mail]\nmxHostname = \"mx.example.test\"\n[[router.mail.ports]]\nbind = \"127.0.0.1:0\"\n\
+                      kind = \"submission\"\nlistener = \"mail.submission\"\n";
+    let world = World::start_with(Mode::Direct, "cap = 1\n", &format!("{}{mail_table}", files.lines())).await;
+    world.ready("a", "shared", 1).await;
+    drop(world.get("a").await.unwrap());
+    let shard = world.shard(0).await;
+    let tls = RouterTls::start(&world.settings, &world.store, Arc::new(TestClock::at(NOW_MS)), &Roots::System).await.unwrap();
+    let tls = tls.expect("TLS is on");
+    let lifecycle = world.lifecycle.clone();
+    let mail = MailFront::new(
+        Arc::clone(&world.settings),
+        lifecycle,
+        Arc::clone(&world.timer),
+        &tls,
+        HostTable::default(),
+        DomainTable::default(),
+        None,
+    )
+    .unwrap();
+    let port = world.settings.mail.ports[0].clone();
+    let (mut client, server) = tokio::io::duplex(4096);
+    let connection = mail.admit(server, "127.0.0.1:1".parse().unwrap(), &port).expect("a place");
+    let _task = ferrobase_spawn::spawn(connection);
+    let mut greeting = [0_u8; 27];
+    tokio::time::timeout(HANG_GUARD, client.read_exact(&mut greeting)).await.expect("the greeting came").unwrap();
+    assert_eq!(&greeting, b"220 mx.example.test ESMTP\r\n", "the mail connection is open");
+    let front = Front::new(world.lifecycle.clone(), Arc::clone(&world.settings), Arc::clone(&world.timer));
+    let start_ms = world.timer.now_ms();
+    let stop = {
+        let (shards, placement, timer, mail) = (world.shards.clone(), world.placement.clone(), Arc::clone(&world.timer), mail.clone());
+        ferrobase_spawn::spawn(async move { serve::stop(&front, Some(&mail), &shards, &placement, &*timer).await })
+    };
+    let drain_end = start_ms + 30_000;
+    tokio::time::timeout(HANG_GUARD, world.clock.sleeping_until(drain_end)).await.expect("the mail drain waits");
+    assert_eq!(world.shards.live(), 1, "the shards wait for the mail drain");
+    world.clock.advance(Duration::from_millis(29_999));
+    assert_eq!(world.shards.live(), 1, "not before 30 s");
+    world.clock.advance(Duration::from_millis(1));
+    let stopped = tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ended").unwrap();
+    assert_eq!(stopped.mail_drained, Some(Drained { waited: 1, cut: 1 }), "the open mail connection was cut");
+    assert_eq!((stopped.shards_left, stopped.orgs_left), (BTreeSet::new(), BTreeSet::new()), "nothing is left");
+    assert!(shard.handle.has_ended());
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(HANG_GUARD, client.read_to_end(&mut rest)).await.expect("the cut closed the connection");
+    let lines: Vec<(Option<String>, Option<String>)> = capture
+        .named("the requests in flight ended; the shards stop")
+        .iter()
+        .map(|event| (event.field("mail_waited").map(str::to_owned), event.field("mail_cut").map(str::to_owned)))
+        .collect();
+    assert_eq!(lines, [(Some("1".to_owned()), Some("1".to_owned()))], "the info line of the stop names the mail counts");
+}
+
 /// K5: the stop of the router stops each shard and releases each org; no pid file is left, so the next start reaps
 /// nothing.
 #[tokio::test]
@@ -525,7 +599,7 @@ async fn k5_the_stop_closes_every_shard_and_the_next_start_reaps_nothing() {
     let shards = [world.shard(0).await, world.shard(1).await];
     assert_eq!(pid_files(&world.root).len(), 2, "each shard has its pid file");
     let front = Front::new(world.lifecycle.clone(), Arc::clone(&world.settings), Arc::clone(&world.timer));
-    let stopped = tokio::time::timeout(HANG_GUARD, serve::stop(&front, &world.shards, &world.placement, &*world.timer))
+    let stopped = tokio::time::timeout(HANG_GUARD, serve::stop(&front, None, &world.shards, &world.placement, &*world.timer))
         .await
         .expect("the stop ended");
     assert_eq!((stopped.shards_left, stopped.orgs_left), (BTreeSet::new(), BTreeSet::new()), "nothing is left");
@@ -732,7 +806,7 @@ async fn i1_the_stop_ends_when_the_helper_answers_no_give() {
     let front = Front::new(world.lifecycle.clone(), Arc::clone(&world.settings), Arc::clone(&world.timer));
     let stop = {
         let (shards, placement, timer) = (world.shards.clone(), world.placement.clone(), Arc::clone(&world.timer));
-        ferrobase_spawn::spawn(async move { serve::stop(&front, &shards, &placement, &*timer).await })
+        ferrobase_spawn::spawn(async move { serve::stop(&front, None, &shards, &placement, &*timer).await })
     };
     // The SIGTERM ended the shard; the give back of its socket directory waits in the helper.
     world.request_where(|request| matches!(request, Request::Give { target: GiveTarget::RunDir(..), .. })).await;
@@ -1020,10 +1094,11 @@ async fn m3_no_plan_change_while_the_router_is_halted() {
     let refused = tokio::time::timeout(HANG_GUARD, world.lifecycle.on_plan_now(&row)).await.expect("the hook ended");
     assert!(refused.is_err());
     assert!(world.is_open("a"), "the org stays open");
+    assert_eq!(world.shard(0).await.fake.state().closes.len(), 0, "no close while the router is halted");
     world.lifecycle.set_halted(false);
-    // The fake builds nothing: the plan change closes the org and then fails.
+    // The plan change of an open org is a move (plan 9-3, ruling 26): it closes the org in its shard and opens it again.
     let _ = tokio::time::timeout(HANG_GUARD, world.lifecycle.on_plan_now(&row)).await.expect("the hook ended");
-    assert!(matches!(world.lifecycle.route_state("a"), RouteState::Closed), "the twin: the plan change ran");
+    assert_eq!(world.shard(0).await.fake.state().closes.len(), 1, "the twin: the plan change ran");
 }
 
 /// B5: a close that the shard refused leaves the org closed in the router but held by the shard. The idle sweep closes

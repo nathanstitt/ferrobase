@@ -166,7 +166,7 @@ const OPERAND: &str = r#"an operand is a literal, {"_field": name} or {"_user": 
 
 const USER_KEYS_MESSAGE: &str = r#""_user" takes "id" or "role""#;
 
-const SESSION_KEYS_MESSAGE: &str = r#""_session" takes "mfa" or "kind""#;
+const SESSION_KEYS_MESSAGE: &str = r#""_session" takes "mfa", "kind", "package" or "reason""#;
 
 /// The entries of an object, sorted by key as text: the order of `And` does not depend on the text. A
 /// key that appears twice is refused.
@@ -202,14 +202,14 @@ pub(crate) fn read_rule(json: &Json, resolve: &dyn Fn(&str) -> Result<Collection
     read_tree(json, Some(resolve))
 }
 
-/// `serde_json::from_str::<Json>` then `read_condition`.
+/// `ferrobase_json::from_str::<Json>` then `read_condition`.
 ///
 /// # Errors
 ///
 /// Text that is not JSON (also nesting deeper than serde_json's limit of 128), or a refusal of
 /// `read_condition` (a duplicate key among them).
 pub fn condition_from_str(text: &str) -> Result<Expr, String> {
-    let json: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let json: Json = ferrobase_json::from_str(text).map_err(|e| e.to_string())?;
     read_condition(&json)
 }
 
@@ -267,7 +267,8 @@ fn read_user(value: &Json) -> Result<Expr, String> {
     Ok(if parts.len() == 1 { parts.remove(0) } else { Expr::And(parts) })
 }
 
-/// `{"mfa": {operators}, "kind": {operators}}`: the operators hold for that value of the session (1c spec section 22a).
+/// `{"mfa": {operators}, "kind": {operators}}` (also `package` and `reason`): the operators hold for that value of the
+/// session (1c spec section 22a).
 fn read_session(value: &Json) -> Result<Expr, String> {
     let entries = match value {
         Json::Object(entries) if !entries.is_empty() => entries,

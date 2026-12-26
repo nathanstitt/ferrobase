@@ -90,6 +90,7 @@ async fn try_start(files: &Arc<Files>, clock: &Arc<TestClock>, domains: &[&str])
         mode: Mode::Files { source: files.source(), store: Arc::new(MemoryStore::default()) },
         clock: clock.clone(),
         packages: Vec::new(),
+        max_names: ferrobase_tls::service::MAX_DYNAMIC_NAMES,
     };
     Tls::start(config).await
 }

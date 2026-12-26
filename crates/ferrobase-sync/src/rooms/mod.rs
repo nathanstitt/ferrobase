@@ -10,7 +10,7 @@
 //!   `server_busy`. A room with a batch that is not committed does not park.
 //! - The write path is in `batch` (the client updates and the rebuild) and `writer` (the Yjs writer task, server
 //!   appends and restores, the store notice); compaction and the apply budget are in `compact`.
-//! - The binary frames of one connection are in [`socket`].
+//! - The binary frames of one connection are in `socket`.
 //! - The access recompute after each commit (spec 14.1) is in `access`.
 mod access;
 mod batch;

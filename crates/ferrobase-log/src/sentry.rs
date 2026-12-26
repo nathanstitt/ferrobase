@@ -182,10 +182,10 @@ pub(crate) fn flush_bounded(client: Arc<Client>, cut: impl FnOnce(std::sync::mps
 /// `error` event of the target [`PANIC_TARGET`] to the default dispatch of the thread that panics, in the current span
 /// scope of that thread (plan 9-1, ruling 17), then runs the hook that was there. In a shard, the routing layer
 /// ([`crate::route`]) gives the event to the delivery of the nearest `org` span of that scope (the helpers of
-/// [`crate::spawn`] keep the span in the work of an app), else to the delivery of the process. In `serve`, the one
+/// [`crate::spawn`](mod@crate::spawn) keep the span in the work of an app), else to the delivery of the process. In `serve`, the one
 /// delivery takes it.
 ///
-/// The delivery that takes the event keeps the event in its log database, and sends the event of [`panic_event`] on
+/// The delivery that takes the event keeps the event in its log database, and sends the event of `panic_event` on
 /// the hub of its bound client and flushes for at most 2 s. It takes the lock of the client with `try_read`: a panic
 /// while the lock is held is not sent. A panic inside a subscriber reaches no dispatch (`tracing` does not enter a
 /// dispatch again on the same thread).

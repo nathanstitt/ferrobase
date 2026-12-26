@@ -4,7 +4,7 @@
 //! # Planning
 //!
 //! The generator compares the package's part of the current shape with the wanted shape
-//! ([`Shape::for_package`], [`crate::compare`]) and plans table by table:
+//! ([`Shape::for_package`], [`crate::compare`](fn@crate::compare)) and plans table by table:
 //!
 //! - A table that the schema wants and the database does not have: `CREATE TABLE` and its indexes.
 //! - A table that the database has and the schema does not: `DROP TABLE`, with `--allow-drop`.
@@ -799,7 +799,7 @@ fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
         (FieldType::Int, Value::Int(int)) if (-MAX_INT..=MAX_INT).contains(int) => Ok(value.clone()),
         (FieldType::Date, Value::Int(ms)) if (-MAX_DATE..=MAX_DATE).contains(ms) => Ok(value.clone()),
         (FieldType::Real, Value::Int(int)) => int.to_string().parse::<f64>().map(Value::Real).map_err(|_| wrong()),
-        (FieldType::Json, _) => serde_json::from_str(&shown).map(Value::Json).map_err(|_| wrong()),
+        (FieldType::Json, _) => ferrobase_json::from_str(&shown).map(Value::Json).map_err(|_| wrong()),
         _ => Err(wrong()),
     }
 }

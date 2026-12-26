@@ -145,6 +145,7 @@ pub fn value_cell(field_type: &FieldType, value: &Value) -> Cell {
         (_, Value::Real(r)) => Cell::Exact(Sql::Real(*r)),
         (_, Value::Text(t)) => Cell::Exact(Sql::Text(t.clone())),
         (_, Value::Json(j)) => Cell::Exact(Sql::Text(j.to_string())),
+        (_, Value::StoredJson(j)) => Cell::Exact(Sql::Text(j.text().to_string())),
     }
 }
 
@@ -161,6 +162,7 @@ impl ToJson for Value {
             Value::Real(r) => serde_json::Number::from_f64(*r).map_or(serde_json::Value::Null, serde_json::Value::Number),
             Value::Text(t) => t.clone().into(),
             Value::Json(j) => j.clone(),
+            Value::StoredJson(j) => j.value().expect("a stored json text parses"),
         }
     }
 }

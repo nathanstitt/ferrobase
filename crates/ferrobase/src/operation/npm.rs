@@ -26,13 +26,13 @@ use crate::{
 
 /// The npm name of an installed row that comes from npm, or `None` for another source.
 pub(crate) fn npm_of(row: &PackageRow) -> Option<String> {
-    let source: Value = serde_json::from_str(&row.source).ok()?;
+    let source: Value = ferrobase_json::from_str(&row.source).ok()?;
     source.get("npm").and_then(Value::as_str).map(str::to_string)
 }
 
 /// The stored range of an installed row that comes from npm.
 fn range_of(row: &PackageRow) -> Option<String> {
-    let source: Value = serde_json::from_str(&row.source).ok()?;
+    let source: Value = ferrobase_json::from_str(&row.source).ok()?;
     source.get("range").and_then(Value::as_str).map(str::to_string)
 }
 
@@ -201,7 +201,7 @@ fn plan_json(solution: &Solution, work: &Work, rows: &[LockRow], locked: &[LockR
 
 /// The stored manifest of an installed row.
 fn stored_manifest(row: &PackageRow) -> Result<CompiledManifest, PlanRefusal> {
-    serde_json::from_str(&row.manifest)
+    ferrobase_json::from_str(&row.manifest)
         .map_err(|error| refusal("plan_internal_error", format!("the stored manifest of {} does not read: {error}", row.name)))
 }
 
@@ -463,7 +463,7 @@ mod tests {
     use std::{os::unix::fs::MetadataExt as _, sync::Arc};
 
     use ferrobase_packages::{
-        manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind},
+        manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, ManifestCsp, PackageKind},
         npm::{FetchError, Registry, UnpackLimits, fake::tgz},
     };
     use futures_util::future::BoxFuture;
@@ -500,8 +500,10 @@ mod tests {
             config: BTreeMap::new(),
             secrets: BTreeMap::new(),
             capabilities: Capabilities::default(),
+            csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
+            route_memory_mb: None,
         }
     }
 

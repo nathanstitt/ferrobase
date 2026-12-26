@@ -5,16 +5,16 @@
 //! (step 9). `ctx.db` acts for the caller and each write, begin and commit of the call runs the caller's recheck, as a
 //! route does. The commit sequence of the call (step 7) is the largest sequence of each commit that the call made.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+pub use ferrobase_data::CallSeq;
 use ferrobase_data::{Origin, PackageName};
 use serde_json::{Value, json};
 
 use crate::TraceContext;
 use crate::pool::{Pool, RouteHold};
 use crate::route_call::{
-    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report,
+    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report, session_input,
 };
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
@@ -72,49 +72,6 @@ pub struct FunctionFound {
     pub generation: u64,
     /// The hold on that generation.
     pub hold: Option<Arc<RouteHold>>,
-}
-
-/// The record of one call: its commit sequence, the largest sequence of each commit that the call made (spec 8.2 step 7),
-/// and the mark of a caller that a recheck found gone. The call holds one `Arc` of it, so it is no state of the process.
-/// Each sequence that it records is one of a commit that the writer published, so the hub sends the commit frame of it to
-/// each connection.
-#[derive(Debug, Default)]
-pub struct CallSeq {
-    seq: AtomicU64,
-    caller_gone: AtomicBool,
-}
-
-impl CallSeq {
-    /// A record with no commit.
-    #[must_use]
-    pub fn new() -> CallSeq {
-        CallSeq::default()
-    }
-
-    /// Records the sequence of a commit of the call.
-    pub fn record(&self, seq: u64) {
-        self.seq.fetch_max(seq, Ordering::SeqCst);
-    }
-
-    /// The largest sequence recorded; `None` when the call made no commit. A commit never has the sequence 0.
-    #[must_use]
-    pub fn get(&self) -> Option<u64> {
-        match self.seq.load(Ordering::SeqCst) {
-            0 => None,
-            seq => Some(seq),
-        }
-    }
-
-    /// Marks the caller of the call as gone: a recheck before a write found that its session ended.
-    pub fn mark_caller_gone(&self) {
-        self.caller_gone.store(true, Ordering::SeqCst);
-    }
-
-    /// True when a recheck of the call found its caller gone ([`CallSeq::mark_caller_gone`]).
-    #[must_use]
-    pub fn caller_gone(&self) -> bool {
-        self.caller_gone.load(Ordering::SeqCst)
-    }
 }
 
 /// One call of a function.
@@ -195,6 +152,11 @@ fn refusal(code: &str, message: &str) -> RpcFailure {
 /// ends, an abandoned thread) stay as they are, for the caller of `Pool::rpc` to name.
 fn normalized(error: CallError) -> CallError {
     if matches!(error, CallError::Timeout(_) | CallError::OutOfMemory | CallError::NeverEnds | CallError::Abandoned) {
+        // A route logs its memory end (`route_failed`); a function logs it the same way, so the operator sees it
+        // (ruling R21). The other ends stay silent, as before.
+        if error == CallError::OutOfMemory {
+            report(&error, Reported::Function);
+        }
         return error;
     }
     if is_server_error(&error) {
@@ -234,19 +196,38 @@ impl Pool {
     }
 
     /// Runs the function of `found` on a place of the class `Route` with the limits `limits` (the route limits): it waits
-    /// at most `limits.wait` for a place (else `server_busy`), then runs with the limit `limits.call` on the generation
-    /// that `found` held. The drop of this future cuts the call.
+    /// at most `limits.wait` for a place (else `server_busy`), then runs with the CPU limit `limits.call` and the wall
+    /// backstop `limits.call_wall` on the generation that `found` held. The drop of this future cuts the call.
     ///
     /// # Errors
     ///
     /// [`RpcFailure`]: the pool is retired (`pool_retired`), no place came in time (`server_busy`), or the call failed
     /// (`error` is normalized; see [`RpcFailure::error`]).
     pub async fn rpc(self: &Arc<Self>, found: FunctionFound, request: RpcRequest, limits: RouteLimits) -> Result<RpcAnswer, RpcFailure> {
+        self.rpc_recording(found, request, limits, Arc::new(CallSeq::new())).await
+    }
+
+    /// [`Pool::rpc`] with the record `seq` of the caller, which gets each commit of the call: the caller can read it also
+    /// when this future panics.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::rpc`].
+    pub async fn rpc_recording(
+        self: &Arc<Self>,
+        found: FunctionFound,
+        request: RpcRequest,
+        limits: RouteLimits,
+        seq: Arc<CallSeq>,
+    ) -> Result<RpcAnswer, RpcFailure> {
         let FunctionFound { entry, generation, hold } = found;
         if self.is_retired() {
             return Err(refusal("pool_retired", "this generation of the server code has ended; send the call again"));
         }
-        let Some(place) = self.route_place(limits.wait, generation, false).await else {
+        // A function reads with `ctx.db.read` as a route does, so it has the route memory of its package in the generation
+        // that `found` held (`routeMemoryMb`, ruling 16 of user-sql-read).
+        let memory = self.route_memory_of(generation, entry.index);
+        let Some(place) = self.route_place(limits.wait, generation, false, memory).await else {
             return Err(refusal("server_busy", "the server is busy; send the call again"));
         };
         // The place keeps the thread of the generation from here on.
@@ -257,17 +238,18 @@ impl Pool {
         let input = json!({
             "args": args,
             "user": { "id": user.id.as_str(), "role": user.role },
+            "session": session_input(&user),
             "call": { "id": call_id },
             "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
         let name = entry.full_name();
         let span = route_span(&entry.package, "RPC", &name, &request_id, Some(user.id.as_str()), &place);
-        let seq = Arc::new(CallSeq::new());
         let call = TopCall {
             target: TopTarget::Rpc { entry },
             input: input.to_string(),
             origin: Origin { mark, ..Origin::new(request_id, Some(user)) },
             limit: limits.call,
+            wall_limit: limits.call_wall,
             job: None,
             route: Some(Arc::new(RouteChannels::for_caller(identity))),
             seq: Some(seq.clone()),
@@ -279,7 +261,7 @@ impl Pool {
         record_end(&span, started, Outcome::of_result(&result));
         let (session_ended, seq) = (seq.caller_gone(), seq.get());
         match result {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(text) => match ferrobase_json::from_str::<Value>(&text) {
                 Ok(value) => Ok(RpcAnswer { value, seq, session_ended }),
                 Err(cause) => {
                     tracing::error!(error = %cause, "rpc_failed: the result of a function is not JSON");
@@ -309,6 +291,7 @@ mod tests {
                 user: ferrobase_data::test_user(ferrobase_data::test_id("alice"), "member"),
                 scopes: None,
                 mark: None,
+                session: None,
                 recheck: None,
             },
             client: Some(ClientAddress { address, network: ipnet::IpNet::new(address, 32).unwrap() }),

@@ -7,12 +7,12 @@
 use crate::data_support;
 use crate::support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ferrobase_data::files::{FileLimits, FileUrlKey, Files};
 use ferrobase_data::{Database, DbError, Durability, Options, PackageName, Schema, TestClock};
-use ferrobase_js::{Pool, PoolError, PoolSettings};
+use ferrobase_js::{AppThumb, AppThumbFuture, AppThumbs, Pool, PoolError, PoolSettings};
 use serde_json::{Value, json};
 use support::{HANG_GUARD, TestTimer, bundle};
 
@@ -108,13 +108,7 @@ fn server_setup(code: &str, setup: &Setup) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        clock: Arc::new(clock),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(clock), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -663,4 +657,53 @@ impl Server {
 
 fn bytes_of(text: &str) -> bytes::Bytes {
     bytes::Bytes::copy_from_slice(text.as_bytes())
+}
+
+/// A thumbnail service that answers with the blob that the test names, and keeps what it was asked.
+#[derive(Default)]
+struct StubThumbs {
+    answer: Mutex<(String, u64)>,
+    asked: Mutex<Vec<(String, String)>>,
+}
+
+impl AppThumbs for StubThumbs {
+    fn thumb(&self, _files: Arc<Files>, record: ferrobase_data::files::FileRecord, size: String) -> AppThumbFuture {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner).push((record.id, size));
+        let (hash, size) = self.answer.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Box::pin(async move { Ok(AppThumb { hash, size }) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_with_a_thumb_asks_the_thumb_service() {
+    let server = server(
+        r"
+        jobs.define('put', async ({ payload }) => files.put(payload.text, { name: payload.name, type: 'text/plain' }))
+        jobs.define('get', async ({ payload }) => {
+            try {
+                const { file, body } = await files.get(payload.id, { thumb: payload.size })
+                return [file, await new Response(body).text()]
+            } catch (error) {
+                return `${error.name}:${error.code}`
+            }
+        })
+        ",
+    );
+    let source = server.json("put", r#"{"name":"a.txt","text":"source"}"#).await["id"].as_str().unwrap().to_string();
+    let small = server.json("put", r#"{"name":"b.txt","text":"small"}"#).await["id"].as_str().unwrap().to_string();
+    let payload = |size: &str| json!({ "id": source, "size": size }).to_string();
+    assert_eq!(server.json("get", &payload("20x20")).await, json!("FerrobaseError:unavailable_here"), "no service");
+
+    let stub = Arc::new(StubThumbs::default());
+    let hash = server.files.get(&small).unwrap().expect("the row").hash;
+    *stub.answer.lock().unwrap_or_else(PoisonError::into_inner) = (hash, 5);
+    server.pool.attach_thumbs(stub.clone());
+    assert_eq!(
+        server.json("get", &payload("20x20")).await,
+        json!([{ "id": source, "name": "a.txt", "createdAt": START_MS, "type": "image/webp", "size": 5 }, "small"])
+    );
+    for size in ["big", "20x", "x20", "20x20x20", "12345x1", "20X20", " 20x20"] {
+        assert_eq!(server.json("get", &payload(size)).await, json!("TypeError:undefined"), "{size:?}");
+    }
+    assert_eq!(*stub.asked.lock().unwrap_or_else(PoisonError::into_inner), vec![(source.clone(), "20x20".to_string())]);
 }

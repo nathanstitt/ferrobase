@@ -60,11 +60,25 @@ fn mac(byte: u8) -> [u8; 32] {
 /// What a test reads of a stored row: (purpose, subject, mac, expires_at, tries, used_at).
 type Stored = (String, String, Vec<u8>, i64, i64, Option<i64>);
 
+/// The answer of a redeem that fails, of a code without proof.
+const INVALID: Redeemed = Redeemed::Invalid { proof: false };
+
+/// The answer of a right redeem of a code without proof, issued for `user-1`.
+fn user_1() -> Redeemed {
+    Redeemed::Subject { subject: "user-1".into(), proof: false }
+}
+
 impl Fx {
     fn issue(&self, package: &str, id: &str, mac: [u8; 32], ttl_ms: i64) {
         let expires_at = NOW + ttl_ms;
         self.db
-            .code_issue(package, id, "login", "user-1", mac, expires_at, None)
+            .code_issue(package, id, "login", "user-1", mac, expires_at, None, None)
+            .unwrap_or_else(|error| panic!("the issue failed: {error:?}"));
+    }
+
+    fn issue_proof(&self, id: &str, mac: [u8; 32]) {
+        self.db
+            .code_issue("app", id, "signin", "ann@example.com", mac, NOW + 60_000, Some("email"), None)
             .unwrap_or_else(|error| panic!("the issue failed: {error:?}"));
     }
 
@@ -123,20 +137,20 @@ fn a_redeem_compares_the_mac_and_raises_tries() {
     assert_eq!(stored, ("login".to_string(), "user-1".to_string(), mac(1).to_vec(), NOW + 60_000, 0, None), "the row holds the MAC");
 
     // A wrong MAC raises the tries and changes nothing else.
-    assert_eq!(fx.redeem("app", "code-1", "login", mac(2)), Redeemed::Invalid);
+    assert_eq!(fx.redeem("app", "code-1", "login", mac(2)), INVALID);
     assert_eq!(fx.stored("app", "code-1").unwrap().4, 1, "one wrong try");
     assert_eq!(fx.stored("app", "code-1").unwrap().5, None);
     // Another purpose, with the right MAC: invalid, and nothing changes (it is not a wrong try).
-    assert_eq!(fx.redeem("app", "code-1", "reset", mac(1)), Redeemed::Invalid);
+    assert_eq!(fx.redeem("app", "code-1", "reset", mac(1)), INVALID);
     assert_eq!(fx.stored("app", "code-1").unwrap().4, 1, "a purpose that is not the code's raises no try");
     assert_eq!(fx.stored("app", "code-1").unwrap().5, None, "and does not use the code");
     // An id that has no row.
-    assert_eq!(fx.redeem("app", "code-none", "login", mac(1)), Redeemed::Invalid);
+    assert_eq!(fx.redeem("app", "code-none", "login", mac(1)), INVALID);
     // The twin: the right MAC gives the subject, and the row is used at the time of the clock.
-    assert_eq!(fx.redeem("app", "code-1", "login", mac(1)), Redeemed::Subject("user-1".into()));
+    assert_eq!(fx.redeem("app", "code-1", "login", mac(1)), user_1());
     assert_eq!(fx.stored("app", "code-1").unwrap().5, Some(NOW));
     // A second redeem of a used code is invalid with the right MAC, and changes nothing.
-    assert_eq!(fx.redeem("app", "code-1", "login", mac(1)), Redeemed::Invalid);
+    assert_eq!(fx.redeem("app", "code-1", "login", mac(1)), INVALID);
     assert_eq!(fx.stored("app", "code-1").unwrap().4, 1);
     assert_eq!(fx.seq(), seq, "a code takes no sequence number");
 }
@@ -146,19 +160,64 @@ fn the_right_mac_after_the_limit_of_tries_is_invalid_and_the_count_stops() {
     let fx = open();
     fx.issue("app", "code-1", mac(1), 60_000);
     for wrong in 1..=MAX_CODE_TRIES {
-        assert_eq!(fx.redeem("app", "code-1", "login", mac(2)), Redeemed::Invalid);
+        assert_eq!(fx.redeem("app", "code-1", "login", mac(2)), INVALID);
         assert_eq!(fx.stored("app", "code-1").unwrap().4, wrong);
     }
-    assert_eq!(fx.redeem("app", "code-1", "login", mac(1)), Redeemed::Invalid, "the right MAC after the last try");
-    assert_eq!(fx.redeem("app", "code-1", "login", mac(2)), Redeemed::Invalid);
+    assert_eq!(fx.redeem("app", "code-1", "login", mac(1)), INVALID, "the right MAC after the last try");
+    assert_eq!(fx.redeem("app", "code-1", "login", mac(2)), INVALID);
     let stored = fx.stored("app", "code-1").unwrap();
     assert_eq!((stored.4, stored.5), (MAX_CODE_TRIES, None), "an ended code changes nothing");
     // The twin: one try fewer, and the right MAC wins.
     fx.issue("app", "code-2", mac(1), 60_000);
     for _ in 1..MAX_CODE_TRIES {
-        assert_eq!(fx.redeem("app", "code-2", "login", mac(2)), Redeemed::Invalid);
+        assert_eq!(fx.redeem("app", "code-2", "login", mac(2)), INVALID);
     }
-    assert_eq!(fx.redeem("app", "code-2", "login", mac(1)), Redeemed::Subject("user-1".into()));
+    assert_eq!(fx.redeem("app", "code-2", "login", mac(1)), user_1());
+}
+
+#[test]
+fn an_email_proof_code_reports_its_proof() {
+    let fx = open();
+    fx.issue_proof("proof-1", mac(1));
+    assert_eq!(fx.redeem("app", "proof-1", "signin", mac(2)), Redeemed::Invalid { proof: true }, "a wrong code of a proof code");
+    assert_eq!(fx.redeem("app", "proof-1", "signin", mac(1)), Redeemed::Subject { subject: "ann@example.com".into(), proof: true });
+    assert_eq!(fx.redeem("app", "proof-1", "signin", mac(1)), Redeemed::Invalid { proof: true }, "a used proof code");
+    // An ended proof code still reports its proof: each wrong try of it counts in class T.
+    fx.issue_proof("proof-2", mac(1));
+    for _ in 0..=MAX_CODE_TRIES {
+        assert_eq!(fx.redeem("app", "proof-2", "signin", mac(2)), Redeemed::Invalid { proof: true });
+    }
+    // The twin: a code without proof reports none.
+    fx.issue("app", "plain-1", mac(1), 60_000);
+    assert_eq!(fx.redeem("app", "plain-1", "login", mac(2)), INVALID);
+    assert_eq!(fx.redeem("app", "plain-1", "login", mac(1)), user_1());
+    // The table refuses each other kind of proof.
+    let refusal = fx.db.code_issue("app", "phone-1", "signin", "ann", mac(1), NOW + 60_000, Some("phone"), None).unwrap_err();
+    assert_eq!(refusal.code, "storage");
+}
+
+#[test]
+fn an_older_route_codes_table_is_refused_at_open() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("data.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE _route_codes (
+             package TEXT NOT NULL, id TEXT NOT NULL, purpose TEXT NOT NULL, subject TEXT NOT NULL, mac BLOB NOT NULL,
+             expires_at INTEGER NOT NULL, tries INTEGER NOT NULL, used_at INTEGER, created_at INTEGER NOT NULL,
+             PRIMARY KEY (package, id)
+         ) STRICT, WITHOUT ROWID;",
+    )
+    .unwrap();
+    drop(conn);
+    let error = Database::open(&data, schema(), Options::default()).err().expect("an old _route_codes table is refused");
+    assert!(matches!(error, ferrobase_data::OpenError::OldDataDirectory { table: "_route_codes", column: "proof", .. }), "{error:?}");
+    let text = error.to_string();
+    assert!(
+        text.contains("the table _route_codes has no column \"proof\"; there is no upgrade path, so start with a new data directory"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -167,10 +226,10 @@ fn a_code_ends_at_its_expiry_on_the_clock() {
     fx.issue("app", "code-1", mac(1), 1000);
     fx.issue("app", "code-2", mac(1), 1000);
     fx.clock.advance(Duration::from_millis(999));
-    assert_eq!(fx.redeem("app", "code-1", "login", mac(1)), Redeemed::Subject("user-1".into()), "1 ms before its end");
+    assert_eq!(fx.redeem("app", "code-1", "login", mac(1)), user_1(), "1 ms before its end");
     fx.clock.advance(Duration::from_millis(1));
-    assert_eq!(fx.redeem("app", "code-2", "login", mac(1)), Redeemed::Invalid, "at its end");
-    assert_eq!(fx.redeem("app", "code-2", "login", mac(2)), Redeemed::Invalid);
+    assert_eq!(fx.redeem("app", "code-2", "login", mac(1)), INVALID, "at its end");
+    assert_eq!(fx.redeem("app", "code-2", "login", mac(2)), INVALID);
     let stored = fx.stored("app", "code-2").unwrap();
     assert_eq!((stored.4, stored.5), (0, None), "an expired code changes nothing, not even its tries");
 }
@@ -179,14 +238,14 @@ fn a_code_ends_at_its_expiry_on_the_clock() {
 fn the_rows_of_one_package_are_not_redeemed_by_another() {
     let fx = open();
     fx.issue("alpha", "code-1", mac(1), 60_000);
-    assert_eq!(fx.redeem("beta", "code-1", "login", mac(1)), Redeemed::Invalid, "the id and the MAC are right, the package is not");
+    assert_eq!(fx.redeem("beta", "code-1", "login", mac(1)), INVALID, "the id and the MAC are right, the package is not");
     assert_eq!(fx.stored("alpha", "code-1").unwrap().4, 0, "the other package's try raised nothing");
     assert_eq!(fx.stored("alpha", "code-1").unwrap().5, None);
     // The same id in the other package is its own row.
     fx.issue("beta", "code-1", mac(2), 60_000);
-    assert_eq!(fx.redeem("alpha", "code-1", "login", mac(2)), Redeemed::Invalid);
-    assert_eq!(fx.redeem("beta", "code-1", "login", mac(2)), Redeemed::Subject("user-1".into()));
-    assert_eq!(fx.redeem("alpha", "code-1", "login", mac(1)), Redeemed::Subject("user-1".into()), "the twin: its own package redeems it");
+    assert_eq!(fx.redeem("alpha", "code-1", "login", mac(2)), INVALID);
+    assert_eq!(fx.redeem("beta", "code-1", "login", mac(2)), user_1());
+    assert_eq!(fx.redeem("alpha", "code-1", "login", mac(1)), user_1(), "the twin: its own package redeems it");
 }
 
 #[test]
@@ -196,7 +255,7 @@ fn the_trim_deletes_expired_and_used_codes() {
     fx.issue("app", "a-live", mac(1), three_days);
     fx.issue("app", "b-used", mac(1), three_days);
     fx.issue("app", "c-short", mac(1), 1000);
-    assert_eq!(fx.redeem("app", "b-used", "login", mac(1)), Redeemed::Subject("user-1".into()));
+    assert_eq!(fx.redeem("app", "b-used", "login", mac(1)), user_1());
     fx.clock.advance(Duration::from_millis(999));
     fx.db.trim_now().unwrap();
     assert_eq!(fx.ids(), ["a-live", "b-used", "c-short"], "nothing ended yet");
@@ -216,11 +275,11 @@ fn a_call_that_ended_before_the_writer_reached_a_code_write_changes_nothing() {
     let fx = open();
     let claim = WriteClaim::new();
     claim.abandon();
-    let refusal = fx.db.code_issue("app", "code-1", "login", "user-1", mac(1), NOW + 60_000, Some(claim)).unwrap_err();
+    let refusal = fx.db.code_issue("app", "code-1", "login", "user-1", mac(1), NOW + 60_000, None, Some(claim)).unwrap_err();
     assert_eq!(refusal.code, "server_error");
     assert!(fx.ids().is_empty(), "nothing was stored");
     // The twin: a live claim stores.
-    fx.db.code_issue("app", "code-1", "login", "user-1", mac(1), NOW + 60_000, Some(WriteClaim::new())).unwrap();
+    fx.db.code_issue("app", "code-1", "login", "user-1", mac(1), NOW + 60_000, None, Some(WriteClaim::new())).unwrap();
     assert_eq!(fx.ids(), ["code-1"]);
     let claim = WriteClaim::new();
     claim.abandon();
@@ -269,7 +328,7 @@ fn raw_sql_cannot_read_route_codes() {
     assert_eq!(fx.ids(), before, "nothing changed");
     assert_eq!(fx.stored("app", "code-1").unwrap().2, mac(1).to_vec());
     // In a transaction too, and the transaction stays usable.
-    let tx = fx.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     for text in statements {
         let TxReply::Failed(error) = tx.request(TxRequest::Sql { text: text.into(), params: Vec::new(), scope: None }) else {
             panic!("{text} is not refused in a transaction")

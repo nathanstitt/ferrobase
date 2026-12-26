@@ -1,4 +1,4 @@
-// The binary Yjs frame of protocol 8 (2d spec sections 12.1 and 12.2), as `yjs_wire.rs` of the server: a kind byte, the
+// The binary Yjs frame of protocol 9 (2d spec sections 12.1 and 12.2), as `yjs_wire.rs` of the server: a kind byte, the
 // 128 bits of the document's ULID, a `seq` of 8 bytes, then the payload. All integers are big-endian. This module reads
 // and writes bytes only; it needs no `yjs`.
 

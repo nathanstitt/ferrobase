@@ -204,7 +204,7 @@ pub(crate) fn coded(kind: FrameKind, document: [u8; 16], seq: u64, code: &str, m
 
 /// True for the payload of the `refused_read_only` error of ruling 48, which goes with the `state_reply` before it.
 fn is_refused_read_only(payload: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(payload).is_ok_and(|body| body["code"] == super::access::REFUSED_READ_ONLY)
+    ferrobase_json::from_slice::<serde_json::Value>(payload).is_ok_and(|body| body["code"] == super::access::REFUSED_READ_ONLY)
 }
 
 /// True when the held role frame `frame` (a `state_reply` of a role change, or the `refused_read_only` error of ruling

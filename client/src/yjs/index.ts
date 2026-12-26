@@ -1,4 +1,4 @@
-// Yjs documents (protocol 8, 2d spec sections 12 and 21): `@ferrobase/client/yjs`. An app imports this module to use
+// Yjs documents (protocol 9, 2d spec sections 12 and 21): `@ferrobase/client/yjs`. An app imports this module to use
 // `connection.yjs`; it needs the peer dependencies `yjs` and `y-protocols`, which the root of the package does not.
 // It needs no React: `useYjsDocument` is in `@ferrobase/client/yjs/react`.
 import type * as Y from 'yjs'

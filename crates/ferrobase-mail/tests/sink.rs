@@ -4,8 +4,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_mail::message::{OutgoingMail, Sender, build, parse_address};
-use ferrobase_mail::sink::{SinkEvent, SinkOptions, SmtpSink};
+use ferrobase_mail::message::{OutgoingMail, Recipient, Sender, build, parse_address};
+use ferrobase_mail::sink::{RcptRefusal, SinkEvent, SinkOptions, SmtpSink};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Certificate, CertificateStore, Tls, TlsParameters};
 use lettre::transport::smtp::response::Response;
@@ -26,13 +26,13 @@ async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
 
 fn message() -> lettre::Message {
     let sender = Sender::new("noreply@a.example", None).expect("sender");
-    let mail = OutgoingMail {
-        to: parse_address("ann@b.example").expect("to"),
-        reply_to: None,
-        subject: "Hi".to_owned(),
-        text: "Hello\r\n.dotted line\r\n".to_owned(),
-        html: None,
-    };
+    let mail = OutgoingMail::single(
+        parse_address("ann@b.example").expect("to"),
+        None,
+        "Hi".to_owned(),
+        "Hello\r\n.dotted line\r\n".to_owned(),
+        None,
+    );
     build(&sender, &mail, ID).expect("builds")
 }
 
@@ -107,6 +107,69 @@ async fn k2_a_refusal_at_rcpt() {
     assert!(error.is_permanent(), "{error:?}");
     assert_eq!(error.status().map(|code| code.to_string()), Some("550".to_owned()));
     assert!(sink.messages().is_empty());
+}
+
+/// A message from `noreply@a.example` to each address of `to`, in order.
+fn message_to(to: &[&str]) -> lettre::Message {
+    let sender = Sender::new("noreply@a.example", None).expect("sender");
+    let mut mail = OutgoingMail::single(parse_address(to[0]).expect("to"), None, "Hi".to_owned(), "Hello".to_owned(), None);
+    mail.to = to.iter().map(|address| Recipient { address: parse_address(address).expect("to"), name: None }).collect();
+    build(&sender, &mail, ID).expect("builds")
+}
+
+fn partial_client(port: u16) -> Transport {
+    Transport::builder_dangerous("127.0.0.1").port(port).tls(Tls::None).allow_partial_recipients(true).build()
+}
+
+fn refusal(address: &str, code: u16, text: &str) -> RcptRefusal {
+    RcptRefusal { address: address.to_owned(), code, text: text.to_owned() }
+}
+
+#[tokio::test]
+async fn k_chosen_addresses_are_refused_with_their_code_and_text() {
+    let options = SinkOptions {
+        refuse_rcpt_to: vec![
+            refusal("r550@b.example", 550, "5.1.1 <r550@b.example> marker-reply-550"),
+            refusal("R450@b.example", 450, "4.2.0 r450@b.example: marker-reply-450"),
+        ],
+        ..SinkOptions::default()
+    };
+    let sink = SmtpSink::start(options).await.expect("sink");
+    let client = partial_client(sink.port());
+    let sent = guarded("a send", client.send(message_to(&["r550@b.example", "ok@b.example", "r450@b.example"]))).await;
+    sent.expect("sent to the accepted one");
+    let replies = sink.rcpt_replies();
+    let expected = [("r550@b.example", 550), ("ok@b.example", 250), ("r450@b.example", 450)].map(|(a, c)| (a.to_owned(), c));
+    assert_eq!(replies, expected);
+    let messages = sink.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].to, vec!["ok@b.example".to_owned()]);
+}
+
+#[tokio::test]
+async fn k_the_knobs_of_r12() {
+    let sink = SmtpSink::start(SinkOptions { refuse_mail: Some(451), ..SinkOptions::default() }).await.expect("sink");
+    let error = send(&partial_client(sink.port())).await.expect_err("MAIL is deferred");
+    assert!(error.is_transient(), "{error:?}");
+    assert_eq!(error.status().map(|code| code.to_string()), Some("451".to_owned()));
+    assert!(!sink.events().contains(&SinkEvent::RcptTo), "{:?}", sink.events());
+
+    let sink = SmtpSink::start(SinkOptions { close_after_dot: true, ..SinkOptions::default() }).await.expect("sink");
+    let error = send(&partial_client(sink.port())).await.expect_err("no reply to the dot");
+    assert!(!error.is_permanent() && !error.is_transient(), "{error:?}");
+    assert!(sink.events().contains(&SinkEvent::Data), "{:?}", sink.events());
+    assert!(sink.messages().is_empty());
+
+    let sink = SmtpSink::start(SinkOptions { silent: true, ..SinkOptions::default() }).await.expect("sink");
+    let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", sink.port())).await.expect("connect");
+    guarded("the silent session", sink.sessions_reach(1)).await;
+    let mut byte = [0_u8; 1];
+    // The client closes its side first: the sink, which sent nothing, then ends the session and closes, so the read gets
+    // the end of the stream and no byte.
+    tokio::io::AsyncWriteExt::shutdown(&mut raw).await.expect("shutdown");
+    let read = guarded("the end of the session", tokio::io::AsyncReadExt::read(&mut raw, &mut byte)).await.expect("read");
+    assert_eq!(read, 0, "the silent sink sent a byte");
+    assert!(sink.events() == [SinkEvent::Connected, SinkEvent::Closed], "{:?}", sink.events());
 }
 
 #[tokio::test]
@@ -233,6 +296,28 @@ async fn k6_set_auth_turns_the_advert_on() {
     sink.set_auth("u", "p");
     let (_, after) = Raw::greeted(sink.port()).await;
     assert!(after.iter().any(|line| line.contains("AUTH PLAIN LOGIN")), "{after:?}");
+}
+
+/// The knobs of fix round 1: `data_reply` answers the `DATA` command itself, `stall_quit` never answers `QUIT`.
+#[tokio::test]
+async fn k_data_reply_and_stall_quit() {
+    let options = SinkOptions { data_reply: Some(451), stall_quit: true, ..SinkOptions::default() };
+    let sink = SmtpSink::start(options).await.expect("sink");
+    let (mut raw, _) = Raw::greeted(sink.port()).await;
+    raw.say("MAIL FROM:<a@b.example>\r\n").await;
+    assert_eq!(raw.line().await, "250 ok");
+    raw.say("RCPT TO:<c@d.example>\r\n").await;
+    assert_eq!(raw.line().await, "250 ok");
+    raw.say("DATA\r\n").await;
+    assert_eq!(raw.line().await, "451 the data reply");
+    raw.say("QUIT\r\n").await;
+    guarded("the QUIT", sink.quits_reach(1)).await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    raw.reader.get_mut().shutdown().await.expect("shutdown");
+    let mut rest = Vec::new();
+    guarded("the end of the session", raw.reader.read_to_end(&mut rest)).await.expect("read");
+    assert!(rest.is_empty(), "QUIT got a reply: {rest:?}");
+    assert!(sink.messages().is_empty());
 }
 
 #[tokio::test]

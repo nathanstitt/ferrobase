@@ -209,10 +209,90 @@ fn a_deadline_that_passes_while_another_call_runs_does_not_stop_that_call() {
     assert_eq!(driver.ended(1), timeout(TimeoutOf::Call));
 }
 
-/// The memory limit of a call runtime ends only its call. A call that does not catch the error ends `OutOfMemory`,
-/// for the two forms of the thrown value. A call that catches it can end with its own result, when QuickJS threw the
-/// catchable `null` form (facts file, section 13.5; the owner, 2026-12-09): the test does not assert that result; it
-/// asserts that the runtime of the call is dropped at its end (not kept, and its place is free again).
+/// G105 (a): a shared call whose deadline passed before its begin reached the thread ends `timeout` with no `Started`
+/// and loads no runtime: no JS of it runs, and the watchdog never sees a turn of it.
+#[test]
+fn a_shared_call_whose_deadline_is_past_ends_timeout_with_no_start_and_no_load() {
+    let timer = TestTimer::held();
+    let thread = start(&code("jobs.define('a', () => { __test.mark('ran'); return 'a' })\n"), shared(), timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    let deadline = driver.after(Duration::from_secs(1));
+    timer.advance(Duration::from_secs(2));
+    let loads = thread.loads_for_tests();
+    driver.begin_with(&thread, 1, None, job(0), NO_INPUT, deadline);
+    let first = driver.next(1);
+    assert_eq!(
+        (first, thread.loads_for_tests()),
+        (Some(CallEvent::Ended(timeout(TimeoutOf::Call))), loads),
+        "the first event of the call is its end, and no load ran; seen: {:?}",
+        driver.seen()
+    );
+}
+
+/// The bundle of the late-answer tests: `a` marks its runtime, awaits one request and then a second one; `b` gives the
+/// mark of its runtime, or `fresh` in a new runtime.
+const LATE_ANSWER: &str =
+    "jobs.define('a', async () => { globalThis.used = 'old'; await __test.wait('a'); await __test.wait('late'); return 'a' })
+jobs.define('b', () => globalThis.used ?? 'fresh')
+";
+
+/// G105 (a): an answer that reaches a shared call after its deadline ends the call `timeout` with no turn: the JS after
+/// the `await` does not run, so its second request never comes. The runtime of the call is dropped, not kept aside (the
+/// resolve function of the answer goes before the end), so the one place of the thread is free again; the next call on
+/// it gets a new runtime, not the timed-out one, although the thread keeps one idle runtime.
+#[test]
+fn a_turn_whose_deadline_is_past_ends_with_no_js() {
+    let RuntimeKind::Shared { call_memory_bytes, turn_limit, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls: 1, call_memory_bytes, turn_limit, idle_runtimes: 1 };
+    let timer = TestTimer::held();
+    let thread = start(&code(LATE_ANSWER), kind, timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    let deadline = driver.after(Duration::from_secs(1));
+    driver.begin_with(&thread, 1, None, job(0), NO_INPUT, deadline);
+    driver.started(1);
+    let (request, text) = driver.request(1);
+    assert_eq!(text, "wait:a");
+    timer.advance(Duration::from_secs(2));
+    thread.answer(1, request, "null".to_string()).unwrap();
+    // `Ended` goes out after the release of the runtime, so the kept count is final here.
+    assert_eq!(
+        (driver.next(1), thread.kept()),
+        (Some(CallEvent::Ended(timeout(TimeoutOf::Call))), 0),
+        "the call ends with no turn after its deadline, and its runtime is not kept aside; seen: {:?}",
+        driver.seen()
+    );
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("\"fresh\""), "the one place is free again, and the next call gets a new runtime");
+}
+
+/// G105 (a), the write path: an answer that reaches a call of a write runtime after its deadline ends the call
+/// `timeout` with no turn. The runtime is made again, and the old one is dropped, not kept aside: the resolve function
+/// of the answer goes before the end. The next call runs on the new runtime.
+#[test]
+fn a_late_answer_on_a_write_runtime_keeps_no_runtime_aside() {
+    let timer = TestTimer::held();
+    let thread = start(&code(LATE_ANSWER), RuntimeKind::Write, timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    let deadline = driver.after(Duration::from_secs(1));
+    driver.begin_with(&thread, 1, None, job(0), NO_INPUT, deadline);
+    driver.started(1);
+    let (request, text) = driver.request(1);
+    assert_eq!(text, "wait:a");
+    timer.advance(Duration::from_secs(2));
+    thread.answer(1, request, "null".to_string()).unwrap();
+    assert_eq!(
+        (driver.next(1), thread.kept()),
+        (Some(CallEvent::Ended(timeout(TimeoutOf::Call))), 0),
+        "the call ends with no turn after its deadline, and the old runtime is not kept aside; seen: {:?}",
+        driver.seen()
+    );
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("\"fresh\""), "the next call runs on the new runtime");
+}
+
+/// The memory limit of a call runtime ends only its call. A call ends `OutOfMemory` for the two forms of the thrown
+/// value, also when it catches the error (G125), and its runtime is dropped at its end (not kept, and its place is free
+/// again).
 #[test]
 fn the_memory_limit_ends_only_its_call() {
     let body = code(
@@ -234,9 +314,7 @@ fn the_memory_limit_ends_only_its_call() {
     driver.begin(&thread, 2, job(1));
     assert_eq!(driver.run(2), CallEnd::OutOfMemory);
     driver.begin(&thread, 3, job(2));
-    let caught = driver.run(3);
-    assert!(matches!(caught, CallEnd::OutOfMemory) || caught == done("\"caught\""), "{caught:?}");
-    println!("the call that catches the limit ended with {caught:?}");
+    assert_eq!(driver.run(3), CallEnd::OutOfMemory);
     assert_eq!(thread.kept(), 0, "the runtime of the call that caught the limit was kept");
     driver.begin(&thread, 4, job(3));
     assert_eq!(driver.run(4), CallEnd::OutOfMemory);
@@ -468,9 +546,11 @@ fn a_nested_call_on_a_write_runtime_runs_while_its_parent_waits() {
     driver.started(1);
     let (request, _) = driver.request(1);
     driver.begin_with(&thread, 2, Some(1), hook(1), input, far);
-    assert_eq!(driver.run(2), CallEnd::Done { result: "null".to_string(), record: Some("{\"id\":\"r\",\"title\":\"b\"}".to_string()) });
+    // The answer of a before hook holds only the fields that the hook changed.
+    let patch = |set: &str| Some(format!("{{\"set\":{set},\"removed\":[]}}"));
+    assert_eq!(driver.run(2), CallEnd::Done { result: "null".to_string(), record: patch("{\"title\":\"b\"}") });
     thread.answer(1, request, "null".to_string()).unwrap();
-    assert_eq!(driver.ended(1), CallEnd::Done { result: "null".to_string(), record: Some("{\"id\":\"r\"}".to_string()) });
+    assert_eq!(driver.ended(1), CallEnd::Done { result: "null".to_string(), record: patch("{}") });
     // A cut of the nested call while its parent waits ends the parent too, and the runtime is made again (Task 12
     // fix round 1, a ruling of spec 7.3): the lost wake-up of facts section 7, item 9, cannot occur, as the parent
     // does not wait.
@@ -903,6 +983,28 @@ fn an_idle_runtime_with_a_large_heap_is_not_used_again() {
     assert_eq!(driver.run(3), done("2"), "call 3 takes the idle runtime too");
     driver.begin(&thread, 4, job(1));
     assert_eq!(driver.run(4), done("3"), "call 4 got the runtime of call 3, which holds 10 MiB of a limit of 16 MiB");
+}
+
+/// Ruling 16 of user-sql-read: an idle runtime serves only a call of its own memory limit. A raised runtime (48 MiB)
+/// must not serve a normal call (16 MiB), which would get more memory than its places, nor the reverse. Mutation: any
+/// idle runtime serves → call 2 takes the idle runtime of call 1.
+#[test]
+fn an_idle_runtime_is_not_shared_between_sizes() {
+    let body = code("jobs.define('loads', () => __test.loads())\n");
+    let RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, idle_runtimes: 2 };
+    let raised = Some(3 * call_memory_bytes);
+    let timer = TestTimer::new();
+    let thread = start(&body, kind, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin_with_memory(&thread, 1, job(0), raised);
+    assert_eq!(driver.run(1), done("2"), "the start and the raised call 1");
+    driver.begin_with_memory(&thread, 2, job(0), None);
+    assert_eq!(driver.run(2), done("3"), "the normal call 2 loads a new runtime: the idle one of call 1 is raised");
+    driver.begin_with_memory(&thread, 3, job(0), raised);
+    assert_eq!(driver.run(3), done("3"), "the raised call 3 takes the idle runtime of call 1");
+    driver.begin_with_memory(&thread, 4, job(0), None);
+    assert_eq!(driver.run(4), done("3"), "the normal call 4 takes the idle runtime of call 2");
 }
 
 /// The bundle of a call that makes eight requests that take a permit (four sends and four file reads) and then a ninth.

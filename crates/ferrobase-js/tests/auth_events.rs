@@ -1,7 +1,7 @@
-//! `ctx.auth.events` of server code (the read of the audit log by managers, Task 4, a security task; ruling 7): the side
+//! `ctx.auth.events` of server code (the read of the auth event log by managers, Task 4, a security task; ruling 7): the side
 //! request `auth.events` is served only in a route call with a caller and in a call of `rpc.define`, for the caller of
 //! the call, read again first; an API token is `forbidden`; each other call is `unavailable_here`; `ctx.admin` has no
-//! read of the audit log; the filter is checked in the JS half and again in Rust.
+//! read of the auth event log; the filter is checked in the JS half and again in Rust.
 //!
 //! The service is the recording one of `support` (an `admin` caller gets a page, each other caller `forbidden`). The
 //! binary's service, with the real reader and class G, has its own test (`crates/ferrobase/tests/auth_events_call.rs`).
@@ -87,11 +87,16 @@ fn user(name: &str, role: &str) -> User {
 
 /// A caller with the role `role`, signed in with a session, with no recheck.
 fn caller(name: &str, role: &str) -> RouteIdentity {
-    RouteIdentity { user: user(name, role), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user(name, role), scopes: None, mark: None, session: None, recheck: None }
 }
 
 fn limits() -> RouteLimits {
-    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+    RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::ZERO,
+    }
 }
 
 struct Server {
@@ -101,7 +106,7 @@ struct Server {
     events: Arc<RecordingEvents>,
 }
 
-/// A server of `CODE`; with `attach`, the pool has the recording read of the audit log.
+/// A server of `CODE`; with `attach`, the pool has the recording read of the auth event log.
 fn server_with(attach: bool) -> Server {
     let timer = TestTimer::held();
     let pool = match Pool::start_with_timer(bundle(CODE), Arc::new(schema()), shared_settings(1, 8), timer.clone()) {
@@ -109,12 +114,7 @@ fn server_with(attach: bool) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -152,6 +152,7 @@ impl Server {
             client: None,
             body: None,
             request_id: "request-1".to_string(),
+            session_slot: None,
         };
         let answer = tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits())).await.expect("the route answers");
         let RouteResponse::Head { status, body, .. } = answer else { panic!("an error answer for {path}") };
@@ -245,7 +246,7 @@ fn a_call_with_no_caller_is_unavailable_here() {
 fn an_api_token_is_forbidden() {
     let server = server();
     let scoped = RouteIdentity { scopes: Some(RouteScopes { read: true, write: true }), ..caller("manager", "admin") };
-    let kind = User { session: SessionValues { kind: SessionKindValue::ApiToken, mfa: false }, ..user("manager", "admin") };
+    let kind = User { session: SessionValues::of(SessionKindValue::ApiToken, false), ..user("manager", "admin") };
     let by_kind = RouteIdentity { user: kind.clone(), ..caller("manager", "admin") };
     let fresh_token = rechecked(caller("manager", "admin"), Ok(RouteIdentity { user: kind, ..caller("manager", "admin") }));
     for identity in [scoped, by_kind, fresh_token] {
@@ -258,20 +259,22 @@ fn an_api_token_is_forbidden() {
 }
 
 /// T4b: only the caller of a sign-in session or of an impersonation session reads; each other kind of session (here the
-/// kind `server`, also when the recheck gives it) is `forbidden` and never reaches the service. The twin: an
+/// kinds `server` and `package`, also when the recheck gives it) is `forbidden` and never reaches the service. The twin: an
 /// impersonation caller reaches the service.
 #[test]
 fn only_a_sign_in_or_an_impersonation_session_reads() {
     let server = server();
-    let of_kind = |kind| User { session: SessionValues { kind, mfa: false }, ..user("manager", "admin") };
+    let of_kind = |kind| User { session: SessionValues::of(kind, false), ..user("manager", "admin") };
     let by_kind = RouteIdentity { user: of_kind(SessionKindValue::Server), ..caller("manager", "admin") };
     let fresh_server =
         rechecked(caller("manager", "admin"), Ok(RouteIdentity { user: of_kind(SessionKindValue::Server), ..caller("manager", "admin") }));
-    for identity in [by_kind, fresh_server] {
+    // A package session, also of a role that reads with a session of its own: it reads no event, so no operator event.
+    let by_package = RouteIdentity { user: of_kind(SessionKindValue::Package), ..caller("manager", "admin") };
+    for identity in [by_kind, fresh_server, by_package] {
         let answer = server.get("/events", Some(identity.clone()));
         assert_eq!(answer["code"], "forbidden", "{identity:?}: {answer}");
     }
-    assert!(server.events.calls().is_empty(), "no server kind reached the service");
+    assert!(server.events.calls().is_empty(), "no server or package kind reached the service");
     let impersonation = RouteIdentity { user: of_kind(SessionKindValue::Impersonation), ..caller("manager", "admin") };
     assert_eq!(server.get("/events", Some(impersonation))["next"], Json::Null, "the twin");
     assert_eq!(server.events.calls().len(), 1);
@@ -292,11 +295,15 @@ fn the_caller_is_read_again_first() {
     assert_eq!(server.events.calls()[0].0.user.role, "member");
 }
 
-/// T6: `ctx.admin` has no read of the audit log: its only member is `db`; `ctx.auth` has `events` only.
+/// T6: `ctx.admin` has no read of the auth event log: its only member is `db`; `ctx.auth` has `events`, and `users` and
+/// `sessions` of the package-sessions design.
 #[test]
-fn ctx_admin_has_no_read_of_the_audit_log() {
+fn ctx_admin_has_no_read_of_the_auth_event_log() {
     let server = server();
-    assert_eq!(server.get("/admin-auth", Some(caller("manager", "admin"))), json!({ "admin": ["db"], "auth": ["events"] }));
+    assert_eq!(
+        server.get("/admin-auth", Some(caller("manager", "admin"))),
+        json!({ "admin": ["db"], "auth": ["events", "users", "sessions"] })
+    );
 }
 
 /// T7: the JS half refuses a filter that is not a plain object of the six names with primitives; Rust refuses the same

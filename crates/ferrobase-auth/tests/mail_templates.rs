@@ -2,7 +2,7 @@
 //! a default, an unknown value stops the load, and the capture line and the `Debug` text of a mail hold what they
 //! must. No test waits on real time: the server's clock is a `TestClock`.
 use ferrobase_auth::{
-    mail::{AUTH_TEMPLATES, MailKind, MailValues},
+    mail::{AUTH_TEMPLATES, DropReason, DroppedMail, MailKind, MailValues},
     test_support::{NewTestUser, SettingsPatch, TestAuth},
 };
 use ferrobase_mail::templates::{RenderFault, TEMPLATE_FUEL, TemplateError, Templates};
@@ -306,6 +306,9 @@ async fn a_failed_render_sends_nothing_and_leaks_nothing() {
     assert!(log.contains("a mail was not rendered"), "the warning: {log}");
     let all = own.all_text();
     assert!(!all.contains("fail.one@example.test") && !all.contains("fb_reset"), "{all}");
+    // Plan test-e2e, Task 5c (fix round 1, item 3): the mailer gets a note of the mail that was not rendered.
+    let note = DroppedMail { to: Some("fail.one@example.test".to_string()), kind: MailKind::Reset, reason: DropReason::RenderFailed };
+    assert_eq!(auth.dropped_mails(), vec![note]);
 }
 
 /// Review 1, item 6: a template that fails again and again writes one event and one warning for each kind in a

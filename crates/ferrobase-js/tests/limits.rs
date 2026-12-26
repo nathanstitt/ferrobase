@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, Database, Durability, HookError, HookLimits, HookReply, HookTimer, Limit, Op, Options, ServerCode, SessionKindValue,
+    Authority, Database, Durability, HookError, HookLimits, HookReply, HookTimer, Limit, Op, OpKind, Options, ServerCode, SessionKindValue,
     SessionValues, TimeoutKind, User, Value, WriteError, test_id,
 };
 use ferrobase_js::{Lease, Pool, PoolSettings};
@@ -93,6 +93,25 @@ fn a_hook_that_fills_memory_gives_the_memory_error_and_a_recreated_runtime() {
     assert_eq!(pool.counts().write_recreations, 1);
 }
 
+/// The script that made QuickJS drop a promise job at the memory limit, with and without the `resolve()` that queues
+/// the job. Its `catch` cannot keep it going (G125): it ends with the memory error in both cases, not as a call that
+/// never ends.
+#[test]
+fn a_promise_job_dropped_at_the_memory_limit_ends_the_call_with_the_memory_error() {
+    for resolve in [false, true] {
+        let settings = PoolSettings {
+            runtime: ferrobase_js::RuntimeSettings { memory_bytes: 16 * 1024 * 1024, ..ferrobase_js::RuntimeSettings::default() },
+            ..pool_settings(1)
+        };
+        let fill = support::dropped_job(resolve);
+        let pool = pool_with(&format!("{QUICK_GUARD}hooks.before('notes/notes', 'create', async () => {{\n{fill}}})\n"), settings);
+        let result = lease(&pool).call_until(before_at(1, note("n", "x")), &mut MemoryTx::default(), far());
+        assert_eq!(result, Err(HookError::OutOfMemory), "resolve: {resolve}");
+        let next = lease(&pool).call_until(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
+        assert_eq!(next, Ok(HookReply::Done), "resolve: {resolve}");
+    }
+}
+
 #[test]
 fn a_throw_does_not_recreate_the_runtime() {
     let pool = pool_with(
@@ -158,13 +177,19 @@ hooks.guard('notes/notes', 'delete', () => { throw rejectWith('no', 'refused') }
     ];
     for (op, expected) in cases {
         let mut session = lease(&pool);
-        match pool.guard(&mut session, &user, "limits-test", &[op], &[None]) {
+        match pool.guard(&mut session, &user, &support::client_origin("limits-test", &user), &[op], &[None]) {
             Err(WriteError::ServerError(message)) => assert!(message.contains(expected), "{message}"),
             other => panic!("expected a server error with {expected:?}, got {other:?}"),
         }
     }
     let mut session = lease(&pool);
-    let refused = pool.guard(&mut session, &user, "limits-test", &[Op::Delete { collection: notes(), id: id.into() }], &[None]);
+    let refused = pool.guard(
+        &mut session,
+        &user,
+        &support::client_origin("limits-test", &user),
+        &[Op::Delete { collection: notes(), id: id.into() }],
+        &[None],
+    );
     assert!(matches!(refused, Err(WriteError::Rejected { ref reason, .. }) if reason == "no"), "{refused:?}");
 }
 
@@ -181,12 +206,18 @@ hooks.guard('notes/notes', 'create', () => { __test.mark('loop'); for (;;) {} })
     let guards = pool.clone();
     let running = on_thread(move || {
         let mut session = session;
-        guards.guard(&mut session, &alice(), "limits-test", &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None])
+        guards.guard(
+            &mut session,
+            &alice(),
+            &support::client_origin("limits-test", &alice()),
+            &[Op::Insert { collection: notes(), row: note("n", "x") }],
+            &[None],
+        )
     });
     // The second guard loops: the timer moves past the one guard limit of the op.
     seen(&pool, "mark:loop");
     timer.advance(SHORT);
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
 }
 
 /// A database of the pool schema with two notes of bob: one that is not private and one that is.
@@ -217,7 +248,13 @@ fn a_guard_reads_as_the_user_and_cannot_write() {
     );
     pool.attach(database_with_two_notes(dir.path()));
     let mut session = lease(&pool);
-    let result = pool.guard(&mut session, &alice(), "limits-test", &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None]);
+    let result = pool.guard(
+        &mut session,
+        &alice(),
+        &support::client_origin("limits-test", &alice()),
+        &[Op::Insert { collection: notes(), row: note("n", "x") }],
+        &[None],
+    );
     match result {
         Err(WriteError::Rejected { reason, message, .. }) => {
             assert_eq!(reason, "seen");
@@ -229,13 +266,13 @@ fn a_guard_reads_as_the_user_and_cannot_write() {
 
 /// A caller of the kind `kind`, with `mfa`: alice with the session values of the rules (1c spec section 22a).
 fn alice_in(kind: SessionKindValue, mfa: bool) -> User {
-    User { session: SessionValues { kind, mfa }, ..alice() }
+    User { session: SessionValues::of(kind, mfa), ..alice() }
 }
 
 /// The JSON of alice that server code must see: the id, the role and the session values, and no other key (no
 /// credential, token or secret of the session).
 fn alice_json(kind: &str, mfa: bool) -> String {
-    format!(r#"{{"id":"{}","role":"member","session":{{"kind":"{kind}","mfa":{mfa}}}}}"#, test_id("alice"))
+    format!(r#"{{"id":"{}","role":"member","session":{{"kind":"{kind}","mfa":{mfa},"package":null,"reason":null}}}}"#, test_id("alice"))
 }
 
 /// Ruling 4 of the merge of 3a into 1c: a guard and a `before` hook see their user with the same `session.kind` and
@@ -251,7 +288,7 @@ hooks.before('notes/notes', 'create', ({ user }) => { throw rejectWith('input', 
     let mut session = lease(&pool);
     let op = Op::Insert { collection: notes(), row: note("n", "t") };
     let user = alice_in(SessionKindValue::ApiToken, false);
-    match pool.guard(&mut session, &user, "limits-test", &[op], &[None]) {
+    match pool.guard(&mut session, &user, &support::client_origin("limits-test", &user), &[op], &[None]) {
         Err(WriteError::Rejected { message, .. }) => assert_eq!(message, alice_json("api_token", false)),
         other => panic!("expected the rejection of the guard, got {other:?}"),
     }
@@ -260,6 +297,21 @@ hooks.before('notes/notes', 'create', ({ user }) => { throw rejectWith('input', 
     match session.call_until(call, &mut MemoryTx::default(), far()) {
         Err(HookError::Rejected { message, .. }) => assert_eq!(message, alice_json("user", true)),
         other => panic!("expected the rejection of the before hook, got {other:?}"),
+    }
+    // A package session: its package and its reason (the package-sessions design, R4).
+    let package =
+        SessionValues { package: Some("demo".into()), reason: Some("r".into()), ..SessionValues::of(SessionKindValue::Package, false) };
+    let op = Op::Insert { collection: notes(), row: note("n", "t") };
+    let user = User { session: package, ..alice() };
+    match pool.guard(&mut session, &user, &support::client_origin("limits-test", &user), &[op], &[None]) {
+        Err(WriteError::Rejected { message, .. }) => assert_eq!(
+            message,
+            format!(
+                r#"{{"id":"{}","role":"member","session":{{"kind":"package","mfa":false,"package":"demo","reason":"r"}}}}"#,
+                test_id("alice")
+            )
+        ),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
     }
 }
 
@@ -275,7 +327,7 @@ fn a_guard_gets_the_user_the_values_and_the_old_record() {
     let mut session = lease(&pool);
     let op = Op::Update { collection: notes(), id: test_id("n").into(), set: [("title".to_string(), Value::Text("new".into()))].into() };
     let old = Some(note("n", "stored"));
-    match pool.guard(&mut session, &alice(), "limits-test", &[op], &[old]) {
+    match pool.guard(&mut session, &alice(), &support::client_origin("limits-test", &alice()), &[op], &[old]) {
         Err(WriteError::Rejected { message, .. }) => assert_eq!(message, format!("{} new stored", test_id("alice"))),
         other => panic!("expected the rejection of the guard, got {other:?}"),
     }

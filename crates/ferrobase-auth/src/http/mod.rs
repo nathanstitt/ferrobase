@@ -40,6 +40,8 @@ pub enum RouteAuth {
     Pending,
     /// A bearer of a manager (spec 6).
     Manager,
+    /// A bearer of a manager or of a role that holds an operator group (R48; plan G16 PR 2, ruling 13).
+    EventReader,
     /// A bearer of a superuser.
     Superuser,
     /// The refresh cookie or a refresh token in the body (R3; R4 also takes a bearer).
@@ -63,6 +65,38 @@ pub enum ApiTokenUse {
     AnyScope,
 }
 
+/// The kinds of session with limits (an impersonation session, spec 21, and a package session) that may call a route
+/// (decision D5). A session of the kind `user` and an API token are not limited here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitedKinds {
+    /// Neither kind.
+    No,
+    /// A package session only (R3: an impersonation session has no refresh token).
+    Package,
+    /// An impersonation session and a package session.
+    ImpersonationAndPackage,
+}
+
+impl LimitedKinds {
+    /// True when a session of `kind` may call the route. Each kind has its own arm, so that a new kind is a decision
+    /// here and is not allowed by default.
+    #[must_use]
+    pub fn allows(self, kind: ferrobase_sync::auth::SessionKind) -> bool {
+        use ferrobase_sync::auth::SessionKind;
+        match kind {
+            SessionKind::User | SessionKind::ApiToken => true,
+            SessionKind::Impersonation => self == LimitedKinds::ImpersonationAndPackage,
+            SessionKind::Package => matches!(self, LimitedKinds::Package | LimitedKinds::ImpersonationAndPackage),
+        }
+    }
+
+    /// The column of the route `route` (an id of [`ROUTES`]); `No` for an unknown id.
+    #[must_use]
+    pub fn of(route: &str) -> LimitedKinds {
+        ROUTES.iter().find(|info| info.id == route).map_or(LimitedKinds::No, |info| info.limited)
+    }
+}
+
 /// One route of spec 12. The tests read [`ROUTES`] to cover each route.
 #[derive(Debug, Clone)]
 pub struct RouteInfo {
@@ -76,8 +110,9 @@ pub struct RouteInfo {
     pub auth: RouteAuth,
     /// Its class of spec 14.2 besides class G (G for none).
     pub limit: crate::throttle::LimitClass,
-    /// True when an impersonation session may call it (R4, R6, R9).
-    pub impersonation: bool,
+    /// Which limited kinds of session may call it (decision D5): an impersonation session R4, R6 and R9; a package
+    /// session R3, R4, R6 and R9.
+    pub limited: LimitedKinds,
     /// What an API token may do on it.
     pub api_token: ApiTokenUse,
     /// When it needs step-up (spec 19.3): a proof of the last [`AuthSettings::step_up_minutes`].
@@ -85,12 +120,12 @@ pub struct RouteInfo {
 }
 
 impl RouteInfo {
-    /// True when the route reads a bearer: the kinds `bearer`, `step`, `manager` and `superuser`, R4 (a bearer, the
+    /// True when the route reads a bearer: the kinds `bearer`, `step`, `manager`, `eventReader` and `superuser`, R4 (a bearer, the
     /// cookie or a body token), R25 and R26 (a pending step or a bearer), and R34 and R37 (a bearer for `link` and
     /// `reauth`).
     #[must_use]
     pub fn reads_bearer(&self) -> bool {
-        matches!(self.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::Superuser)
+        matches!(self.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::EventReader | RouteAuth::Superuser)
             || ["R4", "R25", "R26", "R34", "R37"].contains(&self.id)
     }
 }
@@ -140,8 +175,8 @@ pub enum StepUp {
     Always,
     /// At a call with a bearer, not at a call with a pending step (R25, R26).
     WithBearer,
-    /// At a call whose body has this field (R43 `superuser`).
-    Field(&'static str),
+    /// At a call whose body has one of these fields (R43 `superuser` and `demoPackage`; decision D6).
+    Fields(&'static [&'static str]),
     /// At a call whose body has the field with this text (R34 `purpose` `link`).
     FieldIs(&'static str, &'static str),
 }
@@ -155,7 +190,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/config",
         auth: RouteAuth::None,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -165,7 +200,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/sign-in",
         auth: RouteAuth::None,
         limit: LimitClass::A,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -175,7 +210,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/refresh",
         auth: RouteAuth::Refresh,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::Package,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -185,7 +220,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/sign-out",
         auth: RouteAuth::Refresh,
         limit: LimitClass::G,
-        impersonation: true,
+        limited: LimitedKinds::ImpersonationAndPackage,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -195,7 +230,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/sign-out-all",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -205,7 +240,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/me",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: true,
+        limited: LimitedKinds::ImpersonationAndPackage,
         api_token: ApiTokenUse::Read,
         step_up: StepUp::No,
     },
@@ -215,7 +250,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/me",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -225,7 +260,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/reauth",
         auth: RouteAuth::Bearer,
         limit: LimitClass::A,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -235,7 +270,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/sessions",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: true,
+        limited: LimitedKinds::ImpersonationAndPackage,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -245,7 +280,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/sessions/{id}",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -255,7 +290,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/events",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -265,7 +300,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/password/change",
         auth: RouteAuth::Step,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -275,7 +310,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/password/reset/request",
         auth: RouteAuth::None,
         limit: LimitClass::M,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -285,7 +320,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/password/reset/confirm",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -295,7 +330,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/email/verify/request",
         auth: RouteAuth::Bearer,
         limit: LimitClass::M,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -305,7 +340,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/email/verify/confirm",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -315,7 +350,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/email/change/request",
         auth: RouteAuth::Step,
         limit: LimitClass::M,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -325,7 +360,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/email/change/confirm",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -335,7 +370,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users",
         auth: RouteAuth::Manager,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
@@ -345,7 +380,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/invite/inspect",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -355,7 +390,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/invite/accept",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -365,7 +400,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/setup",
         auth: RouteAuth::None,
         limit: LimitClass::S,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -375,7 +410,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/otp/request",
         auth: RouteAuth::None,
         limit: LimitClass::M,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -385,7 +420,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/otp/verify",
         auth: RouteAuth::None,
         limit: LimitClass::A,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -395,7 +430,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users",
         auth: RouteAuth::Manager,
         limit: LimitClass::M,
-        impersonation: false,
+        limited: LimitedKinds::No,
         // The answer has an invite token: a credential that becomes a session with every scope.
         api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
@@ -406,7 +441,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users/{id}/invite",
         auth: RouteAuth::Manager,
         limit: LimitClass::M,
-        impersonation: false,
+        limited: LimitedKinds::No,
         // The answer has an invite token, and `sendTo` mails it to any address: a credential that becomes a session with
         // every scope.
         api_token: ApiTokenUse::ReadAdmin,
@@ -418,7 +453,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users/{id}/invite",
         auth: RouteAuth::Manager,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::Admin,
         step_up: StepUp::No,
     },
@@ -429,10 +464,10 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users/{id}",
         auth: RouteAuth::Manager,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         // The answer is the whole user row, also its fields that the patch did not name.
         api_token: ApiTokenUse::ReadAdmin,
-        step_up: StepUp::Field("superuser"),
+        step_up: StepUp::Fields(&["superuser", "demoPackage"]),
     },
     // R44 also needs step-up, so an API token never calls it (spec 12.7).
     RouteInfo {
@@ -441,7 +476,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users/{id}",
         auth: RouteAuth::Manager,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -452,7 +487,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users/{id}/password-reset",
         auth: RouteAuth::Manager,
         limit: LimitClass::M,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -463,7 +498,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users/{id}/mfa-reset",
         auth: RouteAuth::Manager,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -473,7 +508,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/users/{id}/sign-out",
         auth: RouteAuth::Manager,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::Admin,
         step_up: StepUp::No,
     },
@@ -481,9 +516,9 @@ pub static ROUTES: &[RouteInfo] = &[
         id: "R48",
         method: Method::GET,
         path: "/admin/events",
-        auth: RouteAuth::Manager,
+        auth: RouteAuth::EventReader,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
@@ -493,7 +528,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/mfa/verify",
         auth: RouteAuth::Pending,
         limit: LimitClass::P,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -504,7 +539,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/mfa/enrol/start",
         auth: RouteAuth::Pending,
         limit: LimitClass::P,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::WithBearer,
     },
@@ -515,7 +550,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/mfa/enrol/confirm",
         auth: RouteAuth::Pending,
         limit: LimitClass::P,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::WithBearer,
     },
@@ -525,7 +560,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/mfa/disable",
         auth: RouteAuth::Step,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -535,7 +570,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/mfa/recovery-codes",
         auth: RouteAuth::Step,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -545,7 +580,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/settings",
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
@@ -556,7 +591,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/settings",
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -566,7 +601,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/tokens",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -576,7 +611,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/tokens",
         auth: RouteAuth::Step,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -586,7 +621,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/tokens/{id}",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -596,7 +631,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/tokens/revoke-all",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -607,7 +642,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/impersonate",
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -618,7 +653,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/oauth/start",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::FieldIs("purpose", "link"),
     },
@@ -628,7 +663,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/oauth/go",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -638,7 +673,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/oauth/callback",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -648,7 +683,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/oauth/exchange",
         auth: RouteAuth::None,
         limit: LimitClass::T,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
@@ -658,7 +693,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/identities/{id}",
         auth: RouteAuth::Step,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -668,7 +703,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/providers",
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::ReadAdmin,
         step_up: StepUp::No,
     },
@@ -679,7 +714,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/providers/{id}",
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -689,7 +724,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/admin/providers/{id}",
         auth: RouteAuth::Superuser,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -701,7 +736,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/app-passwords",
         auth: RouteAuth::Step,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
@@ -713,7 +748,7 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/tokens/current",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::AnyScope,
         step_up: StepUp::No,
     },
@@ -723,9 +758,21 @@ pub static ROUTES: &[RouteInfo] = &[
         path: "/tokens/current",
         auth: RouteAuth::Bearer,
         limit: LimitClass::G,
-        impersonation: false,
+        limited: LimitedKinds::No,
         api_token: ApiTokenUse::AnyScope,
         step_up: StepUp::No,
+    },
+    // The self-delete (plan offboard, ruling C6): a session of the user with step-up; no impersonation session and no
+    // API token.
+    RouteInfo {
+        id: "R57",
+        method: Method::DELETE,
+        path: "/me",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        limited: LimitedKinds::No,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
     },
 ];
 
@@ -816,7 +863,7 @@ impl HttpState {
     }
 }
 
-/// The router of `/api/auth`, for [`api`] to nest. Each route runs behind [`guard::guard`]; a path that no route
+/// The router of `/api/auth`, for [`api`] to nest. Each route runs behind `guard::guard`; a path that no route
 /// takes is 404 `not_found`, as JSON.
 pub fn router(state: HttpState) -> Router {
     router_with(state, Router::new())

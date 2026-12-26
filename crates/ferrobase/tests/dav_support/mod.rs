@@ -2,6 +2,8 @@
 //! and a DAV client with Basic. Each `tests/dav_*.rs` file declares `mod common;` and `mod dav_support;`.
 //!
 //! Secrets: no password and no `Authorization` header goes into a panic message, a `Debug` output or the log of a test.
+pub mod report;
+
 use std::{collections::BTreeMap, io::Read as _, path::Path};
 
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
@@ -30,21 +32,124 @@ pub struct Seeded {
     pub shared_folder: String,
     /// The file `Documents/Shared/a.txt`.
     pub file_a: String,
+    /// Ann's calendar `Work` (Europe/Berlin).
+    pub work: String,
+    /// Ann's calendar `Home`, with a `reader` membership of Bob.
+    pub home: String,
+    /// Bob's calendar `Bob`, with a `writer` membership of Ann.
+    pub bob_cal: String,
+    /// The weekly Berlin series of `Work`, with an EXDATE, a moved and a cancelled instance.
+    pub series: String,
+    /// The all-day event of `Work` on 2026-05-01.
+    pub allday: String,
+    /// The weekly New York series of `Home` that crosses 2026-03-08.
+    pub dst_series: String,
+    /// The VTODO of `Work`, with a DUE.
+    pub todo: String,
+    /// Ann's address book `Ann`.
+    pub ann_book: String,
+    /// Bob's address book `Bob`.
+    pub bob_book: String,
+    /// Ann's address book `Shared`, with a `reader` membership of Bob.
+    pub shared_book: String,
+    /// The 4.0 group `Team` of `Ann`, whose two `MEMBER` lines name `card_pref` and `zoe_card`.
+    pub ann_group: String,
+    /// The 4.0 card of `Ann` with three emails (`PREF=1` on the second) and a `PHOTO`.
+    pub card_pref: String,
+    /// The 3.0 card of `Ann` from Apple, with `type=pref` on its second email.
+    pub apple_card: String,
+    /// The card `Zoë Ångström` of `Ann`.
+    pub zoe_card: String,
+    /// The card of `Shared`.
+    pub shared_card: String,
+    /// The card of `Bob`.
+    pub bob_card: String,
+    /// The 3.0 Apple group of `Bob` (`X-ADDRESSBOOKSERVER-KIND:group`), whose member is `bob_card`.
+    pub bob_group: String,
 }
 
 impl Seeded {
-    /// The ids of the seed of `drive` in the environment [`SEED_ENV`].
+    /// The ids of the seeds of `drive`, `calendar` and `contacts` in the environment [`SEED_ENV`].
     pub fn ids() -> Seeded {
-        let row = |key: &str| seed_row_id("drive", SEED_ENV, key).unwrap_or_else(|| panic!("no seed id for the key {key}"));
+        let row = |package: &str, key: &str| {
+            seed_row_id(package, SEED_ENV, key).unwrap_or_else(|| panic!("no seed id for the key {key} of {package}"))
+        };
         Seeded {
             ann: seed_user_id("ann@example.test"),
             bob: seed_user_id("bob@example.test"),
             carl: seed_user_id("carl@example.test"),
-            ann_root: row("documents"),
-            shared_folder: row("shared"),
-            file_a: row("a.txt"),
+            ann_root: row("drive", "documents"),
+            shared_folder: row("drive", "shared"),
+            file_a: row("drive", "a.txt"),
+            work: row("calendar", "work"),
+            home: row("calendar", "home"),
+            bob_cal: row("calendar", "bob_cal"),
+            series: row("calendar", "series"),
+            allday: row("calendar", "allday"),
+            dst_series: row("calendar", "dst_series"),
+            todo: row("calendar", "todo"),
+            ann_book: row("contacts", "ann_book"),
+            bob_book: row("contacts", "bob_book"),
+            shared_book: row("contacts", "shared_book"),
+            ann_group: row("contacts", "ann_group"),
+            card_pref: row("contacts", "card_pref"),
+            apple_card: row("contacts", "apple_card"),
+            zoe_card: row("contacts", "zoe_card"),
+            shared_card: row("contacts", "shared_card"),
+            bob_card: row("contacts", "bob_card"),
+            bob_group: row("contacts", "bob_group"),
         }
     }
+}
+
+/// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
+pub(crate) fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
+    let file = app.join(path);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(from), "{path} has no {from}");
+    std::fs::write(&file, text.replace(from, to)).unwrap();
+}
+
+/// An edit for [`DavApp::start_edited`]: the read rule of the collection of `packages/<package>/schema.ts` whose rule is
+/// `read: (<var>): RuleExpr =>` with an `or(` hides each row whose `field` is `Hidden`. `shown` is a rule text that
+/// starts with a comma (a further term that lets a user read a `Hidden` row), or empty (no user reads it). `close` is the
+/// start of the line after the end of the read rule (`create: (<var>)`). The schema must not import `isNull` or `ne`.
+pub fn hide_hidden(app: &Path, package: &str, var: &str, field: &str, close: &str, shown: &str) {
+    let schema = format!("packages/{package}/schema.ts");
+    replace_in(app, &schema, "import { and,", "import { and, isNull, ne,");
+    let read = format!("read: ({var}): RuleExpr =>\n            ");
+    replace_in(
+        app,
+        &schema,
+        &format!("{read}or("),
+        &format!("{read}and(or(isNull({var}.{field}), ne({var}.{field}, 'Hidden'){shown}), or("),
+    );
+    replace_in(app, &schema, &format!("\n            ),\n        {close}"), &format!("\n            )),\n        {close}"));
+}
+
+/// An edit for [`DavApp::start_edited`]: the read rule of `calendar/events` hides each event whose title is `Hidden`,
+/// from each user.
+pub fn hide_titled(app: &Path) {
+    hide_hidden(app, "calendar", "event", "title", "create: (event)", "");
+}
+
+/// An edit for [`DavApp::start_edited`]: as [`hide_titled`], but the owner of the calendar reads the event, so the owner
+/// can change it while it stays hidden from each member.
+pub fn hide_titled_from_members(app: &Path) {
+    let owner = ", exists(calendars, (calendar) => and(eq(calendar.id, event.calendar), eq(calendar.owner, user.id)))";
+    hide_hidden(app, "calendar", "event", "title", "create: (event)", owner);
+}
+
+/// An edit for [`DavApp::start_edited`]: the `read` hook of the calendar entry throws for each event whose title is
+/// `Throws` (a failed hook, S33), and gives no change for each other event.
+pub fn read_hook_throws(app: &Path) {
+    let file = app.join("packages/calendar/server/index.ts");
+    let old = std::fs::read_to_string(&file).unwrap();
+    let hook = "\nregistries.provide('dav.hooks', async (input) => {\n\
+        if (input.event === 'read' && input.row?.title === 'Throws') throw new Error('the hook fails')\n\
+        return { ok: true }\n\
+    })\n";
+    std::fs::write(&file, old + hook).unwrap();
 }
 
 /// A seeded copy of the example app and a running `serve` (port 0) on it.
@@ -114,6 +219,14 @@ impl DavApp {
         (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, log)
     }
 
+    /// As [`DavApp::start_logged`], with the debug line at the end of each name task of a listing
+    /// (`dav_listed_names_done`), which [`ServerLog::names_done`] waits for.
+    pub fn start_names_logged(edit: impl FnOnce(&Path)) -> (DavApp, ServerLog) {
+        let (app, data, seed_log) = DavApp::seeded_copy(edit);
+        let (server, log) = DavApp::serve_logged(&app, &data, &[("RUST_LOG", "info,ferrobase_pkg_dav::names=debug")]);
+        (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, log)
+    }
+
     /// As [`DavApp::restart`], with the log of the new server in JSON, which the second value gives.
     pub fn restart_logged(self, env: &[(&str, &str)]) -> (DavApp, ServerLog) {
         let DavApp { app, data, server, seeded, seed_log } = self;
@@ -122,10 +235,30 @@ impl DavApp {
         (DavApp { app, data, server, seeded, seed_log }, log)
     }
 
+    /// As [`DavApp::start_logged`] with no edit, and the hold after the guards of a write (`--test-hold-after-guards`): a
+    /// line `arm` on the third value arms the hold (the log says `guards_armed`), the next user's write whose guards ran
+    /// waits after them (the log says `guards_held`), and each other line lets the oldest held write go on.
+    pub fn start_held_guards() -> (DavApp, ServerLog, std::process::ChildStdin) {
+        DavApp::start_held_guards_edited(|_| {})
+    }
+
+    /// As [`DavApp::start_held_guards`], with `edit` run on the copy of the app before the seed.
+    pub fn start_held_guards_edited(edit: impl FnOnce(&Path)) -> (DavApp, ServerLog, std::process::ChildStdin) {
+        let (app, data, seed_log) = DavApp::seeded_copy(edit);
+        let (mut server, log) = DavApp::serve_logged_with(&app, &data, &[], &["--test-hold-after-guards"]);
+        let stdin = server.child.stdin.take().expect("the stdin of the server is a pipe");
+        (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, log, stdin)
+    }
+
     /// A running `serve` on `app` and `data` with the environment `env` and its log in JSON (level `info`).
     fn serve_logged(app: &tempfile::TempDir, data: &tempfile::TempDir, env: &[(&str, &str)]) -> (Server, ServerLog) {
+        DavApp::serve_logged_with(app, data, env, &[])
+    }
+
+    /// As [`DavApp::serve_logged`], with the arguments `args` and a pipe on the standard input of the server.
+    fn serve_logged_with(app: &tempfile::TempDir, data: &tempfile::TempDir, env: &[(&str, &str)], args: &[&str]) -> (Server, ServerLog) {
         let mut serve = serve_command(app.path(), data.path());
-        serve.args(["--log-format", "json"]).env("RUST_LOG", "info");
+        serve.args(["--log-format", "json"]).args(args).env("RUST_LOG", "info").stdin(std::process::Stdio::piped());
         for (name, value) in env {
             serve.env(name, value);
         }
@@ -166,6 +299,9 @@ impl DavApp {
             "--env",
             SEED_ENV,
             "--json",
+            // As the server of the harness (`serve_command`): no hook limit of the seed comes by the clock, so that a
+            // loaded machine does not fail the seed (g105 Task 9).
+            "--test-held-limits",
         ]);
         seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
         let output = exit_output(&mut seed);
@@ -395,6 +531,13 @@ impl ServerLog {
                 Err(error) => panic!("no line of {event:?} in the log: {error}\n{all:?}"),
             }
         }
+    }
+
+    /// The line at the end of the next name task of a listing (`dav_listed_names_done`, with `written` or `code`), or of
+    /// a listing whose names were dropped (`dav_listed_names_dropped`). A server of [`DavApp::start_names_logged`] writes
+    /// it; a test waits here after a listing, so the next step does not race the write.
+    pub fn names_done(&self) -> Value {
+        self.first_of(&["dav_listed_names_done", "dav_listed_names_dropped"])
     }
 
     /// Stops `app` in order and gives each line of its log. A log that does not end fails at the hang guard.

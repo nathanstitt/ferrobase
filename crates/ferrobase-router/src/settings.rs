@@ -1,7 +1,9 @@
 //! The settings of the router: the file `<root>/router.toml` and the flag `--root` (plan 9-2, rulings 7, 17, 26, 49 and
 //! 50).
 //!
-//! The file has the tables `[router]` (with `[router.http]`), `[apps]`, `[plans.<name>]`, `[shards]` and `[builds]`.
+//! The file has the tables `[router]` (with `[router.http]`, and from plan 9-3 `[router.tls]`, `[router.mail]` with
+//! `[[router.mail.ports]]`, `[router.hostnames]`, `[router.moves]` and `[router.dns]`), `[apps]`, `[plans.<name>]`,
+//! `[shards]` and `[builds]`.
 //! A key that the file format does not have is a start error, as is a plan key that the core does not have or that a
 //! plan cannot set ([`crate::keys`]). The checks of the uids ([`RouterSettings::check_uids`]) read the system through a
 //! [`SystemView`], so that a test can give each answer of the system.
@@ -18,6 +20,7 @@ use serde::Deserialize;
 use crate::{
     build_key::MAX_SEAL_MB,
     keys::{KEYS, refused},
+    org_files,
 };
 
 /// The name of the settings file in the root directory.
@@ -26,9 +29,12 @@ pub const SETTINGS_FILE: &str = "router.toml";
 /// The default of `idleMinutes` of a plan: the minutes with no activity before the router closes (parks) an org.
 pub const DEFAULT_IDLE_MINUTES: u64 = 30;
 
-/// The default of `shards.cap`: the most orgs of one shared shard. It fits the default `shard.memoryMb` of the core
-/// (8192 MiB holds 56 orgs of 144 MiB) and 90% of an 8 GiB `shards.memoryMb` (51 orgs).
-pub const DEFAULT_SHARD_CAP: usize = 50;
+/// The largest `shard.maxOrgs` of the core (`ferrobase_shard_protocol::MAX_ORGS`, the one value that the shard reads): a derived
+/// `shards.cap` is never above it. With no `shards.cap` in the file, the cap is the largest that fits: the orgs that
+/// `shard.memoryMb` holds (`ShardsSettings::most_orgs`; 40 orgs of 200 MiB in the default 8192 MiB, 36 in 90% of an
+/// 8 GiB `shards.memoryMb`; the numbers follow the default sizes and idle runtimes), the orgs that `shards.pids` holds,
+/// and this bound.
+const CORE_MOST_ORGS: u64 = ferrobase_shard_protocol::MAX_ORGS;
 
 /// The default of `shards.max`: the most shard processes at one time.
 pub const DEFAULT_MAX_SHARDS: usize = 16;
@@ -75,14 +81,14 @@ pub const COPY_MAX_MB_FACTOR: u64 = 4;
 /// The default of `shard.memoryMb` of the core, when `shards.memoryMb` and `shards.set` do not give it.
 pub const CORE_SHARD_MEMORY_MB: u64 = 8192;
 
-/// The defaults of `shard.org.writeRuntimes`, `shard.org.runtimeMemoryMb`, `shard.org.sharedThreads` and
-/// `shard.org.sharedCallMemoryMb` of the core: an org counts 2 × 64 + 1 × 16 = 144 MiB.
-const CORE_ORG_SIZES: [(&str, u64); 4] = [
-    ("shard.org.writeRuntimes", 2),
-    ("shard.org.runtimeMemoryMb", 64),
-    ("shard.org.sharedThreads", 1),
-    ("shard.org.sharedCallMemoryMb", 16),
-];
+/// The key of the idle runtimes that an org keeps on each shared thread; a plan can set it.
+const IDLE_RUNTIMES_KEY: &str = "serverCode.sharedIdleRuntimes";
+
+/// The default of the core of `shard.org.writeRuntimes`.
+const CORE_WRITE_RUNTIMES: u64 = 2;
+
+/// The default of the core of `shard.org.runtimeMemoryMb`.
+const CORE_RUNTIME_MEMORY_MB: u64 = 64;
 
 /// The pids of a shard that do not depend on its orgs, and the pids of each org (ruling 17, prep D14).
 const BASE_PIDS: u64 = 64;
@@ -100,6 +106,135 @@ const SHARD_SET_KEYS: &[&str] = &["log.sentry.environment", "log.sentry.sampleRa
 
 /// The families of `shards.set` (ruling 16).
 const SHARD_SET_FAMILIES: &[&str] = &["shard.", "convert."];
+
+/// The default of `router.tls.directory`: the production service of Let's Encrypt (9-3 ruling 3).
+pub const LETSENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
+
+/// The default of `router.tls.maxNames`: the most names in the TLS service of the router (9-3 ruling 5).
+pub const DEFAULT_TLS_MAX_NAMES: usize = 20_000;
+
+/// The default of `router.hostnames.perOrg`: the most custom host names of one org (9-3 ruling 9).
+pub const DEFAULT_HOSTNAMES_PER_ORG: usize = 5;
+
+/// The default of `router.mail.maxConnections`: the most open mail connections before an org is known (9-3 ruling
+/// 21).
+pub const DEFAULT_MAIL_MAX_CONNECTIONS: usize = 10_000;
+
+/// The default of `router.mail.maxPerAddress`: the most open mail connections of one address (an IPv6 address counts
+/// for its /64) before an org is known (9-3 ruling 21).
+pub const DEFAULT_MAIL_MAX_PER_ADDRESS: usize = 20;
+
+/// The default of `router.mail.maxMessageMb`: the largest message of the MX front, in MiB (9-3 ruling 22).
+pub const DEFAULT_MAIL_MAX_MESSAGE_MB: u64 = 25;
+
+/// The default of `router.mail.spoolMaxMb`: the largest sum of the open spool files of the MX front, in MiB (9-3
+/// ruling 22).
+pub const DEFAULT_MAIL_SPOOL_MAX_MB: u64 = 1024;
+
+/// The default of `router.mail.domainsPerOrg`: the most mail domains of one org (9-3 ruling 16).
+pub const DEFAULT_MAIL_DOMAINS_PER_ORG: usize = 50;
+
+/// The default of `router.moves.concurrency`: the most moves at one time (9-3 ruling 27).
+pub const DEFAULT_MOVES_CONCURRENCY: usize = 2;
+
+/// The longest ACME account email, in bytes.
+const MAX_EMAIL_BYTES: usize = 254;
+
+/// Where the TLS certificates of the router come from (`router.tls.mode`, 9-3 ruling 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsMode {
+    /// `none` (the default): no TLS in the router; a proxy in front of it ends the TLS (the 9-2 behaviour).
+    None,
+    /// `files`: one pair of files that the operator renews (a `*.<base>` wildcard and the apex).
+    Files {
+        /// `router.tls.certFile`: the absolute path of the certificate chain (PEM).
+        cert: PathBuf,
+        /// `router.tls.keyFile`: the absolute path of the private key (PEM).
+        key: PathBuf,
+    },
+    /// `acme`: one certificate for each name, from an ACME service (9-3 ruling 4).
+    Acme {
+        /// `router.tls.directory`: the `https://` URL of the ACME directory.
+        directory: String,
+        /// `router.tls.email`: the contact of the ACME account.
+        email: Option<String>,
+        /// `router.tls.challenge`: `tls-alpn-01` (the default) or `http-01`.
+        challenge: ferrobase_tls::acme::ChallengeKind,
+    },
+}
+
+/// The table `[router.tls]` (9-3 rulings 3 and 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsSettings {
+    /// `router.tls.mode` with the values of its mode.
+    pub mode: TlsMode,
+    /// `router.tls.httpBind`: the plain HTTP address that serves only HTTP-01 answers and a redirect to `https`.
+    pub http_bind: Option<SocketAddr>,
+    /// `router.tls.maxNames`: the most names in the TLS service.
+    pub max_names: usize,
+}
+
+/// The kind of a mail port (9-3 ruling 17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PortKind {
+    /// `implicit`: TLS from the first byte (993, 465).
+    Implicit,
+    /// `submission`: SMTP up to `STARTTLS` in the router, then TLS (587).
+    Submission,
+    /// `mx`: inbound SMTP that the router serves itself, store-and-forward (25).
+    Mx,
+}
+
+/// One entry of `[[router.mail.ports]]` (9-3 ruling 17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailPort {
+    /// `bind`: the address of the port.
+    pub bind: SocketAddr,
+    /// `kind`.
+    pub kind: PortKind,
+    /// `listener`: the listener of the shard, `<package>.<listener>` (for example `mail.imaps`).
+    pub listener: String,
+}
+
+/// The table `[router.mail]` (9-3 rulings 16, 17, 21 and 22).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailSettings {
+    /// `router.mail.mxHostname`: the name of the router for mail (the greeting, and the MX of each mail domain).
+    pub mx_hostname: Option<String>,
+    /// `router.mail.ports`.
+    pub ports: Vec<MailPort>,
+    /// `router.mail.maxConnections`.
+    pub max_connections: usize,
+    /// `router.mail.maxPerAddress`.
+    pub max_per_address: usize,
+    /// `router.mail.maxMessageMb`.
+    pub max_message_mb: u64,
+    /// `router.mail.spoolMaxMb`.
+    pub spool_max_mb: u64,
+    /// `router.mail.domainsPerOrg`.
+    pub domains_per_org: usize,
+}
+
+/// The table `[router.hostnames]` (9-3 ruling 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostnameSettings {
+    /// `router.hostnames.perOrg`: the most custom host names of one org.
+    pub per_org: usize,
+}
+
+/// The table `[router.moves]` (9-3 ruling 27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovesSettings {
+    /// `router.moves.concurrency`: the most moves at one time.
+    pub concurrency: usize,
+}
+
+/// The table `[router.dns]`: the DNS of the proofs of names (9-3 ruling 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsSettings {
+    /// `router.dns.resolver`: the `ip:port` of the resolver; `None` uses the resolver of the system.
+    pub resolver: Option<SocketAddr>,
+}
 
 /// The scheme of the public URL of each org.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -153,8 +288,11 @@ pub struct PlanSettings {
 /// The settings of the shard processes (rulings 16, 17 and 26).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardsSettings {
-    /// `shards.cap`: the most orgs of one shared shard; also `shard.maxOrgs` of each shard.
+    /// `shards.cap`: the most orgs of one shared shard; also `shard.maxOrgs` of each shard. With no value in the file,
+    /// the largest cap that fits (`cap_derived`).
     pub cap: usize,
+    /// True when the file gives no `shards.cap`, so `cap` is the largest that fits the memory and the pids of a shard.
+    pub cap_derived: bool,
     /// `shards.max`: the most shard processes at one time.
     pub max: usize,
     /// `shards.memoryMb`: `memory.max` of the cgroup of a shard, in MiB.
@@ -191,12 +329,38 @@ impl ShardsSettings {
         }
     }
 
-    /// The memory that one org counts in a shard, in MiB, with the `shard.org.*` sizes in force:
-    /// `writeRuntimes × runtimeMemoryMb + sharedThreads × sharedCallMemoryMb` (144 with the defaults of the core).
+    /// The memory that one org counts in a shard, in MiB, with the `shard.org.*` sizes in force, by the rule of the
+    /// core's `need_mb` (`crates/ferrobase/src/shard/mod.rs`): `writeRuntimes × runtimeMemoryMb + sharedThreads × kept ×
+    /// sharedCallMemoryMb`, where `kept` is the idle runtimes of the router's pin (`CORE_IDLE_RUNTIMES`, the core's
+    /// default), at least 1 and at most the places of a thread (`org_files::places_of_a_thread`). Each runtime also
+    /// counts the growth cap, a quarter of its call memory, and the sum is rounded up to a whole MiB. With the
+    /// defaults: (2 × 64 + 1 × 2 × 16) × 5/4 = 200 MiB. The count follows the idle default through `CORE_IDLE_RUNTIMES`.
     #[must_use]
     pub fn org_memory_mb(&self) -> u64 {
-        let [write, runtime, shared, call] = CORE_ORG_SIZES.map(|(key, default)| self.set_number(key).unwrap_or(default));
-        write.saturating_mul(runtime).saturating_add(shared.saturating_mul(call))
+        self.org_memory_mb_with(org_files::CORE_IDLE_RUNTIMES)
+    }
+
+    /// The memory that an org of `plan` counts in a shard, in MiB: as [`ShardsSettings::org_memory_mb`], with the
+    /// `serverCode.sharedIdleRuntimes` of the plan when it gives one. The plan's value is the one in the org's `set`
+    /// (`OrgFiles::set_of` puts it over the pin), so the router counts what the shard counts at the open. A value that
+    /// is not a number counts as the pin, as the shard reads it. The value parses as the core parses it (`core_number`).
+    #[must_use]
+    pub fn plan_org_memory_mb(&self, plan: &PlanSettings) -> u64 {
+        let idle = plan.set.get(IDLE_RUNTIMES_KEY).and_then(|value| core_number(value)).unwrap_or(org_files::CORE_IDLE_RUNTIMES);
+        self.org_memory_mb_with(idle)
+    }
+
+    /// The memory of one org with `idle` idle runtimes on each shared thread.
+    fn org_memory_mb_with(&self, idle: u64) -> u64 {
+        let size = |key: &str, default: u64| self.set_number(key).unwrap_or(default);
+        let write = size("shard.org.writeRuntimes", CORE_WRITE_RUNTIMES);
+        let runtime = size("shard.org.runtimeMemoryMb", CORE_RUNTIME_MEMORY_MB);
+        let threads = size("shard.org.sharedThreads", org_files::CORE_SHARED_THREADS);
+        let call = size("shard.org.sharedCallMemoryMb", org_files::CORE_SHARED_CALL_MEMORY_MB);
+        let thread = size("shard.org.sharedThreadMemoryMb", org_files::CORE_SHARED_THREAD_MEMORY_MB);
+        let kept = idle.min(org_files::places_of_a_thread(thread, call)).max(1);
+        let calls = write.saturating_mul(runtime).saturating_add(threads.saturating_mul(kept).saturating_mul(call));
+        calls.saturating_mul(5).div_ceil(4)
     }
 
     /// The most orgs that `shard.memoryMb` holds: `floor(shard.memoryMb / org memory)`.
@@ -205,10 +369,16 @@ impl ShardsSettings {
         self.shard_memory_mb().checked_div(self.org_memory_mb()).unwrap_or(0)
     }
 
-    /// The value of `key` of `set` as a number, when it is there and is one.
+    /// The value of `key` of `set` as a number, when it is there and is one (`core_number`).
     fn set_number(&self, key: &str) -> Option<u64> {
-        self.set.get(key).and_then(|value| value.parse().ok())
+        self.set.get(key).and_then(|value| core_number(value))
     }
+}
+
+/// A whole number as the core parses a setting (`whole` of `crates/ferrobase/src/serve_settings.rs`, and the idle
+/// runtimes of the shard's memory check): the text with no space at its ends.
+fn core_number(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
 }
 
 /// The settings of the builds and the package jobs (rulings 10, 49 and 55).
@@ -272,6 +442,18 @@ pub struct RouterSettings {
     pub app_reset_paths: BTreeMap<String, String>,
     /// `router.shardSentryDsn`: the Sentry DSN that each shard gets in its environment.
     pub shard_sentry_dsn: Option<SentryDsn>,
+    /// `router.tls`: the TLS of the router (9-3 ruling 3).
+    pub tls: TlsSettings,
+    /// `router.http.tls`: true when `router.http.bind` serves TLS; by default true when `router.tls.mode` is not `none`.
+    pub http_tls: bool,
+    /// `router.mail`: the mail front (9-3 rulings 16-22).
+    pub mail: MailSettings,
+    /// `router.hostnames`: the custom host names (9-3 ruling 9).
+    pub hostnames: HostnameSettings,
+    /// `router.moves`: the moves of orgs between shards (9-3 ruling 27).
+    pub moves: MovesSettings,
+    /// `router.dns`: the DNS of the proofs of names (9-3 ruling 10).
+    pub dns: DnsSettings,
 }
 
 /// A start error of the settings.
@@ -322,13 +504,35 @@ pub enum SettingsError {
     },
     /// `shards.cap` is above the orgs that `shard.memoryMb` holds (ruling 17).
     #[error(
-        "shards.cap {cap} is above {most}, the most orgs that shard.memoryMb {shard_memory_mb} MiB holds at {org_memory_mb} MiB for each org"
+        "shards.cap {cap} does not fit: shard.memoryMb {shard_memory_mb} MiB at {org_memory_mb} MiB for each org holds at most {most} orgs, so the largest cap that fits is {most}"
     )]
     CapAboveMemory {
         /// `shards.cap`.
         cap: usize,
         /// The most orgs.
         most: u64,
+        /// The `shard.memoryMb` in force.
+        shard_memory_mb: u64,
+        /// The memory of one org.
+        org_memory_mb: u64,
+    },
+    /// An org of a plan needs more memory than `shard.memoryMb`: no shard could ever open it.
+    #[error(
+        "plans.{plan}: an org of the plan counts {org_memory_mb} MiB, above shard.memoryMb {shard_memory_mb} MiB, so no shard can open it"
+    )]
+    PlanAboveShardMemory {
+        /// The plan.
+        plan: String,
+        /// The memory of one org of the plan.
+        org_memory_mb: u64,
+        /// The `shard.memoryMb` in force.
+        shard_memory_mb: u64,
+    },
+    /// No `shards.cap` is given, and not one org fits a shard: its memory or its pids are too small.
+    #[error(
+        "shards.cap is not set, and no org fits a shard: shard.memoryMb {shard_memory_mb} MiB at {org_memory_mb} MiB for each org, or shards.pids below 64 + 12 for one org"
+    )]
+    NoOrgFits {
         /// The `shard.memoryMb` in force.
         shard_memory_mb: u64,
         /// The memory of one org.
@@ -414,7 +618,7 @@ impl RouterSettings {
     pub fn parse(root: PathBuf, text: &str) -> Result<RouterSettings, SettingsError> {
         let file: File = toml::from_str(text).map_err(|error| parse_error(text, &error))?;
         let router = file.router;
-        check_domain(&router.base_domain)?;
+        check_domain("router.baseDomain", &router.base_domain)?;
         let trusted_proxy = router.http.trusted_proxy.iter().map(|text| parse_range(text)).collect::<Result<Vec<_>, _>>()?;
         if let Some(url) = &router.apex_redirect {
             check_url("router.apexRedirect", url)?;
@@ -446,6 +650,15 @@ impl RouterSettings {
             })
             .collect::<Result<BTreeMap<_, _>, SettingsError>>()?;
         let shards = shards_settings(file.shards)?;
+        // An org of a plan that needs more than `shard.memoryMb` could never open: a start error, not a refusal at each
+        // open.
+        let shard_memory_mb = shards.shard_memory_mb();
+        for (name, plan) in &plans {
+            let org_memory_mb = shards.plan_org_memory_mb(plan);
+            if org_memory_mb > shard_memory_mb {
+                return Err(SettingsError::PlanAboveShardMemory { plan: name.clone(), org_memory_mb, shard_memory_mb });
+            }
+        }
         let builds = builds_settings(file.builds, &shards)?;
         let http_max_connections =
             positive("router.http.maxConnections", router.http.max_connections.unwrap_or(DEFAULT_HTTP_MAX_CONNECTIONS))?;
@@ -459,6 +672,25 @@ impl RouterSettings {
                 reason: format!("it must be at most router.http.maxConnections ({http_max_connections})"),
             });
         }
+        let tls = tls_settings(router.tls)?;
+        let http_tls = router.http.tls.unwrap_or(tls.mode != TlsMode::None);
+        if http_tls && tls.mode == TlsMode::None {
+            return Err(SettingsError::BadValue {
+                key: "router.http.tls".to_string(),
+                reason: "it needs router.tls.mode \"files\" or \"acme\"".to_string(),
+            });
+        }
+        // A TLS-ALPN-01 validation connects to the TLS port of `router.http.bind`: with no TLS there, no order passes.
+        if !http_tls && matches!(tls.mode, TlsMode::Acme { challenge: ferrobase_tls::acme::ChallengeKind::TlsAlpn01, .. }) {
+            return Err(SettingsError::BadValue {
+                key: "router.http.tls".to_string(),
+                reason: "false with router.tls.challenge \"tls-alpn-01\" lets no ACME order pass: set router.http.tls = true, \
+                         or router.tls.challenge = \"http-01\" with router.tls.httpBind"
+                    .to_string(),
+            });
+        }
+        let mail = mail_settings(router.mail, &tls)?;
+        check_binds(router.http.bind, &tls, &mail)?;
         Ok(RouterSettings {
             root,
             base_domain: router.base_domain,
@@ -476,6 +708,16 @@ impl RouterSettings {
             app_dirs,
             app_reset_paths,
             shard_sentry_dsn,
+            tls,
+            http_tls,
+            mail,
+            hostnames: HostnameSettings {
+                per_org: positive("router.hostnames.perOrg", router.hostnames.per_org.unwrap_or(DEFAULT_HOSTNAMES_PER_ORG))?,
+            },
+            moves: MovesSettings {
+                concurrency: positive("router.moves.concurrency", router.moves.concurrency.unwrap_or(DEFAULT_MOVES_CONCURRENCY))?,
+            },
+            dns: DnsSettings { resolver: router.dns.resolver.as_deref().map(parse_resolver).transpose()? },
         })
     }
 
@@ -588,6 +830,16 @@ struct FileRouter {
     ferrobase_bin: PathBuf,
     shard_sentry_dsn: Option<String>,
     http: FileHttp,
+    #[serde(default)]
+    tls: FileTls,
+    #[serde(default)]
+    mail: FileMail,
+    #[serde(default)]
+    hostnames: FileHostnames,
+    #[serde(default)]
+    moves: FileMoves,
+    #[serde(default)]
+    dns: FileDns,
 }
 
 /// The table `[router.http]`.
@@ -599,6 +851,93 @@ struct FileHttp {
     trusted_proxy: Vec<String>,
     max_connections: Option<usize>,
     max_connections_per_address: Option<usize>,
+    tls: Option<bool>,
+}
+
+/// The values of `router.tls.mode`.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum FileTlsMode {
+    #[serde(rename = "none")]
+    Off,
+    Files,
+    Acme,
+}
+
+/// The values of `router.tls.challenge`.
+#[derive(Deserialize, Clone, Copy)]
+enum FileChallenge {
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+    #[serde(rename = "http-01")]
+    Http01,
+}
+
+/// The table `[router.tls]`.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FileTls {
+    mode: Option<FileTlsMode>,
+    cert_file: Option<PathBuf>,
+    key_file: Option<PathBuf>,
+    directory: Option<String>,
+    email: Option<String>,
+    challenge: Option<FileChallenge>,
+    http_bind: Option<SocketAddr>,
+    max_names: Option<usize>,
+}
+
+/// The values of `kind` of a mail port.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum FilePortKind {
+    Implicit,
+    Submission,
+    Mx,
+}
+
+/// One entry of `[[router.mail.ports]]`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FilePort {
+    bind: SocketAddr,
+    kind: FilePortKind,
+    listener: String,
+}
+
+/// The table `[router.mail]`.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FileMail {
+    mx_hostname: Option<String>,
+    #[serde(default)]
+    ports: Vec<FilePort>,
+    max_connections: Option<usize>,
+    max_per_address: Option<usize>,
+    max_message_mb: Option<u64>,
+    spool_max_mb: Option<u64>,
+    domains_per_org: Option<usize>,
+}
+
+/// The table `[router.hostnames]`.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FileHostnames {
+    per_org: Option<usize>,
+}
+
+/// The table `[router.moves]`.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FileMoves {
+    concurrency: Option<usize>,
+}
+
+/// The table `[router.dns]`. The resolver is text, so that its error names the key.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FileDns {
+    resolver: Option<String>,
 }
 
 /// A table `[plans.<name>]`.
@@ -714,14 +1053,16 @@ fn shards_settings(file: FileShards) -> Result<ShardsSettings, SettingsError> {
                 return Err(SettingsError::ShardKey { key, reason: "the router sets it to 90% of shards.memoryMb" });
             }
             let value = check_value(&format!("shards.set.{key}"), value.into_text())?;
-            if key.starts_with("shard.") && value.parse::<u64>().is_err() {
+            if key.starts_with("shard.") && core_number(&value).is_none() {
                 return Err(SettingsError::BadValue { key: format!("shards.set.{key}"), reason: "it is not a whole number".to_string() });
             }
             Ok((key, value))
         })
         .collect::<Result<BTreeMap<_, _>, SettingsError>>()?;
-    let shards = ShardsSettings {
-        cap: positive("shards.cap", file.cap.unwrap_or(DEFAULT_SHARD_CAP))?,
+    let mut shards = ShardsSettings {
+        // Set below when the file gives no value: the largest cap that fits.
+        cap: file.cap.map(|cap| positive("shards.cap", cap)).transpose()?.unwrap_or(1),
+        cap_derived: file.cap.is_none(),
         max: positive("shards.max", file.max.unwrap_or(DEFAULT_MAX_SHARDS))?,
         memory_mb: file.memory_mb.map(|value| positive("shards.memoryMb", value)).transpose()?,
         pids: file.pids.map(|value| positive("shards.pids", value)).transpose()?,
@@ -747,6 +1088,14 @@ fn shards_settings(file: FileShards) -> Result<ShardsSettings, SettingsError> {
         }
     }
     let most = shards.most_orgs();
+    if shards.cap_derived {
+        let by_pids = shards.pids.map_or(u64::MAX, |pids| pids.saturating_sub(BASE_PIDS) / PIDS_PER_ORG);
+        let fits = most.min(by_pids).min(CORE_MOST_ORGS);
+        if fits == 0 {
+            return Err(SettingsError::NoOrgFits { shard_memory_mb: shards.shard_memory_mb(), org_memory_mb: shards.org_memory_mb() });
+        }
+        shards.cap = usize::try_from(fits).unwrap_or(usize::MAX);
+    }
     if u64::try_from(shards.cap).unwrap_or(u64::MAX) > most {
         return Err(SettingsError::CapAboveMemory {
             cap: shards.cap,
@@ -820,17 +1169,200 @@ fn check_name(table: &str, name: &str) -> Result<(), SettingsError> {
     }
 }
 
-/// The base domain: dot-separated labels of `a-z`, `0-9` and `-`.
-fn check_domain(domain: &str) -> Result<(), SettingsError> {
+/// A domain of the key `key` (the base domain, the mail host name): dot-separated labels of `a-z`, `0-9` and `-`.
+fn check_domain(key: &str, domain: &str) -> Result<(), SettingsError> {
     let labels_ok = domain.split('.').all(ferrobase_shard_protocol::is_org_name);
     if labels_ok && domain.len() <= 253 {
         Ok(())
     } else {
         Err(SettingsError::BadValue {
-            key: "router.baseDomain".to_string(),
+            key: key.to_string(),
             reason: "a domain is labels of a-z, 0-9 and -, with a dot between them".to_string(),
         })
     }
+}
+
+/// The error of a key of `[router.tls]` that the mode `mode` does not take.
+fn not_in_mode(key: &str, modes: &str) -> SettingsError {
+    SettingsError::BadValue { key: format!("router.tls.{key}"), reason: format!("it is only for router.tls.mode {modes}") }
+}
+
+/// The table `[router.tls]` with its defaults and its checks (9-3 ruling 3, checklist 31). A key of another mode is a
+/// start error, so that no value is set that has no effect.
+fn tls_settings(file: FileTls) -> Result<TlsSettings, SettingsError> {
+    let mode = file.mode.unwrap_or(FileTlsMode::Off);
+    let acme_keys = [("directory", file.directory.is_some()), ("email", file.email.is_some()), ("challenge", file.challenge.is_some())];
+    let file_keys = [("certFile", file.cert_file.is_some()), ("keyFile", file.key_file.is_some())];
+    if mode != FileTlsMode::Acme
+        && let Some((key, _)) = acme_keys.iter().find(|(_, set)| *set)
+    {
+        return Err(not_in_mode(key, "\"acme\""));
+    }
+    if mode != FileTlsMode::Files
+        && let Some((key, _)) = file_keys.iter().find(|(_, set)| *set)
+    {
+        return Err(not_in_mode(key, "\"files\""));
+    }
+    if mode == FileTlsMode::Off && file.http_bind.is_some() {
+        return Err(not_in_mode("httpBind", "\"files\" or \"acme\""));
+    }
+    let mode = match mode {
+        FileTlsMode::Off => TlsMode::None,
+        FileTlsMode::Files => {
+            let required = |key: &str, path: Option<PathBuf>| {
+                let full = format!("router.tls.{key}");
+                let path = path.ok_or_else(|| SettingsError::BadValue {
+                    key: full.clone(),
+                    reason: "it is required with router.tls.mode \"files\"".to_string(),
+                })?;
+                check_absolute(&full, &path)?;
+                Ok::<_, SettingsError>(path)
+            };
+            TlsMode::Files { cert: required("certFile", file.cert_file)?, key: required("keyFile", file.key_file)? }
+        }
+        FileTlsMode::Acme => {
+            let directory = file.directory.unwrap_or_else(|| LETSENCRYPT_DIRECTORY.to_owned());
+            // The text must parse as a URL with the scheme `https` and a host: a prefix check passes `https://` alone,
+            // which no order can use. The URL rules read `https:///directory` as the host `directory`, so it passes.
+            let clean = !directory.chars().any(|c| c.is_whitespace() || c.is_control());
+            let https = clean
+                && url::Url::parse(&directory)
+                    .is_ok_and(|parsed| parsed.scheme() == "https" && parsed.host_str().is_some_and(|host| !host.is_empty()));
+            if !https {
+                return Err(SettingsError::BadValue {
+                    key: "router.tls.directory".to_string(),
+                    reason: "it must be an https:// URL with a host".to_string(),
+                });
+            }
+            if let Some(email) = &file.email {
+                check_email(email)?;
+            }
+            let challenge = match file.challenge.unwrap_or(FileChallenge::TlsAlpn01) {
+                FileChallenge::TlsAlpn01 => ferrobase_tls::acme::ChallengeKind::TlsAlpn01,
+                FileChallenge::Http01 => ferrobase_tls::acme::ChallengeKind::Http01,
+            };
+            if challenge == ferrobase_tls::acme::ChallengeKind::Http01 && file.http_bind.is_none() {
+                return Err(SettingsError::BadValue {
+                    key: "router.tls.httpBind".to_string(),
+                    reason: "it is required with router.tls.challenge \"http-01\": the ACME service asks on port 80".to_string(),
+                });
+            }
+            TlsMode::Acme { directory, email: file.email, challenge }
+        }
+    };
+    Ok(TlsSettings {
+        mode,
+        http_bind: file.http_bind,
+        max_names: positive("router.tls.maxNames", file.max_names.unwrap_or(DEFAULT_TLS_MAX_NAMES))?,
+    })
+}
+
+/// The contact of an ACME account: one `@` with text on each side, no whitespace or control character, at most
+/// [`MAX_EMAIL_BYTES`].
+fn check_email(email: &str) -> Result<(), SettingsError> {
+    let parts = email.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty() && !host.contains('@'));
+    if parts && email.len() <= MAX_EMAIL_BYTES && !email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        Ok(())
+    } else {
+        Err(SettingsError::BadValue {
+            key: "router.tls.email".to_string(),
+            reason: format!("it must be an email address of at most {MAX_EMAIL_BYTES} bytes"),
+        })
+    }
+}
+
+/// The table `[router.mail]` with its defaults and its checks (9-3 rulings 17, 21 and 22, checklist 31).
+fn mail_settings(file: FileMail, tls: &TlsSettings) -> Result<MailSettings, SettingsError> {
+    if let Some(name) = &file.mx_hostname {
+        check_domain("router.mail.mxHostname", name)?;
+        // The greeting name and the MX of each mail domain: a host name of the DNS (plan 9-3, Task 7).
+        if !name.contains('.') || name.split('.').any(|label| label.ends_with('-')) {
+            return Err(SettingsError::BadValue {
+                key: "router.mail.mxHostname".to_string(),
+                reason: "it must have at least two labels, and no label ends with -".to_string(),
+            });
+        }
+    }
+    if !file.ports.is_empty() && tls.mode == TlsMode::None {
+        return Err(SettingsError::BadValue {
+            key: "router.mail.ports".to_string(),
+            reason: "a mail port needs router.tls.mode \"files\" or \"acme\": the router ends the TLS of each mail connection".to_string(),
+        });
+    }
+    let mut ports = Vec::with_capacity(file.ports.len());
+    for (index, port) in file.ports.into_iter().enumerate() {
+        let listener_ok = port.listener.split_once('.').is_some_and(|(package, name)| {
+            ferrobase_data::names::PackageName::parse(package).is_ok() && ferrobase_data::is_listener_name(name)
+        });
+        if !listener_ok {
+            return Err(SettingsError::BadValue {
+                key: format!("router.mail.ports[{index}].listener"),
+                reason: "it must be <package>.<listener>, for example mail.imaps".to_string(),
+            });
+        }
+        let kind = match port.kind {
+            FilePortKind::Implicit => PortKind::Implicit,
+            FilePortKind::Submission => PortKind::Submission,
+            FilePortKind::Mx => PortKind::Mx,
+        };
+        if matches!(kind, PortKind::Mx | PortKind::Submission) && file.mx_hostname.is_none() {
+            return Err(SettingsError::BadValue {
+                key: "router.mail.mxHostname".to_string(),
+                reason: "it is required with a mail port of kind mx or submission (the name of the greeting)".to_string(),
+            });
+        }
+        ports.push(MailPort { bind: port.bind, kind, listener: port.listener });
+    }
+    let max_connections = positive("router.mail.maxConnections", file.max_connections.unwrap_or(DEFAULT_MAIL_MAX_CONNECTIONS))?;
+    let max_per_address = positive("router.mail.maxPerAddress", file.max_per_address.unwrap_or(DEFAULT_MAIL_MAX_PER_ADDRESS))?;
+    if max_per_address > max_connections {
+        return Err(SettingsError::BadValue {
+            key: "router.mail.maxPerAddress".to_string(),
+            reason: format!("it must be at most router.mail.maxConnections ({max_connections})"),
+        });
+    }
+    let max_message_mb = positive("router.mail.maxMessageMb", file.max_message_mb.unwrap_or(DEFAULT_MAIL_MAX_MESSAGE_MB))?;
+    let spool_max_mb = positive("router.mail.spoolMaxMb", file.spool_max_mb.unwrap_or(DEFAULT_MAIL_SPOOL_MAX_MB))?;
+    if max_message_mb > spool_max_mb {
+        return Err(SettingsError::BadValue {
+            key: "router.mail.maxMessageMb".to_string(),
+            reason: format!("it must be at most router.mail.spoolMaxMb ({spool_max_mb}): a larger message never fits the spool"),
+        });
+    }
+    Ok(MailSettings {
+        mx_hostname: file.mx_hostname,
+        ports,
+        max_connections,
+        max_per_address,
+        max_message_mb,
+        spool_max_mb,
+        domains_per_org: positive("router.mail.domainsPerOrg", file.domains_per_org.unwrap_or(DEFAULT_MAIL_DOMAINS_PER_ORG))?,
+    })
+}
+
+/// Two listeners of the router on one address are a start error. Port 0 is not checked: the system gives each such
+/// bind its own port.
+fn check_binds(http_bind: SocketAddr, tls: &TlsSettings, mail: &MailSettings) -> Result<(), SettingsError> {
+    let mut binds = vec![("router.http.bind".to_string(), http_bind)];
+    binds.extend(tls.http_bind.map(|bind| ("router.tls.httpBind".to_string(), bind)));
+    binds.extend(mail.ports.iter().enumerate().map(|(index, port)| (format!("router.mail.ports[{index}].bind"), port.bind)));
+    for (index, (key, bind)) in binds.iter().enumerate() {
+        if bind.port() == 0 {
+            continue;
+        }
+        if let Some((other, _)) = binds.iter().take(index).find(|(_, earlier)| earlier == bind) {
+            return Err(SettingsError::BadValue { key: key.clone(), reason: format!("the address {bind} is the address of {other}") });
+        }
+    }
+    Ok(())
+}
+
+/// `router.dns.resolver`: an IP address and a port.
+fn parse_resolver(text: &str) -> Result<SocketAddr, SettingsError> {
+    text.parse().map_err(|_| SettingsError::BadValue {
+        key: "router.dns.resolver".to_string(),
+        reason: format!("{text} is not an IP address and a port (for example 127.0.0.53:53)"),
+    })
 }
 
 /// A trusted proxy range. A range that holds each address is refused (ruling 13).

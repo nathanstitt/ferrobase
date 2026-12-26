@@ -112,16 +112,17 @@ pub struct ConfigCommon {
     /// The public URL, as for `serve`.
     #[arg(long, value_name = "URL")]
     pub public_url: Option<String>,
-    /// The .env file; the default is <data>/.env when it exists.
-    #[arg(long, value_name = "PATH")]
+    /// The .env file; the default is `<data>/.env` when it exists.
+    // `help` keeps the backticks of rustdoc out of `--help`; so below.
+    #[arg(long, value_name = "PATH", help = "The .env file; the default is <data>/.env when it exists")]
     pub env_file: Option<PathBuf>,
-    /// The configuration file; the default is <data>/ferrobase.toml when it exists.
-    #[arg(long, value_name = "PATH")]
+    /// The configuration file; the default is `<data>/ferrobase.toml` when it exists.
+    #[arg(long, value_name = "PATH", help = "The configuration file; the default is <data>/ferrobase.toml when it exists")]
     pub config: Option<PathBuf>,
 }
 
-/// One line of the output.
-enum Entry {
+/// One line of the output. `GET operator/settings` reads the same entries (`config_view`).
+pub(crate) enum Entry {
     /// A key with a value.
     Value {
         key: String,
@@ -130,7 +131,7 @@ enum Entry {
         json_text: bool,
         /// The server derives the value from other settings (no layer gave one).
         derived: bool,
-        source: String,
+        source: Source,
     },
     /// A secret: its source, or none when it is not set. `empty` is true for a set value with no text (only its length
     /// is read, never its text).
@@ -164,7 +165,7 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
         SecretCommand::Set { common, .. } | SecretCommand::Remove { common, .. } => (common, true),
         SecretCommand::List { common } => (common, false),
     };
-    let answer = secret_answer(&command, common, registry, wrote).await;
+    let answer = secret_answer(&command, common, registry, wrote, true).await;
     let ok = answer["ok"] == true;
     if common.json {
         return Outcome { code: u8::from(!ok), stdout: json_line(&answer), stderr: String::new() };
@@ -175,6 +176,9 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
     }
     Outcome { code: 0, stdout: secret_text(&command, &answer["result"]), stderr: String::new() }
 }
+
+/// The warning of a command that lists keys, for an app that does not load.
+const PACKAGE_KEYS_UNLISTED: &str = "the keys of the packages are not listed, as the app does not load";
 
 /// Adds the settings and secrets of each package of the app (`--app`, else the current directory) and of each operator
 /// package of the data directory (its stored manifest in `_packages`, plan 4c: a package that an operation installed) to
@@ -196,7 +200,7 @@ async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow
     let operator = ferrobase_log::spawn_blocking(move || crate::operation::record::operator_rows_unchanged(&data)).await??;
     for row in operator.iter().filter(|row| !added.contains(&row.name)) {
         let manifest: ferrobase_packages::manifest::CompiledManifest =
-            anyhow::Context::with_context(serde_json::from_str(&row.manifest), || {
+            anyhow::Context::with_context(ferrobase_json::from_str(&row.manifest), || {
                 format!("the stored manifest of the package {} does not read", row.name)
             })?;
         let settings = manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
@@ -206,7 +210,8 @@ async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow
     Ok(registry)
 }
 
-async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool) -> Value {
+/// `warn_unlisted` is false for `config show`, which gives the warning of an app that does not load itself.
+async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool, warn_unlisted: bool) -> Value {
     // The manifests of the app are read for a package key only: a core secret needs none, and an app that does not load
     // must not stop it. A `list` goes on with the core keys and says why the package keys are missing.
     let registry = match command {
@@ -214,7 +219,9 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
         _ => match with_package_keys(common, &registry).await {
             Ok(with_packages) => with_packages,
             Err(error) if matches!(command, SecretCommand::List { .. }) => {
-                tracing::warn!("the keys of the packages are not listed, as the app does not load: {error:#}");
+                if warn_unlisted {
+                    tracing::warn!("{PACKAGE_KEYS_UNLISTED}: {error:#}");
+                }
                 registry
             }
             Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
@@ -338,7 +345,7 @@ async fn apply_stored(entries: &mut [Entry], common: &ConfigCommon, registry: &R
         return None;
     }
     let list = SecretCommand::List { common: common.clone() };
-    let answer = secret_answer(&list, common, registry.clone(), false).await;
+    let answer = secret_answer(&list, common, registry.clone(), false, false).await;
     let Some(views) = answer["result"]["secrets"].as_array().filter(|_| answer["ok"] == true) else {
         for entry in entries.iter_mut() {
             if let Entry::Secret { source: None, unread, .. } = entry {
@@ -361,9 +368,8 @@ async fn apply_stored(entries: &mut [Entry], common: &ConfigCommon, registry: &R
     None
 }
 
-/// The installed set of the app (`--app`, else the current directory) with the operator packages of the data directory, as
-/// a start loads it: a default that follows the packages (the idle runtimes of a `listen` grant, ruling 20 of plan 3c-2)
-/// is shown as the pool of `serve` takes it. A set that does not load gives no package and a warning: `serve` refuses it.
+/// The installed set of the app (`--app`, else the current directory) with the operator packages of the data directory, for
+/// the keys of the packages. A set that does not load gives no package and a warning, so the core keys are still listed.
 async fn installed_packages(common: &ConfigCommon) -> Vec<Package> {
     let dir = common.app.clone().unwrap_or_else(|| PathBuf::from("."));
     let load = async {
@@ -374,7 +380,7 @@ async fn installed_packages(common: &ConfigCommon) -> Vec<Package> {
         crate::app::installed_set(&dir, &mut BTreeSet::new(), &rust, &operator, Some(&common.data)).await
     };
     load.await.unwrap_or_else(|error: anyhow::Error| {
-        tracing::warn!("the defaults that follow the packages are shown for no package, as the app does not load: {error:#}");
+        tracing::warn!("{PACKAGE_KEYS_UNLISTED}: {error:#}");
         Vec::new()
     })
 }
@@ -431,7 +437,7 @@ fn failure(error: &anyhow::Error, json: bool) -> Outcome {
 struct Defaults {
     serve: ServeValues,
     code: ServerCodeSettings,
-    /// The settings of the pool of the installed set (`ServerCodeSettings::pool_of`).
+    /// The settings of the pool (`ServerCodeSettings::pool`).
     pool: ferrobase_js::PoolSettings,
     auth: AuthSettings,
     files: FileSettings,
@@ -445,29 +451,48 @@ struct Defaults {
 }
 
 fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> anyhow::Result<Vec<Entry>> {
+    // The keys of the installed packages, as a start adds them: `GET operator/settings` lists the same keys.
+    let mut registry = registry.clone();
+    for package in packages {
+        let settings = package.manifest.config.keys().map(|key| PackageKey { key: key.clone(), secret: false });
+        let secrets = package.manifest.secrets.keys().map(|key| PackageKey { key: key.clone(), secret: true });
+        registry.add_package_keys(package.name.as_str(), &settings.chain(secrets).collect::<Vec<_>>())?;
+    }
+    let registry = &registry;
     let mut flags = Vec::new();
     flags.extend(common.public_url.clone().map(|url| ("http.publicUrl".to_string(), url)));
     let start = AuthStart { flags, env_file: common.env_file.clone(), config: common.config.clone(), ..AuthStart::default() };
     let layers = serve_settings::layers(&common.data, common.app.as_deref(), None, &start)?;
     serve_settings::check(&layers, registry)?;
     let auth = AuthSettings::load(&layers, registry).map_err(|error| anyhow::anyhow!(error.message))?;
-    let serve = serve_settings::resolve(&ServeGiven::default(), &layers, registry)?;
-    let code = serve_settings::server_code_of(ServerCodeFlags::default(), &layers, registry)?;
-    let files = FileSettings::resolve(&layers, registry)?;
-    let mail = MailSettings::resolve(&layers, registry)?;
-    let push = PushSettings::resolve(&layers, registry)?;
-    let log = LogSettings::resolve(&layers, registry)?;
-    let backup = BackupSettings::resolve(&layers, registry, &common.data)?;
-    let tls = TlsSettings::resolve(&layers, registry)?;
-    let backup_dir = BackupSettings::default_dir(&common.data);
-    let pool = code.pool_of(packages);
+    entries_of(&layers, registry, &common.data, auth, packages)
+}
+
+/// The entries of `layers`, which the caller has checked, with the settings of auth `auth` of those layers.
+pub(crate) fn entries_of(
+    layers: &Layers,
+    registry: &Registry,
+    data: &Path,
+    auth: AuthSettings,
+    packages: &[Package],
+) -> anyhow::Result<Vec<Entry>> {
+    let serve = serve_settings::resolve(&ServeGiven::default(), layers, registry)?;
+    let code = serve_settings::server_code_of(ServerCodeFlags::default(), layers, registry)?;
+    let files = FileSettings::resolve(layers, registry)?;
+    let mail = MailSettings::resolve(layers, registry)?;
+    let push = PushSettings::resolve(layers, registry)?;
+    let log = LogSettings::resolve(layers, registry)?;
+    let backup = BackupSettings::resolve(layers, registry, data)?;
+    let tls = TlsSettings::resolve(layers, registry)?;
+    let backup_dir = BackupSettings::default_dir(data);
+    let pool = code.pool();
     let defaults = Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, backup_dir };
-    let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
-    entries.extend(provider_secrets(&layers, registry));
+    let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, layers, registry, &defaults, packages)).collect();
+    entries.extend(provider_secrets(layers, registry));
     Ok(entries)
 }
 
-fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Defaults) -> Entry {
+fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Defaults, packages: &[Package]) -> Entry {
     let key = spec.key.to_string();
     if spec.place == Place::Secret {
         let source = layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key));
@@ -478,11 +503,13 @@ fn entry(spec: KeyInfo<'_>, layers: &Layers, registry: &Registry, defaults: &Def
     match layers.raw(registry, spec.key) {
         Some((raw, source)) => {
             let json_text = matches!(raw, Raw::Json(_));
-            Entry::Value { key, value: raw_value(&raw, spec.repeat), json_text, derived: false, source: source.describe(spec.key) }
+            Entry::Value { key, value: raw_value(&raw, spec.repeat), json_text, derived: false, source }
         }
         None => {
-            let (value, derived) = default_of(spec.key, defaults);
-            Entry::Value { key, value, json_text: false, derived, source: Source::Default.describe(spec.key) }
+            // A setting of a package has its default in the manifest of the package.
+            let declared = crate::package_settings::declared_default(packages, spec.key);
+            let (value, derived) = declared.map_or_else(|| default_of(spec.key, defaults), |value| (value, false));
+            Entry::Value { key, value, json_text: false, derived, source: Source::Default }
         }
     }
 }
@@ -622,9 +649,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.runtimeMemoryMb" => plain(json!(code.runtime_memory_mb)),
         "serverCode.sharedCallMemoryMb" => plain(json!(code.shared_call_memory_mb)),
         "serverCode.sharedThreadMemoryMb" => plain(json!(code.shared_thread_memory_mb)),
+        // It follows `serverCode.sharedCallMemoryMb` and `serverCode.sharedThreadMemoryMb` (ruling 16 of user-sql-read).
+        "serverCode.callMemoryMaxMb" => derived(json!(code.call_memory_max_mb)),
         "serverCode.sharedTurnLimitMs" => plain(millis(code.shared_turn_limit)),
-        // A JS package with a `listen` grant raises the default (ruling 20 of plan 3c-2).
-        "serverCode.sharedIdleRuntimes" => derived(json!(pool.idle_runtimes)),
+        "serverCode.sharedIdleRuntimes" => plain(json!(code.shared_idle_runtimes)),
         "serverCode.runtimeLoadLimitMs" => plain(millis(code.runtime_load_limit)),
         "serverCode.hookLimitMs" => plain(millis(code.hook_limit)),
         "serverCode.beforeCommitLimitMs" => plain(millis(code.before_commit_limit)),
@@ -633,11 +661,17 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.hookWallLimitMs" => derived(millis(code.hook_wall_limit)),
         "serverCode.guardLimitMs" => plain(millis(code.guard_limit)),
         "serverCode.callLimitMs" => plain(millis(code.call_limit)),
+        // It follows `serverCode.callLimitMs` (ruling 16 of g88).
+        "serverCode.callWallLimitMs" => derived(millis(code.call_wall_limit)),
         "serverCode.transactionLimitMs" => plain(millis(code.transaction_limit)),
+        // It follows `serverCode.transactionLimitMs` above 3 s.
+        "serverCode.transactionWallLimitMs" => derived(millis(code.transaction_wall_limit)),
         "serverCode.migrationStepLimitMs" => plain(millis(code.migration_step_limit)),
+        "serverCode.readHoldMaxMs" => plain(millis(code.read_hold_max)),
         "routes.calls" => derived(json!(code.route_calls)),
         "routes.waitMs" => plain(millis(code.route_wait)),
         "routes.bodyLimitMb" => plain(json!(code.route_body_limit_mb)),
+        "writes.maxChangeBytes" => plain(json!(code.max_change_bytes)),
         "routes.streamLimitMb" => plain(json!(code.route_stream_limit_mb)),
         "routes.streamLimitMs" => plain(millis(code.route_stream_limit)),
         "fetch.allowCidr" => plain(json!(code.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>())),
@@ -668,6 +702,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         })),
         "mail.from" => plain(json!(mail.from)),
         "mail.replyTo" => plain(json!(mail.reply_to)),
+        "mail.maxRecipients" => plain(json!(mail.max_recipients)),
+        "mail.maxAttachments" => plain(json!(mail.max_attachments)),
+        "mail.maxAttachmentBytes" => plain(json!(mail.max_attachment_bytes)),
+        "mail.maxMessageBytes" => plain(json!(mail.max_message_bytes)),
         "mail.smtp.host" => plain(json!(mail.host)),
         "mail.smtp.port" => derived(json!(mail.port)),
         "mail.smtp.security" => plain(json!(match mail.security {
@@ -682,6 +720,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
         "mail.smtp.pool" => plain(json!(mail.pool)),
         "mail.sendsPerMinute" => plain(json!(mail.sends_per_minute)),
+        // Half of `mail.sendsPerMinute`, at least 1 (final fix M2).
+        "mail.packageSendsPerMinute" => derived(json!(mail.package_limit())),
         "push.transport" => plain(json!(match push.transport {
             PushTransport::Capture => "capture",
             PushTransport::Send => "send",
@@ -782,7 +822,7 @@ fn line(entry: &Entry) -> String {
         Entry::Value { key, value, json_text, derived, source } => {
             let text = if *json_text { json_text_of(value) } else { toml_value(value) };
             let shown = if *derived { format!("<derived: {text}>") } else { text };
-            format!("{key} = {shown}  # {}", printable_lines(source))
+            format!("{key} = {shown}  # {}", printable_lines(&source.describe(key)))
         }
         Entry::Secret { key, source: Some(source), empty, hidden, .. } => {
             let note = if *hidden { " (the stored value is hidden)" } else { "" };
@@ -798,7 +838,7 @@ fn line(entry: &Entry) -> String {
 fn json_entry(entry: &Entry) -> Value {
     match entry {
         Entry::Value { key, value, derived, source, .. } => {
-            let mut object = json!({"key": key, "value": value, "source": source});
+            let mut object = json!({"key": key, "value": value, "source": source.describe(key)});
             if *derived {
                 object["derived"] = Value::Bool(true);
             }

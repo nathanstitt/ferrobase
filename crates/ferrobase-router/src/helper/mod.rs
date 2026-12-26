@@ -31,7 +31,7 @@ use crate::{
     forms::{Layout, SpawnForm},
     fsat::{self, Kind},
     lines::ChildLine,
-    privileged::{Code, PrivError, open_root, sha256_file},
+    privileged::{Code, PrivError, sha256_file},
     uids::{UidMap, UidRange},
 };
 use checks::{HelperFlags, HostHelperSystem, helper_peer_ok, start_checks};
@@ -50,7 +50,7 @@ pub const SPAWNS_PER_MINUTE: u32 = 60;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// The flags of `ferrobase-router helper` (ruling 35). The root is the global `--root` of the binary. There is no flag
-/// for the test mode (ruling 41): only [`HelperConfig::for_test`] makes one, with the feature `test-support`.
+/// for the test mode (ruling 41): only `HelperConfig::for_test` makes one, with the feature `test-support`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct HelperArgs {
     /// The router's uid: the only peer that the helper serves.
@@ -87,7 +87,8 @@ pub struct HelperConfig {
 }
 
 /// The test seams of a helper: a fault for each start, a gate of each seal, a recorder of each request, a stop, a hold
-/// of each give, and a fault of the next give of one target to one owner.
+/// of each give, a fault of the next give of one target to one owner, the counts of the directory reads, the owner of
+/// the binaries of `bin/`, and a gate of each check of a form.
 #[cfg(feature = "test-support")]
 type Seams = (
     Option<crate::child::StartFault>,
@@ -96,6 +97,9 @@ type Seams = (
     Option<tokio::sync::watch::Receiver<bool>>,
     Option<tokio::sync::watch::Receiver<bool>>,
     Option<GiveFault>,
+    Option<Arc<crate::fsat::ReadStats>>,
+    Option<u32>,
+    Option<Arc<tokio::sync::Semaphore>>,
 );
 
 /// The fault of one give that a test arms at any time (a test seam of K7 and G11): the next `Give` of the target to
@@ -151,7 +155,7 @@ impl HelperConfig {
             own: None,
             events: broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
-            seams: (None, None, None, None, None, None),
+            seams: (None, None, None, None, None, None, None, None, None),
         }
     }
 
@@ -171,7 +175,30 @@ impl HelperConfig {
             ferrobase_bin: ferrobase_bin.to_path_buf(),
             cgroup_root: None,
         };
-        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None, None, None) }
+        HelperConfig {
+            flags,
+            own: Some((uid, gid)),
+            events: broadcast::channel(256).0,
+            seams: (None, None, None, None, None, None, None, None, None),
+        }
+    }
+
+    /// This config with the owner `owner` that each binary of `bin/` must have in place of the test's uid (a test seam
+    /// of the owner check of plan 9-3, ruling 29: a test that is not root cannot make a file of another owner).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_binary_owner(mut self, owner: u32) -> HelperConfig {
+        self.seams.7 = Some(owner);
+        self
+    }
+
+    /// This config with the counts of the directory reads of the helper in `stats`, which the test owns (a test seam of
+    /// A8, ruling 36 of plan 9-3).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_read_stats(mut self, stats: Arc<crate::fsat::ReadStats>) -> HelperConfig {
+        self.seams.6 = Some(stats);
+        self
     }
 
     /// This config with the own group `gid` in place of the test's gid (a test seam of re-review M3): the start then
@@ -233,6 +260,15 @@ impl HelperConfig {
     #[must_use]
     pub fn with_seal_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> HelperConfig {
         self.seams.1 = Some(gate);
+        self
+    }
+
+    /// This config with a gate that each check of a spawn waits on after the hash of its binary; the event
+    /// [`RunEvent::CheckWaits`] says that a check waits (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_check_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> HelperConfig {
+        self.seams.8 = Some(gate);
         self
     }
 
@@ -360,7 +396,7 @@ fn give_faulted(_helper: &Helper, _target: &crate::uids::GiveTarget, _to: crate:
     false
 }
 
-/// Waits while a test holds the gives ([`HelperConfig::with_give_hold`]); in production it never waits.
+/// Waits while a test holds the gives (`HelperConfig::with_give_hold`); in production it never waits.
 async fn give_held(helper: &Helper) {
     #[cfg(feature = "test-support")]
     if let Some(mut hold) = helper.give_hold.clone() {
@@ -371,7 +407,7 @@ async fn give_held(helper: &Helper) {
     let _ = helper;
 }
 
-/// Ends when a test stops the helper ([`HelperConfig::with_stop`]); in production it never ends.
+/// Ends when a test stops the helper (`HelperConfig::with_stop`); in production it never ends.
 async fn stopped(helper: &Helper) {
     #[cfg(feature = "test-support")]
     if let Some(mut stop) = helper.stop.clone()
@@ -466,7 +502,12 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
     let layout = Layout { root: flags.root.clone(), ferrobase_bin: flags.ferrobase_bin.clone(), has_cgroup: cgroup.is_some() };
     let engine = Engine::new(flags.root.clone(), root, ids, layout, cgroup, timer, events);
     #[cfg(feature = "test-support")]
-    let engine = engine.with_start_fault(seams.0).with_seal_gate(seams.1);
+    let engine = engine
+        .with_start_fault(seams.0)
+        .with_seal_gate(seams.1)
+        .with_read_stats(seams.6)
+        .with_binary_owner(seams.7)
+        .with_check_gate(seams.8);
     let reaped = engine.reap().await;
     let helper = Arc::new(Helper {
         engine,
@@ -492,23 +533,20 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
 /// Makes or checks each directory of the top of the root (rulings 3 and 35), and opens the root.
 fn prepare_root(root: &Path, ids: &UidMap) -> Result<OwnedFd, HelperError> {
     let made = |what: &str| step(format!("the directory {what}"));
-    match std::fs::symlink_metadata(root) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir(root).map_err(made("<root>"))?;
-        }
-        Err(error) => return Err(made("<root>")(error)),
-    }
-    let root_fd = open_root(root).map_err(made("<root>"))?;
+    // From `/` by descriptors, with no follow of a link at any component of `--root` (a link gives an error that names
+    // it); a missing root is made in its parent's descriptor. Each later step uses this descriptor, not the path.
+    let root_fd = fsat::open_dir_path_made(root, 0o711).map_err(made("<root>"))?;
     // In the helper of a test the root is a directory of the test, which can hold its own entries.
     if ids.own.is_none() {
         fsat::chown_fd(&root_fd, ids.root_uid, 0).map_err(made("<root>"))?;
     }
     fsat::chmod_fd(&root_fd, 0o711).map_err(made("<root>"))?;
     let root_gid = ids.effective((ids.root_uid, 0)).1;
-    let dirs: [(&str, (u32, u32), u32); 6] = [
+    let dirs: [(&str, (u32, u32), u32); 7] = [
         ("helper", (ids.root_uid, root_gid), 0o711),
         ("builds", (ids.root_uid, root_gid), 0o711),
+        // Plan 9-3, ruling 29: the binaries of a rollout, which only root adds.
+        ("bin", (ids.root_uid, root_gid), 0o755),
         ("control", (ids.router_uid, ids.router_gid), 0o700),
         ("orgs", (ids.router_uid, ids.router_gid), 0o711),
         ("run", (ids.router_uid, ids.router_gid), 0o711),
@@ -556,6 +594,11 @@ fn bind(helper: &Helper) -> Result<UnixListener, HelperError> {
         }
         fsat::remove_tree(&dir, name).map_err(step("the old helper.sock"))?;
     }
+    // On Linux the bind goes through the open descriptor of `helper/` (`/proc/self/fd/<fd>/helper.sock`), so the path of
+    // the root is not resolved again; another system has no such path, and binds by the path of the root.
+    #[cfg(target_os = "linux")]
+    let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/helper.sock", std::os::fd::AsRawFd::as_raw_fd(&dir)));
+    #[cfg(not(target_os = "linux"))]
     let path = helper.flags.root.join(HELPER_SOCKET);
     let listener = UnixListener::bind(&path).map_err(step("the bind of helper.sock"))?;
     // The mode goes through the descriptor of `helper/` (a directory that only root can write), and only to the socket
@@ -637,7 +680,7 @@ async fn next_request(stream: &mut UnixStream, helper: &Helper) -> Option<Reques
         }
         Err(ReadError::Closed | ReadError::Io(_)) => return None,
     };
-    match serde_json::from_slice::<Request>(&body) {
+    match ferrobase_json::from_slice::<Request>(&body) {
         Ok(request) => {
             #[cfg(feature = "test-support")]
             if let Some(requests) = &helper.requests {
@@ -676,7 +719,7 @@ async fn serve_connection(mut stream: UnixStream, helper: Arc<Helper>, _place: O
                     }
                 }
             },
-            Request::Spawn { session, form } => match spawn(&helper, session, &form) {
+            Request::Spawn { session, form } => match spawn(&helper, session, &form).await {
                 Ok((child, started)) => {
                     run_child(stream, &helper, child, started).await;
                     return;
@@ -799,6 +842,7 @@ async fn serve_request(helper: &Helper, session: u64, request: Request) -> (Stri
         ),
         Request::DeleteBuild { name } => (name.dir_name(), helper.engine.delete_build(name).await.map(|()| Answer::Done {})),
         Request::ListBuilds {} => (String::new(), helper.engine.list_builds().await.map(|names| Answer::Builds { names })),
+        Request::ListBinaries {} => (String::new(), helper.engine.list_binaries().await.map(|names| Answer::Binaries { names })),
         Request::Hello {} => (String::new(), Err(PrivError::Code(Code::Busy))),
         Request::Spawn { .. } => (String::new(), Err(PrivError::Code(Code::Refused))),
     }
@@ -854,9 +898,19 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
 }
 
 /// A `Spawn`: the session, its limits, then the start.
-fn spawn(helper: &Helper, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
+async fn spawn(helper: &Helper, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
     admit(helper, session, true).map_err(PrivError::Code)?;
-    let (child, started) = helper.engine.spawn(session, form)?;
+    let checked = helper.engine.check(form).await?;
+    // N-1 (ruling 40): the session can end during the check (the hash of a binary). The child starts under the lock of
+    // the sessions, after a new look at the session: either the end comes first and the spawn is `not_owned`, or the
+    // child is in the table before the end, whose stop then reaches it.
+    let (child, started) = {
+        let state = sessions(helper);
+        if state.live != Some(session) {
+            return Err(PrivError::Code(Code::NotOwned));
+        }
+        helper.engine.start_checked(session, form, checked)?
+    };
     tracing::info!(op = "spawn", kind = form.kind(), name = %form.name(), slot = ?form.slot(), child, pid = started.pid, "the helper started a child");
     Ok((child, started))
 }

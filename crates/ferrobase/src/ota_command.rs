@@ -74,13 +74,29 @@ pub fn patch(app: &Path, check: bool, json: bool) -> Outcome {
             Err(error) => failed(&error),
         }
     } else {
-        match crate::ota::patch::write_patch(app) {
+        // The warnings go to stderr at once, before the write: a write that fails or stops still gives them.
+        let mut warn = |replaced: &[String]| {
+            let mut notes = String::new();
+            for path in replaced {
+                let line = format!(
+                    "warning: replaced {path} (a file of the ferrobase patch: its old section had other text, and the embedded text replaces it)"
+                );
+                notes.push_str(&format!("{}\n", printable_lines(&line)));
+            }
+            // A stderr that cannot be written does not stop the command: the result is in its exit code and stdout.
+            let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), notes.as_bytes());
+        };
+        match crate::ota::patch::write_patch(app, &mut warn) {
             Ok(written) => {
                 let (key, entry) = (format!("one@{ONE_VERSION}"), written.entry);
                 let value = json!({"patch": entry, "patchedDependencies": {key.clone(): entry}});
                 let lines =
                     format!("patchedDependencies:\n    {key}: {entry}\nadd these lines to pnpm-workspace.yaml and run pnpm install");
-                done(json, &value, &lines)
+                let mut notes = String::new();
+                for path in &written.kept {
+                    notes.push_str(&format!("{}\n", printable_lines(&format!("kept {path} (not a file of the ferrobase patch)"))));
+                }
+                Outcome { stderr: notes, ..done(json, &value, &lines) }
             }
             Err(error) => failed(&error),
         }
@@ -244,7 +260,7 @@ pub fn register(data: &Path, fingerprint: &str, record: &Path, replace: bool, js
         .map_err(|source| OtaError::Io { action: "read", path: record.to_path_buf(), source })
         .and_then(|text| {
             ferrobase_build::no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
-            serde_json::from_str::<serde_json::Value>(&text).map_err(|error| invalid(error.to_string()))
+            ferrobase_json::from_str::<serde_json::Value>(&text).map_err(|error| invalid(error.to_string()))
         })
         .and_then(|value| LinkedSet::from_json(&value).map_err(OtaError::LinkSet));
     let written = open(data).and_then(|store| Ok((store, read?))).and_then(|(store, set)| {

@@ -83,7 +83,7 @@ fn a_grant_change_is_recorded() {
     assert_eq!(fx.db.record_packages(vec![sql]).unwrap(), Vec::<String>::new());
 
     fx.clock.advance(Duration::from_secs(60));
-    let fetch = Grants { fetch: vec!["api.example.com".to_string()], sql: false, listen: Vec::new() };
+    let fetch = Grants { fetch: vec!["api.example.com".to_string()], ..Grants::default() };
     assert!(fx.db.set_grants("notes", &fetch).unwrap());
     let rows = fx.db.package_rows().unwrap();
     assert_eq!(rows[0].grants, fetch.to_json());

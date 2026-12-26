@@ -29,9 +29,17 @@ export interface ManifestDefinition {
     config?: Record<string, ConfigKeyDefinition>
     secrets?: Record<string, SecretKeyDefinition>
     capabilities?: { fetch?: string[]; sql?: true; listen?: string[] }
+    /**
+     * Additions to the Content Security Policy of the app HTML. `connectSrc`: at most 16 origins
+     * (`https://api.example.com`, `wss://push.example.com:8443`) that join `connect-src`. Each origin is https, wss,
+     * http or ws, a host and an optional port, with no path and no `*`. Use https and wss in production.
+     */
+    csp?: { connectSrc?: string[] }
     client?: {
         /** The directory of the routes. Default `routes` when the directory exists. */
         routes?: string
+        /** The directory of the public routes: pages that open with no session. No default: name it to use it. */
+        publicRoutes?: string
         nav?: { label: string; icon: string; order: number }
         settings?: { id: string; label: string; component: string }[]
         /** The directory of the help topics. Default `help` when the directory exists. */
@@ -42,8 +50,18 @@ export interface ManifestDefinition {
         slotTypes?: Record<string, string>
         /** Entries for slots, by `<definer>.<name>`: one entry or a list of at most 16. */
         slots?: Record<string, SlotEntryDefinition | SlotEntryDefinition[]>
+        /** At most 16 folders of client code (`client/`, `ui`) that server code may not import. No default. */
+        only?: string[]
     }
     nativeModules?: string[]
+    /**
+     * The memory limit of the call of each route and `rpc.define` function of the package, in MiB: a whole number of at
+     * least 1. Jobs, `after` hooks, registry functions, listeners and channel function rules keep the memory of a call.
+     * Without it, a route call has the memory of a call (`--shared-call-memory-mb`, 16 MiB by default). The server
+     * refuses an install or a change above `--call-memory-max-mb` (256 by default); a stored package above it gets that
+     * maximum. A call with more memory takes more of the call places of its thread.
+     */
+    routeMemoryMb?: number
 }
 
 /** Gives the types of a manifest and returns it: the default export of `manifest.ts`. */

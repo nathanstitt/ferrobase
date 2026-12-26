@@ -18,7 +18,7 @@ const MAX_FILE: usize = 1 << 20;
 #[must_use]
 pub fn native_app_ids(app: &Path) -> Vec<(Platform, String)> {
     let one = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"].iter().find_map(|name| read(&app.join(name)));
-    let expo = read(&app.join("app.json")).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let expo = read(&app.join("app.json")).and_then(|text| ferrobase_json::from_str::<serde_json::Value>(&text).ok());
     let expo_value = |platform: &str, key: &str| {
         let expo = expo.as_ref()?;
         let config = expo.get("expo").unwrap_or(expo);

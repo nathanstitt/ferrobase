@@ -26,8 +26,8 @@ impl Database {
     /// read rules of `user` in the open transaction, and returns an error, so that the transaction rolls back: no row,
     /// no job, no write key and no commit stay, and no `after` hook and no job wake-up run. `mark` and `decided` are as
     /// for [`Database::write_keyed_marked_stamped`]; the mark row is written only at a commit, so a dry run writes none.
-    /// With no `decided`, the dry run is decided under the generation of the writer at the call, so that the schema of
-    /// its read is the schema of the writer.
+    /// With no generation in `decided`, the dry run is decided under the generation of the writer at the call, so that
+    /// the schema of its read is the schema of the writer. A row of `decided.read` that changed gives `write_conflict`.
     ///
     /// Returns one item for each insert and update, in op order: the record as `user` reads it, or `None` when `user`
     /// cannot read the row. A field that `user` cannot read is not in the record, also when a hook wrote it.
@@ -43,7 +43,7 @@ impl Database {
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
         mark: Option<CommitMark>,
-        decided: Option<u64>,
+        decided: crate::Decided,
     ) -> Result<Records, WriteError> {
         let prepared = prepare(self, user, (origin, ops, session), (mark, decided));
         run(self, prepared)
@@ -64,7 +64,7 @@ fn prepare(
     db: &Database,
     user: &User,
     (origin, ops, session): (Origin, Vec<Op>, Option<Box<dyn HookSession>>),
-    (mark, decided): (Option<CommitMark>, Option<u64>),
+    (mark, decided): (Option<CommitMark>, crate::Decided),
 ) -> Prepared {
     let authority = Authority::User(user.clone());
     let targets = written_rows(&ops);
@@ -73,13 +73,15 @@ fn prepare(
     // installed another schema before the writer reaches it, and the read never uses the read rules of an old schema.
     let generation = db.write_generation();
     let schema = db.schema();
+    let crate::Decided { generation: decided, read } = decided;
     let decided = decided.or(Some(generation));
     let reader = authority.clone();
     let (records_tx, records) = mpsc::channel();
     let also: AlsoJob = Box::new(move |tx| {
         let mut records = Vec::with_capacity(targets.len());
         for (collection, id) in &targets {
-            let record = get_on(tx, &schema, &reader, collection, id).map_err(|error| WriteError::Storage(error.to_string()))?;
+            let record =
+                get_on(tx, &schema, &reader, collection, id, (None, None)).map_err(|error| WriteError::Storage(error.to_string()))?;
             records.push(record);
         }
         let _ = records_tx.send(records);
@@ -100,8 +102,10 @@ fn prepare(
         claim: None,
         mark,
         decided,
+        read,
         expect: Vec::new(),
-        also: Some(also),
+        also: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(also)))),
+        events: Vec::new(),
         seat: crate::seat::SeatSlot::Absent,
         span: crate::TraceContext::capture(),
         reply,
@@ -216,7 +220,7 @@ mod tests {
     #[test]
     fn a_dry_run_read_under_an_old_schema_is_refused() {
         let (_dir, db) = open();
-        let prepared = prepare(&db, &alice(), (origin(), retitle(), None), (None, None));
+        let prepared = prepare(&db, &alice(), (origin(), retitle(), None), (None, crate::Decided::default()));
         hide_the_secret(&db);
         let answer = run(&db, prepared);
         assert!(matches!(answer, Err(WriteError::Busy)), "{answer:?}");
@@ -227,7 +231,7 @@ mod tests {
     fn a_dry_run_after_the_operation_reads_with_the_new_rules() {
         let (_dir, db) = open();
         hide_the_secret(&db);
-        let answer = run(&db, prepare(&db, &alice(), (origin(), retitle(), None), (None, None))).expect("the dry run");
+        let answer = run(&db, prepare(&db, &alice(), (origin(), retitle(), None), (None, crate::Decided::default()))).expect("the dry run");
         let record = answer[0].as_ref().expect("the note");
         assert_eq!(record.get("title"), Some(&Value::Text("new".into())));
         assert_eq!(record.get("secret"), None, "{record:?}");

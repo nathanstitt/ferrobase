@@ -8,7 +8,6 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex, OnceLock, PoisonError},
-    time::Duration,
 };
 
 use ferrobase_build::Platform;
@@ -191,19 +190,6 @@ pub(crate) fn grant_gate(path: &Path) -> std::io::Result<()> {
     let mut line = String::new();
     std::io::BufReader::new(stream).read_line(&mut line)?;
     remove()
-}
-
-/// The variable of [`rust_seed_limit`].
-const SEED_LIMIT_OF: &str = "FERROBASE_TEST_SEED_LIMIT_OF";
-
-/// The call limit of the Rust seed of `package`: `limit`, or the default limit when `FERROBASE_TEST_SEED_LIMIT_OF` names
-/// another package. A test of the limit sets a short one for the seed that never returns; each other seed of its run does
-/// real work, and must not have to end in that time. The variable is read at each use.
-pub(crate) fn rust_seed_limit(package: &str, limit: Duration) -> Duration {
-    match std::env::var(SEED_LIMIT_OF) {
-        Ok(named) if named != package => Duration::from_millis(crate::seed_settings::DEFAULT_LIMIT_MS),
-        _ => limit,
-    }
 }
 
 /// The variable of [`stop_fault`].

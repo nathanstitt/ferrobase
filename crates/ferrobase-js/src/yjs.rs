@@ -65,7 +65,7 @@ impl PartialEq for TriggerRun {
 impl TriggerRun {
     /// The run of the job with `payload`, `{ target, seq, fromSeq }`; `None` when it is not one.
     pub fn of_payload(payload: &str) -> Option<TriggerRun> {
-        let payload: Value = serde_json::from_str(payload).ok()?;
+        let payload: Value = ferrobase_json::from_str(payload).ok()?;
         let target = payload.get("target")?;
         let text = |key: &str| target.get(key).and_then(Value::as_str);
         let target = DocTarget {
@@ -376,7 +376,7 @@ pub(crate) fn request_of(text: &str) -> Option<Map<String, Value>> {
     if !text.contains("\"yjs.") {
         return None;
     }
-    let message: Map<String, Value> = serde_json::from_str(text).ok()?;
+    let message: Map<String, Value> = ferrobase_json::from_str(text).ok()?;
     message.get("op").and_then(Value::as_str).is_some_and(|op| op.starts_with("yjs.")).then_some(message)
 }
 

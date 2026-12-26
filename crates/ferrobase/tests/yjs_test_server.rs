@@ -14,7 +14,7 @@ use ferrobase_sync::{
 use serde_json::{Value, json};
 
 use crate::{
-    common::{EXAMPLE, copy_dir, exit_output, ferrobase, wait_guarded},
+    common::{EXAMPLE, control_post, copy_dir, exit_output, ferrobase, wait_guarded},
     yjs_api::{At, update},
 };
 
@@ -56,6 +56,8 @@ struct Running {
     child: Child,
     stdin: Option<ChildStdin>,
     url: String,
+    /// The ready line: its control token goes with each request to a control route.
+    ready: Value,
     /// The app of the server: it stays until the child has ended.
     _app: Arc<App>,
 }
@@ -73,7 +75,7 @@ fn start(max_structs: Option<&str>) -> Running {
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
     assert_eq!(ready["event"], "ready", "{ready}");
-    Running { child, stdin, url: ready["url"].as_str().unwrap().to_string(), _app: app }
+    Running { child, stdin, url: ready["url"].as_str().unwrap().to_string(), ready, _app: app }
 }
 
 impl Drop for Running {
@@ -123,8 +125,7 @@ fn the_test_yjs_option_is_bounded() {
 async fn answer_to(max_structs: Option<&str>, structs: usize) -> (FrameKind, String) {
     let server = start(max_structs);
     let made: Value = serde_json::from_str(
-        &ureq::post(&format!("{}/_test/user", server.url))
-            .set("Content-Type", "application/json")
+        &control_post(&server.url, &server.ready, "/_test/user")
             .send_string(&json!({"role": "member"}).to_string())
             .unwrap()
             .into_string()

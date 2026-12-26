@@ -18,11 +18,14 @@ pub trait Stream: Any + AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Stream for T {}
 
 /// TLS that a front ended before the connection came here (a shard behind its supervisor, plan 9-1, ruling 19).
-/// [`crate::Conn::tls`] reports it with `terminated_in_front: true`.
+/// [`crate::Conn::tls`] reports it with `terminated_in_front: true`, and with `started_in_front` equal to `started`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontTls {
     /// The server name that the client sent to the front, if any.
     pub server_name: Option<String>,
+    /// True when the front ran STARTTLS for this connection (plan 9-3, ruling 33): the front sent the greeting and
+    /// answered the commands before STARTTLS. False for implicit TLS.
+    pub started: bool,
 }
 
 /// One connection of a source: its stream, the address of the client, and the TLS that a front ended, if any.

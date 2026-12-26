@@ -1,0 +1,17 @@
+{
+    "formatVersion": 1,
+    "installed": {
+        "@ferrobase-example/notes": {
+            "package": "notes",
+            "dir": "packages/notes"
+        }
+    },
+    "scopes": {
+        ".": {},
+        "packages/calendar": {},
+        "packages/contacts": {},
+        "packages/drive": {},
+        "packages/driveref": {},
+        "packages/notes": {}
+    }
+}
