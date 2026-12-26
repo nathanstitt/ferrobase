@@ -1031,21 +1031,15 @@ impl Connection {
         let limits = self.hub.rooms().limits();
         // A chunk 0 while a transfer of the document runs is a second transfer: the push below refuses it (`Order`, its
         // index is not the next), and both go (spec 12.4); the first gives its bytes back.
-        if header.index == 0 && !self.yjs.inbound.contains_key(&document) {
+        let starts = header.index == 0 && !self.yjs.inbound.contains_key(&document);
+        if starts {
             // Ruling 41: one connection holds at most `yjs.maxTransferBytes` of the hub's budget at a time.
             let over_cap = self.yjs.held().saturating_add(header.total_bytes) > limits.max_transfer_bytes;
             if over_cap && header.total_bytes <= limits.max_transfer_bytes {
                 refuse(&mut self.yjs, "server_busy", "the transfers of this connection hold the most bytes that one connection may hold");
                 return Vec::new();
             }
-            // The whole transfer counts against the inbound bound from its first chunk (ruling 87). A transfer over the
-            // limit goes on to its own refusal (`transfer_too_large`), which a retry does not help.
-            let used = self.yjs.inbound_bytes();
-            let fits = header.total_bytes <= limits.max_transfer_bytes;
-            if fits && used > 0 && used.saturating_add(header.total_bytes) > limits.max_transfer_bytes {
-                refuse(&mut self.yjs, "rate_limited", INBOUND_FULL);
-                return Vec::new();
-            }
+            // A transfer over the limit gets its own refusal here (`transfer_too_large`), which a retry does not help.
             match Reassembly::start(&header, limits, self.hub.rooms().budget(), now) {
                 Ok(reassembly) => {
                     self.yjs.inbound.insert(document, Inbound { seq: frame.seq, reassembly });
@@ -1071,6 +1065,17 @@ impl Connection {
                 refuse(&mut self.yjs, refused.code(), &refused.to_string());
             }
             Ok(whole) => {
+                // The whole transfer counts against the inbound bound from its first chunk (ruling 87). The check runs
+                // with the transfer in `inbound` and its chunk 0 in the buffer, so the later chunks that wait in a line
+                // count as they will from now on: one time, inside its declared bytes (ruling 88). A transfer alone
+                // always goes in.
+                let total = header.total_bytes;
+                let others = self.yjs.inbound_bytes().saturating_sub(total);
+                if starts && others > 0 && others.saturating_add(total) > limits.max_transfer_bytes {
+                    self.yjs.inbound.remove(&document);
+                    refuse(&mut self.yjs, "rate_limited", INBOUND_FULL);
+                    return Vec::new();
+                }
                 let ack = YjsFrame {
                     kind: FrameKind::ChunkAck,
                     document,

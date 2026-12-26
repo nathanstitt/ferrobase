@@ -1448,6 +1448,43 @@ async fn a_chunk_0_of_a_draining_line_counts_the_frames_after_it() {
     assert_eq!(error_code(&frames[0], 1), "rate_limited");
 }
 
+/// Re-review 4 M1: when a chunk 0 runs from a line that drains, the later chunks of its transfer in that line count one
+/// time, inside its declared bytes (ruling 88). With the bound just over the transfer, the transfer is accepted.
+#[tokio::test]
+async fn the_later_chunks_of_a_draining_chunk_0_count_one_time() {
+    let data = item(21, 0, None, &"g".repeat(200));
+    let parts: Vec<&[u8]> = data.chunks(data.len().div_ceil(2)).collect();
+    let total = u64::try_from(data.len()).unwrap();
+    let cost = |frame: &YjsFrame| u64::try_from(frame.payload.len() + HEADER_BYTES).unwrap();
+    let document = document_of("d1");
+    let chunks: Vec<YjsFrame> = (0..2_u32)
+        .map(|index| {
+            let header = ChunkHeader { inner: FrameKind::Update, transfer: 1, index, count: 2, total_bytes: total };
+            frame(FrameKind::Chunk, &document, 2, header.write(parts[index as usize]))
+        })
+        .collect();
+    let small = frame(FrameKind::Update, &document, 1, item(22, 0, None, "p"));
+    // The apply and the line fit exactly. Counted at full size, the second chunk and the transfer do not.
+    let bound = cost(&small) + chunks.iter().map(cost).sum::<u64>();
+    assert!(cost(&chunks[1]) + total > bound);
+    let (server, _clock) = server_with(|limits| limits.max_transfer_bytes = bound).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut b, &document).await;
+    let gate = server.hub.rooms().hold_next_apply();
+    b.send_yjs(&small).await;
+    gate.reached().await;
+    for chunk in &chunks {
+        b.send_yjs(chunk).await;
+    }
+    let refused = before_pong(&mut b).await;
+    assert!(refused.is_empty(), "the line fits: {refused:?}");
+    gate.release();
+    let frames = settle(&mut b, &document).await;
+    let kinds: Vec<FrameKind> = frames.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, [FrameKind::ChunkAck, FrameKind::ChunkAck], "{frames:?}");
+}
+
 /// Re-review 3 M1: a transfer over `yjs.maxTransferBytes` is `transfer_too_large`, also while other bytes count against
 /// the inbound bound. The twin: with nothing counted, the same code.
 #[tokio::test]
