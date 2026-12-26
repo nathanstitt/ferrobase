@@ -72,7 +72,7 @@ pub(crate) enum At {
 }
 
 /// One group of an update: the client, its first clock, and its string items (ASCII).
-type Group = (u64, u64, Vec<(At, String)>);
+pub(crate) type Group = (u64, u64, Vec<(At, String)>);
 
 fn var_uint(mut value: u64, out: &mut Vec<u8>) {
     loop {
@@ -91,7 +91,7 @@ fn var_string(text: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(text.as_bytes());
 }
 
-fn update(groups: &[Group], deletes: &[(u64, u64, u64)]) -> Vec<u8> {
+pub(crate) fn update(groups: &[Group], deletes: &[(u64, u64, u64)]) -> Vec<u8> {
     let mut out = Vec::new();
     var_uint(u64::try_from(groups.len()).unwrap(), &mut out);
     for (client, clock, items) in groups {

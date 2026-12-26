@@ -98,8 +98,10 @@ export interface StoredDocument {
     state: Uint8Array
     /** The local updates that the server has not acknowledged, merged; empty when there are none. */
     unacked: Uint8Array
-    /** True when the server holds no such document: the entry is the only copy (spec section 13.4). */
+    /** True when the entry is the only copy (spec section 13.4): the server holds no such document, or refused it. */
     recoverable: boolean
+    /** True when the server refused an update of the document for good. */
+    refused: boolean
 }
 
 /** The documents of one scope. `deleteDatabase`, the file delete of a sign-out and a change of user take them too. */

@@ -232,4 +232,5 @@ mod user_fields;
 mod utc_zone;
 mod yjs_api;
 mod yjs_settings;
+mod yjs_test_server;
 mod yjs_trigger;

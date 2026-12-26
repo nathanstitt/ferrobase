@@ -539,7 +539,7 @@ describe('a Yjs document on a fake socket', () => {
         type(doc, 'b'.repeat(980))
         batch()
         expect(kinds(socket(0))).toEqual([Kind.stateRequest, Kind.update, Kind.chunk, Kind.chunk])
-        fail(socket(0), 1, 'invalid_update')
+        fail(socket(0), 1, 'message_too_large')
         const first = decodeChunk((ofKind(socket(0), Kind.chunk)[0] as Frame).payload)
         serve(socket(0), Kind.chunkAck, 0, encodeChunkAck(first?.header.transfer ?? 0, 0))
         expect(ofKind(socket(0), Kind.chunk).length).toBe(3)
@@ -552,7 +552,7 @@ describe('a Yjs document on a fake socket', () => {
         type(doc, 'late')
         batch()
         expect(ofKind(socket(0), Kind.update)).toEqual([])
-        fail(socket(0), 1, 'invalid_update')
+        fail(socket(0), 1, 'message_too_large')
         expect(ofKind(socket(0), Kind.update).map((frame) => frame.seq)).toEqual([2n])
         expect(provider.pending).toBe(2)
     })
@@ -594,6 +594,161 @@ describe('a Yjs document on a fake socket', () => {
         expect(kinds(socket(0))).toEqual([Kind.stateRequest])
     })
 
+    const DOC2 = '01J00000000000000000000D02'
+    const sentOf = (socket: FakeSocket) => frames(socket).map((frame) => [frame.documentId, frame.kind])
+    const recovered = async (connection: Connection) =>
+        (await connection.yjs.recoverable()).map((each) => {
+            const whole = new Y.Doc()
+            Y.applyUpdate(whole, each.state)
+            return [each.id, each.kind, text(whole)]
+        })
+
+    /** A document with one update that the server refused for good. */
+    function refusedDocument(limits: object = LIMITS) {
+        const doc = makeDoc(1)
+        const server = makeDoc(SERVER_ID)
+        const fake = open(doc, undefined, limits)
+        reply(fake.socket(0), server)
+        type(doc, 'a')
+        batch()
+        fail(fake.socket(0), 1, 'invalid_update')
+        return { ...fake, doc, server }
+    }
+
+    it('CP8 an_invalid_update_is_refused_for_good', async () => {
+        const { connection, socket, reconnect, provider, statuses, doc, server } = refusedDocument()
+        openDocument(connection, DOC2, makeDoc(2))
+        expect([provider.status, statuses.at(-1)]).toEqual(['refused', 'refused'])
+        const before = [
+            [DOC, Kind.stateRequest],
+            [DOC, Kind.update],
+            [DOC, Kind.close],
+            [DOC2, Kind.stateRequest],
+        ]
+        expect(sentOf(socket(0))).toEqual(before)
+        // The mark is written at the refusal, with no later edit.
+        expect(await recovered(connection)).toEqual([[DOC, 'refused', 'a']])
+        type(doc, 'b')
+        batch()
+        vi.advanceTimersByTime(10_000)
+        expect(sentOf(socket(0))).toEqual(before)
+        reconnect(1)
+        expect(sentOf(socket(1))).toEqual([[DOC2, Kind.stateRequest]])
+        expect(provider.status).toBe('refused')
+        expect(await recovered(connection)).toEqual([[DOC, 'refused', 'ab']])
+
+        provider.close()
+        const local = makeDoc(3)
+        const again = openDocument(connection, DOC, local)
+        await vi.advanceTimersByTimeAsync(0)
+        expect([again.status, text(local)]).toEqual(['refused', 'ab'])
+        expect(sentOf(socket(1))).toEqual([[DOC2, Kind.stateRequest]])
+
+        again.close()
+        await connection.yjs.discard(DOC)
+        expect(await recovered(connection)).toEqual([])
+        openDocument(connection, DOC, makeDoc(4))
+        const request = last(socket(1), Kind.stateRequest)
+        expect([request.documentId, request.payload]).toEqual([DOC, Y.encodeStateVector(new Y.Doc())])
+        expect(text(server)).toBe('')
+    })
+
+    it('CP8t a_rate_limited_update_does_not_mark_the_document', async () => {
+        const doc = makeDoc(1)
+        const server = makeDoc(SERVER_ID)
+        const { connection, socket, provider } = open(doc)
+        reply(socket(0), server)
+        type(doc, 'a')
+        batch()
+        fail(socket(0), 1, 'rate_limited')
+        vi.advanceTimersByTime(RATE_RETRY_MS)
+        reply(socket(0), server)
+        expect(kinds(socket(0))).toEqual([Kind.stateRequest, Kind.update, Kind.stateRequest, Kind.update])
+        expect([provider.status, await recovered(connection)]).toEqual(['synced', []])
+    })
+
+    it.each(['read_only', 'not_allowed'])('CP8m an_invalid_update_after_a_%s_refusal_does_not_mark', async (code) => {
+        const doc = makeDoc(1)
+        const { connection, socket, provider } = open(doc)
+        reply(socket(0), makeDoc(SERVER_ID))
+        type(doc, 'a')
+        batch()
+        type(doc, 'b')
+        batch()
+        fail(socket(0), 1, code)
+        // The second update lacks the content of the first one: its refusal says nothing about the document.
+        fail(socket(0), 2, 'invalid_update')
+        expect([provider.status === 'refused', await recovered(connection)]).toEqual([false, []])
+    })
+
+    it('CP9r an_open_with_a_doc_that_holds_refused_state_is_refused_after_discard', async () => {
+        const { connection, socket, provider, doc } = refusedDocument()
+        provider.close()
+        const count = () => socket(0).sentBinary.length
+        const sent = count()
+        const before = openDocument(connection, DOC, doc)
+        await vi.advanceTimersByTimeAsync(0)
+        expect([before.status, count()]).toEqual(['refused', sent])
+        before.close()
+
+        await connection.yjs.discard(DOC)
+        expect(() => openDocument(connection, DOC, doc)).toThrow(expect.objectContaining({ code: 'refused_state' }))
+        expect(count()).toBe(sent)
+
+        openDocument(connection, DOC, makeDoc(5)).close()
+        const request = ofKind(socket(0), Kind.stateRequest).at(-1) as Frame
+        expect(request.payload).toEqual(Y.encodeStateVector(new Y.Doc()))
+
+        // As after a reload of the page: the set of the docs is empty.
+        const reloaded = connectFake()
+        openDocument(reloaded.connection, DOC, doc)
+        expect(kinds(reloaded.socket(0))).toEqual([Kind.stateRequest])
+    })
+
+    it('CP9d a_discard_of_an_open_refused_document_is_not_undone_by_a_later_save', async () => {
+        const { connection, provider, doc } = refusedDocument()
+        await connection.yjs.discard(DOC)
+        type(doc, 'b')
+        batch()
+        vi.advanceTimersByTime(10_000)
+        provider.close()
+        expect(await recovered(connection)).toEqual([])
+    })
+
+    it('CP22 the_batch_is_pending_and_folds_while_a_chunked_transfer_goes_out', () => {
+        const doc = makeDoc(1)
+        const server = makeDoc(SERVER_ID)
+        // The first update is over the chunk size; the merged later ones are not.
+        const { socket, provider } = open(doc, undefined, { ...LIMITS, chunkBytes: 8000, chunkWindow: 1, maxTransferBytes: 100_000 })
+        reply(socket(0), server)
+        type(doc, 'z'.repeat(20_000))
+        batch()
+        expect([ofKind(socket(0), Kind.chunk).length, provider.pending]).toEqual([1, 1])
+        type(doc, 'a')
+        expect(provider.pending).toBe(2)
+        batch()
+        vi.mocked(Y.mergeUpdates).mockClear()
+        for (let turn = 0; turn < 200; turn += 1) {
+            type(doc, 'a')
+            batch()
+        }
+        expect(provider.pending).toBe(2)
+        const parts: Uint8Array[] = []
+        for (let index = 0; ; index += 1) {
+            const chunk = decodeChunk((ofKind(socket(0), Kind.chunk)[index] as Frame).payload)
+            if (chunk === null) throw new Error('a chunk that does not decode')
+            parts.push(chunk.data)
+            serve(socket(0), Kind.chunkAck, 0, encodeChunkAck(chunk.header.transfer, chunk.header.index))
+            if (index === chunk.header.count - 1) break
+        }
+        const inputs = vi.mocked(Y.mergeUpdates).mock.calls.map(([updates]) => updates.length)
+        expect(Math.max(...inputs)).toBeLessThanOrEqual(2)
+        Y.applyUpdate(server, new Uint8Array(parts.flatMap((part) => [...part])))
+        expect(ofKind(socket(0), Kind.update).length).toBe(1)
+        Y.applyUpdate(server, last(socket(0), Kind.update).payload)
+        expect(text(server)).toBe(text(doc))
+    })
+
     it.each(['rate_limited', 'server_busy', 'transfer_order', 'storage'])('CP8 a_refusal_with_%s_sends_the_diff_again_later', (code) => {
         const doc = makeDoc(1)
         const server = makeDoc(SERVER_ID)
@@ -629,10 +784,10 @@ describe('a Yjs document on a fake socket', () => {
         reply(socket(0), makeDoc(SERVER_ID))
         type(doc, 'a')
         batch()
-        fail(socket(0), 1, 'invalid_update')
+        fail(socket(0), 1, 'not_allowed')
         vi.advanceTimersByTime(10_000)
         expect([kinds(socket(0)), provider.pending]).toEqual([[Kind.stateRequest, Kind.update], 1])
-        expect(reports.map((report) => report.code)).toEqual(['invalid_update'])
+        expect(reports.map((report) => report.code)).toEqual(['not_allowed'])
     })
 
     it.each([
@@ -702,7 +857,7 @@ describe('a Yjs document on a fake socket', () => {
         batch()
         reply(socket(0), makeDoc(SERVER_ID))
         expect(ofKind(socket(0), Kind.chunk).length).toBe(1)
-        fail(socket(0), Number(last(socket(0), Kind.chunk).seq), 'invalid_update')
+        fail(socket(0), Number(last(socket(0), Kind.chunk).seq), 'message_too_large')
         type(doc, 'x')
         batch()
         expect(ofKind(socket(0), Kind.update).length).toBe(1)

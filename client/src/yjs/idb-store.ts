@@ -17,10 +17,11 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 }
 
 function toDocument(value: unknown): StoredDocument {
-    if (typeof value === 'object' && value !== null && 'id' in value && 'state' in value && 'unacked' in value && 'recoverable' in value) {
-        const { id, state, unacked, recoverable } = value
-        if (typeof id === 'string' && state instanceof Uint8Array && unacked instanceof Uint8Array && typeof recoverable === 'boolean') {
-            return { id, state, unacked, recoverable }
+    if (typeof value === 'object' && value !== null && 'id' in value && 'state' in value && 'unacked' in value && 'recoverable' in value && 'refused' in value) {
+        const { id, state, unacked, recoverable, refused } = value
+        const flags = typeof recoverable === 'boolean' && typeof refused === 'boolean'
+        if (typeof id === 'string' && state instanceof Uint8Array && unacked instanceof Uint8Array && flags) {
+            return { id, state, unacked, recoverable, refused }
         }
     }
     throw new Error('the queue store holds a document of another form')

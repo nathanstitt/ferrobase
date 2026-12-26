@@ -369,6 +369,9 @@ enum Command {
         /// 127.0.0.1 with a free port; the ready line gives its port.
         #[command(flatten)]
         listeners: ferrobase::listener_settings::ListenerFlags,
+        /// For the tests of Ferrobase: a lower decode limit of Yjs updates (1 to 1000000), and so a lower step budget.
+        #[arg(long, hide = true, value_name = "N")]
+        test_yjs_max_structs: Option<usize>,
     },
     /// Serve the app for development, and build it again when a file changes.
     ///
@@ -2068,7 +2071,7 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, listeners } => {
+        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, listeners, test_yjs_max_structs } => {
             let server_code = ferrobase::ServerCodeFlags { routes, ..ferrobase::ServerCodeFlags::default() };
             ferrobase::test_server::run(ferrobase::test_server::TestServerArgs {
                 app,
@@ -2077,6 +2080,7 @@ async fn run(
                 trusted_proxy,
                 server_code,
                 listeners,
+                yjs_max_structs: test_yjs_max_structs,
             })
             .await
             .map(done)

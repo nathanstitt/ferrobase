@@ -55,12 +55,14 @@ const RETRY_CLOSED: ReadonlySet<string> = new Set(['storage', 'server_busy', 'ho
 
 /**
  * `loading`: no `state_reply` yet. `synced`: the doc follows the room. `offline`: the socket is down. `readOnly`: the
- * server takes no update of this connection; the provider keeps them. `closed`: the provider is over.
+ * server takes no update of this connection; the provider keeps them. `refused`: the server refused an update for good
+ * (spec 13.4); nothing of the document is sent, and each edit goes into the recoverable entry until `discard`.
+ * `closed`: the provider is over.
  *
  * A document that the server does not hold, and that a queued insert creates, stays `loading` until the insert has its
  * answer.
  */
-export type ProviderStatus = 'loading' | 'synced' | 'offline' | 'readOnly' | 'closed'
+export type ProviderStatus = 'loading' | 'synced' | 'offline' | 'readOnly' | 'refused' | 'closed'
 
 /**
  * `reopen`: the server refused an update for good; the app closes the provider and opens the document again.
@@ -93,10 +95,11 @@ export interface YjsDocuments {
     /**
      * Opens the document `documentId` (the value of a `yjs` field) into `doc`. Throws `invalid_id` for an id that is not
      * a ULID, `invalid_client_id` for a doc whose client id is in the range of the server (2^32 and more), `id_in_use`
-     * for a document that is open already, and the error of a connection that is closed for good.
+     * for a document that is open already, `refused_state` for a doc that holds refused state of a discarded entry, and
+     * the error of a connection that is closed for good.
      */
     open(documentId: string, doc: Y.Doc, options?: OpenOptions): YjsProvider
-    /** The documents that the server no longer holds, with their local state (spec section 13.4). */
+    /** The documents that the server no longer holds or refused for good, with their local state (spec section 13.4). */
     recoverable(): Promise<RecoverableDocument[]>
     /** Deletes the recoverable entry of `documentId`: the only copy of its local state. */
     discard(documentId: string): Promise<void>
@@ -123,6 +126,23 @@ function hasNews(diff: Uint8Array, serverDiff: Uint8Array): boolean {
 /** A state or an update with no struct and no delete is 2 bytes. */
 const hasContent = (update: Uint8Array) => update.length > 2
 
+/** Adjacent updates merged into groups of at most `limit` bytes; an update over the limit stays alone. */
+function groupsOf(updates: readonly Uint8Array[], limit: number): Uint8Array[] {
+    const groups: Uint8Array[][] = []
+    let size = 0
+    for (const update of updates) {
+        const group = groups.at(-1)
+        if (group !== undefined && size + update.length <= limit) {
+            group.push(update)
+            size += update.length
+        } else {
+            groups.push([update])
+            size = update.length
+        }
+    }
+    return groups.map((group) => (group.length === 1 ? (group[0] as Uint8Array) : Y.mergeUpdates(group)))
+}
+
 /** The Yjs documents of the connection of `port`. */
 export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocuments } {
     // With no queue there is no store: a gone document is kept in memory only.
@@ -140,6 +160,8 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
         port,
         store,
         persistent: table !== null,
+        refusedIds: new Set(),
+        refusedDocs: new WeakMap(),
         keepFailed: (cause) => {
             const detail = cause instanceof Error ? cause.message : String(cause)
             port.report(new FerrobaseError('queue_storage', `A Yjs document could not use the local store: ${detail}`))
@@ -180,7 +202,11 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
         },
         api: {
             recoverable: () => store.recoverable(),
-            discard: (documentId) => store.discard(documentId),
+            discard: (documentId) => {
+                providers.get(documentId)?.discarded()
+                host.refusedIds.delete(documentId)
+                return store.discard(documentId)
+            },
             open(documentId, doc, options) {
                 const failure = port.failure()
                 if (failure !== null) {
@@ -195,11 +221,16 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
                 if (providers.has(documentId)) {
                     throw new FerrobaseError('id_in_use', `The document ${documentId} is open already`)
                 }
+                // The client id of such a doc has items that the server refused: without the entry, a new doc is needed.
+                const held = host.refusedDocs.get(doc)
+                if (held !== undefined && !(held === documentId && host.refusedIds.has(documentId))) {
+                    throw new FerrobaseError('refused_state', `The doc holds refused state of the document ${held}: open a new doc`)
+                }
                 // The first document can come after the `ready` of the socket.
                 if (bucket === null) {
                     newBucket()
                 }
-                const provider = new DocumentProvider(host, documentId, doc, options?.awareness)
+                const provider = new DocumentProvider(host, documentId, doc, options?.awareness, held !== undefined)
                 providers.set(documentId, provider)
                 provider.start()
                 return provider
@@ -214,6 +245,10 @@ interface Host {
     store: YjsStore
     /** The store is on the queue: each document is loaded from it and saved to it. */
     persistent: boolean
+    /** The documents with a refused entry that this connection knows of, until `discard`. */
+    refusedIds: Set<string>
+    /** Each doc that holds refused state, with its document id; kept in memory only. */
+    refusedDocs: WeakMap<Y.Doc, string>
     keepFailed(cause: unknown): void
     /** Sends a frame at once, and counts it in the bucket. */
     send(frame: Uint8Array<ArrayBuffer>): void
@@ -267,6 +302,12 @@ class DocumentProvider implements YjsProvider {
     private loaded: boolean
     // The stored entry is recoverable work: the server did not hold the document.
     private gone = false
+    // The server refused an update for good: no frame of the document goes out again (spec 13.4).
+    private refused: boolean
+    // The app discarded the recoverable entry: a refused document writes it no more.
+    private dropped = false
+    // The server did not take an update, so the later ones lack content: their refusal says nothing of the document.
+    private behind = false
     private dirty = false
     private saveTimer: Timer | null = null
     // The queued insert of the document that waited at the last `state_request`, and the one that the provider waits for.
@@ -294,12 +335,16 @@ class DocumentProvider implements YjsProvider {
     private announced = false
     private bumping = false
 
-    constructor(host: Host, documentId: string, doc: Y.Doc, awareness: Awareness | undefined) {
+    constructor(host: Host, documentId: string, doc: Y.Doc, awareness: Awareness | undefined, refused: boolean) {
         this.host = host
         this.documentId = documentId
         this.doc = doc
         this.awareness = awareness
-        this.loaded = !host.persistent
+        this.refused = refused
+        if (refused) {
+            this.status = 'refused'
+        }
+        this.loaded = !host.persistent && !host.refusedIds.has(documentId)
         this.synced = new Promise((resolve, reject) => {
             this.settleSynced = { resolve, reject }
         })
@@ -311,7 +356,7 @@ class DocumentProvider implements YjsProvider {
     }
 
     get pending(): number {
-        return this.unacked.size + this.unsentCount
+        return this.unacked.size + this.unsentCount + (this.batch.length > 0 ? 1 : 0)
     }
 
     on(event: 'status', fn: (status: ProviderStatus, reason: ReadOnlyReason) => void): () => void
@@ -378,7 +423,27 @@ class DocumentProvider implements YjsProvider {
             }
         }
         this.loaded = true
+        if (found?.kind === 'refused') {
+            this.holdRefused()
+        } else if (!this.refused) {
+            this.dropped = false
+        }
         this.socketReady()
+    }
+
+    /** The app discards the recoverable entry. */
+    discarded(): void {
+        this.dropped = true
+    }
+
+    // Keeps the doc and its later edits in the refused entry, and tells the app. The mark holds across a reload.
+    private holdRefused(): void {
+        this.refused = true
+        this.host.refusedIds.add(this.documentId)
+        this.host.refusedDocs.set(this.doc, this.documentId)
+        this.dirty = true
+        this.save()
+        this.setStatus('refused', null)
     }
 
     /** A `ready` socket is there (or none yet): the document is asked for again. */
@@ -399,7 +464,9 @@ class DocumentProvider implements YjsProvider {
         this.leave()
         this.readOnly = false
         this.tooLarge = false
-        this.setStatus('offline', null)
+        if (!this.refused) {
+            this.setStatus('offline', null)
+        }
     }
 
     frame(frame: Frame): void {
@@ -453,6 +520,9 @@ class DocumentProvider implements YjsProvider {
 
     // Sends `state_request`: it opens the room, or opens it again, and its reply starts the sync from the doc.
     private join(): void {
+        if (this.refused) {
+            return
+        }
         this.clearRetry()
         this.waiting = null
         this.insertAtJoin = this.host.port.pendingInsert(this.documentId)
@@ -505,6 +575,7 @@ class DocumentProvider implements YjsProvider {
         this.lastSeq = seq
         this.readOnly = reply.readOnly
         this.tooLarge = false
+        this.behind = false
         this.outbound = null
         if (this.gone) {
             this.gone = false
@@ -633,15 +704,29 @@ class DocumentProvider implements YjsProvider {
         }
         if (code === 'read_only') {
             this.readOnly = true
+            this.behind = true
             this.setStatus('readOnly', this.reason)
             this.flush()
         } else if (RETRY_UPDATE.has(code)) {
             this.retry()
+        } else if (code === 'invalid_update' && !this.behind) {
+            this.host.port.report(new FerrobaseError(code, message))
+            this.refuse()
         } else {
             // The update stays in the list: a later `state_request` sends the diff that holds it.
+            this.behind = true
             this.host.port.report(new FerrobaseError(code, message))
             this.flush()
         }
+    }
+
+    // Refused for good (spec 13.4): the room is left, and no update or diff of the document goes out again.
+    private refuse(): void {
+        if (this.joined) {
+            this.send(Kind.close, 0, new Uint8Array(0))
+        }
+        this.leave()
+        this.holdRefused()
     }
 
     private closedByServer(payload: Uint8Array): void {
@@ -714,7 +799,8 @@ class DocumentProvider implements YjsProvider {
 
     // The store gets the state after `SAVE_MS`, and at the end of the provider.
     private changed(): void {
-        if (!this.host.persistent || this.status === 'closed') {
+        // A refused entry is written also with no queue: it is the only copy of what the app can export.
+        if ((!this.host.persistent && !this.refused) || this.status === 'closed') {
             return
         }
         this.dirty = true
@@ -730,9 +816,14 @@ class DocumentProvider implements YjsProvider {
         }
         this.dirty = false
         const state = Y.encodeStateAsUpdate(this.doc)
-        if (hasContent(state)) {
-            this.host.store.save(this.documentId, state, this.unackedUpdate()).catch(this.host.keepFailed)
+        if (!hasContent(state) || (this.refused && this.dropped)) {
+            return
         }
+        const unacked = this.unackedUpdate()
+        const written = this.refused
+            ? this.host.store.markRefused(this.documentId, state, unacked)
+            : this.host.store.save(this.documentId, state, unacked)
+        written.catch(this.host.keepFailed)
     }
 
     // A new `state_request` after a wait that doubles with each refusal in a row.
@@ -768,14 +859,19 @@ class DocumentProvider implements YjsProvider {
     // transaction. With the document not open for writes, they join the list of the updates with no `ack`.
     private flush(): void {
         // A chunked update goes out: the server applies what follows after it, so the later updates wait for its chunks.
-        if (this.batch.length === 0 || (this.outbound !== null && !this.outbound.sender.allSent)) {
+        if (this.batch.length === 0) {
+            return
+        }
+        const ready = this.host.port.ready()
+        const limit = ready?.limits.maxUpdateBytes ?? 0
+        if (this.outbound !== null && !this.outbound.sender.allSent) {
+            // The batch stays bounded while it waits.
+            this.batch = groupsOf(this.batch, limit)
             return
         }
         this.clearTimer('batchTimer')
         const updates = this.batch.splice(0)
-        const ready = this.host.port.ready()
         const open = ready !== null && this.joined && !this.awaiting && !this.readOnly && !this.tooLarge && this.retryTimer === null
-        const limit = ready?.limits.maxUpdateBytes ?? 0
         if (!open || updates.some((update) => update.length > limit)) {
             this.keepUnsent(Y.mergeUpdates(updates))
             // One change over the limit can go only as the first update after a `state_reply` (spec 12.4).
@@ -784,17 +880,11 @@ class DocumentProvider implements YjsProvider {
             }
             return
         }
-        while (updates.length > 0) {
-            let size = 0
-            let count = 0
-            while (count < updates.length && size + (updates[count]?.length ?? 0) <= limit) {
-                size += updates[count]?.length ?? 0
-                count += 1
-            }
-            const group = updates.splice(0, count)
-            this.sendUpdate(group.length === 1 ? (group[0] as Uint8Array) : Y.mergeUpdates(group))
+        const groups = groupsOf(updates, limit)
+        for (const [index, group] of groups.entries()) {
+            this.sendUpdate(group)
             if (this.outbound !== null && !this.outbound.sender.allSent) {
-                this.batch.unshift(...updates)
+                this.batch.unshift(...groups.slice(index + 1))
                 return
             }
         }

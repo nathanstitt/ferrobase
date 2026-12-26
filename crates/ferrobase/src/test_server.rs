@@ -96,6 +96,8 @@ pub struct TestServerArgs {
     /// gives comes from the layers, as for `serve`. Each JS listener that no `--listen` names is bound on 127.0.0.1 with a
     /// free port (ruling 5).
     pub listeners: crate::listener_settings::ListenerFlags,
+    /// A lower `max_structs` of the Yjs decode limits (`--test-yjs-max-structs`), from 1 to the limit of production.
+    pub yjs_max_structs: Option<usize>,
 }
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--trusted-proxy <CIDR>]…`: `serve` with a temporary data
@@ -109,6 +111,13 @@ pub struct TestServerArgs {
 ///
 /// As `serve`, and a temporary directory that cannot be made or removed.
 pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
+    // Never above production: a test server has no higher decode limit than a server of an app (ruling 25).
+    let most = ferrobase_yjs::PRODUCTION_READ_LIMITS.max_structs;
+    if let Some(given) = args.yjs_max_structs
+        && !(1..=most).contains(&given)
+    {
+        anyhow::bail!("invalid_config: --test-yjs-max-structs is from 1 to {most}, not {given}");
+    }
     let data = data_dir()?;
     private_database_files(data.path()).context("cannot make the database files of the test server private")?;
     let signals = crate::stop_signal().context("cannot catch SIGTERM and SIGINT")?;
@@ -151,7 +160,12 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     // `@ferrobase/client/testing` gives each listener of the ready line the host 127.0.0.1 (the line has the ports only),
     // so a bind on another address is refused here, with its key.
     only_ipv4_loopback(&crate::listener_settings::resolve(&layers, &registry)?)?;
+    let mut sync = crate::SyncSettings::default();
+    if let Some(max_structs) = args.yjs_max_structs {
+        sync.yjs.limits.read_limits.max_structs = max_structs;
+    }
     let settings = Settings {
+        sync,
         // The clock of the writer and of the JS listeners (their idle and frame limits; plan 3c-2, ruling 17, fact B4).
         harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }),
         js_listener_defaults: true,

@@ -323,6 +323,41 @@ describe.each(STORAGES)('the Yjs provider with a %s queue', (_name, make) => {
         await sent(socket, Kind.stateRequest, 2)
     })
 
+    it('CS6 a_refused_document_stays_refused_after_a_restart', async () => {
+        const storage = make()
+        const first = opened(storage)
+        const socket = online(first.sockets[0])
+        const doc = makeDoc(1)
+        openDocument(first.connection, DOC, doc)
+        await sent(socket, Kind.stateRequest)
+        reply(socket, makeDoc(100))
+        type(doc, 'bad')
+        await vi.advanceTimersByTimeAsync(UPDATE_BATCH_MS)
+        const update = await sent(socket, Kind.update)
+        serve(socket, Kind.error, Number(update.seq), encodeError('invalid_update', 'refused'))
+        // No save of a later edit: the refusal alone writes the mark.
+        expect(await listed(first.connection)).toEqual([[DOC, 'refused', 'bad']])
+        first.connection.close()
+
+        const second = opened(storage)
+        const next = online(second.sockets[0])
+        const again = makeDoc(2)
+        const provider = openDocument(second.connection, DOC, again)
+        await untilText(again, 'bad')
+        await vi.advanceTimersByTimeAsync(SAVE_MS)
+        expect([provider.status, next.sentBinary.length]).toEqual(['refused', 0])
+        type(again, ' more')
+        await vi.advanceTimersByTimeAsync(SAVE_MS)
+        expect(await listed(second.connection)).toEqual([[DOC, 'refused', 'bad more']])
+        // A discard while the store loads is not undone.
+        provider.close()
+        const racing = openDocument(second.connection, DOC, makeDoc(3))
+        await second.connection.yjs.discard(DOC)
+        await vi.advanceTimersByTimeAsync(SAVE_MS)
+        racing.close()
+        expect([await listed(second.connection), next.sentBinary.length]).toEqual([[], 0])
+    })
+
     it('CS5 long_offline_typing_stays_bounded', async () => {
         const first = opened(make())
         const socket = online(first.sockets[0])

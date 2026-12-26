@@ -15,7 +15,7 @@ test.afterAll(async () => {
     await server.close()
 })
 
-const CASES = 6
+const CASES = 7
 
 for (let index = 0; index < CASES; index += 1) {
     test(`store contract case ${index + 1}`, async ({ page }) => {

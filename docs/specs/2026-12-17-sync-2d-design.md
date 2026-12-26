@@ -891,6 +891,7 @@ provider.on('closed', ({ code }) => {})
 await provider.synced      // the first state_reply is applied
 provider.close()
 const lost = await connection.yjs.recoverable()   // [{ id, state, kind: 'gone' | 'refused' }] (section 13.4)
+await connection.yjs.discard(lost[0].id)          // deletes that entry: the only copy of its local state
 ```
 
 - `connection.yjs.open` loads the local store first, so the document shows offline.

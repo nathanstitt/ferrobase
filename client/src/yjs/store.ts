@@ -8,8 +8,8 @@ import type { DocumentTable } from '../queue-storage.ts'
 export interface LocalDocument {
     state: Uint8Array
     unacked: Uint8Array
-    /** `gone`: the server holds no such document, and this is the only copy. */
-    kind: 'live' | 'gone'
+    /** `gone`: the server holds no such document. `refused`: it refused an update for good. Each is the only copy. */
+    kind: 'live' | 'gone' | 'refused'
 }
 
 /** A document that the app can export, merge into another one, or discard. */
@@ -25,6 +25,8 @@ export interface YjsStore {
     save(id: string, state: Uint8Array, unacked: Uint8Array): Promise<void>
     /** Keeps the state as recoverable work: the server holds no such document. */
     markGone(id: string, state: Uint8Array, unacked: Uint8Array): Promise<void>
+    /** Keeps the state as recoverable work: the server refused an update of the document for good. */
+    markRefused(id: string, state: Uint8Array, unacked: Uint8Array): Promise<void>
     /** Ends the mark: the server holds the document again. */
     revive(id: string): Promise<void>
     recoverable(): Promise<RecoverableDocument[]>
@@ -41,12 +43,14 @@ function compact(state: Uint8Array): Uint8Array {
 }
 
 export function createYjsStore(table: DocumentTable): YjsStore {
-    const keep = (id: string, state: Uint8Array, unacked: Uint8Array, gone: boolean) =>
+    // A mark stays until `revive` (gone only) or `discard`.
+    const keep = (id: string, state: Uint8Array, unacked: Uint8Array, mark: LocalDocument['kind']) =>
         table.change(id, (old) => ({
             id,
             state: old === null ? state : Y.mergeUpdates([old.state, state]),
             unacked,
-            recoverable: gone || (old?.recoverable ?? false),
+            recoverable: mark !== 'live' || (old?.recoverable ?? false),
+            refused: mark === 'refused' || (old?.refused ?? false),
         }))
     return {
         async load(id) {
@@ -54,16 +58,18 @@ export function createYjsStore(table: DocumentTable): YjsStore {
             await table.change(id, (old) => {
                 if (old === null) return null
                 const next = { ...old, state: compact(old.state) }
-                found = { state: next.state, unacked: next.unacked, kind: next.recoverable ? 'gone' : 'live' }
+                const kind = next.refused ? 'refused' : next.recoverable ? 'gone' : 'live'
+                found = { state: next.state, unacked: next.unacked, kind }
                 return next
             })
             return found
         },
-        save: (id, state, unacked) => keep(id, state, unacked, false),
-        markGone: (id, state, unacked) => keep(id, state, unacked, true),
-        revive: (id) => table.change(id, (old) => (old === null ? null : { ...old, recoverable: false })),
+        save: (id, state, unacked) => keep(id, state, unacked, 'live'),
+        markGone: (id, state, unacked) => keep(id, state, unacked, 'gone'),
+        markRefused: (id, state, unacked) => keep(id, state, unacked, 'refused'),
+        revive: (id) => table.change(id, (old) => (old === null ? null : { ...old, recoverable: old.refused })),
         async recoverable() {
-            return (await table.recoverable()).map(({ id, state }) => ({ id, state, kind: 'gone' }))
+            return (await table.recoverable()).map(({ id, state, refused }) => ({ id, state, kind: refused ? 'refused' : 'gone' }))
         },
         discard: (id) => table.change(id, (old) => (old?.recoverable === false ? old : null)),
     }

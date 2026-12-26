@@ -94,6 +94,30 @@ export const STORE_CONTRACT: ContractCase[] = [
         },
     },
     {
+        name: 'a_refused_entry_is_not_a_gone_entry',
+        async run(tools) {
+            const scope = { server: tools.server(), user: 'alice' }
+            const first = await open(tools.storage(), scope)
+            await first.store.markRefused(ID, stateOf(1, 'bad'), new Uint8Array([1]))
+            await first.store.markGone(OTHER, stateOf(1, 'lost'), NONE)
+            const both = [
+                [ID, 'refused', 'bad'],
+                [OTHER, 'gone', 'lost'],
+            ]
+            same([(await first.store.load(ID))?.kind, (await first.store.load(OTHER))?.kind], ['refused', 'gone'], 'the kinds')
+            same(await listed(first.store), both, 'the list')
+            // A save, a revive or a gone answer of another writer keeps the mark.
+            await first.store.save(ID, stateOf(1, 'bad'), NONE)
+            await first.store.revive(ID)
+            await first.store.markGone(ID, stateOf(1, 'bad'), NONE)
+            first.queue.close()
+            const second = await open(tools.storage(), scope, 'b')
+            same(await listed(second.store), both, 'the list of a later store')
+            await second.store.discard(ID)
+            same([await second.store.load(ID), await listed(second.store)], [null, [[OTHER, 'gone', 'lost']]], 'after a discard')
+        },
+    },
+    {
         name: 'a later store of the scope has the entries; a destroy deletes them',
         async run(tools) {
             const scope = { server: tools.server(), user: 'alice' }
