@@ -5945,7 +5945,7 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 let answer = cron_alone(&mut conn, &op, now, seed.as_deref(), &next_job);
-                if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true))) {
+                if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true) | crate::cron::CronAnswer::Ran(Some(true)))) {
                     tools.wake_jobs(1);
                 }
                 if let Err(problem) = close_open_transaction(&conn, "cron") {
@@ -8136,16 +8136,17 @@ impl Database {
     }
 
     /// Enqueues one run of the schedule `name` outside its plan, with the key `cron:<name>:<at>`; its `next_at` stays.
-    /// Gives false when the table has no such schedule.
+    /// Gives `None` when the table has no such schedule, `Some(false)` when a waiting job already has the key, so no
+    /// job was added.
     ///
     /// # Errors
     ///
     /// As [`Database::cron_fire`].
-    pub fn cron_run(&self, package: &str, name: &str, at: i64, origin: &Origin) -> Result<bool, DbError> {
+    pub fn cron_run(&self, package: &str, name: &str, at: i64, origin: &Origin) -> Result<Option<bool>, DbError> {
         let (package, name, origin) = (package.to_string(), name.to_string(), Box::new(origin.clone()));
         let op = crate::cron::CronOp::Run { package, name, at, origin };
         match self.cron_command(op)? {
-            crate::cron::CronAnswer::Fired(found) => Ok(found),
+            crate::cron::CronAnswer::Ran(added) => Ok(added),
             other => Err(DbError::from(&write_storage(format!("a schedule run got the answer {other:?}")))),
         }
     }

@@ -184,7 +184,8 @@ pub trait Control: Send + Sync {
     /// move) when the time would overflow.
     fn advance(&self, by_ms: i64) -> Option<i64>;
     /// Fires the schedule `name` of `package` one time, at the time of the clock; its next run stays. Refused with 404
-    /// `unknown_schedule`. The scheduler has enqueued the job when this resolves.
+    /// `unknown_schedule`, and with 409 `already_queued` when the run adds no job. The scheduler has enqueued the job when
+    /// this resolves.
     fn cron_run(&self, package: String, name: String) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>>;
     /// The time of the clock of the instance (the clock of auth), in milliseconds since the Unix epoch: the clock of the
     /// claim codes.
@@ -1324,6 +1325,11 @@ impl Control for Running {
                     code: "unknown_schedule".to_string(),
                     message: format!("the package {package} has no schedule {name}"),
                 },
+                CronRefusal::AlreadyQueued => UserRefusal {
+                    status: StatusCode::CONFLICT,
+                    code: "already_queued".to_string(),
+                    message: format!("a waiting job already has the key of this run of {package}/{name}; no job was added"),
+                },
                 CronRefusal::Stopped => stopped(),
                 CronRefusal::Failed(error) => record_refusal(error.code, error.message),
             })
@@ -1699,7 +1705,7 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// `{}` answers `{"jobs": [...], "more"}`. `jobs-idle` and `jobs-drain` answer 500 `job_end_failed` when the end of a job
 /// run since the start was not stored.
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/cron-run` `{"package": p, "name": n}`
-/// fires that schedule one time and answers `{}` (404 `unknown_schedule`), `/_test/user` `{"role": r, "superuser"?: b}`
+/// fires that schedule one time and answers `{}` (404 `unknown_schedule`, 409 `already_queued`), `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
 /// for the user that has the email (404 `not_found` for none; with `"cookie": true` the refresh cookie too). Plan test-e2e,
 /// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...], "dropped": [...]}`, `/_test/push` `{}` answers

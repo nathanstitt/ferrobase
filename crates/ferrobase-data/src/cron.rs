@@ -56,6 +56,8 @@ pub(crate) enum CronOp {
 pub(crate) enum CronAnswer {
     Rows(Vec<CronRow>),
     Fired(bool),
+    /// The answer of a `Run`: `None` when the table has no such schedule, else whether it added a job.
+    Ran(Option<bool>),
 }
 
 pub(crate) fn apply_on(
@@ -71,8 +73,7 @@ pub(crate) fn apply_on(
             fire_on(conn, package, name, *due, *next, origin, Stamp { now_ms, seed, next_job }).map(CronAnswer::Fired)
         }
         CronOp::Run { package, name, at, origin } => {
-            let found = enqueue_run(conn, package, name, *at, origin, Stamp { now_ms, seed, next_job })?.is_some();
-            Ok(CronAnswer::Fired(found))
+            enqueue_run(conn, package, name, *at, origin, Stamp { now_ms, seed, next_job }).map(CronAnswer::Ran)
         }
     }
 }

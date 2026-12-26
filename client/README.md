@@ -522,7 +522,7 @@ The `key` of a job of `server.jobs.list()` is the key as the server stores it. F
 The schedules of `cron.schedule` run by the time of the server clock. A move of the clock reaches them, and so does the time that passes. To keep a schedule out of a test, hold the schedules:
 
 - `startServer({ app, cron: 'held' })` holds them (`--set test.cron=held`; the default is `real`). A schedule then fires only when `server.clock.advance` or `server.jobs.drain` moves the clock to its time or past it. The time that passes fires nothing. A reset keeps the hold.
-- `server.cron.run(packageName, name)` fires one schedule now, and keeps its next run. It works with and without the hold. It resolves when the job is queued, so `server.jobs.idle()` waits for the run. A schedule that the package does not have rejects with `unknown_schedule`.
+- `server.cron.run(packageName, name)` fires one schedule now, and keeps its next run. It works with and without the hold. It resolves when the job is queued, so `server.jobs.idle()` waits for the run. A schedule that the package does not have rejects with `unknown_schedule`. A waiting job can already have the key of the run. Such a job is from a run of the same millisecond, or from app code that used this key. The run then adds no job and rejects with `already_queued`.
 
 `serve` and `dev` refuse the key `test.cron`. Another value than `held` or `real` stops the start with `invalid_config`.
 

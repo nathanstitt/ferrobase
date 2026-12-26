@@ -108,7 +108,8 @@ export interface TestServer {
         /**
          * Fires the schedule `name` of the package `packageName` one time, at the clock's time; its next run stays. It
          * resolves when the job is queued: `jobs.idle()` waits for its run. Rejects with `unknown_schedule` when the
-         * package has no such schedule.
+         * package has no such schedule, and with `already_queued` when the run adds no job: a waiting job already has
+         * the key `cron:<name>:<time>` of this run.
          */
         run(packageName: string, name: string): Promise<void>
     }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, Clock, CollectionName, Database, Durability, Options, PackageName, Schema, ShiftedClock, TestClock, Value,
+    Authority, Clock, CollectionName, Database, Durability, NewJob, Options, Origin, PackageName, Schema, ShiftedClock, TestClock, Value,
 };
 use ferrobase_js::{Cron, CronRefusal, CronSpec, CronWaits, JobSettings, Jobs, LoadError, Pool, PoolError, PoolSettings};
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer, bundle};
@@ -233,6 +233,31 @@ async fn run_now_fires_one_schedule_and_keeps_its_next_run() {
     disk.advance(Duration::from_secs(5 * 60));
     stack.idle().await;
     assert_eq!(disk.runs().len(), 3, "the planned run fires as before");
+}
+
+/// A waiting job with the key of a run keeps the run from adding a job, and `run_now` says so. The twin: a run of the
+/// next millisecond has another key and adds its job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_now_refuses_a_run_that_adds_no_job() {
+    let disk = disk();
+    let code = format!("{TICK}cron.schedule('five', '*/5 * * * *', 'tick', {{ payload: 1 }})\n");
+    let stack = disk.start(&code);
+    stack.idle().await;
+    let waiting = NewJob {
+        package: "notes".into(),
+        name: "tick".into(),
+        payload: "1".into(),
+        key: Some(format!("cron:five:{START_MS}")),
+        delay_ms: 3_600_000,
+    };
+    disk.db.enqueue_job(&Origin::new("app".into(), None), waiting, None).unwrap();
+    let run = tokio::time::timeout(HANG_GUARD, stack.cron.run_now("notes", "five")).await.expect("run_now ends");
+    assert!(matches!(run, Err(CronRefusal::AlreadyQueued)), "{run:?}");
+    disk.advance(Duration::from_millis(1));
+    let run = tokio::time::timeout(HANG_GUARD, stack.cron.run_now("notes", "five")).await.expect("run_now ends");
+    assert!(run.is_ok(), "{run:?}");
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 1);
 }
 
 /// Milliseconds since the epoch of a UTC time. Its own civil arithmetic, checked against one known constant.

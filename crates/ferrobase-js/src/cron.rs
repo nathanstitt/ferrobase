@@ -37,6 +37,9 @@ pub enum CronWaits {
 pub enum CronRefusal {
     /// No schedule of this package has this name.
     UnknownSchedule,
+    /// A waiting job already has the key `cron:<name>:<at>` of this run (a run of the same millisecond, or a job that app
+    /// code enqueued with this key), so the run added no job.
+    AlreadyQueued,
     /// The scheduler stopped.
     Stopped,
     /// The job of the run could not be enqueued.
@@ -275,8 +278,9 @@ impl Inner {
         let origin = self.origin(at);
         let database = self.database.clone();
         match blocking(move || database.cron_run(&package, &name, at, &origin)).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(CronRefusal::UnknownSchedule),
+            Ok(Some(true)) => Ok(()),
+            Ok(Some(false)) => Err(CronRefusal::AlreadyQueued),
+            Ok(None) => Err(CronRefusal::UnknownSchedule),
             Err(error) => Err(CronRefusal::Failed(error)),
         }
     }
