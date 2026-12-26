@@ -27,6 +27,7 @@ mod expand;
 mod expand_property;
 mod field_read;
 mod generation;
+mod guard_race;
 mod head_timeout;
 mod hooks;
 mod http1_only;

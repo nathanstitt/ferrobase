@@ -22,6 +22,7 @@ pub mod channel_service;
 pub mod channel_settings;
 mod claims;
 pub mod config_command;
+pub mod config_view;
 pub mod convert_bridge;
 pub mod convert_settings;
 pub mod core_package;
@@ -54,6 +55,7 @@ pub mod npm_settings;
 pub mod npm_source;
 mod offboard;
 pub mod operation;
+pub mod operator_http;
 pub mod ota;
 pub mod ota_command;
 mod outer_route;
@@ -690,6 +692,11 @@ pub struct TestSeams {
     /// of its row (`Jobs::hold_ends_for_tests`); the `info` event `job_end_held` says so, and a line on stdin (or its
     /// end) lets the runs go on.
     pub hold_job_ends: bool,
+    /// `--test-hold-after-guards`: after a line `arm` on stdin (the `info` event `guards_armed`), the next user's write
+    /// whose guards ran waits after its guards and before the writer (`Database::hold_after_guards_for_tests`); the
+    /// `info` event `guards_held` says so. Each other line lets the oldest held write go on, and the end of stdin lets
+    /// each go on.
+    pub hold_after_guards: bool,
     /// `--test-panic-at-stop`: at the stop signal, the main thread panics, as a defect of the stop would.
     pub panic_at_stop: bool,
     /// `--test-acme-root <path>`: the PEM roots of the ACME client, in place of the system roots (plan 1e-8, ruling 27).
@@ -717,6 +724,7 @@ impl std::fmt::Debug for TestSeams {
             .field("held_limits", &self.held_limits)
             .field("timer", &self.timer.is_some())
             .field("hold_job_ends", &self.hold_job_ends)
+            .field("hold_after_guards", &self.hold_after_guards)
             .field("panic_at_stop", &self.panic_at_stop)
             .field("acme_root", &self.acme_root)
             .field("without_rust", &self.without_rust)
@@ -1357,6 +1365,8 @@ struct Started {
     js_listeners: listener_service::JsListeners,
     /// The call service that the hub has: the v1 data API uses the same one.
     calls: Arc<dyn ferrobase_sync::calls::Calls>,
+    /// What the start read of the settings, for the operator read of the settings.
+    config: Arc<config_view::ConfigSnapshot>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1634,6 +1644,13 @@ async fn start(
     }
     auth_inputs.add_package_keys(package_settings.secret_keys, package_settings.restart_keys);
     let package_config = package_settings.config;
+    let config = Arc::new(config_view::ConfigSnapshot {
+        layers: package_layers.clone(),
+        registry: registry.clone(),
+        data: data.to_path_buf(),
+        auth: auth_inputs.settings.clone(),
+        packages: app.packages.clone(),
+    });
     // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
     // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).
     // An org of a shard opens only a build of its own set (plan 9-1, ruling 2b): the inputs that `ferrobase build --data`
@@ -2270,6 +2287,7 @@ async fn start(
         listeners: listener_ports,
         js_listeners,
         calls,
+        config,
     })
 }
 

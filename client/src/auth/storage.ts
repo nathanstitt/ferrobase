@@ -19,35 +19,49 @@ export const STORAGE_TIMEOUT_MS = 10_000
 /** Runs `call` after the earlier calls of `key`. */
 export type KeyOrder = <T>(key: string, call: () => Promise<T>) => Promise<T>
 
-/** Resolves when `earlier` does (it never rejects), or `timeoutMs` from now. */
-function endOrDeadline(earlier: Promise<void>, timeoutMs: number): Promise<void> {
-    return new Promise((resolve) => {
-        const timer = setTimeout(resolve, timeoutMs)
-        void earlier.then(() => {
-            clearTimeout(timer)
-            resolve()
-        })
-    })
-}
-
 /**
- * A new {@link KeyOrder}. A call waits for the earlier calls of its key at most `timeoutMs` from the time it was asked
- * for, however many they are; then it starts, also when they did not end.
+ * A new {@link KeyOrder}: the calls of one key run one at a time, in the order in which they were asked for.
+ *
+ * A call that did not end `timeoutMs` after its start is passed by: the next call of its key starts. No call fails
+ * only because it waited: behind `n` calls that hang, it starts after at most `n` times `timeoutMs`.
+ *
+ * The queue of a key has no length limit: each entry is a call of the app that runs, and each hung call is passed by.
  */
 export function inKeyOrder(timeoutMs = STORAGE_TIMEOUT_MS): KeyOrder {
-    // The end of the last call of each key that runs.
-    const last = new Map<string, Promise<void>>()
-    return <T>(key: string, call: () => Promise<T>): Promise<T> => {
-        // A call of an idle key starts at once: a removal of a token does not wait for a later turn.
-        const previous = last.get(key)
-        const run = previous === undefined ? new Promise<T>((resolve) => resolve(call())) : endOrDeadline(previous, timeoutMs).then(call)
-        const forget = () => {
-            if (last.get(key) === end) last.delete(key)
+    // The calls that wait, of each key that has a call that runs.
+    const waiting = new Map<string, (() => void)[]>()
+    const next = (key: string) => {
+        const start = waiting.get(key)?.shift()
+        if (start === undefined) waiting.delete(key)
+        else start()
+    }
+    // Starts `call` at once, and gives the turn to the next call of `key` when it ends or is passed by.
+    const run = <T>(key: string, call: () => Promise<T>): Promise<T> => {
+        const result = new Promise<T>((resolve) => resolve(call()))
+        let passed = false
+        const pass = () => {
+            if (passed) return
+            passed = true
+            clearTimeout(timer)
+            next(key)
         }
-        // A failure is the caller's (`run`); the next call of the key runs after it too.
-        const end: Promise<void> = run.then(forget, forget)
-        last.set(key, end)
-        return run
+        const timer = setTimeout(pass, timeoutMs)
+        // A failure is the caller's (`result`); the next call of the key runs after it too.
+        result.then(pass, pass)
+        return result
+    }
+    return <T>(key: string, call: () => Promise<T>): Promise<T> => {
+        const queue = waiting.get(key)
+        // A call of an idle key starts at once: a removal of a token does not wait for a later turn.
+        if (queue === undefined) {
+            waiting.set(key, [])
+            return run(key, call)
+        }
+        return new Promise<T>((resolve, reject) => {
+            queue.push(() => {
+                run(key, call).then(resolve, reject)
+            })
+        })
     }
 }
 

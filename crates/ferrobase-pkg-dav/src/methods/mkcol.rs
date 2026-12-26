@@ -3,7 +3,8 @@
 //! properties of the user in the same transaction. A calendar or an address book below `/dav/files/` is 403; each other
 //! body is 415. A name that exists is 405; a shown name is 409; a missing parent is 409. A lock on the folder that gets
 //! the member, or of depth infinity above it, needs its token in `If` (423, spec 13.4). At a calendar path, an extended
-//! MKCOL of a calendar is a MKCALENDAR ([`crate::caldav::mkcalendar::mkcol_calendar`]).
+//! MKCOL of a calendar is a MKCALENDAR ([`crate::caldav::mkcalendar::mkcol_calendar`]). At a card home or a book path,
+//! only an extended MKCOL of an address book is permitted ([`crate::carddav::mkcol::mkcol_book`]).
 
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
@@ -49,6 +50,9 @@ pub async fn mkcol(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Resu
     let Target { state, user, mapping, path, resource, .. } = *target;
     if matches!(path, DavPath::Calendar { .. }) {
         return crate::caldav::mkcalendar::mkcol_calendar(target, headers, body).await;
+    }
+    if matches!(path, DavPath::CardHome { .. } | DavPath::Book { .. }) {
+        return crate::carddav::mkcol::mkcol_book(target, headers, body).await;
     }
     let DavPath::Files { names, .. } = path else { return Err(DavError::NotImplemented) };
     let Some(name) = names.last().cloned() else { return Err(refusal(405, "dav_exists")) };

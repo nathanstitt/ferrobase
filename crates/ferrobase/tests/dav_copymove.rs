@@ -10,7 +10,7 @@ use crate::dav_support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use dav_support::{DavAnswer, DavApp, DavClient};
+use dav_support::{DavAnswer, DavApp, DavClient, replace_in};
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
@@ -134,14 +134,6 @@ fn color_of(client: &DavClient, path: &str) -> Option<String> {
     let xml = answer.xml();
     let value = xml.split("<color xmlns=\"urn:x\">").nth(1)?.split("</color>").next()?;
     Some(value.to_string())
-}
-
-/// `text` of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
-fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
-    let file = app.join(path);
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains(from), "{path} has no {from}");
-    std::fs::write(&file, text.replace(from, to)).unwrap();
 }
 
 /// C1 (spec 13.2): Ann's COPY of `Shared/a.txt` to `Documents/a2.txt` (an absolute URL of the same host) is 201. Both

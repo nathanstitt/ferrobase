@@ -1,0 +1,10 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:scan-3a@example.test
+FN:First
+END:VCARD
+BEGIN:VCARD
+VERSION:4.0
+UID:scan-3b@example.test
+FN:Second
+END:VCARD

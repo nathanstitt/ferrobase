@@ -670,7 +670,7 @@ An API token can call these routes only with the scope `admin`, and never a rout
 | R45 | POST `/admin/users/:id/password-reset` | manager, step | `{sendMail?, sendTo?}` | `{reset: {token, link, expiresAt}}` | `forbidden`, `not_found`, `conflict` (the user is invited), `demo_user_password` (the user has the demo marker) | M |
 | R46 | POST `/admin/users/:id/mfa-reset` | manager, step | | 204. Each session of the target ends. A superuser target needs a superuser actor | `forbidden`, `not_found` | G |
 | R47 | POST `/admin/users/:id/sign-out` | manager | | 204. Each session of the target ends | `forbidden`, `not_found` | G |
-| R48 | GET `/admin/events?user=&event=&since=&until=&before=&limit=` | manager; a superuser reads each row | | `{events: [...], next}`. A manager gets the manager view (section 23) | `forbidden`, `invalid_request` | G |
+| R48 | GET `/admin/events?user=&event=&since=&until=&before=&limit=` | manager, or a role with an operator group (G16); a superuser reads each row | | `{events: [...], next}`. A manager gets the manager view (section 23). A role with an operator group gets the operator events of its groups | `forbidden`, `invalid_request` | G |
 | R49 | GET `/admin/settings` | superuser | | `{requireMfa}` | `forbidden` | G |
 | R50 | PATCH `/admin/settings` | superuser, step | `{requireMfa?}` | `{requireMfa}` | `forbidden` | G |
 | R51 | GET `/admin/providers` | superuser | | `{providers: [{id, kind, name, issuer, clientId, scopes, enabled}]}`. No secret | `forbidden` | G |

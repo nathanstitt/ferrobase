@@ -1,0 +1,9 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//Ferrobase//Example seed//EN
+UID:c4e8a1f3-6d2b-4e9c-8f70-1a3b5c7d9e33
+FN:Zoë Ångström
+N:Ångström;Zoë;;;
+EMAIL:zoe@example.test
+REV:20260101T120000Z
+END:VCARD

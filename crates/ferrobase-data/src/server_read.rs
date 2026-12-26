@@ -497,6 +497,9 @@ pub(crate) fn find_on_within(
     Ok(RowsWithin { rows: projected(definition, authority, rows), stop })
 }
 
+/// A stored row as a user reads it (`None`: no row, or a row that the user cannot read), and its `_version`.
+pub(crate) type VersionedRow = (Option<Row>, Option<i64>);
+
 impl Database {
     /// `db.get` of server code outside a transaction: `get_on` on a reader connection.
     ///
@@ -614,10 +617,10 @@ impl Database {
         self.with_reader(|conn| expand_on(conn, &schema, authority, collection, rows, plan, ExpandLimits::default(), &[]))
     }
 
-    /// The stored rows of `ids` for `old` of the guards of a write by `user`, from one read transaction. `None` for
-    /// an id with no row, and for a row that the read rule refuses to `user`: a guard of a row that the user cannot
-    /// read gets what it gets for a row that does not exist, as the write in a transaction does (no existence
-    /// oracle, spec section 9.1).
+    /// The stored rows of `ids` as `user` reads them, from one read transaction. `None` for an id with no row, and for
+    /// a row that the read rule refuses to `user`: code that gets these rows learns of a hidden row what it learns of a
+    /// row that does not exist (no existence oracle, spec section 9.1). The guards do not call it: they get `old` by
+    /// the batch rule from `Database::guard_read`, which reads the stored rows with their versions.
     ///
     /// Each row holds every field, with no field read rule applied (a guard is server code). Never give these rows
     /// to code that acts as a user, and never send them to a client: a row for a user comes from `get_record` or
@@ -627,6 +630,29 @@ impl Database {
     ///
     /// An unknown collection, or a SQLite failure.
     pub fn stored_rows(&self, user: &User, ids: &[(CollectionName, RowId)]) -> Result<Vec<Option<Row>>, QueryError> {
+        self.stored_rows_full(user, ids)
+    }
+
+    /// [`Database::stored_rows`] with the `_version` of each row in the same read transaction: `None` for no row and for
+    /// a row that `user` cannot read, so a version says nothing of a hidden row. The version goes only to the version
+    /// check of the writer (`crate::write_guard::check_guard_read`), which compares it with the row as `user` reads it in
+    /// the transaction.
+    pub(crate) fn stored_rows_versioned(&self, user: &User, ids: &[(CollectionName, RowId)]) -> Result<Vec<VersionedRow>, QueryError> {
+        let rows = self.stored_rows_full(user, ids)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let version = row.as_ref().and_then(|row| match row.get("_version") {
+                    Some(Value::Int(version)) => Some(*version),
+                    _ => None,
+                });
+                (row, version)
+            })
+            .collect())
+    }
+
+    /// The rows of [`Database::stored_rows`], from one read transaction.
+    fn stored_rows_full(&self, user: &User, ids: &[(CollectionName, RowId)]) -> Result<Vec<Option<Row>>, QueryError> {
         let schema = self.schema();
         let as_user = Authority::User(user.clone());
         // The user's read decides (the read rule in the SQL of a read, as `db.as(user).get` has it); the full read gives

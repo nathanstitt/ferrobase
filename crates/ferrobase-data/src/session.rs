@@ -225,13 +225,15 @@ impl HookAuthority {
 /// The input of one hook call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookInput {
-    /// A guard: the user, the values that the write sends (none for a delete), and the stored record.
+    /// A guard: the user, the values that the write sends (none for a delete), and `old` (the batch rule below).
     Guard {
         /// The user of the write.
         user: User,
         /// For a create: the record as sent; for an update: the fields to set; for a delete: `None`.
         values: Option<Row>,
-        /// For an update and a delete: the stored record, when there is one.
+        /// For an update and a delete: the row as the earlier ops of the same batch on that id left it (their sent
+        /// values); for the first op on an id, the stored row as the user reads it. `None` for no row, for a row that
+        /// the user cannot read, and after an earlier delete (`Database::guard_read`).
         old: Option<Row>,
     },
     /// A `before` hook: the record (as the hook before it left it) and the stored record of an update.
@@ -806,8 +808,10 @@ pub trait ServerCode: Send + Sync {
     /// [`Busy`] when no runtime is free in time.
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy>;
 
-    /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the stored record of each op,
-    /// from `Database::stored_rows` for `user`: `None` for a row that does not exist and for a row that `user` cannot read.
+    /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the `old` record of each op, from
+    /// `Database::guard_read` for `user`: `None` for an insert; the row after the earlier ops of the batch on the same id;
+    /// for the first op on an id the stored row (`None` for a row that does not exist and for a row that `user` cannot
+    /// read).
     /// `origin` is the origin of the write: its request id names the batch whose hooks the guards are (spec 12.2, item
     /// 3), and its source is the `origin` of the guards' contexts.
     ///

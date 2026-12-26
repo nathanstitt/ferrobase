@@ -1,0 +1,16 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Apple Inc.//iPhone OS 18.2//EN
+N:Appleseed;Johnny;;;
+FN:Johnny Appleseed
+ORG:Orchard Inc.;
+TITLE:Gardener
+EMAIL;type=INTERNET;type=WORK:johnny.work@example.test
+EMAIL;type=INTERNET;type=HOME;type=pref:johnny.new@example.test
+TEL;type=CELL;type=VOICE;type=pref:+1 555 0100
+item1.ADR;type=HOME;type=pref:;;1 Orchard Road;Cupertino;CA;95014;United States
+item1.X-ABADR:us
+REV:2026-01-02T09:30:00Z
+UID:2f6b9e10-8c3d-4a57-b1e2-5d9f7a3c6e22
+X-ADDRESSBOOKSERVER-KIND:group
+END:VCARD

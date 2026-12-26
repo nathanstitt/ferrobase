@@ -1,0 +1,10 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//Ferrobase//Example seed//EN
+UID:1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d66
+FN:Dana Driver
+N:Driver;Dana;;;
+EMAIL:dana@example.test
+TEL:+44 20 7946 0000
+REV:20260101T120000Z
+END:VCARD

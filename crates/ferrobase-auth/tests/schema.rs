@@ -135,7 +135,34 @@ fn indexes(db: &Database, table: &'static str) -> BTreeSet<(bool, String)> {
 fn install_makes_each_table() {
     let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
-    assert_eq!(PRIVATE_TABLES.len(), 22);
+    let listed: BTreeSet<&str> = PRIVATE_TABLES.iter().copied().collect();
+    let wanted_tables: BTreeSet<&str> = BTreeSet::from([
+        "_credentials",
+        "_sessions",
+        "_auth_tokens",
+        "_pending",
+        "_otp",
+        "_totp",
+        "_recovery_codes",
+        "_api_tokens",
+        "_signing_keys",
+        "_oauth_providers",
+        "_oauth_identities",
+        "_oauth_flows",
+        "_auth_events",
+        "_impersonation_commits",
+        "_settings",
+        "_auth_changes",
+        "_push_devices",
+        "_session_seq",
+        "_secrets",
+        "_tls_certs",
+        "_acme_accounts",
+        "_tls_names",
+        "_operator_grants",
+    ]);
+    assert_eq!(listed, wanted_tables);
+    assert_eq!(listed.len(), PRIVATE_TABLES.len(), "each private table is listed one time");
     let tables: BTreeSet<String> = objects(&db).into_iter().filter(|(kind, _, _)| kind == "table").map(|(_, name, _)| name).collect();
     for table in PRIVATE_TABLES {
         assert!(tables.contains(*table), "{table} is missing: {tables:?}");
@@ -146,7 +173,7 @@ fn install_makes_each_table() {
         })
         .expect("read");
     assert!(usize::try_from(strict).is_ok_and(|strict| strict >= PRIVATE_TABLES.len()), "each private table is STRICT: {strict}");
-    let expected: [(&'static str, &[(bool, &str)]); 10] = [
+    let expected: [(&'static str, &[(bool, &str)]); 11] = [
         ("_credentials", &[(true, "email"), (true, "username")]),
         (
             "_sessions",
@@ -167,6 +194,7 @@ fn install_makes_each_table() {
         ("_oauth_flows", &[(true, "code_hash"), (false, "expires_at")]),
         ("_auth_events", &[(false, "user,at"), (false, "at")]),
         ("_impersonation_commits", &[(false, "session")]),
+        ("_operator_grants", &[(false, "user")]),
     ];
     for (table, wanted) in expected {
         let wanted: BTreeSet<(bool, String)> = wanted.iter().map(|(unique, columns)| (*unique, (*columns).to_string())).collect();
@@ -574,8 +602,18 @@ fn go(db: &Database, trigger: &str, name: &str) {
 
 /// The private tables whose rows of a user go with the user: the "cascade" of spec 5.2. The triggers of [`GOING`]
 /// delete them, because the private tables have no foreign key (see `schema.rs`).
-const USER_ROWS_DELETED: &[&str] =
-    &["_credentials", "_auth_tokens", "_pending", "_otp", "_totp", "_recovery_codes", "_api_tokens", "_oauth_identities", "_push_devices"];
+const USER_ROWS_DELETED: &[&str] = &[
+    "_credentials",
+    "_auth_tokens",
+    "_pending",
+    "_otp",
+    "_totp",
+    "_recovery_codes",
+    "_api_tokens",
+    "_oauth_identities",
+    "_push_devices",
+    "_operator_grants",
+];
 
 /// The private tables with a `user` column whose rows stay after the user goes, by spec 5.2: ended sessions (the
 /// ended-session set after a restart), history, a flow that ends by its own expiry, and the change itself.
@@ -603,6 +641,7 @@ const USER_TABLES: &[(&str, &str, &str)] = &[
     user_table!("_api_tokens", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
     user_table!("_oauth_identities", "?1, ?2, ?3, ?4, ?5"),
     user_table!("_push_devices", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11"),
+    user_table!("_operator_grants", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!(
         "_sessions",
         "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26"
@@ -710,8 +749,9 @@ fn covers_each_private_table_with_a_user_column(trigger: &str) {
 
 /// The private tables that point at a user through a session (a `session` column) and whose rows go with the user's
 /// sessions: a push device ends with the session that registered it. The refresh token family is the sealed family key
-/// of the session row (the ruling after Task 11), not rows of another table.
-const SESSION_ROWS_DELETED: &[&str] = &["_push_devices"];
+/// of the session row (the ruling after Task 11), not rows of another table. A step-up grant names the session that
+/// made it. Its rows go by their `user` column (see [`USER_ROWS_DELETED`]).
+const SESSION_ROWS_DELETED: &[&str] = &["_push_devices", "_operator_grants"];
 
 /// The private tables with a `session` column whose rows stay after the user goes: history.
 const SESSION_ROWS_KEPT: &[&str] = &["_auth_events", "_impersonation_commits"];

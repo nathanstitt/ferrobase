@@ -18,7 +18,6 @@ use crate::{AuthError, AuthResult};
 /// item 2): a trigger has no clock, so the change worker writes the time of its run in place of it. Each check of a
 /// token reads `revoked_at IS NULL`, so the token is refused from the commit of the disable.
 pub const DISABLE_REVOKED: i64 = 0;
-
 /// The private tables of spec 5.2, `_auth_changes` and `_session_seq` included.
 pub const PRIVATE_TABLES: &[&str] = &[
     "_credentials",
@@ -43,6 +42,7 @@ pub const PRIVATE_TABLES: &[&str] = &[
     "_tls_certs",
     "_acme_accounts",
     "_tls_names",
+    "_operator_grants",
 ];
 
 /// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
@@ -156,6 +156,12 @@ CREATE TABLE IF NOT EXISTS "_acme_accounts" (
 CREATE TABLE IF NOT EXISTS "_tls_names" (
     "name" TEXT PRIMARY KEY NOT NULL, "package" TEXT NOT NULL, "added_at" INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS "_operator_grants" (
+    "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT NOT NULL, "hash" BLOB NOT NULL, "group_name" TEXT NOT NULL, "function" TEXT,
+    "single_use" INTEGER NOT NULL CHECK ("single_use" IN (0, 1)), "session" TEXT NOT NULL, "created_at" INTEGER NOT NULL,
+    "expires_at" INTEGER NOT NULL, "used_at" INTEGER, "revoked_at" INTEGER, "ended_at" INTEGER, "ended_reason" TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS "_operator_grants_user" ON "_operator_grants" ("user");
 CREATE TABLE IF NOT EXISTS "_session_seq" ("one" INTEGER PRIMARY KEY NOT NULL CHECK ("one" = 1), "last" INTEGER NOT NULL) STRICT;
 INSERT OR IGNORE INTO "_session_seq" ("one", "last") VALUES (1, 0);
 "#;
@@ -236,7 +242,8 @@ END"#,
         // A disable on each path also ends each open mail token and the live OTP code of the user (review 22, item 1;
         // the ruling after Task 27), and revokes each API token of the user (review 28, item 2), so a re-enable does not
         // bring them back. A trigger has no clock: `revoked_at` is `DISABLE_REVOKED` until the change worker writes the
-        // time of its run.
+        // time of its run. This trigger does not end the step-up grants of the user. A trigger has no clock, and the end
+        // of a grant needs a real time. The end of each session ends its grants at the time of the auth timer.
         "users_auth_change_disabled",
         r#"CREATE TRIGGER "users_auth_change_disabled" AFTER UPDATE OF "disabled" ON "users" WHEN OLD."disabled" = 0 AND NEW."disabled" = 1
 BEGIN
@@ -270,6 +277,7 @@ BEGIN
  DELETE FROM "_api_tokens" WHERE "user" = OLD."id";
  DELETE FROM "_oauth_identities" WHERE "user" = OLD."id";
  DELETE FROM "_push_devices" WHERE "user" = OLD."id";
+ DELETE FROM "_operator_grants" WHERE "user" = OLD."id";
  UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
@@ -291,6 +299,7 @@ BEGIN
  DELETE FROM "_api_tokens" WHERE "user" = OLD."id";
  DELETE FROM "_oauth_identities" WHERE "user" = OLD."id";
  DELETE FROM "_push_devices" WHERE "user" = OLD."id";
+ DELETE FROM "_operator_grants" WHERE "user" = OLD."id";
  UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,

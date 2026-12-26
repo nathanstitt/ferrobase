@@ -1,0 +1,15 @@
+{
+  "version": "4.0",
+  "values": {
+    "uid": "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a855",
+    "fullName": "Sam Shared",
+    "givenName": "Sam",
+    "familyName": "Shared",
+    "email": "sam@example.test",
+    "phone": null,
+    "org": null,
+    "title": null,
+    "note": null,
+    "kind": "individual"
+  }
+}

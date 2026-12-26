@@ -11,6 +11,7 @@ pub mod package_auth;
 pub mod package_channels;
 pub mod package_convert;
 pub mod package_data;
+pub mod package_guard;
 pub mod package_handles;
 pub mod package_rpc;
 pub mod package_tls;

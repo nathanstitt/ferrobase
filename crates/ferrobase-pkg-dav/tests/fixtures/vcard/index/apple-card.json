@@ -1,0 +1,15 @@
+{
+  "version": "3.0",
+  "values": {
+    "uid": "2f6b9e10-8c3d-4a57-b1e2-5d9f7a3c6e22",
+    "fullName": "Johnny Appleseed",
+    "givenName": "Johnny",
+    "familyName": "Appleseed",
+    "email": "johnny@example.test",
+    "phone": "+1 555 0100",
+    "org": "Orchard Inc.",
+    "title": "Gardener",
+    "note": null,
+    "kind": "individual"
+  }
+}

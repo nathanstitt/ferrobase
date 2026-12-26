@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ferrobase_data::{
-    AfterSet, Authority, CollectionName, Database, HookRef, HookTable, JobCommit, JobWriteKey, MAX_STORED_VALUE_BYTES, Op, Operation,
-    Options, Origin, PackageName, Row, Schema, SqlValue, TxReply, TxRequest, User, Value, WriteClaim, WriteError, test_id,
+    AfterSet, Authority, CollectionName, Database, Decided, HookRef, HookTable, JobCommit, JobWriteKey, MAX_STORED_VALUE_BYTES, Op,
+    Operation, Options, Origin, PackageName, Row, Schema, SqlValue, TxReply, TxRequest, User, Value, WriteClaim, WriteError, test_id,
 };
 
 use crate::{scripted::Scripted, support};
@@ -125,7 +125,7 @@ fn row_too_large_never_names_a_hidden_field_that_the_write_did_not_send() {
     let grow = || vec![update("n1", &[("title", long(2048))])];
     assert_eq!(refused_as(db.write(&user(), grow()), "row_too_large").as_deref(), Some("title"));
     let origin = Origin::new("server".into(), None);
-    let full = db.write_job_unless_gone(&Authority::Full, origin, &job(0), grow(), None, true, WriteClaim::new());
+    let full = db.write_job_unless_gone(&Authority::Full, origin, &job(0), grow(), None, true, (WriteClaim::new(), Decided::default()));
     assert_eq!(refused_as(full, "row_too_large").as_deref(), Some("title"));
 }
 
@@ -153,7 +153,7 @@ fn a_job_write_whose_answer_is_above_the_limit_is_answer_too_large() {
     let db = open(dir.path());
     let ops = (0..17).map(|n| insert(&format!("n{n}"), &[("body", long(1_048_576))])).collect();
     let origin = Origin::new("job".into(), None);
-    let written = db.write_job_unless_gone(&Authority::Full, origin, &job(0), ops, None, true, WriteClaim::new());
+    let written = db.write_job_unless_gone(&Authority::Full, origin, &job(0), ops, None, true, (WriteClaim::new(), Decided::default()));
     assert_eq!(refused_as(written, "answer_too_large"), None);
     assert!(db.query(&user(), &notes(), None).unwrap().rows.is_empty(), "no row was written");
 }

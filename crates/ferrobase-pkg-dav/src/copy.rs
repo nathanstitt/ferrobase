@@ -28,7 +28,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use ferrobase_data::files::FileRecord;
-use ferrobase_data::{Direction, Expr, Nulls, OrderTerm, Row, Scalar, User, Value, WriteError};
+use ferrobase_data::{Expr, Row, Scalar, User, Value, WriteError};
 use ferrobase_packages::package_data::{DataError, DataOp, PackageData};
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -41,6 +41,7 @@ use crate::files::{new_row_id, props_key, write_refusal};
 use crate::hooks::{HookEvent, KIND_FILES, call_hook};
 use crate::mapping::{FileEntry, Mapping};
 use crate::methods::delete::Removal;
+use crate::parent::{by_id, eq, field};
 use crate::resolve::{blocking, read_error, text_of};
 use crate::state::DavState;
 use crate::tree::{self, WalkRow};
@@ -398,20 +399,8 @@ impl TreeCopy {
     }
 }
 
-fn field(name: &str) -> Box<Expr> {
-    Box::new(Expr::Field(name.to_string()))
-}
-
 fn text(value: &str) -> Box<Expr> {
     Box::new(Expr::Value(Scalar::Text(value.to_string())))
-}
-
-fn eq(name: &str, value: &str) -> Expr {
-    Expr::Eq(field(name), text(value))
-}
-
-fn by_id() -> [OrderTerm; 1] {
-    [OrderTerm { field: "id".to_string(), direction: Direction::Asc, nulls: Nulls::First }]
 }
 
 /// Records `copy` in the open transaction `tx` (in the scope of the package), in the phase that writes its rows.
@@ -576,7 +565,8 @@ fn mark_of(row: &Row, column: &str) -> Option<i64> {
 /// batch fails for a reason that is not a fault of the server, each row is written in its own transaction: a row that is
 /// gone is skipped; a stale row is read again and, when it still has the staging mark `mark`, written one more time with
 /// its new version, else skipped (a user's trash in that window stays, fix round 1, M2); a row that a rule or a hook
-/// refuses gets one `dav_copy_row_failed` line (the COPY, the row id, the code) and keeps the mark.
+/// refuses gets one `dav_copy_row_failed` line (the COPY, the row id, the code) and keeps the mark. A `write_conflict`
+/// (plan dav-4, Task 3e) is a fault of the server too: the COPY answers 503 with `Retry-After`.
 async fn unmark_page(data: &PackageData, entry: &FileEntry, copy: &str, mark: i64, ops: Vec<DataOp>) -> Result<(), DavError> {
     if ops.is_empty() {
         return Ok(());
@@ -584,7 +574,9 @@ async fn unmark_page(data: &PackageData, entry: &FileEntry, copy: &str, mark: i6
     let (writer, all) = (data.clone(), ops.clone());
     match blocking(move || Ok(writer.batch(all))).await? {
         Ok(_) => return Ok(()),
-        Err(error @ (DataError::Busy | DataError::Storage(_) | DataError::ReadOnly)) => return Err(read_error(&error)),
+        Err(error @ (DataError::Busy | DataError::Storage(_) | DataError::ReadOnly | DataError::WriteConflict)) => {
+            return Err(write_refusal(&error));
+        }
         Err(_) => {}
     }
     for op in ops {
@@ -594,7 +586,9 @@ async fn unmark_page(data: &PackageData, entry: &FileEntry, copy: &str, mark: i6
                 (data.clone(), DataOp::Update { collection: collection.clone(), id: id.clone(), set: set.clone(), version });
             match blocking(move || Ok(writer.batch(vec![one]))).await? {
                 Ok(_) | Err(DataError::NotFound) => break,
-                Err(error @ (DataError::Busy | DataError::Storage(_) | DataError::ReadOnly)) => return Err(read_error(&error)),
+                Err(error @ (DataError::Busy | DataError::Storage(_) | DataError::ReadOnly | DataError::WriteConflict)) => {
+                    return Err(write_refusal(&error));
+                }
                 Err(DataError::Stale) if attempt == 0 => {
                     let (reader, items, row_id) = (data.clone(), collection.clone(), id.clone());
                     let again = blocking(move || reader.get(&items, &row_id).map_err(|error| read_error(&error))).await?;

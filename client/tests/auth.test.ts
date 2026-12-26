@@ -383,6 +383,32 @@ describe('the contract of each token storage in the client: the calls of one key
         })
     }
 
+    for (const [name, make] of adapters) {
+        it(`${name} through createAuth: a sign-out sends the stored token, then the key is empty`, async () => {
+            const slow = heldReads(make())
+            const url = `https://contract.example.test/${encodeURIComponent(name)}`
+            await slow.storage.set(keysOf(url).refresh, 'fb_rt_kept')
+            const bodies: unknown[] = []
+            const fetcher = (async (_input: string | URL | Request, init?: RequestInit) => {
+                bodies.push(JSON.parse(String(init?.body)))
+                return new Response('{}')
+            }) as typeof fetch
+            const auth = createAuth({ url, storage: slow.storage, plainStorage: memoryTokenStorage(), fetch: fetcher })
+            let release = () => {}
+            slow.control.hold = new Promise<void>((resolve) => {
+                release = resolve
+            })
+            const result = await auth.signOut()
+            // A delete that does not wait for the read lands now.
+            await new Promise<void>((resolve) => setImmediate(resolve))
+            release()
+            expect(await result.server).toEqual({ serverEnded: true, error: null })
+            expect(bodies).toEqual([{ refreshToken: 'fb_rt_kept' }])
+            expect((await result.storage).stored).toBe(true)
+            await expect(slow.storage.get(keysOf(url).refresh)).resolves.toBeNull()
+        })
+    }
+
     it('a failed call does not stop the next call of its key', async () => {
         keychain.platform = 'ios'
         keychain.refuseNextSet = true
@@ -395,7 +421,7 @@ describe('the contract of each token storage in the client: the calls of one key
     })
 })
 
-describe('a key store call that never settles (review of G141)', () => {
+describe('a key store call that never settles (G141)', () => {
     afterEach(() => {
         vi.useRealTimers()
         keychain.hangGet = false

@@ -102,14 +102,25 @@ pub(crate) fn refusal(status: u16, code: &'static str) -> DavError {
     DavError::Status { status, precondition: None, code }
 }
 
+/// The seconds of `Retry-After` of a write whose guarded rows changed in each attempt of the server.
+const WRITE_CONFLICT_RETRY_AFTER: u64 = 1;
+
 /// The refusal of a write of a data handle that is not `Stale` (the caller judges a stale row itself).
 pub(crate) fn write_refusal(error: &DataError) -> DavError {
     match error {
+        // The write guard of cards (plan dav-4, Task 3c) refused a group member that the check of the DAV write passed
+        // (a member changed between the two), or a card text that does not parse (a COPY or MOVE of such a stored text
+        // of a group): the answer of the DAV check, with the same code.
+        DataError::Hook { code, .. } if code == crate::carddav::home::GROUP_MEMBER_INVALID => crate::carddav::home::group_member_invalid(),
+        DataError::Hook { code, .. } if code == crate::carddav::scan::VCARD_INVALID => crate::carddav::scan::invalid_card(),
         DataError::Rule | DataError::Hook { .. } => need_privileges(),
         DataError::Conflict | DataError::Stale => refusal(409, "conflict"),
         DataError::Validation { .. } => refusal(400, "invalid_row"),
         DataError::RowTooLarge { .. } => refusal(413, "row_too_large"),
         DataError::NotFound => refusal(404, "not_found"),
+        // A row that a guard read changed in each attempt of the server (`write_conflict`, plan dav-4, Task 3e): nothing
+        // was written. 503 with `Retry-After`, because a DAV client sends a 503 again and takes a 409 of a PUT as final.
+        DataError::WriteConflict => DavError::Busy { retry_after: WRITE_CONFLICT_RETRY_AFTER },
         error => read_error(error),
     }
 }
@@ -120,5 +131,24 @@ pub(crate) fn allowed(checked: Result<bool, DataError>) -> Result<bool, DavError
         Ok(allowed) => Ok(allowed),
         Err(DataError::NotFound) => Ok(false),
         Err(error) => Err(read_error(&error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plan dav-4, Task 3e (condition c): a write whose guarded row changed in each attempt of the server
+    /// (`write_conflict`) is 503 with `Retry-After: 1`: a DAV client sends a 503 again, and takes a 409 of a PUT as final.
+    /// The twin: `conflict` stays 409 with no `Retry-After`.
+    #[test]
+    fn a_write_conflict_is_503_with_retry_after_1() {
+        let response = write_refusal(&DataError::WriteConflict).into_response();
+        assert_eq!(response.status(), 503);
+        let retry = response.headers().get(axum::http::header::RETRY_AFTER).and_then(|value| value.to_str().ok());
+        assert_eq!(retry, Some("1"));
+        let twin = write_refusal(&DataError::Conflict).into_response();
+        assert_eq!(twin.status(), 409);
+        assert_eq!(twin.headers().get(axum::http::header::RETRY_AFTER), None);
     }
 }

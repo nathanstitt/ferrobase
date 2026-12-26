@@ -153,6 +153,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "migrations",
     "new",
     "oauth",
+    "operator",
     "ota",
     "otp",
     "package",

@@ -3,30 +3,27 @@
 //! mapped properties of the body; each other property of the body is a dead property of the user. Its entry is the first
 //! entry of the mapping whose parent collection the user may create in: the `<entry>` segment of the path must name it
 //! (else 403). The row has a new ULID; the client's segment of the path is a private property of the user, so that the
-//! resolver finds the calendar at it. The insert, the check of the segment and the write of the segment and of the dead
-//! properties are one transaction (`batch_also`): two requests for one segment make one row (S23).
-
-use std::sync::Arc;
+//! resolver finds the calendar at it. The steps from the privilege probe to the commit are the shared flow
+//! `parent::make_parent`, a private item of the crate (with the extended MKCOL of an address book): one transaction
+//! makes one row for one segment (S23).
 
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::Response;
+use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::schema::Collection;
 use ferrobase_data::{FieldType, Row, Value};
-use ferrobase_packages::package_data::{DataOp, PackageData};
-use serde_json::json;
+use ferrobase_packages::package_data::PackageData;
 
 use crate::caldav::entry::CalendarEntryTyped;
-use crate::caldav::home::{data_of, owned_count, stale_segment_keys};
 use crate::caldav::props::{is_calendar_name, timezone_values, zones_of};
-use crate::dead_props::DeadProps;
 use crate::error::{DavError, Precondition};
-use crate::files::allowed;
-use crate::files::{new_row_id, refusal, write_refusal};
-use crate::hooks::{HookEvent, HookTarget, KIND_CALENDARS, call_hook_on};
-use crate::mapping::Mapping;
+use crate::files::refusal;
+use crate::hooks::KIND_CALENDARS;
+use crate::methods::make_parent::{Kind, Planned, at, make_parent};
 use crate::methods::proppatch::display_text;
 use crate::methods::{Target, lock};
+use crate::parent::{data_of, stale_segment_keys};
 use crate::path::DavPath;
 use crate::resolve::{Resource, blocking, read_error};
 use crate::xml::names::{NS_APPLE, NS_CALDAV, NS_DAV, PropName};
@@ -41,14 +38,6 @@ const DEFAULT_NAME: &str = "Calendar";
 /// The resource types of a calendar.
 fn calendar_types() -> [PropName; 2] {
     [PropName::dav("collection"), PropName::new(NS_CALDAV, "calendar")]
-}
-
-/// Why the transaction of a new calendar refused it.
-enum Refused {
-    /// Another request made a calendar at the segment first.
-    Exists,
-    /// A dead property of the body is refused.
-    Props,
 }
 
 /// The properties of the `set` of a MKCALENDAR body; an empty body has none.
@@ -163,18 +152,6 @@ fn columns_of(
     Ok((row, dead))
 }
 
-/// `Ok` while `user` owns fewer than [`MAX_CALENDARS`] live calendars in all the calendar entries of `mapping` (P12).
-///
-/// # Errors
-/// 403 `dav_calendar_limit` at the limit; the errors of the read.
-async fn over_limit(data: &PackageData, mapping: &Mapping, user: &str) -> Result<(), DavError> {
-    let (data, entries, user) = (data.clone(), mapping.calendars.clone(), user.to_string());
-    if blocking(move || owned_count(&data, &entries, &user, MAX_CALENDARS)).await? >= MAX_CALENDARS {
-        return Err(DavError::Status { status: 403, precondition: None, code: "dav_calendar_limit" });
-    }
-    Ok(())
-}
-
 /// Makes a calendar at the calendar path of `target` with the properties `set` (ruling 11).
 ///
 /// # Errors
@@ -198,87 +175,22 @@ pub async fn make_calendar(target: &Target<'_>, headers: &HeaderMap, set: Vec<(P
     // The zone of `calendar-timezone` is parsed once, in `resolve::blocking` (S35).
     let zones = zones_of(timezone_values(set.iter().map(|(name, value)| (name, Some(value.xml.as_str()))))).await?;
     // The columns of each entry.
-    let mut planned: Vec<(Arc<CalendarEntryTyped>, Row, Vec<PatchOp>)> = Vec::new();
+    let mut planned = Vec::with_capacity(mapping.calendars.len());
     for (entry, def) in mapping.calendars.iter().zip(&defs) {
         let (row, dead) = columns_of(entry, def.as_ref(), &own, &set, &zones)?;
-        planned.push((entry.clone(), row, dead));
+        planned.push(Planned { entry: entry.name.clone(), package: entry.package.clone(), parent: entry.parent.clone(), row, dead });
     }
-    let (probe, probe_planned) = (data.clone(), planned.clone());
-    let first = blocking(move || {
-        for (index, (entry, row, _)) in probe_planned.iter().enumerate() {
-            if allowed(probe.can_create(&entry.parent.collection, row))? {
-                return Ok(Some(index));
-            }
-        }
-        Ok(None)
-    })
-    .await?;
-    let Some((entry, mut row, dead)) = first.and_then(|index| planned.into_iter().nth(index)) else {
-        return Err(DavError::Status {
-            status: 403,
-            precondition: Some(Precondition::dav("need-privileges")),
-            code: "dav_mkcalendar_refused",
-        });
+    let kind = Kind {
+        hook: KIND_CALENDARS,
+        refused: "dav_mkcalendar_refused",
+        wrong_entry: "dav_mkcalendar_entry",
+        limit_code: "dav_calendar_limit",
+        limit: MAX_CALENDARS,
     };
-    if entry.name != *entry_name {
-        return Err(DavError::Status { status: 403, precondition: None, code: "dav_mkcalendar_entry" });
-    }
-    // The first count refuses early, before the hook; the second one runs under the gate (S20).
-    over_limit(&data, mapping, &own).await?;
-    let (stale_data, db, stale_entry, stale_user, stale_segment) =
-        (data.clone(), state.cx.db().clone(), entry.clone(), own.clone(), segment.clone());
-    let Some(stale) = blocking(move || stale_segment_keys(&stale_data, &db, &stale_entry, &stale_user, &stale_segment)).await? else {
-        return Err(refusal(405, "dav_exists"));
+    let entries = mapping.calendars.clone();
+    let stale = move |data: &PackageData, db: &PackageDb, index: usize, user: &str, segment: &str| {
+        let entry = at(&entries, index)?;
+        stale_segment_keys(data, db, &entry.parent, &entry.name, user, segment)
     };
-    let set_json: serde_json::Map<String, serde_json::Value> =
-        row.iter().map(|(key, value)| (key.clone(), serde_json::to_value(value).unwrap_or(serde_json::Value::Null))).collect();
-    let input = json!({
-        "kind": KIND_CALENDARS,
-        "entry": entry.name,
-        "user": own,
-        "resource": null,
-        "create": true,
-        "index": {},
-        "set": set_json,
-    });
-    let answer = call_hook_on(state, mapping, &entry.package, HookEvent::BeforeWrite, input, &user.user(), HookTarget::Parent).await?;
-    row.extend(answer.set.into_iter().map(|(key, value)| (key, Value::from_json(value))));
-    let id = new_row_id(state)?;
-    row.insert("id".to_string(), Value::Text(id.clone()));
-    let key = format!("{}:{id}", entry.name);
-    let (entry_name, segment, now) = (entry.name.clone(), segment.clone(), state.clock.now_ms());
-    let insert = DataOp::Insert { collection: entry.parent.collection.clone(), row };
-    // S20: the gate holds each other MKCALENDAR between the second count and the commit of the insert. The also step of
-    // the insert cannot read a collection (the scope of the package), so the count cannot run in its transaction.
-    let gate = state.new_calendars.enter().await;
-    over_limit(&data, mapping, &own).await?;
-    // S23: the keys of the segment are read again in the transaction of the insert. A key that the read above did not
-    // find as stale is a calendar that another request made: the insert rolls back.
-    let insert_with_keys = move || {
-        Ok(data.batch_also(vec![insert], move |tx| {
-            let keys = DeadProps::find_segment_in(tx, &own, &entry_name, &segment)?;
-            if keys.iter().any(|found| !stale.contains(found)) {
-                return Ok(Err(Refused::Exists));
-            }
-            for old in &stale {
-                DeadProps::clear_segment_in(tx, &own, old)?;
-            }
-            DeadProps::set_segment_in(tx, &own, &key, &segment, now)?;
-            if !dead.is_empty() && DeadProps::write_in(tx, &own, &key, &dead, now)?.is_err() {
-                return Ok(Err(Refused::Props));
-            }
-            Ok(Ok(()))
-        }))
-    };
-    let written = gate.run(insert_with_keys).await?;
-    match written {
-        Ok(Ok(_)) => {
-            let mut response = Response::new(Body::empty());
-            *response.status_mut() = StatusCode::CREATED;
-            Ok(response)
-        }
-        Ok(Err(Refused::Exists)) => Err(refusal(405, "dav_exists")),
-        Ok(Err(Refused::Props)) => Err(DavError::Status { status: 403, precondition: None, code: "dav_mkcol_props" }),
-        Err(error) => Err(write_refusal(&error)),
-    }
+    make_parent(target, entry_name, segment, planned, &kind, stale).await
 }

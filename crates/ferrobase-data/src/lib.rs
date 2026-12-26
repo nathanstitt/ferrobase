@@ -31,6 +31,7 @@ pub mod keys;
 mod kv;
 pub mod names;
 pub mod offboard;
+pub mod operator_runs;
 pub mod order;
 pub mod package_lock;
 pub mod package_ops;
@@ -62,6 +63,7 @@ pub mod uninstall;
 mod user_read;
 mod users_fields;
 mod wire;
+mod write_guard;
 mod write_key;
 
 pub use after_rows::{AfterSet, HookRef};
@@ -85,9 +87,9 @@ pub use database::{
     ExpandBound, FOLLOW_LIMIT, FollowError, FollowRead, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NextGeneration, OPTIMIZE_INTERVAL,
     OldRow, Op, OpenError, OperationError, OptimizeReport, Options, Page, PageAfter, QueryError, ReadBound, ReadOptionError, ReadShape,
     Readers, RequestFault, Resume, ResumeRefusal, RowLimits, RowLimitsInvalid, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL,
-    TrimReport, UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of, database_file,
-    ensure_backup_owner_id, page_after_range, raise_unstamped, replace_backup_owner_id, replace_database_id, replace_database_id_in,
-    timer_is_held,
+    TrimReport, UserChange, WriteAlso, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of,
+    database_file, ensure_backup_owner_id, page_after_range, raise_unstamped, replace_backup_owner_id, replace_database_id,
+    replace_database_id_in, timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};
@@ -153,4 +155,7 @@ pub use user_read::{
 };
 pub use users_fields::{MergedUsers, merge_user_fields};
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
+#[cfg(any(test, feature = "test-support"))]
+pub use write_guard::GuardHold;
+pub use write_guard::{Decided, GUARD_ATTEMPTS, GuardRead, GuardedOp, GuardedVersion, WriteGuard, WriteGuards, with_guard_retries};
 pub use write_key::{Cut, JobWriteKey, WriteKey, WriteKeyError};

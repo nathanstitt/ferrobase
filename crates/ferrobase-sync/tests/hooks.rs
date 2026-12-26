@@ -280,8 +280,10 @@ hooks.guard('notes/notes', 'update', ({ user, old }) => {
     assert_eq!(bob.write("w1", update).await["error"]["code"], "rule_denied");
 }
 
+/// The `old` of a guard is the row after the earlier ops of the batch (plan dav-4, Task 3c, fix round 1, item 8): an
+/// update of a row that the batch makes gets the row of the insert, and an update of a stored row gets the stored row.
 #[tokio::test]
-async fn a_guard_gets_old_and_null_for_a_row_that_the_batch_makes() {
+async fn a_guard_gets_old_after_the_earlier_ops_of_the_batch() {
     let bundle = r"
 import { hooks, reject } from 'ferrobase:server'
 const seen = []
@@ -299,7 +301,33 @@ hooks.guard('notes/notes', 'update', ({ values, old }) => {
         {"op": "update", "collection": "notes/notes", "id": test_id("n1"), "set": {"title": "end"}},
     ]);
     let result = alice.write("w1", batch).await;
-    assert_eq!(result["error"]["message"], "null,stored", "{result}");
+    assert_eq!(result["error"]["message"], "x,stored", "{result}");
+}
+
+/// Plan dav-4, Task 3c, fix round 1, item 8: a JS guard that keeps the title `pinned` of a note sees the title that an
+/// earlier op of the same batch set. A batch that sets `pinned` and then another title is refused; before the fix each
+/// op got the stored row and both passed. The twins: the same batch on a note whose title another
+/// batch pinned is refused too, and a batch that sets two titles with no `pinned` passes.
+#[tokio::test]
+async fn a_guard_sees_the_state_that_two_ops_of_one_batch_reach() {
+    let bundle = r"
+import { hooks, reject } from 'ferrobase:server'
+hooks.guard('notes/notes', 'update', ({ values, old }) => {
+    if (old && old.title === 'pinned' && values.title !== undefined) throw reject('pinned', 'The title is pinned')
+})
+";
+    let (server, _pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    server.write_full(insert("n1", "stored", "alice")).unwrap();
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let set = |title: &str| json!({"op": "update", "collection": "notes/notes", "id": test_id("n1"), "set": {"title": title}});
+    let refused = alice.write("w1", json!([set("pinned"), set("free")])).await;
+    assert_eq!(refused["error"]["reason"], "pinned", "{refused}");
+    let twin = alice.write("w2", json!([set("a"), set("b")])).await;
+    assert_eq!(twin["ok"], true, "the twin: {twin}");
+    let pinned = alice.write("w3", json!([set("pinned")])).await;
+    assert_eq!(pinned["ok"], true, "{pinned}");
+    let refused = alice.write("w4", json!([set("free")])).await;
+    assert_eq!(refused["error"]["reason"], "pinned", "a pinned title in another batch: {refused}");
 }
 
 #[tokio::test]

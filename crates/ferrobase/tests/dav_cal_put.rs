@@ -10,7 +10,7 @@ use crate::dav_support;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use dav_support::{DavAnswer, DavApp, DavClient, hide_titled};
+use dav_support::{DavAnswer, DavApp, DavClient, hide_titled, replace_in};
 use ferrobase_pkg_dav::object::IndexValues;
 use ferrobase_pkg_dav::object::etag::etag_of;
 use ferrobase_pkg_dav::object::mark::mark_of;
@@ -83,14 +83,6 @@ fn event(dav: &DavApp, user: &str, id: &str) -> Option<Value> {
 fn web_write(dav: &DavApp, user: &str, ops: Value) {
     let answer = dav.sync_write(user, ops);
     assert!(answer["error"].is_null(), "the web write failed: {answer}");
-}
-
-/// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
-fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
-    let file = app.join(path);
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains(from), "{path} has no {from}");
-    std::fs::write(&file, text.replace(from, to)).unwrap();
 }
 
 /// `text` added to the end of the file `path` of `app`.

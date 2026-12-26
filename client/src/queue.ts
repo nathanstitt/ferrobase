@@ -13,7 +13,7 @@ export const MAX_QUEUE_ENTRIES = 10_000
 export const MAX_QUEUE_BYTES = 67_108_864
 /** A write that was sent with no answer is sent again only while the server keeps its key by this margin; else it ends as `unknown_outcome`. */
 export const EXPIRY_MARGIN_MS = 3_600_000
-/** The waits before a write that got a transient answer (`storage`, `server_busy`) is sent again; the last one repeats. */
+/** The waits before a write that got a transient answer (a code of `TRANSIENT_CODES`) is sent again; the last one repeats. */
 export const TRANSIENT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 5000, 10_000, 30_000, 60_000])
 /** `status().stalled` is set from this attempt of a transient answer, or this many `rate_limited` answers in a row. */
 export const STALLED_AFTER = 3
@@ -21,8 +21,10 @@ export const STALLED_AFTER = 3
 export const RATE_RETRY_MAX_MS = 30_000
 // `server_error` is not here (a ruling for the merge with 3a): a hook that throws throws again, so the write is refused
 // and kept in the refused list, where the app can send it again. `hook_timeout` is not here for the same cause: the hook
-// limits count CPU time, so the same write runs past the same limit again.
-export const TRANSIENT_CODES: ReadonlySet<string> = new Set(['storage', 'server_busy'])
+// limits count CPU time, so the same write runs past the same limit again. `write_conflict` (Ferrobase plan dav-4,
+// Task 3e): a row that a guard read changed in each attempt of the server; the server ran nothing and did not keep it
+// with the key.
+export const TRANSIENT_CODES: ReadonlySet<string> = new Set(['storage', 'server_busy', 'write_conflict'])
 
 /** The frame limit before the first `ready` (the core does not import connection.ts). */
 const FIRST_MAX_FRAME_BYTES = 1_048_576

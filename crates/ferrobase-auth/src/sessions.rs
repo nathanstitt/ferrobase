@@ -598,6 +598,8 @@ impl Auth {
         }
         // A push device ends with the session that registered it: a lost phone gets no more pushes.
         tx.execute("DELETE FROM _push_devices WHERE session = ?1", [id])?;
+        // The step-up grants of the session end with it, at the same time (plan G16 PR 2, ruling 9).
+        crate::operator_grants::end_session_grants_in(tx, id, reason, now)?;
         let actor: Option<(Option<String>, Option<String>)> = tx
             .query_row("SELECT actor, actor_session FROM _sessions WHERE id = ?1 AND kind = 'impersonation'", [id], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -1438,8 +1440,10 @@ pub(crate) struct SignInLookup {
 /// The bound of the events of failed sign-ins of one user in a window (see [`Auth::failed_first_factor`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FailureBound {
-    limit: i64,
-    window_ms: i64,
+    /// The most rows in a window; past it one row counts the rest.
+    pub(crate) limit: i64,
+    /// The length of the window, in milliseconds.
+    pub(crate) window_ms: i64,
 }
 
 /// Whose failure an event of [`FailureBound`] records.
@@ -1542,8 +1546,9 @@ impl Auth {
     }
 }
 
-/// The source of a request, as an event row keeps it.
-pub(crate) fn source_of(request: &Request<'_>) -> Source {
+/// The source of a request, as an event row keeps it: the cut address and at most 256 characters of the user agent.
+#[must_use]
+pub fn source_of(request: &Request<'_>) -> Source {
     Source { ip: stored(request.ip), user_agent: request.user_agent.chars().take(256).collect() }
 }
 

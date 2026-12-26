@@ -148,14 +148,16 @@ fn settings_env_names() {
         ("auth.throttle.packageSessions", "FERROBASE_AUTH_THROTTLE_PACKAGE_SESSIONS"),
         ("auth.throttle.packageCodesPerEmail", "FERROBASE_AUTH_THROTTLE_PACKAGE_CODES_PER_EMAIL"),
         ("auth.packageSessions.maxPerUser", "FERROBASE_AUTH_PACKAGE_SESSIONS_MAX_PER_USER"),
+        ("operator.permissions", "FERROBASE_OPERATOR_PERMISSIONS"),
+        ("api.tokenStepUp", "FERROBASE_API_TOKEN_STEP_UP"),
     ];
     let keys: Vec<&str> = AuthSettings::KEYS.iter().map(|key| key.key).collect();
     assert_eq!(keys, expected.iter().map(|(key, _)| *key).collect::<Vec<_>>());
     for (key, name) in expected {
         assert_eq!(AuthSettings::env_name(key), name);
     }
-    // An unknown name of the two sections stops the load and is named, from each env source.
-    for name in ["FERROBASE_AUTH_X", "FERROBASE_HTTP_X"] {
+    // An unknown name of a section stops the load and is named, from each env source.
+    for name in ["FERROBASE_AUTH_X", "FERROBASE_HTTP_X", "FERROBASE_OPERATOR_X", "FERROBASE_API_X"] {
         for source in [layers(&[], &[(name, "1")], &[], Value::Null), layers(&[], &[], &[(name, "1")], Value::Null)] {
             let message = refused(&source);
             assert!(message.contains(name), "{message}");
@@ -218,6 +220,9 @@ fn settings_defaults() {
         (51, "auth.throttle.packageSessions", "30"),
         (52, "auth.throttle.packageCodesPerEmail", "5"),
         (53, "auth.packageSessions.maxPerUser", "1000"),
+        // Not rows of spec 24.3: the keys of the operator functions (plan G16 PR 2).
+        (0, "operator.permissions", "{}"),
+        (0, "api.tokenStepUp", "required"),
     ];
     let listed: std::collections::BTreeSet<&str> = rows.iter().map(|(_, key, _)| *key).collect();
     let keys: std::collections::BTreeSet<&str> = AuthSettings::KEYS.iter().map(|setting| setting.key).collect();
@@ -665,6 +670,9 @@ fn a_mistake_in_the_configuration_is_invalid_config() {
         layers(&[], &[], &[], json!({ "ferrobase": { "http": 1 } })),
         layers(&[], &[], &[], json!({ "ferrobase": { "http": { "nope": 1 } } })),
         layers(&[], &[], &[], json!({ "ferrobase": { "auth": { "nope": 1 } } })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "api": { "nope": 1 } } })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "operator": { "nope": 1 } } })),
+        layers(&[], &[], &[], json!({ "ferrobase": { "api": "off" } })),
         layers(&[], &[], &[], package(json!({ "secretKey": "x" }))),
         layers(&[("secretKey", "x")], &[], &[], Value::Null),
         layers(&[], &[], &[], json!({ "ferrobase": { "http": { "publicUrl": "https://other.example.test" } } })),

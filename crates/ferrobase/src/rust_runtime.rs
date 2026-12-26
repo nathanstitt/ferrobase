@@ -16,7 +16,7 @@ use ferrobase_config::{Layers, Registry};
 use ferrobase_convert::service::{BackgroundGate, Convert};
 use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
-use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
+use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError, WriteGuards};
 use ferrobase_js::push::AppPush;
 use ferrobase_js::{PackageConfig, PackageSecrets};
 use ferrobase_listen::{Accept, Accepted, ChannelAccept, ConnThrottle, MailTls, TlsMode};
@@ -25,6 +25,7 @@ use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{ChannelPublisher, PackageChannels, RustChannel, check_channels};
 use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryReader, EntrySource, EntryValues, decl_values};
+use ferrobase_packages::package_guard::PackageGuard;
 use ferrobase_packages::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers};
 use ferrobase_packages::package_rpc::{RustFunction, check_functions};
 use ferrobase_packages::package_tls::PackageTls;
@@ -490,6 +491,8 @@ pub struct RustRunning {
     /// The typed handles of the started packages (plan mail-1b, ruling 14), shared by each context of this start. The
     /// entry of a package goes out before its services stop.
     peers: HandleTable,
+    /// The write guards of the database (plan dav-4, Task 3c): the guard of a package goes out before its services stop.
+    guards: WriteGuards,
     /// The listeners of an org of a shard, by full name (plan 9-1, ruling 19); empty for `serve`.
     pub doors: ListenerDoors,
 }
@@ -529,6 +532,7 @@ impl RustRunning {
         channels: RustChannels,
         started: StartedPackages,
         peers: HandleTable,
+        guards: WriteGuards,
     ) -> RustRunning {
         RustRunning {
             states: Vec::new(),
@@ -538,6 +542,7 @@ impl RustRunning {
             channels,
             started,
             peers,
+            guards,
             doors: ListenerDoors::default(),
         }
     }
@@ -559,6 +564,8 @@ impl RustRunning {
         self.started.remove(name);
         // No other package gets a handle of a package that stops.
         self.peers.remove(name.as_str());
+        // No write runs the guard of a package that stops.
+        self.guards.remove(name);
         handle.stop().await;
         tracing::info!(event = "package_stopped", package = %name, "package_stopped: the services of the package {name} ended");
         true
@@ -572,6 +579,7 @@ impl RustRunning {
             self.channels.remove(package.as_str());
             self.started.remove(&package);
             self.peers.remove(package.as_str());
+            self.guards.remove(&package);
             handle.stop().await;
             tracing::info!(event = "package_stopped", package = %package, "package_stopped: the services of the package {package} ended");
         }
@@ -937,6 +945,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     let mut handles: Vec<(PackageName, PackageHandle)> = Vec::new();
     // Ruling 14: an entry only for a package that started; an inactive package and one that failed have none.
     let peers = HandleTable::default();
+    // The guard of a package is in the table of the database only while the package runs (plan dav-4, Task 3c).
+    let guards = database.write_guards().clone();
     // Each state is decided before any package starts: a stored secret that cannot be read then stops the start with no
     // package to stop. Each state is kept with its package, so no path between two starts can miss a state and return
     // with no stop of the started packages (final wave of mail-1b, item R34).
@@ -977,7 +987,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             let (plain, bound) = match split {
                 Ok(split) => split,
                 Err(error) => {
-                    RustRunning::stopping(handles, functions, channels, started, peers).stop().await;
+                    RustRunning::stopping(handles, functions, channels, started, peers, guards).stop().await;
                     return Err(error);
                 }
             };
@@ -1043,7 +1053,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                             untaken.join(", ")
                         );
                         handles.push((package.name.clone(), handle));
-                        RustRunning::stopping(handles, functions, channels, started, peers).stop().await;
+                        RustRunning::stopping(handles, functions, channels, started, peers, guards).stop().await;
                         return Err(crate::StartRefusal::new("listener_in_shard", message).into());
                     }
                     doors.extend(package_doors.into_iter().map(|door| (door.full, door.door)));
@@ -1056,9 +1066,13 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                     channels.install(&package.name, &cx, own_channels);
                     // The same for the offboard steps: a user delete runs none of a package that is not active.
                     started.add(&package.name, offboard_scope);
+                    // The same for the write guard: a write runs none of a package that is not active.
+                    if let Some(guard) = rust.guard(&cx) {
+                        guards.add(&package.name, Arc::new(PackageGuard::new(cx.clone(), guard)));
+                    }
                 }
                 Err(error) => {
-                    RustRunning::stopping(handles, functions, channels, started, peers).stop().await;
+                    RustRunning::stopping(handles, functions, channels, started, peers, guards).stop().await;
                     return Err(anyhow::anyhow!("package_start_failed: the package {} did not start: {error}", package.name));
                 }
             }
@@ -1077,6 +1091,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         channels,
         started,
         peers,
+        guards,
         doors: ListenerDoors(Arc::new(doors)),
     })
 }

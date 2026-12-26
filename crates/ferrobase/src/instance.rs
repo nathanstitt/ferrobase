@@ -300,7 +300,8 @@ impl Instance {
         let tls_settings = settings.tls.clone();
         let AuthServe { timer: auth_timer, api, opened } = auth;
         #[cfg(feature = "test-support")]
-        let (kill_writer, hold_job_ends) = (settings.test.kill_writer, settings.test.hold_job_ends);
+        let (kill_writer, hold_job_ends, hold_after_guards) =
+            (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.hold_after_guards);
         let (supervisor, shard_convert) = match &embedding {
             Embedding::Standalone { .. } | Embedding::Bound { .. } => (None, None),
             Embedding::Supervised { supervisor, convert, .. } => (Some(Arc::clone(supervisor)), Some(Arc::clone(convert))),
@@ -340,6 +341,7 @@ impl Instance {
             listeners,
             js_listeners,
             calls,
+            config,
         } = crate::start(app_dir, data, listen, source_maps, prebuilt, settings, parts).await?;
         let listener_port = match &embedding {
             Embedding::Standalone { .. } | Embedding::Supervised { .. } => {
@@ -369,6 +371,11 @@ impl Instance {
         // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
         // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
         let plain_http = http::serve_plain_http(&auth);
+        // The runs of operator functions that a stop left active end now, after the start marked the package operations
+        // and before a route serves (plan G16 PR 2, ruling 15). The notifier of the runs is one value of the instance.
+        let marking = database.clone();
+        ferrobase_log::spawn_blocking(move || crate::operator_http::mark_at_start(&marking)).await??;
+        let run_board = crate::operator_http::RunBoard::new();
         let mail = auth.clone();
         let auth_http = HttpState::new(auth, hub.clone()).with_plain_http(plain_http.clone());
         let url = listener_port.map(|port| format!("http://127.0.0.1:{port}"));
@@ -409,6 +416,44 @@ impl Instance {
         // (`Instance::kill_writer_for_tests`, `Instance::jobs_for_tests`).
         #[cfg(feature = "test-support")]
         let (kill_writer, hold_job_ends) = (kill_writer && port.is_some(), hold_job_ends && port.is_some());
+        #[cfg(feature = "test-support")]
+        if hold_after_guards && port.is_some() {
+            // A line `arm` holds the next user's write after its guards (the writes of the setup of a test run before
+            // it). Each other line lets the oldest held write go on. An arm before the release of the write before it
+            // holds the next attempt of that write (plan dav-4, Task 3e). The end of stdin, or a database that has gone,
+            // ends the seam and lets each held write go on.
+            let held = Arc::downgrade(&database);
+            ferrobase_log::spawn(async move {
+                let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                let mut releases: std::collections::VecDeque<std::sync::mpsc::Sender<()>> = std::collections::VecDeque::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    if line.trim() != "arm" {
+                        if let Some(release) = releases.pop_front() {
+                            let _ = release.send(());
+                        }
+                        continue;
+                    }
+                    let Some(ferrobase_data::GuardHold { reached, release }) =
+                        held.upgrade().map(|database| database.hold_after_guards_for_tests(1))
+                    else {
+                        return;
+                    };
+                    tracing::info!(event = "guards_armed", "the next write after its guards waits (--test-hold-after-guards)");
+                    ferrobase_log::spawn_blocking(move || {
+                        if reached.recv().is_ok() {
+                            tracing::info!(event = "guards_held", "a write waits after its guards (--test-hold-after-guards)");
+                        }
+                    });
+                    releases.push_back(release);
+                }
+            });
+        }
         #[cfg(feature = "test-support")]
         if kill_writer {
             let killed = database.clone();
@@ -534,13 +579,26 @@ impl Instance {
             let (live, database, calls) = (Arc::downgrade(&live), Arc::downgrade(&database), Arc::downgrade(&calls));
             Arc::new(move || {
                 let (live, database, calls) = (live.upgrade()?, database.upgrade()?, calls.upgrade()?);
-                let code: Arc<dyn ferrobase_data::ServerCode> = live.current().pool.clone();
-                Some(data_http::ApiBackend { database, code, calls })
+                let pool = live.current().pool.clone();
+                let build = pool.current_build();
+                let code: Arc<dyn ferrobase_data::ServerCode> = pool;
+                Some(data_http::ApiBackend { database, code, calls, build })
             })
+        };
+        // The operator routes (plan G16 PR 2) hold the auth service weakly, as the other sources of the routes do.
+        let operator_auth: crate::operator_http::AuthSource = {
+            let auth = Arc::downgrade(&mail);
+            Arc::new(move || auth.upgrade())
         };
         let data_routes = data_http::router(Arc::new(
             data_http::DataApi::new(data_backend, Arc::new(routes_http::AuthRouteCaller::of(&mail)), plain_http.clone(), data_clock)
-                .with_files(file_service),
+                .with_files(file_service)
+                .with_operator(Arc::new(
+                    crate::operator_http::OperatorService::new(operator_auth)
+                        .with_board(run_board)
+                        .with_data_dir(data.to_path_buf())
+                        .with_config(config),
+                )),
         ));
         let routes = routes.merge(file_routes).merge(push_routes).merge(help_routes).merge(data_routes);
         #[cfg(feature = "test-support")]

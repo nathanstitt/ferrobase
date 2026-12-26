@@ -508,9 +508,9 @@ fn p7_changes_follow_the_address_check() {
 }
 
 /// A session with no hooks: its guard is that of `CountedGuard`.
-struct NoHooks(HookTable);
+struct EmptySession(HookTable);
 
-impl HookSession for NoHooks {
+impl HookSession for EmptySession {
     fn table(&self) -> &HookTable {
         &self.0
     }
@@ -525,7 +525,7 @@ struct CountedGuard(Arc<AtomicUsize>);
 
 impl ServerCode for CountedGuard {
     fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
-        Ok(Some(Box::new(NoHooks(HookTable::default()))))
+        Ok(Some(Box::new(EmptySession(HookTable::default()))))
     }
 
     fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
@@ -783,6 +783,7 @@ fn the_codes_of_the_refusals() {
         (DataError::Conflict, "conflict"),
         (DataError::Validation { field: None, message: "m".into() }, "invalid_row"),
         (DataError::Stale, "stale"),
+        (DataError::WriteConflict, "write_conflict"),
         (DataError::Busy, "server_busy"),
         (address("x/y"), "collection_not_addressable"),
         (DataError::Storage("s".into()), "storage"),
@@ -868,4 +869,120 @@ fn find_within_reads_as_the_user_and_checks_the_address() {
     // Twin of the address check: a collection that crm may not address is refused, and its own collection passes.
     assert_eq!(data.find_within("other/things", None, &[], 50, max).err(), Some(address("other/things")));
     assert!(data.find_within("crm/deals", None, &[], 1, max).is_ok());
+}
+
+/// A test guard of `dav` that covers each write and counts its checks.
+struct CountingGuard {
+    checks: Arc<AtomicUsize>,
+}
+
+impl ferrobase_packages::package_guard::RustGuard for CountingGuard {
+    fn covers(&self, _collection: &str, _operation: ferrobase_data::Operation) -> bool {
+        true
+    }
+
+    fn check(
+        &self,
+        _data: &PackageData,
+        _input: &ferrobase_packages::package_guard::GuardInput<'_>,
+    ) -> Result<(), ferrobase_packages::package_guard::GuardRefusal> {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Plan dav-4, Task 3c, fix round 2, item 1 (fail closed with no pool): the guard of `dav` covers `crm/deals`, which a
+/// registry entry of the pool maps to `dav`. When the pool is gone, the address cannot be decided (the entries cannot be
+/// read): the write is still covered, and the check fails it with `server_error` without a call of the guard. The twins:
+/// with the pool, the write is covered and the guard checks it; `other/things` (no entry maps it to `dav`) and the core
+/// `users` are never covered.
+#[test]
+fn a_package_guard_with_no_pool_fails_closed() {
+    use ferrobase_data::{GuardedOp, Operation, Origin, WriteGuard};
+    use ferrobase_packages::package_guard::PackageGuard;
+    let fx = open();
+    let pool = Arc::new(Mutex::new(Some(entry_values(1, access(), p5_values()))));
+    let source = pool.clone();
+    let entries: EntrySource = Arc::new(move || source.lock().unwrap().clone());
+    let cx = Arc::new(context_with(&fx, "dav", no_server_code(), entries));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let guard = PackageGuard::new(cx, Arc::new(CountingGuard { checks: checks.clone() }));
+    let collection = |address: &str| CollectionName::parse(address).unwrap();
+    let (deals, things, users) = (collection("crm/deals"), collection("other/things"), collection("users"));
+    let user = alice();
+    let origin = Origin::new("r1".into(), Some(user.clone()));
+    let values = row(&[("id", text(&test_id("g1"))), ("owner", text(user.id.as_str())), ("title", text("t"))]);
+    let op = GuardedOp { user: &user, origin: &origin, collection: &deals, operation: Operation::Create, values: Some(&values), old: None };
+
+    assert!(guard.covers(&deals, Operation::Create), "the entry maps crm/deals to dav");
+    assert_eq!(guard.check(&op), Ok(()));
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "the guard checked the write");
+    assert!(!guard.covers(&things, Operation::Create), "no entry maps other/things to dav");
+    assert!(!guard.covers(&users, Operation::Create), "a core collection is never covered");
+
+    *pool.lock().unwrap() = None;
+    assert!(guard.covers(&deals, Operation::Create), "with no pool the address cannot be decided: the write is covered");
+    assert!(matches!(guard.check(&op), Err(WriteError::ServerError(_))), "the write fails closed");
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "the guard was not called");
+    let other = GuardedOp { collection: &things, ..op };
+    assert!(guard.covers(&things, Operation::Create), "with no pool no entry can say that other/things is not of dav");
+    assert!(matches!(guard.check(&other), Err(WriteError::ServerError(_))), "a write of other/things fails closed too");
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "the guard was not called for other/things");
+    assert!(!guard.covers(&users, Operation::Create), "a core collection is never covered, also with no pool");
+}
+
+/// The longest wait of a test for an event; only a failure waits so long.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// A write guard of the core table that covers each update of `crm/deals` and counts its checks.
+struct CountingUpdates(Arc<AtomicUsize>);
+
+impl ferrobase_data::WriteGuard for CountingUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        collection.to_string() == "crm/deals" && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Runs `write` on its own thread and holds it after its guards; then retitles `d-alice` with full authority (a change of
+/// the guarded row after the guards read it), lets the write go on, and gives its result.
+fn with_one_conflict<T: Send + 'static>(fx: &Fx, write: impl FnOnce() -> T + Send + 'static) -> T {
+    let hold = fx.db.hold_after_guards_for_tests(1);
+    let writer = ferrobase_spawn::spawn_thread(write);
+    hold.reached.recv_timeout(HANG_GUARD).expect("the write reaches the hold after its guards");
+    let deals = CollectionName::parse("crm/deals").unwrap();
+    let set = row(&[("title", text("between"))]);
+    fx.db.write_as(&Authority::Full, vec![Op::Update { collection: deals, id: RowId::from(test_id("d-alice")), set }]).unwrap();
+    hold.release.send(()).unwrap();
+    writer.join().unwrap()
+}
+
+/// Plan dav-4, Task 3d (the Rust user handle): a row that the guards of a write read changes before the writer reaches
+/// the write. The writer refuses it with `write_conflict`, and the handle runs the guards again on the new row and
+/// writes: the guard checks two times, and the write is stored over the other change. `batch_also` does the same, and
+/// its `also` step runs one time and commits with the ops.
+#[test]
+fn a_user_handle_write_runs_its_guards_again_after_a_conflict() {
+    let fx = open();
+    let checks = Arc::new(AtomicUsize::new(0));
+    fx.db.write_guards().add(&package("counting"), Arc::new(CountingUpdates(checks.clone())));
+    let cx = notes_context(&fx);
+
+    let data = cx.as_user(alice()).unwrap();
+    let written = with_one_conflict(&fx, move || data.update("crm/deals", &test_id("d-alice"), row(&[("title", text("mine"))]), None));
+    assert_eq!(written.map(|row| row.get("title").cloned()), Ok(Some(text("mine"))), "the retry wrote");
+    assert_eq!(checks.load(Ordering::SeqCst), 2, "the guard ran again on the new row");
+    assert_eq!(deal_title(&fx, "d-alice"), Some(text("mine")));
+
+    let data = cx.as_user(alice()).unwrap();
+    let also = with_one_conflict(&fx, move || data.batch_also(vec![retitle("d-alice", "both")], add_note("once")));
+    let (rows, count) = also.unwrap().unwrap();
+    assert_eq!((titles(&rows), count), (vec!["both".to_string()], 1), "the retry wrote the ops and ran the step");
+    assert_eq!(notes(&fx), ["once"], "the also step ran one time");
+    assert_eq!(checks.load(Ordering::SeqCst), 4, "the guard of the batch ran again");
+    assert_eq!(deal_title(&fx, "d-alice"), Some(text("both")));
 }

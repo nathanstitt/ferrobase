@@ -1529,3 +1529,64 @@ jobs.define('add', async () => {
     assert_eq!(names, ["invalid_row"]);
     assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
 }
+
+/// A test guard that covers the updates of `notes/results` and lets each pass: a `db.as(user)` update then records the
+/// version of its row, and the writer checks it.
+struct PassUpdates;
+
+impl ferrobase_data::WriteGuard for PassUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == results() && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), ferrobase_data::WriteError> {
+        Ok(())
+    }
+}
+
+/// A job that updates the result `payload.id` as the user `payload.user` with its attempt. A failed write throws again
+/// with its code in the message, so the stored error of the run names the code.
+const GUARDED_UPDATE: &str = "jobs.define('guarded', async ({ job, payload }) => {
+    try {
+        await db.as(payload.user).update('notes/results', payload.id, { text: 'mine', attempt: job.attempt })
+    } catch (error) {
+        throw new Error('code ' + error.code)
+    }
+})
+";
+
+/// Plan dav-4, Task 3e: the guarded row of a `db.as(user)` write of a job changes in each of the 3 attempts of the write
+/// of run 1. The write throws `write_conflict`, so run 1 fails (a `job_attempt_failed` event and the stored error), and
+/// the job runs again by its retry rule: run 2 (after the first delay, 10 s) commits, and the job row goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_whose_guarded_row_changes_in_each_attempt_fails_its_run_and_runs_again() {
+    let server = server_with_jobs(SCHEMA, GUARDED_UPDATE);
+    let id = test_id("r1");
+    let row = [("id".to_string(), Value::Text(id.clone())), ("name".to_string(), Value::Text("guarded".to_string()))].into();
+    server.db.write_as(&Authority::Full, vec![ferrobase_data::Op::Insert { collection: results(), row }]).unwrap();
+    server.db.write_guards().add(&PackageName::parse("passes").unwrap(), Arc::new(PassUpdates));
+    let hold = server.db.hold_after_guards_for_tests(3);
+    server.enqueue("guarded", &format!(r#"{{"user":{{"id":"{}","role":"member"}},"id":"{id}"}}"#, test_id("alice")));
+    let (db, changed) = (server.db.clone(), id.clone());
+    let between = ferrobase_log::spawn_blocking(move || {
+        for number in 0..3 {
+            hold.reached.recv_timeout(HANG_GUARD).expect("the write reaches the hold after its guards");
+            let set = [("text".to_string(), Value::Text(format!("between {number}")))].into();
+            let op = ferrobase_data::Op::Update { collection: results(), id: ferrobase_data::RowId::from(changed.clone()), set };
+            db.write_as(&Authority::Full, vec![op]).unwrap();
+            hold.release.send(()).unwrap();
+        }
+    });
+    assert!(between.await.is_ok(), "the writes between the attempts");
+    server.idle().await;
+    let row = server.job_row("guarded");
+    assert_eq!((row.state.as_str(), row.attempts), ("waiting", 1), "{row:?}");
+    assert!(row.error.as_deref().is_some_and(|error| error.starts_with("code write_conflict")), "{row:?}");
+    assert_eq!(server.attempts_failed("guarded").len(), 1);
+    assert_eq!(server.results(), [("guarded".to_string(), None, Some("between 2".to_string()))], "run 1 wrote nothing");
+
+    server.advance(ms(10_000));
+    server.idle().await;
+    assert_eq!(server.results(), [("guarded".to_string(), Some(2), Some("mine".to_string()))], "run 2 committed");
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}

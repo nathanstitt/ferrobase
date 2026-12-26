@@ -1,8 +1,9 @@
-//! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12) and of a calendar (plan dav-3
-//! ruling 14, `crate::sync::calendar_sync`). The file home and the root folder of an entry are not one scope, so they do
-//! not support it (403 `supported-report`), and no other report of a file resource exists in dav-2. A `Depth` other than
-//! `0` is 400 (RFC 6578 section 3.2). A CalDAV `calendar-query`
-//! goes to [`crate::caldav::query`], a `calendar-multiget` to [`crate::caldav::multiget`], and `expand-property`,
+//! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12), of a calendar (plan dav-3
+//! ruling 14, `crate::sync::calendar_sync`) and of an address book (`crate::sync::book_sync`). The file home and the root
+//! folder of an entry are not one scope, so they do not support it (403 `supported-report`), and no other report of a
+//! file resource exists in dav-2. A `Depth` other than `0` is 400 (RFC 6578 section 3.2). A CalDAV `calendar-query`
+//! goes to [`crate::caldav::query`], a `calendar-multiget` to [`crate::caldav::multiget`], an `addressbook-query` to
+//! [`crate::carddav::query`], an `addressbook-multiget` to [`crate::carddav::multiget`], and `expand-property`,
 //! `principal-property-search` and `principal-search-property-set` to [`crate::principal_reports`].
 
 use axum::body::Body;
@@ -15,8 +16,8 @@ use crate::methods::{Target, xml_body};
 use crate::path::{DavPath, Href};
 use crate::props::prop_values;
 use crate::resolve::{Resource, text_of};
-use crate::sync::{SyncMember, SyncScope, calendar_sync, sync_collection};
-use crate::xml::names::{NS_CALDAV, NS_DAV};
+use crate::sync::{SyncMember, SyncScope, book_sync, calendar_sync, sync_collection};
+use crate::xml::names::{NS_CALDAV, NS_CARDDAV, NS_DAV};
 use crate::xml::read::{PropRequest, RequestBody};
 use crate::xml::write::{MsResponse, Multistatus, multistatus_close};
 
@@ -49,8 +50,8 @@ fn check_level(level: &str) -> Result<(), DavError> {
 /// The answer of a `REPORT`.
 ///
 /// # Errors
-/// 403 `supported-report` for an unknown report, or for a `sync-collection` of a resource that is not a folder or a
-/// calendar; 403 `sync-traversal-supported` for the level `infinite`; 403 `valid-sync-token`; 400 for a bad depth,
+/// 403 `supported-report` for an unknown report, or for a `sync-collection` of a resource that is not a folder, a
+/// calendar or an address book; 403 `sync-traversal-supported` for the level `infinite`; 403 `valid-sync-token`; 400 for a bad depth,
 /// level or body; the refusals of `calendar-query`, `calendar-multiget` and the principal reports; the refusals of the
 /// reads.
 pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
@@ -60,6 +61,8 @@ pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Res
         match (name.ns.as_str(), name.local.as_str()) {
             (NS_CALDAV, "calendar-query") => return crate::caldav::query::calendar_query(target, headers, raw).await,
             (NS_CALDAV, "calendar-multiget") => return crate::caldav::multiget::calendar_multiget(target, headers, raw).await,
+            (NS_CARDDAV, "addressbook-query") => return crate::carddav::query::addressbook_query(target, headers, raw).await,
+            (NS_CARDDAV, "addressbook-multiget") => return crate::carddav::multiget::addressbook_multiget(target, headers, raw).await,
             (NS_DAV, "expand-property") => return crate::principal_reports::expand_property(target, raw).await,
             (NS_DAV, "principal-property-search") => return crate::principal_reports::principal_property_search(target, raw).await,
             (NS_DAV, "principal-search-property-set") => return crate::principal_reports::principal_search_property_set(target).await,
@@ -76,6 +79,12 @@ pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Res
         check_depth(headers)?;
         check_level(&level)?;
         let body = calendar_sync(target, calendar, path_user, token.as_deref(), limit, props).await?;
+        return Ok(multistatus_close(body));
+    }
+    if let (Resource::Book(book), DavPath::Book { user: path_user, .. }) = (resource, path) {
+        check_depth(headers)?;
+        check_level(&level)?;
+        let body = book_sync(target, book, path_user, token.as_deref(), limit, props).await?;
         return Ok(multistatus_close(body));
     }
     let (Resource::Folder(entry, row), DavPath::Files { user: path_user, entry: path_entry, names }) = (resource, path) else {

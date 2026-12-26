@@ -1,17 +1,19 @@
-//! `COPY` and `MOVE` of a calendar object (spec 14.4, 16.1; RFC 4918 sections 9.8 and 9.9; ruling 9).
+//! `COPY` and `MOVE` of a calendar object or a card (spec 14.4, 16.1; RFC 4918 sections 9.8 and 9.9; ruling 9). The
+//! words "calendar" and "object" below apply to an address book and a card too.
 //!
-//! The target is an object path of the same user and the same entry: a path of another entry or outside the calendars is
-//! 502 `dav_cross_entry`, a path of another user 403 `dav_bad_destination`, the path of the source 403 `dav_same_target`,
-//! and a path whose calendar the user cannot read or that is missing 409 `dav_parent_missing`.
+//! The target is an object path of the same user and the same entry: a path of another entry or outside the parents of
+//! the entry is 502 `dav_cross_entry`, a path of another user 403 `dav_bad_destination`, the path of the source 403
+//! `dav_same_target`, and a path whose calendar the user cannot read or that is missing 409 `dav_parent_missing`.
 //!
 //! - A COPY is a PUT of the stored text of the source into the target calendar ([`super::put`]): the check of the codec,
 //!   the UID check, the locks, the rule, the `beforeWrite` hook and the write. A COPY into the calendar of the source is
 //!   409 `no-uid-conflict` with the href of the source: the copy would have the UID of the source.
 //! - A MOVE updates `parent` and `href` of the row with the row version. The rule of the update as the user and
 //!   `can_create` of the row in the target calendar hold (403 `need-privileges`), the UID is free in the target calendar
-//!   (409 `no-uid-conflict`), the locks of the source, the target and the two calendars pass, the `beforeWrite` hook of
-//!   the target and the `beforeDelete` hook of a replaced row pass. The UID check runs again under the gate of the write
-//!   (S22). A stale row is read and checked again one time, then 409.
+//!   (409 `no-uid-conflict`), the locks of the source, the target and the two calendars pass, each member of a group card
+//!   names a card of the target book that the user reads (403 `dav_group_member_invalid`; dav-4 ruling 11; after the
+//!   rule), the `beforeWrite` hook of the target and the `beforeDelete` hook of a replaced row pass. The UID check runs
+//!   again under the gate of the write (S22). A stale row is read and checked again one time, then 409.
 //!
 //! With `Overwrite: F` a row at the target is 412; with `Overwrite: T` the row is removed in the same transaction, with
 //! the checks of a DELETE. The answer is 201, or 204 when a row was replaced.
@@ -27,10 +29,11 @@ use super::delete::{ObjectRemoval, removal};
 use super::mark::{mark_is_current, mark_of};
 use super::put::{Mode, Place, Store, check_text, index_columns, other_of_uid, uid_conflict, values_of};
 use super::{CodecCtx, IndexValues, ObjectEntry, PutOutcome, deleted_holders};
+use crate::carddav::home::row_is_group;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, refusal, user_data, version_of, write_refusal};
-use crate::hooks::{HookEvent, KIND_CALENDARS, call_hook};
+use crate::hooks::{HookEvent, call_hook};
 use crate::locks::{LockTarget, lock_path};
 use crate::methods::{Target, lock};
 use crate::path::DavPath;
@@ -46,7 +49,7 @@ fn parent_missing() -> DavError {
     refusal(409, "dav_parent_missing")
 }
 
-/// The answer of a COPY (`moved` false) or a MOVE of the calendar object of `target` to `destination`.
+/// The answer of a COPY (`moved` false) or a MOVE of the calendar object or the card of `target` to `destination`.
 ///
 /// # Errors
 /// As the module says; 503 and 500 for the reads and the writes.
@@ -58,11 +61,15 @@ pub async fn copy_or_move(
     moved: bool,
 ) -> Result<Response, DavError> {
     let source = Place::of(target.path, target.resource)?;
-    let entry = ObjectEntry::of_calendar(&source.calendar().entry);
-    let (
+    let entry = source.entry();
+    let ((
         DavPath::CalObject { user: own, entry: name, parent: segment, href },
         DavPath::CalObject { parent: source_segment, href: source_href, .. },
-    ) = (&destination, target.path)
+    )
+    | (
+        DavPath::Card { user: own, entry: name, parent: segment, href },
+        DavPath::Card { parent: source_segment, href: source_href, .. },
+    )) = (&destination, target.path)
     else {
         return Err(cross_entry());
     };
@@ -105,22 +112,24 @@ async fn copy_object(
 ) -> Result<PutOutcome, DavError> {
     let row = source.row().ok_or_else(crate::resolve::not_found)?;
     let mut place = place_of(target, destination).await?;
-    if place.calendar().parent_id == source.calendar().parent_id {
+    if place.parent_id() == source.parent_id() {
         return Err(uid_conflict(target, entry, source, row));
     }
     // The text of GET (spec 16.2, 16.3): the stored text, or the text built or merged from the values of the web app.
-    let text = super::get::calendar_text(target, source.calendar(), row).await?.bytes;
-    let raw = String::from_utf8(text).map_err(|_| crate::caldav::series::invalid_data())?;
+    let text = source.text(target, row).await?.bytes;
+    let raw = String::from_utf8(text).map_err(|_| entry.invalid_data())?;
     let new_id = new_row_id(target.state)?;
-    let mut checked = check_text(target, entry, place.calendar(), raw, &new_id).await?;
+    // The copy is a group when the source row is one by its `kind` column (fix round 2 of Task 3).
+    let group = row_is_group(entry, row);
+    let mut checked = check_text(target, entry, place.zone(), raw, &new_id, group).await?;
     let store = Store { target, entry, headers, mode: Mode::Copy { overwrite }, new_id: new_id.clone() };
     for attempt in 0..2 {
         if attempt > 0 {
             place = place_of(target, destination).await?;
             // As in `put_object`: the index read the zone of the calendar, and a zone that changed since gives another
             // index (final review B, minor 2).
-            if place.calendar().zone() != checked.zone {
-                checked = check_text(target, entry, place.calendar(), checked.text.clone(), &new_id).await?;
+            if place.zone() != checked.zone {
+                checked = check_text(target, entry, place.zone(), checked.text.clone(), &new_id, group).await?;
             }
         }
         if let Some(outcome) = store.attempt(&place, &checked, Vec::new()).await? {
@@ -176,7 +185,7 @@ impl Mover<'_> {
         let uid = text_of(row, uid_column).unwrap_or_default().to_string();
         let mut own = vec![id.clone()];
         own.extend(existing.map(id_of).transpose()?);
-        let parent = place.calendar().parent_id.clone();
+        let parent = place.parent_id().to_string();
         if !uid.is_empty() {
             let (data, read_entry, read_parent, read_uid, read_own) =
                 (user_data(state, user)?, entry.clone(), parent.clone(), uid.clone(), own.clone());
@@ -204,6 +213,8 @@ impl Mover<'_> {
             set.extend(index_columns(entry, values, mark));
         }
         self.check_rule(&id, row, &set).await?;
+        // After the rule: a user with no write right learns nothing of the members.
+        self.check_members(row, &parent).await?;
         let replaced: Option<ObjectRemoval> = match existing {
             Some(existing) => Some(removal(self.target, entry, existing).await?),
             None => None,
@@ -213,7 +224,7 @@ impl Mover<'_> {
         let shown: Map<String, Json> =
             set.iter().map(|(column, value)| (column.clone(), serde_json::to_value(value).unwrap_or(Json::Null))).collect();
         let input = json!({
-            "kind": KIND_CALENDARS,
+            "kind": entry.hook_kind(),
             "entry": entry.name,
             "user": user.id.as_str(),
             "resource": id,
@@ -288,8 +299,9 @@ impl Mover<'_> {
     async fn index_in(&self, source: &Place, place: &Place, row: &Row, id: &str) -> Result<Option<(IndexValues, String)>, DavError> {
         let entry = self.entry;
         let raw = entry.raw_of(row);
-        let zone = place.calendar().zone();
-        if zone == source.calendar().zone() || raw.is_empty() {
+        // A card has no zone, so a MOVE of a card keeps its index columns.
+        let zone = place.zone();
+        if zone == source.zone() || raw.is_empty() {
             return Ok(None);
         }
         // The mark reads the RRULE with `calcard` (`normalize_rrule`): it runs in `resolve::blocking` (S35).
@@ -313,6 +325,35 @@ impl Mover<'_> {
                 tracing::warn!(event = "dav_move_index_kept", entry = %entry.name, row = %id, "a stored text gave no index: the MOVE keeps its columns");
                 Ok(None)
             }
+        }
+    }
+
+    /// 403 `dav_group_member_invalid` unless each member of a group card `row` names a live card of the target book
+    /// `parent` that the user reads (ruling 11, as for a PUT and a COPY). The members come from the stored text: the web
+    /// app has no index key for them. The card is a group by a kind line of its text or by its `kind` column (fix round
+    /// 2 of Task 3). A row with no stored text has no members, and a stored text that does not parse is not refused (a
+    /// MOVE does not refuse a text that a PUT accepted; fix round 2 of dav-3).
+    async fn check_members(&self, row: &Row, parent: &str) -> Result<(), DavError> {
+        let Target { state, user, .. } = *self.target;
+        let entry = self.entry;
+        let raw = entry.raw_of(row);
+        if !entry.is_card() || raw.is_empty() {
+            return Ok(());
+        }
+        let (text, group) = (raw.to_string(), row_is_group(entry, row));
+        let members = blocking(move || match crate::carddav::index::parse_card(&text) {
+            Ok(card) => crate::carddav::index::checked_members(&card, group),
+            Err(_) => Ok(Vec::new()),
+        })
+        .await?;
+        if members.is_empty() {
+            return Ok(());
+        }
+        let (data, read_entry, book) = (user_data(state, user)?, entry.clone(), parent.to_string());
+        if blocking(move || crate::carddav::home::members_readable(&data, &read_entry, &book, &members)).await? {
+            Ok(())
+        } else {
+            Err(crate::carddav::home::group_member_invalid())
         }
     }
 
