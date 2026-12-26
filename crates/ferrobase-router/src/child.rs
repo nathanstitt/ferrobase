@@ -464,18 +464,40 @@ impl Drop for Unreaped {
 pub(crate) enum Program {
     /// The program of the spec (`--ferrobase-bin`), by its path.
     Path,
-    /// The open file of a binary of `bin/` that passed its checks ([`crate::binaries::Binaries::check`]). The child
-    /// starts from that open file (`/proc/self/fd/<n>`), so no name is looked up between the check and the `exec`.
+    /// The open file of a binary of `bin/` that passed its checks ([`crate::binaries::Binaries::check`]). On Linux the
+    /// child starts from that open file (`/proc/self/fd/<n>`), so no name is looked up between the check and the `exec`;
+    /// elsewhere it starts from the path of the binary ([`execs_open_file`]).
     Verified {
         /// The open file (close-on-exec).
         file: std::os::fd::OwnedFd,
     },
 }
 
-/// The path of the open file `fd` for an `exec`: a link of the kernel to the open file, not a name in a directory.
-fn fd_path(fd: &std::os::fd::OwnedFd) -> std::path::PathBuf {
-    let raw = std::os::fd::AsRawFd::as_raw_fd(fd);
-    if cfg!(target_os = "linux") { format!("/proc/self/fd/{raw}").into() } else { format!("/dev/fd/{raw}").into() }
+/// Whether the OS `os` ([`std::env::consts::OS`]) can `exec` an open file. Only Linux can: macOS refuses `execve` of
+/// `/dev/fd/<n>`.
+pub(crate) fn execs_open_file(os: &str) -> bool {
+    os == "linux"
+}
+
+/// The command of a checked binary at the path `checked` with the open file `file`, on the OS `os`. Where the OS can
+/// `exec` an open file, the command names that file, so no name is looked up between the check and the `exec`, and the
+/// descriptor that the child inherits comes back too. Elsewhere the command names `checked`: the owner of `bin/` can
+/// swap the file between the check and the `exec`.
+fn verified_command(
+    os: &str,
+    checked: &std::path::Path,
+    file: &std::os::fd::OwnedFd,
+) -> nix::Result<(tokio::process::Command, Option<std::os::fd::OwnedFd>)> {
+    if !execs_open_file(os) {
+        return Ok((tokio::process::Command::new(checked), None));
+    }
+    // A copy of the descriptor with no close-on-exec is the one that the child gets (a script needs it after the
+    // `exec`, as its interpreter opens the path).
+    let inherited = nix::unistd::dup(file)?;
+    let raw = std::os::fd::AsRawFd::as_raw_fd(&inherited);
+    let mut command = tokio::process::Command::new(format!("/proc/self/fd/{raw}"));
+    command.arg0(checked);
+    Ok((command, Some(inherited)))
 }
 
 /// Starts the child of `spec`, in `cgroup` when given (the pid goes to `cgroup.procs` before this returns). `on_free`
@@ -495,29 +517,23 @@ pub(crate) fn start(
     fault: Option<StartFault>,
     (on_exit, on_free): (impl FnOnce() + Send + 'static, impl FnOnce() + Send + 'static),
 ) -> Result<Started, PrivError> {
-    // A binary of `bin/` starts from its open file. A copy of the descriptor with no close-on-exec is the one that the
-    // child gets (a script needs it after the `exec`, as its interpreter opens the path); it is open only during this
-    // call, and each spawn of the engine holds the lock of the spawns, so no other child of the process inherits it.
+    // The descriptor that a child inherits is open only during this call, and each spawn of the engine holds the lock
+    // of the spawns, so no other child of the process inherits it. For a binary of `bin/`, `spec.program` is its path.
     let (mut command, inherited) = match &program {
         Program::Path => (tokio::process::Command::new(&spec.program), None),
-        Program::Verified { file } => {
-            let inherited = match nix::unistd::dup(file) {
-                Ok(inherited) => inherited,
-                Err(errno) => {
-                    let error = std::io::Error::from(errno);
-                    tracing::warn!(error = %error, "the descriptor of a binary cannot be copied for its child");
-                    if let Some(cgroup) = cgroup {
-                        cgroup.remove();
-                    }
-                    on_free();
-                    on_exit();
-                    return Err(PrivError::io("copy the descriptor of a binary", &error));
+        Program::Verified { file } => match verified_command(std::env::consts::OS, &spec.program, file) {
+            Ok(command) => command,
+            Err(errno) => {
+                let error = std::io::Error::from(errno);
+                tracing::warn!(error = %error, "the descriptor of a binary cannot be copied for its child");
+                if let Some(cgroup) = cgroup {
+                    cgroup.remove();
                 }
-            };
-            let mut command = tokio::process::Command::new(fd_path(&inherited));
-            command.arg0(&spec.program);
-            (command, Some(inherited))
-        }
+                on_free();
+                on_exit();
+                return Err(PrivError::io("copy the descriptor of a binary", &error));
+            }
+        },
     };
     command
         .args(&spec.args)
@@ -637,4 +653,26 @@ pub(crate) fn start(
         .await;
     });
     Ok(Started { pid, lines, exit, control })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsString, fs::File, os::fd::AsRawFd as _, os::fd::OwnedFd, path::Path};
+
+    use super::verified_command;
+
+    /// The `exec` of a checked binary: of its open file on Linux, of its path on an OS that cannot do that.
+    #[test]
+    fn a_checked_binary_starts_from_its_path_only_off_linux() {
+        let file = OwnedFd::from(File::open("/dev/null").unwrap());
+        let checked = Path::new("/root-of-the-test/bin/ferrobase-aa");
+
+        let (command, inherited) = verified_command("macos", checked, &file).unwrap();
+        assert_eq!(command.as_std().get_program(), checked.as_os_str());
+        assert!(inherited.is_none());
+
+        let (command, inherited) = verified_command("linux", checked, &file).unwrap();
+        let number = inherited.unwrap().as_raw_fd();
+        assert_eq!(command.as_std().get_program(), OsString::from(format!("/proc/self/fd/{number}")).as_os_str());
+    }
 }

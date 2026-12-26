@@ -8,11 +8,12 @@
 //! set-user-id or set-group-id bit, one link, on a mount with no `noexec`. The SHA-256 of the bytes that are read from
 //! that descriptor must be the hex of the name. A table `hash → (dev, ino, size, mtime, ctime)` keeps the verdict of
 //! the hash of each file, good or bad, so a file that does not change is hashed once; a file with other facts is
-//! hashed again. The child is started from the same open file (`/proc/self/fd/<n>`), so no name is looked up again
-//! between the check and the `exec`.
+//! hashed again. On Linux the child is started from the same open file (`/proc/self/fd/<n>`), so no name is looked up
+//! again between the check and the `exec`. macOS (development only) cannot `exec` an open file: there the child is
+//! started by the path of the binary, and the owner of `bin/` can swap the file between the check and the `exec`.
 //!
-//! The trust model: the check binds the inode, not the bytes, and only the owner of `bin/` (root in `Helper` mode) can
-//! change a binary. Two gaps stay, and only that owner can use them. A process that opened the file for writing before
+//! The trust model on Linux: the check binds the inode, not the bytes, and only the owner of `bin/` (root in `Helper`
+//! mode) can change a binary. Two gaps stay, and only that owner can use them. A process that opened the file for writing before
 //! a `chown` or `chmod`, and that closes that descriptor between the hash and the `exec`, can change the bytes (a write
 //! descriptor that stays open makes the `exec` fail with `ETXTBSY`). And a write of the same size in the same tick of
 //! the file system clock keeps the stamp (kernels before 6.13 have coarse timestamps), so the cached verdict stays.

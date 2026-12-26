@@ -185,7 +185,8 @@ pub struct Layout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildSpec {
     /// The program: the `ferrobase` binary, or the binary `bin/ferrobase-<hex>` that the form names. For a binary of
-    /// `bin/` it is the first argument (`argv[0]`) only: the child starts from the open file that passed its check.
+    /// `bin/`, on Linux, it is the first argument (`argv[0]`) only: the child starts from the open file that passed its
+    /// check. Elsewhere the child starts by this path.
     pub program: PathBuf,
     /// The arguments, in order.
     pub args: Vec<OsString>,

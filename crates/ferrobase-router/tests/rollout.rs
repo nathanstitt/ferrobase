@@ -183,9 +183,10 @@ async fn u1_a_binary_of_another_owner_is_bad_path() {
     assert_eq!(exit["code"], 0, "{exit}");
 }
 
-/// U1, the spawn (checklist 14): the child of a binary of `bin/` starts from the open file that passed its check, not
-/// from a new look-up of its name. The kernel gives a script the name of the `exec` as `$0`: the descriptor path
-/// `/proc/self/fd/<n>`, never the path in `bin/`. The twin: a form with no binary starts `--ferrobase-bin` by its path.
+/// U1, the spawn (checklist 14): on Linux the child of a binary of `bin/` starts from the open file that passed its
+/// check, not from a new look-up of its name. The kernel gives a script the name of the `exec` as `$0`: the descriptor
+/// path `/proc/self/fd/<n>`, never the path in `bin/`. macOS cannot `exec` an open file: there `$0` is the path in
+/// `bin/`. The twin: a form with no binary starts `--ferrobase-bin` by its path.
 #[tokio::test]
 async fn u1_the_child_starts_from_the_checked_file() {
     let (running, stage, _control, session) = helper_with_bin(|config, _| config).await;
@@ -193,8 +194,12 @@ async fn u1_the_child_starts_from_the_checked_file() {
     let hash = put_binary(&bin, stage.path(), "echo \"$0\"", "755");
     let lines = run_binary(&running, session, &hash).await.unwrap();
     let [line] = lines.as_slice() else { panic!("one line: {lines:?}") };
-    let number = line.strip_prefix("/proc/self/fd/").unwrap_or_else(|| panic!("the exec was of the descriptor: {line}"));
-    assert!(number.parse::<u32>().is_ok(), "{line}");
+    if cfg!(target_os = "linux") {
+        let number = line.strip_prefix("/proc/self/fd/").unwrap_or_else(|| panic!("the exec was of the descriptor: {line}"));
+        assert!(number.parse::<u32>().is_ok(), "{line}");
+    } else {
+        assert_eq!(Path::new(line), bin.join(hash.file_name()), "the exec was of the path");
+    }
     let (mut conn, answer) = running.spawn(session, &shard_form(SHARD, Some(1))).await;
     assert_eq!(answer["answer"], "spawned", "{answer}");
     let (_, exit) = conn.until_exit().await;

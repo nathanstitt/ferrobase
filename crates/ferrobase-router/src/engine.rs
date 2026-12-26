@@ -117,6 +117,9 @@ impl Engine {
         timer: Arc<dyn Timer>,
         events: broadcast::Sender<RunEvent>,
     ) -> Engine {
+        if !child::execs_open_file(std::env::consts::OS) {
+            tracing::warn!("on this OS a binary of bin/ is checked, then started by its path: the owner of bin/ can swap it in between");
+        }
         Engine {
             root_path,
             root: Arc::new(root),
