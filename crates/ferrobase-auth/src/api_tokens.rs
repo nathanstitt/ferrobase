@@ -218,7 +218,7 @@ fn token_ended() -> AuthError {
 
 /// A new token id: 12 characters of `[a-z0-9]`, each from a random byte by rejection (a byte at or above 252 is drawn
 /// again), so each character has the same chance.
-fn new_id() -> AuthResult<String> {
+pub(crate) fn new_id() -> AuthResult<String> {
     const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut id = String::with_capacity(ID_LENGTH);
     while id.len() < ID_LENGTH {

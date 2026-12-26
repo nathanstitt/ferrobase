@@ -392,6 +392,41 @@ async fn an_admin_write_of_a_supervisor_key_is_refused() {
     close(instance).await;
 }
 
+/// A plan of the router reaches an org as a setting of the supervisor. An org write of a key that the plan sets is
+/// `shard_level_key`, with the name of the key. The twin is a key that the plan does not set. It is refused for another
+/// reason, because an org has no write of these keys yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_org_write_of_a_plan_key_is_refused() {
+    const KEYS: [(&str, &str); 2] = [("operator.permissions", r#"{"member":["backups"]}"#), ("api.tokenStepUp", "off")];
+    let org = Org::built(example_copy_with_no_js_listener());
+    for (planned, value) in KEYS {
+        let mut layers = org.layers("");
+        layers.set.insert(planned.to_string(), value.to_string());
+        let instance = open(org.spec(layers)).await.unwrap().instance;
+        for (key, write) in KEYS {
+            let answer = control(org.data.path(), "settings.set", json!({"key": key, "value": write})).await;
+            let expected = if key == planned { "shard_level_key" } else { "invalid_request" };
+            assert_eq!(code_of(&answer), Some(expected), "{key} with a plan of {planned}: {answer}");
+            if key == planned {
+                assert!(answer["error"]["message"].as_str().is_some_and(|message| message.contains(key)), "{answer}");
+            }
+        }
+        close(instance).await;
+    }
+}
+
+/// A key that the env file of the supervisor gives is held from an org write too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_org_write_of_a_key_of_the_supervisor_env_file_is_refused() {
+    let org = Org::built(example_copy_with_no_js_listener());
+    let instance = open(org.spec(org.layers("FERROBASE_API_TOKEN_STEP_UP=off\n"))).await.unwrap().instance;
+    let answer = control(org.data.path(), "settings.set", json!({"key": "api.tokenStepUp", "value": "off"})).await;
+    assert_eq!(code_of(&answer), Some("shard_level_key"), "{answer}");
+    let answer = control(org.data.path(), "settings.set", json!({"key": "operator.permissions", "value": "{}"})).await;
+    assert_eq!(code_of(&answer), Some("invalid_request"), "the twin: {answer}");
+    close(instance).await;
+}
+
 /// S4: the environment of the process is not read by an org of a shard. A child process has a `FERROBASE_SYNC_` name
 /// that is no key: a supervised instance opens, a standalone one is refused with the name, and the same name in the env
 /// file of the supervisor refuses the supervised open too (the env file is read in its place).

@@ -3,7 +3,8 @@
 //! A setting comes from the first layer that has it (`ferrobase-config`, spec 5.2): a flag of `serve` (`--public-url`,
 //! `--trusted-proxy`, or `--set <key>=<value>`), the process env, the `.env` file, the configuration file, the key
 //! `"ferrobase"` of the app's `package.json`, then the default. A wrong value, an unknown key and an unknown
-//! `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name stop the start, with a message that names the key and the source. A
+//! `FERROBASE_AUTH_*`, `FERROBASE_HTTP_*`, `FERROBASE_OPERATOR_*` or `FERROBASE_API_*` name stop the start, with a
+//! message that names the key and the source. A
 //! secret is never read from `package.json`, the configuration file or `--set`, and a deployment value
 //! (`http.publicUrl`, `http.trustedProxy`) is never read from `package.json`.
 use std::{collections::BTreeMap, fmt};
@@ -18,6 +19,7 @@ use crate::{
     app_link::AppLink,
     error::{AuthError, AuthResult},
     links::Template,
+    operator::{GroupSet, OperatorGroup, OperatorPermissions, TokenStepUp},
     secrets::{EnvSource, EnvValues},
 };
 
@@ -59,6 +61,11 @@ pub enum SettingKind {
     AppScheme,
     /// The link template of the native app (`auth.app.link`), with `{page}` and `{server}`.
     AppLink,
+    /// The operator groups of each role (`operator.permissions`): an object of roles of `auth.roles` to lists of group
+    /// names (JSON).
+    OperatorPermissions,
+    /// `required` or `off` (`api.tokenStepUp`).
+    TokenStepUp,
 }
 
 /// One start-time setting of spec 24.3.
@@ -188,6 +195,10 @@ pub struct AuthSettings {
     pub csp: BTreeMap<String, Vec<String>>,
     /// `auth.app.scheme` and `auth.app.link`: the hand-off of a mail link to the native app; `None` when it is off.
     pub app: Option<AppLink>,
+    /// `operator.permissions`: the operator groups of each role.
+    pub operator_permissions: OperatorPermissions,
+    /// `api.tokenStepUp`.
+    pub api_token_step_up: TokenStepUp,
     /// The client secrets of `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` (spec 20.1): not a setting of spec 24.3, and
     /// never stored.
     pub provider_secrets: ProviderSecrets,
@@ -232,6 +243,8 @@ enum Parsed {
     List(Vec<String>),
     Cidrs(Vec<IpNet>),
     Csp(BTreeMap<String, Vec<String>>),
+    Permissions(OperatorPermissions),
+    StepUp(TokenStepUp),
 }
 
 fn problem(key: &str, source: &Source, what: impl std::fmt::Display) -> AuthError {
@@ -246,7 +259,9 @@ fn is_role(name: &str) -> bool {
 }
 
 impl AuthSettings {
-    /// The 49 start-time keys of spec 24.3: the rows 1, 2, 4 to 45, and 49 to 53, in row order.
+    /// The 51 start-time keys: the 49 keys of spec 24.3 (the rows 1, 2, 4 to 45, and 49 to 53, in row order), then the
+    /// two keys of the operator functions (plan G16 PR 2), `operator.permissions` and `api.tokenStepUp`. The parse of
+    /// `operator.permissions` reads `auth.roles`, so it comes after it.
     pub const KEYS: &'static [SettingKey] = &[
         SettingKey { key: "http.publicUrl", kind: SettingKind::PublicUrl, default: "", from_package_json: false },
         SettingKey { key: "http.trustedProxy", kind: SettingKind::Cidrs, default: "", from_package_json: false },
@@ -297,6 +312,8 @@ impl AuthSettings {
         int("auth.throttle.packageSessions", "30", 1, 100_000),
         int("auth.throttle.packageCodesPerEmail", "5", 1, 1000),
         int("auth.packageSessions.maxPerUser", "1000", 1, 100_000),
+        key("operator.permissions", SettingKind::OperatorPermissions, "{}"),
+        key("api.tokenStepUp", SettingKind::TokenStepUp, "required"),
     ];
 
     /// The env name of a key: `FERROBASE_`, then each part in capitals with `_` between, and `_` before each capital
@@ -336,14 +353,27 @@ impl AuthSettings {
     /// # Errors
     ///
     /// `invalid_config`, with a message that names the key and the source: a value of a wrong type or out of its range,
-    /// an unknown key, an unknown `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name, a secret in `package.json` or `--set`,
-    /// and a deployment value in `package.json`. `invalid_request` for a missing public URL.
+    /// an unknown key, an unknown `FERROBASE_AUTH_*`, `FERROBASE_HTTP_*`, `FERROBASE_OPERATOR_*` or `FERROBASE_API_*`
+    /// name, a secret in `package.json` or `--set`, and a deployment value in `package.json`. `invalid_request` for a missing public URL.
     pub fn load(layers: &Layers, registry: &Registry) -> AuthResult<AuthSettings> {
         check_secret_names(layers)?;
         check_package_shape(&layers.package_json)?;
         layers.check(registry).map_err(|error| AuthError::invalid_config(error.message))?;
         let raw = |key: &str| layers.raw(registry, key);
-        Self::from_raw(&raw, provider_secrets(&layers.env)?)
+        let settings = Self::from_raw(&raw, provider_secrets(&layers.env)?)?;
+        // Owner answer O7: the app itself can turn the step-up of API tokens off. The operator of the deployment did
+        // not choose it, so the start says it.
+        let step_up_key = "api.tokenStepUp";
+        if settings.api_token_step_up == TokenStepUp::Off && matches!(raw(step_up_key), Some((_, Source::Package))) {
+            tracing::warn!(
+                event = "api_token_step_up_off",
+                key = step_up_key,
+                source = "package.json",
+                "api_token_step_up_off: the setting {step_up_key} is off in package.json: an API token with the scope admin \
+                 makes operator changes with no step-up grant"
+            );
+        }
+        Ok(settings)
     }
 
     /// The `KeySpec` of each key of [`Self::KEYS`]. `http.trustedProxy` and `http.publicUrl` are keys of the shard (plan
@@ -486,6 +516,14 @@ impl AuthSettings {
                 _ => BTreeMap::new(),
             },
             app,
+            operator_permissions: match parsed.get("operator.permissions") {
+                Some(Parsed::Permissions(value)) => value.clone(),
+                _ => OperatorPermissions::default(),
+            },
+            api_token_step_up: match parsed.get("api.tokenStepUp") {
+                Some(Parsed::StepUp(value)) => *value,
+                _ => TokenStepUp::Required,
+            },
             public_url: public,
             provider_secrets,
         };
@@ -649,12 +687,15 @@ fn check_package_shape(package_json: &Value) -> AuthResult<()> {
     if let Some(auth) = app_key(package_json, AppKey::Auth).map_err(not_an_object)? {
         package_leaves("auth", auth)?;
     }
-    if let Some(http) = app_key(package_json, AppKey::Http).map_err(not_an_object)? {
-        let Some(fields) = http.as_object() else {
-            return Err(AuthError::invalid_config("package.json ferrobase.http must be an object"));
+    // Each member of these sections is one setting: an object below one is a value (`http.csp`), not more keys.
+    for section in [AppKey::Http, AppKey::Operator, AppKey::Api] {
+        let Some(value) = app_key(package_json, section).map_err(not_an_object)? else { continue };
+        let name = section.name();
+        let Some(fields) = value.as_object() else {
+            return Err(AuthError::invalid_config(format!("package.json ferrobase.{name} must be an object")));
         };
-        for name in fields.keys() {
-            let path = format!("http.{name}");
+        for member in fields.keys() {
+            let path = format!("{name}.{member}");
             if setting_of(&path).is_none() {
                 return Err(AuthError::invalid_config(format!("package.json ferrobase.{path} is not a known setting")));
             }
@@ -849,6 +890,12 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
         }
         // `from_raw` checks the link with the scheme, after each key is read.
         SettingKind::AppLink => Parsed::Text(one_text(key, raw, source)?),
+        SettingKind::OperatorPermissions => Parsed::Permissions(parse_permissions(key, raw, source, context)?),
+        SettingKind::TokenStepUp => Parsed::StepUp(match one_text(key, raw, source)?.as_str() {
+            "required" => TokenStepUp::Required,
+            "off" => TokenStepUp::Off,
+            _ => return Err(problem(key, source, "must be required or off")),
+        }),
     })
 }
 
@@ -930,6 +977,70 @@ fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<Strin
         out.insert(directive.clone(), list);
     }
     Ok(out)
+}
+
+/// The members of a JSON object in text order, a key two times included: a `Value` keeps only the last of two, so a
+/// role two times would pass in silence.
+struct Members(Vec<(String, Value)>);
+
+impl<'de> serde::Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Members, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Members;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry::<String, Value>()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// The groups of each role of `operator.permissions`: one JSON text, or an object of `package.json`. A refusal names the
+/// key and the source, and no role or group of the value (ruling 5).
+fn parse_permissions(key: &str, raw: &Raw, source: &Source, context: &Context<'_>) -> AuthResult<OperatorPermissions> {
+    let shape = "must be an object of roles to lists of groups";
+    let roles: Vec<(String, Value)> = match raw {
+        Raw::Texts(texts) if texts.len() > 1 => return Err(problem(key, source, "takes one JSON string, not a list")),
+        Raw::Texts(texts) => {
+            let text = texts.first().map_or("{}", String::as_str);
+            ferrobase_json::from_str::<Members>(text).map_err(|_| problem(key, source, shape))?.0
+        }
+        // A `package.json` object has each key one time: its parse kept the last of two.
+        Raw::Json(Value::Object(fields)) => fields.iter().map(|(role, groups)| (role.clone(), groups.clone())).collect(),
+        Raw::Json(_) => return Err(problem(key, source, shape)),
+    };
+    let mut out = BTreeMap::new();
+    for (role, groups) in &roles {
+        if !context.roles.contains(role) {
+            return Err(problem(key, source, "names a role that is not in auth.roles"));
+        }
+        if out.contains_key(role) {
+            return Err(problem(key, source, "names a role two times"));
+        }
+        let Some(names) = groups.as_array() else { return Err(problem(key, source, shape)) };
+        let mut set = GroupSet::default();
+        for name in names {
+            let Some(name) = name.as_str() else { return Err(problem(key, source, shape)) };
+            let Some(group) = OperatorGroup::parse(name) else {
+                return Err(problem(key, source, "names a group that is not known"));
+            };
+            if !set.insert(group) {
+                return Err(problem(key, source, "names a group two times"));
+            }
+        }
+        out.insert(role.clone(), set);
+    }
+    Ok(OperatorPermissions::new(out))
 }
 
 /// The org settings: rows of `_settings`, which a superuser changes while the server runs (spec 24.2).

@@ -625,7 +625,7 @@ async fn odd_inputs_get_a_code() {
         ("R44", "DELETE".to_string(), "/admin/users/{id}", RouteAuth::Manager, LimitClass::G),
         ("R46", "POST".to_string(), "/admin/users/{id}/mfa-reset", RouteAuth::Manager, LimitClass::G),
         ("R47", "POST".to_string(), "/admin/users/{id}/sign-out", RouteAuth::Manager, LimitClass::G),
-        ("R48", "GET".to_string(), "/admin/events", RouteAuth::Manager, LimitClass::G),
+        ("R48", "GET".to_string(), "/admin/events", RouteAuth::EventReader, LimitClass::G),
         ("R24", "POST".to_string(), "/mfa/verify", RouteAuth::Pending, LimitClass::P),
         ("R25", "POST".to_string(), "/mfa/enrol/start", RouteAuth::Pending, LimitClass::P),
         ("R26", "POST".to_string(), "/mfa/enrol/confirm", RouteAuth::Pending, LimitClass::P),

@@ -59,6 +59,11 @@ pub const EVENTS: &[&str] = &[
     "token.cli",
     "mail.failed",
     "mail.dropped",
+    // The step-up grants of the operator functions (plan G16 PR 2, ruling 11). `operator::OPERATOR_EVENTS` lists the
+    // detail keys of each.
+    "operator.grant.created",
+    "operator.grant.used",
+    "operator.grant.revoked",
     // A session from the route of a package (the package-sessions design).
     "session.package_start",
     // A user that `ctx.auth.users.ensure` of a package made (the package-sessions design, R12).

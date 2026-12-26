@@ -469,7 +469,7 @@ export class FerrobaseError extends Error {
     readonly limit?: ErrorLimit
     /** The field at fault of a failed write, when one field is: a form puts the error on that field. */
     readonly field?: string
-    /** The app's code of a `rejected` write. */
+    /** The app's code of a `rejected` write, or why a step-up grant of an operator call does not pass. */
     readonly reason?: string
     /** The last commit of a `call` that failed after it wrote: the changes up to this number are stored. */
     readonly seq?: number
