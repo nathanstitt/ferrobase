@@ -1431,7 +1431,7 @@ mod tests {
     }
 
     /// Ruling 12 and g105: the need of an org of the default sizes: 2 write runtimes of 64 MiB, and on its one shared
-    /// thread (4 places of 16 MiB) one call place for each idle runtime that it keeps, at least 1 and at most 4. Each
+    /// thread (4 places of 20 MiB) one call place for each idle runtime that it keeps, at least 1 and at most 4. Each
     /// runtime also counts the growth cap, a quarter of its call memory (G125): 80 and 20 MiB. The kept
     /// count is `serverCode.sharedIdleRuntimes` of the supervisor's `set` (the router pins 2), else the core's default 2.
     #[test]

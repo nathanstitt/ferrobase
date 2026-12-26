@@ -100,7 +100,7 @@ pub type SqlRow = serde_json::Map<String, serde_json::Value>;
 pub const MAX_SQL_RESULT_BYTES: usize = 16 * 1_048_576;
 // It is also the length limit of a raw write (`raw_limits`): raw SQL must not store a value above the store limit,
 // which a read could not load.
-const _: () = assert!(MAX_SQL_RESULT_BYTES <= MAX_STORED_VALUE_BYTES);
+const _: () = assert!(MAX_SQL_RESULT_BYTES == MAX_STORED_VALUE_BYTES);
 
 /// The most bytes of the text of one raw statement: 256 KiB, the size that spec section 13 gives a job payload.
 pub const MAX_SQL_TEXT_BYTES: usize = 256 * 1024;
