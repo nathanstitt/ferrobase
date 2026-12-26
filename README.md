@@ -4203,7 +4203,7 @@ The engine is y-octo 0.5.0 with y-octo-core 0.2.0, vendored in `vendor/` with ap
   - The transfer budget is `yjs.maxStateBytes` (128 MiB at the defaults). It holds the payload of each chunked transfer, until its last `chunk_ack`. A transfer that does not fit does not close the connection: it waits, in order. A transfer that is larger than the budget goes when no other one holds bytes.
   - The frame budget is 2 x (`yjs.maxTransferBytes` + 25) + 1 MiB (about 129 MiB): two room updates of the largest size, and the small frames with them. It holds the other frames of the rooms: in the queue, while an access check runs, behind a `state_reply`, behind a chunked `update` and on the way to the socket. A frame past this budget closes the connection with 1013 `fell_behind`, and the client connects again. The queue, the access check and the `state_reply` each also hold at most 1,024 frames.
 - The server builds one `state_reply` at a time for each connection; the other opens wait, in order.
-- The client frames that wait for an open or for an `update` of their document hold at most `yjs.maxTransferBytes` for the connection, and at most 200 frames for each document. A frame past a bound gets `rate_limited`, and the client sends it again.
+- One inbound bound of `yjs.maxTransferBytes` holds, for each connection, the client frames that wait for an open or for an `update` of their document, the updates that the server applies (until each apply ends) and the chunked transfers that come in (their whole size, from the first chunk). An update or a transfer with nothing else counted always goes in. A frame past the bound gets `rate_limited`, and the client sends it again. The frames that wait are also at most 200 for each document.
 - The worst case of the bytes of one connection at the defaults, part by part:
 
   | Part | Bound |
@@ -4211,14 +4211,12 @@ The engine is y-octo 0.5.0 with y-octo-core 0.2.0, vendored in `vendor/` with ap
   | Transfer budget | 128 MiB |
   | Frame budget | 129 MiB |
   | The `state_reply` that the server builds | 128 MiB |
-  | Client frames that wait | 64 MiB |
+  | Inbound bound | 64 MiB |
   | `state_request` frames that wait (32 documents x 1 MiB) | 32 MiB |
   | Chunk frames on the way to the socket (32 transfers x `yjs.chunkWindow` x `yjs.chunkBytes`) | 64 MiB |
-  | Inbound transfers | 64 MiB |
-  | Updates that the server applies (32 documents x `yjs.maxTransferBytes`) | 2 GiB |
-  | Total | about 2.6 GiB |
+  | Total | 545 MiB |
 
-  For one user (32 connections) the total is about 83 GiB. The last part has no budget: the server applies one update of each open document at a time, and a client can fill it only when the applies are slower than its uploads. Without it the total is 609 MiB for a connection and 19 GiB for a user. There is no smaller bound for a user.
+  For one user (32 connections) the total is about 17 GiB. There is no smaller bound for a user.
 - The memory budget of the applies (`yjs.applyBudgetBytes`) does not count the slice vectors of a large `apply` during the apply.
 - A `yjs.apply` inside `db.transaction` and a client append in the same round of the writer: one server `apply` in that moment can get `invalid_update`. The next round is correct.
 - The server keeps in memory the sequence that a trigger run tried, so that a failed run does not repeat with no end. A restart forgets it, so one more job can run for a document.

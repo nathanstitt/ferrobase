@@ -1294,6 +1294,71 @@ async fn the_client_frames_that_wait_hold_at_most_max_transfer_bytes() {
     }
 }
 
+/// Ruling 87: the bytes of an update that the server applies, single or reassembled, count against the same
+/// `yjs.maxTransferBytes` as the frames that wait, until the apply ends. A frame past it gets `rate_limited`: an update
+/// of another document, the first chunk of a transfer, and a frame that would wait behind the apply. The twin: under the
+/// bound the other update is applied; after the apply ends, the refused one is.
+#[tokio::test]
+async fn the_bytes_of_an_update_that_is_applied_count_against_the_inbound_bound() {
+    for (chunked, most, kept) in [(false, 1_000, true), (false, 400, false), (true, 1_000, true), (true, 400, false)] {
+        let (server, _clock) = server_with(|limits| {
+            limits.max_transfer_bytes = most;
+            limits.rate_burst = 10_000;
+        })
+        .await;
+        insert(&server, "docs", &["d1"], "alice");
+        insert(&server, "docs", &["d2"], "alice");
+        let (first, second) = (document_of("d1"), document_of("d2"));
+        let mut b = Client::connect(server.port, &test_id("alice")).await;
+        open(&mut b, &first).await;
+        open(&mut b, &second).await;
+        let [one, two] = [20, 21].map(|client| item(client, 0, None, &"g".repeat(200)));
+        let gate = server.hub.rooms().hold_next_apply();
+        if chunked {
+            send_chunked(&mut b, &first, 1, 1, &one, 100).await;
+        } else {
+            b.send_yjs(&frame(FrameKind::Update, &first, 1, one.clone())).await;
+        }
+        gate.reached().await;
+        b.send_yjs(&frame(FrameKind::Update, &second, 1, two.clone())).await;
+        // A refusal goes at once, so it comes before the pong.
+        let frames = before_pong(&mut b).await;
+        assert_eq!(frames.len(), usize::from(!kept), "chunked {chunked}, bound {most}: {frames:?}");
+        if !kept {
+            assert_eq!(error_code(&frames[0], 1), "rate_limited");
+            let total = u64::try_from(two.len()).unwrap();
+            let header = ChunkHeader { inner: FrameKind::Update, transfer: 2, index: 0, count: 1, total_bytes: total };
+            b.send_yjs(&frame(FrameKind::Chunk, &second, 2, header.write(&two))).await;
+            let frames = before_pong(&mut b).await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(error_code(&frames[0], 2), "rate_limited");
+            b.send_yjs(&frame(FrameKind::Update, &first, 3, two.clone())).await;
+            let frames = before_pong(&mut b).await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(error_code(&frames[0], 3), "rate_limited");
+        }
+        gate.release();
+        assert!(settle(&mut b, &first).await.is_empty());
+        if !kept {
+            send(&mut b, &second, 4, two).await;
+        }
+    }
+}
+
+/// Ruling 87: an apply that ends with an error gives its bytes back too.
+#[tokio::test]
+async fn a_refused_update_gives_back_its_bytes_of_the_inbound_bound() {
+    let (server, _clock) = server_with(|limits| limits.max_transfer_bytes = 400).await;
+    insert(&server, "docs", &["d1"], "alice");
+    insert(&server, "docs", &["d2"], "alice");
+    let (first, second) = (document_of("d1"), document_of("d2"));
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut b, &first).await;
+    open(&mut b, &second).await;
+    assert_eq!(refused(&mut b, &first, 1, vec![0xff; 200]).await, "invalid_update");
+    send(&mut b, &second, 1, item(21, 0, None, &"g".repeat(200))).await;
+}
+
 /// Final re-review 2 (Item 2): two room updates of `yjs.maxTransferBytes` fit in the frame budget.
 #[tokio::test]
 async fn two_maximal_room_updates_fit_in_the_frame_budget() {

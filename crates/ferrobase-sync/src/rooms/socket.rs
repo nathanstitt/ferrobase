@@ -17,8 +17,9 @@
 //! - A connection has two byte budgets (ruling 85, [`super::ByteBound`]). A room frame past the frame budget closes the
 //!   connection with `fell_behind`. A chunked transfer that does not fit in the transfer budget waits, in order: for a
 //!   `state_reply` the connection leaves the room, and the open runs again; a room `update` stays held. One
-//!   `state_reply` is built at a time. The client frames that wait for opens and updates hold at most
-//!   `yjs.maxTransferBytes` together; a frame past that gets `rate_limited`.
+//!   `state_reply` is built at a time.
+//! - The inbound bound (ruling 87): the client frames that wait for opens and updates, the updates being applied and the
+//!   transfers that come in hold at most `yjs.maxTransferBytes` together; a frame past that gets `rate_limited`.
 //! - An `awareness` frame (spec 12.5) goes to the room, which sends it to the other connections, at most
 //!   `yjs.awarenessPerSecond` for each document in each second of the hub's clock; over it, the newest waits for the end
 //!   of the second and the others are dropped with no error. Over the bound of the frames that wait for an open or an
@@ -112,6 +113,8 @@ pub(crate) struct ConnYjs {
     /// the frames of other documents go on while an update waits for the work lock of its room. One runs at a time for
     /// each document.
     pub(crate) updates: FuturesUnordered<BoxFuture<'static, UpdateDone>>,
+    /// The bytes of the updates of `updates`.
+    applying: u64,
     /// The frames of each document whose update runs, in the order of arrival (at most `RATE_BURST`): the updates of a
     /// document keep their order.
     behind: HashMap<[u8; 16], VecDeque<YjsFrame>>,
@@ -164,10 +167,20 @@ pub(crate) struct OpenDone {
     result: Result<Joined, OpenRefusal>,
 }
 
+/// The text of a `rate_limited` of the inbound bound.
+const INBOUND_FULL: &str = "the bytes of this connection that the server holds are at their bound; send fewer";
+
+/// The bytes of a frame with the payload `payload`.
+fn frame_len(payload: &[u8]) -> u64 {
+    len_of(payload).saturating_add(HEADER_BYTES as u64)
+}
+
 /// The end of an update: its document and counter, and the answer of the room.
 pub(crate) struct UpdateDone {
     document: [u8; 16],
     seq: u64,
+    /// What it counted against the inbound bound.
+    bytes: u64,
     answer: UpdateAnswer,
 }
 
@@ -234,6 +247,7 @@ impl ConnYjs {
             opens: FuturesUnordered::new(),
             waiting: HashMap::new(),
             updates: FuturesUnordered::new(),
+            applying: 0,
             behind: HashMap::new(),
             held: HashMap::new(),
             held_bound: queue.max(1),
@@ -249,10 +263,12 @@ impl ConnYjs {
         self.behind.get_mut(&document)
     }
 
-    /// The bytes of the client frames that wait in `waiting` and `behind`.
-    fn line_bytes(&self) -> u64 {
+    /// The bytes that count against the inbound bound: the client frames that wait in `waiting` and `behind`, the
+    /// updates being applied, and the transfers that come in.
+    fn inbound_bytes(&self) -> u64 {
         let frames = self.waiting.values().chain(self.behind.values()).flatten();
-        frames.map(|frame| len_of(&frame.payload).saturating_add(HEADER_BYTES as u64)).fold(0, u64::saturating_add)
+        let lines = frames.map(|frame| frame_len(&frame.payload)).fold(0, u64::saturating_add);
+        lines.saturating_add(self.applying).saturating_add(self.held())
     }
 
     /// The earliest time, in milliseconds on the hub's clock, at which a transfer stalls, a sender waits too long for its
@@ -275,6 +291,7 @@ impl ConnYjs {
         self.opens.clear();
         self.waiting.clear();
         self.updates.clear();
+        self.applying = 0;
         self.behind.clear();
         self.held.clear();
         self.awareness.clear();
@@ -403,11 +420,13 @@ impl Connection {
             return Vec::new();
         }
         // The open of the document runs, or one of its updates: its frames wait in order (spec 12.3), at most
-        // `RATE_BURST` for the document and `yjs.maxTransferBytes` for all documents of the connection together: a reply
-        // can wait for as long as the client leaves the transfer budget full.
+        // `RATE_BURST` for the document. The inbound bound (ruling 87) is `yjs.maxTransferBytes` for the connection: these
+        // frames, the updates being applied and the transfers that come in. A reply can wait for as long as the client
+        // leaves the transfer budget full.
         let bound = usize::try_from(self.hub.limits.rate_burst).unwrap_or(usize::MAX).max(1);
         let most_bytes = self.hub.rooms().limits().max_transfer_bytes;
-        let full = self.yjs.line_bytes().saturating_add(len_of(&bytes)) > most_bytes;
+        let used = self.yjs.inbound_bytes();
+        let full = used.saturating_add(len_of(&bytes)) > most_bytes;
         if let Some(waiting) = self.yjs.line_of(frame.document) {
             let full = full || waiting.len() >= bound;
             if full && frame.kind == FrameKind::Awareness {
@@ -419,6 +438,12 @@ impl Connection {
             } else {
                 waiting.push_back(frame);
             }
+            return Vec::new();
+        }
+        // An update alone always goes: with nothing else counted, its size has its own limits.
+        if full && used > 0 && frame.kind == FrameKind::Update && self.yjs.open.contains_key(&frame.document) {
+            tracing::debug!(code = "rate_limited", "refused");
+            self.yjs.pending.push(coded(FrameKind::Error, frame.document, frame.seq, "rate_limited", INBOUND_FULL));
             return Vec::new();
         }
         self.yjs_frame(frame, now).await
@@ -531,11 +556,13 @@ impl Connection {
             return Vec::new();
         };
         let (rooms, conn_id) = (self.hub.rooms().clone(), self.id);
+        let bytes = frame_len(&update);
+        self.yjs.applying = self.yjs.applying.saturating_add(bytes);
         let work = async move {
             let answer = blocking(move || rooms.client_update(&room, conn_id, seq, update, chunked))
                 .await
                 .unwrap_or(UpdateAnswer::Refused("storage"));
-            UpdateDone { document, seq, answer }
+            UpdateDone { document, seq, bytes, answer }
         };
         self.yjs.updates.push(work.boxed());
         self.yjs.behind.insert(document, VecDeque::new());
@@ -545,6 +572,7 @@ impl Connection {
     /// The end of an update that ran as pending work: its `error` when the room refused it, then the frames of the
     /// document that waited for it, in order.
     pub(crate) async fn finish_update(&mut self, done: UpdateDone) -> Vec<ServerMessage> {
+        self.yjs.applying = self.yjs.applying.saturating_sub(done.bytes);
         if let UpdateAnswer::Refused(code) = done.answer {
             tracing::debug!(code, "refused");
             self.yjs.pending.push(coded(FrameKind::Error, done.document, done.seq, code, message_of(code)));
@@ -949,6 +977,12 @@ impl Connection {
             let over_cap = self.yjs.held().saturating_add(header.total_bytes) > limits.max_transfer_bytes;
             if over_cap && header.total_bytes <= limits.max_transfer_bytes {
                 refuse(&mut self.yjs, "server_busy", "the transfers of this connection hold the most bytes that one connection may hold");
+                return Vec::new();
+            }
+            // The whole transfer counts against the inbound bound from its first chunk (ruling 87).
+            let used = self.yjs.inbound_bytes();
+            if used > 0 && used.saturating_add(header.total_bytes) > limits.max_transfer_bytes {
+                refuse(&mut self.yjs, "rate_limited", INBOUND_FULL);
                 return Vec::new();
             }
             match Reassembly::start(&header, limits, self.hub.rooms().budget(), now) {
