@@ -113,10 +113,10 @@ pub struct Joined {
 pub(crate) enum Reply {
     /// It goes in one frame.
     Whole(Bytes),
-    /// It goes in chunks, and the bound counts it.
+    /// It goes in chunks, and the transfer budget counts it.
     Chunked(Bytes, Charge),
-    /// It goes in chunks and does not fit in the bound now: its length. The server does not keep it; the open runs
-    /// again when the bound has room.
+    /// It goes in chunks and does not fit in the transfer budget now: its length. The server does not keep it; the open
+    /// runs again when the budget has room.
     Waits(u64),
 }
 
@@ -138,32 +138,45 @@ impl std::fmt::Debug for Closer {
     }
 }
 
-/// The bytes that wait for one connection, and their bound (rulings 83 and 84): `yjs.maxStateBytes` + 2 x
-/// `yjs.maxTransferBytes`. They are the room frames that did not go out, and the payload of each chunked transfer that
-/// the server sends, until its last `chunk_ack`.
+/// The bytes that one connection holds, and their bound. A connection has two (ruling 85): the frame budget, 2 x
+/// `yjs.maxTransferBytes`, of the room frames that did not go out; and the transfer budget, `yjs.maxStateBytes`, of the
+/// payloads of the chunked transfers that the server sends, each until its last `chunk_ack`.
 #[derive(Debug)]
 pub struct ByteBound {
     used: AtomicU64,
     max: u64,
+    /// True when a charge passes with nothing else counted, whatever its size.
+    alone_fits: bool,
 }
 
 impl ByteBound {
-    /// A bound of `max` bytes with nothing that waits.
+    /// A frame budget of `max` bytes with nothing that waits.
     #[must_use]
     pub fn new(max: u64) -> Arc<ByteBound> {
-        Arc::new(ByteBound { used: AtomicU64::new(0), max })
+        Arc::new(ByteBound { used: AtomicU64::new(0), max, alone_fits: false })
+    }
+
+    /// A transfer budget of `max` bytes. One transfer larger than it goes when no other one holds bytes: a `state_reply`
+    /// can be a little larger than `yjs.maxStateBytes`, and it must not wait with no end.
+    #[must_use]
+    pub fn of_transfers(max: u64) -> Arc<ByteBound> {
+        Arc::new(ByteBound { used: AtomicU64::new(0), max, alone_fits: true })
     }
 
     /// Counts `len` bytes, until the drop of the charge; `None` when they would pass the bound.
     pub(crate) fn charge(self: &Arc<Self>, len: u64) -> Option<Charge> {
-        let counted =
-            self.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(len).filter(|used| *used <= self.max));
+        let counted = self.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| self.after(used, len));
         counted.is_ok().then(|| Charge { len, bound: self.clone() })
     }
 
-    /// True when `len` more bytes stay in the bound.
+    /// True when a charge of `len` bytes passes now.
     pub(crate) fn fits(&self, len: u64) -> bool {
-        self.used.load(Ordering::SeqCst).checked_add(len).is_some_and(|used| used <= self.max)
+        self.after(self.used.load(Ordering::SeqCst), len).is_some()
+    }
+
+    /// The count after a charge of `len` bytes on `used`, when it passes.
+    fn after(&self, used: u64, len: u64) -> Option<u64> {
+        used.checked_add(len).filter(|after| *after <= self.max || (self.alone_fits && used == 0))
     }
 }
 
@@ -172,17 +185,6 @@ impl ByteBound {
 pub(crate) struct Charge {
     len: u64,
     bound: Arc<ByteBound>,
-}
-
-impl Charge {
-    /// The same charge for `len` bytes, when `len` is less than what it holds.
-    pub(crate) fn shrink(mut self, len: u64) -> Charge {
-        if len < self.len {
-            self.bound.used.fetch_sub(self.len - len, Ordering::SeqCst);
-            self.len = len;
-        }
-        self
-    }
 }
 
 impl Drop for Charge {
@@ -197,7 +199,8 @@ impl Drop for Charge {
 #[derive(Debug)]
 pub struct RoomFrame {
     bytes: Bytes,
-    charge: Charge,
+    /// Frees the bytes from the frame budget at the drop.
+    _charge: Charge,
 }
 
 impl RoomFrame {
@@ -205,11 +208,6 @@ impl RoomFrame {
     #[must_use]
     pub fn bytes(&self) -> &Bytes {
         &self.bytes
-    }
-
-    /// The charge of the frame, for `len` bytes of it: the payload that a chunked transfer of the frame keeps.
-    pub(crate) fn into_charge(self, len: u64) -> Charge {
-        self.charge.shrink(len)
     }
 }
 
@@ -228,8 +226,10 @@ pub struct RoomConn {
     pub may_write: bool,
     /// The binary frames that the room sends to the connection: acks, updates, errors and `closed`.
     pub out: mpsc::Sender<RoomFrame>,
-    /// The bytes of the frames that wait for the connection.
+    /// The frame budget of the connection.
     pub waiting: Arc<ByteBound>,
+    /// The transfer budget of the connection.
+    pub transfers: Arc<ByteBound>,
     /// Closes the connection when its queue is full.
     pub closer: Closer,
 }
@@ -261,14 +261,14 @@ impl RoomConn {
         }
     }
 
-    /// Counts `bytes` against the byte bound of the connection. Past the bound it gives `None` and closes the connection
+    /// Counts `bytes` against the frame budget of the connection. Past the budget it gives `None` and closes the connection
     /// with `fell_behind` (ruling 83).
     pub(crate) fn count(&self, bytes: Bytes) -> Option<RoomFrame> {
         let Some(charge) = self.waiting.charge(len_of(&bytes)) else {
             self.fell_behind();
             return None;
         };
-        Some(RoomFrame { bytes, charge })
+        Some(RoomFrame { bytes, _charge: charge })
     }
 
     /// Closes the connection with `fell_behind`: the frames of a room for it fill its queue (ruling 44).
@@ -359,6 +359,8 @@ struct Hooks {
     held_open_answer: Mutex<Option<LoadGate>>,
     /// The opens that a connection answered.
     answered_opens: std::sync::atomic::AtomicUsize,
+    /// The most opens of one connection that ran at one time.
+    peak_opens: std::sync::atomic::AtomicUsize,
     /// The gate that the next join with a batch in progress waits at before it loads its copy (`hold_next_join_copy`).
     held_join_copy: Mutex<Option<LoadGate>>,
     /// Woken at each change of the state of a room, for `until`.
@@ -989,6 +991,15 @@ impl Rooms {
         self.notify_changed();
     }
 
+    /// Records `running`, the opens of one connection that run now (a test reading).
+    #[cfg_attr(not(feature = "test-support"), expect(clippy::unused_self))]
+    pub(crate) fn count_running_opens(&self, running: usize) {
+        #[cfg(feature = "test-support")]
+        self.hooks.peak_opens.fetch_max(running, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(feature = "test-support"))]
+        let _ = running;
+    }
+
     /// Counts a text pass that ended (a test reading).
     fn count_text_pass(&self) {
         #[cfg(feature = "test-support")]
@@ -1227,6 +1238,12 @@ impl Rooms {
         let gate = LoadGate::new();
         *locked(&self.hooks.held_open_answer) = Some(gate.clone());
         gate
+    }
+
+    /// The most opens of one connection that ran at one time (a test reading).
+    #[must_use]
+    pub fn peak_opens(&self) -> usize {
+        self.hooks.peak_opens.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The opens that connections answered so far (a test reading).

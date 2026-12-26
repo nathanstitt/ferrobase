@@ -14,9 +14,10 @@
 //!   second transfer of the same document, and a client chunk of a `state_reply`, are refused.
 //! - A `state_reply` over `yjs.chunkBytes` goes as chunks, at most `yjs.chunkWindow` with no `chunk_ack`. A connection
 //!   that acknowledges none for `yjs.transferIdleMs` leaves the room with `closed` `slow_client`.
-//! - The bytes that wait for one connection have a bound (rulings 83 and 84, [`super::ByteBound`]). A room frame past it
-//!   closes the connection with `fell_behind`. A `state_reply` in chunks that does not fit waits, in order: the
-//!   connection leaves the room, and the open runs again when the bound has room.
+//! - A connection has two byte budgets (ruling 85, [`super::ByteBound`]). A room frame past the frame budget closes the
+//!   connection with `fell_behind`. A chunked transfer that does not fit in the transfer budget waits, in order: for a
+//!   `state_reply` the connection leaves the room, and the open runs again; a room `update` stays held. One
+//!   `state_reply` is built at a time.
 //! - An `awareness` frame (spec 12.5) goes to the room, which sends it to the other connections, at most
 //!   `yjs.awarenessPerSecond` for each document in each second of the hub's clock; over it, the newest waits for the end
 //!   of the second and the others are dropped with no error. Over the bound of the frames that wait for an open or an
@@ -50,15 +51,16 @@ use crate::{
 struct Outbound {
     sender: ChunkSender,
     last: Duration,
-    /// The payload counts against the byte bound until the last `chunk_ack` (ruling 84).
+    /// The payload counts against the transfer budget until the last `chunk_ack` (ruling 85).
     _charge: Charge,
 }
 
-/// A `state_request` whose reply waits for room in the byte bound (ruling 84).
-struct Deferred {
-    request: YjsFrame,
-    /// The bytes of the reply at its last encode.
-    need: u64,
+/// A transfer that waits for room in the transfer budget (ruling 85), with the bytes that it needs.
+enum Deferred {
+    /// A `state_request` whose reply did not fit at its last encode. The connection is not in the room.
+    Reply { request: YjsFrame, need: u64 },
+    /// A large `update` of a room: the first of the held updates of its document, which all wait behind it.
+    Update { document: [u8; 16], need: u64 },
 }
 
 /// An inbound transfer: the `seq` of the frame that its chunks make, and its reassembly.
@@ -84,15 +86,20 @@ pub(crate) struct ConnYjs {
     out_tx: mpsc::Sender<RoomFrame>,
     /// Their receiver; the task loop drains it.
     pub(crate) out_rx: mpsc::Receiver<RoomFrame>,
-    /// The bytes that wait for the connection (rulings 83 and 84): the room frames in `out_rx`, in the hold of a room,
-    /// in `held` or in `pending`, and the payloads of `outbound`.
+    /// The frame budget (ruling 85): the room frames in `out_rx`, in the hold of a room, in `held` or in `pending`.
     out_bytes: Arc<ByteBound>,
+    /// The transfer budget: the payloads of `outbound`, and of a reply that was built and not yet taken.
+    transfer_bytes: Arc<ByteBound>,
     /// The binary frames that go out after the text frames of this turn, in order.
     pub(crate) pending: Vec<Bytes>,
     /// The room frames whose bytes are in `pending`: they count until the send ends.
     pub(crate) sending: Vec<RoomFrame>,
-    /// The replies that wait for room in the byte bound, in order. Their frames wait in `waiting`, as during an open.
+    /// The transfers that wait for room in the transfer budget, in order. The frames of a reply wait in `waiting`, as
+    /// during an open; those of an `update` wait in `held`.
     deferred: VecDeque<Deferred>,
+    /// The `state_request` frames that wait for the open that runs (ruling 85: one reply is built at a time), in order.
+    /// Their frames wait in `waiting` too.
+    queued: VecDeque<YjsFrame>,
     /// The document of the deferred open that runs again.
     resuming: Option<[u8; 16]>,
     /// The opens that run (spec 12.3): pending work of the connection, polled by its task loop, so that text frames,
@@ -151,7 +158,7 @@ const AWARENESS_SECOND: Duration = Duration::from_secs(1);
 pub(crate) struct OpenDone {
     document: [u8; 16],
     id: DocumentId,
-    /// The `state_request`, to run the open again when its reply does not fit in the byte bound.
+    /// The `state_request`, to run the open again when its reply does not fit in the transfer budget.
     request: YjsFrame,
     result: Result<Joined, OpenRefusal>,
 }
@@ -213,10 +220,12 @@ impl ConnYjs {
             next_transfer: 1,
             out_tx,
             out_rx,
-            out_bytes: ByteBound::new(limits.max_state_bytes.saturating_add(limits.max_transfer_bytes.saturating_mul(2))),
+            out_bytes: ByteBound::new(limits.max_transfer_bytes.saturating_mul(2)),
+            transfer_bytes: ByteBound::of_transfers(limits.max_state_bytes),
             pending: Vec::new(),
             sending: Vec::new(),
             deferred: VecDeque::new(),
+            queued: VecDeque::new(),
             resuming: None,
             opens: FuturesUnordered::new(),
             waiting: HashMap::new(),
@@ -265,18 +274,38 @@ impl ConnYjs {
         self.pending.clear();
         self.sending.clear();
         self.deferred.clear();
+        self.queued.clear();
         self.resuming = None;
     }
 
-    /// Queues a frame of a room for the socket; it counts against the byte bound until the send ends.
+    /// Queues a frame of a room for the socket; it counts against the frame budget until the send ends.
     fn send_room_frame(&mut self, frame: RoomFrame) {
         self.pending.push(frame.bytes().clone());
         self.sending.push(frame);
     }
 
-    /// True when the first reply that waits for room in the byte bound can have it now.
+    /// True when a transfer or an open that waits can go on now ([`Connection::yjs_resume`]).
     pub(crate) fn can_resume(&self) -> bool {
-        self.resuming.is_none() && self.deferred.front().is_some_and(|deferred| self.out_bytes.fits(deferred.need))
+        self.first_deferred_fits() || (self.opens.is_empty() && !self.queued.is_empty())
+    }
+
+    /// True when the first transfer that waits has room in the transfer budget; a reply also needs that no open runs.
+    fn first_deferred_fits(&self) -> bool {
+        match self.deferred.front() {
+            Some(Deferred::Reply { need, .. }) => self.opens.is_empty() && self.transfer_bytes.fits(*need),
+            Some(Deferred::Update { need, .. }) => self.transfer_bytes.fits(*need),
+            None => false,
+        }
+    }
+
+    /// The replies that wait for room in the transfer budget.
+    fn deferred_replies(&self) -> usize {
+        self.deferred.iter().filter(|deferred| matches!(deferred, Deferred::Reply { .. })).count()
+    }
+
+    /// True when a large `update` of `document` waits for room in the transfer budget.
+    fn update_waits(&self, document: [u8; 16]) -> bool {
+        self.deferred.iter().any(|deferred| matches!(deferred, Deferred::Update { document: of, .. } if *of == document))
     }
 
     /// Forgets the document `document`: its transfers and its place in `open`.
@@ -285,6 +314,7 @@ impl ConnYjs {
         self.awareness.remove(&document);
         self.inbound.remove(&document);
         self.outbound.remove(&document);
+        self.deferred.retain(|deferred| !matches!(deferred, Deferred::Update { document: of, .. } if *of == document));
         self.open.remove(&document)
     }
 
@@ -383,7 +413,7 @@ impl Connection {
     async fn yjs_frame(&mut self, frame: YjsFrame, now: Duration) -> Vec<ServerMessage> {
         let opened = self.yjs.open.contains_key(&frame.document);
         match frame.kind {
-            FrameKind::StateRequest => self.state_request(frame).await,
+            FrameKind::StateRequest => self.state_request(frame, false).await,
             FrameKind::StateReply | FrameKind::Ack | FrameKind::Error => {
                 vec![invalid(frame.document, "a client does not send a frame of this kind")]
             }
@@ -532,7 +562,9 @@ impl Connection {
 
     /// A `state_request`: the checks of the connection (its scopes, its actor), then the open of the room as pending work
     /// of the connection ([`Connection::finish_open`] sends its answer). The frames of the document wait until then.
-    async fn state_request(&mut self, frame: YjsFrame) -> Vec<ServerMessage> {
+    /// One open runs at a time, so that the replies being built are bounded (ruling 85): another one waits in `queued`.
+    /// `turn` is true for a request that waited and has its turn now.
+    async fn state_request(&mut self, frame: YjsFrame, turn: bool) -> Vec<ServerMessage> {
         let document = ulid_text(frame.document);
         // A share connection (spec 14.5) has no user: the room checks its claims in place of the row rules, and its
         // role is the role of its credential.
@@ -545,11 +577,12 @@ impl Connection {
         // The scopes of an API token; a share has none. The role of a share is the edit right of `share_rights`, which
         // is the role of its claims, at the open and at each recheck (fix round 1: a second copy of it here had no effect).
         let may_write = scopes.is_none_or(|scopes| scopes.write);
-        let (out, waiting) = (self.yjs.out_tx.clone(), self.yjs.out_bytes.clone());
-        let conn = RoomConn { id: self.id, user, share, may_write, out, waiting, closer: self.hub.closer(self.id) };
+        let (out, waiting, transfers) = (self.yjs.out_tx.clone(), self.yjs.out_bytes.clone(), self.yjs.transfer_bytes.clone());
+        let closer = self.hub.closer(self.id);
+        let conn = RoomConn { id: self.id, user, share, may_write, out, waiting, transfers, closer };
         // A document is data: an API token with no `read` scope opens none.
         if scopes.is_some_and(|scopes| !scopes.read) {
-            // A refusal never waits for the byte bound.
+            // A refusal never waits for a budget or for another open.
             self.answer_open(OpenDone { document: frame.document, id: document, request, result: Err(OpenRefusal::NotAllowed) });
             return Vec::new();
         }
@@ -562,6 +595,10 @@ impl Connection {
         if let Some(open) = self.yjs.forget(frame.document) {
             self.hub.rooms().leave(self.id, &open);
         }
+        if !self.yjs.opens.is_empty() || (!turn && !self.yjs.queued.is_empty()) {
+            self.queue_open(request);
+            return Vec::new();
+        }
         let hub = self.hub.clone();
         let bits = frame.document;
         let work = async move {
@@ -571,6 +608,7 @@ impl Connection {
             OpenDone { document: bits, id: document, request, result }
         };
         self.yjs.opens.push(work.boxed());
+        self.hub.rooms().count_running_opens(self.yjs.opens.len());
         self.yjs.waiting.insert(bits, VecDeque::new());
         Vec::new()
     }
@@ -587,14 +625,25 @@ impl Connection {
         self.run_waited(waited).await
     }
 
-    /// The open of the first reply that waits for room in the byte bound runs again (`ConnYjs::can_resume`). The frames
-    /// of its document go on to wait behind it.
+    /// The next transfer or open that waits goes on (`ConnYjs::can_resume`): the first transfer that waits for the
+    /// transfer budget, else the first queued open. The frames of an open's document go on to wait behind it.
     pub(crate) async fn yjs_resume(&mut self) -> Vec<ServerMessage> {
-        let Some(deferred) = self.yjs.deferred.pop_front() else { return Vec::new() };
-        let document = deferred.request.document;
+        let deferred = if self.yjs.first_deferred_fits() { self.yjs.deferred.pop_front() } else { None };
+        let (request, deferred) = match deferred {
+            Some(Deferred::Update { document, .. }) => {
+                self.release_room_frames(document, true);
+                return Vec::new();
+            }
+            Some(Deferred::Reply { request, .. }) => (request, true),
+            None => match self.yjs.queued.pop_front() {
+                Some(request) => (request, false),
+                None => return Vec::new(),
+            },
+        };
+        let document = request.document;
         let waited = self.yjs.waiting.remove(&document).unwrap_or_default();
-        self.yjs.resuming = Some(document);
-        let answers = self.state_request(deferred.request).await;
+        self.yjs.resuming = deferred.then_some(document);
+        let answers = self.state_request(request, true).await;
         match self.yjs.waiting.get_mut(&document) {
             Some(line) => *line = waited,
             None => self.yjs.resuming = None,
@@ -602,17 +651,36 @@ impl Connection {
         answers
     }
 
-    /// Keeps the `state_request` whose reply of `need` bytes does not fit in the byte bound; `first` puts it before the
-    /// ones that wait. False, with a `closed`, when the connection has its most documents open or waiting.
-    fn defer(&mut self, request: YjsFrame, need: u64, first: bool) -> bool {
+    /// True when the connection has its most documents open or waiting, with `more` besides those open; then the
+    /// document `document` gets a `closed`.
+    fn too_many_documents(&mut self, document: [u8; 16], more: usize) -> bool {
         let most = self.hub.rooms().limits().max_documents_per_connection;
-        if self.yjs.open.len().saturating_add(self.yjs.deferred.len()) >= most {
-            let refusal = OpenRefusal::TooManyDocuments;
-            tracing::debug!(code = refusal.code(), "refused");
-            self.yjs.pending.push(coded(FrameKind::Close, request.document, 0, refusal.code(), refusal.message()));
+        if self.yjs.open.len().saturating_add(more) < most {
             return false;
         }
-        let deferred = Deferred { request, need };
+        let refusal = OpenRefusal::TooManyDocuments;
+        tracing::debug!(code = refusal.code(), "refused");
+        self.yjs.pending.push(coded(FrameKind::Close, document, 0, refusal.code(), refusal.message()));
+        true
+    }
+
+    /// Keeps a `state_request` until the open that runs ends, unless the connection has its most documents.
+    fn queue_open(&mut self, request: YjsFrame) {
+        let others = [self.yjs.opens.len(), self.yjs.queued.len(), self.yjs.deferred_replies()];
+        if !self.too_many_documents(request.document, others.into_iter().fold(0, usize::saturating_add)) {
+            self.yjs.waiting.insert(request.document, VecDeque::new());
+            self.yjs.queued.push_back(request);
+        }
+    }
+
+    /// Keeps the `state_request` whose reply of `need` bytes does not fit in the transfer budget; `first` puts it before
+    /// the ones that wait. False, with a `closed`, when the connection has its most documents open or waiting.
+    fn defer(&mut self, request: YjsFrame, need: u64, first: bool) -> bool {
+        let deferred_replies = self.yjs.deferred_replies();
+        if self.too_many_documents(request.document, deferred_replies) {
+            return false;
+        }
+        let deferred = Deferred::Reply { request, need };
         if first {
             self.yjs.deferred.push_front(deferred);
         } else {
@@ -623,7 +691,7 @@ impl Connection {
 
     /// The answer of an open: the `state_reply` (whole, or the first chunks of the window), or a `closed` with the
     /// refusal. A refusal of a document that the connection had open removes it from the room. True when the reply waits
-    /// for room in the byte bound (ruling 84): the connection leaves the room, and the open runs again later.
+    /// for room in the transfer budget (ruling 84): the connection leaves the room, and the open runs again later.
     fn answer_open(&mut self, done: OpenDone) -> bool {
         self.hub.rooms().count_answered_open();
         let resumed = self.yjs.resuming == Some(done.document);
@@ -677,7 +745,7 @@ impl Connection {
                     Reply::Waits(_) => {}
                 }
                 if !self.yjs.outbound.contains_key(&done.document) {
-                    self.release_room_frames(done.document);
+                    self.release_room_frames(done.document, false);
                 }
             }
             Err(refusal) => {
@@ -702,7 +770,8 @@ impl Connection {
             return;
         };
         let opening = self.yjs.waiting.contains_key(&decoded.document);
-        let before_reply = opening || self.yjs.outbound.contains_key(&decoded.document);
+        // A large `update` that waits for the transfer budget holds the later frames, as one that goes out does.
+        let before_reply = opening || self.yjs.outbound.contains_key(&decoded.document) || self.yjs.update_waits(decoded.document);
         match decoded.kind {
             FrameKind::Close if opening => {
                 // The open's answer becomes this `closed` (`answer_open`): a `closed` before the reply would leave the
@@ -753,9 +822,7 @@ impl Connection {
             }
             // A large `update` goes as chunks (spec 12.4); the later frames of the document are held until it is done.
             FrameKind::Update if decoded.payload.len() > self.hub.rooms().limits().chunk_bytes => {
-                // The charge of the frame becomes that of its transfer, so a room update never waits.
-                let charge = frame.into_charge(len_of(&decoded.payload));
-                self.send_chunked(FrameKind::Update, decoded.document, decoded.seq, decoded.payload, charge);
+                self.send_large_update(frame, false);
                 return;
             }
             _ => {}
@@ -789,18 +856,33 @@ impl Connection {
     /// Queues the next chunks of the transfer of `document`; after the last one, the frames that it held.
     fn send_window(&mut self, document: [u8; 16]) {
         if self.yjs.send_window(document) {
-            self.release_room_frames(document);
+            self.release_room_frames(document, false);
         }
     }
 
     /// Queues the held frames of `document` (`ConnYjs::release_held`), with the role of the connection in the room now.
-    fn release_room_frames(&mut self, document: [u8; 16]) {
+    /// `turn` is true when its large `update` waited for the transfer budget and has its turn now.
+    fn release_room_frames(&mut self, document: [u8; 16], turn: bool) {
         let role = self.yjs.open.get(&document).and_then(|id| self.hub.rooms().role_of(self.id, id));
         let chunk_bytes = self.hub.rooms().limits().chunk_bytes;
-        let Some(large) = self.yjs.release_held(document, role, chunk_bytes) else { return };
-        if let Ok(frame) = decode_frame(large.bytes()) {
-            let charge = large.into_charge(len_of(&frame.payload));
-            self.send_chunked(FrameKind::Update, document, frame.seq, frame.payload, charge);
+        if let Some(large) = self.yjs.release_held(document, role, chunk_bytes) {
+            self.send_large_update(large, turn);
+        }
+    }
+
+    /// Sends a large `update` of a room as chunks, and its payload moves from the frame budget to the transfer budget.
+    /// Without room there, or behind a transfer that waits (unless it has its `turn`), the frame stays held, first of its
+    /// document.
+    fn send_large_update(&mut self, large: RoomFrame, turn: bool) {
+        let Ok(frame) = decode_frame(large.bytes()) else { return };
+        let need = len_of(&frame.payload);
+        let charge = if turn || self.yjs.deferred.is_empty() { self.yjs.transfer_bytes.charge(need) } else { None };
+        match charge {
+            Some(charge) => self.send_chunked(FrameKind::Update, frame.document, frame.seq, frame.payload, charge),
+            None => {
+                self.yjs.held.entry(frame.document).or_default().updates.push_front((frame.seq, large));
+                self.yjs.deferred.push_back(Deferred::Update { document: frame.document, need });
+            }
         }
     }
 

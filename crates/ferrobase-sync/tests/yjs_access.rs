@@ -738,18 +738,13 @@ async fn held_frames_over_the_queue_bound_close_with_fell_behind() {
     assert_eq!(seqs, [(FrameKind::Update, 3), (FrameKind::Update, 4)], "alice holds 2 and gets them: {frames:?}");
 }
 
-/// Ruling 83: the frames that a room holds for a connection count against its byte bound (`yjs.maxStateBytes` + 2 x
-/// `yjs.maxTransferBytes`, 5,050 bytes here). Over it the connection closes with `fell_behind`. The twin: under the
-/// bound it gets all of them after the recheck.
+/// Ruling 83: the frames that a room holds for a connection count against its frame budget (2 x
+/// `yjs.maxTransferBytes`, 4,000 bytes here). Over it the connection closes with `fell_behind`. The twin: under the
+/// budget it gets all of them after the recheck.
 #[tokio::test]
 async fn held_frames_over_the_byte_bound_close_with_fell_behind() {
     for (updates, kept) in [(3_u64, true), (5, false)] {
-        // The state of 5 updates fits in `maxStateBytes`; their 5 frames, each with a header, pass the bound.
-        let (server, _clock) = server_with(|limits| {
-            limits.yjs.max_state_bytes = 5_040;
-            limits.yjs.max_transfer_bytes = 5;
-        })
-        .await;
+        let (server, _clock) = server_with(|limits| limits.yjs.max_transfer_bytes = 2_000).await;
         insert_doc(&server, "d1", "alice", &["alice", "bob"]).await;
         let document = document_of("d1");
         let rooms = server.hub.rooms().clone();
@@ -773,7 +768,7 @@ async fn held_frames_over_the_byte_bound_close_with_fell_behind() {
             let seqs: Vec<_> = before_mark(&mut bob).await.iter().map(|frame| (frame.kind, frame.seq)).collect();
             assert_eq!(seqs, (1..=updates).map(|seq| (FrameKind::Update, seq)).collect::<Vec<_>>());
         } else {
-            assert_eq!(bob.close_before_pong().await, Some(1013), "bob holds over 5,050 bytes and fell behind");
+            assert_eq!(bob.close_before_pong().await, Some(1013), "bob holds over 4,000 bytes and fell behind");
             gate.release();
         }
     }

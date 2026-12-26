@@ -6070,7 +6070,7 @@ async fn serve(
                 connection.yjs_room_frame(frame);
                 Vec::new()
             }
-            // A `state_reply` that waited for room in the byte bound (ruling 84): its open runs again.
+            // A transfer that waited for the transfer budget, or an open that waited for its turn (ruling 85), goes on.
             () = std::future::ready(()), if connection.yjs.can_resume() => connection.yjs_resume().await,
             // A stalled inbound transfer, a chunked `state_reply` with no `chunk_ack` in time, or the end of the second of an
             // awareness frame that waits (spec 12.5), on the hub's clock.
@@ -6097,7 +6097,7 @@ async fn serve(
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         let binary = std::mem::take(&mut connection.yjs.pending);
-        // The room frames in `binary` count against the byte bound until their send ends (ruling 84).
+        // The room frames in `binary` count against the frame budget until their send ends (ruling 85).
         let sending = std::mem::take(&mut connection.yjs.sending);
         #[cfg(feature = "test-support")]
         if !binary.is_empty() {

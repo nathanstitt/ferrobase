@@ -240,7 +240,7 @@ impl Rooms {
         let reply = if payload.len() <= self.limits().chunk_bytes {
             Reply::Whole(payload.into())
         } else {
-            conn.waiting.charge(len).map_or(Reply::Waits(len), |charge| Reply::Chunked(payload.into(), charge))
+            conn.transfers.charge(len).map_or(Reply::Waits(len), |charge| Reply::Chunked(payload.into(), charge))
         };
         // The snapshot and the entry in the room under the awareness lock (spec 12.5): each awareness update of the room
         // is in the snapshot or goes to the new connection after it, never both and never neither.
