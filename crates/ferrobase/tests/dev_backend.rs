@@ -175,6 +175,21 @@ async fn a_server_file_change_restarts_and_a_client_resumes() {
     assert_eq!(frame["build"], build, "{frame}");
 }
 
+/// A HEAD whose route gives no body states no `Content-Length` in `dev` too, which passes the answer through an outer
+/// router.
+#[tokio::test]
+async fn a_head_of_a_route_with_no_body_states_no_length_in_dev() {
+    let mut h = start().await;
+    let code = h.read(SERVER);
+    let route = "routes.get('/nobody', async (request) => new Response(request.method === 'HEAD' ? null : 'hello'), { public: true })";
+    h.send_one(h.write(SERVER, &format!("{code}\n{route}\n")));
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+    let head = format!("HEAD /api/notes/nobody HTTP/1.1\r\nHost: 127.0.0.1:{}", h.port);
+    let (status, headers) = h.raw(&head).await;
+    let length = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    assert_eq!((status, length), (200, None), "{headers:?}");
+}
+
 /// The value of `_meta('dev')` of the database of `data`, read on a connection of its own.
 fn dev_mark(data: &std::path::Path) -> Option<i64> {
     let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
@@ -445,6 +460,7 @@ async fn a_package_directory_that_is_added_restarts_and_reloads() {
 #[tokio::test]
 async fn a_first_migration_gives_one_pending() {
     let mut h = start().await;
+    let _page = page(&mut h).await;
     common::manifest::write_manifest(&h.app, "tags", &[]);
     let schema = h.write(
         "packages/tags/schema.ts",
@@ -456,6 +472,16 @@ async fn a_first_migration_gives_one_pending() {
     assert_eq!(state, BackendState::Pending, "{message:?}");
     std::fs::create_dir_all(h.path("packages/tags/migrations")).unwrap();
     h.send_one(FileChange { path: h.path("packages/tags/migrations"), kind: ChangeKind::Create });
+    // The session takes the batches in order: the `built` of a later module change tells that it classified the
+    // directory, which is still empty. No backend event comes before it.
+    h.send_one(replace(&h, "app/index.tsx", "users[0]?.role === 'admin'", "users[0]?.role === 'admins'"));
+    loop {
+        match h.event().await {
+            Event::Built { changed, .. } if changed.iter().any(|path| path == "app/index.tsx") => break,
+            Event::Backend { state, message, .. } => panic!("the empty directory gave a backend event: {state:?} {message:?}"),
+            _ => {}
+        }
+    }
     let outcome = ferrobase::migrate::generate(&generate_args(&h, "tags", "init")).await.unwrap();
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     h.send_one(FileChange { path: h.path("packages/tags/migrations/0001_init.sql"), kind: ChangeKind::Create });
