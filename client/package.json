@@ -29,7 +29,8 @@
             "react-native": "./src/updates.native.ts",
             "default": "./src/updates.ts"
         },
-        "./yjs": "./src/yjs/index.ts"
+        "./yjs": "./src/yjs/index.ts",
+        "./yjs/react": "./src/yjs/react.ts"
     },
     "imports": {
         "#dev-server": {

@@ -23,6 +23,12 @@ import {
 } from '../src/yjs/wire.ts'
 import { type FakeSocket, fakeSockets, fakeToken, LIMITS, ready, READY_USER } from './fake-socket.ts'
 
+// A pass-through, so that a test can read how much each merge of the client takes.
+vi.mock('yjs', async (importOriginal) => {
+    const actual = await importOriginal<typeof Y>()
+    return { ...actual, mergeUpdates: vi.fn(actual.mergeUpdates) }
+})
+
 const DOC = '01J00000000000000000000D01'
 const SERVER_ID = 50
 
@@ -562,6 +568,22 @@ describe('a Yjs document on a fake socket', () => {
         batch()
         expect(kinds(socket(0))).toEqual([Kind.stateRequest])
         expect(provider.pending).toBe(2)
+    })
+
+    it('CP21 the_updates_that_never_went_out_stay_bounded_with_no_store', () => {
+        const doc = makeDoc(1)
+        const { socket, provider } = open(doc)
+        reply(socket(0), makeDoc(SERVER_ID))
+        socket(0).fireClose()
+        vi.mocked(Y.mergeUpdates).mockClear()
+        for (let turn = 0; turn < 200; turn += 1) {
+            type(doc, 'a')
+            batch()
+        }
+        const inputs = vi.mocked(Y.mergeUpdates).mock.calls.map(([updates]) => updates.length)
+        expect(provider.pending).toBe(200)
+        expect(Math.max(...inputs)).toBeGreaterThan(1)
+        expect(Math.max(...inputs)).toBeLessThanOrEqual(65)
     })
 
     it('CP7 a_client_id_in_the_server_range_is_refused', () => {

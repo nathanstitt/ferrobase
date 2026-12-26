@@ -21,6 +21,7 @@ import {
     type WriteOp,
     type WireLimits,
 } from './protocol.ts'
+import { createInsertWaiters } from './yjs-inserts.ts'
 import { createYjsSlot } from './yjs-link.ts'
 import {
     createKeySubscriptions,
@@ -860,40 +861,21 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         now,
         report,
         documents: () => core?.documents ?? null,
-        pendingInsert,
+        pendingInsert: (documentId) => inserts.wait(documentId),
     })
 
-    // The Yjs documents that wait for the write that creates them (offline creation, 2d spec section 13.3).
-    const insertWaiters = new Set<{ documentId: string; resolve: () => void }>()
-
-    function insertWaits(documentId: string): boolean {
-        return [...writes.values()].some((write) => {
-            if (write.seq !== null) {
-                return false
-            }
-            const ops: WriteOp[] = write.ops ?? JSON.parse(write.entry?.ops ?? '[]')
-            return ops.some((op) => op.op === 'insert' && Object.values(op.row).includes(documentId))
-        })
-    }
-
-    function pendingInsert(documentId: string): Promise<void> | null {
-        if (loaded && !insertWaits(documentId)) {
-            return null
-        }
-        return new Promise((resolve) => {
-            insertWaiters.add({ documentId, resolve })
-        })
-    }
-
-    // Called after each step that can answer or end a write, and after the load of the queue.
-    function notifyInserts() {
-        for (const waiter of [...insertWaiters]) {
-            if (loaded && !insertWaits(waiter.documentId)) {
-                insertWaiters.delete(waiter)
-                waiter.resolve()
-            }
-        }
-    }
+    // A document waits while the queue loads, and while a write that inserts it has no answer.
+    const inserts = createInsertWaiters(
+        (documentId) =>
+            !loaded ||
+            [...writes.values()].some((write) => {
+                if (write.seq !== null) {
+                    return false
+                }
+                const ops: WriteOp[] = write.ops ?? JSON.parse(write.entry?.ops ?? '[]')
+                return ops.some((op) => op.op === 'insert' && Object.values(op.row).includes(documentId))
+            })
+    )
 
     function newId(prefix: string): string {
         return `${prefix}${nextId++}`
@@ -1771,6 +1753,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     if (writes.get(wireId) === write) {
                         writes.delete(wireId)
                         write.reject(error)
+                        inserts.notify()
                     }
                     drain()
                 }
@@ -2623,7 +2606,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         settleRemoveOnlyFrames(message)
         handleMessage(message)
-        notifyInserts()
+        inserts.notify()
     }
 
     // The key of `unanswered` that a server frame answers, or null.
@@ -3178,7 +3161,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                         resendRefusedWrites()
                         flushOutbox()
                         drain()
-                        notifyInserts()
+                        inserts.notify()
                         return
                     }
                 }
@@ -3212,7 +3195,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             for (const pending of beforeLoad.splice(0)) {
                 pending.run()
             }
-            notifyInserts()
+            inserts.notify()
             // A `ready` that came during the load sent no subscription: they go now, before the writes.
             if (isReady) {
                 sendSubscriptions()
@@ -3449,7 +3432,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 writes.set(wireId, write)
                 write.timer = setTimeout(() => {
                     lapse(wireId, write)
-                    notifyInserts()
+                    inserts.notify()
                 }, maxWriteWaitMs)
                 if (isReady) {
                     sendWrite(wireId, write)

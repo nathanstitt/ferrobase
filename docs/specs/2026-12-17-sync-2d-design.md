@@ -563,7 +563,8 @@ offset  size  field
 
 ### 13.4 Recoverable work
 
-- The provider keeps the local state of a document that is gone or refused for good, under its id. The app reads the list with `connection.yjs.recoverable()` and can export it, merge it into another document by its own logic, or discard it.
+- The provider keeps the local state of a document that is gone or refused for good, under its id. The app reads the list with `connection.yjs.recoverable()` and can export it, merge it into another document by its own logic, or discard it with `connection.yjs.discard(id)`.
+- **Too large:** local changes that are larger than one transfer can be are reported (`transfer_too_large`) and are not sent. The provider gives the status `readOnly` with the reason `too_large`; the changes stay in the doc and in the local store.
 - **Refused for good** (owner, 2026-12-22): an `invalid_update` for a client update (a decode limit, the integration step budget, a server-id check; section 11.2) is refused for good. The provider then:
   1. sends no more updates and no reconnect diff of that document, on this connection and on later ones, so the room does not reload again and again;
   2. keeps the local state, with the refused edits and the later local edits, as recoverable work (`connection.yjs.recoverable()`), with a mark in the local store (controller ruling of 2026-12-22, not the owner's answer: the mark holds across a reload of the app, so that a reload does not start the resend loop again);
@@ -893,7 +894,7 @@ const lost = await connection.yjs.recoverable()   // [{ id, state, kind: 'gone' 
 ```
 
 - `connection.yjs.open` loads the local store first, so the document shows offline.
-- The provider owns the subscription to `doc.on('update')`, the batching, the ack list, the chunks and the awareness pacing. A React hook `useYjsDocument(row.body)` wraps it.
+- The provider owns the subscription to `doc.on('update')`, the batching, the ack list, the chunks and the awareness pacing. A React hook `useYjsDocument(row.body)`, from `@ferrobase/client/yjs/react`, wraps it; `@ferrobase/client/yjs` needs no React.
 - A web app and a native app use the same provider. Storage differs as in 2c.
 - The client has no file API for documents: a package gives its own routes and functions (section 16).
 

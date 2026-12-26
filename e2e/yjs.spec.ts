@@ -111,6 +111,8 @@ test('E2 reconnect_after_compaction', async () => {
     await server.stop()
     const database = new DatabaseSync(join(server.data, 'db', 'data.sqlite'), { readOnly: true })
     const rows = Number(database.prepare('SELECT COUNT(*) AS n FROM _yjs_updates').get()?.n)
+    const checkpoints = Number(database.prepare('SELECT COUNT(*) AS n FROM _yjs_checkpoints WHERE document = ?').get(DOC)?.n)
     database.close()
     expect(rows).toBeLessThan(10)
+    expect(checkpoints).toBe(1)
 })

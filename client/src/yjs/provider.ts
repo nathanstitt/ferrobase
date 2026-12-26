@@ -40,6 +40,9 @@ export const AWARENESS_MS = 100
 /** How long changes are collected before the local store gets the state of the document. */
 export const SAVE_MS = 200
 
+/** How many never-sent batches wait before they are merged into one, when no save merges them first. */
+const FOLD_AT = 64
+
 /** The first client id of the server's range: JavaScript Yjs makes its ids below it (plan 2d-3, ruling 9). */
 const SERVER_CLIENT_IDS = 2 ** 32
 
@@ -254,8 +257,12 @@ class DocumentProvider implements YjsProvider {
     // The last document sequence that the client applied, and the client's counter of its updates.
     private lastSeq = 0
     private counter = 0
-    // The updates with no `ack`, by their counter (spec 13.2); the doc holds their content too.
+    // The updates with no `ack` (spec 13.2); the doc holds their content too. The sent ones are by their counter.
     private readonly unacked = new Map<number, Uint8Array>()
+    // The updates that never went out: one merged update, the batches since the last merge, and how many they were.
+    private unsent: Uint8Array | null = null
+    private fresh: Uint8Array[] = []
+    private unsentCount = 0
     // The local state is loaded: before it, no `state_request` goes out.
     private loaded: boolean
     // The stored entry is recoverable work: the server did not hold the document.
@@ -304,7 +311,7 @@ class DocumentProvider implements YjsProvider {
     }
 
     get pending(): number {
-        return this.unacked.size
+        return this.unacked.size + this.unsentCount
     }
 
     on(event: 'status', fn: (status: ProviderStatus, reason: ReadOnlyReason) => void): () => void
@@ -367,8 +374,7 @@ class DocumentProvider implements YjsProvider {
             this.apply(found.state)
             if (hasContent(found.unacked)) {
                 this.apply(found.unacked)
-                this.counter += 1
-                this.unacked.set(this.counter, found.unacked)
+                this.keepUnsent(found.unacked)
             }
         }
         this.loaded = true
@@ -510,6 +516,9 @@ class DocumentProvider implements YjsProvider {
             this.clearTimer('batchTimer')
             this.batch = []
             this.unacked.clear()
+            this.unsent = null
+            this.fresh = []
+            this.unsentCount = 0
             if (outgoing === null) {
                 this.retries = 0
             } else {
@@ -678,9 +687,28 @@ class DocumentProvider implements YjsProvider {
         this.host.store.markGone(this.documentId, state, this.unackedUpdate()).catch(this.host.keepFailed)
     }
 
+    private keepUnsent(update: Uint8Array): void {
+        this.fresh.push(update)
+        this.unsentCount += 1
+        // With a store, each save merges them first.
+        if (this.fresh.length >= FOLD_AT) {
+            this.fold()
+        }
+    }
+
+    // Merges the batches since the last merge into the one entry.
+    private fold(): void {
+        if (this.fresh.length > 0) {
+            this.unsent = Y.mergeUpdates(this.unsent === null ? this.fresh : [this.unsent, ...this.fresh])
+            this.fresh = []
+        }
+    }
+
     // The updates that the server has not acknowledged, merged; empty with none.
     private unackedUpdate(): Uint8Array {
-        const updates = [...this.unacked.values(), ...this.batch]
+        this.fold()
+        const unsent = this.unsent === null ? [] : [this.unsent]
+        const updates = [...this.unacked.values(), ...unsent, ...this.batch]
         return updates.length === 0 ? new Uint8Array(0) : Y.mergeUpdates(updates)
     }
 
@@ -749,8 +777,7 @@ class DocumentProvider implements YjsProvider {
         const open = ready !== null && this.joined && !this.awaiting && !this.readOnly && !this.tooLarge && this.retryTimer === null
         const limit = ready?.limits.maxUpdateBytes ?? 0
         if (!open || updates.some((update) => update.length > limit)) {
-            this.counter += 1
-            this.unacked.set(this.counter, Y.mergeUpdates(updates))
+            this.keepUnsent(Y.mergeUpdates(updates))
             // One change over the limit can go only as the first update after a `state_reply` (spec 12.4).
             if (open) {
                 this.join()
@@ -778,18 +805,19 @@ class DocumentProvider implements YjsProvider {
         if (limits === undefined) {
             return
         }
-        this.counter += 1
-        this.unacked.set(this.counter, update)
-        if (update.length <= Math.min(limits.chunkBytes, limits.maxUpdateBytes)) {
-            this.send(Kind.update, this.counter, update)
-            return
-        }
         // The server refuses such a transfer each time.
         if (update.length > limits.maxTransferBytes) {
+            this.keepUnsent(update)
             const detail = `An update of ${update.length} bytes is over the limit of a transfer, ${limits.maxTransferBytes}`
             this.host.port.report(new FerrobaseError('transfer_too_large', detail))
             this.tooLarge = true
             this.setStatus('readOnly', 'too_large')
+            return
+        }
+        this.counter += 1
+        this.unacked.set(this.counter, update)
+        if (update.length <= Math.min(limits.chunkBytes, limits.maxUpdateBytes)) {
+            this.send(Kind.update, this.counter, update)
             return
         }
         const sender = new ChunkSender(Kind.update, update, this.host.nextTransfer(), limits.chunkBytes, limits.chunkWindow)

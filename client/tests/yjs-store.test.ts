@@ -13,13 +13,21 @@ import type { Connection, FerrobaseError, WriteOp } from '../src/index.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import type { QueueStorage } from '../src/queue-storage.ts'
 import { createFerrobaseContext, FerrobaseProvider } from '../src/react.ts'
-import { sqlQueue } from '../src/sqlite-queue.ts'
-import { openDocument, type YjsDocumentState, useYjsDocument } from '../src/yjs/index.ts'
+import { type OpSqliteOpen, sqliteQueue, sqlQueue } from '../src/sqlite-queue.ts'
+import type { SqlDatabase } from '../src/sql-storage.ts'
+import { openDocument, SAVE_MS, UPDATE_BATCH_MS } from '../src/yjs/index.ts'
+import { followDocument, type YjsDocumentState, useYjsDocument } from '../src/yjs/react.ts'
 import { decodeFrame, encodeError, encodeFrame, encodeStateReply, type Frame, type FrameKind, Kind } from '../src/yjs/wire.ts'
 import type { FakeSocket } from './fake-socket.ts'
 import { nodeSqliteDriver } from './node-sqlite-driver.ts'
 import { closeConnections, isWrite, online, opened } from './queue-kit.ts'
 import { STORE_CONTRACT, textOf } from './yjs-store-contract.ts'
+
+// A pass-through, so that a test can read how much each merge of the client takes.
+vi.mock('yjs', async (importOriginal) => {
+    const actual = await importOriginal<typeof Y>()
+    return { ...actual, mergeUpdates: vi.fn(actual.mergeUpdates) }
+})
 
 const DOC = '01J00000000000000000000D01'
 const DOC2 = '01J00000000000000000000D02'
@@ -298,6 +306,110 @@ describe.each(STORAGES)('the Yjs provider with a %s queue', (_name, make) => {
         closed(socket, 'unknown_document')
         expect(provider.status).toBe('closed')
         expect(await listed(first.connection)).toEqual([[DOC, 'gone', 'new']])
+    })
+
+    it('CS4d a_failed_store_of_the_insert_asks_again_at_once', async () => {
+        const first = opened(make())
+        const socket = online(first.sockets[0])
+        openDocument(first.connection, DOC, makeDoc(1))
+        await sent(socket, Kind.stateRequest)
+        first.faults.held.add('add')
+        first.faults.failing.add('add')
+        first.connection.write(insert).catch(() => {})
+        closed(socket, 'unknown_document')
+        await first.faults.untilHeld('add')
+        first.faults.release()
+        // No other frame of the server comes before this.
+        await sent(socket, Kind.stateRequest, 2)
+    })
+
+    it('CS5 long_offline_typing_stays_bounded', async () => {
+        const first = opened(make())
+        const socket = online(first.sockets[0])
+        const doc = makeDoc(1)
+        const provider = openDocument(first.connection, DOC, doc)
+        await sent(socket, Kind.stateRequest)
+        reply(socket, makeDoc(100))
+        socket.fireClose()
+        vi.mocked(Y.mergeUpdates).mockClear()
+        for (let batch = 0; batch < 200; batch += 1) {
+            type(doc, 'a')
+            await vi.advanceTimersByTimeAsync(UPDATE_BATCH_MS)
+        }
+        await vi.advanceTimersByTimeAsync(SAVE_MS)
+        await first.connection.yjs.recoverable()
+        const inputs = vi.mocked(Y.mergeUpdates).mock.calls.map(([updates]) => updates.length)
+        expect(provider.pending).toBe(200)
+        // One entry for what was merged before, and the batches since the save before.
+        expect(Math.max(...inputs)).toBeLessThanOrEqual(10)
+        expect(inputs.reduce((sum, each) => sum + each, 0)).toBeLessThan(1000)
+    })
+})
+
+/** The `open` of op-sqlite on Node's SQLite: it gives a BLOB as an `ArrayBuffer`. */
+function fakeOpSqlite(): OpSqliteOpen {
+    const directory = mkdtempSync(join(tmpdir(), 'ferrobase-op-'))
+    directories.push(directory)
+    const driver = nodeSqliteDriver(directory)
+    type Result = Awaited<ReturnType<SqlDatabase['run']>>
+    const asOp = ({ rows, insertId }: Result) => ({
+        rows: rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, value]) => [name, value instanceof Uint8Array ? new Uint8Array(value).buffer : value]))),
+        insertId: insertId ?? undefined,
+    })
+    return ({ name }) => {
+        const opened = driver.open(name)
+        return {
+            execute: async (sql, params = []) => asOp(await (await opened).run(sql, params)),
+            transaction: async (work) =>
+                (await opened).transaction((tx) => work({ execute: async (sql, params = []) => asOp(await tx.run(sql, params)) })),
+            close: () => void opened.then((db) => db.close()),
+            delete: () => void driver.delete(name),
+        }
+    }
+}
+
+describe('the Yjs store on op-sqlite', () => {
+    it('takes_a_blob_as_an_array_buffer', async () => {
+        vi.useRealTimers()
+        const storage = sqliteQueue(fakeOpSqlite(), 'op-sqlite-test')
+        await STORE_CONTRACT[0]?.run({ storage: () => storage, server: () => 'https://yjs-op.test' })
+    })
+})
+
+describe('followDocument', () => {
+    function follow(connection: Connection, documentId: string, doc: Y.Doc) {
+        const seen: [string, string | null][] = []
+        const stop = followDocument(connection, documentId, doc, (state) => seen.push([state.status, state.error?.message ?? null]))
+        return { seen, stop }
+    }
+
+    it('shows_each_status_and_closes_the_provider_at_the_end', async () => {
+        const first = opened(memoryQueue())
+        const socket = online(first.sockets[0])
+        const { seen, stop } = follow(first.connection, DOC, makeDoc(1))
+        await sent(socket, Kind.stateRequest)
+        reply(socket, makeDoc(100, 'base'))
+        expect(seen).toEqual([
+            ['loading', null],
+            ['synced', null],
+        ])
+        stop()
+        expect(framesOf(socket, Kind.close)).toHaveLength(1)
+        expect(seen).toHaveLength(2)
+        // The id is free again.
+        openDocument(first.connection, DOC, makeDoc(2))
+    })
+
+    it('gives_the_error_of_the_server_and_of_the_open', async () => {
+        const first = opened(memoryQueue())
+        const socket = online(first.sockets[0])
+        const { seen } = follow(first.connection, DOC, makeDoc(1))
+        await sent(socket, Kind.stateRequest)
+        closed(socket, 'not_allowed')
+        expect(seen.at(-1)).toEqual(['closed', 'closed for not_allowed'])
+        const bad = follow(first.connection, 'bad', makeDoc(2))
+        expect(bad.seen).toEqual([['closed', expect.stringContaining('bad')]])
+        bad.stop()
     })
 })
 
