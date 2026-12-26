@@ -92,7 +92,15 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Seats:** the app can refuse a write that gives a user a seat (for example, a cap of the plan) with `hooks.beforeSeat`. The refusal comes before the write, in the same transaction. See "The seat rule" below.
 - **Sessions from a package route:** the route of a package can sign a visitor in, after the visitor proves an email with a code that the server mails, or as the demo user of the package. Such a session has the kind `package` and can do almost nothing in `/api/auth`. See "Sessions from a package route" below.
 - **User delete:** a delete can give the user's rows to another user (`transferTo`), and each package can hand over or clean up in the same transaction (`hooks.offboard`, `RustPackage::offboard`). See "User delete and offboard" below.
-- **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of each user who is not a superuser (also a user of the same role or of a higher role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
+- **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of each user who is not a superuser (also a user of the same role or of a higher role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. A role that holds operator groups (see "Operator groups" below) reads the operator events (`operator.*`) of those groups. It also reads the events of an act of a superuser or of the CLI. A `settings:*` group gives the events of each `settings:` section. The reader sees only the detail keys of `OPERATOR_EVENTS`. This reader sees the address, browser, session and token of an operator event only for its own acts. A manager role with groups reads the manager view and the operator events of its groups. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
+- **Operator groups:** the key `operator.permissions` gives each role of `auth.roles` its operator groups. The operator functions of an app use these groups. The groups are `packages`, `grants`, `backups`, `restore`, `settings:<section>`, `secrets:<section>` and `mfa`. A section is `backup`, `upgrades`, `packages`, `auth`, `mail`, `api`, `pkg.<package>`, or `*` for each section. An example in `package.json`: `"ferrobase": {"operator": {"permissions": {"owner": ["packages", "backups", "settings:*"], "member": ["settings:mail"]}}}`. The key comes from a flag, the environment (`FERROBASE_OPERATOR_PERMISSIONS`), `.env`, the configuration file or `package.json`. A flag or an env value is one JSON text. In the configuration file, it is one TOML string that holds the JSON. It has no stored value, so no app screen can change it. A plan of the router can set the key or leave it to the org. The supervisor of a shard can do the same. When the plan sets the key, the plan's value wins over the org's own value (`package.json`). When the plan does not set the key, the org's own value applies. A superuser holds each group. A role that the key does not name holds no group. These mistakes stop the start (`invalid_config`):
+
+  - A role that is not in `auth.roles`.
+  - A role two times.
+  - A group name that is not known.
+  - A group two times in one list.
+
+  The message names the key and its source, not the value.
 - **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column, whose `_sessions` has no `package` column, whose `_credentials` has no `package_made_at` column, or whose `_route_codes` has no `proof` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
@@ -155,6 +163,9 @@ An API token has the scopes that it was made with: `read`, `write` and `admin` (
 | v1 `POST call/<name>` of a `read` function; of a `write` function | `read`; `read` and `write` |
 | v1 `POST files` (the receipt of the upload) | `write` |
 | v1 `GET files/<id>` | `read` |
+| v1 `operator/*` reads (each `GET` below `operator/`; see "Operator functions for an app") | `read` and `admin` |
+| v1 `DELETE operator/grants/<id>` (`204`) | `admin` |
+| v1 `POST operator/grants` | a session only (an API token gets `not_allowed`) |
 | Each other route of `/api/auth` | an API token is refused (`not_allowed`) |
 
 `ctx.admin.db` and `RustCall::admin()` have full authority and no scope check: the check at the entry point is what keeps a token from them. The `admin` scope works only while the user is a superuser. A write that needs no `read` still tells one bit: an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists, as a `writeResult` tells whether a rule passed.
@@ -219,7 +230,7 @@ A demo user skips steps 1 to 3: `ctx.auth.sessions.start(user.id, { reason, demo
 { "ferrobase": { "auth": { "roles": ["owner", "member", "guest"], "firstRole": "owner" } } }
 ```
 
-**What a package session can do.** It reads and writes data as its user, on the socket, in v1, in routes and in RPC. In `/api/auth` it calls only R3 (refresh), R4 (sign-out), R6 (`me`) and R9 (it sees only its own row). Each other route gets 403 `not_allowed`, so it changes no password, email, MFA, API token, app password or name. It never passes step-up. Each route of `/api/push/devices`, `GET` too, gets 403 `not_allowed`: many visitors can share one demo user, so a device of one visitor would get the pushes of the others. Rules read `session.kind` (`'package'`), `session.package` and `session.reason`.
+**What a package session can do.** It reads and writes data as its user, on the socket, in v1, in routes and in RPC. In `/api/auth` it calls only R3 (refresh), R4 (sign-out), R6 (`me`) and R9 (it sees only its own row). Each other route gets 403 `not_allowed`, so it changes no password, email, MFA, API token, app password or name. It never passes step-up. Each operator route gets 403 `not_allowed`, also when its role holds operator groups. Each route of `/api/push/devices`, `GET` too, gets 403 `not_allowed`: many visitors can share one demo user, so a device of one visitor would get the pushes of the others. Rules read `session.kind` (`'package'`), `session.package` and `session.reason`.
 
 **The limits.**
 
@@ -327,11 +338,13 @@ Part 1e-1 gives each setting of `serve` that an operator sets for a deployment o
 2. the process environment (`FERROBASE_SERVER_CODE_WRITE_RUNTIMES`);
 3. the file `<data>/.env`, or `--env-file <path>`;
 4. the configuration file;
-5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed` and `pkg`);
+5. the key `"ferrobase"` of the `package.json` of the app (the app settings only: `auth`, `http.csp`, `seed`, `pkg`, `operator` and `api`);
 6. for a secret key only: the stored secret (see below);
 7. the default.
 
 The env name of a key is `FERROBASE_` and the parts of the key in capitals, with `_` before each capital of a camel-case part. An env name that starts with the prefix of a section and names no key stops the start. A value changes at a restart. A secret changes at once.
+
+**API settings.** `api.tokenStepUp` is `required` (the default) or `off`. With `required`, an API token must send a step-up grant to make an operator change. With `off`, an API token with the scope `admin` needs no grant. Its user must still hold the operator group of the change. A session is not affected: it always needs a step-up. The key comes from a flag, the environment (`FERROBASE_API_TOKEN_STEP_UP`), `.env`, the configuration file or `package.json` (`"ferrobase": {"api": {"tokenStepUp": "off"}}`). An `off` from `package.json` writes one `warn` line at the start (`api_token_step_up_off`). A plan of the router can set the key or leave it to the org. The supervisor of a shard can do the same. When the plan sets the key, the plan's value wins over the org's own value (`package.json`). When the plan does not set the key, the org's own value applies. Each other value stops the start. Each `FERROBASE_API_*` name that is not a key also stops the start.
 
 **The file.** The configuration file is `--config <path>`, else `<data>/ferrobase.toml` when it exists. A `--config` path that does not exist stops the start. The format is TOML (`toml` 1.2.3, which reads TOML 1.1). A table is a section, and a dotted key is a key:
 
@@ -345,7 +358,7 @@ maxConnections = 2000
 
 An unknown key, a value of the wrong type and a secret key stop the start with the path of the file and the key. A key whose value is JSON in the env (`http.csp`) is one TOML string that holds the JSON. The file holds no secret, but it can name a trusted proxy, so the server refuses a file that another user owns or that the group or others can write. The size limit is 1 MiB. `ferrobase dev` reads no configuration file. The paths of a run (`--app`, `--data`, `--config`, `--env-file`), the check overrides and `--log-format` are flags only.
 
-**`ferrobase config show`.** `config show --data <data> --public-url <url>` prints each key with its value and its source, in key order: `serverCode.hookDepth = 4  # <path> (the configuration file)`. A value that the server derives from other settings is `<derived: …>`. A secret shows only its source (`<key>: secret  # the database (set <time> by <actor>)`, `<NAME> of the process environment`, `<NAME> of the .env file`, or `not set`), and a stored value that an env value hides is marked `(the stored value is hidden)`. `--json` gives one JSON object. The command changes nothing on disk: it makes no data directory and no key file.
+**`ferrobase config show`.** `config show --data <data> --public-url <url>` prints each key with its value and its source, in key order: `serverCode.hookDepth = 4  # <path> (the configuration file)`. It also lists the settings and secrets of each installed package (`pkg.<package>.<key>`). A package setting that no source gives has the default of its manifest. A value that the server derives from other settings is `<derived: …>`. A secret shows only its source (`<key>: secret  # the database (set <time> by <actor>)`, `<NAME> of the process environment`, `<NAME> of the .env file`, or `not set`), and a stored value that an env value hides is marked `(the stored value is hidden)`. `--json` gives one JSON object. The command changes nothing on disk: it makes no data directory and no key file.
 
 **Secrets.** A secret key (a credential of a service) comes only from the process environment, from `.env` or from the stored secrets. The environment wins over a stored value. The stored secrets are in the private table `_secrets`, sealed with the master key. Set one with a value from stdin or from a file, never from an argument:
 
@@ -1645,18 +1658,120 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 |---|---|
 | 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call), `upload_cut` (`POST files`: the body ended before its end) |
 | 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call or a `POST files` whose caller ended while it ran; the upload keeps no file) |
-| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session) |
-| 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function` |
+| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session, and each operator route from an impersonation session or a package session), `forbidden` (an operator route: the user lacks the group, or a token of a user who is not a superuser now), `reauth_required` (an operator change with no valid step-up; with `reason` when a grant, or the lack of one, caused it) |
+| 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function`, `package_not_installed` (`GET operator/packages/<name>/grants`) |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
-| 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
+| 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused`, `write_conflict` (a row that a guard read changed in each attempt; nothing was written, so send the write again) |
 | 413 | `too_large` (for `POST files` with `limit`, the most bytes), `write_too_large` (a write or a call over `writes.maxChangeBytes`) |
-| 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow` |
+| 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow`, `too_many_grants` (`POST operator/grants`) |
 | 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
 | 500 | `storage`, `server_error` (a fixed message and `requestId`; the log has the cause) |
-| 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2` |
+| 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2`. `unavailable_here` (an operator read that this server does not give) |
 | 504 | `timeout` (a call) |
 | 507 | `no_space` (`POST files`: the file store has no space left) |
+
+### Operator functions for an app
+
+An app screen can call operator functions as a signed-in user. A script can call them with an API token. All paths are below `/api/ferrobase/v1/operator/`. They have the rules of the v1 API. These are the bearer, the credential limit, `X-Request-Id`, the 1 MiB body limit and the error form.
+
+| Request | Group | Answer |
+|---|---|---|
+| `GET me` | none | `{user: {id, role, superuser}, groups, stepUp: {validUntil}, grant}` |
+| `POST grants` with `{group, fn?, singleUse?, minutes?}` | the group of the body; a session only | `201 {grant, id, expiresAt}` |
+| `GET grants` | none | The live grants of the user: `[{id, group, fn, singleUse, createdAt, expiresAt}]`, with no secret |
+| `DELETE grants/<id>` | none | `204`; `404 not_found` when the user has no live grant with this id |
+| `GET runs/<id>?since=<rev>` | none; see "Runs" | The run; with `since`, a long-poll |
+| `GET runs?group&before&limit` | none; see "Runs" | `{runs, next}`, newest start first |
+| `GET packages` | `packages` | `{packages: [{name, version, origin, kind, source, grants: {asked, granted}, state}], build, server: {version}}` |
+| `GET packages/ops?before&limit` | `packages` | `{ops, next}`: the package operations, newest first. `limit` is 1 to 100, and the default is 50 |
+| `GET packages/<name>/grants` | `grants` or `packages` | The answer of `ferrobase package grants <name> --json` |
+| `GET backups?from=target\|pre-migration` | `backups` | `{sets: [{id, kind, at, bytes, blobs}]}`; `target` is the default |
+| `GET mfa` | `mfa` | `{requireMfa}` |
+| `GET settings` | a `settings:` or `secrets:` group | `{keys: [{key, value, secret, set, source, writable, appliesAt}]}`, in key order; see "Settings" |
+
+- **Reads.** A read needs no step-up, and no answer holds a secret. `build` is the identity of the build of the server code, and `server.version` is the version of the binary. `before` takes an operation id, and `next` is the `before` of the next page, or `null`. A server that does not have a read answers 503 `unavailable_here`. `dev` does not give the backup reads or the settings read.
+- **Package sources.** A `packages` holder sees the `source` of each package in `GET packages`. For an operator package from a directory, this is the path on the server.
+- **Settings.** `GET settings` gives the settings that the start of the server used, with the secrets of the server.
+  - The first part of a key is its section. For `pkg.<name>.<key>`, the section is `pkg.<name>`.
+  - A key is in the answer when the user holds `settings:<section>`. A secret needs `secrets:<section>`.
+  - `value` of a secret is `null`. `set` is true when a source other than the default gives a value.
+  - `source` is `flag`, `supervisor`, `env`, `dotenv`, `file`, `packageJson`, `database` or `default`.
+  - `supervisor` is a value of the plan of a router or of the supervisor of a shard.
+  - `writable` is `false` for each key. `appliesAt` is `restart`, or `now` for a secret that needs no restart.
+
+- **Groups.** A route needs an operator group (see "Operator groups" in "Auth"). A superuser holds each group. Each request reads the groups again from the users row, so a change of role applies at once.
+- **The checks.** Each request runs these checks in this order. The server reads no body byte before checks 1 to 6 pass. A route whose body names a group checks that group after the body.
+  1. The bearer. With no bearer, the answer is 401 `unauthenticated`.
+  2. The limit of the credential. Past the limit, the answer is 429 `rate_limited`.
+  3. An API token needs the scope `admin`. A route that gives data also needs `read`. Else the answer is 403 `insufficient_scope`.
+  4. An impersonation session gets 403 `not_allowed` on each route, `GET me` too.
+  5. The scope `admin` works only while the user is a superuser. Else the answer is 403 `forbidden`.
+  6. The group of the route. Else the answer is 403 `forbidden`. A route whose body names a group needs at least one group here.
+- **`GET me`.** `groups` has the names of the groups of the user. `stepUp.validUntil` is the end of the step-up proof of a session, in milliseconds. It is `null` when the proof is stale, and for an API token. `grant` is the scope of the grant header of an API token: `{id, group, fn, expiresAt}`. This read does not use the grant. A grant that does not pass gives `reauth_required` with its `reason`, so a script can test its grant. With no header, `grant` is `null`.
+- **Step-up.** A change needs a step-up. A session needs a proof of the last `auth.stepUpMinutes` (call `/reauth`). An API token needs a step-up grant in the header `X-Ferrobase-Step-Up`, unless `api.tokenStepUp` is `off`. A bad grant is never ignored, also with `off`. Two such headers are 400 `invalid_request`. A grant header on a session is not read: the session proof applies.
+- **Grants.** A person in a signed-in session makes a grant with `POST grants`, after a step-up. The text is `fb_grant_<id>_<secret>`. The answer shows it one time; the server keeps only its hash. A grant is of the user, of one group, and optionally of one function (`fn`). A grant ends at the first of three times. These are `minutes` from now, the end of the proof that made it, and the end of its session. `minutes` is 1 to `auth.stepUpMinutes`, and the default is `auth.stepUpMinutes`. `singleUse: true` makes a grant of one use. A user has at most 50 live grants; more is 422 `too_many_grants`. An API token cannot make a grant (`not_allowed`), and an unknown body key is `invalid_request`. A revoke needs no step-up.
+- **Reasons.** A grant that does not pass is 403 `reauth_required` with one of these values of `reason`:
+  - `grant_missing`: a token with no grant.
+  - `grant_unknown`, `grant_expired`, `grant_used` or `grant_revoked`.
+  - `grant_other_user`, or `grant_other_scope` for another group or function.
+  - `grant_ended`: its session or its user ended.
+  - `session_only`: the change needs a session.
+
+  A stale session proof is `reauth_required` with no `reason`.
+- **Events.** A new grant, each use and each revoke write the auth events `operator.grant.created`, `operator.grant.used` and `operator.grant.revoked`. They have no secret. A `forbidden` of `POST grants` writes `operator.grant.created` with the outcome `forbidden`. When it comes before the body, the row has no group. Each user has a bound on refused rows, as for failed sign-ins (`auth.throttle.accountFailures`). Past the bound, the newest row counts the rest.
+- **The log line.** The server writes one line at `info` for each operator request. Its target is `ferrobase::operator_api`, and its event is `operator_api`. Its fields are `request_id`, `user`, `credential`, `route`, `group`, `status`, `code` and `ms`. `credential` is `token:<public id>` or `session:<id>`. `route` is a fixed name: `me`, `grants.create`, `grants.list`, `grants.revoke`, `runs.get`, `runs.list`, `packages.list`, `packages.ops`, `packages.grants`, `backups.list`, `mfa.read`, `settings.read`, `unknown` or `method`. `unknown` is an unknown path, and `method` is a method that the path does not take. `group` is the group that the route checked, or empty. The line has no body, header value, grant or key value. An error line of the same target has the event `operator_api_error`.
+
+#### Runs
+
+A run is the record of one long operator function. No function makes a run yet. A function that starts long work will answer `202` with `{run}` first. The id of that run is the handle that a screen keeps.
+
+- **The record.** A run is `{id, group, fn, actor, credential, state, step, rev, progress, result, error, links, createdAt, updatedAt, endedAt}`. `state` is `queued`, `running`, `done`, `done_with_errors`, `failed` or `interrupted`. `links` is `{packageOp, backupSet}`. Times are in milliseconds. `rev` is 1 at the start, and it is one more after each change.
+- **Who reads a run.** A superuser reads each run. Another user reads the runs that the user started, and the runs of a group that the user holds. Else the answer is 404 `not_found`, as for an unknown id. An API token needs the scopes `admin` and `read`.
+- **Long-poll.** `GET runs/<id>` answers at once. With `?since=<rev>`, it answers at once when the run has a greater `rev`. Else it answers when the run changes. After at most 25 s, it answers `200` with the same run. A client then sends the request again with the `rev` that it got. After a wait, the server checks the credential again. An ended session or token, or a lost right, gets the answer of a new request, with no run.
+- **Limits.** A poll holds one of the 16 requests in flight of its credential while it waits. The server holds at most 256 waiting polls. A poll past this limit gets 503 `server_busy` with `Retry-After: 1`.
+- **List.** `GET runs` gives `{runs, next}`. `limit` is 1 to 100, and the default is 50. `group` keeps one operator group. `before` takes a run id, and `next` is the `before` of the next page, or `null`. The value of `before` must be a `next` value of an earlier page. Another key is 400 `invalid_request`.
+- **Start marks.** At each start of `serve`, a `queued` or `running` run ends. A run of an ended package operation gets the state of that operation. Each other run becomes `interrupted`. The server writes one `warn` line `operator_run_interrupted` for each run. A read-only app writes one `warn` line `operator_runs_not_marked`, and the next start marks the runs. `dev` marks no runs.
+- **Retention.** The server deletes ended runs that are older than 90 days, and ended runs past the newest 10,000. It does this at each start and at each new run. It never deletes an active run.
+
+#### The client
+
+`@ferrobase/client/operator` has a typed function for each route above. `createOperator({ fetch })` takes `auth.fetch`, or a `fetch` that adds an API token. That `fetch` takes a path, so a script puts the URL of the server before it. An error answer is a `FerrobaseError`, and `reason` is one of `GRANT_REASONS` for a grant that does not pass. `withGrant(grant)` gives the same functions with the header `X-Ferrobase-Step-Up`. The module stores and logs no grant.
+
+A person steps up in a screen, makes a grant, and gives it to a script:
+
+```ts
+import { createOperator } from '@ferrobase/client/operator'
+
+const operator = createOperator({ fetch: auth.fetch })
+await auth.reauth({ password })
+const { grant } = await operator.createGrant({ group: 'backups', singleUse: true })
+// Give `grant` to the script. Do not store it, and do not log it.
+```
+
+The script has its API token and the grant:
+
+```ts
+const script = createOperator({
+    fetch: (path, init) => {
+        const headers = new Headers(init?.headers)
+        headers.set('authorization', `Bearer ${apiToken}`)
+        return fetch(`${serverUrl}${path}`, { ...init, headers })
+    },
+}).withGrant(grant)
+await script.me()
+```
+
+A screen follows a run until it ends:
+
+```ts
+let run = await operator.run(id, { signal })
+while (run.state === 'queued' || run.state === 'running') {
+    show(run)
+    run = await operator.run(id, { since: run.rev, signal })
+}
+show(run)
+```
 
 ### Text from the server is data
 
@@ -2430,6 +2545,27 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 - Cause no effect outside the transaction (a mail, a request, a file): a dry run and a failed delete roll it back.
 - `OffboardError::Refused { code, message }` refuses the delete (`offboard_refused`). `OffboardError::Failed` and each refused read or write fail it (`offboard_failed`; the cause goes to the log only). Core checks the counts as for a JS hook (at most 32 keys). A Rust step has no time limit: it is trusted code.
 
+**Write guards.** A Rust package can refuse a user's write of a collection, as a JS `hooks.guard` does. It implements `RustPackage::guard(&self, cx) -> Option<Arc<dyn RustGuard>>` (module `ferrobase_packages::package_guard`); the default gives none. The binary calls it one time after a successful `start`, and takes the guard away before the package stops.
+
+- `RustGuard::covers(collection, operation)` names the writes that the guard checks. It runs for each op of each user's write, so it must be cheap and must not read rows. The core calls the guard only for these collections: the package's own collections, the collections that a data registry value of the current pool maps to the package (see "What a package can address"), and the collections of its Rust peers (`peer_versions` names only Rust packages). It never calls the guard for a core collection such as `users`. When no pool runs (for example, when the server stops), the registry values cannot be read. For the package's own collections and the collections of its peers, the core still knows that the package may address them, so the guard runs as at other times. For any other collection, only a registry value could map it to the package, and the core cannot decide. A write of such a collection that the guard's own `covers` names is then covered, and the core fails it with `server_error` without a call of `check` (fail closed).
+- `RustGuard::check(data, input)` gets the input of a JS guard: the user, the collection, the operation, the new values and `old` as a JS guard gets it (see "The exports of `ferrobase:server`": the row as the earlier ops of the same batch on that id left them, with the values that they sent; for the first op on an id, the stored row as the user reads it; `None` for an insert, for no row and for a row that the user cannot read). Tell a new row by `input.operation` (`Operation::Create`), not by `old` being `None`. `old` is the full row, with the fields that a field read rule hides: field read rules govern clients, not package code. `data` is a handle of the writing user with no write: a read sees only what the rules let the user see, and a write is refused with `insufficient_scope`.
+- `GuardRefusal::Rejected { reason, message, field }` refuses the write as a JS `reject` does (`rejected`, with the same caps). `GuardRefusal::Failed`, and a panic of the guard (in `covers` or in `check`), fail the write with `server_error` (the cause goes to the log only). The panic does not stop the writer: the next write runs.
+- A Rust guard has no time limit, and its time does not count in the hook limits (`--hook-limit-ms`, the limits of a transaction): it is trusted code of the binary. Keep its reads bounded.
+- The guards run where the JS guards run, after them: before the transaction of a client batch, of a write of a user handle of a Rust package, of a `db.as(user)` write of server code and of the write of a function's caller; and in the transaction for `tx.as(user)` and a hook's `db.as(user)`. They run in package-name order. Like a JS guard, a guard runs only for a user's write: a system write (a seed, a data step, a write with full authority) runs none.
+- A guard can run on the writer thread (inside a transaction). Read only through `data` (a reader); do not wait for a write or for a lock that a write holds.
+- Before the transaction, a guard (JS or Rust) checks the op against the last commit plus the earlier ops of its batch, not against the state that the writer will see. So the server records the version (`_version`) of each row that an op acts on when a guard covers that op. The writer compares these versions with the rows in its transaction before the first op. When a row changed, the writer runs nothing and refuses the write with `write_conflict`. The server then runs the guards again on the new state and sends the write again, at most 3 attempts in all. After the third conflict the caller gets `write_conflict`, which is not stored with the write key, so the same write can go again. Example: one write sets the text of a card to a group text with a bad member, and at the same time another write sets its `kind` to `group`. Each passes its guard on the last commit; the second to reach the writer gets `write_conflict`, its guards run again on the row that the first write left, and the member check refuses it.
+- Each attempt runs the guards again, so their log lines can come one time for each attempt. A guard cannot use KV or enqueue a job, so a retry repeats no other effect.
+- After the third conflict, each surface gives `write_conflict` as a temporary answer. The server did not run the write, so the caller can send it again:
+  - The sync connection: `write_conflict` is a transient code of the client. The offline queue keeps the write and sends it again with the same key after 1, 2, 5, 10, 30, then every 60 s. An optimistic change stays on the screen, and the app gets no error. A write with no queue goes again up to 5 times, as after `server_busy`.
+  - The HTTP data API: 409 with the code `write_conflict`. The code tells it from `conflict`, which is final.
+  - A route or a function: see the next item.
+  - DAV: 503 with `Retry-After: 1`. A DAV client sends a 503 again, but it takes a 409 of a PUT as a final error.
+- Server code gets the same retries in the server: a write of `ctx.db` in a route, a write of `db.as(user)` in a job or in an `after` hook, and the write of a function's caller. After the third conflict the call throws `write_conflict`, and the code can catch it. If the code does not catch it:
+  - A route answers 409 with the code `write_conflict`. A function call gives `write_conflict` to the client.
+  - In a job, the throw is a failed run. The job runs again by its retry rule (`--job-attempts`, `--job-retry-base-ms`). The write key of the run does not hold the conflict, so the next run sends the write again.
+  - A write inside a transaction (`tx.as(user)`, and the `db.as(user)` of a `before` or `beforeCommit` hook) runs its guards in the writer. It never gets `write_conflict`.
+- The check covers only the rows that the ops write. A guard that reads other rows (for example, "at most one pinned note for each user", where two writes pin two notes) can still pass two writes that together break the rule. Put a rule that needs consistency across rows in a `beforeCommit` hook or in a transaction (`tx.as(user)`): there the writer runs one write at a time.
+
 **Changes.** `changes()` gives the handle for sync tokens.
 
 - `watch(watches)` replaces the live watches of the package. Each watch is a collection, a scope column (a `relation` or `text` field) and a retention of 1 to 365 days. The call is all or nothing. The errors are `collection_not_addressable`, `unknown_collection`, `watch_column`, `watch_retention`, `watch_duplicate`, `watch_taken`, `server_busy` and `storage`. A collection that the package cannot address is `collection_not_addressable`, also when it does not exist. A (collection, column) that a live watch of another package holds is `watch_taken`. A stopped writer is `server_busy`. The watches are stored, so they work at each start before the package calls `watch`.
@@ -2492,7 +2628,7 @@ A data directory made before this version has a `_jobs` table with no package: d
 
 ## DAV
 
-The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way. In this version `dav` serves files (`dav.files`) and calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below). CardDAV and scheduling come in later versions.
+The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way, and a contacts client (Apple Contacts, Thunderbird, DAVx5) reads and writes cards. In this version `dav` serves files (`dav.files`), calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below) and address books (CardDAV, RFC 6352, `dav.addressbooks`; see "CardDAV" below). Scheduling comes in a later version.
 
 **Install.** A JS package that gives an entry to a `dav.*` registry names `dav` in `peerVersions`. The server then installs `dav` at start (see "Rust packages"). `dav` has no required key, so it is active when it is installed. With no entry, each home is empty. The example package `drive` (`example/packages/drive`) is the model:
 
@@ -2512,6 +2648,9 @@ peerVersions: { ferrobase: '>=0.0.1 <1', dav: '>=0.0.1 <1' },
 | `/dav/cal/<user id>/` | The calendar home: each calendar that the user owns or is a member of, and `inbox/` and `outbox/` (empty in this version) |
 | `/dav/cal/<user id>/<entry>/<calendar>/` | One calendar. `<calendar>` is the row id, or the segment that the client gave at MKCALENDAR |
 | `/dav/cal/<user id>/<entry>/<calendar>/<name>` | One event or task. A row that the web app made has the name `<row id>.ics` |
+| `/dav/card/<user id>/` | The address book home: each address book that the user owns or is a member of |
+| `/dav/card/<user id>/<entry>/<book>/` | One address book. `<book>` is the row id, or the segment that the client gave at MKCOL |
+| `/dav/card/<user id>/<entry>/<book>/<name>` | One card. A row that the web app made has the name `<row id>.vcf` |
 | `/dav/files/<user id>/` | The file home: one folder for each `dav.files` entry |
 | `/dav/files/<user id>/<entry>/<name>/<name>/…` | A folder or a file, by names |
 
@@ -2560,9 +2699,9 @@ registries.provide('dav.files', {
 
 | `event` | When | Result |
 |---|---|---|
-| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped calendar property | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
+| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped property of a calendar or an address book | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
 | `beforeDelete` | Before a DELETE | `{ ok: true }` or a refusal |
-| `read` | Before `dav` answers a calendar text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
+| `read` | Before `dav` answers a calendar or card text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
 
 - The input has `event`, `kind`, `entry`, `user` and `resource` (the parent id for a new row, else the row id). `kind` is the registry of the entry with no `dav.`: `calendars`, `addressbooks` or `files`.
 - For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes, no raw text). For an event or a task, `index` holds the index values of the text.
@@ -2583,17 +2722,17 @@ registries.provide('dav.hooks', async (input) => {
 })
 ```
 
-**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry and on each calendar. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
+**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry, on each calendar and on each address book. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; address books have the extended `MKCOL` and the reports `addressbook-query` and `addressbook-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
 
 - A PROPFIND with `Depth: infinity`, or with no `Depth` header, is 403 `DAV:propfind-finite-depth`.
 - The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
 - A dead property is private to the user who set it. A resource has at most 64, each value at most 4 KiB, each name at most 1 KiB. Above it: 507. A daily trim removes the properties of rows that are gone (the first trim 1 hour after the start).
 - A lock lives in memory: a restart loses each lock. A lock binds DAV clients only. The web app and server code do not see it. A write to a locked row with no token in its `If` header is 423.
 - A sync token is `urn:ferrobase:dav:sync:<database id>:<entry>:<folder id>:<seq>`. A token below the horizon, or of another database, entry or folder, is 403 `DAV:valid-sync-token`, and the client syncs again from the start. The horizon rises after a trim, and after a change with no sequence number (a migration, an uninstall). A restore of a backup makes each token invalid.
-- The `getctag` of a folder is `<database id>-<seq>`: the largest of the newest number of its rows and departures, the number of the folder row, and the horizon. A rise of the horizon thus changes the ctag, and the client syncs.
+- The `getctag` of a folder is `<database id>-<seq>`, computed as the user: the largest of the newest number of a change that the user sees, the number of the folder row, and the horizon. The user sees a change of a row that the user reads, and each change and departure of a row that the user got from a sync or a listing (a PROPFIND with `Depth: 1`, a query, a multiget). A change of a row that the user cannot read and never got does not move it. A rise of the horizon changes the ctag, and the client syncs. The `sync-token` property is the token of the same number, and a sync answer that is not cut has that token too. Only the changes that the user sees count to the `nresults` of a sync, and a cut answer has the number of the last change that the user sees. A listing writes only the names that `dav` does not keep yet; when it cannot write them (a busy writer, the read-only mode), the answer is given and the server logs a warning. A delete of a member that the user got only from a listing moves the ctag after `dav` writes the name of the listing; when that write is dropped, the delete moves the ctag after the next listing writes the name. One request checks at most 50 rows that a `read` hook refuses. Past that bound, a sync answer is cut at the end of the last commit that it checked whole (207, the 507 of the request URI and the token of that commit), and the client asks again and gets further. The first commit of a page is always checked whole, and a first sync checks whole each row at or below the horizon. A listing keeps the name of a card or an event with no stored text only when its `read` hook passes it. Only when that commit has more than `maxTreeItems` changes and passes the bound is the answer 503 with `Retry-After: 30`. Past that bound, the ctag counts only the checked rows.
 - A MOVE or COPY to another entry is 502 `dav_cross_entry`, and to another host 502 `dav_cross_host`.
 
-**CalDAV.** The paragraphs from here to "Settings" are about calendars.
+**CalDAV.** The paragraphs from here to "CardDAV" are about calendars and principals.
 
 **The entry `dav.calendars`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `calendar` (`example/packages/calendar`) is the model:
 
@@ -2682,13 +2821,80 @@ registries.provide('dav.calendars', {
 
 **The byte bound of a page.** `dav` reads rows of events with the core read `PackageData::find_within`: at most 50 rows and 64 MiB of stored bytes for one page, measured before the copy. A row whose stored bytes alone are above 64 MiB is left out of each list, with one `warn` line `dav_row_too_large` (the entry and the row id); a GET of its path is 507 `dav_row_too_large`. Only the web app can write such a row: a DAV PUT stops at `maxObjectBytes`.
 
-**Sync and the ctag of a calendar.** `REPORT sync-collection` works on each calendar, with the token form of a folder. One answer has at most 1000 changes. A first sync of a calendar with more than `maxTreeItems` events is 507 `dav_sync_too_large`, with no token. The `getetag` and `calendar-data` of a changed event are those of its GET. An event that the user can no longer read, or that left the calendar, is a 404 with the name that the user got before. When the answer body passes `maxAnswerBytes`, the answer ends at the end of the last whole commit, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. When no whole commit fits, the commit is answered whole, and each event past the bound has only its href, its `getetag` and a 404 `calendar-data`; the token covers the whole commit, and the client gets the texts with `calendar-multiget`. So a sync never gets 507 for its size, and each answer makes progress. The `getctag` of a calendar is `<database id>-<seq>`: the largest of the newest number of its events and departures, the number of the calendar row, and the horizon.
+**Sync and the ctag of a calendar.** `REPORT sync-collection` works on each calendar, with the token form of a folder. One answer has at most 1000 changes. A first sync of a calendar with more than `maxTreeItems` events is 507 `dav_sync_too_large`, with no token. The `getetag` and `calendar-data` of a changed event are those of its GET. An event that the user can no longer read, or that left the calendar, is a 404 with the name that the user got before. When the answer body passes `maxAnswerBytes`, the answer ends at the end of the last whole commit, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. When no whole commit fits, the commit is answered whole, and each event past the bound has only its href, its `getetag` and a 404 `calendar-data`; the token covers the whole commit, and the client gets the texts with `calendar-multiget`. So a sync never gets 507 for its size, and each answer makes progress. The `getctag` and the `sync-token` property of a calendar and of an address book are computed as the user, as those of a folder: the largest of the newest number of a change that the user sees, the number of the calendar or book row, and the horizon. An event or a card that a `read` hook refuses is a row that the user cannot read.
 
 **The reports of a principal.** They work on `/dav/principals/` and on the principal of the signed-in user. Each principal has `principal-collection-set`.
 
 - `expand-property` (RFC 3253 3.8) gives the requested properties of the principal, and the inner properties of each href value, as the user resolves them. An href that the user cannot resolve is a `response` with 404. At most 2 levels and 100 hrefs; more is 507 `DAV:number-of-matches-within-limits`.
 - `principal-property-search` (RFC 3744 9.4) reads the `users` rows that the user can read, through the rules, at most `maxTreeItems` rows. The searchable properties are `displayname`, `CS:first-name` and `CS:last-name` (the name), and `C:calendar-user-address-set` and `CS:email-address-set` (the email). The match types are `contains` (the default), `equals`, `starts-with` and `ends-with`, with `i;unicode-casemap`. `CS:first-name` and `CS:last-name` match each word of the name. A property whose column a field read rule hides from the user is not searchable: under `allof` a search on it is 403 `dav_search_not_supported`, and under `anyof` that clause matches no row. An unknown property matches no row. A `match` is at most 1 KiB (above: 403 `dav_search_too_large`). At most 100 results; past them the answer ends with a `response` 507 for the request URI. The href of a found user stays 404 for PROPFIND.
 - `principal-search-property-set` (RFC 3744 9.5) lists the searchable properties that the user can read.
+
+**CardDAV.** The paragraphs from here to "Settings" are about address books.
+
+**The entry `dav.addressbooks`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `contacts` (`example/packages/contacts`) is the model:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.addressbooks', {
+    name: 'contacts',
+    aliases: ['/contacts'],
+    versions: ['4.0', '3.0'],
+    parent: {
+        collection: 'contacts/books',
+        owner: 'owner',
+        members: { collection: 'contacts/members', parent: 'book', user: 'user' },
+        name: 'name', description: 'description', deletedAt: 'deleted_at',
+    },
+    objects: {
+        collection: 'contacts/cards',
+        parent: 'book',
+        raw: 'vcf',
+        mark: 'vcf_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at',
+        modified: 'updated',
+        index: {
+            uid: 'uid', fullName: 'full_name', givenName: 'given_name', familyName: 'family_name',
+            email: 'email', phone: 'phone', org: 'org', title: 'title', note: 'note', kind: 'kind',
+        },
+    },
+})
+```
+
+- `parent` and `objects` have the form of `dav.calendars`. The index keys are `uid` (required), `fullName`, `givenName`, `familyName`, `email`, `phone`, `org`, `title`, `note` and `kind` (`individual` or `group`).
+- `versions` is `['3.0', '4.0']`, or one of them. A card that `dav` builds has the first value (default `4.0`). A PUT of another version is refused.
+- The home lists each address book that the user owns or that a member row names for the user, when the user can read the row and it is not soft-deleted. A book is read-only for a user when the create rule refuses a probe card.
+- **MKCOL.** An extended MKCOL (RFC 5689) with `resourcetype` `collection` and `addressbook` at `/dav/card/<user id>/<entry>/<segment>/` makes a book row as the user, as MKCALENDAR does for a calendar. A plain MKCOL there is 403 `dav_mkcol_needs_addressbook`. A user who owns 1000 live books or more gets 403 `dav_book_limit`.
+- The properties of a book: `displayname`, `addressbook-description`, `supported-address-data`, `max-resource-size`, `getctag` and `sync-token`. A PROPPATCH of `displayname` or `addressbook-description` writes the book row as the user. A DELETE of a book deletes (or, with `parent.deletedAt`, marks) the book row. `LOCK`, `UNLOCK`, `COPY` and `MOVE` work as for calendars and events.
+- The example `contacts` has no audit entry and no offboard entry, the same as `calendar`.
+
+**Cards.**
+
+- **PUT** stores the bytes of the client unchanged in `raw`, the name in `href`, the index columns and the mark, as for an event. The preconditions:
+
+| Precondition | Status | When |
+|---|---|---|
+| `supported-address-data` | 415 | The `Content-Type` is not `text/vcard`, or the version is not in `versions` |
+| `valid-address-data` | 400 | The text is not one card: a bad structure, two cards, more than 10,000 properties. Also a card with no UID (`dav_missing_uid`) and a 3.0 card with no FN (`dav_missing_fn`) |
+| `no-uid-conflict` | 409 | Another card of the book that the user can read has the UID. The body names its href |
+| `max-resource-size` | 413 | A body above `maxObjectBytes` |
+
+- **The index.** `fullName` is the first FN. `familyName` and `givenName` are the first and the second part of N. `email` is the EMAIL with `PREF=1` or `TYPE=pref`, else the first, in lower case. `phone` is the TEL that the same rule selects. `org` is the first part of ORG. `note` is cut at 4,000 characters. An absent or empty value is null. So the web app shows the preferred email, not always the first one.
+- **A web edit.** The mark works as for events. The merge sets only the properties of the columns that changed: FN, the two parts of N, the preferred EMAIL and TEL (a new line when there is none; the line goes when the value is empty), the first part of ORG, TITLE, NOTE and the kind line. Each other line stays byte for byte, so the other emails, the photo and the `X-` lines stay.
+- **A built card** (a row with an empty `raw`) has a fixed form with `PRODID:-//Ferrobase//DAV 1//EN` and `REV` from `objects.modified`, so its ETag stays the same. GET has `Content-Type: text/vcard; charset=utf-8`.
+- **Versions.** GET and `address-data` give the stored version, or the version that the request asks for (`address-data` `version`, else `Accept: text/vcard; version=3.0` or `4.0`). The conversion maps `KIND` and `MEMBER` to the Apple `X-ADDRESSBOOKSERVER-` names of 3.0 and back, and `PREF=1` to `TYPE=pref` and back. Another property keeps its name, so a conversion can lose a meaning. A converted answer has the ETag of the stored version, so `If-Match` works with the two versions. This is not a strong validator of RFC 9110 8.8.1.
+- **Groups.** A group is a card with a kind line of a group. Its members are lines of its text; they are not indexed. See "The members of a contact group" below.
+
+**The reports of an address book.**
+
+- **`addressbook-query`** has the full filter of RFC 6352 10.5: `prop-filter`, `param-filter`, `is-not-defined`, `text-match` with `negate-condition`, the match types `equals`, `contains`, `starts-with` and `ends-with`, `test` `anyof` or `allof`, and the collations `i;unicode-casemap` (the default), `i;ascii-casemap` and `i;octet`. It reads each live card of the book and tests the text that GET gives. No index column narrows the read, so a query never misses a card, and its cost grows with the size of the book. The limits of a filter are those of `calendar-query`. `Depth: 0`, or no `Depth`, gives an empty 207.
+- A `limit` with `nresults` gives the first matches; when more cards match, the answer ends with a `response` 507 for the request URI.
+- **`addressbook-multiget`** works as `calendar-multiget`, with the same limit `maxMultigetHrefs`.
+- `address-data` can select properties. `BEGIN`, `VERSION`, `UID`, `FN` and `END` are always there.
+- **Sync** works as the sync of a calendar, with the same limits and the same `getctag` rule (see "Sync and the ctag of a calendar").
+
+**The members of a contact group.** A card is a group by a kind line of its text (`KIND:group` or `X-ADDRESSBOOKSERVER-KIND:group`) or by its `kind` index column (`group`). Each UID of its `MEMBER` lines (at most 1000) must name a live card of the same address book that the writer can read. Else the write is refused, with one answer for a hidden card, a card of another book and a UID of no card. A DAV PUT, COPY or MOVE checks it and answers 403 `need-privileges` with the code `dav_group_member_invalid`. Each other write path checks it too, through the write guard of `dav` (see "Rust packages", "Write guards") on the card collection of each `dav.addressbooks` entry: a sync or web write, a write of a Rust package's user handle and a `db.as(user)` write of server code get `rejected` with the reason `dav_group_member_invalid`. The guard checks a create, and an update that sets the text, the `kind` column, the book or the soft delete, on the row after the earlier ops of the same batch. An update of one of them with no row that the user reads is refused. A card text that does not parse is refused with the reason `dav_vcard_invalid` (the code of the DAV answer 400 `valid-address-data`) when the write sets the text or the card is a group by its `kind` column. The members are read from the last commit: a batch or a transaction that makes the members and their group together is refused; write the members first. A system write is not checked. The guard exists only while `dav` is active: when `dav` is inactive or not started (for example, its settings are missing), nothing checks the web writes of its card collections.
 
 **Settings.** Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`). A change applies at a restart.
 
@@ -2701,8 +2907,8 @@ registries.provide('dav.calendars', {
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query expands (CalDAV) |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series (CalDAV) |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget (CalDAV, CardDAV) |
-| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, the `sync-collection` of a calendar, the reports of a principal). A query or a multiget above it is 507; a calendar sync ends at a whole commit, with a token |
-| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder or a calendar) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
+| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, `addressbook-query`, `addressbook-multiget`, the `sync-collection` of a calendar or an address book, the reports of a principal). A query or a multiget above it is 507; a sync of a calendar or a book ends at a whole commit, with a token |
+| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder, a calendar or an address book) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
 | `syncRetention` | duration | `"30d"` | How long the departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout. A longer or `Infinite` timeout gets this value |
 | `maxLocks` | int | `10000` | The most locks at one time |
@@ -2727,7 +2933,11 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 | `dav_list_cut` | `warn` line | A folder list cut at `maxTreeItems` |
 | `dav_calendar_limit` | 403 | A MKCALENDAR of a user who owns 1000 calendars |
 | `dav_mkcalendar_entry` | 403 | A MKCALENDAR whose entry segment is not the first entry that the user may create in |
-| `dav_lock_no_object` | 409 | A LOCK of a name with no event |
+| `dav_lock_no_object` | 409 | A LOCK of a name with no event or card |
+| `dav_book_limit` | 403 | A MKCOL of a user who owns 1000 address books |
+| `dav_mkcol_book_entry` | 403 | A MKCOL whose entry segment is not the first entry that the user may create in |
+| `dav_mkcol_needs_addressbook` | 403 | A MKCOL in a card home that does not make an address book |
+| `dav_group_member_invalid` | 403 | A group with a member that is not a card of the same book that the writer can read |
 | `dav_row_too_large` | 507, `warn` line | An event row whose stored bytes alone are above 64 MiB (only the web app can write one) |
 | `dav_tz_unmatched` | `warn` line | A VTIMEZONE that no IANA zone matches: it has a fixed offset |
 | `dav_series_walk_cut` | `warn` line | The walk of a series stopped at `maxSeriesInstances` |
@@ -4294,7 +4504,7 @@ await queue.whenIdle()
 ```
 
 - `status().entries` counts a write from its creation, before it is stored on the device. A reload or a closed tab before the store step ends loses that write. An app that shows "saved" waits for the write's `stored` (for a collection write, its transaction settles then), as the example's `queue-saving` count does.
-- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `server_busy`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
+- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `server_busy`, `write_conflict`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
 - `status().durable` is false when the browser can delete the store under storage pressure, and null when it is not known.
 - `answered` rejects with `not_queued` for an object that the queue does not know: a transaction of another connection, a transaction that is not committed, or one whose own mutation function returned `connection.write(...)`. After a restart no transaction object exists: `refused()` is the record.
 - `onRefusedDropped(listener)` tells each refused write that the list deleted because it held more than 100 (the oldest goes).
@@ -4324,6 +4534,8 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 - A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
 - With `connect({ auth })` (`@ferrobase/client/auth`), `auth.signOut()` calls `connection.signOut()` of each connection of that `auth`, and closes a connection with no queue. A sign-in of another user stops each connection of the user before (`other_user`); connect again for the new user.
 - `auth.signOut()` always signs out on this device, and does not throw. Its result has `server`, a promise of `{ serverEnded, error }` that tells whether the server ended the session (R4), and `storage`, a promise of the result of the writes of the stores. When `serverEnded` is false (no network), the session can stay live on the server, and on web the refresh cookie with it, until a later sign-out succeeds or the session ends. The client keeps a local sign-out mark: the next `auth.start()` does not use the cookie until a new sign-in.
+- A native app or a script reads its refresh token from `storage` for the request of a sign-out, and deletes the token only after that read ends. When the read fails, nothing is sent: `server.error.code` is `storage`, and the session stays on the server until it ends.
+- **The order of the calls of `storage`:** the client runs the calls of one key in order, so a `set` of a key waits for a `get` of it that runs. This is true for each `storage`, so a store of your own does not have to order its calls. Each call has the time limit `storageTimeoutMs` (default 10 s), from the time it starts. After that time the call fails with `storage`, and the next call of the key starts. No call fails only because it waited: behind `n` calls that hang, a call starts after at most `n` times `storageTimeoutMs`. The order is for one `createAuth` object: make one and use it for the app.
 
 ### The answers of the server
 
@@ -4331,7 +4543,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 |---|---|---|
 | `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
 | `rule_denied`, `invalid_row`, `rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `write_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
-| `storage`, `hook_timeout`, `server_busy` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
+| `storage`, `hook_timeout`, `server_busy`, `write_conflict` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
 | `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
 | A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
 | No answer (the socket closed) | Stays; sent again after the next `ready`, with the same key | The change stays |
@@ -6012,6 +6224,8 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
 })
 ```
 
+A guard gets `values` (the row of a create, the fields of an update, null for a delete) and `old`. A create guard gets no `old`. For an update or a delete, `old` is the row as the earlier ops of the same batch on that id left it: an earlier create gives the values that it sent, an earlier update adds the fields that it sent, and an earlier delete gives null. These are the sent values, before defaults, normalization, the `before` hooks and the read rule. The first op on an id gets the stored row as the user reads it, or null when there is no row or the user cannot read it. So two ops of one batch cannot each pass a guard with half of a state that the guard refuses, when the sent values make that state. A state that a default or a `before` hook makes is not in `old`. `old` that is not null does not mean a stored row. A guard tells a new row by its operation, the second argument of `hooks.guard` (`'create'`), not by `old === null`. A guard (JS or Rust) sees the full row in `old`, with the fields that a field read rule hides: field read rules govern clients, not package code. A guard reads the last commit, so the writer checks that each row that a guarded op acts on did not change before the write. When one changed, the server runs the guards again on the new state, at most 3 attempts in all, and then gives `write_conflict` (see the write guards of Rust packages for the rule and its limit).
+
 Each hook context has `user`, `authority` and `origin`. `user` is the user who caused the write, or null when no user did (a job, a seed, the writes of an `after` hook, the CLI). Only a write of an admin route (R40-R47, `/api/auth/admin/users/...`) has the signed-in user: the manager or the superuser who called the route. `auth.admin.remove` and a self-delete (R57) publish with `user` null. `authority` is `user` when the rules of a user ran for the write, and `full` when no rule ran. `origin` is `client` for a client batch, `server` for a write of server code (also each write of an `after` hook, which is a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write. A `beforeCommit` and an `after` hook get the `authority` and the `origin` of the transaction, so their `origin` is never `hook`.
 
 `db` reads and writes records with full authority: `db.get`, `db.find`, `db.create`, `db.update`, `db.delete`, `db.batch`, `db.transaction` and `db.sql`. Build a filter with the functions of `@ferrobase/client/filter` and the field references of `ferrobase types`.
@@ -6183,7 +6397,7 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 - **The arguments** are not checked against the TypeScript types. A function checks its own input (with zod, for example).
 - A function that is not exported from `server/rpc.ts` still works. Its call has the types `unknown`.
 
-`ctx.auth.events(filter)` reads a page of the auth event log (`_auth_events`) for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
+`ctx.auth.events(filter)` reads a page of the auth event log (`_auth_events`) for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). A role with an operator group reads the operator events of its groups. An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
 
 The `ctx` of a job, a hook, an `after` hook, cron, a seed, a migration step, a listener or a channel rule has no `ctx.auth`, so a call of `ctx.auth.events` there is a JS `TypeError`. The server checks the call that sends the request, not the `ctx` that the function came from: a `ctx.auth` kept from a route or rpc call and called in a call that has no caller throws `unavailable_here`. So does a call in a public route with no caller, and a call when the server has no auth service.
 
@@ -6305,7 +6519,7 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 | `beforeCommit` | In the transaction, once for the changes of one collection, after the `before` hooks | Refuse the write, write other records |
 | `after` | After the commit, outside the transaction, from a run that the commit stored | Do slow work, write, enqueue jobs. A run that fails runs again (see "`after` hooks are durable"). Its errors do not change the write |
 
-The order is fixed: the guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
+The order is fixed: the guards (the JS guards, then the write guards of Rust packages; see "Rust packages", "Write guards"), then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
 
 #### The rows of a hook
 

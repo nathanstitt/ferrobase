@@ -7,6 +7,7 @@ mod basic;
 mod bearer;
 mod channels;
 mod follow;
+mod guard;
 mod itip;
 mod keys;
 mod push;
@@ -15,6 +16,7 @@ mod secure;
 mod users;
 
 pub use channels::{FEED_MAX_BYTES, GATED_TITLE};
+pub use guard::{GUARD_REASON, GUARD_TITLE};
 pub use itip::{ITIP_PROBE_DECL, ItipProbe};
 pub use rpc::Probes;
 
@@ -411,6 +413,10 @@ impl RustPackage for Fbtest {
 
     fn handles(&self, _cx: &Arc<PackageContext>) -> PackageHandles {
         PackageHandles::default().with::<dyn ItipReceiver>(self.itip.clone())
+    }
+
+    fn guard(&self, _cx: &Arc<PackageContext>) -> Option<Arc<dyn ferrobase_packages::package_guard::RustGuard>> {
+        Some(Arc::new(guard::TitleGuard))
     }
 
     fn claimed_paths(&self, pool: &PackagePool) -> Vec<SharedPath> {

@@ -30,6 +30,7 @@ fn kind(error: &DataError) -> &'static str {
         DataError::Conflict => "conflict",
         DataError::Validation { .. } => "validation",
         DataError::Stale => "stale",
+        DataError::WriteConflict => "write_conflict",
         DataError::Busy => "busy",
         DataError::Address { .. } => "address",
         DataError::Storage(_) => "storage",
@@ -54,7 +55,7 @@ fn refused(error: &DataError) -> Response {
         | DataError::Scope
         | DataError::AuditReadOnly
         | DataError::Audit { .. } => StatusCode::FORBIDDEN,
-        DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
+        DataError::Conflict | DataError::Stale | DataError::WriteConflict => StatusCode::CONFLICT,
         DataError::Validation { .. } | DataError::UnknownActor | DataError::AuditEvent { .. } => StatusCode::BAD_REQUEST,
         DataError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,

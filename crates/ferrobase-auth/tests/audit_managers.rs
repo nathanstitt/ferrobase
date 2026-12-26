@@ -100,6 +100,23 @@ async fn a_manager_is_a_role_of_manager_roles_and_of_roles() {
     assert_eq!(rows(&mut client, "s", "demo/sealed").await, Vec::new(), "ghost is not in auth.roles");
 }
 
+/// A role that holds operator groups and is not a manager reads the operator events only, never the `managers` rows of
+/// the record audit log.
+#[tokio::test]
+async fn a_role_with_operator_groups_is_not_a_manager() {
+    let patch = SettingsPatch::default()
+        .set("auth.roles", "owner,admin,member")
+        .set("auth.managerRoles", "admin")
+        .set("operator.permissions", r#"{"owner":["backups"]}"#)
+        .app_schema(SCHEMA)
+        .audit_registered(vec![registration("sealed", AuditReaders::Managers)]);
+    let auth = TestAuth::start(patch).await;
+    let owner = auth.make_user("owner").await;
+    assert!(auth.auth().event_reader_of_user(&owner.id).is_ok(), "the role reads the auth event log");
+    let query = AuditQuery { collections: vec![sealed()], ..AuditQuery::default() };
+    assert_eq!(auth.database().audit_log_as(&owner.id, &query).expect_err("not a manager").code(), "forbidden");
+}
+
 /// The settings of `roles` and `managers`.
 fn settings(roles: &str, managers: &str) -> Result<AuthSettings, String> {
     let flags = [("http.publicUrl", "https://app.example.test"), ("auth.roles", roles), ("auth.managerRoles", managers)];

@@ -1,0 +1,15 @@
+{
+  "version": "4.0",
+  "values": {
+    "uid": "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d66",
+    "fullName": "Dana Driver",
+    "givenName": "Dana",
+    "familyName": "Driver",
+    "email": "dana@example.test",
+    "phone": "+44 20 7946 0000",
+    "org": null,
+    "title": null,
+    "note": null,
+    "kind": "individual"
+  }
+}

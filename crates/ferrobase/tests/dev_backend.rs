@@ -1162,6 +1162,28 @@ async fn dev_serves_the_push_routes() {
     h.stop().await;
 }
 
+/// The wiring of `dev`: the operator routes read the auth service of the backend that runs now (plan G16 PR 2).
+#[tokio::test]
+async fn dev_serves_the_operator_routes() {
+    let h = start().await;
+    let bearer = format!("Bearer {}", token(&h, "alice").await);
+    let me = |bearer: Option<&str>| {
+        let request = axum::http::Request::get("/api/ferrobase/v1/operator/me");
+        let request = match bearer {
+            Some(bearer) => request.header("authorization", bearer),
+            None => request,
+        };
+        request.body(axum::body::Body::empty()).unwrap()
+    };
+    let answer = h.request(me(Some(&bearer))).await;
+    let status = answer.status().as_u16();
+    let body: Value = serde_json::from_str(&dev::body(answer).await).unwrap_or(Value::Null);
+    assert_eq!((status, &body["user"]["id"]), (200, &json!(test_id("alice"))), "{body}");
+    let answer = h.request(me(None)).await;
+    assert_eq!(answer.status().as_u16(), 401, "the twin: no bearer");
+    h.stop().await;
+}
+
 /// V6: a mail of auth in a dev session goes to `<data>/captured-mail.jsonl`, also when the settings of the session ask
 /// for SMTP: `dev` always captures (plan 1e-3, ruling 10). The test cannot set `FERROBASE_MAIL_TRANSPORT` in its own
 /// process (no `unsafe`), so it gives the same value in the settings of the session, which is the one place where a

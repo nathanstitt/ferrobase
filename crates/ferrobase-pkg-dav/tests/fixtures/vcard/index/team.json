@@ -1,0 +1,15 @@
+{
+  "version": "4.0",
+  "values": {
+    "uid": "9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c44",
+    "fullName": "Team",
+    "givenName": null,
+    "familyName": null,
+    "email": null,
+    "phone": null,
+    "org": null,
+    "title": null,
+    "note": null,
+    "kind": "group"
+  }
+}

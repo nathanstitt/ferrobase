@@ -10,7 +10,7 @@ use crate::dav_support;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use dav_support::{DavAnswer, DavApp, DavClient};
+use dav_support::{DavAnswer, DavApp, DavClient, replace_in};
 use serde_json::{Value, json};
 
 const ANN: &str = "ann@example.test";
@@ -102,14 +102,6 @@ fn calendars_named(dav: &DavApp, name: &str) -> Vec<Value> {
 fn web_write(dav: &DavApp, user: &str, ops: Value) {
     let answer = dav.sync_write(user, ops);
     assert!(answer["error"].is_null(), "the web write failed: {answer}");
-}
-
-/// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
-fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
-    let file = app.join(path);
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains(from), "{path} has no {from}");
-    std::fs::write(&file, text.replace(from, to)).unwrap();
 }
 
 /// The path of the calendar `id` of the entry `calendar` in the home of `user`.
@@ -497,9 +489,9 @@ fn the_trim_keeps_a_calendar_of_a_file_entry_name() {
     assert_eq!(inner(&answer.xml(), "D:displayname"), Some("Kept"), "{}", shown(&answer));
 }
 
-/// K10 (D6): after the mapping step with a calendar entry, the live watches of `dav` are the folder watch of `drive`
-/// and the calendar watch of `calendar` (objects collection, objects parent). No sync token is made or followed (the
-/// ordering rule; the token check is in Task 9c, H5).
+/// K10 (D6): after the mapping step with a calendar entry, the live watches of `dav` are the folder watch of `drive`,
+/// the calendar watch of `calendar` (objects collection, objects parent), and (dav-4 Task 2) the card watch of
+/// `contacts`. No sync token is made or followed (the ordering rule; the token check is in Task 9c, H5).
 #[test]
 fn the_folder_watches_stay() {
     let dav = DavApp::start();
@@ -515,8 +507,10 @@ fn the_folder_watches_stay() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let want: BTreeSet<(String, String)> =
-        [("calendar/events", "calendar"), ("drive/items", "parent")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let want: BTreeSet<(String, String)> = [("calendar/events", "calendar"), ("contacts/cards", "book"), ("drive/items", "parent")]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
     assert_eq!(watches, want);
 }
 

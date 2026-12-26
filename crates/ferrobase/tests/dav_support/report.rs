@@ -1,4 +1,5 @@
-//! The readers of a REPORT answer that the CalDAV report tests share (`dav_cal_query`, `dav_cal_multiget`).
+//! The readers of a REPORT answer that the CalDAV and CardDAV report tests share (`dav_cal_query`, `dav_cal_multiget`,
+//! `dav_card_reports`). The data of a response is its `calendar-data` or its `address-data`.
 use std::collections::{BTreeMap, BTreeSet};
 
 use quick_xml::events::Event;
@@ -28,7 +29,7 @@ pub fn responses_with_status(answer: &DavAnswer) -> BTreeMap<String, (String, Op
         match event {
             Event::Start(start) => {
                 let name = start.local_name().as_ref().to_string();
-                if ["href", "getetag", "calendar-data", "status"].contains(&name.as_str()) {
+                if ["href", "getetag", "calendar-data", "address-data", "status"].contains(&name.as_str()) {
                     open = Some(name);
                 }
             }
@@ -76,7 +77,7 @@ impl Current {
         match open {
             Some("href") => self.href.push_str(text),
             Some("getetag") => self.etag.get_or_insert_with(String::new).push_str(text),
-            Some("calendar-data") => self.data.get_or_insert_with(String::new).push_str(text),
+            Some("calendar-data" | "address-data") => self.data.get_or_insert_with(String::new).push_str(text),
             // The first status: of the response, or of its first propstat (one text event).
             Some("status") if self.status.is_none() => self.status = Some(text.to_string()),
             _ => {}

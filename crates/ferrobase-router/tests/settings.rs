@@ -84,6 +84,11 @@ fn the_settings_parse_and_check() {
         }
     }
     assert!(parse(&plan_with("fetch.allowCidr")).is_ok());
+    // Owner ruling (G16 PR 2): a plan may set the two keys of the operator functions, or leave them to the org.
+    let operator = "[plans.p.set]\n\"operator.permissions\" = '{\"owner\": [\"backups\"]}'\n\"api.tokenStepUp\" = \"off\"\n";
+    let plan = &parse(operator).unwrap().plans["p"];
+    assert_eq!(plan.set["operator.permissions"], r#"{"owner": ["backups"]}"#);
+    assert_eq!(plan.set["api.tokenStepUp"], "off");
     assert_eq!(parse(&plan_with("files.maxUploadMb")).unwrap().plans["p"].set["files.maxUploadMb"], "1");
 
     // A key that the core does not have is a start error.

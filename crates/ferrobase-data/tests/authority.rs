@@ -542,6 +542,17 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("server_read::Database::aggregate_records", Bound::Authority),
     ("server_read::Database::expand_records", Bound::Authority),
     ("server_read::Database::stored_rows", Bound::User),
+    // The `old` records and the versions of the guards of a user's write (plan dav-4, Tasks 3c and 3d): read as the user.
+    ("write_guard::Database::guard_read", Bound::User),
+    ("write_guard::Database::write_guards", Bound::NoRows),
+    ("write_guard::Database::guards_passed", Bound::NoRows),
+    ("write_guard::Database::hold_after_guards_for_tests", Bound::NoRows),
+    (
+        "database::step",
+        Bound::Unruled(
+            "`WriteAlso::step`: it wraps the `also` step of a record write and runs nothing; the write that runs it takes an authority",
+        ),
+    ),
     (
         "departures::Database::watch",
         Bound::Unruled("writes `_horizons` only (the watches of a package, checked by the package's address check), a table of the server"),
@@ -817,6 +828,20 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("`ferrobase data reindex` and migrations: fills an index from its own table, on a raw connection"),
     ),
     ("search::index_is_intact", Bound::Unruled("the integrity check of an index, on a raw connection; it returns no row")),
+    // Plan G16 PR 2: the pages of the package operations and the runs of operator functions. The operator routes check
+    // the group of the caller before they call these.
+    ("package_ops::ops_page_on", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("package_ops::Database::ops_page", Bound::Unruled("reads the record of package operations only: no row of a collection")),
+    ("operator_runs::run_begin_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::run_change_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::interrupt_runs_on", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run_begin", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run_change", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::interrupt_runs", Bound::Unruled("writes the record of operator runs only: no row of a collection")),
+    ("operator_runs::run_on", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::runs_page_on", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::run", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
+    ("operator_runs::Database::runs_page", Bound::Unruled("reads the record of operator runs only: no row of a collection")),
 ];
 
 /// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an

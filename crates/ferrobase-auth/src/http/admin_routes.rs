@@ -162,6 +162,22 @@ async fn change_settings(State(state): State<HttpState>, bearer: Bearer, JsonBod
 /// The caller of `route` and its actor, read from the session row. `superuser_only` requires a superuser (R49 to R53);
 /// else a manager or a superuser passes (spec 6). Another caller is `forbidden`.
 async fn admin(state: &HttpState, bearer: &Bearer, route: &str, superuser_only: bool) -> AuthResult<(Caller, Actor)> {
+    let (caller, actor) = admin_actor(state, bearer, route).await?;
+    match &actor {
+        Actor::User { superuser: false, .. } if superuser_only => {
+            Err(AuthError::new("forbidden", 403, "only a superuser can call this route"))
+        }
+        _ => {
+            allow(&state.settings, &actor, None, Act::Read)?;
+            Ok((caller, actor))
+        }
+    }
+}
+
+/// The caller of `route` and its actor, read from the session row. An API token passes only while its user is a
+/// superuser (spec 22). This function does not check the role. The caller MUST make a role check next. `admin` calls
+/// `allow`, and R48 calls `EventReader::of`. Without that check, each signed-in user passes.
+async fn admin_actor(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<(Caller, Actor)> {
     let caller = caller(state, bearer, route).await?;
     let actor = if caller.kind == SessionKind::ApiToken {
         // The scope `admin` works only while the user is a superuser (spec 22).
@@ -183,15 +199,7 @@ async fn admin(state: &HttpState, bearer: &Bearer, route: &str, superuser_only: 
             .await?
             .ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?
     };
-    match &actor {
-        Actor::User { superuser: false, .. } if superuser_only => {
-            Err(AuthError::new("forbidden", 403, "only a superuser can call this route"))
-        }
-        _ => {
-            allow(&state.settings, &actor, None, Act::Read)?;
-            Ok((caller, actor))
-        }
-    }
+    Ok((caller, actor))
 }
 
 /// [`admin`] for a route that writes users (R40 to R47), and the user who causes its writes ([`Auth::admin_writer`]):
@@ -413,9 +421,12 @@ async fn sign_out_user(State(state): State<HttpState>, UlidId(id): UlidId, beare
 }
 
 /// R48: a page of the auth event log, newest first, with the filters `user`, `event`, `since` and `until`. A superuser
-/// reads each row; a manager reads the manager view ([`EventReader`]). Another caller is `forbidden`.
+/// reads each row. A manager reads the manager view. A role with an operator group reads the operator events of its
+/// groups ([`EventReader`]). Another caller is `forbidden`.
 async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query): RawQuery) -> AuthResult<Response> {
-    let (_, actor) = admin(&state, &bearer, "R48", false).await?;
+    // `EventReader::of` is the role check of this route. The manager check of `admin` would refuse a role that holds
+    // only an operator group.
+    let (_, actor) = admin_actor(&state, &bearer, "R48").await?;
     let reader = EventReader::of(&state.settings, &actor)?;
     let query = query_of(query.as_deref(), &["user", "event", "since", "until", "before", "limit"])?;
     // The texts become numbers here; `EventFilter::query` makes the checks of the values, which the server call

@@ -454,8 +454,10 @@ fn each_error_code_maps_to_its_status_and_the_error_body() {
         ("server_busy", 503),
         ("hook_timeout", 503),
         ("too_large", 413),
+        // Plan dav-4, Task 3e: a write whose guarded row changed in each attempt.
+        ("write_conflict", 409),
     ];
-    assert_eq!(table.len(), 12, "the table covers each code of ruling 13");
+    assert_eq!(table.len(), 13, "the table covers each code of ruling 13 and write_conflict");
     for (code, status) in table {
         let (got, got_code, message, field, reason) = error_of(server.route("GET", &format!("/e/{code}"), Some(alice())));
         assert_eq!((got, got_code.as_str()), (status, code));
@@ -1112,6 +1114,65 @@ fn a_fault_of_the_recheck_of_a_route_is_503_server_busy() {
 
     json_of(&server, server.route("POST", "/w", Some(rechecked(Ok(())))), 200);
     assert_eq!(server.count_notes_of(&alice_id()), 1, "a caller that is there writes");
+}
+
+/// A test guard that covers the updates of `notes/notes` and lets each pass: a `ctx.db` update then records the
+/// version of its row, and the writer checks it.
+struct PassUpdates;
+
+impl ferrobase_data::WriteGuard for PassUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == self::collection("notes/notes") && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), ferrobase_data::WriteError> {
+        Ok(())
+    }
+}
+
+/// The answer of `POST /up/<n1>` (a `ctx.db` update of alice's note `n1`) when the note changes after the guards of
+/// each of the first `conflicts` attempts of the write: a full-authority write between the hold after the guards and
+/// the writer.
+fn route_update_with_conflicts(conflicts: usize) -> (Server, RouteResponse) {
+    let server = server(
+        "routes.post('/up/:id', async (request, ctx) => Response.json(await ctx.db.update('notes/notes', ctx.params.id, { title: 'mine' })))",
+    );
+    server.insert("notes/notes", "n1", "first", Some(&alice_id()));
+    server.db.write_guards().add(&PackageName::parse("passes").unwrap(), Arc::new(PassUpdates));
+    let hold = server.db.hold_after_guards_for_tests(conflicts);
+    let call = server.spawn_route(server.request("POST", &format!("/up/{}", test_id("n1")), Some(alice()), None));
+    for number in 0..conflicts {
+        hold.reached.recv_timeout(HANG_GUARD).expect("the write reaches the hold after its guards");
+        let set: Row = [("title".to_string(), Value::Text(format!("between {number}")))].into();
+        server
+            .db
+            .write_as(&Authority::Full, vec![Op::Update { collection: collection("notes/notes"), id: RowId::from(test_id("n1")), set }])
+            .unwrap();
+        hold.release.send(()).unwrap();
+    }
+    let answer = server.runtime.block_on(async {
+        match tokio::time::timeout(HANG_GUARD, call).await {
+            Ok(joined) => joined.unwrap(),
+            Err(_) => panic!("the route did not answer in {HANG_GUARD:?}"),
+        }
+    });
+    (server, answer)
+}
+
+/// Plan dav-4, Task 3e: the guarded row of a `ctx.db` write of a route changes in each of its 3 attempts. The write
+/// throws `write_conflict`, and the route that does not catch it answers 409 with that code. Nothing of the route is
+/// written. The twin: with one conflict, attempt 2 commits and the route answers 200.
+#[test]
+fn a_route_write_whose_guarded_row_changes_in_each_attempt_is_409_write_conflict() {
+    let (server, answer) = route_update_with_conflicts(3);
+    let RouteResponse::Error { status, code, retry_after, .. } = answer else { panic!("not an error answer") };
+    assert_eq!((status, code.as_str(), retry_after), (409, "write_conflict", None));
+    assert_eq!(server.row_text("notes/notes", &test_id("n1"), "title"), Some("between 2".to_string()));
+
+    let (server, answer) = route_update_with_conflicts(1);
+    let body = json_of(&server, answer, 200);
+    assert_eq!(body["title"], "mine", "{body}");
+    assert_eq!(server.row_text("notes/notes", &test_id("n1"), "title"), Some("mine".to_string()));
 }
 
 /// The text encodes of a body (owner decision of 2026-12-21): `new Response(text)`, `Response.json(text)`,

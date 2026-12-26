@@ -89,6 +89,7 @@ mod kv;
 mod masked_query;
 mod offboard;
 mod operation_hold;
+mod operator_runs;
 mod optimize_plans;
 mod order;
 mod order_differential;

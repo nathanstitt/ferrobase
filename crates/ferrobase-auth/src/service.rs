@@ -776,8 +776,9 @@ impl Auth {
         self.extra_ops.set(ops).is_ok()
     }
 
-    /// The extra ops, if a hook was set.
-    pub(crate) fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
+    /// The extra ops, if a hook was set. The control socket and the reads of the operator API call them.
+    #[must_use]
+    pub fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
         self.extra_ops.get()
     }
 

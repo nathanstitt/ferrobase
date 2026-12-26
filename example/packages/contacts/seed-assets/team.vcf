@@ -1,0 +1,10 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//Ferrobase//Example seed//EN
+UID:9a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c44
+KIND:group
+FN:Team
+MEMBER:urn:uuid:7d1c3a52-5b0e-4f7a-9a64-0c2f1e8b4a11
+MEMBER:urn:uuid:c4e8a1f3-6d2b-4e9c-8f70-1a3b5c7d9e33
+REV:20260101T120000Z
+END:VCARD

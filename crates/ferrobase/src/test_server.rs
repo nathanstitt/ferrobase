@@ -1448,7 +1448,7 @@ fn record_of(
     // A write of the harness acts for no user: its audit rows record the actor kind `system`.
     let origin = Origin::new("_test/record".to_string(), None);
     let written = database
-        .write_keyed_marked_stamped(&Authority::Full, origin, None, ops, session, None, decided)
+        .write_keyed_marked_stamped(&Authority::Full, origin, None, ops, session, None, ferrobase_data::Decided::generation(decided))
         .map_err(|error| record_refusal(error.code(), error.to_string()))?;
     match written.records.into_iter().next() {
         Some(row) if answers_record => Ok(json!({ "record": row })),

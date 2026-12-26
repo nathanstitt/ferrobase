@@ -1,0 +1,15 @@
+{
+  "version": "4.0",
+  "values": {
+    "uid": "7d1c3a52-5b0e-4f7a-9a64-0c2f1e8b4a11",
+    "fullName": "Petra Prefer",
+    "givenName": "Petra",
+    "familyName": "Prefer",
+    "email": "petra@example.test",
+    "phone": "+49 30 1234567",
+    "org": "Example Ltd",
+    "title": "Engineer",
+    "note": "Three emails. The second is the preferred one.",
+    "kind": "individual"
+  }
+}

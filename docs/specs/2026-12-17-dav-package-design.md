@@ -289,6 +289,33 @@ registries.provide('dav.calendars', {
 
 ### 9.3 `dav.addressbooks`
 
+```ts
+registries.provide('dav.addressbooks', {
+    name: 'contacts',
+    parent: {
+        collection: 'contacts/books',
+        owner: 'owner',
+        members: { collection: 'contacts/members', parent: 'book', user: 'user' },
+        name: 'name', description: 'description', deletedAt: 'deleted_at',
+    },
+    objects: {
+        collection: 'contacts/cards',
+        parent: 'book',
+        raw: 'vcf',
+        mark: 'vcf_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at',            // optional
+        modified: 'updated',                // optional date: the REV of a card that dav builds
+        index: {
+            uid: 'uid', fullName: 'full_name', givenName: 'given_name', familyName: 'family_name',
+            email: 'email', phone: 'phone', org: 'org', title: 'title', note: 'note', kind: 'kind',
+        },
+    },
+    versions: ['4.0', '3.0'],               // optional
+    aliases: ['/contacts'],                 // optional: section 10.3
+})
+```
+
 The same shape, and one object for each `provide` call, as in section 9.2: `parent` (the address book row: `owner`, `members`, `name`, `description`, `deletedAt`), `objects` (`collection`, `parent`, `raw` for the `.vcf`, `mark`, `href`, `deletedAt`, `index`). The index keys: `uid` (required), `fullName`, `givenName`, `familyName`, `email` (the first EMAIL), `phone` (the first TEL), `org`, `title`, `note`, `kind` (`individual`, `group`). `versions` is `['3.0', '4.0']` or one of them: the version that `dav` writes when it builds a card from the index (default `4.0`).
 
 ### 9.4 `dav.files`
@@ -572,19 +599,30 @@ The web app writes the index columns (a title, a start), not the raw text. Then 
 ### 17.2 `sync-collection`
 
 - `sync-level` 1 only. `infinite` gives 403 with `DAV:sync-traversal-supported`. A file folder supports `sync-collection` at level 1 too.
-- No token: the answer lists each member, and the new token is `newest_seq()` read before the list.
+- No token: the answer lists each member, and the new token is as in the last item of this list.
 - A token: `dav` checks it. A token of another database, entry or scope, a malformed token, a `seq` below `horizon(collection, scope_column)`, or a `seq` above `newest_seq()`: 403 with `DAV:valid-sync-token`. A token at the horizon is valid: each departure above the horizon is kept, so it misses nothing (dav-2). The client then does a full sync (RFC 6578 section 3.2).
 - A first sync (no token) of a folder with more than `maxTreeItems` members: 507 with `DAV:number-of-matches-within-limits` and no token. The client can list the folder with PROPFIND (RFC 6578 section 3.8) (dav-2).
-- The href of a departed member is the name that `dav` gave that user for it in an earlier `sync-collection` answer, kept in `_dav_sync_names`, so no hidden row is read. A member whose name the client learned only by PROPFIND gets no 404 for its departure (dav-2).
+- The href of a departed member is the name that `dav` gave that user for it in an earlier answer, kept in `_dav_sync_names`, so no hidden row is read. The answers that keep names are a `sync-collection` answer and each listing: a PROPFIND with `Depth: 1` of a folder, a calendar or an address book, a `calendar-query`, an `addressbook-query` and a multiget. So a member whose name the client learned by PROPFIND also gets a 404 for its departure (dav-4 Task 4b fix round 1, I3). A listing writes only the names that the table does not keep; a second listing of the same members writes nothing. The listing never waits for the write and never fails for it (fix round 2): the write runs in a task after the listing made its answer, at most one task for each collection and 64 in all. A listing that finds its collection or the bound busy keeps no names, with a warn log `dav_listed_names_dropped`; a later listing gives them again. When the write cannot run (a busy writer, the read-only mode, a fault of the storage), the task ends with a warn log `dav_listed_names_not_kept`. Until the task ends, a delete of a listed member moves the ctag only as for a member that the user never got.
 - A valid token: the members with `_seq > seq` (`changed`), and a 404 `response` for each departure with `seq > seq` (`departed`). A member that a departure and a newer row both name is changed, not gone. A member that the user can no longer read (a rule change) is reported as gone: `dav` reads the changed rows through the act-as-user handle, and each departed or hidden id is a 404.
-- `DAV:limit` with `nresults` gives a partial answer with 507 for the request URI (RFC 6578 section 3.6). `dav` also limits one answer to 1000 changes in this way.
-- The new token is the `newest_seq()` that `dav` read before the change read (so a commit during the read is reported again at the next sync, never lost).
+- `DAV:limit` with `nresults` gives a partial answer with 507 for the request URI (RFC 6578 section 3.6). `dav` also limits one answer to 1000 changes in this way. Only the changes that the user sees (17.3) count to the limit. When a page of changes has too few of them, `dav` reads the next page in the same request, to at most `maxTreeItems` changes (dav-4 Task 4b fix round 1, I1).
+- The new token of an answer that is not cut has the number of the user's `sync-token` property (17.3), read after the answer, but never above the `newest_seq()` that `dav` read before the change read (so a commit during the read is reported again at the next sync, never lost). A client that compares the property with the token of its last sync is then done. A cut answer has the number of the commit of its last change that the user sees, also for a cut of the bytes (dav-3 ruling T9c-A), so its token tells nothing of the other changes. Past the bound of `maxTreeItems` changes with no change that the user sees, the token is the number of the last change read: the user then learns that at least `maxTreeItems` hidden changes came (dav-4 Task 4b and its fix round 1, I1).
 
 ### 17.3 The ctag
 
-`getctag` of a calendar or an address book is the largest of: the newest `_seq` of the rows of the scope, the newest `seq` of the departures of the scope, the `_seq` of the parent row, and the horizon of the scope. Two reads of an index and one read of `_horizons`. The horizon is in the ctag because after a change with no sequence number (a migration, an uninstall), the rows keep their old `_seq`; only the number of the database and the horizon move. A trim that raises the horizon also changes the ctag; the cost is one extra sync REPORT for each client. The value is opaque: `"<database id>-<seq>"`. A file folder has a `getctag` of the same form (dav-2).
+The `getctag` of a file folder, a calendar and an address book is computed as the user (dav-4 Task 4b). It is the largest of: the newest change of the scope that the user sees, the `_seq` of the parent row, and the horizon of the scope. A change is a row of the scope (its `_seq`) or a departure (its `seq`). The user sees a change when its id has a name for the user in `_dav_sync_names` (the user got the member from a sync or a listing, 17.2: a later change of the row, also a change that hides it, and its departure are changes for the user), or when it is a row of the scope that the user reads now (the read rule as the user, and for an object with no stored text its `read` hook; a failed hook does not hide the row). The changes are read with full authority, ids and numbers only, from the newest down in windows of sequence numbers that grow twice at each step, to at most `maxTreeItems` numbers; each window is checked as the user in groups of 50 ids, and the first change that the user sees ends the read. Usually that is one window and one group. The bounds (dav-4 Task 4b fix round 1, I2 and M2):
 
-The reads of the ctag and of the `sync-token` property have full authority, so a change of a row that the user cannot read also changes the user's ctag. It shows only that something changed, never a name or an id.
+- At most `maxTreeItems` changes are checked. A window read stops when the window holds more changes than are left to check; the read then starts again with a window of one commit. At most four times `maxTreeItems` changes are read in all.
+- At most 50 rows are refused by a `read` hook in one request. This is a work bound: a row that is checked and refused is hidden, and a row past the bound is not checked and never counts as seen or as hidden. The ctag search counts the checked rows only: when it gets to the bound with no seen row, it ends with the value 0. A sync page ends at the end of the last commit that it checked whole: 207, the token of that commit and the 507 truncation marker, so the client asks again and gets further. The first commit of a sync page is always checked whole, past the bound, when it has at most `maxTreeItems` changes. A first sync also checks whole each row at or below the horizon, because it gives them in one page. A `PROPFIND` with `Depth: 1` keeps the name of a listed object row with no stored text only when its `read` hook passes it; the name task checks at most 50 refusals and does not keep the rest (warn log `dav_listed_names_unchecked`) (fix round 5). When the property is below the token of the request, a whole answer has the token of its last change, so the next sync gets further. Only when the first commit has more than `maxTreeItems` changes and passes the bound is the sync 503 `busy` with `Retry-After: 30` and the warn log `dav_sync_hook_bound` (fix rounds 3 and 4).
+
+Past a bound the newest change that the user sees counts as 0, and the parent row and the horizon give the value. So a drop of the value shows the user that at least `maxTreeItems` changes (or 50 refused rows) that the user does not see are on top of the scope; it gives no id, name or content.
+
+The horizon is in the ctag because after a change with no sequence number (a migration, an uninstall), the rows keep their old `_seq`; only the number of the database and the horizon move. A trim that raises the horizon also changes the ctag; the cost is one extra sync REPORT for each client. The horizon is one number for the whole collection (`horizon(collection, scope_column)`), not for one scope: after a trim it can be the number of an old departure of a row that the user cannot read, also in another scope. The ctag then shows that number. It is older than `syncRetention` and gives no id (dav-4 Task 4b fix round 1, M3). The value is opaque: `"<database id>-<seq>"`.
+
+The `sync-token` property is the token (17.1) of the same `seq`. A sync from it lists each change that the user sees after it, because each such change gets a higher commit number. A change of a row that the user cannot read and never got from a sync or a listing, and its departure, moves neither value. Limits:
+
+- A user who never syncs and never lists the collection has no names, so a delete or a move out of a row that is not the newest change that the user sees does not move that user's ctag. A client that uses only `getctag` lists the collection with PROPFIND `Depth: 1`, and that listing keeps the names (17.2), so for such a client a delete moves the ctag.
+- A row that the user got from a sync or a listing and can no longer read moves the user's values when it changes again, but gives no name, id or content.
+- A row that becomes readable through a change of another row (for example a new share) keeps its `_seq`: the values do not move for it, and a sync from an older token does not list it, as before this rule.
 
 ### 17.4 Retention
 
@@ -1007,6 +1045,17 @@ This section lists what each part builds. Each part adds a "Built in" line and t
   - **The `read` hook** (ruling 17) runs only for a text built from the index. Its input has `resource`, `row` and `index`; each `index` key of its result is checked by type (section 9.5, S8). A failed `read` hook gives no text: 500 with an error id (S33).
   - The other rulings of the plan stand as written: 7 (the merge), 8 (the built text), 15, 16, P1-P15 (P7 as changed by owner answer 3).
   - New codes: 403 `dav_calendar_limit`, `dav_mkcalendar_entry`, `dav_mkcalendar_path`, `dav_search_not_supported`, `dav_search_too_large`, `dav_filter_unsupported`, `dav_filter_too_large`; 409 `dav_lock_no_object`; 507 `dav_row_too_large`, `dav_query_too_large`; `warn` lines `dav_tz_unmatched`, `dav_series_walk_cut`, `dav_text_unreadable`, `dav_text_unexpandable`, `dav_merge_failed`, `dav_alarm_reach_capped`, `dav_move_index_kept`, `dav_row_too_large`.
-- dav-4: not built.
+- dav-4: built (plan `docs/plans/2026-12-18-dav-4.md`). The decisions of the plan and of its build, where they differ from the text above or add to it. "Ruling N" is a ruling of the plan:
+  - **The index** (ruling 3; differs from 9.3): `email` and `phone` are the EMAIL and the TEL with `PREF=1` or `TYPE=pref`, else the first. `email` is in lower case. `org` is the first part of ORG. An absent or empty value is null. A card with no UID, and a 3.0 card with no FN, is 400 `valid-address-data` (ruling 4).
+  - **Versions** (rulings 5 and 17): `calcard` converts no property name, so `dav` maps `KIND`, `MEMBER` and the preference mark between 3.0 and 4.0.
+  - **The ETag of a converted answer** (owner decision O1, 2026-12-23): a GET or an `address-data` answer that converts the version has the ETag of the GET text of the stored version. Two byte forms share one ETag, which departs from the strong validator of RFC 9110 8.8.1, so that `If-Match` of a client matches with each version.
+  - **Merge and built card** (rulings 6 and 7): as the plan says.
+  - **MKCOL** (rulings 8, 14 and 15): the extended MKCOL of RFC 5689 makes a book, as MKCALENDAR does; a plain MKCOL is 403 `dav_mkcol_needs_addressbook`; at most 1,000 books for each user (403 `dav_book_limit`), under the gate of new calendars.
+  - **`addressbook-query`** (ruling 12, then a coordinator rule that a query never misses a card; differs from 15): no index column narrows the read. Each query reads the live cards of the book in pages of 50 rows and 64 MiB (P7, not 500 rows) and tests the GET text. `email` and `fullName` hold one value of a card only, and the data core has no text operator. The `limit` element gives 507 past `nresults` (ruling 10).
+  - **Groups** (rulings 11 and 16): each member of a group card names a live card of the same book that the writer can read, at most 1,000 members (403 `need-privileges`, `dav_group_member_invalid`). The check runs on each write path, not only at PUT: DAV PUT, COPY and MOVE, and each other write through the write guard of `dav` on the card collection. It runs outside the gate of the object write, so a delete of a member at the same time can leave a member that names no card, as a later delete can.
+  - **Core features of this part** (Tasks 3c to 3e): write guards of Rust packages; a guarded row is checked by its version in the writer, with at most 3 attempts and then `write_conflict` (503 with `Retry-After` in DAV), which the client treats as temporary. README, "Rust packages", has the rules.
+  - **The ctag and the sync-token** (Task 4b; folders and calendars too): computed as the user (sections 17.2 and 17.3, changed by this part).
+  - **The example** (rulings 18 to 20; differs from 22): `books` also has `deleted_at`, and `cards` also has `updated`. `contacts` has no audit and no offboard entry.
+  - **Locks** (ruling 21): LOCK and UNLOCK work on books and cards, as for calendars.
 - dav-5: not built.
 - dav-6: not built. The list of CalDAVTester suites that run and that are skipped goes here.

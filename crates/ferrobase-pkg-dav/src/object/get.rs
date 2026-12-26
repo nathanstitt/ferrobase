@@ -18,8 +18,8 @@ use super::etag::etag_of;
 use super::mark::{mark_is_current, mark_of};
 use super::put::values_of;
 use super::{CodecCtx, IndexValues, ObjectCodec, ObjectEntry};
-use crate::caldav::entry::IndexKey;
 use crate::caldav::home::CalendarRef;
+use crate::carddav::home::BookRef;
 use crate::error::DavError;
 use crate::hooks::{HookEvent, call_hook};
 use crate::mapping::Mapping;
@@ -144,10 +144,49 @@ pub async fn calendar_text(target: &Target<'_>, calendar: &CalendarRef, row: &Ro
     if row.contains_key(&entry.map.raw) {
         return object_text(target.state, target.user, target.mapping, &entry, calendar.zone(), row).await;
     }
-    let data = crate::caldav::home::data_of(target.state, target.user)?;
+    let data = crate::parent::data_of(target.state, target.user)?;
     let (read, parent, id) = (entry.clone(), calendar.parent_id.clone(), text_of(row, "id").unwrap_or_default().to_string());
     let full = blocking(move || super::object_by_id(&data, &read, &parent, &id)).await?.ok_or_else(crate::resolve::not_found)?;
     object_text(target.state, target.user, target.mapping, &entry, calendar.zone(), &full).await
+}
+
+/// The text of the card `row` of `book`, as the user of `target` reads it with the mapping of the request, as
+/// [`calendar_text`]: a row of a listing has no raw text column and is read again, alone. A card has no zone.
+///
+/// # Errors
+/// As [`object_text`]; 404 when the row is gone; 507 `dav_row_too_large` (P7).
+pub async fn book_text(target: &Target<'_>, book: &BookRef, row: &Row) -> Result<ObjectText, DavError> {
+    let entry = ObjectEntry::of_book(&book.entry);
+    if row.contains_key(&entry.map.raw) {
+        return object_text(target.state, target.user, target.mapping, &entry, None, row).await;
+    }
+    let data = crate::parent::data_of(target.state, target.user)?;
+    let (read, parent, id) = (entry.clone(), book.parent_id.clone(), text_of(row, "id").unwrap_or_default().to_string());
+    let full = blocking(move || super::object_by_id(&data, &read, &parent, &id)).await?.ok_or_else(crate::resolve::not_found)?;
+    object_text(target.state, target.user, target.mapping, &entry, None, &full).await
+}
+
+/// True when the `read` hook of the package of `entry` refuses `row` to `user` (S33): the user gets no text of the row,
+/// so it is not a member for the user. Only a row with no stored text runs the hook, as in [`object_text`]. A failed hook
+/// does not hide the row: it is a fault, not a refusal (final review A, I1).
+///
+/// # Errors
+/// Each fault of the hook call other than a failed hook.
+pub(crate) async fn read_hook_hides(
+    state: &DavState,
+    user: &VerifiedUser,
+    mapping: &Mapping,
+    entry: &ObjectEntry,
+    row: &Row,
+) -> Result<bool, DavError> {
+    if !entry.raw_of(row).is_empty() {
+        return Ok(false);
+    }
+    match read_hook(state, user, mapping, entry, row, values_of(entry, row)).await {
+        Ok(_) | Err(DavError::HookFailed { .. }) => Ok(false),
+        Err(DavError::HookRefused { .. }) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// The index values that a built text of `row` uses: `current` with the `index` of the `read` hook of the entry's package
@@ -173,9 +212,12 @@ async fn read_hook(
         "index": index,
     });
     let answer = call_hook(state, mapping, &entry.package, HookEvent::Read, input, &user.user()).await?;
+    // `call_hook` refused each key that is not an index key of the entry kind; a key that the entry does not map has no
+    // column and is not used.
+    let mapped = entry.mapped_keys();
     let mut values = current;
     for (key, value) in answer.index {
-        if let Some(key) = IndexKey::ALL.iter().map(|known| known.spec_key()).find(|known| *known == key) {
+        if let Some(key) = mapped.iter().copied().find(|known| *known == key) {
             values.0.insert(key, value);
         }
     }

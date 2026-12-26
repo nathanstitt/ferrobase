@@ -720,6 +720,15 @@ pub trait RustPackage: Send + Sync + 'static {
         PackageHandles::default()
     }
 
+    /// The write guard of this package (plan dav-4, Task 3c; [`crate::package_guard`]): it checks a user's writes of the
+    /// collections that it covers, where and after the JS guards run, and refuses them as a JS guard does. The binary
+    /// calls it one time, after a successful `start`, with the context of that start, and takes the guard away before
+    /// the package stops. The core calls the guard only for a collection that the package may address. The default
+    /// gives none.
+    fn guard(&self, _cx: &Arc<PackageContext>) -> Option<Arc<dyn crate::package_guard::RustGuard>> {
+        None
+    }
+
     /// The `before` offboard step of a user delete (plan offboard, ruling C3): it runs in the transaction of the delete,
     /// before the core rewrites the declared reassign fields, so it sees the rows as they were. The rules of
     /// [`RustPackage::offboard`] apply. The default does nothing.

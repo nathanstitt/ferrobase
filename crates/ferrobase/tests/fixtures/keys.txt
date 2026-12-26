@@ -1,3 +1,4 @@
+api.tokenStepUp Start Org false - dev
 audit.keepDays Deployment Org false - ignored
 audit.maxPerRecord Deployment Org false - ignored
 auth.accessTokenSeconds Start Org false - dev
@@ -120,6 +121,7 @@ mail.smtp.security Deployment Org false - ignored
 mail.smtp.timeoutSeconds Deployment Org false - ignored
 mail.smtp.username Deployment Org false - ignored
 mail.transport Deployment Org false - ignored
+operator.permissions Start Org false - dev
 packages.maxUnpackedMb Deployment Org false - ignored
 packages.npmRegistry Deployment Org false - ignored
 packages.npmScopes Deployment Org true - ignored

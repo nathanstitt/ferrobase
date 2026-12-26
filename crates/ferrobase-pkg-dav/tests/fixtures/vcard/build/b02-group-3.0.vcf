@@ -1,0 +1,8 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Ferrobase//DAV 1//EN
+UID:web-2@example.test
+FN:Gina Group
+N:Group;Gina;;;
+X-ADDRESSBOOKSERVER-KIND:group
+END:VCARD
