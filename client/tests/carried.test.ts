@@ -114,6 +114,7 @@ function strictStore() {
 function recordingConnection() {
     const handlers: SubscriptionHandlers[] = []
     const connection: Connection = {
+        yjs: {} as Connection['yjs'],
         call: () => Promise.reject(new Error('this connection takes no call')),
         channel: () => {
             throw new Error('this connection takes no channel')

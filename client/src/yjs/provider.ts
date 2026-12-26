@@ -1,0 +1,725 @@
+// The Yjs documents of one connection (protocol 8, 2d spec sections 12.3 to 12.6, 13.2 and 21). Each open document has
+// one provider: it keeps the `Y.Doc` in step with the room of the server across sockets.
+//
+// The rule that keeps the offline merge simple: after each `state_reply` the provider sends the diff of its doc against
+// the server's state vector, so the doc itself holds what the server has not got. A refusal that a later attempt can
+// pass is answered with a new `state_request`, not with the same bytes again: an update that the server did not take
+// would leave each later update with missing content, which the server refuses.
+
+import { applyAwarenessUpdate, type Awareness, encodeAwarenessUpdate, removeAwarenessStates } from 'y-protocols/awareness'
+import * as Y from 'yjs'
+import { RATE_RETRY_MS } from '../connection.ts'
+import { isUlid } from '../id.ts'
+import { FerrobaseError } from '../protocol.ts'
+import { RATE_RETRY_MAX_MS } from '../queue.ts'
+import type { YjsPort, YjsSink } from '../yjs-link.ts'
+import { ChunkSender, MAX_INBOUND_BYTES, Reassembly } from './chunks.ts'
+import {
+    decodeAck,
+    decodeChunk,
+    decodeChunkAck,
+    decodeError,
+    decodeFrame,
+    decodeStateReply,
+    encodeChunkAck,
+    encodeFrame,
+    type Frame,
+    type FrameKind,
+    Kind,
+} from './wire.ts'
+
+/** How long local updates are merged before they go out: typing then costs about 33 frames a second (spec 12.6). */
+export const UPDATE_BATCH_MS = 30
+
+/** The least time between two awareness frames of a document (spec 12.5). */
+export const AWARENESS_MS = 100
+
+/** The first client id of the server's range: JavaScript Yjs makes its ids below it (plan 2d-3, ruling 9). */
+const SERVER_CLIENT_IDS = 2 ** 32
+
+// The codes of an `error` of an update after which a new `state_request` can pass.
+const RETRY_UPDATE: ReadonlySet<string> = new Set(['rate_limited', 'server_busy', 'transfer_order', 'storage'])
+
+// The codes of a `closed` after which the provider opens the document again: the room could not send content that was
+// appended outside it (ruling 69), it broke, or the server was busy.
+const RETRY_CLOSED: ReadonlySet<string> = new Set(['storage', 'server_busy'])
+
+/**
+ * `loading`: no `state_reply` yet. `synced`: the doc follows the room. `offline`: the socket is down. `readOnly`: the
+ * server takes no update of this connection; the provider keeps them. `closed`: the provider is over.
+ */
+export type ProviderStatus = 'loading' | 'synced' | 'offline' | 'readOnly' | 'closed'
+
+/** `reopen`: the server refused an update for good; the app closes the provider and opens the document again. */
+export type ReadOnlyReason = 'reopen' | null
+
+export interface YjsProvider {
+    readonly status: ProviderStatus
+    readonly reason: ReadOnlyReason
+    /** The local updates that the server has not acknowledged. */
+    readonly pending: number
+    /** Resolves when the first `state_reply` is applied; rejects when the provider closes before it. */
+    readonly synced: Promise<void>
+    /** Calls `fn` at each change of `status` or `reason`; the result ends the listening. */
+    on(event: 'status', fn: (status: ProviderStatus, reason: ReadOnlyReason) => void): () => void
+    /** Calls `fn` once when the server or the connection ends the provider; `close()` of the app does not call it. */
+    on(event: 'closed', fn: (error: FerrobaseError) => void): () => void
+    /** Leaves the room. An update that the server has not acknowledged, and could not be sent now, stays in the doc only. */
+    close(): void
+}
+
+export interface OpenOptions {
+    /** The awareness of the doc: the provider sends its local state and applies the states of the others. */
+    awareness?: Awareness
+}
+
+/** The members of `connection.yjs`. */
+export interface YjsDocuments {
+    /**
+     * Opens the document `documentId` (the value of a `yjs` field) into `doc`. Throws `invalid_id` for an id that is not
+     * a ULID, `invalid_client_id` for a doc whose client id is in the range of the server (2^32 and more), `id_in_use`
+     * for a document that is open already, and the error of a connection that is closed for good.
+     */
+    open(documentId: string, doc: Y.Doc, options?: OpenOptions): YjsProvider
+}
+
+/** True when `diff` holds content, or a deletion, that the diff of the server does not tell it has. */
+function hasNews(diff: Uint8Array, serverDiff: Uint8Array): boolean {
+    const mine = Y.decodeUpdate(diff)
+    if (mine.structs.length > 0) {
+        return true
+    }
+    const theirs = Y.decodeUpdate(serverDiff).ds.clients
+    for (const [client, ranges] of mine.ds.clients) {
+        const held = theirs.get(client) ?? []
+        for (const range of ranges) {
+            if (!held.some((other) => other.clock <= range.clock && range.clock + range.len <= other.clock + other.len)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/** The Yjs documents of the connection of `port`. */
+export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocuments } {
+    const providers = new Map<string, DocumentProvider>()
+    let transfer = 0
+    const host: Host = {
+        port,
+        nextTransfer: () => {
+            transfer += 1
+            return transfer
+        },
+        forget: (documentId) => providers.delete(documentId),
+    }
+    const all = (run: (provider: DocumentProvider) => void) => {
+        for (const provider of [...providers.values()]) {
+            run(provider)
+        }
+    }
+    return {
+        sink: {
+            ready: () => all((provider) => provider.socketReady()),
+            frame: (bytes) => {
+                const frame = decodeFrame(bytes)
+                if (frame === null) {
+                    port.report(new FerrobaseError('invalid_message', 'The server sent a binary frame that is not valid'))
+                    return
+                }
+                providers.get(frame.documentId)?.frame(frame)
+            },
+            socketClosed: () => all((provider) => provider.socketClosed()),
+            stopped: (error) => all((provider) => provider.finish(error)),
+        },
+        api: {
+            open(documentId, doc, options) {
+                const failure = port.failure()
+                if (failure !== null) {
+                    throw failure
+                }
+                if (!isUlid(documentId)) {
+                    throw new FerrobaseError('invalid_id', `The document id ${documentId} is not a ULID`)
+                }
+                if (doc.clientID >= SERVER_CLIENT_IDS) {
+                    throw new FerrobaseError('invalid_client_id', `The client id of the doc is in the range of the server: ${doc.clientID}`)
+                }
+                if (providers.has(documentId)) {
+                    throw new FerrobaseError('id_in_use', `The document ${documentId} is open already`)
+                }
+                const provider = new DocumentProvider(host, documentId, doc, options?.awareness)
+                providers.set(documentId, provider)
+                provider.socketReady()
+                return provider
+            },
+        },
+    }
+}
+
+/** What a provider needs of the documents of its connection. */
+interface Host {
+    port: YjsPort
+    /** A new number of a transfer of this client. */
+    nextTransfer(): number
+    forget(documentId: string): void
+}
+
+type Timer = ReturnType<typeof setTimeout>
+
+interface AwarenessChange {
+    added: number[]
+    updated: number[]
+    removed: number[]
+}
+
+class DocumentProvider implements YjsProvider {
+    status: ProviderStatus = 'loading'
+    reason: ReadOnlyReason = null
+    readonly synced: Promise<void>
+
+    private readonly host: Host
+    private readonly documentId: string
+    private readonly doc: Y.Doc
+    private readonly awareness: Awareness | undefined
+    private readonly statusListeners = new Set<(status: ProviderStatus, reason: ReadOnlyReason) => void>()
+    private readonly closedListeners = new Set<(error: FerrobaseError) => void>()
+    private settleSynced: { resolve(): void; reject(error: FerrobaseError): void } = { resolve: () => {}, reject: () => {} }
+
+    // The user of the first `ready`: the doc holds this user's edits, which never go out as another user.
+    private user: string | null = null
+    // A `state_request` went out on this socket and the server has not closed the document.
+    private joined = false
+    // Its `state_reply` has not come.
+    private awaiting = false
+    private readOnly = false
+    // The last document sequence that the client applied, and the client's counter of its updates.
+    private lastSeq = 0
+    private counter = 0
+    // The updates with no `ack`, by counter (spec 13.2).
+    private readonly unacked = new Map<number, Uint8Array>()
+    // The local updates of the running batch, one for each transaction.
+    private batch: Uint8Array[] = []
+    private batchTimer: Timer | null = null
+    // The wait before the next `state_request` after a refusal, and the refusals in a row.
+    private retryTimer: Timer | null = null
+    private retries = 0
+    // The chunked update that goes out, with its counter.
+    private outbound: { sender: ChunkSender; counter: number } | null = null
+    // The chunked frame of the server that comes in, and the last `chunk_ack` that went out.
+    private inbound: Reassembly | null = null
+    private lastAck: { transfer: number; index: number } | null = null
+    private ackTimer: Timer | null = null
+    private awarenessTimer: Timer | null = null
+    private awarenessSentAt = Number.NEGATIVE_INFINITY
+    // An awareness frame went out on an earlier join: the room has its clock.
+    private announced = false
+    private bumping = false
+
+    constructor(host: Host, documentId: string, doc: Y.Doc, awareness: Awareness | undefined) {
+        this.host = host
+        this.documentId = documentId
+        this.doc = doc
+        this.awareness = awareness
+        this.synced = new Promise((resolve, reject) => {
+            this.settleSynced = { resolve, reject }
+        })
+        // An app that does not read `synced` gets no unhandled rejection.
+        this.synced.catch(() => {})
+        doc.on('update', this.onUpdate)
+        doc.on('destroy', this.onDestroy)
+        awareness?.on('update', this.onAwareness)
+    }
+
+    get pending(): number {
+        return this.unacked.size
+    }
+
+    on(event: 'status', fn: (status: ProviderStatus, reason: ReadOnlyReason) => void): () => void
+    on(event: 'closed', fn: (error: FerrobaseError) => void): () => void
+    on(
+        event: 'status' | 'closed',
+        fn: ((status: ProviderStatus, reason: ReadOnlyReason) => void) | ((error: FerrobaseError) => void)
+    ): () => void {
+        // The overloads pair each event with the type of its listener.
+        const listeners = (event === 'status' ? this.statusListeners : this.closedListeners) as Set<typeof fn>
+        listeners.add(fn)
+        return () => {
+            listeners.delete(fn)
+        }
+    }
+
+    close(): void {
+        if (this.status === 'closed') {
+            return
+        }
+        this.flush()
+        if (this.joined) {
+            this.send(Kind.close, 0, new Uint8Array(0))
+        }
+        this.end(new FerrobaseError('closed', 'The document was closed'))
+    }
+
+    /** The provider ends by the server or the connection, not by the app. */
+    finish(error: FerrobaseError): void {
+        if (this.status === 'closed') {
+            return
+        }
+        this.end(error)
+        for (const listener of [...this.closedListeners]) {
+            this.call(() => listener(error))
+        }
+    }
+
+    /** A `ready` socket is there (or none yet): the document is asked for again. */
+    socketReady(): void {
+        const ready = this.host.port.ready()
+        if (ready === null) {
+            return
+        }
+        if (this.user !== null && this.user !== ready.user.id) {
+            this.finish(new FerrobaseError('other_user', 'The connection has another user than the one who opened the document'))
+            return
+        }
+        this.user = ready.user.id
+        this.join()
+    }
+
+    socketClosed(): void {
+        this.leave()
+        this.readOnly = false
+        this.setStatus('offline', null)
+    }
+
+    frame(frame: Frame): void {
+        if (!this.joined) {
+            return
+        }
+        this.receive(frame.kind, Number(frame.seq), frame.payload)
+    }
+
+    private receive(kind: FrameKind, seq: number, payload: Uint8Array): void {
+        switch (kind) {
+            case Kind.stateReply:
+                this.stateReply(seq, payload)
+                break
+            case Kind.update:
+                if (this.apply(payload)) {
+                    this.lastSeq = seq
+                }
+                break
+            case Kind.chunk:
+                this.chunk(seq, payload)
+                break
+            case Kind.chunkAck: {
+                const ack = decodeChunkAck(payload)
+                if (ack !== null) {
+                    this.outbound?.sender.ack(ack.transfer, ack.index)
+                    this.pump()
+                }
+                break
+            }
+            case Kind.ack:
+                if (decodeAck(payload) !== null && this.unacked.delete(seq)) {
+                    this.retries = 0
+                }
+                break
+            case Kind.awareness:
+                this.remoteAwareness(payload)
+                break
+            case Kind.error:
+                this.error(seq, payload)
+                break
+            case Kind.close:
+                this.closedByServer(payload)
+                break
+        }
+    }
+
+    // Sends `state_request`: it opens the room, or opens it again, and its reply starts the sync from the doc.
+    private join(): void {
+        this.clearRetry()
+        this.joined = true
+        this.awaiting = true
+        this.outbound = null
+        this.inbound = null
+        this.lastAck = null
+        this.send(Kind.stateRequest, this.lastSeq, Y.encodeStateVector(this.doc))
+    }
+
+    // The server holds nothing more of this document for the socket.
+    private leave(): void {
+        this.clearRetry()
+        this.clearTimer('ackTimer')
+        this.clearTimer('awarenessTimer')
+        this.joined = false
+        this.awaiting = false
+        this.outbound = null
+        this.inbound = null
+        this.lastAck = null
+        this.removeRemoteStates()
+    }
+
+    private stateReply(seq: number, payload: Uint8Array): void {
+        const reply = decodeStateReply(payload)
+        // A role change has a diff with no struct and no delete.
+        if (reply === null || (reply.diff.length > 0 && !this.apply(reply.diff))) {
+            this.retry()
+            return
+        }
+        const first = this.awaiting
+        this.awaiting = false
+        this.clearRetry()
+        this.lastSeq = seq
+        this.readOnly = reply.readOnly
+        this.outbound = null
+        if (!reply.readOnly) {
+            // The diff holds each update of the batch and each one with no `ack`. It is the first update after the
+            // reply, so the server takes it also when it is larger than `maxUpdateBytes`.
+            this.clearTimer('batchTimer')
+            this.batch = []
+            this.unacked.clear()
+            const diff = Y.encodeStateAsUpdate(this.doc, reply.stateVector)
+            if (hasNews(diff, reply.diff)) {
+                this.sendUpdate(diff)
+            } else {
+                this.retries = 0
+            }
+        }
+        this.setStatus(reply.readOnly ? 'readOnly' : 'synced', reply.readOnly ? this.reason : null)
+        this.settleSynced.resolve()
+        if (first) {
+            this.announce()
+        }
+    }
+
+    private apply(update: Uint8Array): boolean {
+        try {
+            Y.applyUpdate(this.doc, update, this)
+            return true
+        } catch (cause) {
+            const detail = cause instanceof Error ? cause.message : String(cause)
+            this.host.port.report(new FerrobaseError('invalid_update', `An update of the server could not be applied: ${detail}`))
+            return false
+        }
+    }
+
+    private chunk(seq: number, payload: Uint8Array): void {
+        const decoded = decodeChunk(payload)
+        if (decoded === null) {
+            this.retry()
+            return
+        }
+        const { header, data } = decoded
+        if (header.index === 0) {
+            if (header.totalBytes > MAX_INBOUND_BYTES) {
+                this.inbound = null
+                this.host.port.report(new FerrobaseError('transfer_too_large', `The server sent a transfer of ${header.totalBytes} bytes`))
+                this.retry()
+                return
+            }
+            this.inbound = new Reassembly(header)
+        }
+        const pushed = this.inbound?.push(header, data)
+        if (pushed === undefined || !pushed.ok) {
+            // A chunk of a transfer that this provider dropped is nothing.
+            if (this.retryTimer === null) {
+                this.inbound = null
+                this.retry()
+            }
+            return
+        }
+        this.lastAck = { transfer: header.transfer, index: header.index }
+        this.sendAck()
+        if (pushed.whole !== null) {
+            this.inbound = null
+            this.receive(header.inner, seq, pushed.whole)
+        }
+    }
+
+    private sendAck(): void {
+        if (this.lastAck !== null) {
+            this.send(Kind.chunkAck, 0, encodeChunkAck(this.lastAck.transfer, this.lastAck.index))
+        }
+    }
+
+    private error(seq: number, payload: Uint8Array): void {
+        const error = decodeError(payload)
+        if (error === null) {
+            return
+        }
+        const { code, message } = error
+        if (code === 'refused_read_only') {
+            this.readOnly = true
+            this.setStatus('readOnly', 'reopen')
+            return
+        }
+        if (code === 'rate_limited' && (seq === 0 || this.awaiting)) {
+            // The refused frame is a `chunk_ack` of the transfer that comes in, else the `state_request`. An ack tells the
+            // highest chunk, so the last one stands for each that the server refused.
+            if (this.inbound !== null || (!this.awaiting && this.lastAck !== null)) {
+                this.ackTimer ??= setTimeout(() => {
+                    this.ackTimer = null
+                    this.sendAck()
+                }, RATE_RETRY_MS)
+            } else if (this.awaiting) {
+                this.retry()
+            }
+            return
+        }
+        // While a `state_request` waits, the refusals are of frames whose content its diff holds.
+        if (this.awaiting || this.retryTimer !== null) {
+            return
+        }
+        // A `seq` of 0 is no update (an `awareness` frame that the server does not take, spec 12.5).
+        if (!this.unacked.has(seq)) {
+            if (seq === 0) {
+                this.host.port.report(new FerrobaseError(code, message))
+            }
+            return
+        }
+        if (code === 'read_only') {
+            this.readOnly = true
+            this.outbound = null
+            this.setStatus('readOnly', this.reason)
+        } else if (RETRY_UPDATE.has(code)) {
+            this.outbound = null
+            this.retry()
+        } else {
+            // The update stays in the list: a later `state_request` sends the diff that holds it.
+            this.host.port.report(new FerrobaseError(code, message))
+        }
+    }
+
+    private closedByServer(payload: Uint8Array): void {
+        const error = decodeError(payload) ?? { code: 'invalid_message', message: 'The server closed the document' }
+        if (!RETRY_CLOSED.has(error.code)) {
+            this.finish(new FerrobaseError(error.code, error.message))
+            return
+        }
+        this.leave()
+        this.setStatus('loading', null)
+        this.retry()
+    }
+
+    // A new `state_request` after a wait that doubles with each refusal in a row.
+    private retry(): void {
+        if (this.retryTimer !== null) {
+            return
+        }
+        const wait = Math.min(RATE_RETRY_MS * 2 ** this.retries, RATE_RETRY_MAX_MS)
+        this.retries += 1
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = null
+            this.join()
+        }, wait)
+    }
+
+    private readonly onUpdate = (update: Uint8Array, origin: unknown): void => {
+        if (origin === this) {
+            return
+        }
+        this.batch.push(update)
+        this.batchTimer ??= setTimeout(() => {
+            this.batchTimer = null
+            this.flush()
+        }, UPDATE_BATCH_MS)
+    }
+
+    private readonly onDestroy = (): void => {
+        this.close()
+    }
+
+    // Sends the updates of the batch, merged up to `maxUpdateBytes` in one frame; a larger change is not cut inside a
+    // transaction. With the document not open for writes, they join the list of the updates with no `ack`.
+    private flush(): void {
+        // A chunked update goes out: the server applies what follows after it, so the later updates wait for its chunks.
+        if (this.batch.length === 0 || (this.outbound !== null && !this.outbound.sender.allSent)) {
+            return
+        }
+        this.clearTimer('batchTimer')
+        const updates = this.batch.splice(0)
+        const ready = this.host.port.ready()
+        const open = ready !== null && this.joined && !this.awaiting && !this.readOnly && this.retryTimer === null
+        const limit = ready?.limits.maxUpdateBytes ?? 0
+        if (!open || updates.some((update) => update.length > limit)) {
+            this.counter += 1
+            this.unacked.set(this.counter, Y.mergeUpdates(updates))
+            // One change over the limit can go only as the first update after a `state_reply` (spec 12.4).
+            if (open) {
+                this.join()
+            }
+            return
+        }
+        while (updates.length > 0) {
+            let size = 0
+            let count = 0
+            while (count < updates.length && size + (updates[count]?.length ?? 0) <= limit) {
+                size += updates[count]?.length ?? 0
+                count += 1
+            }
+            const group = updates.splice(0, count)
+            this.sendUpdate(group.length === 1 ? (group[0] as Uint8Array) : Y.mergeUpdates(group))
+            if (this.outbound !== null && !this.outbound.sender.allSent) {
+                this.batch.unshift(...updates)
+                return
+            }
+        }
+    }
+
+    private sendUpdate(update: Uint8Array): void {
+        const limits = this.host.port.ready()?.limits
+        if (limits === undefined) {
+            return
+        }
+        this.counter += 1
+        this.unacked.set(this.counter, update)
+        if (update.length <= Math.min(limits.chunkBytes, limits.maxUpdateBytes)) {
+            this.send(Kind.update, this.counter, update)
+            return
+        }
+        const sender = new ChunkSender(Kind.update, update, this.host.nextTransfer(), limits.chunkBytes, limits.chunkWindow)
+        this.outbound = { sender, counter: this.counter }
+        this.pump()
+    }
+
+    // Sends the chunks that the window allows; after the last one, the updates that waited for them.
+    private pump(): void {
+        const outbound = this.outbound
+        if (outbound === null) {
+            return
+        }
+        for (let chunk = outbound.sender.nextChunk(); chunk !== null; chunk = outbound.sender.nextChunk()) {
+            this.send(Kind.chunk, outbound.counter, chunk)
+        }
+        if (outbound.sender.done) {
+            this.outbound = null
+        }
+        if (outbound.sender.allSent) {
+            this.flush()
+        }
+    }
+
+    private readonly onAwareness = (_change: AwarenessChange, origin: unknown): void => {
+        if (origin === 'local' && !this.bumping) {
+            this.scheduleAwareness()
+        }
+    }
+
+    // The local state goes to a room that the connection joined.
+    private announce(): void {
+        const awareness = this.awareness
+        const state = awareness?.getLocalState()
+        if (awareness === undefined || state === null || state === undefined) {
+            return
+        }
+        if (this.announced) {
+            // The room left this client out with its clock plus one (the synthetic leave, spec 12.5): the others take
+            // the state again only with a later clock.
+            this.bumping = true
+            awareness.setLocalState(state)
+            awareness.setLocalState(state)
+            this.bumping = false
+        }
+        this.scheduleAwareness()
+    }
+
+    private scheduleAwareness(): void {
+        if (!this.joined || this.awaiting || this.awarenessTimer !== null) {
+            return
+        }
+        const wait = this.awarenessSentAt + AWARENESS_MS - this.host.port.now()
+        if (wait <= 0) {
+            this.sendAwareness()
+            return
+        }
+        this.awarenessTimer = setTimeout(() => {
+            this.awarenessTimer = null
+            this.sendAwareness()
+        }, wait)
+    }
+
+    private sendAwareness(): void {
+        const awareness = this.awareness
+        if (awareness === undefined || !awareness.meta.has(awareness.clientID)) {
+            return
+        }
+        this.awarenessSentAt = this.host.port.now()
+        this.announced = true
+        this.send(Kind.awareness, 0, encodeAwarenessUpdate(awareness, [awareness.clientID]))
+    }
+
+    private remoteAwareness(payload: Uint8Array): void {
+        if (this.awareness === undefined) {
+            return
+        }
+        try {
+            applyAwarenessUpdate(this.awareness, payload, this)
+        } catch (cause) {
+            const detail = cause instanceof Error ? cause.message : String(cause)
+            this.host.port.report(new FerrobaseError('invalid_message', `An awareness update of the server could not be applied: ${detail}`))
+        }
+    }
+
+    // The states of the others end with the room. Their clocks go too: the snapshot of the next join holds the same
+    // clocks, which the awareness would else drop as old.
+    private removeRemoteStates(): void {
+        const awareness = this.awareness
+        if (awareness === undefined) {
+            return
+        }
+        const others = [...awareness.getStates().keys()].filter((id) => id !== awareness.clientID)
+        this.call(() => removeAwarenessStates(awareness, others, this))
+        for (const id of others) {
+            awareness.meta.delete(id)
+        }
+    }
+
+    private end(error: FerrobaseError): void {
+        this.doc.off('update', this.onUpdate)
+        this.doc.off('destroy', this.onDestroy)
+        this.awareness?.off('update', this.onAwareness)
+        this.clearTimer('batchTimer')
+        this.batch = []
+        this.leave()
+        this.host.forget(this.documentId)
+        this.setStatus('closed', null)
+        this.settleSynced.reject(error)
+    }
+
+    private send(kind: FrameKind, seq: number, payload: Uint8Array): void {
+        this.host.port.send(encodeFrame({ kind, documentId: this.documentId, seq: BigInt(seq), payload }))
+    }
+
+    private setStatus(status: ProviderStatus, reason: ReadOnlyReason): void {
+        if (this.status === status && this.reason === reason) {
+            return
+        }
+        this.status = status
+        this.reason = reason
+        for (const listener of [...this.statusListeners]) {
+            this.call(() => listener(status, reason))
+        }
+    }
+
+    // A handler is the app's code: its failure must not stop the provider.
+    private call(run: () => void): void {
+        try {
+            run()
+        } catch (cause) {
+            const detail = cause instanceof Error ? cause.message : String(cause)
+            this.host.port.report(new FerrobaseError('handler_failed', `A handler of a Yjs document threw: ${detail}`))
+        }
+    }
+
+    private clearRetry(): void {
+        this.clearTimer('retryTimer')
+    }
+
+    private clearTimer(name: 'batchTimer' | 'retryTimer' | 'ackTimer' | 'awarenessTimer'): void {
+        const timer = this[name]
+        if (timer !== null) {
+            clearTimeout(timer)
+            this[name] = null
+        }
+    }
+}

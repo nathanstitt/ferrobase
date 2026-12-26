@@ -1,6 +1,7 @@
 // The route of the tests of the `yjs` module (`tests/yjs_api.rs`): one call of `yjs` that the query names. The body of
 // the request is the update of an `apply`. The answer is `{ ok }`, or `{ error }` with the members of the error.
 import { routes, yjs } from 'ferrobase:server'
+import * as Y from 'yjs'
 
 routes.post('/yjs', async (request, ctx) => {
     const query = new URL(request.url).searchParams
@@ -17,6 +18,16 @@ routes.post('/yjs', async (request, ctx) => {
             }
             case 'apply':
                 return await yjs.apply(target, body, { expectSeq: number('expectSeq'), version: text('version') })
+            // Appends to the text `t` with an update that the `yjs` package of the bundle builds from the state.
+            case 'compose': {
+                const doc = new Y.Doc()
+                doc.clientID = 9
+                Y.applyUpdate(doc, (await yjs.state(target)).state)
+                const before = Y.encodeStateVector(doc)
+                const content = doc.getText('t')
+                content.insert(content.length, text('append') ?? '')
+                return await yjs.apply(target, Y.encodeStateAsUpdate(doc, before))
+            }
             case 'createVersion':
                 return await yjs.createVersion(target, { label: text('label') })
             case 'createRestore': {

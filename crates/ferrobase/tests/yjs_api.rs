@@ -2,7 +2,8 @@
 //!
 //! The scene is the pool of the fixture app `tests/fixtures/yjs` with a hub, its socket and the route router. A test
 //! calls a route, which calls `yjs.*`; a sync client watches the document. The updates are made here by hand with fixed
-//! client ids (the fixture has no `yjs` npm package). No sleep, no poll, no bound on elapsed time.
+//! client ids, but that of J1, which the route makes with the `yjs` npm package of `client/node_modules` (run
+//! `pnpm install` in `client/`). No sleep, no poll, no bound on elapsed time.
 use std::{
     future::{Future, IntoFuture},
     net::SocketAddr,
@@ -447,8 +448,9 @@ async fn state_and_apply_from_a_route() {
     let state = ok_of(scene.call("state", "d1", &[], Vec::new()).await);
     let bytes: Vec<u8> = serde_json::from_value(state["state"].clone()).unwrap();
     assert_eq!((state["seq"].as_u64(), text_of(&[bytes], "t")), (Some(scene.seq("d1")), "hello".to_string()));
+    // The route builds its update from the state with the `yjs` npm package in the bundle.
     let seq = scene.seq("d1");
-    assert_eq!(ok_of(scene.apply("d1", &[], item(9, 0, At::After(7, 4), " world")).await), json!(seq + 1));
+    assert_eq!(ok_of(scene.call("compose", "d1", &[("append", " world")], Vec::new()).await), json!(seq + 1));
     watcher.expect(1, false).await;
     assert_eq!(watcher.text("t"), "hello world");
 }

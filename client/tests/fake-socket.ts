@@ -39,6 +39,9 @@ export class FakeSocket {
     /** The time (`Date.now()`, which fake timers control) of each frame of `sent`. */
     readonly sentAt: number[] = []
     closeCalls = 0
+    binaryType = 'blob'
+    /** The binary frames the client sent, in order; `sent` holds the text frames only. */
+    readonly sentBinary: Uint8Array[] = []
     private readonly listeners = new Map<string, Listener[]>()
     private readonly sendWaiters = new Set<{ from: number; match: (frame: Record<string, unknown>) => boolean; resolve: (frame: Record<string, unknown>) => void }>()
 
@@ -46,7 +49,11 @@ export class FakeSocket {
         this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
     }
 
-    send(data: string): void {
+    send(data: string | Uint8Array): void {
+        if (typeof data !== 'string') {
+            this.sentBinary.push(data.slice())
+            return
+        }
         this.sent.push(data)
         this.sentAt.push(Date.now())
         const frame = JSON.parse(data) as Record<string, unknown>
@@ -101,6 +108,12 @@ export class FakeSocket {
 
     receive(message: object): void {
         this.emit('message', new MessageEvent('message', { data: JSON.stringify(message) }))
+    }
+
+    /** A binary frame of the server, as a socket with `binaryType = 'arraybuffer'` gives it. */
+    receiveBinary(bytes: Uint8Array): void {
+        const data = new Uint8Array(bytes).buffer
+        this.emit('message', new MessageEvent('message', { data }))
     }
 
     private emit(type: string, event: Event): void {
