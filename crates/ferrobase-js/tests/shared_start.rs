@@ -450,19 +450,31 @@ const SPINNER: &str = "jobs.define('spin', async () => {
 ";
 
 /// G112: the CPU time of the JS turns of the call that holds a transaction counts in the limit of `db.transaction`
-/// (1 s): 1.1 s of it in one turn refuses the commit. The writer used no CPU, and the wall backstop is far.
+/// (1 s): 1.1 s of it in one turn refuses the commit, and the same time off the CPU does not. The writer used no CPU,
+/// and the wall backstop is far.
 #[test]
 fn the_js_cpu_of_the_turns_of_the_holding_call_counts() {
+    let past = Duration::from_millis(1100);
+    let (result, stored) = spin_for(|timer| timer.advance(past));
+    assert_eq!(result, Ok("\"hook_timeout:db_transaction\"".to_string()));
+    assert_eq!(stored, None, "the transaction rolled back");
+    let (result, stored) = spin_for(|timer| timer.advance_wall(past));
+    assert_eq!(result, Ok("\"ok\"".to_string()), "a wait does not count");
+    assert_eq!(stored, Some("1".to_string()));
+}
+
+/// Runs the job of [`SPINNER`] with a transaction limit of 1 s and a far wall backstop, and moves the clock with
+/// `spin` while its turn holds the gate. Gives the result of the job and the value that its transaction wrote.
+fn spin_for(spin: impl FnOnce(&TestTimer)) -> (Result<String, CallError>, Option<String>) {
     let runtime = tokio_runtime();
     let server = TxServer::start_with_wall(SPINNER, shared_settings(1, 8), Duration::from_secs(1), HOUR);
     let pool = &server.pool;
     let gate = pool.shared_gate_for_tests(0, "spin");
     let call = spawn_job(&runtime, pool, "spin", HOUR);
     seen(pool, "block:spin");
-    server.timer.advance(Duration::from_millis(1100));
+    spin(&server.timer);
     gate.send(()).unwrap();
-    assert_eq!(job_result(&call, "spin"), Ok("\"hook_timeout:db_transaction\"".to_string()));
-    assert_eq!(server.kv_value("n"), None, "the transaction rolled back");
+    (job_result(&call, "spin"), server.kv_value("n"))
 }
 
 /// The code of the test of two holds of one call. Job `c` waits for two answers (`wc`, `wc2`); the turn of each holds

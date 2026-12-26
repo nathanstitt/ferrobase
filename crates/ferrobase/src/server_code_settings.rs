@@ -943,8 +943,7 @@ impl ServerCodeFlags {
                 bail!("{} ({value}) is above its largest value, {largest}", filled.named(flag));
             }
         }
-        // The wall limit for hooks is a backstop beside the CPU limits: below the transaction limit for hooks it would
-        // end a batch before the CPU budget does (ruling 5 of lane hook-limit-cpu). The default equals it.
+        // A backstop below the CPU limit would end a transaction before its CPU budget does (G112).
         if settings.transaction_wall_limit < settings.transaction_limit {
             bail!(
                 "{} ({}) is below {} ({}): the wall limit of a transaction cannot be below the transaction limit",
@@ -954,6 +953,8 @@ impl ServerCodeFlags {
                 settings.transaction_limit.as_millis()
             );
         }
+        // The wall limit for hooks is a backstop beside the CPU limits: below the transaction limit for hooks it would
+        // end a batch before the CPU budget does (ruling 5 of lane hook-limit-cpu). The default equals it.
         if settings.hook_wall_limit < settings.transaction_hook_limit {
             bail!(
                 "{} ({}) is below {} ({}): the wall limit for hooks cannot be below the transaction limit for hooks",

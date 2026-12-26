@@ -23,6 +23,10 @@ use crate::{database::HookTimer, session::Limit};
 /// Instructions of SQLite between two calls of the progress handler (the number of the facts of Task 1).
 pub(crate) const PROGRESS_STEP: i32 = 1000;
 
+/// The handler reads the CPU clock at its first call and then at each Nth one: the thread CPU clock is a system call,
+/// which at each call made a long statement about 4% slower. A statement runs past the CPU limit by N steps at most.
+const CPU_READ_EVERY: u32 = 16;
+
 /// One active end: the time on the clock of `timer` and its limit, the flag that the handler sets when it stops a
 /// statement at that time, and the stop flags (`watched`) that also stop a statement when one is set (a cancel or a
 /// stop round of a read).
@@ -163,18 +167,22 @@ fn install(conn: &Connection, end: Option<&End>) {
     match end {
         Some(end) => {
             let End { at, timer, fired, by_cpu, cpu, watched, .. } = end.clone();
+            let mut calls = 0_u32;
             conn.progress_handler(
                 PROGRESS_STEP,
                 Some(move || {
                     if watched.iter().any(|flag| flag.load(Ordering::SeqCst)) {
                         return true;
                     }
-                    if cpu.as_ref().is_some_and(|cpu| cpu.over(timer.as_ref())) {
+                    let read_cpu = calls.is_multiple_of(CPU_READ_EVERY);
+                    calls = calls.wrapping_add(1);
+                    let past = timer.now() >= at;
+                    // Also read at the end: when both limits are over, the CPU limit names the stop (as `past_end`).
+                    if (read_cpu || past) && cpu.as_ref().is_some_and(|cpu| cpu.over(timer.as_ref())) {
                         by_cpu.store(true, Ordering::SeqCst);
                         fired.store(true, Ordering::SeqCst);
                         return true;
                     }
-                    let past = timer.now() >= at;
                     if past {
                         fired.store(true, Ordering::SeqCst);
                     }
