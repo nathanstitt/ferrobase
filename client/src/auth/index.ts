@@ -7,6 +7,7 @@
 // else the cookie, so the same code serves both.
 
 import type { Connection } from '../connection.ts'
+import { forgetInflightWritesOf } from '../generation.ts'
 import { FerrobaseError } from '../protocol.ts'
 import { type AccountHelpers, accountHelpers } from './account.ts'
 import { type AdminHelpers, adminHelpers, deleteResultOf } from './admin.ts'
@@ -701,9 +702,26 @@ export function createAuth(options: CreateAuthOptions): Auth {
         )
     }
 
+    // The mark of a sign-out names its user, so that it does not stop the tab of another user. A `1` that is there stays:
+    // it stops each user, and after an account delete an id must not come back.
+    async function markSignOut(user: Promise<string | null>): Promise<void> {
+        const own = await user
+        if ((await plainStorage.get(signedOutKey).catch(() => null)) === '1') return
+        await plainStorage.set(signedOutKey, own ?? '1')
+    }
+
+    // The mark of an account delete carries no id (G147). When another user signed in since, the shared stores are theirs:
+    // no `1`, which would stop their refresh, and only a mark of the deleted user goes.
+    async function markDelete(user: Promise<string | null>): Promise<void> {
+        const own = await user
+        const kept = await plainStorage.get(keys.user).catch(() => null)
+        if (own === null || kept === null || kept === own) await plainStorage.set(signedOutKey, '1')
+        else if ((await plainStorage.get(signedOutKey)) === own) await plainStorage.set(signedOutKey, null)
+    }
+
     // The writes of a sign-out to the stores. Each step runs also when one before it failed; the first failure is the
     // result's error. A mark that the store did not keep stays in memory only.
-    async function writeSignedOut(user: Promise<string | null>): Promise<LocalSignOut> {
+    async function writeSignedOut(user: Promise<string | null>, mark = markSignOut): Promise<LocalSignOut> {
         const failures: unknown[] = []
         const step = async (write: () => Promise<void>) => {
             try {
@@ -714,7 +732,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 return false
             }
         }
-        const marked = await step(async () => plainStorage.set(signedOutKey, (await user) ?? '1'))
+        const marked = await step(() => mark(user))
         await step(() => storage.set(keys.refresh, null))
         // The id of another user is of their tab, which signed in since: it stays.
         await step(async () => {
@@ -972,7 +990,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const body = options.options === undefined ? undefined : { options: options.options }
             const result = deleteResultOf(await authed({ method: 'DELETE', path, body }))
             // The server ended each session of the user: the local session goes too, with no call to the server.
-            if (!result.dryRun) await signedOut(async () => null)
+            if (!result.dryRun) {
+                const deleted = queueUserNow()
+                if (deleted !== null) forgetInflightWritesOf(deleted, (cause) => globalThis.reportError?.(cause))
+                await signedOut(
+                    async () => null,
+                    (user) => inOrder(() => writeSignedOut(user, markDelete))
+                )
+            }
             return result
         },
         async listSessions() {
