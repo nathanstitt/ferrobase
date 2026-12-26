@@ -510,14 +510,17 @@ async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>, mut runs: 
         failed = false;
         // The target of the wait is read before the pass is announced: a test that sees a failure and then moves the clock
         // moves it past this target, never before it is read.
+        // A retry is not a fire of a schedule: it waits by real time also for a held scheduler, so that the scheduler
+        // becomes quiet without a move of the clock.
         let at = if retry {
-            Some(inner.now().saturating_add(i64::try_from(RETRY_AFTER.as_millis()).unwrap_or(i64::MAX)))
+            Some(inner.clock.now_ms().saturating_add(i64::try_from(RETRY_AFTER.as_millis()).unwrap_or(i64::MAX)))
         } else {
             inner.earliest()
         };
         inner.bump();
         let wait = async {
             match at {
+                Some(at) if retry => inner.clock.sleep_until(at).await,
                 Some(at) => inner.sleep_until(at).await,
                 None => std::future::pending().await,
             }

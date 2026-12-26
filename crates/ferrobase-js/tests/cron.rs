@@ -187,6 +187,29 @@ cron.schedule('yearly', '0 0 1 7 *', 'tick', {{ payload: 'yearly' }})
     assert_eq!(runs_of(&db), [r#""minute""#, r#""yearly""#], "the move fires it");
 }
 
+/// The retry of a failed fire is not a fire by time: a held scheduler tries again after its second with no move of the
+/// clock, so `idle` ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_scheduler_tries_a_failed_fire_again_without_a_move() {
+    let clock = ShiftedClock::new();
+    clock.set(START_MS - 1);
+    let (_dir, db) = database_on(Arc::new(clock.clone()));
+    let code = format!("{TICK}cron.schedule('minute', '* * * * *', 'tick', {{ payload: 'minute' }})\n");
+    let pool = pool_of(&code).unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    pool.attach(db.clone());
+    let jobs = Jobs::start(pool.clone(), db.clone(), JobSettings::for_pool(&settings())).unwrap();
+    let source = pool.clone();
+    let cron = Cron::start_with_source(Arc::new(move || source.clone()), db.clone(), CronWaits::Held(clock.clone())).unwrap();
+    let stack = Stack { pool, jobs, cron };
+    stack.idle().await;
+    db.with_writer(|conn| conn.execute_batch("ALTER TABLE _cron RENAME TO _cron_away")).unwrap().unwrap();
+    clock.advance(1);
+    tokio::time::timeout(HANG_GUARD, stack.cron.failed_for_tests(1)).await.expect("the first failure");
+    db.with_writer(|conn| conn.execute_batch("ALTER TABLE _cron_away RENAME TO _cron")).unwrap().unwrap();
+    stack.idle().await;
+    assert_eq!(runs_of(&db), [r#""minute""#], "the retry enqueued the run");
+}
+
 /// `run_now` enqueues one run of the schedule and leaves its next run; a name that the package does not have is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_now_fires_one_schedule_and_keeps_its_next_run() {
