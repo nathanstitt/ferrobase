@@ -1,14 +1,20 @@
 //! The controlled WAL checkpoint (plan 2d-3 ruling 30; spec 19 "WAL checkpoints"): the writer connection runs no
 //! checkpoint of its own. A WAL hook writes the frame count of each commit into a cell of the writer thread; after the
 //! commit the writer reads it and, from [`PASSIVE_FRAMES`] on, asks a checkpoint task of its own database, which runs
-//! `PASSIVE` (or `RESTART` from [`RESTART_FRAMES`]) on its own connection. A commit never waits for a checkpoint.
+//! `PASSIVE` (or `RESTART` from [`RESTART_FRAMES`]) on its own connection. A commit never waits for a `PASSIVE`.
+//!
+//! From [`RESTART_FRAMES`] the writer waits before its next commit until the task has run the `RESTART` (ruling 91): a
+//! `RESTART` must get the write lock, and nonstop commits would leave it no gap, so the WAL would grow with no bound.
+//! The wait is at most the busy wait of the checkpoint connection; after it the writer goes on with a warning, and it
+//! does not wait again before the WAL has grown by [`RESTART_FRAMES`] more frames, so a long reader holds the writes no
+//! longer than its `RESTART` does.
 use std::cell::Cell;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
@@ -19,7 +25,7 @@ pub(crate) const PASSIVE_FRAMES: i32 = 1_000;
 pub(crate) const RESTART_FRAMES: i32 = 4_000;
 /// The busy wait of the checkpoint connection: the 5 s of the store's other connections, which the spike measured. A
 /// `RESTART` waits through a write for the lock; with no wait it does not reset the WAL.
-const CHECKPOINT_BUSY_MS: u32 = 5_000;
+pub(crate) const CHECKPOINT_BUSY_MS: u32 = 5_000;
 
 thread_local! {
     /// The frame count that the WAL hook of the writer connection wrote at the last commit of this thread. Only the
@@ -104,6 +110,74 @@ pub(crate) fn read_autocheckpoint(conn: &Connection) -> rusqlite::Result<i32> {
     conn.query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
 }
 
+/// The `RESTART`s that the writer waits for (ruling 91): the number of the last one that it asked, the number of the last
+/// one that the task ran, and whether that one started the WAL again.
+#[derive(Default)]
+struct RestartCount {
+    asked: u64,
+    ran: u64,
+    restarted: bool,
+}
+
+/// [`RestartCount`] under its lock, with the signal of each `RESTART` that the task ran. The lock is a leaf: no other
+/// lock is taken while it is held.
+#[derive(Default)]
+struct Restarts {
+    count: Mutex<RestartCount>,
+    ran: Condvar,
+}
+
+impl Restarts {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RestartCount> {
+        // Counters with no invariant that a panic can break half way.
+        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A new ask of the writer; gives its number.
+    fn ask(&self) -> u64 {
+        let mut count = self.lock();
+        count.asked += 1;
+        count.asked
+    }
+
+    /// The number of the last ask that no `RESTART` has answered, if any.
+    fn unanswered(&self) -> Option<u64> {
+        let count = self.lock();
+        (count.asked > count.ran).then_some(count.asked)
+    }
+
+    /// The task ran a `RESTART` for the asks up to `asked`; `restarted` when it started the WAL again.
+    fn answer(&self, asked: u64, restarted: bool) {
+        let mut count = self.lock();
+        if asked > count.ran {
+            count.ran = asked;
+            count.restarted = restarted;
+        }
+        drop(count);
+        self.ran.notify_all();
+    }
+
+    /// Waits until a `RESTART` answered the ask `asked`, at most `bound`. Gives whether it started the WAL again, or
+    /// `None` at the bound.
+    fn wait(&self, asked: u64, bound: Duration) -> Option<bool> {
+        let deadline = Instant::now() + bound;
+        let mut count = self.lock();
+        loop {
+            if count.ran >= asked {
+                return Some(count.restarted);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            count = match self.ran.wait_timeout(count, left) {
+                Ok((count, _)) => count,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+}
+
 /// The writer's side: after each commit of the writer connection it takes the frame count of the hook and asks the
 /// task when the count is at least [`PASSIVE_FRAMES`].
 pub(crate) struct Asker {
@@ -111,31 +185,64 @@ pub(crate) struct Asker {
     /// The frame count of the last ask, which the task reads when it runs: an ask that waits in the channel can be older
     /// than the WAL.
     frames: Arc<AtomicI32>,
+    restarts: Arc<Restarts>,
+    /// The bound of the wait behind a `RESTART`; zero: no wait (test-support).
+    wait: Duration,
+    /// The frame count from which the writer waits behind a `RESTART`: [`RESTART_FRAMES`], or, after a wait that did not
+    /// start the WAL again, [`RESTART_FRAMES`] more than the frames of that wait.
+    wait_from: Cell<i32>,
+    /// The WAL file, for the warning.
+    wal: PathBuf,
 }
 
 impl Asker {
     /// Takes the frame count of the last commit of this thread and asks the task when it is at least
     /// [`PASSIVE_FRAMES`]. The send never waits: a full channel means that an ask is there already, and the task reads the
-    /// new count.
+    /// new count. From [`Asker::wait_from`] frames the writer then waits for the `RESTART`, at most [`Asker::wait`].
     pub(crate) fn after_commit(&self) {
         let frames = WAL_FRAMES.with(Cell::take);
+        if frames < RESTART_FRAMES {
+            self.wait_from.set(RESTART_FRAMES);
+        }
         if frames < PASSIVE_FRAMES {
             return;
         }
         self.frames.store(frames, Ordering::SeqCst);
+        // The ask is counted after the frames are stored: the task reads the count first, so a counted ask comes with
+        // its frames.
+        let asked = (frames >= self.wait_from.get() && !self.wait.is_zero()).then(|| self.restarts.ask());
         match self.asks.try_send(()) {
             Ok(()) | Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
                 tracing::warn!(event = "wal_checkpoint_failed", frames, "the checkpoint task has ended; no checkpoint runs");
+                return;
+            }
+        }
+        let Some(asked) = asked else { return };
+        let started = Instant::now();
+        match self.restarts.wait(asked, self.wait) {
+            Some(true) => self.wait_from.set(RESTART_FRAMES),
+            answer => {
+                tracing::warn!(
+                    event = "wal_restart_wait_ended",
+                    frames,
+                    waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    bound_reached = answer.is_none(),
+                    wal = %self.wal.display(),
+                    "the writer waited behind a WAL RESTART that did not start the WAL again; the writes go on"
+                );
+                self.wait_from.set(frames.saturating_add(RESTART_FRAMES));
             }
         }
     }
 }
 
-/// The task's side of the asks: the channel and the frame count of the last ask.
+/// The task's side of the asks: the channel, the frame count of the last ask, and the `RESTART`s that the writer waits
+/// for.
 pub(crate) struct Asks {
     asks: Receiver<()>,
     frames: Arc<AtomicI32>,
+    restarts: Arc<Restarts>,
 }
 
 impl Asks {
@@ -161,11 +268,14 @@ pub(crate) struct CheckpointTask {
 }
 
 impl CheckpointTask {
-    /// The channel of the asks: the writer's [`Asker`] and the task's [`Asks`] for [`CheckpointTask::start`].
-    pub(crate) fn channel() -> (Asker, Asks) {
+    /// The channel of the asks: the writer's [`Asker`] and the task's [`Asks`] for [`CheckpointTask::start`]. `wait` is
+    /// the bound of the writer's wait behind a `RESTART`, and `wal` the WAL file of the database.
+    pub(crate) fn channel(wait: Duration, wal: PathBuf) -> (Asker, Asks) {
         let (asks, receiver) = std::sync::mpsc::sync_channel(1);
         let frames = Arc::new(AtomicI32::new(0));
-        (Asker { asks, frames: frames.clone() }, Asks { asks: receiver, frames })
+        let restarts = Arc::new(Restarts::default());
+        let asker = Asker { asks, frames: frames.clone(), restarts: restarts.clone(), wait, wait_from: Cell::new(RESTART_FRAMES), wal };
+        (asker, Asks { asks: receiver, frames, restarts })
     }
 
     /// Starts the task on the database file `path` with its own connection.
@@ -220,17 +330,22 @@ fn run(
         busy::install(conn, state);
     }
     while asks.next().is_some() {
-        // A closed gate does not hold the task.
-        if let Some(gate) = gate {
-            let _ = gate.recv();
+        loop {
+            // A closed gate does not hold the task.
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
+            busy::start_checkpoint();
+            let (asked_frames, restart, result) = answer_asks(conn, asks);
+            if let Some(notice) = on_checkpoint {
+                notice(&CheckpointEvent { asked_frames, restart, result });
+            }
+            asks.drain();
+            // An ask that the drain dropped while the writer waits for its `RESTART`: no commit comes to ask again.
+            if asks.restarts.unanswered().is_none() {
+                break;
+            }
         }
-        busy::start_checkpoint();
-        let asked_frames = asks.frames();
-        let (restart, result) = checkpoint(conn, asked_frames);
-        if let Some(notice) = on_checkpoint {
-            notice(&CheckpointEvent { asked_frames, restart, result });
-        }
-        asks.drain();
     }
 }
 
@@ -239,16 +354,35 @@ fn run(
 #[cfg(not(any(test, feature = "test-support")))]
 fn run(conn: &Connection, asks: &Asks) {
     while asks.next().is_some() {
-        checkpoint(conn, asks.frames());
-        asks.drain();
+        loop {
+            answer_asks(conn, asks);
+            asks.drain();
+            // An ask that the drain dropped while the writer waits for its `RESTART`: no commit comes to ask again.
+            if asks.restarts.unanswered().is_none() {
+                break;
+            }
+        }
     }
 }
 
-/// One checkpoint: `RESTART` from [`RESTART_FRAMES`], else `PASSIVE` (two constant texts). A failure is logged. Gives the
-/// mode (true: `RESTART`) and the result row of `PRAGMA wal_checkpoint` (busy, log, checkpointed), or `None` when it
-/// failed.
-fn checkpoint(conn: &Connection, frames: i32) -> (bool, Option<(i32, i32, i32)>) {
-    let restart = frames >= RESTART_FRAMES;
+/// One checkpoint for the asks so far: a `RESTART` when the frames of the last ask are at least [`RESTART_FRAMES`] or the
+/// writer waits for one. The ask count is read before the frames: the writer stores the frames before it counts the ask.
+/// Gives the frames, the mode (true: `RESTART`) and the result of [`checkpoint`].
+fn answer_asks(conn: &Connection, asks: &Asks) -> (i32, bool, Option<(i32, i32, i32)>) {
+    let waiting = asks.restarts.unanswered();
+    let frames = asks.frames();
+    let (restart, result) = checkpoint(conn, frames, waiting.is_some());
+    if restart && let Some(asked) = waiting {
+        asks.restarts.answer(asked, result.is_some_and(|(busy, _, _)| busy == 0));
+    }
+    (frames, restart, result)
+}
+
+/// One checkpoint: `RESTART` from [`RESTART_FRAMES`] or when `wanted`, else `PASSIVE` (two constant texts). A failure is
+/// logged. Gives the mode (true: `RESTART`) and the result row of `PRAGMA wal_checkpoint` (busy, log, checkpointed), or
+/// `None` when it failed.
+fn checkpoint(conn: &Connection, frames: i32, wanted: bool) -> (bool, Option<(i32, i32, i32)>) {
+    let restart = wanted || frames >= RESTART_FRAMES;
     let sql = if restart { "PRAGMA wal_checkpoint(RESTART)" } else { "PRAGMA wal_checkpoint(PASSIVE)" };
     let result = conn.query_row(sql, [], |row| Ok((row.get::<_, i32>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)));
     let result = match result {

@@ -10,13 +10,14 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ferrobase_data::{
     Authority, CheckpointEvent, CheckpointMode, CollectionName, Database, Durability, Op, Options, PackageName, Row, Schema, Value, test_id,
 };
 
+use crate::events;
 use crate::support;
 
 const SCHEMA: &str = r#"{
@@ -64,12 +65,17 @@ struct Setup {
     gated: bool,
     mode: CheckpointMode,
     busy_timeout_ms: Option<u32>,
+    /// The bound of the writer's wait behind a `RESTART`; `None`: the busy wait of the checkpoint connection.
+    restart_wait_ms: Option<u32>,
 }
 
-const PLAIN: Setup = Setup { gated: false, mode: CheckpointMode::Controlled, busy_timeout_ms: None };
-const GATED: Setup = Setup { gated: true, ..PLAIN };
+const PLAIN: Setup = Setup { gated: false, mode: CheckpointMode::Controlled, busy_timeout_ms: None, restart_wait_ms: None };
+/// A task that runs a checkpoint only at `open_gate`. The writer does not wait behind its `RESTART`: a held task would
+/// hold each commit from 4,000 frames for the whole bound.
+const GATED: Setup = Setup { gated: true, restart_wait_ms: Some(0), ..PLAIN };
 
 fn open(setup: Setup) -> Fx {
+    events::start();
     let dir = ferrobase_testlog::private_tempdir();
     let (noticed, notices) = mpsc::channel();
     let (busied, busy) = mpsc::channel();
@@ -87,6 +93,7 @@ fn open(setup: Setup) -> Fx {
         checkpoint_gate: setup.gated.then_some(held),
         checkpoint: setup.mode,
         checkpoint_busy_timeout_ms: setup.busy_timeout_ms,
+        checkpoint_restart_wait_ms: setup.restart_wait_ms,
         ..Options::default()
     };
     let db = Database::open(dir.path(), schema(), options).unwrap();
@@ -375,4 +382,94 @@ fn a_restart_with_no_reader_checkpoints_the_whole_wal() {
     assert!(event.restart);
     let (busy, log, checkpointed) = result(&event);
     assert_eq!((busy, log), (0, checkpointed));
+}
+
+/// The most commits of the test of nonstop writes: some cycles of 4,000 frames of small rows.
+const NONSTOP_COMMITS: usize = 20_000;
+
+/// Ruling 91: from 4,000 frames the writer waits before its next commit until the `RESTART` has run. Nonstop writes
+/// do not keep the `RESTART` from the lock: the WAL starts again each cycle, and its file stays at most one commit above
+/// 4,000 frames.
+#[test]
+fn nonstop_writes_start_the_wal_again_near_4000_frames() {
+    let fx = open(PLAIN);
+    let (mut restarts, mut largest, mut step) = (0, 0, 0);
+    for _ in 0..NONSTOP_COMMITS {
+        let before = fx.frames();
+        fx.commit();
+        let after = fx.frames();
+        step = step.max(after.saturating_sub(before));
+        largest = largest.max(after);
+        while let Ok(event) = fx.notices.try_recv() {
+            if event.restart && event.result.is_some_and(|(busy, _, _)| busy == 0) {
+                restarts += 1;
+            }
+        }
+        if restarts >= 2 {
+            break;
+        }
+    }
+    assert!(restarts >= 2, "the WAL started again {restarts} times in {NONSTOP_COMMITS} commits; it has {largest} frames");
+    assert!(largest <= 4_000 + step, "the WAL file has {largest} frames, one commit is at most {step}");
+}
+
+/// The warnings of `fx`'s writer that its wait behind a `RESTART` ended with no new start of the WAL.
+fn restart_waits_ended(fx: &Fx) -> Vec<events::Logged> {
+    events::with_field("wal", &fx.wal().display().to_string())
+        .into_iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.fields.get("event").is_some_and(|v| v == "wal_restart_wait_ended"))
+        .collect()
+}
+
+/// Commits until the WAL file holds 4,000 frames: the last commit asks for a `RESTART`, and the writer then waits.
+fn fill_to_restart(fx: &Fx) {
+    for _ in 0..10_000 {
+        if fx.frames() >= 4_000 {
+            break;
+        }
+        fx.commit();
+    }
+    assert!(fx.frames() >= 4_000);
+}
+
+/// Ruling 91: with a reader that holds the `RESTART`, the writer's wait ends at its bound (the busy wait of the
+/// checkpoint connection, as the `RESTART` gives up at the same time), with a warning, and the writes go on.
+#[test]
+fn the_writer_waits_behind_a_restart_that_a_reader_holds_up_to_its_bound() {
+    let fx = open(Setup { busy_timeout_ms: Some(1_000), ..PLAIN });
+    let reader = fx.connection();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader.query_row("SELECT count(*) FROM wal_notes", [], |r| r.get(0)).unwrap();
+    fill_to_restart(&fx);
+    let started = Instant::now();
+    fx.commit();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(4), "the writer went on after the bound of 1 s: {waited:?}");
+    let ended = restart_waits_ended(&fx);
+    assert_eq!(ended.len(), 1, "the writer waited, and warned that the WAL did not start again: {ended:?}");
+    fx.commit();
+    reader.execute_batch("COMMIT").unwrap();
+}
+
+/// Ruling 91: the wait has a bound also when the `RESTART` does not run at all (a held task). The commit runs on a
+/// thread of its own, so that a wait with no bound fails by `HANG_GUARD` and not by a hang.
+#[test]
+fn the_writer_wait_ends_at_its_bound_when_no_restart_runs() {
+    let bound = Duration::from_millis(300);
+    let fx = open(Setup { gated: true, restart_wait_ms: Some(300), ..PLAIN });
+    fill_to_restart(&fx);
+    let (db, rows) = (fx.db.clone().unwrap(), fx.rows.clone());
+    let (done, ended) = mpsc::channel();
+    let started = Instant::now();
+    let _thread = ferrobase_spawn::spawn_thread(move || {
+        commit_on(&db, &rows);
+        drop(db);
+        let _ = done.send(());
+    });
+    let answer = ended.recv_timeout(HANG_GUARD);
+    let waited = started.elapsed();
+    assert!(answer.is_ok(), "the commit waited for the held task with no bound: {answer:?}");
+    // The wait began when the last commit of the fill returned, a little before `started`.
+    assert!(waited >= bound - Duration::from_millis(50), "the writer waited behind the RESTART: {waited:?}");
+    assert_eq!(restart_waits_ended(&fx).len(), 1);
 }

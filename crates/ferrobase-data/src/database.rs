@@ -406,6 +406,10 @@ pub struct Options {
     /// The busy wait of the checkpoint connection in ms (test-support); `None`: the store's 5 s.
     #[cfg(any(test, feature = "test-support"))]
     pub checkpoint_busy_timeout_ms: Option<u32>,
+    /// The bound in ms of the writer's wait behind a `RESTART` of the checkpoint task (test-support); `None`: the busy
+    /// wait of the checkpoint connection. 0: the writer does not wait.
+    #[cfg(any(test, feature = "test-support"))]
+    pub checkpoint_restart_wait_ms: Option<u32>,
     /// When set, the checkpoint connection gets a busy handler that calls it at its first call for each checkpoint, then
     /// sleeps and retries up to the busy wait of the checkpoint connection (test-support).
     #[cfg(any(test, feature = "test-support"))]
@@ -577,6 +581,8 @@ impl Default for Options {
             checkpoint: crate::checkpoint::CheckpointMode::Controlled,
             #[cfg(any(test, feature = "test-support"))]
             checkpoint_busy_timeout_ms: None,
+            #[cfg(any(test, feature = "test-support"))]
+            checkpoint_restart_wait_ms: None,
             #[cfg(any(test, feature = "test-support"))]
             on_checkpoint_busy: None,
         }
@@ -5808,6 +5814,7 @@ fn writer_loop(
         checkpoint_gate: _,
         checkpoint: _,
         checkpoint_busy_timeout_ms: _,
+        checkpoint_restart_wait_ms: _,
         on_checkpoint_busy: _,
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
@@ -7903,7 +7910,14 @@ impl Database {
         );
         #[cfg(not(any(test, feature = "test-support")))]
         let (controlled, task_settings) = (true, crate::checkpoint::TaskSettings::default());
-        let (asker, asks) = crate::checkpoint::CheckpointTask::channel();
+        // The writer's wait behind a `RESTART` (ruling 91) has the bound of the busy wait of the checkpoint connection.
+        #[cfg(any(test, feature = "test-support"))]
+        let restart_wait_ms =
+            options.checkpoint_restart_wait_ms.or(options.checkpoint_busy_timeout_ms).unwrap_or(crate::checkpoint::CHECKPOINT_BUSY_MS);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let restart_wait_ms = crate::checkpoint::CHECKPOINT_BUSY_MS;
+        let restart_wait = Duration::from_millis(u64::from(restart_wait_ms));
+        let (asker, asks) = crate::checkpoint::CheckpointTask::channel(restart_wait, wal_path(dir));
         let asker = controlled.then_some(asker);
         #[cfg(any(test, feature = "test-support"))]
         let yjs_fault = Arc::new(crate::yjs::FaultCount::default());

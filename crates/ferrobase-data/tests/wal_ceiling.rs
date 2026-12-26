@@ -7,8 +7,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Authority, CheckpointMode, CollectionName, DEFAULT_WAL_CEILING, Database, DbError, Durability, HookLimits, HookTimer, Op, Options,
-    Origin, PackageName, QueryError, Row, Schema, Value, test_id,
+    Authority, CollectionName, DEFAULT_WAL_CEILING, Database, DbError, Durability, HookLimits, HookTimer, Op, Options, Origin, PackageName,
+    QueryError, Row, Schema, Value, test_id,
 };
 
 use crate::events;
@@ -80,18 +80,12 @@ fn row(number: usize) -> Op {
 }
 
 fn open(wal_ceiling: u64, timer: Option<Arc<dyn HookTimer>>) -> Fx {
-    open_with(wal_ceiling, timer, CheckpointMode::Controlled)
-}
-
-/// As `open`, with the checkpoint mode `checkpoint`.
-fn open_with(wal_ceiling: u64, timer: Option<Arc<dyn HookTimer>>, checkpoint: CheckpointMode) -> Fx {
     events::start();
     let dir = ferrobase_testlog::private_tempdir();
     let mut options = Options {
         durability: Durability::Off,
         wal_ceiling,
         hook_limits: HookLimits { db_transaction: Duration::from_secs(3600), ..HookLimits::default() },
-        checkpoint,
         ..Options::default()
     };
     if let Some(timer) = timer {
@@ -109,10 +103,7 @@ fn count(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
 
 #[test]
 fn a_read_that_holds_the_wal_above_the_ceiling_is_stopped_with_server_busy() {
-    // SQLite's own checkpoint: it runs on the writer after each commit from 1,000 pages, so the start of the WAL below is
-    // a fixed point of the commits. The checkpoint task of ruling 30 runs beside the writer, and its `RESTART` gets the
-    // lock only in a pause of the writes, which this test does not make (the task is tested in wal_checkpoint.rs).
-    let fx = open_with(MIB, None, CheckpointMode::SqliteDefault);
+    let fx = open(MIB, None);
     let (began, running) = mpsc::channel();
     let (result, ended) = mpsc::channel();
     let db = fx.db.clone();
@@ -132,12 +123,12 @@ fn a_read_that_holds_the_wal_above_the_ceiling_is_stopped_with_server_busy() {
     assert_eq!(QueryError::Stopped.code(), "server_busy");
     let rounds = fx.rounds();
     assert!(rounds.iter().any(|e| e.level == tracing::Level::WARN && e.fields.get("reads").is_some_and(|n| n == "1")), "{rounds:?}");
-    // With no read that holds it, the automatic checkpoint starts the WAL again within 1,000 pages (one commit here is
-    // about 21 pages, so 64 commits are more than one cycle), and SQLite then cuts the file back to the ceiling. The
-    // ceiling of this test is below the size of one cycle, so the file grows past it again after the cut: the test
-    // asserts the smallest size, not the last one.
+    // With no read that holds it, the checkpoint task starts the WAL again within 4,000 frames: from there the writer
+    // waits for its `RESTART` (rulings 30 and 91). One commit here is about 21 pages, so 256 commits are more than one
+    // cycle, and SQLite then cuts the file back to the ceiling. The ceiling of this test is below the size of one cycle,
+    // so the file grows past it again after the cut: the test asserts the smallest size, not the last one.
     let mut sizes = Vec::new();
-    for _ in 0..64 {
+    for _ in 0..256 {
         fx.commit_rows(1);
         sizes.push(fx.wal_size());
     }
