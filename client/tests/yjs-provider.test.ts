@@ -705,6 +705,62 @@ describe('a Yjs document on a fake socket', () => {
         expect(kinds(reloaded.socket(0))).toEqual([Kind.stateRequest])
     })
 
+    it('CP23 a_ready_of_another_user_drops_the_local_documents', async () => {
+        const { connection, socket, reconnect } = refusedDocument()
+        reconnect(1, { id: 'bob', role: 'member' })
+        expect(await recovered(connection)).toEqual([])
+        const local = makeDoc(6)
+        openDocument(connection, DOC, local)
+        await vi.advanceTimersByTimeAsync(0)
+        expect([sentOf(socket(1)), text(local)]).toEqual([[[DOC, Kind.stateRequest]], ''])
+    })
+
+    it('CP23t a_ready_of_the_same_user_keeps_the_local_documents', async () => {
+        const { connection, socket, reconnect, provider } = refusedDocument()
+        reconnect(1)
+        provider.close()
+        expect(await recovered(connection)).toEqual([[DOC, 'refused', 'a']])
+        const again = openDocument(connection, DOC, makeDoc(6))
+        await vi.advanceTimersByTimeAsync(0)
+        expect([again.status, sentOf(socket(1))]).toEqual(['refused', []])
+    })
+
+    it('CP24 a_doc_of_an_earlier_refusal_is_refused_after_a_later_one', async () => {
+        const { connection, socket, provider, doc } = refusedDocument()
+        provider.close()
+        await connection.yjs.discard(DOC)
+        const second = makeDoc(8)
+        const next = openDocument(connection, DOC, second)
+        reply(socket(0), makeDoc(SERVER_ID))
+        type(second, 'c')
+        batch()
+        fail(socket(0), 1, 'invalid_update')
+        next.close()
+        expect(() => openDocument(connection, DOC, doc)).toThrow(expect.objectContaining({ code: 'refused_state' }))
+        const again = openDocument(connection, DOC, second)
+        await vi.advanceTimersByTimeAsync(0)
+        expect([again.status, await recovered(connection)]).toEqual(['refused', [[DOC, 'refused', 'c']]])
+    })
+
+    it('CP25 synced_of_a_refused_document_rejects_with_refused', async () => {
+        const { connection, provider } = refusedDocument()
+        // It resolved at the first reply, before the refusal.
+        expect(await settled(provider)).toBe('resolved')
+        provider.close()
+        expect(await settled(openDocument(connection, DOC, makeDoc(6)))).toBe('refused')
+    })
+
+    it('CP26 a_discard_before_the_refusal_does_not_drop_the_refused_edits', async () => {
+        const doc = makeDoc(1)
+        const { connection, socket } = open(doc)
+        reply(socket(0), makeDoc(SERVER_ID))
+        await connection.yjs.discard(DOC)
+        type(doc, 'a')
+        batch()
+        fail(socket(0), 1, 'invalid_update')
+        expect(await recovered(connection)).toEqual([[DOC, 'refused', 'a']])
+    })
+
     it('CP9d a_discard_of_an_open_refused_document_is_not_undone_by_a_later_save', async () => {
         const { connection, provider, doc } = refusedDocument()
         await connection.yjs.discard(DOC)

@@ -2,7 +2,7 @@
 // the stored one, so that a second writer of the document (another tab) drops nothing; a load compacts it.
 
 import * as Y from 'yjs'
-import type { DocumentTable } from '../queue-storage.ts'
+import type { DocumentTable, StoredDocument } from '../queue-storage.ts'
 
 /** A document of the local store. */
 export interface LocalDocument {
@@ -27,6 +27,8 @@ export interface YjsStore {
     markGone(id: string, state: Uint8Array, unacked: Uint8Array): Promise<void>
     /** Keeps the state as recoverable work: the server refused an update of the document for good. */
     markRefused(id: string, state: Uint8Array, unacked: Uint8Array): Promise<void>
+    /** Adds the state to the refused entry `id`. False, with no write, when there is none: the app discarded it. */
+    updateRefused(id: string, state: Uint8Array, unacked: Uint8Array): Promise<boolean>
     /** Ends the mark: the server holds the document again. */
     revive(id: string): Promise<void>
     recoverable(): Promise<RecoverableDocument[]>
@@ -44,15 +46,25 @@ function compact(state: Uint8Array): Uint8Array {
 
 export function createYjsStore(table: DocumentTable): YjsStore {
     // A mark stays until `revive` (gone only) or `discard`.
+    const merged = (old: StoredDocument | null, id: string, state: Uint8Array, unacked: Uint8Array, mark: LocalDocument['kind']) => ({
+        id,
+        state: old === null ? state : Y.mergeUpdates([old.state, state]),
+        unacked,
+        recoverable: mark !== 'live' || (old?.recoverable ?? false),
+        refused: mark === 'refused' || (old?.refused ?? false),
+    })
     const keep = (id: string, state: Uint8Array, unacked: Uint8Array, mark: LocalDocument['kind']) =>
-        table.change(id, (old) => ({
-            id,
-            state: old === null ? state : Y.mergeUpdates([old.state, state]),
-            unacked,
-            recoverable: mark !== 'live' || (old?.recoverable ?? false),
-            refused: mark === 'refused' || (old?.refused ?? false),
-        }))
+        table.change(id, (old) => merged(old, id, state, unacked, mark))
     return {
+        async updateRefused(id, state, unacked) {
+            let held = false
+            // A live entry of another tab stays as it is.
+            await table.change(id, (old) => {
+                held = old?.refused ?? false
+                return held ? merged(old, id, state, unacked, 'refused') : old
+            })
+            return held
+        },
         async load(id) {
             let found: LocalDocument | null = null
             await table.change(id, (old) => {

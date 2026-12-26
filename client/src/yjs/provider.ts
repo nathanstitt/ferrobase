@@ -75,7 +75,10 @@ export interface YjsProvider {
     readonly reason: ReadOnlyReason
     /** The local updates that the server has not acknowledged. */
     readonly pending: number
-    /** Resolves when the first `state_reply` is applied; rejects when the provider closes before it. */
+    /**
+     * Resolves when the first `state_reply` is applied; rejects when the provider closes before it, and with `refused`
+     * when the status is `refused` before it.
+     */
     readonly synced: Promise<void>
     /** Calls `fn` at each change of `status` or `reason`; the result ends the listening. */
     on(event: 'status', fn: (status: ProviderStatus, reason: ReadOnlyReason) => void): () => void
@@ -147,7 +150,11 @@ function groupsOf(updates: readonly Uint8Array[], limit: number): Uint8Array[] {
 export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocuments } {
     // With no queue there is no store: a gone document is kept in memory only.
     const table = port.documents()
-    const store = createYjsStore(table ?? memoryDocuments(new Map()))
+    const memory: Parameters<typeof memoryDocuments>[0] = new Map()
+    const store = createYjsStore(table ?? memoryDocuments(memory))
+    // The user whose documents the memory holds.
+    let user: string | null = port.ready()?.user.id ?? null
+    let refusals = 0
     const providers = new Map<string, DocumentProvider>()
     let transfer = 0
     // One bucket for all documents: the server has one for each socket, so each `ready` starts a new one.
@@ -160,8 +167,12 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
         port,
         store,
         persistent: table !== null,
-        refusedIds: new Set(),
+        refusedIds: new Map(),
         refusedDocs: new WeakMap(),
+        nextRefusal: () => {
+            refusals += 1
+            return refusals
+        },
         keepFailed: (cause) => {
             const detail = cause instanceof Error ? cause.message : String(cause)
             port.report(new FerrobaseError('queue_storage', `A Yjs document could not use the local store: ${detail}`))
@@ -183,9 +194,26 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
             run(provider)
         }
     }
+    // With a queue, the connection of another user stops and its store goes. With none, the connection goes on, so
+    // the documents in memory go here: the next user gets none of them. A refused provider of the user before adds
+    // only to an entry that is there, so it writes none of them again.
+    const forgetUser = () => {
+        if (table !== null) {
+            return
+        }
+        memory.clear()
+        host.refusedIds.clear()
+        user = null
+    }
     return {
         sink: {
+            userChanged: forgetUser,
             ready: () => {
+                const now = port.ready()?.user.id ?? null
+                if (user !== null && now !== user) {
+                    forgetUser()
+                }
+                user = now
                 newBucket()
                 all((provider) => provider.socketReady())
             },
@@ -223,8 +251,8 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
                 }
                 // The client id of such a doc has items that the server refused: without the entry, a new doc is needed.
                 const held = host.refusedDocs.get(doc)
-                if (held !== undefined && !(held === documentId && host.refusedIds.has(documentId))) {
-                    throw new FerrobaseError('refused_state', `The doc holds refused state of the document ${held}: open a new doc`)
+                if (held !== undefined && !(held.documentId === documentId && host.refusedIds.get(documentId) === held.refusal)) {
+                    throw new FerrobaseError('refused_state', `The doc holds refused state of the document ${held.documentId}: open a new doc`)
                 }
                 // The first document can come after the `ready` of the socket.
                 if (bucket === null) {
@@ -245,10 +273,11 @@ interface Host {
     store: YjsStore
     /** The store is on the queue: each document is loaded from it and saved to it. */
     persistent: boolean
-    /** The documents with a refused entry that this connection knows of, until `discard`. */
-    refusedIds: Set<string>
-    /** Each doc that holds refused state, with its document id; kept in memory only. */
-    refusedDocs: WeakMap<Y.Doc, string>
+    /** The documents with a refused entry that this connection knows of, with the number of the refusal. */
+    refusedIds: Map<string, number>
+    /** Each doc that holds refused state, with its document and the refusal; kept in memory only. */
+    refusedDocs: WeakMap<Y.Doc, { documentId: string; refusal: number }>
+    nextRefusal(): number
     keepFailed(cause: unknown): void
     /** Sends a frame at once, and counts it in the bucket. */
     send(frame: Uint8Array<ArrayBuffer>): void
@@ -306,6 +335,8 @@ class DocumentProvider implements YjsProvider {
     private refused: boolean
     // The app discarded the recoverable entry: a refused document writes it no more.
     private dropped = false
+    // The store has the mark: a later save only adds to the entry, so that it never makes a discarded one again.
+    private marked: boolean
     // The server did not take an update, so the later ones lack content: their refusal says nothing of the document.
     private behind = false
     private dirty = false
@@ -341,6 +372,7 @@ class DocumentProvider implements YjsProvider {
         this.doc = doc
         this.awareness = awareness
         this.refused = refused
+        this.marked = refused
         if (refused) {
             this.status = 'refused'
         }
@@ -414,7 +446,9 @@ class DocumentProvider implements YjsProvider {
         if (this.status === 'closed') {
             return
         }
-        if (found !== null) {
+        // Discarded while the store read it: a doc with none of the refused state takes nothing of it.
+        const discarded = !this.refused && this.dropped && found?.kind === 'refused'
+        if (found !== null && !discarded) {
             this.gone = found.kind === 'gone'
             this.apply(found.state)
             if (hasContent(found.unacked)) {
@@ -423,27 +457,45 @@ class DocumentProvider implements YjsProvider {
             }
         }
         this.loaded = true
-        if (found?.kind === 'refused') {
+        if (this.refused || (found?.kind === 'refused' && !discarded)) {
+            this.marked = true
             this.holdRefused()
-        } else if (!this.refused) {
+        } else {
             this.dropped = false
         }
         this.socketReady()
     }
 
-    /** The app discards the recoverable entry. */
+    /** The app discards the recoverable entry; a live entry stays, so an open document with one saves on. */
     discarded(): void {
-        this.dropped = true
+        if (this.refused || !this.loaded) {
+            this.dropped = true
+        }
     }
 
     // Keeps the doc and its later edits in the refused entry, and tells the app. The mark holds across a reload.
     private holdRefused(): void {
         this.refused = true
-        this.host.refusedIds.add(this.documentId)
-        this.host.refusedDocs.set(this.doc, this.documentId)
+        if (!this.dropped) {
+            let refusal = this.host.refusedIds.get(this.documentId)
+            if (refusal === undefined) {
+                refusal = this.host.nextRefusal()
+                this.host.refusedIds.set(this.documentId, refusal)
+            }
+            this.host.refusedDocs.set(this.doc, { documentId: this.documentId, refusal })
+        }
         this.dirty = true
         this.save()
         this.setStatus('refused', null)
+        this.settleSynced.reject(new FerrobaseError('refused', 'The server refused an update of the document for good'))
+    }
+
+    // Another tab discarded the entry: this one writes it no more, and the doc is as after its own discard.
+    private discardedElsewhere(): void {
+        this.dropped = true
+        if (this.host.refusedIds.get(this.documentId) === this.host.refusedDocs.get(this.doc)?.refusal) {
+            this.host.refusedIds.delete(this.documentId)
+        }
     }
 
     /** A `ready` socket is there (or none yet): the document is asked for again. */
@@ -819,11 +871,20 @@ class DocumentProvider implements YjsProvider {
         if (!hasContent(state) || (this.refused && this.dropped)) {
             return
         }
-        const unacked = this.unackedUpdate()
-        const written = this.refused
-            ? this.host.store.markRefused(this.documentId, state, unacked)
-            : this.host.store.save(this.documentId, state, unacked)
-        written.catch(this.host.keepFailed)
+        this.write(state, this.unackedUpdate()).catch(this.host.keepFailed)
+    }
+
+    private async write(state: Uint8Array, unacked: Uint8Array): Promise<void> {
+        const { store } = this.host
+        if (!this.refused) {
+            await store.save(this.documentId, state, unacked)
+        } else if (!this.marked) {
+            // A mark that the store did not take is written again by the next save.
+            await store.markRefused(this.documentId, state, unacked)
+            this.marked = true
+        } else if (!(await store.updateRefused(this.documentId, state, unacked))) {
+            this.discardedElsewhere()
+        }
     }
 
     // A new `state_request` after a wait that doubles with each refusal in a row.

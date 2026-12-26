@@ -349,13 +349,72 @@ describe.each(STORAGES)('the Yjs provider with a %s queue', (_name, make) => {
         type(again, ' more')
         await vi.advanceTimersByTimeAsync(SAVE_MS)
         expect(await listed(second.connection)).toEqual([[DOC, 'refused', 'bad more']])
-        // A discard while the store loads is not undone.
         provider.close()
-        const racing = openDocument(second.connection, DOC, makeDoc(3))
+    })
+
+    /** A connection of `storage` with a refused document open: the entry holds `bad`. */
+    async function refused(storage: QueueStorage) {
+        const tab = opened(storage)
+        const socket = online(tab.sockets[0])
+        const doc = makeDoc(1)
+        const provider = openDocument(tab.connection, DOC, doc)
+        await sent(socket, Kind.stateRequest)
+        reply(socket, makeDoc(100))
+        type(doc, 'bad')
+        await vi.advanceTimersByTimeAsync(UPDATE_BATCH_MS)
+        const update = await sent(socket, Kind.update)
+        serve(socket, Kind.error, Number(update.seq), encodeError('invalid_update', 'refused'))
+        expect(await listed(tab.connection)).toEqual([[DOC, 'refused', 'bad']])
+        return { ...tab, socket, doc, provider }
+    }
+
+    it('CS7 a_discard_while_the_entry_loads_is_not_undone', async () => {
+        const storage = make()
+        const first = await refused(storage)
+        first.connection.close()
+
+        const second = opened(storage)
+        const next = online(second.sockets[0])
+        const doc = makeDoc(3)
+        const racing = openDocument(second.connection, DOC, doc)
         await second.connection.yjs.discard(DOC)
+        await sent(next, Kind.stateRequest)
         await vi.advanceTimersByTimeAsync(SAVE_MS)
+        expect([racing.status, text(doc), await listed(second.connection)]).toEqual(['loading', '', []])
         racing.close()
-        expect([await listed(second.connection), next.sentBinary.length]).toEqual([[], 0])
+        // The doc holds no refused state, so it opens again.
+        expect(openDocument(second.connection, DOC, doc).status).not.toBe('refused')
+    })
+
+    it('CS8 a_discard_in_another_tab_is_not_undone', async () => {
+        const storage = make()
+        const first = await refused(storage)
+        const second = opened(storage)
+        await second.connection.yjs.discard(DOC)
+        type(first.doc, ' more')
+        await vi.advanceTimersByTimeAsync(SAVE_MS)
+        expect([await listed(first.connection), await listed(second.connection)]).toEqual([[], []])
+        first.provider.close()
+        expect(() => openDocument(first.connection, DOC, first.doc)).toThrow(expect.objectContaining({ code: 'refused_state' }))
+    })
+
+    it('CS9 a_live_entry_of_another_tab_after_its_discard_stays_live', async () => {
+        const storage = make()
+        const first = await refused(storage)
+        const second = opened(storage)
+        await second.connection.yjs.discard(DOC)
+        const doc = makeDoc(3)
+        const live = openDocument(second.connection, DOC, doc)
+        type(doc, 'good')
+        await vi.advanceTimersByTimeAsync(SAVE_MS)
+        live.close()
+        type(first.doc, ' more')
+        await vi.advanceTimersByTimeAsync(SAVE_MS)
+        expect([await listed(first.connection), await listed(second.connection)]).toEqual([[], []])
+        const again = makeDoc(4)
+        const reopened = openDocument(second.connection, DOC, again)
+        await untilText(again, 'good')
+        expect(reopened.status).not.toBe('refused')
     })
 
     it('CS5 long_offline_typing_stays_bounded', async () => {

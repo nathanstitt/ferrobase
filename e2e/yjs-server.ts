@@ -43,8 +43,12 @@ export async function startYjsServer(maxStructs: number): Promise<YjsTestServer>
         const url = await new Promise<string>((resolve, reject) => {
             child.once('exit', (code, signal) => reject(new Error(`test-server ended (${code ?? signal}) before its ready line:\n${log}`)))
             createInterface({ input: child.stdout }).on('line', (line) => {
-                const event = JSON.parse(line) as { event?: string; url?: string }
-                if (event.event === 'ready' && event.url !== undefined) resolve(event.url)
+                try {
+                    const event = JSON.parse(line) as { event?: string; url?: string }
+                    if (event.event === 'ready' && event.url !== undefined) resolve(event.url)
+                } catch {
+                    // A line that is no JSON is not the ready line.
+                }
             })
         })
         return { url: url.replace(/\/$/, ''), remove }

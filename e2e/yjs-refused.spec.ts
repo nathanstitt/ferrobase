@@ -55,6 +55,8 @@ test('E3 a_refused_edit_is_kept_as_recoverable_work', async ({ browser }) => {
     const contextB = await browser.newContext()
     const a = await contextA.newPage()
     const b = await contextB.newPage()
+    // Before the first load, so that the count holds each socket of the page.
+    const frames = binaryFramesOf(a)
     await a.goto(`${through}/doc`)
     const id = (await a.getByTestId('yjs-doc-id').textContent())!.trim()
     const textA = a.getByTestId('yjs-text')
@@ -79,7 +81,7 @@ test('E3 a_refused_edit_is_kept_as_recoverable_work', async ({ browser }) => {
     proxy!.release()
     await expect(statusA).toHaveText('refused')
 
-    const frames = binaryFramesOf(a)
+    const sentAtRefusal = frames.sent
     // The store holds the refused edits before the page goes.
     await expect(recoverable).toHaveText(`${id} refused`)
     await a.reload()
@@ -98,7 +100,7 @@ test('E3 a_refused_edit_is_kept_as_recoverable_work', async ({ browser }) => {
     await expect.poll(() => count(textB, '[B]')).toBe(1)
 
     // No frame of the document since the refusal, also over the reload.
-    expect(frames.sent).toBe(0)
+    expect(frames.sent).toBe(sentAtRefusal)
     await a.getByTestId('yjs-discard').click()
     await expect(recoverable).toHaveCount(0)
     await expect(statusA).toHaveText('synced')

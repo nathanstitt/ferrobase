@@ -30,6 +30,8 @@ export interface YjsSink {
     /** A binary frame came. */
     frame(bytes: Uint8Array): void
     socketClosed(): void
+    /** The connection goes on with another user (an impersonation started or ended). */
+    userChanged(): void
     /** The connection stopped for good. */
     stopped(error: FerrobaseError): void
 }
