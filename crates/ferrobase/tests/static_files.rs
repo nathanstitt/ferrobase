@@ -856,8 +856,10 @@ async fn a_prebuilt_output_of_two_packages_loads_both() {
     let manifest = manifest_of(&target);
     assert_eq!(manifest.format_version, 4);
     let packages: Vec<(&str, &str)> = manifest.server.packages.iter().map(|p| (p.name.as_str(), p.entry.as_str())).collect();
-    // The example's `drive` has server code too, and comes after its peer `notes`.
-    assert_eq!(packages, [("crm", "server/crm.js"), ("notes", "server/notes.js"), ("drive", "server/drive.js")]);
+    // The example's `driveref` and `drive` have server code too; `drive` comes after its peer `notes`.
+    let expected =
+        [("crm", "server/crm.js"), ("driveref", "server/driveref.js"), ("notes", "server/notes.js"), ("drive", "server/drive.js")];
+    assert_eq!(packages, expected);
     for (_, entry) in &packages {
         assert!(manifest.server.files.contains_key(*entry) && !manifest.files.contains_key(*entry), "{entry}");
     }
@@ -920,7 +922,7 @@ async fn a_chunk_of_the_files_of_one_package_gets_the_instance_of_its_package() 
 }
 
 /// Plan 4a-2, ruling 14: a prebuilt output is refused when its packages are not the packages of the app that have server
-/// code, in the same order. The output of the example has `notes` and `drive`; the app has `crm` too.
+/// code, in the same order. The output of the example has `driveref`, `notes` and `drive`; the app has `crm` too.
 #[test]
 fn a_prebuilt_output_whose_packages_differ_from_the_apps_is_refused() {
     let app = example_with_a_second_server_package();
@@ -929,7 +931,7 @@ fn a_prebuilt_output_whose_packages_differ_from_the_apps_is_refused() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
-    assert!(stderr.contains("[notes@1.0.0, drive@1.0.0]") && stderr.contains("[crm@"), "{stderr}");
+    assert!(stderr.contains("[driveref@1.0.0, notes@1.0.0, drive@1.0.0]") && stderr.contains("[crm@"), "{stderr}");
 }
 
 /// `build` of the app with two server packages, and the directory of its output (kept by the returned handles).

@@ -604,7 +604,7 @@ jobs:
             # The generated files of each package of the example app are current: `ferrobase types` writes nothing that
             # changes them. The env file of `drive` also holds the registry types of its peer `dav`.
             - run: ./target/release/ferrobase types --app example
-            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server
+            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/driveref/server
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
             - run: pnpm exec tsc --noEmit

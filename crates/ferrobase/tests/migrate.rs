@@ -601,7 +601,7 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     );
     // The example also has `drive`, which comes after its peers `dav` and `notes` in the order.
     let listed: Vec<&str> = json["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["ferrobase", "dav", "notes", "drive"]);
+    assert_eq!(listed, ["ferrobase", "dav", "driveref", "notes", "drive"]);
     let notes = notes_status(&json);
     assert_eq!(notes["applied"][0]["checksum"], "ok");
     assert_eq!(notes["pending"], json!([]));
@@ -632,12 +632,12 @@ fn status_shows_the_order() {
     json.assert_code(0);
     let value = json.json();
     // `drive` and its peer `dav` are packages of the example too; `crm` and `drive` come after their peer `notes`.
-    assert_eq!(value["order"], json!(["ferrobase", "dav", "notes", "crm", "drive"]), "{value}");
+    assert_eq!(value["order"], json!(["ferrobase", "dav", "driveref", "notes", "crm", "drive"]), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["ferrobase", "dav", "notes", "crm", "drive"]);
+    assert_eq!(listed, ["ferrobase", "dav", "driveref", "notes", "crm", "drive"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout.lines().next(), Some("order: ferrobase, dav, notes, crm, drive"), "{}", plain.stdout);
+    assert_eq!(plain.stdout.lines().next(), Some("order: ferrobase, dav, driveref, notes, crm, drive"), "{}", plain.stdout);
 }
 
 /// A set that fails its check does not stop `status`: it names each failure and still lists the migrations.
@@ -656,7 +656,7 @@ fn status_shows_the_errors_of_a_set_that_fails_its_check() {
     assert!(!errors.is_empty() && errors.iter().any(|e| e.as_str().unwrap().contains("ghost")), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
     // With no set, the list is the package directories in name order: the Rust peer `dav` is not in it.
-    assert_eq!(listed, ["ferrobase", "crm", "drive", "notes"]);
+    assert_eq!(listed, ["ferrobase", "crm", "drive", "driveref", "notes"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(1);
     assert!(plain.stdout.starts_with("order: unavailable\nerror: "), "{}", plain.stdout);
@@ -1339,14 +1339,14 @@ fn status_lists_app_only_when_it_has_files_or_rows() {
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
     status.assert_code(0);
     let value = status.json();
-    assert_eq!(value["order"], json!(["ferrobase", "dav", "notes", "drive"]), "{value}");
-    assert_eq!(listed_packages(&value), ["ferrobase", "dav", "notes", "drive"]);
+    assert_eq!(value["order"], json!(["ferrobase", "dav", "driveref", "notes", "drive"]), "{value}");
+    assert_eq!(listed_packages(&value), ["ferrobase", "dav", "driveref", "notes", "drive"]);
 
     write_users_ts(app.path(), NICKNAME);
     migrate("generate", app.path(), &["--package", "app", "--name", "nickname"]).assert_code(0);
     let value = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(value["order"], json!(["ferrobase", "app", "dav", "notes", "drive"]), "{value}");
-    assert_eq!(listed_packages(&value), ["ferrobase", "app", "dav", "notes", "drive"]);
+    assert_eq!(value["order"], json!(["ferrobase", "app", "dav", "driveref", "notes", "drive"]), "{value}");
+    assert_eq!(listed_packages(&value), ["ferrobase", "app", "dav", "driveref", "notes", "drive"]);
 }
 
 /// An app with no `users.ts` (and an empty `migrations/`) has the schema version of the unchanged example and no ledger
