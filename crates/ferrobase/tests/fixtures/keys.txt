@@ -189,6 +189,7 @@ shard.org.writeRuntimes Deployment Shard false - ignored
 storage.maxIdleReaders Deployment Shard false - ignored
 storage.readers Deployment Shard false - ignored
 storage.walCeilingMb Deployment Shard false --wal-ceiling-mb ignored
+supervisor.verifyName Deployment Org false - ignored
 sync.maxClosingSockets Deployment Org false --max-closing-sockets ignored
 sync.maxConnections Deployment Org false --max-connections ignored
 sync.maxConnectionsPerUser Deployment Org false --max-connections-per-user ignored

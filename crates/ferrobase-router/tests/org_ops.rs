@@ -26,10 +26,11 @@ use ferrobase_router::{
     builds::{Builds, KILL_GRACE},
     forms::{SpawnForm, check_package},
     front::Front,
+    fsat::{LIST_BATCH, ReadStats},
     helper::{self, GiveFault, HelperConfig, checks::HelloFields, wire::Request},
     idle::Idle,
     lifecycle::{GetError, Lifecycle, RouteState},
-    packages::{OPERATION_DONE, OPERATION_RESTORED, OrgOps, copy_bound, copy_data, pre_op_dir},
+    packages::{OPERATION_DONE, OPERATION_RESTORED, OrgOps, copy_bound, copy_data, copy_data_counted, pre_op_dir},
     place::{Placement, binary_key},
     privileged::{Code, Direct, Expect, HelperClient, PrivError, Privileged, sha256_file},
     root::Root,
@@ -775,7 +776,7 @@ pub(crate) fn runtime() -> tokio::runtime::Runtime {
 ///
 /// The wait is a poll of the process table that ends on an event (each process is gone), with `HANG_GUARD` as its only
 /// bound: it is not a guess of how long an end takes, and a slow host only makes it poll more times.
-fn wait_stopped_children(parent: &Path) {
+pub(crate) fn wait_stopped_children(parent: &Path) {
     let mut stack = vec![parent.join("root/run")];
     let mut pids = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -1469,6 +1470,7 @@ async fn g8_the_router_and_the_helper_refuse_a_spec_inside_the_root() {
         files_gone: false,
         env: std::collections::BTreeMap::new(),
         limits: None,
+        binary: None,
     };
     world.requests();
     let spawned = world.privileged.spawn(form(inside.to_str().unwrap())).await;
@@ -1501,6 +1503,32 @@ async fn g8_the_router_and_the_helper_refuse_a_spec_inside_the_root() {
     assert_eq!(over.kind(), std::io::ErrorKind::FileTooLarge);
     assert_eq!(world.settings.builds.copy_max_mb, world.settings.builds.max_mb * COPY_MAX_MB_FACTOR, "the default");
     assert_eq!(copy_bound(&world.settings), world.settings.builds.copy_max_mb * 1024 * 1024);
+}
+
+/// C20 (plan 9-3, ruling 36): the copy of a data directory reads each directory in batches of at most `LIST_BATCH`
+/// names and copies each entry of a large directory and of the directory below it.
+#[test]
+fn c20_copy_tree_batches() {
+    let parent = crate::common::private_dir();
+    let data = parent.path().join("data");
+    let entries = 3 * LIST_BATCH + 7;
+    let want: BTreeSet<String> = (0..entries).map(|n| format!("f{n}")).collect();
+    std::fs::create_dir_all(data.join("big/sub")).unwrap();
+    for name in &want {
+        std::fs::write(data.join("big").join(name), "").unwrap();
+    }
+    std::fs::write(data.join("big/sub/g"), "g").unwrap();
+    let copy = parent.path().join("deploy/acme/copy");
+    let stats = ReadStats::default();
+    copy_data_counted(&data, &copy, 1 << 20, &stats).unwrap();
+    let names = |dir: &Path| -> BTreeSet<String> {
+        std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()
+    };
+    let mut want_big = want;
+    want_big.insert("sub".into());
+    assert_eq!(names(&copy.join("big")), want_big);
+    assert_eq!(std::fs::read_to_string(copy.join("big/sub/g")).unwrap(), "g", "the directory after the large one is copied");
+    assert_eq!(stats.max_read_seen(), LIST_BATCH, "no read gave more than LIST_BATCH names");
 }
 
 /// The sum of the sizes of the files below `dir` (with no follow of a link), as the copy of B5 counts them.

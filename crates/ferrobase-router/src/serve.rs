@@ -12,21 +12,30 @@ use ferrobase_sync::time::{SystemTimer, Timer};
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 
+use ferrobase_tls::acme_http::Roots;
+
 use crate::{
-    admin::{self, ADMIN_SOCKET, Admin},
+    admin::{self, ADMIN_SOCKET, Admin, AdminHooks},
     builds::{BuildError, Builds},
     child::KILL_AFTER,
+    dns::{DnsLookup, DnsStartError, HickoryDns},
     front::{Drained, Front},
+    hostnames::Hostnames,
     idle::Idle,
     lifecycle::Lifecycle,
     lock::{LockError, RootLock},
+    mail::{MAIL_DRAIN, MailFront, Spool},
+    mail_domains::MailDomains,
+    org_events::OrgEvents,
     packages::OrgOps,
     place::{Placement, binary_key},
     privileged::{PrivError, Privileged},
+    rollout::Rollouts,
     root::{Root, RootError},
     settings::{HostSystem, RouterSettings, SettingsError},
     store::{Store, StoreError},
     supervise::{STOP_GRACE, Shards, SuperviseError},
+    tls::{RouterTls, RouterTlsError, TlsHooks, serve_http01},
 };
 
 /// A start error of the router.
@@ -56,6 +65,12 @@ pub enum ServeError {
     /// The admin socket or a signal handler.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// The TLS of the front (9-3 ruling 3): the files, the ACME client or the TLS store.
+    #[error(transparent)]
+    Tls(#[from] RouterTlsError),
+    /// The DNS resolver of the proofs of custom host names (9-3 ruling 10).
+    #[error(transparent)]
+    Dns(#[from] DnsStartError),
     /// The log database `<root>/control/db/logs.sqlite` (ruling 23).
     #[error("the log database: {0}")]
     Log(#[from] LogError),
@@ -89,10 +104,23 @@ pub const LOG_KEEP_DAYS: u32 = 14;
 /// drops the task guards of the children, and they kill them (ruling 57); in `Helper` mode the helper stops the
 /// children of a session when its control connection closes (ruling 40); and the next start gives each org directory
 /// back ([`Lifecycle::give_back_all`]) and reaps each leftover shard.
-pub async fn stop(front: &Front, shards: &Shards, placement: &Placement, timer: &dyn Timer) -> Stopped {
+///
+/// The mail front `mail` (plan 9-3, Task 7) stops its accept with the front, and drains its connections for
+/// [`MAIL_DRAIN`] at the same time as the front drains; the shards stop after both drains.
+pub async fn stop(front: &Front, mail: Option<&MailFront>, shards: &Shards, placement: &Placement, timer: &dyn Timer) -> Stopped {
     front.stop();
-    let drained = front.drain(STOP_DRAIN).await;
-    tracing::info!(waited = drained.waited, cut = drained.cut, "the requests in flight ended; the shards stop");
+    if let Some(mail) = mail {
+        mail.stop();
+    }
+    let mail_drain = async {
+        match mail {
+            Some(mail) => Some(mail.drain(MAIL_DRAIN).await),
+            None => None,
+        }
+    };
+    let (drained, mail_drained) = tokio::join!(front.drain(STOP_DRAIN), mail_drain);
+    let (mail_waited, mail_cut) = mail_drained.map_or((0, 0), |mail| (mail.waited, mail.cut));
+    tracing::info!(waited = drained.waited, cut = drained.cut, mail_waited, mail_cut, "the requests in flight ended; the shards stop");
     let shards_end = timer.now_ms().saturating_add(ms(STOP_GRACE + KILL_AFTER));
     let shards_ended = tokio::select! {
         () = shards.stop_all(STOP_GRACE) => true,
@@ -104,7 +132,7 @@ pub async fn stop(front: &Front, shards: &Shards, placement: &Placement, timer: 
         () = placement.wait_empty() => true,
         () = timer.sleep_until(orgs_end) => false,
     };
-    let stopped = Stopped { drained, shards_left: shards.live_names(), orgs_left: placement.held() };
+    let stopped = Stopped { drained, mail_drained, shards_left: shards.live_names(), orgs_left: placement.held() };
     if !(shards_ended && orgs_released) {
         tracing::error!(
             shards = ?stopped.shards_left,
@@ -125,6 +153,8 @@ fn ms(length: Duration) -> i64 {
 pub struct Stopped {
     /// The requests in flight at the stop.
     pub drained: Drained,
+    /// The mail connections at the stop, when the router has a mail front.
+    pub mail_drained: Option<Drained>,
     /// The shards that did not end in their time.
     pub shards_left: BTreeSet<String>,
     /// The orgs whose release did not end in its time.
@@ -200,24 +230,92 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     let _recovery = lifecycle.start_recovery();
     let idle = Idle::new(lifecycle.clone(), placement.clone(), shards.clone(), store.clone(), Arc::clone(&settings), Arc::clone(&timer));
     let sweep = idle.start().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
-    let front = Front::new(lifecycle.clone(), Arc::clone(&settings), Arc::clone(&timer));
+    // The public sockets are bound before the TLS service starts, so a validation of its first order finds a port that
+    // listens (9-3 ruling 4); the accept starts after the start steps below.
+    let http = tokio::net::TcpListener::bind(settings.http_bind).await?;
+    let http_address = http.local_addr()?;
+    let http01 = match settings.tls.http_bind {
+        Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
+        None => None,
+    };
+    // The mail ports (9-3 rulings 17 and 22); a mail port needs TLS (the settings check it).
+    let mut mail_listeners = Vec::new();
+    for port in &settings.mail.ports {
+        mail_listeners.push((port.clone(), tokio::net::TcpListener::bind(port.bind).await?));
+    }
+    // The spool of the MX ports (9-3 ruling 22): the start removes each file that a crash left (checklist 26).
+    let (spool, removed) = Spool::start(root.path(), settings.mail.spool_max_mb.saturating_mul(1024 * 1024))?;
+    if removed > 0 {
+        tracing::warn!(removed, "the start removed spool files that an earlier router left");
+    }
+    // The orders wait until the work of the start ended (`end_start` below).
+    let tls = RouterTls::start_held(&settings, &store, Arc::new(ferrobase_data::SystemClock), &Roots::System).await?.map(Arc::new);
+    // The custom host names (9-3 rulings 9 to 14): the table of the front, and their checks again on the timer.
+    let dns: Arc<dyn DnsLookup> = Arc::new(HickoryDns::new(settings.dns.resolver)?);
+    let hostnames = Hostnames::start(store.clone(), Arc::clone(&settings), dns, Arc::clone(&timer), lifecycle.clone(), tls.clone()).await?;
+    let checks = hostnames.start_checks().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
+    let front = Front::with_hosts(lifecycle.clone(), Arc::clone(&settings), Arc::clone(&timer), hostnames.table());
+    // The mail domains (9-3 ruling 16) share the DNS and its places with the host names.
+    let mail_domains =
+        MailDomains::start(store.clone(), Arc::clone(&settings), Arc::clone(&timer), lifecycle.clone(), tls.clone(), hostnames.clone())
+            .await?;
+    let domain_checks = mail_domains.start_checks().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
+    // The mail front (9-3 rulings 17 to 21): the org of a connection comes from its TLS server name, through the tables
+    // of the verified host names and mail domains.
+    let mail = match &tls {
+        Some(tls) if !mail_listeners.is_empty() => Some(
+            MailFront::new(
+                Arc::clone(&settings),
+                lifecycle.clone(),
+                Arc::clone(&timer),
+                tls,
+                hostnames.table(),
+                mail_domains.table(),
+                Some(spool),
+            )
+            .map_err(RouterTlsError::from)?,
+        ),
+        _ => None,
+    };
+    // Each open org polls its events from here on (9-3 ruling 14); the open owns the poll.
+    let org_events = OrgEvents::new(Arc::clone(&timer), hostnames.clone(), mail_domains.clone());
+    lifecycle.set_org_events(&org_events);
+    // The snapshot of a reverted move stays 7 days (9-3 ruling 24); the resume below sweeps once too.
+    let snapshots = lifecycle.start_snapshot_sweep().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     // The close of suspend and delete, the rebuild of `org plan --now`, the create, the package operations and the
     // purge run under the org lock (rulings 20, 21 and 51).
+    // The rollouts of a binary of `bin/` (9-3 ruling 30): one at a time, its steps under the org lock.
+    let rollouts = Rollouts::new(store.clone(), lifecycle.clone(), Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
     let ops = OrgOps::new(lifecycle, store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
-    let admin = Admin::start(store, &settings, Arc::new(ops.clone()), Arc::clone(&timer)).await?;
+    let hooks: Arc<dyn AdminHooks> = match &tls {
+        Some(tls) => Arc::new(TlsHooks::new(Arc::new(ops.clone()), Arc::clone(tls))),
+        None => Arc::new(ops.clone()),
+    };
+    let admin = Admin::start(store.clone(), &settings, hooks, Arc::clone(&timer))
+        .await?
+        .with_hostnames(hostnames.clone())
+        .with_mail_domains(mail_domains.clone())
+        .with_rollouts(rollouts.clone());
     for slug in admin.resume_purges() {
+        // `Hostnames::start` and `MailDomains::start` removed the names and the mail domains of the org already.
         tracing::warn!(slug = %slug, "the purge of this org was cut by a restart; it goes on");
     }
     // Before the admin socket and the public port: an operation that a stop cut is restored, and a cut purge ends.
     ops.resume(admin.resume_purges()).await;
+    // Checklist 24: after the cut moves and copies ended, a rollout that a stop cut goes on.
+    rollouts.resume_after_start().await;
+    drop(ferrobase_spawn::spawn_detached(async move { rollouts.run_until_idle().await }));
+    // A purge that a stop cut releases the TLS name of its org too (9-3 ruling 4).
+    // Only now: the service orders no certificate before the work of the start ended.
+    if let Some(tls) = &tls {
+        tls.end_start(admin.resume_purges()).await;
+    }
     // B2: a restore that fails later (for example while the root helper is lost) is tried again with no restart.
     let admin = Arc::new(admin);
     let restores = admin.start_restore_retry().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = admin::bind(&root)?;
-    let http = tokio::net::TcpListener::bind(settings.http_bind).await?;
-    let http_address = http.local_addr()?;
     let socket = root.path().join(ADMIN_SOCKET);
     let ready = json!({
         "event": "ready",
@@ -229,17 +327,51 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     writeln!(stdout, "{ready}")?;
     stdout.flush()?;
     drop(stdout);
+    // `router.http.tls`: the front ends TLS (9-3 rulings 7 and 8), else plain HTTP behind a proxy.
+    let web = async {
+        match &tls {
+            Some(tls) if settings.http_tls => front.serve_tls(tls.listener(http, &settings, Arc::clone(&timer))).await,
+            _ => front.serve(http).await,
+        }
+    };
+    // Each mail port accepts until the stop of the mail front.
+    let mail_tasks: Vec<_> = match &mail {
+        Some(mail) => mail_listeners
+            .into_iter()
+            .map(|(port, listener)| {
+                let mail = mail.clone();
+                ferrobase_spawn::spawn(async move { mail.serve(port, listener).await })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    // `router.tls.httpBind`: only HTTP-01 answers and redirects to `https` (9-3 ruling 3).
+    let http01 = async {
+        match (http01, &tls) {
+            (Some(listener), Some(tls)) => serve_http01(listener, tls.challenges(), Arc::clone(&settings), hostnames.table()).await,
+            _ => std::future::pending().await,
+        }
+    };
     tokio::select! {
         () = admin::serve(listener, Arc::clone(&admin)) => {}
-        () = front.serve(http) => {}
+        () = web => {}
+        () = http01 => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
     tracing::info!("the router stops");
     // No park and no stop of an empty shard runs during the stop.
     drop(sweep);
+    drop(snapshots);
     drop(restores);
-    stop(&front, &shards, &placement, &*timer).await;
+    drop(checks);
+    drop(domain_checks);
+    stop(&front, mail.as_ref(), &shards, &placement, &*timer).await;
+    drop(mail_tasks);
+    if let Some(tls) = &tls {
+        // No write of the TLS store comes after this: the log writer and the lock of the root end after it.
+        tls.end().await;
+    }
     // B7: a failed remove does not stop the end of the log writer and the unlock of the root.
     if let Err(error) = std::fs::remove_file(&socket) {
         tracing::error!(path = %socket.display(), error = %error, "the admin socket cannot be removed at the stop");

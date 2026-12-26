@@ -564,7 +564,9 @@ impl SmtpSession {
         tracing::debug!(event = "mail_smtp_session", id = self.id.as_str(), peer = %self.conn.peer(), "an SMTP session starts");
         self.conn.read_idle(self.limits.idle, codec::IDLE_CLOSE);
         let mut stopping = self.conn.stopping();
-        self.greet();
+        if !self.conn.tls().is_some_and(|tls| tls.started_in_front) {
+            self.greet();
+        }
         let reason = loop {
             if *stopping.borrow() {
                 break self.close_with(&codec::SHUTTING_DOWN, "stop").await;
@@ -598,8 +600,8 @@ impl SmtpSession {
         log_end(&self.inst, &self.id, reason);
     }
 
-    /// The greeting `220 <hostname> ESMTP`. This is the one place that writes it: a connection that a later change
-    /// serves with no greeting (TLS that started in a front, after the front's own greeting) skips this call.
+    /// The greeting `220 <hostname> ESMTP`. This is the one place that writes it. [`SmtpSession::run`] skips the call
+    /// for a connection whose TLS started in a front with `STARTTLS`: the front sent the greeting.
     fn greet(&mut self) {
         codec::write_greeting(&mut self.out, &self.inst.settings.hostname);
     }

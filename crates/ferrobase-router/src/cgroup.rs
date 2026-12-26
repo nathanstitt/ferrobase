@@ -59,16 +59,15 @@ pub struct CgroupRoot {
 }
 
 impl CgroupRoot {
-    /// Opens the directory `path` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    /// Opens the directory `path` by descriptors from `/`, with no follow of a link at any component
+    /// ([`fsat::open_dir_path`]): a link in the path gives an error that names it. Each later step uses this
+    /// descriptor, not the path.
     ///
     /// # Errors
     ///
-    /// The error of the system.
+    /// `InvalidInput` for a link in the path; the error of the system.
     pub fn open(path: &Path) -> io::Result<CgroupRoot> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // std adds `O_CLOEXEC` to each open.
-        let file = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW).open(path)?;
-        Ok(CgroupRoot { dir: Arc::new(OwnedFd::from(file)) })
+        Ok(CgroupRoot { dir: Arc::new(fsat::open_dir_path(path)?) })
     }
 
     /// Makes the cgroup `name` below the root and writes `limits` to it.

@@ -1,18 +1,21 @@
 //! The owners of the directories below the root and the change of owner (plan 9-2, rulings 26, 27 and 38).
 //!
 //! [`give`] reaches its target from the root descriptor one component at a time (`O_DIRECTORY | O_NOFOLLOW`, and an
-//! owner check at each component), computes its plan of the tree below the target first (a list of paths and kinds,
-//! [`plan`]), and then applies it entry by entry through the descriptors: a directory through its own descriptor
-//! (`fchown`), a file or a link with `fchownat(AT_SYMLINK_NOFOLLOW)`. It never follows a link, changes only an entry
-//! of the router's uid or of a uid of the range, and refuses a regular file with more than one link and a special file
-//! (`bad_path`). A shard of the same uid can change the tree during the walk, so the apply checks each entry again.
+//! owner check at each component), reads each directory below the target in batches of at most
+//! [`fsat::LIST_BATCH`] names, computes and checks the plan of each batch first (the paths and kinds, ruling 36 of plan
+//! 9-3), and then applies it entry by entry through the descriptors: a directory through its own descriptor
+//! (`fchown`), a file or a link through a descriptor of the entry (`O_PATH | O_NOFOLLOW` on Linux; see
+//! `change_entry`). It never follows a link, changes only an entry of the router's uid or of a uid of the range, and
+//! refuses a regular file with more than one link and a special file (`bad_path`). A shard of the same uid can change
+//! the tree between the check of a batch and its change, so the change opens each entry and checks its facts again
+//! (the same file, kind and owner range, and one link for a regular file); an entry that changed is `bad_path`.
 use std::{ffi::OsStr, io, os::fd::OwnedFd};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    fsat::{self, Facts, Kind, MAX_DEPTH},
+    fsat::{self, Facts, Kind, MAX_DEPTH, ReadStats},
     helper::checks::{is_shard_name, is_slug, range_last},
     privileged::{Code, PrivError},
 };
@@ -367,38 +370,85 @@ pub(crate) enum Holder {
     Any,
 }
 
-/// The plan of a change of owner of `target`: each entry below it, with its kind, in the order of the walk. It changes
-/// nothing.
+/// The plan of a change of owner of `target`: each entry below it, with its kind, in the order of the walk of
+/// [`give`] (the same walk, with no change). It holds the list of the whole tree, so only a test calls it.
 ///
 /// # Errors
 ///
 /// `bad_name` for a bad name; `bad_path` for a link or another owner on the way, a hard-linked file, a special file or
 /// an entry of another owner below; `io` for another error.
+#[cfg(feature = "test-support")]
 pub fn plan(root: &OwnedFd, target: &GiveTarget, ids: &UidMap) -> Result<Vec<PlanEntry>, PrivError> {
     let top = reach(root, &target.components()?, ids)?;
     let mut out = Vec::new();
-    walk(&top, "", ids, 0, &mut |_, _, _| Ok(()), &mut out)?;
+    walk(&top, "", ids, 0, None, &mut |_, _, _| Ok(()), &mut |entry| out.push(entry))?;
     Ok(out)
 }
 
 /// The step that the apply runs on each entry: the descriptor of its directory, its name and its facts.
 type Step<'a> = dyn FnMut(&OwnedFd, &OsStr, &Facts) -> Result<(), PrivError> + 'a;
 
-/// Walks the tree of the directory `dir` (whose path below the target is `prefix`): checks each entry, adds it to
-/// `out`, enters each directory through its own descriptor (one descriptor for each level), and runs `step` on each
-/// entry after the entries below it.
-fn walk(dir: &OwnedFd, prefix: &str, ids: &UidMap, depth: usize, step: &mut Step<'_>, out: &mut Vec<PlanEntry>) -> Result<(), PrivError> {
+/// The receiver of each entry of the plan of a walk, in the order of the walk.
+type Sink<'a> = dyn FnMut(PlanEntry) + 'a;
+
+/// An entry of one batch of a directory that the walk checked: its name, its kind and its facts.
+type Checked = (std::ffi::CString, EntryKind, Facts);
+
+/// Walks the tree of the directory `dir` (whose path below the target is `prefix`), one batch of at most
+/// [`fsat::LIST_BATCH`] names at a time (ruling 36 of plan 9-3): the plan of a batch is computed and checked (owner,
+/// kind, link count) before any entry of it is changed; then for each entry of the batch the walk gives the entry to
+/// `sink`, enters a directory through its own descriptor (one descriptor and one batch for each level), and runs `step`
+/// on the entry after the entries below it. So a later batch, and each directory below, is read only after the
+/// entries before it were applied.
+fn walk(
+    dir: &OwnedFd,
+    prefix: &str,
+    ids: &UidMap,
+    depth: usize,
+    stats: Option<&ReadStats>,
+    step: &mut Step<'_>,
+    sink: &mut Sink<'_>,
+) -> Result<(), PrivError> {
     if depth >= MAX_DEPTH {
         return Err(PrivError::Code(Code::BadPath));
     }
-    let names = fsat::names(dir).map_err(|error| PrivError::io("list a directory of the walk", &error))?;
+    let listed = |error: io::Error| PrivError::io("list a directory of the walk", &error);
+    let mut batches = fsat::Batches::open(dir, stats).map_err(listed)?;
+    loop {
+        let mut names = batches.next_batch().map_err(listed)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        // The order in a batch is not the order of the file system, so a tree of small directories gives the same
+        // digest in each mode and on each system.
+        names.sort();
+        for (name, kind, found) in check_batch(dir, ids, names)? {
+            let os_name = fsat::os(&name);
+            let path = if prefix.is_empty() { fsat::text_of(&name) } else { format!("{prefix}/{}", fsat::text_of(&name)) };
+            sink(PlanEntry { path: path.clone(), kind });
+            if kind == EntryKind::Dir {
+                let child = fsat::open_dir(dir, os_name).map_err(|error| path_error(&error))?;
+                let opened = fsat::facts_of(&child).map_err(|error| PrivError::io("read a directory of the walk", &error))?;
+                // The directory that was opened is the one that was checked, not one swapped in between.
+                if opened.id != found.id || !ids.may_hold(opened.uid) {
+                    return Err(PrivError::Code(Code::BadPath));
+                }
+                walk(&child, &path, ids, depth + 1, stats, step, sink)?;
+            }
+            step(dir, os_name, &found)?;
+        }
+    }
+}
+
+/// The plan of one batch `names` of the directory `dir`: the facts of each entry, read with no follow of a link. An
+/// entry of another owner, a regular file with more than one link, a socket or a special file is `bad_path`, and then
+/// no entry of the batch is changed. An entry that went since the read of the batch is left out.
+fn check_batch(dir: &OwnedFd, ids: &UidMap, names: Vec<std::ffi::CString>) -> Result<Vec<Checked>, PrivError> {
+    let mut checked = Vec::with_capacity(names.len());
     for name in names {
-        let os_name = fsat::os(&name);
-        // An entry that went during the walk is not changed.
-        let Some(found) = fsat::facts_at(dir, os_name).map_err(|error| PrivError::io("read an entry of the walk", &error))? else {
+        let Some(found) = fsat::facts_at(dir, fsat::os(&name)).map_err(|error| PrivError::io("read an entry of the walk", &error))? else {
             continue;
         };
-        let path = if prefix.is_empty() { fsat::text_of(&name) } else { format!("{prefix}/{}", fsat::text_of(&name)) };
         if !ids.may_hold(found.uid) {
             return Err(PrivError::Code(Code::BadPath));
         }
@@ -408,86 +458,130 @@ fn walk(dir: &OwnedFd, prefix: &str, ids: &UidMap, depth: usize, step: &mut Step
             Kind::Link => EntryKind::Link,
             Kind::File | Kind::Socket | Kind::Special => return Err(PrivError::Code(Code::BadPath)),
         };
-        out.push(PlanEntry { path: path.clone(), kind });
-        if kind == EntryKind::Dir {
-            let child = fsat::open_dir(dir, os_name).map_err(|error| path_error(&error))?;
-            let opened = fsat::facts_of(&child).map_err(|error| PrivError::io("read a directory of the walk", &error))?;
-            // The directory that was opened is the one that was checked, not one swapped in between.
-            if opened.id != found.id || !ids.may_hold(opened.uid) {
-                return Err(PrivError::Code(Code::BadPath));
-            }
-            walk(&child, &path, ids, depth + 1, step, out)?;
-        }
-        step(dir, os_name, &found)?;
+        checked.push((name, kind, found));
     }
-    Ok(())
+    Ok(checked)
 }
 
 /// Removes each socket below the directory `dir` (ruling R-4-1): a shard that ended with no clean stop leaves the
 /// sockets that it bound in its generation directory, and a give refuses a socket. The walk goes through descriptors,
-/// with no follow of a link; it removes only socket entries of an owner that [`UidMap::may_hold`] permits, and leaves
-/// each other entry for the walk of the give, which refuses an unexpected kind.
-fn remove_sockets(dir: &OwnedFd, ids: &UidMap, depth: usize) -> Result<(), PrivError> {
+/// with no follow of a link, and reads each directory in batches of at most [`fsat::LIST_BATCH`] names from one stream
+/// (it removes only some entries, so a read again from the start would not move on); it removes only socket entries of
+/// an owner that [`UidMap::may_hold`] permits, and leaves each other entry for the walk of the give, which refuses an
+/// unexpected kind.
+fn remove_sockets(dir: &OwnedFd, ids: &UidMap, depth: usize, stats: Option<&ReadStats>) -> Result<(), PrivError> {
     if depth >= MAX_DEPTH {
         return Err(PrivError::Code(Code::BadPath));
     }
-    for name in fsat::names(dir).map_err(|error| PrivError::io("list a directory for its sockets", &error))? {
-        let os_name = fsat::os(&name);
-        let Some(found) = fsat::facts_at(dir, os_name).map_err(|error| PrivError::io("read an entry for its sockets", &error))? else {
-            continue;
-        };
-        if !ids.may_hold(found.uid) {
-            return Err(PrivError::Code(Code::BadPath));
+    let listed = |error: io::Error| PrivError::io("list a directory for its sockets", &error);
+    // The sockets go while the stream is open: POSIX `readdir` leaves it open whether a name that is removed or added
+    // after the `opendir` comes, and gives each other name once. A socket that this loop removed was read already; a
+    // socket that a slot uid binds during the loop and that does not come is refused by the walk of the give.
+    let mut batches = fsat::Batches::open(dir, stats).map_err(listed)?;
+    loop {
+        let names = batches.next_batch().map_err(listed)?;
+        if names.is_empty() {
+            return Ok(());
         }
-        match found.kind {
-            // ENOENT: the socket went after the read (the slot uid removed it), which is the aim of this step.
-            Kind::Socket => match fsat::unlink_at(dir, os_name) {
-                Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(nix::libc::ENOENT) => {}
-                Err(error) => {
-                    tracing::warn!(op = "give", error = %error, "the removal of a socket failed");
-                    return Err(PrivError::io("remove a socket", &error));
-                }
-            },
-            Kind::Dir => {
-                let child = fsat::open_dir(dir, os_name).map_err(|error| path_error(&error))?;
-                let opened = fsat::facts_of(&child).map_err(|error| PrivError::io("read a directory for its sockets", &error))?;
-                if opened.id != found.id || !ids.may_hold(opened.uid) {
-                    return Err(PrivError::Code(Code::BadPath));
-                }
-                remove_sockets(&child, ids, depth + 1)?;
-            }
-            Kind::File | Kind::Link | Kind::Special => {}
+        for name in names {
+            remove_socket_entry(dir, &name, ids, depth, stats)?;
         }
     }
-    Ok(())
 }
 
-/// The digest of a plan: the SHA-256 of each `kind path` line, in order.
+/// The step of [`remove_sockets`] on the entry `name` of `dir`: a socket goes, a directory is entered.
+fn remove_socket_entry(
+    dir: &OwnedFd,
+    name: &std::ffi::CString,
+    ids: &UidMap,
+    depth: usize,
+    stats: Option<&ReadStats>,
+) -> Result<(), PrivError> {
+    let os_name = fsat::os(name);
+    let Some(found) = fsat::facts_at(dir, os_name).map_err(|error| PrivError::io("read an entry for its sockets", &error))? else {
+        return Ok(());
+    };
+    if !ids.may_hold(found.uid) {
+        return Err(PrivError::Code(Code::BadPath));
+    }
+    match found.kind {
+        // ENOENT: the socket went after the read (the slot uid removed it), which is the aim of this step.
+        Kind::Socket => match fsat::unlink_at(dir, os_name) {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(nix::libc::ENOENT) => Ok(()),
+            Err(error) => {
+                tracing::warn!(op = "give", error = %error, "the removal of a socket failed");
+                Err(PrivError::io("remove a socket", &error))
+            }
+        },
+        Kind::Dir => {
+            let child = fsat::open_dir(dir, os_name).map_err(|error| path_error(&error))?;
+            let opened = fsat::facts_of(&child).map_err(|error| PrivError::io("read a directory for its sockets", &error))?;
+            if opened.id != found.id || !ids.may_hold(opened.uid) {
+                return Err(PrivError::Code(Code::BadPath));
+            }
+            remove_sockets(&child, ids, depth + 1, stats)
+        }
+        Kind::File | Kind::Link | Kind::Special => Ok(()),
+    }
+}
+
+/// The line of an entry in a digest.
+fn digest_line(entry: &PlanEntry) -> String {
+    format!("{:?} {}\n", entry.kind, entry.path)
+}
+
+/// The lower hex text of a SHA-256.
+fn hex_of(hasher: Sha256) -> String {
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The digest of a plan: the SHA-256 of each `kind path` line, in order. A give computes the same digest while it
+/// walks, with no list of the tree.
 #[must_use]
 pub fn digest(entries: &[PlanEntry]) -> String {
     let mut hasher = Sha256::new();
     for entry in entries {
-        hasher.update(format!("{:?} {}\n", entry.kind, entry.path).as_bytes());
+        hasher.update(digest_line(entry).as_bytes());
     }
-    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    hex_of(hasher)
 }
 
-/// Gives `target` and each entry below it to `to` (ruling 27): the plan first, then the apply entry by entry through
-/// the descriptors. The target gets the mode 0700, or for `RunDir` to a slot [`RUN_DIR_SLOT_MODE`] with the router's
-/// group (ruling 42). The uids that it sets are those of [`UidMap::effective`].
+/// Gives `target` and each entry below it to `to` (ruling 27, with ruling 36 of plan 9-3): one walk that reads each
+/// directory in batches and checks the plan of each batch before it changes an entry of it ("plan first" for each
+/// batch of each directory, not for the whole tree); the changes go entry by entry through the descriptors. The count
+/// and the digest of the [`GivePlan`] are computed while it walks. A refusal in a later directory leaves the earlier
+/// directories changed; the target keeps its owner and mode (it changes last). The target gets the mode 0700, or for
+/// `RunDir` to a slot [`RUN_DIR_SLOT_MODE`] with the router's group (ruling 42). The uids that it sets are those of
+/// [`UidMap::effective`].
 ///
 /// # Errors
 ///
-/// The errors of [`plan`]; `bad_uid` for a slot outside the range; `bad_path` when an entry went between the walk's
-/// read of it and its change (ENOENT: the tree changed); `io` when a change fails otherwise.
+/// `bad_name` for a bad name; `bad_path` for a link or another owner on the way, a hard-linked file, a special file or
+/// an entry of another owner below; `bad_uid` for a slot outside the range; `bad_path` when an entry went between the
+/// walk's read of it and its change (ENOENT: the tree changed); `io` when a change fails otherwise.
 pub fn give(root: &OwnedFd, target: &GiveTarget, to: Owner, ids: &UidMap) -> Result<GivePlan, PrivError> {
-    give_with(root, target, to, ids, &mut |_| {})
+    give_with(root, target, to, ids, None, &mut |_| {})
+}
+
+/// [`give`] with the counts of its directory reads in `stats` (the helper's engine gives the stats of a test).
+///
+/// # Errors
+///
+/// The errors of [`give`].
+pub(crate) fn give_counted(
+    root: &OwnedFd,
+    target: &GiveTarget,
+    to: Owner,
+    ids: &UidMap,
+    stats: Option<&ReadStats>,
+) -> Result<GivePlan, PrivError> {
+    give_with(root, target, to, ids, stats, &mut |_| {})
 }
 
 /// [`give`], with `before_change` run on the name of each entry just before its change (a test seam of the root-run
 /// fix: a test changes the tree in the window between the walk's read of an entry and its change, as a racing slot uid
-/// can).
+/// can), and the counts of the directory reads in `stats`.
 ///
 /// # Errors
 ///
@@ -498,9 +592,10 @@ pub fn give_racing(
     target: &GiveTarget,
     to: Owner,
     ids: &UidMap,
+    stats: Option<&ReadStats>,
     before_change: &mut dyn FnMut(&OsStr),
 ) -> Result<GivePlan, PrivError> {
-    give_with(root, target, to, ids, before_change)
+    give_with(root, target, to, ids, stats, before_change)
 }
 
 /// The error of a change of an entry by its name: ENOENT means that the slot uid removed or renamed the entry after
@@ -511,12 +606,55 @@ fn change_error(step: &'static str, error: &io::Error) -> PrivError {
     if error.raw_os_error() == Some(nix::libc::ENOENT) { PrivError::Code(Code::BadPath) } else { PrivError::io(step, error) }
 }
 
+/// True when `now` is still the entry that the check of its batch saw as `found`: the same file (device and inode), the
+/// same kind, an owner that the walk may change, and for a regular file one link (fix round 1, I2). A new entry can get
+/// the inode of a removed one: it passes only with the same kind, such an owner and one link, so the walk may change it
+/// as it may change each entry of the tree.
+fn same_entry(now: &Facts, found: &Facts, ids: &UidMap) -> bool {
+    now.id == found.id && now.kind == found.kind && ids.may_hold(now.uid) && (now.kind != Kind::File || now.nlink == 1)
+}
+
+/// Changes the owner of the file or link `name` of `dir`, which the check of its batch saw as `found` (fix round 1,
+/// I2): a slot uid can put another file in that name between the check and the change (a hard link to a file of
+/// another owner, or another link), so the entry is checked again at its change and refused with `bad_path` when it
+/// is not the one that was checked. On Linux the change goes through a descriptor of the entry itself
+/// ([`fsat::open_entry`], `O_PATH | O_NOFOLLOW`), so the entry that was checked is the one that changes. On another
+/// system a regular file goes the same way (opened with `O_NOFOLLOW | O_NONBLOCK`); a link cannot be opened there, so
+/// it is checked again by name just before the change by name with no follow, and a swap in that short window stays
+/// possible.
+fn change_entry(
+    dir: &OwnedFd,
+    name: &OsStr,
+    found: &Facts,
+    ids: &UidMap,
+    (uid, gid): (u32, u32),
+    failed: &dyn Fn(io::Error) -> PrivError,
+) -> Result<(), PrivError> {
+    let by_descriptor = cfg!(target_os = "linux") || found.kind == Kind::File;
+    if by_descriptor {
+        let fd = fsat::open_entry(dir, name).map_err(|error| match error.raw_os_error() {
+            // A link in the place of the checked file (O_NOFOLLOW without O_PATH).
+            Some(nix::libc::ELOOP) => PrivError::Code(Code::BadPath),
+            _ => failed(error),
+        })?;
+        if !same_entry(&fsat::facts_of(&fd).map_err(failed)?, found, ids) {
+            return Err(PrivError::Code(Code::BadPath));
+        }
+        return fsat::chown_entry(&fd, uid, gid).map_err(failed);
+    }
+    match fsat::facts_at(dir, name).map_err(failed)? {
+        Some(now) if same_entry(&now, found, ids) => fsat::chown_at(dir, name, uid, gid).map_err(failed),
+        _ => Err(PrivError::Code(Code::BadPath)),
+    }
+}
+
 /// [`give`], with the seam `before_change`.
 fn give_with(
     root: &OwnedFd,
     target: &GiveTarget,
     to: Owner,
     ids: &UidMap,
+    stats: Option<&ReadStats>,
     before_change: &mut dyn FnMut(&OsStr),
 ) -> Result<GivePlan, PrivError> {
     let (uid, gid) = ids.effective(ids.ids_of(to)?);
@@ -526,11 +664,14 @@ fn give_with(
     // leaves the control socket of the core (`<data>/control.sock`), and the walk refuses a socket, so the org could
     // never open again. A socket is no data: the next open binds it again.
     if matches!((target, to), (GiveTarget::RunDir(..) | GiveTarget::Org(_), Owner::Router)) {
-        remove_sockets(&reach(root, &target.components()?, ids)?, ids, 0)?;
+        remove_sockets(&reach(root, &target.components()?, ids)?, ids, 0, stats)?;
     }
-    let entries = plan(root, target, ids)?;
     let top = reach(root, &target.components()?, ids)?;
-    let mut applied = Vec::new();
+    let (mut entries, mut hasher) = (0_u64, Sha256::new());
+    let mut tally = |entry: PlanEntry| {
+        entries = entries.saturating_add(1);
+        hasher.update(digest_line(&entry).as_bytes());
+    };
     let mut change = |dir: &OwnedFd, name: &OsStr, found: &Facts| -> Result<(), PrivError> {
         let failed = |error: io::Error| {
             tracing::warn!(op = "give", target = %target.path(), error = %error, "a change of owner failed");
@@ -540,27 +681,21 @@ fn give_with(
         match found.kind {
             Kind::Dir => {
                 let child = fsat::open_dir(dir, name).map_err(|error| path_error(&error))?;
-                if fsat::facts_of(&child).map_err(failed)?.id != found.id {
+                let opened = fsat::facts_of(&child).map_err(failed)?;
+                if opened.id != found.id || !ids.may_hold(opened.uid) {
                     return Err(PrivError::Code(Code::BadPath));
                 }
                 fsat::chown_fd(&child, uid, gid).map_err(failed)
             }
-            _ => fsat::chown_at(dir, name, uid, gid).map_err(failed),
+            _ => change_entry(dir, name, found, ids, (uid, gid), &failed),
         }
     };
-    walk(&top, "", ids, 0, &mut change, &mut applied)?;
+    walk(&top, "", ids, 0, stats, &mut change, &mut tally)?;
     let failed = |error: io::Error| {
         tracing::warn!(op = "give", target = %target.path(), error = %error, "the change of the target failed");
         PrivError::io("change the owner and the mode of the target", &error)
     };
     fsat::chown_fd(&top, uid, target_gid).map_err(failed)?;
     fsat::chmod_fd(&top, mode).map_err(failed)?;
-    Ok(GivePlan {
-        target: target.path(),
-        uid,
-        gid: target_gid,
-        mode,
-        entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
-        digest: digest(&entries),
-    })
+    Ok(GivePlan { target: target.path(), uid, gid: target_gid, mode, entries, digest: hex_of(hasher) })
 }

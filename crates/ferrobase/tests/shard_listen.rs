@@ -25,8 +25,8 @@ use common::{
     shard::{example_copy_with_no_js_listener, guarded, read_all, supervisor_dir, text_of},
 };
 use ferrobase::shard::{
-    EVENTS_WAIT, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, PREAMBLE_LIMIT, Shard, ShardCode, ShardSeams, config_router,
-    protocol::preamble,
+    EVENTS_WAIT, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, PREAMBLE_LIMIT, Shard, ShardCode, ShardSeams, Supervisor,
+    config_router, protocol::preamble,
 };
 use ferrobase_sync::test_support::TestClock;
 use serde_json::{Value, json};
@@ -80,15 +80,19 @@ impl Org {
     }
 
     fn request(&self) -> OpenRequest {
-        let body = json!({
+        OpenRequest::from_body(serde_json::from_value(self.request_body()).unwrap()).unwrap()
+    }
+
+    /// The JSON body of the open of the org.
+    fn request_body(&self) -> Value {
+        json!({
             "org": self.name,
             "appDir": shared().app.path(),
             "data": self.data.path(),
             "prebuilt": shared().prebuilt.path(),
             "set": {"http.publicUrl": PUBLIC_URL, "pkg.fbtest.greeting": self.greeting},
             "envFile": self.supervisor.path().join("supervisor.env"),
-        });
-        OpenRequest::from_body(serde_json::from_value(body).unwrap()).unwrap()
+        })
     }
 }
 
@@ -97,7 +101,7 @@ struct Harness {
     shard: Arc<Shard>,
     clock: TestClock,
     socket: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     serving: tokio::task::JoinHandle<()>,
 }
 
@@ -114,8 +118,16 @@ impl Harness {
         let dir = ferrobase_testlog::private_tempdir();
         let socket = dir.path().join("listen.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let serving = ferrobase_log::spawn(ferrobase::shard::serve_listen(listener, Arc::clone(&shard)));
-        Harness { shard, clock, socket, _dir: dir, serving }
+        let serving = ferrobase_log::spawn(ferrobase::shard::serve_listen(listener, Arc::clone(&shard), own_uid(), None));
+        Harness { shard, clock, socket, dir, serving }
+    }
+
+    /// One more listener socket of the same shard, served as a shard that runs as the uid `own` with `supervisor`.
+    fn socket_as(&self, own: u32, supervisor: Option<Supervisor>) -> (PathBuf, tokio::task::JoinHandle<()>) {
+        let socket = self.dir.path().join(format!("listen-{own}-{}.sock", supervisor.map_or(0, |supervisor| supervisor.uid)));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let serving = ferrobase_log::spawn(ferrobase::shard::serve_listen(listener, Arc::clone(&self.shard), own, supervisor));
+        (socket, serving)
     }
 
     /// Opens `org`, and gives its app.
@@ -136,6 +148,11 @@ impl Harness {
         guarded("the stop", self.shard.stop()).await.unwrap();
         self.serving.abort();
     }
+}
+
+/// The effective uid of the test process: the uid of each connection that a test makes.
+fn own_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
 }
 
 /// The first line of the listener `listener` of `org`, from [`CLIENT`], with the server name `name`.
@@ -170,7 +187,7 @@ async fn json_of(response: axum::response::Response) -> (u16, Value) {
 /// line with `-` gives a plain connection: `Conn::tls()` is `None` (the Task 8 ruling of concern 4), and STARTTLS is
 /// refused (a listener of a shard has no TLS of its own). The listener `fbtest.greet` writes the greeting of the org.
 /// The open connection counts in `listenerConns`, and the bytes of the client move `lastActivityMs` (ruling 21).
-/// Mutation: a `FrontTls` for `-` makes the plain connection answer `front -`.
+/// Mutation: a `FrontTls` for `-` makes the plain connection answer `started -`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preamble_reaches_the_listener_of_its_org() {
     let harness = Harness::new();
@@ -197,10 +214,11 @@ async fn a_preamble_reaches_the_listener_of_its_org() {
     harness.stop().await;
 }
 
-/// The Task 8 ruling I1: the line must fit the TLS kind that the package declares. A server name (TLS ended in front)
-/// on the plain listener `fbtest.greet` or on the STARTTLS listener `fbtest.secure`, and `-` (plain) on the implicit TLS
-/// listener `fbfrontprobe.imaps`, close with no byte. The twins: `-` on `greet` and `secure` and a name on `imaps` are
-/// served (also M1). Mutation: no check of the kind serves each of the three.
+/// The Task 8 ruling I1, with plan 9-3 ruling 33: the line must fit the TLS kind that the package declares. A server
+/// name (TLS ended in front) on the plain listener `fbtest.greet`, and `-` (plain) on the implicit TLS listener
+/// `fbfrontprobe.imaps`, close with no byte. The twins: `-` on `greet` and a name on `imaps` are served (also M1). The
+/// STARTTLS listener `fbtest.secure` takes both: a name (STARTTLS ran in front) and `-` (plain). Mutation: no check of
+/// the kind serves each of the two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_line_that_does_not_fit_the_tls_kind_closes_with_no_byte() {
     let harness = Harness::new();
@@ -209,7 +227,7 @@ async fn a_line_that_does_not_fit_the_tls_kind_closes_with_no_byte() {
     for (listener, name, expected) in [
         ("fbtest.greet", Some("mail.example.org"), ""),
         ("fbtest.greet", None, "from-acme\r\n"),
-        ("fbtest.secure", Some("mail.example.org"), ""),
+        ("fbtest.secure", Some("mail.example.org"), "started mail.example.org\r\n221 bye\r\n"),
         ("fbtest.secure", None, "plain\r\n221 bye\r\n"),
         ("fbfrontprobe.imaps", None, ""),
         ("fbfrontprobe.imaps", Some("mail.example.org"), "front mail.example.org\r\n221 bye\r\n"),
@@ -220,6 +238,104 @@ async fn a_line_that_does_not_fit_the_tls_kind_closes_with_no_byte() {
         assert_eq!(text_of(&mut stream).await, expected, "{listener} {name:?}");
     }
     harness.stop().await;
+}
+
+/// The answer of one connection of `harness` to the listener `listener` of `acme`, with the server name `name`, that
+/// sends `commands` after its first line.
+async fn answer_of(harness: &Harness, listener: &str, name: Option<&str>, commands: &str) -> String {
+    let mut stream = harness.connect(format!("{}{commands}", line("acme", listener, name)).as_bytes()).await;
+    text_of(&mut stream).await
+}
+
+/// P20 (plan 9-3, ruling 33) [Security]: a name on the STARTTLS listener `fbtest.secure` means that STARTTLS ran in
+/// front. The package gets a `Conn` whose `tls()` has the name and `started_in_front` (`WHO` answers `started <name>`),
+/// and `can_start_tls()` is false (`STARTTLS` answers `502 no tls`). The listener writes no byte before the first command
+/// of the client. Mutation: `started: false` in `deliver` makes `WHO` answer `front mail.example.test`; the 9-1 `fits()`
+/// closes the connection with no byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p20_starttls_listener_takes_a_name() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    let answer = answer_of(&harness, "fbtest.secure", Some("mail.example.test"), "WHO\r\nSTARTTLS\r\nQUIT\r\n").await;
+    assert_eq!(answer, "started mail.example.test\r\n502 no tls\r\n221 bye\r\n");
+    harness.stop().await;
+}
+
+/// P21 (plan 9-3, ruling 23): `-` on the STARTTLS listener `fbtest.secure` stays plain, as in 9-1 (the MX relay of the
+/// router uses it): `tls()` is `None` (`WHO` answers `plain`), and STARTTLS is refused (the shard has no TLS of its own).
+/// Mutation: a `FrontTls` for `-` makes `WHO` answer `started -`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p21_starttls_listener_with_dash_stays_plain() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    let answer = answer_of(&harness, "fbtest.secure", None, "WHO\r\nSTARTTLS\r\nQUIT\r\n").await;
+    assert_eq!(answer, "plain\r\n502 no tls\r\n221 bye\r\n");
+    harness.stop().await;
+}
+
+/// P22 (plan 9-3, ruling 33): a name on the implicit TLS listener `fbfrontprobe.imaps` is TLS that the front ended with
+/// no STARTTLS: `started_in_front` is false (`WHO` answers `front <name>`, not `started <name>`). Mutation: `started:
+/// true` for each kind makes `WHO` answer `started mail.example.test`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p22_implicit_listener_is_not_started() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    let answer = answer_of(&harness, "fbfrontprobe.imaps", Some("mail.example.test"), "WHO\r\nQUIT\r\n").await;
+    assert_eq!(answer, "front mail.example.test\r\n221 bye\r\n");
+    harness.stop().await;
+}
+
+/// P23 (plan 9-3, ruling 33) [Security]: a name on the plain listener `fbtest.greet` closes the connection with no
+/// byte, as in 9-1. The twin: `-` on `greet` is served with the greeting. Mutation: a `fits()` that takes a name for
+/// each kind but `Implicit` gives the greeting to the named line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p23_none_listener_refuses_a_name() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    // `greet` reads nothing: it gets no command, so that no byte waits unread when it closes.
+    assert_eq!(answer_of(&harness, "fbtest.greet", Some("mail.example.test"), "").await, "");
+    assert_eq!(answer_of(&harness, "fbtest.greet", None, "").await, "from-acme\r\n");
+    harness.stop().await;
+}
+
+/// P24 (plan 9-3, Task 3 fix I1) [Security]: the listener socket takes a connection only from the uid of the shard or
+/// the uid of the supervisor, as the config socket does (`supervisor_peer_ok`, plan 9-2 ruling 42). The non-root form:
+/// the test connects as its own uid to sockets of the same shard served as other uids. A shard of another uid with no
+/// supervisor, and one whose supervisor is a third uid, close a good line with no byte. The twins: a shard of another
+/// uid whose supervisor is the uid of the test serves the line, and so does a shard of the uid of the test (also each
+/// other test). Mutation: no check of the peer serves the two refused lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p24_listen_socket_takes_only_the_shard_or_the_supervisor_uid() {
+    ferrobase_testlog::keep_call_sites_open();
+    let capture = ferrobase_testlog::Capturing::start();
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    let (me, other, third) = (own_uid(), own_uid() + 1, own_uid() + 2);
+    let gid = nix::unistd::getegid().as_raw();
+    for (own, supervisor, expected) in [
+        (other, None, ""),
+        (other, Some(Supervisor { gid, uid: third }), ""),
+        (other, Some(Supervisor { gid, uid: me }), "from-acme\r\n"),
+        (me, None, "from-acme\r\n"),
+    ] {
+        let (socket, serving) = harness.socket_as(own, supervisor);
+        let mut stream = guarded("the connect", UnixStream::connect(&socket)).await.unwrap();
+        // A refused peer can be closed before the write: the write can fail with a broken pipe, and that is no fault.
+        let written = stream.write_all(line("acme", "fbtest.greet", None).as_bytes()).await;
+        assert!(expected.is_empty() || written.is_ok(), "own {own}: {written:?}");
+        assert_eq!(text_of(&mut stream).await, expected, "own {own}, supervisor {supervisor:?}");
+        serving.abort();
+    }
+    harness.stop().await;
+    let lines = capture.named("a connection of a socket of the shard from another uid is closed");
+    let events: Vec<_> = lines.iter().map(|line| line.field("event")).collect();
+    assert_eq!(events, [Some("listen_peer_refused"); 2], "one line for each refusal, none for a twin: {lines:?}");
+    assert!(lines.iter().all(|line| line.level == tracing::Level::WARN), "{lines:?}");
 }
 
 /// M2 (ruling 19) [Security]: a connection reaches the listener of the org of its line only. The org `beta` serves its
@@ -432,5 +548,28 @@ async fn events_reach_the_long_poll_once() {
     assert_eq!(answer_of(guarded("the second poll of acme", again).await.unwrap()), none, "acme gets no event of beta, none again");
     let of_beta = answer_of(guarded("the poll of beta", waiting(beta.org())).await.unwrap());
     assert_eq!(of_beta, json!({"events": [event("beta.example")], "dropped": false}));
+    harness.stop().await;
+}
+
+/// Plan 9-3, Q9: the router sets the core key `supervisor.verifyName` in the `set` of an open, and a Rust package of the
+/// org reads it with `PackageContext::verify_name` (the value that the DNS records of a custom name must hold). The twin:
+/// an org whose open has no such key gives no value. Mutation: a context that does not take the value gives `null` for
+/// `acme`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_name_reaches_the_package() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    let mut body = acme.request_body();
+    body["set"]["supervisor.verifyName"] = json!("acme.example.test");
+    let request = OpenRequest::from_body(serde_json::from_value(body).unwrap()).unwrap();
+    let opened = guarded("the open", harness.shard.open(request)).await;
+    assert!(opened.is_ok(), "an open with supervisor.verifyName in its set: {opened:?}");
+    let acme_app = harness.shard.app(&acme.org()).unwrap();
+    let beta = Org::new("beta", true);
+    let beta_app = harness.open(&beta).await;
+    for (app, expected) in [(acme_app, json!("acme.example.test")), (beta_app, Value::Null)] {
+        let (status, answer) = json_of(app.serve(json_request("GET", "/api/fbtest/verify-name", &[], None)).await).await;
+        assert_eq!((status, answer), (200, json!({ "verifyName": expected })));
+    }
     harness.stop().await;
 }

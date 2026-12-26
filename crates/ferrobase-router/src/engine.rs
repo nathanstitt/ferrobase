@@ -17,11 +17,12 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::{
+    binaries::{Binaries, BinaryHash},
     build_key::{BUILD_OUT, BuildKey, BuildName, FIRST_DELETE_NUMBER, MAX_SEAL_ENTRIES, MAX_SEAL_MB, SealedBuild, is_build_id},
     cgroup::CgroupRoot,
     child::{self, ChildCmd, RunEvent, Sig, StartFault, Started},
-    forms::{Layout, SpawnForm, child_spec},
-    fsat::{self, Facts, Kind, MAX_DEPTH},
+    forms::{ChildSpec, Layout, SpawnForm, child_spec},
+    fsat::{self, Facts, Kind, MAX_DEPTH, ReadStats},
     privileged::{Code, PrivError},
     reap,
     uids::{self, GivePlan, GiveTarget, Holder, Owner, UidMap},
@@ -35,6 +36,12 @@ pub const MAX_BUILD_JSON: u64 = 1 << 20;
 
 /// The most names that `ListBuilds` gives (ruling 38).
 pub const MAX_LIST: usize = 10_000;
+
+/// A form that passed the checks of [`Engine::check`]: its spec, and the open file of its binary of `bin/`, if any.
+pub(crate) struct Checked {
+    spec: ChildSpec,
+    exec: Option<OwnedFd>,
+}
 
 /// A child of the table.
 struct Entry {
@@ -63,15 +70,30 @@ pub(crate) struct Engine {
     pub events: broadcast::Sender<RunEvent>,
     table: Arc<Mutex<Table>>,
     exited: Arc<Notify>,
+    /// The checks of the binaries of `bin/` (plan 9-3, ruling 29), with the table of the files that passed.
+    binaries: Arc<Binaries>,
+    /// The spawns of the engine one at a time (M-1): the descriptor of a binary of `bin/` that its child inherits is
+    /// open only during that spawn, and each child of the process starts through this lock, so no other child gets
+    /// that descriptor.
+    exec_lock: Arc<Mutex<()>>,
+    /// The owner that a binary of `bin/` must have in place of the root uid of `ids` (a test seam of the owner check).
+    #[cfg(feature = "test-support")]
+    binary_owner: Option<u32>,
     /// A fault for the start of each child (a test seam).
     #[cfg(feature = "test-support")]
     start_fault: Option<StartFault>,
     /// A gate that each seal waits on after it marked its slot busy (a test seam).
     #[cfg(feature = "test-support")]
     seal_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// A gate that each check of a binary of `bin/` waits on after its hash (a test seam).
+    #[cfg(feature = "test-support")]
+    check_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// A lower bound of the entries of a sealed tree than [`MAX_SEAL_ENTRIES`] (a test seam).
     #[cfg(feature = "test-support")]
     seal_entries: Option<usize>,
+    /// The counts of the directory reads of the steps, which a test owns (a test seam of A8, ruling 36).
+    #[cfg(feature = "test-support")]
+    read_stats: Option<Arc<ReadStats>>,
 }
 
 /// The lock of a table: a panic of another holder does not stop the engine.
@@ -95,6 +117,9 @@ impl Engine {
         timer: Arc<dyn Timer>,
         events: broadcast::Sender<RunEvent>,
     ) -> Engine {
+        if !child::execs_open_file(std::env::consts::OS) {
+            tracing::warn!("on this OS a binary of bin/ is checked, then started by its path: the owner of bin/ can swap it in between");
+        }
         Engine {
             root_path,
             root: Arc::new(root),
@@ -105,13 +130,66 @@ impl Engine {
             events,
             table: Arc::new(Mutex::new(Table::default())),
             exited: Arc::new(Notify::new()),
+            binaries: Arc::new(Binaries::new()),
+            exec_lock: Arc::new(Mutex::new(())),
+            #[cfg(feature = "test-support")]
+            binary_owner: None,
             #[cfg(feature = "test-support")]
             start_fault: None,
             #[cfg(feature = "test-support")]
             seal_gate: None,
             #[cfg(feature = "test-support")]
+            check_gate: None,
+            #[cfg(feature = "test-support")]
             seal_entries: None,
+            #[cfg(feature = "test-support")]
+            read_stats: None,
         }
+    }
+
+    /// This engine with the counts of its directory reads in `stats` (a test seam of A8).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_read_stats(mut self, stats: Option<Arc<ReadStats>>) -> Engine {
+        self.read_stats = stats;
+        self
+    }
+
+    /// The counts of the directory reads that a test owns: none in production.
+    pub(crate) fn read_stats(&self) -> Option<Arc<ReadStats>> {
+        #[cfg(feature = "test-support")]
+        {
+            self.read_stats.clone()
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            None
+        }
+    }
+
+    /// This engine with the owner `owner` that each binary of `bin/` must have in place of the root uid (a test seam of
+    /// the owner check: a test that is not root cannot make a file of another owner).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_binary_owner(mut self, owner: Option<u32>) -> Engine {
+        self.binary_owner = owner;
+        self
+    }
+
+    /// The owner of each binary of `bin/`: the root uid of the ids (root in `Helper` mode, the own uid in `Direct`
+    /// mode and in the helper of a test).
+    fn binary_owner(&self) -> u32 {
+        #[cfg(feature = "test-support")]
+        if let Some(owner) = self.binary_owner {
+            return owner;
+        }
+        self.ids.root_uid
+    }
+
+    /// The binaries of `bin/` that pass their checks, at most [`crate::binaries::MAX_BINARIES`] (ruling 32).
+    pub async fn list_binaries(&self) -> Result<Vec<BinaryHash>, PrivError> {
+        let (root, binaries, owner) = (Arc::clone(&self.root), Arc::clone(&self.binaries), self.binary_owner());
+        joined(ferrobase_spawn::spawn_blocking(move || binaries.list(&root, owner)).await)
     }
 
     /// This engine with a lower bound of the entries of a sealed tree (a test seam of the feature `test-support`).
@@ -177,14 +255,56 @@ impl Engine {
 
     /// Gives `target` to `to` (ruling 27), on a blocking thread.
     pub async fn give(&self, target: GiveTarget, to: Owner) -> Result<GivePlan, PrivError> {
-        let (root, ids) = (Arc::clone(&self.root), self.ids);
-        joined(ferrobase_spawn::spawn_blocking(move || uids::give(&root, &target, to, &ids)).await)
+        let (root, ids, stats) = (Arc::clone(&self.root), self.ids, self.read_stats());
+        joined(ferrobase_spawn::spawn_blocking(move || uids::give_counted(&root, &target, to, &ids, stats.as_deref())).await)
     }
 
     /// Starts the child of `form` for the session `session` (ruling 38): the form's checks, the `busy` check of its
     /// slot, its cgroup with its limits, the start, and `cgroup.procs`. Gives its id and the started child.
-    pub fn spawn(&self, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
+    pub async fn spawn(&self, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
+        let checked = self.check(form).await?;
+        self.start_checked(session, form, checked)
+    }
+
+    /// The checks of [`Engine::spawn`] before the start: the spec of `form`, and the binary of `bin/` that it names.
+    /// Checklist 14: a binary of `bin/` passes its checks at this spawn, and the child starts from the file that
+    /// passed. The first hash of a large binary takes time: it runs on a blocking thread (M-2).
+    pub async fn check(&self, form: &SpawnForm) -> Result<Checked, PrivError> {
         let spec = child_spec(form, &self.layout, &self.ids)?;
+        let exec = match form.binary() {
+            Some(hash) => {
+                let (root, binaries, hash, owner) = (Arc::clone(&self.root), Arc::clone(&self.binaries), hash.clone(), self.binary_owner());
+                Some(joined(ferrobase_spawn::spawn_blocking(move || binaries.check(&root, &hash, owner)).await)?)
+            }
+            None => None,
+        };
+        self.check_gate().await;
+        Ok(Checked { spec, exec })
+    }
+
+    /// The wait of a check at its gate (a test seam): none in production.
+    async fn check_gate(&self) {
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = &self.check_gate {
+            let _ = self.events.send(RunEvent::CheckWaits);
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
+    /// This engine with a gate that each check of a form waits on after the hash of its binary (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_check_gate(mut self, gate: Option<Arc<tokio::sync::Semaphore>>) -> Engine {
+        self.check_gate = gate;
+        self
+    }
+
+    /// The rest of [`Engine::spawn`] after [`Engine::check`], with no wait: the `busy` check of the slot, the table
+    /// entry, the cgroup and the start.
+    pub fn start_checked(&self, session: u64, form: &SpawnForm, checked: Checked) -> Result<(u64, Started), PrivError> {
+        let Checked { spec, exec } = checked;
         let slot = if self.ids.range.is_some() { form.slot() } else { None };
         let id = {
             let mut table = lock(&self.table);
@@ -226,7 +346,13 @@ impl Engine {
             _ => None,
         };
         // `start` releases the slot and the entry itself, on each path (fix round 2, N4).
-        let started = child::start(&spec, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), on_exit, on_free)?;
+        let program = exec.map_or(child::Program::Path, |file| child::Program::Verified { file });
+        // M-1: each spawn holds the lock, so the copy of the descriptor of a binary that one child inherits is never
+        // open while another child forks.
+        let started = {
+            let _spawns = self.exec_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            child::start(&spec, program, cgroup, Arc::clone(&self.timer), self.events.clone(), self.start_fault(), (on_exit, on_free))?
+        };
         if let Some(entry) = lock(&self.table).children.get_mut(&id) {
             entry.control = Some(started.control.clone());
         }
@@ -297,7 +423,7 @@ impl Engine {
     /// [`reap::REAP_WAIT`]), so that a start after it does not find the data directory lock of a dying shard. The
     /// helper's `Hello` and the direct start both reap through this.
     pub async fn reap(&self) -> Vec<u32> {
-        let reaped = reap::reap(&self.root, &self.root_path, self.ids).await;
+        let reaped = reap::reap(&self.root, &self.root_path, self.ids, self.read_stats()).await;
         let all: Vec<reap::Killed> = reaped.shards.iter().chain(&reaped.group_wait).copied().collect();
         reap::wait_gone(&all).await;
         reaped.shards.into_iter().map(|one| one.pid).collect()
@@ -349,7 +475,7 @@ impl Engine {
         if max_mb > MAX_SEAL_MB {
             return Err(PrivError::Code(Code::Limit));
         }
-        let bounds = SealBounds::of(max_mb, self.seal_entries());
+        let bounds = SealBounds::of(max_mb, self.seal_entries(), self.read_stats());
         // The slot of the build is busy for the whole seal: no job starts on it and opens a file of a part that is not
         // locked yet (fix round 2, N2).
         let slot = {
@@ -397,14 +523,29 @@ impl Engine {
         )
     }
 
-    /// The names of `builds/`, at most 10 000; another entry is not listed.
+    /// The names of `builds/`, at most 10 000; another entry is not listed. The read stops after 10 001 names, so with
+    /// more entries the list holds the lowest names of those that were read, not of the whole directory: which builds it
+    /// holds depends on the order in which the file system gives the names, and can differ between two calls. Effect over
+    /// the bound: the sweep does not delete a build that is not listed, the start does not delete an unfinished build that
+    /// is not listed, and `restore_build` answers that such a build is gone, so the open builds it again.
     pub async fn list_builds(&self) -> Result<Vec<BuildName>, PrivError> {
-        let (root, ids) = (Arc::clone(&self.root), self.ids);
+        let (root, ids, stats) = (Arc::clone(&self.root), self.ids, self.read_stats());
         joined(
             ferrobase_spawn::spawn_blocking(move || {
                 let builds = builds_dir(&root, &ids)?;
-                let names = fsat::names(&builds).map_err(|error| io_code("listBuilds", &error))?;
-                let mut out: Vec<BuildName> = names.iter().filter_map(|name| BuildName::parse(&fsat::text_of(name))).collect();
+                // Ruling 36 of plan 9-3: batches of at most LIST_BATCH names, and the read stops at MAX_LIST + 1 names
+                // (an entry past them is not read), so no read lists a large `builds/` whole.
+                let listed = |error: io::Error| io_code("listBuilds", &error);
+                let mut batches = fsat::Batches::open(&builds, stats.as_deref()).map_err(listed)?;
+                let (mut read, mut out) = (0_usize, Vec::new());
+                while read <= MAX_LIST {
+                    let batch = batches.next_at_most(MAX_LIST + 1 - read).map_err(listed)?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    read += batch.len();
+                    out.extend(batch.iter().filter_map(|name| BuildName::parse(&fsat::text_of(name))));
+                }
                 out.sort();
                 out.truncate(MAX_LIST);
                 Ok(out)
@@ -467,8 +608,8 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, mut bounds: Sea
     // Each directory is locked (of root, 0555; the top 0755 until its rename) before its entries are listed: a process
     // of the job can then add no entry to a part that is sealed (security review, fix 4). A refused tree stays locked;
     // `DeleteBuild` removes it.
-    let mut entries = Vec::new();
-    seal_tree(&dir, owner, 0, b"", &mut entries, &mut bounds)?;
+    let mut hash = TreeHash::new();
+    seal_tree(&dir, owner, 0, b"", &mut hash, &mut bounds)?;
     let bytes = match fsat::read_at(&dir, OsStr::new(BUILD_JSON), MAX_BUILD_JSON) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(PrivError::Code(Code::BadName)),
@@ -482,7 +623,7 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, mut bounds: Sea
     let inputs = manifest.get("inputs").cloned().unwrap_or(Value::Null);
     // The job wrote `build.json`, so its `buildId` is a claim only: the key names the sealed bytes (the carried finding
     // of the Task 3b review). An equal key is then an equal tree, and the drop of the new copy below loses nothing.
-    let key = BuildKey::of(&tree_id(&mut entries), &inputs).ok_or(PrivError::Code(Code::BadName))?;
+    let key = BuildKey::of(&hash.finish(), &inputs).ok_or(PrivError::Code(Code::BadName))?;
     let exists = fsat::facts_at(&builds, OsStr::new(key.as_str())).map_err(|error| io_code("sealBuild", &error))?.is_some();
     if !exists {
         nix::fcntl::renameat(&tmp, BUILD_OUT, &builds, key.as_str()).map_err(|errno| io_code("sealBuild", &fsat::io_error(errno)))?;
@@ -507,31 +648,50 @@ fn opened_dir(dir: &OwnedFd, name: &OsStr, found: &Facts) -> Result<OwnedFd, Pri
     Ok(child)
 }
 
-/// One entry of a sealed tree: its path below the tree, with `/`, and for a file its size and the SHA-256 of its bytes.
-struct TreeEntry {
-    path: Vec<u8>,
-    file: Option<(u64, [u8; 32])>,
-}
-
 /// The first bytes of the hash of a tree: a change of the form of the hash gives other ids.
 const TREE_ID_TAG: &[u8] = b"ferrobase-router sealed tree 1\0";
 
-/// The id of a sealed tree: the lower hex SHA-256 of each entry in the order of its path, each as a kind byte (`d` or
-/// `f`), the length and the bytes of its path, and for a file its size and its SHA-256. `build.json` is an entry too.
-fn tree_id(entries: &mut [TreeEntry]) -> String {
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut hasher = Sha256::new();
-    hasher.update(TREE_ID_TAG);
-    for entry in entries.iter() {
-        hasher.update(if entry.file.is_some() { b"f" } else { b"d" });
-        hasher.update(u64::try_from(entry.path.len()).unwrap_or(u64::MAX).to_be_bytes());
-        hasher.update(&entry.path);
-        if let Some((size, digest)) = &entry.file {
-            hasher.update(size.to_be_bytes());
-            hasher.update(digest);
+/// The id of a sealed tree while the seal walks it: the lower hex SHA-256 of each entry in the order of its whole path
+/// (bytes), each as a kind byte (`d` or `f`), the length and the bytes of its path, and for a file its size and its
+/// SHA-256. `build.json` is an entry too. The walk gives the entries in that order ([`seal_tree`]), so the hash holds
+/// no list of the tree (ruling 36 of plan 9-3); the id is the same as that of a sort of all the paths.
+struct TreeHash(Sha256);
+
+impl TreeHash {
+    /// The hash of a tree with no entry yet.
+    fn new() -> TreeHash {
+        let mut hasher = Sha256::new();
+        hasher.update(TREE_ID_TAG);
+        TreeHash(hasher)
+    }
+
+    /// Adds the entry `path`: a directory (`None`), or a file of its size and SHA-256.
+    fn add(&mut self, path: &[u8], file: Option<(u64, [u8; 32])>) {
+        self.0.update(if file.is_some() { b"f" } else { b"d" });
+        self.0.update(u64::try_from(path.len()).unwrap_or(u64::MAX).to_be_bytes());
+        self.0.update(path);
+        if let Some((size, digest)) = file {
+            self.0.update(size.to_be_bytes());
+            self.0.update(digest);
         }
     }
-    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+
+    /// The id: lower hex.
+    fn finish(self) -> String {
+        self.0.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// One step of the walk of a directory of the seal, in the order of the hash: the entry `name` itself, or (`tree`) the
+/// tree below the directory `name`.
+struct SealStep {
+    /// The bytes that order the step: the name, and for the tree below a directory the name and `/`. Each path of the
+    /// tree below `n` starts with `n/`, and no other name of the directory does, so this order of the steps is the
+    /// order of the whole paths (`a` < `a-c` < `a/b`, as `-` is below `/`).
+    order: Vec<u8>,
+    name: std::ffi::CString,
+    found: Facts,
+    tree: bool,
 }
 
 /// The bounds of one seal (fix round 1, I1): the sum of the file sizes, from the `fstat` of each file after its lock,
@@ -543,23 +703,36 @@ struct SealBounds {
     max_entries: usize,
     /// The names that the listings of the tree gave so far (each entry of the tree once, at its listing).
     listed: usize,
+    /// The counts of the directory reads, which a test owns.
+    stats: Option<Arc<ReadStats>>,
 }
 
 impl SealBounds {
-    /// The bounds of a seal with `builds.maxMb` = `max_mb` and at most `max_entries` entries.
-    fn of(max_mb: u64, max_entries: usize) -> SealBounds {
-        SealBounds { max_bytes: max_mb.saturating_mul(1 << 20), bytes: 0, max_entries, listed: 0 }
+    /// The bounds of a seal with `builds.maxMb` = `max_mb` and at most `max_entries` entries; `stats` gets the counts
+    /// of the directory reads.
+    fn of(max_mb: u64, max_entries: usize, stats: Option<Arc<ReadStats>>) -> SealBounds {
+        SealBounds { max_bytes: max_mb.saturating_mul(1 << 20), bytes: 0, max_entries, listed: 0, stats }
     }
 
-    /// The names of the directory `dir`, read with the room that the entry bound leaves for the whole tree; `limit` when
-    /// the directory has more. The read stops at the bound, so no listing holds more names than the bound.
+    /// The names of the directory `dir`, read in batches of at most [`fsat::LIST_BATCH`] names (ruling 36 of plan 9-3)
+    /// with the room that the entry bound leaves for the whole tree; `limit` when the directory has more. The read
+    /// stops at the bound, so the names that the open levels of the walk hold are never more than the bound.
     fn list(&mut self, dir: &OwnedFd) -> Result<Vec<std::ffi::CString>, PrivError> {
-        let room = self.max_entries.saturating_sub(self.listed);
-        let Some(names) = fsat::names_at_most(dir, room).map_err(|error| io_code("sealBuild", &error))? else {
-            return Err(PrivError::Code(Code::Limit));
-        };
-        self.listed = self.listed.saturating_add(names.len());
-        Ok(names)
+        let read = |error: io::Error| io_code("sealBuild", &error);
+        let mut batches = fsat::Batches::open(dir, self.stats.as_deref()).map_err(read)?;
+        let mut names = Vec::new();
+        loop {
+            let room = self.max_entries.saturating_sub(self.listed);
+            let batch = batches.next_at_most(room.saturating_add(1)).map_err(read)?;
+            if batch.is_empty() {
+                return Ok(names);
+            }
+            if batch.len() > room {
+                return Err(PrivError::Code(Code::Limit));
+            }
+            self.listed = self.listed.saturating_add(batch.len());
+            names.extend(batch);
+        }
     }
 
     /// Adds a file of `size` bytes; `limit` when the sum passes the bound.
@@ -605,14 +778,16 @@ fn joined_path(prefix: &[u8], name: &OsStr) -> Vec<u8> {
 /// Makes `dir` and the tree below it read-only of `owner`: `dir` first (0555, before its entries are listed), then each
 /// file 0444 and each directory the same way. A link, a hard-linked file or a special file is `bad_path`. Each file is
 /// changed through its own descriptor, opened with `O_NOFOLLOW | O_NONBLOCK` and checked again; after the lock its
-/// bytes are hashed through that descriptor into `entries` (with the path below `prefix`), each directory too. A tree
-/// over `bounds` (its bytes or its entries) is `limit`.
+/// bytes are hashed through that descriptor into `hash` (with the path below `prefix`), each directory too. The names
+/// of one directory are read in batches, then put in the order of the whole paths ([`SealStep`]), so the hash takes
+/// each entry in that order and no list of the tree is kept. A tree over `bounds` (its bytes or its entries) is
+/// `limit`.
 fn seal_tree(
     dir: &OwnedFd,
     owner: (u32, u32),
     depth: usize,
     prefix: &[u8],
-    entries: &mut Vec<TreeEntry>,
+    hash: &mut TreeHash,
     bounds: &mut SealBounds,
 ) -> Result<(), PrivError> {
     if depth >= MAX_DEPTH {
@@ -625,15 +800,29 @@ fn seal_tree(
     fsat::chmod_fd(dir, mode).map_err(|error| io_code("sealBuild", &error))?;
     // The bound counts the names of the whole tree, also those of the directories above that are not done yet (fix
     // round 3): a tree of many levels cannot hold the bound at each level.
+    let mut steps = Vec::new();
     for name in bounds.list(dir)? {
+        let Some(found) = fsat::facts_at(dir, fsat::os(&name)).map_err(|error| io_code("sealBuild", &error))? else { continue };
+        let order = name.to_bytes().to_vec();
+        if found.kind == Kind::Dir {
+            let mut below = order.clone();
+            below.push(b'/');
+            steps.push(SealStep { order: below, name: name.clone(), found, tree: true });
+        }
+        steps.push(SealStep { order, name, found, tree: false });
+    }
+    steps.sort_by(|a, b| a.order.cmp(&b.order));
+    for SealStep { name, found, tree, .. } in steps {
         let name = fsat::os(&name);
-        let Some(found) = fsat::facts_at(dir, name).map_err(|error| io_code("sealBuild", &error))? else { continue };
         let path = joined_path(prefix, name);
+        if tree {
+            let child = opened_dir(dir, name, &found)?;
+            seal_tree(&child, owner, depth + 1, &path, hash, bounds)?;
+            continue;
+        }
         let (fd, mode) = match found.kind {
             Kind::Dir => {
-                let child = opened_dir(dir, name, &found)?;
-                seal_tree(&child, owner, depth + 1, &path, entries, bounds)?;
-                entries.push(TreeEntry { path, file: None });
+                hash.add(&path, None);
                 continue;
             }
             Kind::File if found.nlink == 1 => {
@@ -653,7 +842,7 @@ fn seal_tree(
         fsat::chown_fd(&fd, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
         fsat::chmod_fd(&fd, mode).map_err(|error| io_code("sealBuild", &error))?;
         let file = file_digest(fd, found.id, bounds)?;
-        entries.push(TreeEntry { path, file: Some(file) });
+        hash.add(&path, Some(file));
     }
     Ok(())
 }

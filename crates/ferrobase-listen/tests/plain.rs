@@ -534,7 +534,7 @@ async fn a_front_stream_reaches_the_handler_with_its_peer_and_its_tls() {
     for (name, peer) in [(Some("mail.example.org"), "203.0.113.7:50123"), (None, "[2001:db8::1]:40000")] {
         let (mut client, server) = tokio::io::duplex(1024);
         let peer: SocketAddr = peer.parse().unwrap();
-        let front_tls = Some(FrontTls { server_name: name.map(str::to_owned) });
+        let front_tls = Some(FrontTls { server_name: name.map(str::to_owned), started: false });
         connections.send(Accepted { stream: Box::new(server), peer, front_tls }).await.unwrap();
         let mut greeting = [0_u8; 7];
         within(client.read_exact(&mut greeting)).await.unwrap().unwrap();

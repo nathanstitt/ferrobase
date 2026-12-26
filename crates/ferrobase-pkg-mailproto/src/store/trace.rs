@@ -484,9 +484,11 @@ mod tests {
             version: "TLSv1_3",
             cipher_suite: "TLS13_AES_128_GCM_SHA256",
             terminated_in_front: false,
+            started_in_front: false,
         };
         assert_eq!(received(Some(&tls)), format!("\tby {HOST} with ESMTPS (TLSv1.3 TLS13_AES_128_GCM_SHA256) id {ID};"));
-        let front = TlsInfo { server_name: None, version: "unknown", cipher_suite: "unknown", terminated_in_front: true };
+        let front =
+            TlsInfo { server_name: None, version: "unknown", cipher_suite: "unknown", terminated_in_front: true, started_in_front: false };
         assert_eq!(received(Some(&front)), format!("\tby {HOST} with ESMTPS (TLS terminated in front) id {ID};"));
         assert_eq!(received(None), format!("\tby {HOST} with ESMTP id {ID};"), "no TLS: no clause");
     }

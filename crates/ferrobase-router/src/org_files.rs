@@ -1,9 +1,10 @@
 //! The org files (plan 9-2, rulings 7, 10, 11 and 53): `<root>/orgs/<slug>/runtime/set.json` and
 //! `<root>/orgs/<slug>/runtime/operator.env`, which the build and the open of an org read.
 //!
-//! `set` holds the plan's `set`, `http.publicUrl` of the slug, the S3 prefixes of the org, and each process ceiling that
-//! is a key of the org ([`CEILINGS`]): the plan's value, else the default of the core with the sizes of the shard, so
-//! that a file of the org cannot raise it (prep R-4). `operator.env` is `FERROBASE_AUTH_URLS_RESET` of the app's
+//! `set` holds the plan's `set`, `http.publicUrl` (the verified primary custom host name of the org, else the slug host;
+//! plan 9-3, ruling 13), `supervisor.verifyName` (the slug host, plan 9-3 Q9), the S3 prefixes of the org, and each
+//! process ceiling that is a key of the org ([`CEILINGS`]): the plan's value, else the default of the core with the
+//! sizes of the shard, so that a file of the org cannot raise it (prep R-4). `operator.env` is `FERROBASE_AUTH_URLS_RESET` of the app's
 //! `resetPath` on the origin of the org (when the app has one; ruling R-9-3), then `<root>/operator.env` (all orgs),
 //! then `<root>/control/orgs/<slug>.env` (it wins; ruling 53), with the `FERROBASE_*` names only; the master key
 //! `FERROBASE_SECRET_KEY` is refused in both. The core takes the last line of a name, so each source wins over the
@@ -20,9 +21,13 @@ use std::{
 use sha2::{Digest as _, Sha256};
 
 use crate::{
+    fsat,
     settings::{PlanSettings, RouterSettings, Scheme, ShardsSettings},
     store::OrgRow,
 };
+
+/// The core key of the name that the DNS proof of a custom host name points to (plan 9-3, Q9). Only the router sets it.
+pub const VERIFY_NAME_KEY: &str = "supervisor.verifyName";
 
 /// The key of the URL template of a password reset link of the core.
 pub const RESET_URL_KEY: &str = "auth.urls.reset";
@@ -313,15 +318,24 @@ pub enum OrgFilesError {
 pub struct OrgFiles;
 
 impl OrgFiles {
-    /// The public URL of the org `slug`: `<router.publicScheme>://<slug>.<base>[:<router.publicPort>]`.
+    /// The public URL of the org `row`: `<router.publicScheme>://<host>[:<router.publicPort>]`, where the host is its
+    /// verified primary custom host name (plan 9-3, ruling 13), else `<slug>.<base>`.
     #[must_use]
-    pub fn public_url(slug: &str, settings: &RouterSettings) -> String {
+    pub fn public_url(row: &OrgRow, settings: &RouterSettings) -> String {
         let scheme = match settings.public_scheme {
             Scheme::Http => "http",
             Scheme::Https => "https",
         };
         let port = settings.public_port.map_or_default(|port| format!(":{port}"));
-        format!("{scheme}://{slug}.{}{port}", settings.base_domain)
+        let host = row.primary_host.clone().unwrap_or_else(|| OrgFiles::verify_name(row, settings));
+        format!("{scheme}://{host}{port}")
+    }
+
+    /// The slug host `<slug>.<base>` of the org `row`: the name that the DNS proof of each custom host name of the org
+    /// points to, given to the org as the core key `supervisor.verifyName` (plan 9-3, Q9).
+    #[must_use]
+    pub fn verify_name(row: &OrgRow, settings: &RouterSettings) -> String {
+        format!("{}.{}", row.slug, settings.base_domain)
     }
 
     /// The `set` of the org `row` of the plan `plan`, with the values `env` of its env sources (by env name).
@@ -347,7 +361,8 @@ impl OrgFiles {
             let prefix = if base.is_empty() { row.id.clone() } else { format!("{base}/{}", row.id) };
             set.insert(group.prefix_key.to_string(), prefix);
         }
-        set.insert("http.publicUrl".to_string(), OrgFiles::public_url(&row.slug, settings));
+        set.insert("http.publicUrl".to_string(), OrgFiles::public_url(row, settings));
+        set.insert(VERIFY_NAME_KEY.to_string(), OrgFiles::verify_name(row, settings));
         set
     }
 
@@ -375,7 +390,7 @@ impl OrgFiles {
         // `<root>/operator.env` or `control/orgs/<slug>.env` after it wins, and the plan's `set` (a flag) wins over both.
         let mut env = String::new();
         if let Some(path) = settings.app_reset_paths.get(&row.app) {
-            env.push_str(&format!("{RESET_URL_ENV}={}{path}\n", OrgFiles::public_url(&row.slug, settings)));
+            env.push_str(&format!("{RESET_URL_ENV}={}{path}\n", OrgFiles::public_url(row, settings)));
         }
         env.extend(values.iter().map(|(name, value)| format!("{name}={value}\n")));
         Ok(OrgFilesContents { set: OrgFiles::set_of(row, plan, settings, &values), env })
@@ -414,13 +429,14 @@ impl OrgFiles {
             && same_file(&runtime.join(SET_FILE), set.as_bytes())
             && same_file(&runtime.join(ENV_FILE), contents.env.as_bytes());
         if same {
-            return Ok(false);
+            return empty_move_dir(&org);
         }
         for dir in &dirs {
             private_dir(dir)?;
         }
         write_atomic(&runtime.join(SET_FILE), set.as_bytes(), None)?;
         write_atomic(&runtime.join(ENV_FILE), contents.env.as_bytes(), None)?;
+        empty_move_dir(&org)?;
         Ok(true)
     }
 
@@ -478,8 +494,44 @@ impl OrgFiles {
         }
         write_atomic(&runtime.join(SET_FILE), set_text(&contents.set).as_bytes(), fault)?;
         write_atomic(&runtime.join(ENV_FILE), contents.env.as_bytes(), fault)?;
+        empty_move_dir(&org)?;
         Ok((hash_of(&contents), contents))
     }
+}
+
+/// The name of the directory of the snapshot of a move in `orgs/<slug>/tmp/` (9-3 ruling 24 (b)).
+const MOVE_DIR: &str = "move";
+
+/// Makes `<org>/tmp/move/` an empty directory of the router's uid with mode 0700, before the give of an open (9-3
+/// ruling 24 (b)): the give takes it to the slot with the tree, and the snapshot of a move into it then passes the check
+/// of the shard (`check_snapshot_dir`: an empty 0700 directory of the shard's uid). A `move/` that is not such a
+/// directory (one that holds files, a link, a file) is removed first, by descriptor with no follow of a link. True
+/// when it wrote.
+///
+/// # Errors
+///
+/// [`OrgFilesError::Dir`].
+fn empty_move_dir(org: &Path) -> Result<bool, OrgFilesError> {
+    let tmp = org.join("tmp");
+    let bad = |source: io::Error| OrgFilesError::Dir { path: tmp.join(MOVE_DIR), source };
+    let name = std::ffi::OsStr::new(MOVE_DIR);
+    let parent = fsat::open_dir_path(&tmp).map_err(bad)?;
+    let found = fsat::facts_at(&parent, name).map_err(bad)?;
+    let euid = nix::unistd::geteuid().as_raw();
+    if let Some(facts) = found
+        && facts.kind == fsat::Kind::Dir
+        && facts.mode & 0o7777 == 0o700
+        && facts.uid == euid
+        && fsat::names_first(&fsat::open_dir(&parent, name).map_err(bad)?, 1).map_err(bad)?.is_empty()
+    {
+        return Ok(false);
+    }
+    fsat::remove_tree(&parent, name).map_err(bad)?;
+    fsat::mkdir_at(&parent, name, 0o700).map_err(bad)?;
+    // `mkdir` takes the umask off; the mode is set again on the new directory, by its descriptor.
+    fsat::chmod_fd(fsat::open_dir(&parent, name).map_err(bad)?, 0o700).map_err(bad)?;
+    std::fs::File::from(parent).sync_all().map_err(bad)?;
+    Ok(true)
 }
 
 /// The directory `orgs/<slug>/runtime/` of `root`.

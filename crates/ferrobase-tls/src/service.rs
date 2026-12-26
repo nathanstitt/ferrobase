@@ -61,6 +61,9 @@ pub struct TlsConfig {
     /// The packages that are active at this start. A row of `_tls_names` of another package (removed or inactive) stays
     /// in the table, but its name is not served and gets no order.
     pub packages: Vec<String>,
+    /// The most names that packages can ask for at run time: `serve` gives [`MAX_DYNAMIC_NAMES`]; another caller gives
+    /// its own bound (plan 9-3, ruling 5).
+    pub max_names: usize,
 }
 
 /// The first renewal back-off (ruling 16): 5 min; each next one is twice as long.
@@ -69,7 +72,8 @@ pub const BACKOFF_FIRST_MS: i64 = 5 * 60 * 1000;
 pub const BACKOFF_MAX_MS: i64 = 6 * 60 * 60 * 1000;
 /// The time between two reads of the files (ruling 19).
 pub const FILES_CHECK_MS: i64 = 5 * 60 * 1000;
-/// The most names that packages can ask for at run time (ruling 15): each is one ACME order and one renewal task.
+/// The most names that packages can ask for at run time in `serve` (ruling 15): each is one ACME order and one renewal
+/// task. Another caller sets its own bound in [`TlsConfig::max_names`].
 pub const MAX_DYNAMIC_NAMES: usize = 1000;
 
 /// What each task shares: the clock, the resolver, the stop flag and the counts that the tests wait on.
@@ -77,7 +81,9 @@ struct Core {
     clock: Arc<dyn Clock>,
     resolver: CertResolver,
     stop: watch::Sender<bool>,
-    /// The count of sleeps that a renewal task entered (a renewal sleep or a back-off sleep).
+    /// False while the orders are held ([`Tls::start_held`]).
+    allowed: watch::Sender<bool>,
+    /// The count of waits that a renewal task entered (a renewal sleep, a back-off sleep, or the wait of a held order).
     waiting: watch::Sender<usize>,
     /// The count of failed orders.
     failures: watch::Sender<u64>,
@@ -114,6 +120,17 @@ impl Core {
         self.waiting.send_modify(|count| *count += 1);
         self.until_stop(sleep).await.is_some()
     }
+
+    /// Waits until orders are allowed; `false` when the stop comes first. A wait counts as a sleep.
+    async fn orders_allowed(&self) -> bool {
+        let mut allowed = self.allowed.subscribe();
+        if *allowed.borrow() {
+            return true;
+        }
+        self.waiting.send_modify(|count| *count += 1);
+        // The sender lives in `self`.
+        self.until_stop(allowed.wait_for(|allowed| *allowed)).await.is_some()
+    }
 }
 
 /// The names that packages asked for, and the order task of each name (ACME mode). The lock is never held across an
@@ -136,6 +153,8 @@ struct NameWork {
     /// The store behind its gate (both modes).
     store: Arc<GateStore>,
     names: Arc<Mutex<Names>>,
+    /// [`TlsConfig::max_names`].
+    max_names: usize,
 }
 
 /// The TLS service.
@@ -160,7 +179,25 @@ impl Tls {
     /// Files: the error of the source or of the checks (`Chain`, `Key`, `KeyMismatch`, `NotNamed(domain)`, `Ended`,
     /// `NotYetValid`). Both modes: `Store`.
     pub async fn start(config: TlsConfig) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
-        let TlsConfig { domains, mode, clock, packages } = config;
+        Tls::start_with(config, true).await
+    }
+
+    /// As [`Tls::start`], but no certificate is ordered until [`Tls::allow_orders`]: for a caller that still releases
+    /// names after the start. The stored certificates are served, and a name can be asked for and released.
+    ///
+    /// # Errors
+    /// As [`Tls::start`].
+    pub async fn start_held(config: TlsConfig) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
+        Tls::start_with(config, false).await
+    }
+
+    /// Ends the hold of [`Tls::start_held`]: each name that waits is ordered. With no hold it changes nothing.
+    pub fn allow_orders(&self) {
+        self.core.allowed.send_replace(true);
+    }
+
+    async fn start_with(config: TlsConfig, allowed: bool) -> Result<(Arc<Tls>, TlsGuard), TlsError> {
+        let TlsConfig { domains, mode, clock, packages, max_names } = config;
         let mut names: Vec<String> = Vec::new();
         for domain in &domains {
             let name = normalise(domain);
@@ -172,6 +209,7 @@ impl Tls {
             clock,
             resolver: CertResolver::new(names.clone()),
             stop: watch::channel(false).0,
+            allowed: watch::channel(allowed).0,
             waiting: watch::channel(0).0,
             failures: watch::channel(0).0,
             checks: watch::channel(0).0,
@@ -226,8 +264,14 @@ impl Tls {
                 (tasks, None, gate)
             }
         };
-        let work =
-            NameWork { core: Arc::clone(&core), acme, challenges: challenges.clone(), store: gate, names: Arc::new(Mutex::new(state)) };
+        let work = NameWork {
+            core: Arc::clone(&core),
+            acme,
+            challenges: challenges.clone(),
+            store: gate,
+            names: Arc::new(Mutex::new(state)),
+            max_names,
+        };
         let tls =
             Arc::new(Tls { core, challenges, reload, forwarders: Mutex::default(), work, changes: Arc::new(tokio::sync::Mutex::new(())) });
         Ok((Arc::clone(&tls), TlsGuard { tls, tasks }))
@@ -243,7 +287,7 @@ impl Tls {
     ///
     /// # Errors
     /// `BadName`; `NamesFixed` in the files mode; `NotOwned` for a stored name of another package that the start did not
-    /// serve (its own package gets it back with no second row); `TooManyNames` past `MAX_DYNAMIC_NAMES`; `Store`;
+    /// serve (its own package gets it back with no second row); `TooManyNames` past `TlsConfig::max_names`; `Store`;
     /// `Stopped`.
     pub async fn request_name(&self, name: &str, package: &str) -> Result<watch::Receiver<Option<Certified>>, TlsError> {
         let name = checked_name(name)?;
@@ -366,7 +410,7 @@ impl NameWork {
             Some(stored) if stored.package != package => return Err(TlsError::NotOwned),
             Some(_) => {}
             None => {
-                if self.names().owners.len() >= MAX_DYNAMIC_NAMES {
+                if self.names().owners.len() >= self.max_names {
                     return Err(TlsError::TooManyNames);
                 }
                 let row = NameRow { name: name.clone(), package: package.clone(), added_at_ms: self.core.clock.now_ms() };
@@ -684,6 +728,9 @@ impl Renewal {
             let now = self.core.clock.now_ms();
             let due = current.map_or(now, |(not_before, not_after)| renew_at(not_before, not_after)).max(earliest);
             if due > now && !self.core.sleep_until(due).await {
+                return;
+            }
+            if !self.core.orders_allowed().await {
                 return;
             }
             let Some(turn) = self.core.until_stop(self.acme.order.lock()).await else {

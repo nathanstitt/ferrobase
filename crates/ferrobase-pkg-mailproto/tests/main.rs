@@ -4,6 +4,7 @@ mod after_commit;
 mod audit;
 mod auth_results;
 mod auth_spike;
+mod claim;
 mod decl;
 mod deliver;
 mod dns;

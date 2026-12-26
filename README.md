@@ -3114,6 +3114,7 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - PDF, DOCX, XLSX, XLS, PPTX, EPUB, RTF, HTML, Markdown, CSV, TSV, ODT, ODS and ODP go to the convert worker (see "Convert") in its **background pool**: `convert.backgroundWorkers` (default 1) workers, and one background call at a time for each org. A full pool makes the job leave the row null and try again when a place is free. No text is lost.
 - The worker has the limits of "Convert" (`convert.memoryMb`, `convert.cpuMs`, the read limit and the seccomp filter on Linux), and the wall time `extract.timeout`. A part above `extract.maxInputBytes` is not sent. The text is cut at `maxIndexedTextBytes`. A failure gives no text for that part and one `debug` line `mail_extract_failed` with the type and the reason kind (`timeout`, `output`, `crash`, `refused`). It never fails a delivery.
 - On macOS (development only) the worker has no memory limit, no read limit and no seccomp filter. Deploy on Linux.
+- On macOS (development only) a bin/ binary is checked, then started by path: the owner of bin/ can swap it in between. Deploy on Linux.
 - An app can add an extractor with the registry `mailproto.extract` (a function, 10 s). Its input is `{ type, name, size, bytes }` (`bytes` is base64 of the decoded part). A result `{ text }` wins over the built-in extractor; `undefined` passes the part on.
 
 **Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses. The reconciler deletes no draft. The reconciler also makes the six special folders of each new mailbox.
@@ -7355,7 +7356,7 @@ The other orgs are not touched. A close runs on a task of its own: if the superv
 
 If the stop of an org does not end in order (`stop_failed`), or the close panics, the shard quarantines the org and its data directory. It then closes the other orgs and exits with code 70. The data directory must not open again in that process.
 
-At SIGTERM or SIGINT the shard stops: it stops accepting on its three sockets and removes their files. It refuses each new open with `stopping`, waits up to 10 s for the boots that run, then closes each org in parallel as a close does, with a drain of 10 s. Then it exits with code 0. The exit code is 70 when the stop of an org failed, when a boot did not end in the wait, when the writer of an org died, or when the kept runtimes of the shard passed `shard.maxKeptRuntimes`. In each of these cases the shard also closes the other orgs first. The exit code is 1 for a failure at start.
+At SIGTERM or SIGINT the shard stops: it stops accepting on its three sockets and removes their files. It refuses each new open with `stopping`, waits up to 10 s for the boots that run, then closes each org in parallel as a close does, with a drain of 10 s. Then it exits with code 0. The exit code is 70 when the stop of an org failed, when a boot did not end in the wait, when the writer of an org died, or when the kept runtimes of the shard passed `shard.maxKeptRuntimes`. In each of these cases the shard also closes the other orgs first. Before the shard exits, it sends each answer of the config socket that is due (for example the `stop_failed` of a close), and a poll of `GET /org/events` that waits ends. A client that does not take its answer holds the exit for 10 s at most. The exit code is 1 for a failure at start.
 
 ### Read-only
 
@@ -7524,9 +7525,12 @@ On Linux (a release build, an org of the small test app of the router), a shard 
 - opens an org at its first request, and closes (parks) it when it is idle;
 - routes each HTTP request by its host name to the shard of its org, with the trusted `Ferrobase-Org` header;
 - builds the package set of each org (`ferrobase build --data`), and runs the package operations of an org;
-- makes a new org and its first superuser.
+- makes a new org and its first superuser;
+- can end TLS, with certificate files or with certificates from an ACME server (see "TLS");
+- serves custom host names and mail domains of the orgs, and routes mail connections and incoming mail to them;
+- moves an org between the shards of its host, and rolls out a new `ferrobase` binary org by org.
 
-The router does not end TLS, does not get certificates, does not serve custom host names, does not route mail, and does not move an org to another host. A TLS proxy in front of the router ends TLS. Part 9-3 adds TLS, ACME, custom host names, mail routing and moves.
+The router does not move an org to another host. With `router.tls.mode = "none"` (the default), a TLS proxy in front of the router ends TLS.
 
 ### Start it
 
@@ -7540,7 +7544,7 @@ The root must be an absolute path. It holds `router.toml` (see "`router.toml`").
 {"event":"ready","adminSocket":"/srv/ferrobase-router/control/admin.sock","httpAddress":"127.0.0.1:8080","reaped":[]}
 ```
 
-A second router on the same root does not start: the lock is held. The router never runs as root, in each mode: as root, the start fails. Only the root helper runs as root (see "The root helper").
+The line does not name the mail ports and `router.tls.httpBind`. The router binds all its public sockets before it starts TLS. A second router on the same root does not start: the lock is held. The router never runs as root, in each mode: as root, the start fails. Only the root helper runs as root (see "The root helper").
 
 ### The root directory
 
@@ -7548,8 +7552,9 @@ A second router on the same root does not start: the lock is held. The router ne
 |---|---|
 | `router.toml` | The settings. |
 | `operator.env` | The env values of all orgs (optional). |
-| `control/` | `router.sqlite` (the orgs, the operations and the events), `admin.sock`, `lock`, the log database `db/logs.sqlite`, the env file of each org `orgs/<slug>.env`, and the copies before each package operation `deploy/<slug>/pre-op-<n>/`. |
-| `orgs/<slug>/` | `data/` (the data directory of the org), `runtime/` (`set.json` and `operator.env` of the org), `tmp/`. |
+| `control/` | `router.sqlite` (the orgs, the operations, the events, the host names, the mail domains, the rollouts, the ACME account and the certificates), `admin.sock`, `lock`, the log database `db/logs.sqlite`, the env file of each org `orgs/<slug>.env`, the spool of incoming mail `spool/`, and the copies `deploy/<slug>/pre-op-<n>/` (package operation), `move-<id>/` (move) and `upgrade-<id>/` (rollout). |
+| `orgs/<slug>/` | `data/` (the data directory of the org), `runtime/` (`set.json` and `operator.env` of the org), `tmp/` (`tmp/move/` holds the snapshot of a move). |
+| `bin/` | The `ferrobase` binaries of the rollouts (see "Rollouts and `bin/`"). |
 | `builds/<key>/` | The sealed builds, read-only. |
 | `shards/<name>/` | `home/` and `tmp/` of a shard. |
 | `run/<shard>/<generation>/` | The three sockets of a shard, and beside it the pid file `<generation>.pid`. |
@@ -7615,10 +7620,19 @@ A key that the file does not know is a start error. A parse error names the line
 
 | Key | Default | Meaning |
 |---|---|---|
-| `bind` | required | The address of the plain HTTP front. |
+| `bind` | required | The address of the HTTP front. |
+| `tls` | `true` when `router.tls.mode` is not `none` | `true`: `bind` speaks TLS. `false`: `bind` speaks plain HTTP, for a proxy, while the mail ports use the certificates. |
 | `trustedProxy` | none | The CIDR ranges of the TLS proxies in front of the router. An IPv4 range wider than /8 and an IPv6 range wider than /16 are start errors. |
 | `maxConnections` | 10000 | The open connections of the front in all. |
 | `maxConnectionsPerAddress` | 256 | The open connections of one client address. At most `maxConnections`. An IPv6 address counts for its /64. |
+
+The tables of TLS and mail are in "TLS" and "The mail front". The other tables of the router:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `router.hostnames.perOrg` | 5 | The most custom host names of one org. |
+| `router.moves.concurrency` | 2 | The most moves at one time. |
+| `router.dns.resolver` | the resolver of the system | `ip:port` of the DNS server for the checks of host names and mail domains. |
 
 `[apps]`: each entry is `<name> = "<dir>"`, or a table `{ dir, resetPath }`. `dir` is the absolute path of the app directory. A name has the form of a slug. `resetPath` is the path template of the password reset link of the app: it starts with one `/`, holds `{token}` once after a `#` (in the fragment, so that the token never gets to the access log of a server), and has no scheme, no host, no whitespace and no `\`. Else the start fails. The router joins `resetPath` to the public origin of each org of the app, and writes it as the first line of the `operator.env` of the org: `FERROBASE_AUTH_URLS_RESET=https://acme.example.com/reset#token={token}`. The core takes the last line of a name, so a line of `<root>/operator.env` or of `control/orgs/<slug>.env` wins over it, and the plan's `set` wins over all. With no `resetPath`, the answer of `org create` has a token and no link.
 
@@ -7674,13 +7688,14 @@ Each key of a plan's `set` must be a key of the core (the router reads the list 
 The router writes the `set` of each org into `orgs/<slug>/runtime/set.json`. It holds:
 
 - the plan's `set`;
-- `http.publicUrl` = `<publicScheme>://<slug>.<baseDomain>[:<publicPort>]`;
+- `http.publicUrl` = `<publicScheme>://<slug>.<baseDomain>[:<publicPort>]`, or the same with the primary custom host name of the org;
+- `supervisor.verifyName` = `<slug>.<baseDomain>` (only the router sets this key);
 - `backup.s3.prefix` = `<plan prefix>/<org id>`, or `<org id>` when the plan has no prefix, when the plan's `set` or the env sources of the org set `backup.target` to `s3` or give a `backup.s3.*` key. `files.s3.prefix` has the same rule with `files.store` and the `files.s3.*` keys. Only these sources can hold the operator's S3 keys, so those keys never reach the objects of another org. An org with a local store gets no prefix, and its open logs no `files_s3_keys_unused` or `backup_s3_keys_unused`.
 - each process ceiling that is a key of the org (for example `sync.maxConnections`, `files.maxUploadMb`, `routes.calls`, `serverCode.jobConcurrency`, `serverCode.sharedIdleRuntimes`): the plan's value, else the default of the core. Thus a file of the org cannot raise it. The list is `CEILINGS` in `crates/ferrobase-router/src/org_files.rs`. Three ceilings are wall backstops: `serverCode.callWallLimitMs`, `serverCode.hookWallLimitMs` and `serverCode.transactionWallLimitMs`. When the plan does not give a backstop, the router calculates it from the plan's limit with the rule of the core. `serverCode.callWallLimitMs` is 3 × `serverCode.callLimitMs`. `serverCode.hookWallLimitMs` is `serverCode.transactionHookLimitMs`. `serverCode.transactionWallLimitMs` is 3 s, or `serverCode.transactionLimitMs` when that is larger. Thus a plan that raises a limit does not get a backstop below that limit, which the core refuses.
 
 The `operator.env` of the org is the reset link line (see `[apps]`), then `<root>/operator.env`, then `control/orgs/<slug>.env` (it wins). Only `FERROBASE_*` lines are kept. At least one of the two sources must exist, and each must be a regular file of the router's uid with the mode 0600 or 0400. Else the org does not open. `FERROBASE_SECRET_KEY` is refused in both: each org makes its own `secret.key`. Both files are written through a temp file, an fsync and a rename. A shard never owns `control/`, so a shard cannot change its own env source.
 
-`org plan <slug> <plan>` changes the plan in the store only. The new plan applies at the next open of the org: when it gives other org files, that open builds first (see "Builds"). `org plan <slug> <plan> --now` closes the org, builds it and opens it. The org is offline for the build.
+`org plan <slug> <plan>` changes the plan in the store only. The new plan applies at the next open of the org: when it gives other org files, that open builds first (see "Builds"). `org plan <slug> <plan> --now` applies the plan at once. An open org moves (see "Moves"): its requests wait for the build.
 
 ### The CLI
 
@@ -7701,9 +7716,14 @@ sudo -u ferrobase-router ferrobase-router --root /srv/ferrobase-router org list
 | `org plan <slug> <plan> [--now]` | Gives the org another plan. |
 | `org package <slug> <command> …` | A package operation (see "Package operations"). |
 | `org events <slug>` | The events of the org: the changes of the admin ops (for example `suspended`, `hidden`, `plan`); `open`, `close`, `park` and `crash`; `operation_started` and `operation_ended` of a package operation (`{"id","op","state"}`); and `refused` with the reason of a refused open (for example `operation`, `no_build`, `back_off`, `shard_refused`). A `refused` row comes once for a reason until the org opens again. |
+| `org move <slug> [--shard <name>]` | Moves an open org to another shard (see "Moves"). |
+| `org hostname add\|verify\|remove\|primary\|list` | The custom host names of an org (see "Custom host names"). |
+| `org domain add\|verify\|remove\|list` | The mail domains of an org (see "Mail domains"). |
+| `shard drain <name>` | Moves each org of the shard to another shard, then stops the shard. |
+| `upgrade start\|status\|halt\|resume\|revert` | A rollout of a new binary (see "Rollouts and `bin/`"). |
 | `shard list` | The shards: for each one its `name`, its key (`app` and the `binary` SHA-256), `generation`, `pid`, `slot` (`Helper` mode), `shared`, `cap`, `orgs`, `full` (it holds `cap` orgs, or it answered that it is full) and `ending` (it ended or stops; no org goes there). |
 
-A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`, not first a hyphen). These slugs are reserved: `admin`, `www`, `services`, `imap`, `smtp`, `api`, `mail`, `mx`, `archived`, `autoconfig`, `autodiscover`, `mta-sts`, and each slug that starts with `archived-`. A slug is never free again: a deleted or purged org keeps its row. A purge that a restart cut goes on at the next start. The body of an admin request is at most 64 KiB, and the head and the body of a request must come in 30 s. The op itself has no time limit: a build or a package operation can run for longer.
+A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`) and is a DNS label, so no hyphen is first or last. These slugs are reserved: `admin`, `www`, `services`, `imap`, `smtp`, `api`, `mail`, `mx`, `archived`, `autoconfig`, `autodiscover`, `mta-sts`, and each slug that starts with `archived-`. A slug is never free again: a deleted or purged org keeps its row. A purge that a restart cut goes on at the next start. The body of an admin request is at most 64 KiB, and the head and the body of a request must come in 30 s. The op itself has no time limit: a build or a package operation can run for longer.
 
 ### Create an org
 
@@ -7716,14 +7736,15 @@ A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`, n
 | `<slug>.<base>` | The org. |
 | `<base>` | 307 to `router.apexRedirect`, or a fixed page. |
 | `www.<base>` | 308 to the base domain. |
-| A host outside the base domain | 421 `unknown_host`. |
+| A verified custom host name | The org of the name. |
+| Another host outside the base domain | 421 `unknown_host`. |
 | An unknown, suspended, archived, purging, reserved or hidden slug, a name that is not a slug, and a name of more than one label below the base | One fixed 404 page, with the same bytes and headers for each. No open and no extra work. |
 
 The org comes only from `Host`: two `Host` headers, none, a bad one, or an absolute URI whose authority is not `Host` is 400. A port and one last dot are removed, and letters are made lower case. `CONNECT` gets 405.
 
 ### The front
 
-`router.http.bind` serves plain HTTP. A TLS proxy in front of it ends TLS. The front refuses each request of a peer that is not loopback and not in `trustedProxy` with 403 `insecure_transport`, before any lookup of the org.
+`router.http.bind` serves TLS or plain HTTP (see `router.http.tls`). With TLS, `X-Forwarded-For` is the TCP peer, `X-Forwarded-Proto` is `https`, `trustedProxy` has no effect, and each answer with no `Strict-Transport-Security` gets `max-age=31536000`. With plain HTTP, a TLS proxy in front of the router ends TLS. Then the front refuses each request of a peer that is not loopback and not in `trustedProxy` with 403 `insecure_transport`, before any lookup of the org. The rules below apply to plain and TLS connections, with the differences above.
 
 **Note:** a TLS proxy on loopback must be listed in `trustedProxy`. Else the front does not read its `X-Forwarded-For`, so each client counts as the proxy's address.
 
@@ -7734,6 +7755,238 @@ The front holds a pool of idle connections to the HTTP socket of each shard (`sh
 When the shard answers with its own 421 `misdirected` or 503 `closing` (marked with `Ferrobase-Shard-Answer: 1`), the front waits for the close and looks up the org once more. It does this only when no byte of the request body went to the shard; else the answer is 503 with `Retry-After: 2`. An app's own 421 or 503 passes on.
 
 The start reads `RLIMIT_NOFILE`, and logs one `warn` line (`nofile_low`) when it is lower than 3 × (`maxConnections` + `shards.max` × `poolPerShard`). With the default caps that is 31 536, and the default soft limit of systemd is 1024, so the router unit sets `LimitNOFILE=65536` (see "The systemd units"). The router does not lower its caps by itself: when you raise a cap, raise `LimitNOFILE` too.
+
+### TLS
+
+```toml
+[router.tls]
+mode = "acme"
+email = "ops@example.com"
+challenge = "tls-alpn-01"
+
+[router.http]
+bind = "0.0.0.0:443"
+```
+
+| Key of `[router.tls]` | Default | Meaning |
+|---|---|---|
+| `mode` | `none` | `none`, `files` or `acme`. A key of another mode, and an unknown key, are start errors. |
+| `certFile`, `keyFile` | required with `files` | Absolute paths of the certificate chain and the key. |
+| `directory` | Let's Encrypt | The `https` URL of the ACME directory (`acme` only). |
+| `email` | none | The contact of the ACME account (`acme` only). |
+| `challenge` | `tls-alpn-01` | `tls-alpn-01` or `http-01` (`acme` only). |
+| `httpBind` | none | A plain HTTP address. It is required with `http-01`, and is not permitted with `none`. |
+| `maxNames` | 20000 | The most names with a certificate. |
+
+The router offers TLS 1.2 and 1.3, with the ALPN names `http/1.1` and `acme-tls/1`. A handshake has 10 s. The connection caps count a connection before its handshake.
+
+With `tls-alpn-01`, the ACME server connects to port 443 of each name. Thus `router.http.bind` must be on port 443, or port 443 must lead to it, with `router.http.tls` on. With `http-01`, port 80 must lead to `httpBind`.
+
+`httpBind` answers `/.well-known/acme-challenge/<token>` for each host. It sends each other request of a host of the base domain, or of a verified custom host name, to `https://<host>[:<publicPort>]<path>` with 308. Other hosts get 421.
+
+**Files mode.** The certificate must cover `<base>` and `*.<base>`, else the start fails. The key must have no access for the group and others, and the certificate must have no write access for them. Each file is at most 1 MiB. The router reads the files again every 5 minutes. A bad new pair keeps the last good pair. Custom host names need `acme` mode, or a proxy in front of a plain front. In `files` mode with TLS on the front, their commands get `not_configured`.
+
+**ACME mode.** The router gets one certificate for each name. It does not use a wildcard certificate or the DNS-01 challenge. At a start, it orders no certificate until the work of the start ended (a cut operation is restored, and a cut purge ends), so it never orders a name that this work releases. The names are:
+
+- `<base>` and `www.<base>`;
+- `<slug>.<base>` of each active or suspended org that is not hidden;
+- `router.mail.mxHostname`;
+- each verified custom host name, and `mail.<domain>` of each verified mail domain.
+
+A TLS connection for an unknown name never starts an order. When the TLS service refuses the name of a new org, the org stays active with no certificate, and the router writes one `error` line. A restart of the router asks again.
+
+**Rate limit.** Let's Encrypt gives about 50 new certificates for each registered domain in one week. Each org is one certificate. When you make more orgs than that, use `files` mode with a wildcard certificate.
+
+**Warning:** the TLS keys, the key of the ACME account and the certificates are in `control/router.sqlite` with no encryption. The directory `control/` has the mode 0700 and the file 0600. A backup of the root holds these keys. Protect it.
+
+### Custom host names
+
+An org can have names outside the base domain.
+
+```bash
+ferrobase-router --root /srv/ferrobase-router org hostname add acme crm.customer.test
+ferrobase-router --root /srv/ferrobase-router org hostname verify acme crm.customer.test
+ferrobase-router --root /srv/ferrobase-router org hostname primary acme crm.customer.test
+```
+
+The answer of `add` gives the DNS records. The owner of the name makes one of these two records:
+
+| Type | Name | Value |
+|---|---|---|
+| `CNAME` | `<name>` | `<slug>.<base>` |
+| `TXT` | `_ferrobase.<name>` | `ferrobase-verify=<slug>.<base>` |
+
+With the `TXT` record only, the name also needs an `A` or `AAAA` record that leads to the router.
+
+A name is lower case, with no last dot, at most 253 characters and at least 2 labels. It is not an IP address, not the base domain or a name below it, and not `router.mail.mxHostname`. The error codes are `invalid_hostname`, `under_base`, `hostname_taken`, `limit`, `unknown_name`, `not_verified`, `dns_failed` and `not_configured`.
+
+A new name is `pending`. The router checks a pending name every hour and a verified name every 24 hours. `verify` checks at once. Only a definite DNS answer changes the state: a failed lookup changes nothing. After 3 definite "no" answers in sequence, a verified name goes back to `pending`, its certificate is released, and the router writes the event `hostname_lost`. A pending row that is 7 days old can be replaced by an `add` of another org. A verified name moves to another org only by a `verify` of the org that the DNS names.
+
+`primary` makes a verified name the public URL of the org, also in the password reset link. It applies at the next open of the org (`org plan <slug> <plan> --now` does it at once). `org hostname primary <slug> --clear` removes it. `<slug>.<base>` continues to serve the org. A hidden org keeps its names, but they get 404 and no certificate. A purge removes them.
+
+### Mail domains
+
+`org domain add <slug> <domain>` adds a domain whose mail goes to the org. `router.mail.mxHostname` is required. The owner of the domain makes **both** records:
+
+| Type | Name | Value |
+|---|---|---|
+| `MX` | `<domain>` | the value of `router.mail.mxHostname` |
+| `TXT` | `_ferrobase.<domain>` | `ferrobase-verify=<slug>.<base>` |
+
+For mail clients that connect to `mail.<domain>`, also make an `A` or `AAAA` record of `mail.<domain>` that leads to the router.
+
+The rules of the names, the schedule of the checks and the event `mail_domain_lost` are as for custom host names. `router.mail.domainsPerOrg` limits the domains of one org. Only a verified domain gets mail. The error codes are `invalid_domain`, `under_base`, `domain_taken`, `limit`, `unknown_domain`, `dns_failed` and `not_configured`.
+
+The operator makes these records of the router:
+
+| Type | Name | Value |
+|---|---|---|
+| `A`, `AAAA` | `<base>` | the addresses of the router |
+| `A`, `AAAA` | `www.<base>` | the addresses of the router |
+| `A`, `AAAA` | `*.<base>` (or each `<slug>.<base>`) | the addresses of the router |
+| `A`, `AAAA` | `<mxHostname>` | the addresses of the router |
+
+### Names that an org claims
+
+A package of an org can also add names. The router reads the events of each open org (`GET /org/events`), with the kinds `hostname` and `mail-domain`. A **claim** adds only a pending row, and the router checks it at once. A claim never verifies a name and never takes a name from another org. A **release** removes only a row of the same org. A claim of a hidden, archived or purging org is refused. The router takes at most 60 events of one org in one minute. It drops the others and writes a `warn` line.
+
+The mail package (`mailproto`) sends a release for each name that is no longer `active`, and then a claim for each new name, after each of its reconcile runs. These are the limits:
+
+- A domain with the status `failing` is released. The mail front then refuses its mail with 550, although a standalone `serve` accepts it. No code sets this status now.
+- A release can remove a row that the operator added, when the same name stops being active in the org.
+- The package keeps the sent names in memory, and an event arrives at most once. When an org closes or crashes before the router reads a release, the release is lost. Then remove the name with `org domain remove`. A lost or refused claim is sent again only at the next open of the org.
+
+### The mail front
+
+```toml
+[router.mail]
+mxHostname = "mx.example.com"
+
+[[router.mail.ports]]
+bind = "0.0.0.0:993"
+kind = "implicit"
+listener = "mailproto.imaps"
+
+[[router.mail.ports]]
+bind = "0.0.0.0:465"
+kind = "implicit"
+listener = "mailproto.submissions"
+
+[[router.mail.ports]]
+bind = "0.0.0.0:587"
+kind = "submission"
+listener = "mailproto.submission"
+
+[[router.mail.ports]]
+bind = "0.0.0.0:25"
+kind = "mx"
+listener = "mailproto.smtp"
+```
+
+| Key of `[router.mail]` | Default | Meaning |
+|---|---|---|
+| `mxHostname` | none | The host name of the MX. It has at least 2 labels. It is required with a `submission` or `mx` port. |
+| `maxConnections` | 10000 | The mail connections in all. |
+| `maxPerAddress` | 20 | The connections of one client address (IPv6: its /64) while the org is not known yet. At most `maxConnections`. |
+| `maxMessageMb` | 25 | The largest incoming message. At most `spoolMaxMb`. |
+| `spoolMaxMb` | 1024 | The most bytes of the spool. |
+| `domainsPerOrg` | 50 | The most mail domains of one org. |
+
+Each `[[router.mail.ports]]` has `bind` (`ip:port`), `kind` and `listener` (`<package>.<listener>`, a listener of a Rust package of the org). The mail ports need `router.tls.mode` `files` or `acme`.
+
+| Kind | Usual ports | What the router does |
+|---|---|---|
+| `implicit` | 993, 465 | Ends TLS, then gives the connection to the listener of the org. |
+| `submission` | 587 | Speaks SMTP until `STARTTLS`, ends TLS, then gives the connection to the listener. |
+| `mx` | 25 | Receives the message itself, then sends it to the listener of each org of the recipients. |
+
+**The org of a connection (`implicit` and `submission`)** comes only from the server name (SNI) of TLS: `<slug>.<base>`, a verified custom host name, or `mail.<domain>` of a verified mail domain. There is no routing by user name and no shared name such as `imap.<base>`. When the router cannot give the connection to the org, it answers `* BYE [UNAVAILABLE] Service not available` on a listener with a name that ends in `imap` or `imaps`, and `421 4.3.2 Service not available` on each other listener. The answer is the same for each cause. A name with no certificate fails the handshake. A connection waits up to 30 s for an org that opens or moves. A handshake has 30 s, and an idle connection closes after 30 minutes. The router counts no logins: the package does.
+
+On a `submission` port, before TLS, the router takes `EHLO`, `HELO`, `NOOP`, `RSET`, `QUIT` and `STARTTLS`, and offers no `AUTH`. Other commands get 530. It takes at most 10 commands of 512 bytes in 60 s.
+
+**Incoming mail (`mx`).** The router offers `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8` and `STARTTLS` (with the certificate of `mxHostname`), and no `AUTH`. `STARTTLS` is not required. A recipient of an unknown domain, or of a pending, hidden, archived or purging org, gets `550 5.7.1 Relaying denied`. A recipient of a suspended org gets `451 4.3.0`. A message has at most 100 recipients of 8 orgs, and a session at most 10 messages. A bare CR or LF in the message gets `554 5.6.0`, a message that is too large `552 5.3.4`, and a full spool `452 4.3.1`.
+
+The router writes each message into `control/spool/` (files 0600), and removes it before it answers. A start clears the spool. It sends the message to the orgs in parallel. An open has 60 s and the transfer 90 s. The answer to the sender is:
+
+| Answers of the orgs | Answer to the sender |
+|---|---|
+| All accept | 250 |
+| A 4xx answer, no answer in time, or no shard | 451 for the whole message. The sender tries again, so an org that accepted gets the message again. |
+| All refuse with 5xx | The first 5xx line |
+| Some accept, the others refuse with 5xx | 250. The router sends no bounce message. |
+
+**What a mail package must do:**
+
+- Remove duplicate messages by `Message-ID`.
+- Accept that an `mx` delivery is a plain session with the address of the client. It has no data about the TLS of the client. The router says the `EHLO` or `HELO` name of the client when that name is a DNS name or an address literal. Else it says the address literal of the client (`[192.0.2.1]`, `[IPv6:2001:db8::1]`). It never says the name of the router, because SPF of a null sender uses this name.
+- On a `StartTls` listener, when `TlsInfo.started_in_front` is true, send no greeting and offer no `STARTTLS`. The client sends `EHLO` again. `Conn::can_start_tls` is false.
+- Read the server name `-` as a plain connection.
+
+Of the listeners of `mailproto`, only `smtp` serves SMTP in this version. `submission`, `submissions` and `imaps` close each connection.
+
+### Moves
+
+A move puts an open org into another shard of the same host:
+
+```bash
+ferrobase-router --root /srv/ferrobase-router org move acme
+ferrobase-router --root /srv/ferrobase-router shard drain <name>
+```
+
+`org plan <slug> <plan> --now` and a rollout also move an open org. A closed org does not move. `shard drain` moves one org at a time, then stops the shard. No new org goes to a draining shard.
+
+A move does these steps: new requests wait, the org becomes read-only, a snapshot of its databases goes into `tmp/move/`, the requests in flight drain for at most 10 s, the source shard closes the org, the router keeps the snapshot in `control/deploy/<slug>/move-<id>/`, and the target shard opens the org (with a build when its inputs changed). The result is one of these:
+
+- `done`: the org is in the target shard.
+- `kept_old`: a step before the close failed. The org stays where it was.
+- `reverted`: the target did not open the org. The router put the database files back, and opened the org in the source. It keeps the snapshot for 7 days.
+
+When the restore fails too, the org is not available, and the router tries again every 30 s and at each start. A move to another binary also copies `files/` and `packages/`, at most `builds.copyMaxMb`. A restart resolves each move that a stop cut.
+
+**What clients see.** An HTTP request waits: a browser gets the "starting" page after 3 s, and another client gets 503 with `Retry-After: 2` after 30 s. A mail connection waits 30 s, then gets the refusal. Incoming mail gets 451 after 60 s. A write that arrives while the org is read-only is refused by the core.
+
+### Rollouts and `bin/`
+
+A rollout gives the orgs another `ferrobase` binary, one org after the other in the order of the slugs. Put the binary into `<root>/bin/` with the name `ferrobase-<SHA-256 of the file, 64 lower case hex>`:
+
+```bash
+# Helper mode: run as root.
+install -m 0755 -o root ./ferrobase "/srv/ferrobase-router/bin/ferrobase-$(sha256sum ./ferrobase | cut -d' ' -f1)"
+# Direct mode: run as the router's uid.
+install -m 0755 ./ferrobase "/srv/ferrobase-router/bin/ferrobase-$(sha256sum ./ferrobase | cut -d' ' -f1)"
+
+ferrobase-router --root /srv/ferrobase-router upgrade start --binary <sha256> --parallel 2
+ferrobase-router --root /srv/ferrobase-router upgrade status
+```
+
+In `Helper` mode `bin/` is 0755 of root. In `Direct` mode it is 0700 of the router's uid. A binary is a regular file of the owner of `bin/` (root in `Helper` mode, the router's uid in `Direct` mode), with no write bit for the group or others, no setuid or setgid bit and one link, on a file system with no `noexec`. The router checks its hash before it starts a shard from it. Only the owner of `bin/` can change these bytes.
+
+| Command | What it does |
+|---|---|
+| `upgrade start --binary <sha256> [--parallel <n>] [--orgs <slug>…]` | Starts a rollout. `n` is 2 by default, and at most `router.moves.concurrency`. With no `--orgs`, the orgs are all active orgs with another binary. |
+| `upgrade status` | The rollout and its orgs. |
+| `upgrade halt`, `upgrade resume` | Stops the rollout after the orgs in work, and continues it. |
+| `upgrade revert <slug>` | Gives one org the binary that it had before its last rollout. |
+
+The error codes are `invalid_binary`, `invalid_parallel`, `empty_orgs`, `unknown_org`, `org_not_active`, `unknown_binary`, `rollout_active`, `no_active_rollout`, `no_halted_rollout` and `not_in_rollout`. Only one rollout is active or halted at a time.
+
+An open org moves to a shard of the new binary. For a closed org, the router copies its databases, `files/` and `packages/` to `control/deploy/<slug>/upgrade-<id>/`, then records the binary. The first open checks the new binary. When the open fails because of the binary, the router restores the copy, gives the org its old binary and halts the rollout. Also a package of the org that fails at this open (for example its migration) does this. The router deletes the copy after the first good open, or 7 days after a revert. The first org that fails or reverts halts the rollout. `resume` does not try that org again. A restart continues an active rollout.
+
+A rollout is `done` when no org waits. A closed org counts as passed before its first open. When that open fails later, only this org goes back, and the rollout stays `done`: the router writes one log line.
+
+A rollout does not change `router.toml`: change `ferrobaseBin` yourself at a later restart. Do not delete a binary that an org uses.
+
+### Capacity
+
+The router counts memory limits, not memory use. With the default sizes each org counts 144 MiB (two runtimes of 64 MiB and one shared call of 16 MiB), and each shard gets `shard.memoryMb` = 90% of `shards.memoryMb`. `shards.cap` must fit into it, else the start fails.
+
+| `shard.memoryMb` | Orgs in a shard at 144 MiB (default) | Orgs at 72 MiB (runtime 32, call 8) |
+|---:|---:|---:|
+| 4096 | 28 | 56 |
+| 8192 | 56 | 113 |
+| 16384 | 113 | 227 |
+
+A small org added about 53 MiB of resident memory in our measurement. To put more orgs into a shard, lower `shard.org.runtimeMemoryMb` and `shard.org.sharedCallMemoryMb` in `shards.set`. Then the server code of each org must run in less memory.
 
 ### Open, park and crash
 
@@ -7812,7 +8065,7 @@ The front, the proxy, the store and the admin socket run with no privilege. Only
 
 The helper also refuses to start when it is not root or not on Linux, when a uid of the range has a passwd entry, when `fs.protected_hardlinks` is not 1, when `<root>` is not a directory of root with the mode 0711 (or its parent is not a directory of root that the group and others cannot write), and when the group `--router-gid` lists a member. The router's group must hold no other user: the HTTP and listen sockets of each shard are open to it.
 
-The helper does a closed list of steps: give a directory below the root to the router's uid or to a uid of the range, start a shard, a build or a package job with a uid of the range and in a cgroup of its own, send SIGTERM or SIGKILL to a child of the session, make a build directory, seal a build, and list and delete builds. The router sends typed names, never a path or an argument list. The helper refuses each request that does not parse, has an unknown field, names a path outside its directories, names a uid outside the range, signals a child that it did not start, or puts a secret key on a command line. A frame from the router is at most 64 KiB, and its body must come in 30 s. A session has at most 200 requests a second and 60 starts a minute. The helper logs the op name, the code and the checked names only, never a value of `set`, of the env, the Sentry DSN, a line of a child or `build.json`.
+The helper does a closed list of steps: give a directory below the root to the router's uid or to a uid of the range, start a shard, a build or a package job with a uid of the range and in a cgroup of its own, send SIGTERM or SIGKILL to a child of the session, make a build directory, seal a build, list and delete builds, and list the binaries of `bin/`. The helper makes `bin/`. The router sends typed names, never a path or an argument list. The helper refuses each request that does not parse, has an unknown field, names a path outside its directories, names a uid outside the range, signals a child that it did not start, or puts a secret key on a command line. A frame from the router is at most 64 KiB, and its body must come in 30 s. A session has at most 200 requests a second and 60 starts a minute. The helper logs the op name, the code and the checked names only, never a value of `set`, of the env, the Sentry DSN, a line of a child or `build.json`.
 
 The helper relays the output lines of each child to the router. A line is at most 1 MiB (the rest is read and dropped), and a shard has at most 200 lines a second (more are counted and dropped). The router logs them as `shard output` with `shard=<name>`.
 
@@ -7850,12 +8103,15 @@ After=ferrobase-router-helper.service
 ExecStart=/usr/local/bin/ferrobase-router serve --root /srv/ferrobase-router
 User=ferrobase-router
 NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 LimitNOFILE=65536
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` lets the router bind the ports below 1024 (443, 80, 25, 465, 587, 993). The router never runs as root, and the helper gives it no sockets. Without such ports, leave the line out.
 
 The cgroup root must be a child cgroup of the helper's unit, and the helper must not stay in the cgroup of its unit. The reason is the "no internal process" rule of cgroup v2 (`Documentation/admin-guide/cgroup-v2.rst`, "No Internal Process Constraint"): a cgroup with processes cannot enable the `memory` controller for its children (the write to `cgroup.subtree_control` fails with `EBUSY`). The helper does not move itself. `DelegateSubgroup=helper` (systemd 254 or later) starts it in `<unit>/helper`, and the `ExecStartPre` lines (which systemd runs in `<unit>/.control`) enable the controllers of the unit and of `<unit>/shards`. The helper checks `shards/cgroup.subtree_control` at its start. Because the shards are below the unit, a stop or a crash of the helper kills them.
 
@@ -7899,7 +8155,10 @@ The router logs to stderr and to its own log database, `control/db/logs.sqlite` 
 
 ### Not in this version
 
-- TLS, ACME, custom host names, mail routing and moves (part 9-3).
+- A move of an org to another host.
+- Wildcard certificates from ACME, and the DNS-01 challenge.
+- Port 143, the PROXY protocol and mail autoconfig.
+- Rollout rings, and an automatic search for new binaries.
 - A socket hand-off at a restart of the router.
 - A live push of plan settings: a plan change applies at the next open.
 - A package operation without a copy of the data directory.

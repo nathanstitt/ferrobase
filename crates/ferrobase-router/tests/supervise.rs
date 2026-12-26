@@ -1091,6 +1091,7 @@ async fn u10_a_busy_slot_rests_and_the_start_takes_another() {
         memory_mb: 512,
         seconds: 60,
         limits: None,
+        binary: None,
     };
     let _held = world.privileged.spawn(build).await.unwrap();
     let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
@@ -1196,7 +1197,7 @@ fn an_entry_that_goes_before_its_change_is_bad_path() {
     let open = || OwnedFd::from(std::fs::File::open(&root).unwrap());
     let target = GiveTarget::Org("a".into());
     std::os::unix::fs::symlink("x", data.join("l")).unwrap();
-    let plan = give_racing(&open(), &target, Owner::Router, &direct_ids(), &mut |_| {}).unwrap();
+    let plan = give_racing(&open(), &target, Owner::Router, &direct_ids(), None, &mut |_| {}).unwrap();
     assert_eq!(plan.entries, 3, "the twin: data, x and l");
     let link = data.join("l");
     let mut remove = |name: &std::ffi::OsStr| {
@@ -1204,7 +1205,7 @@ fn an_entry_that_goes_before_its_change_is_bad_path() {
             std::fs::remove_file(&link).unwrap();
         }
     };
-    let raced = give_racing(&open(), &target, Owner::Router, &direct_ids(), &mut remove);
+    let raced = give_racing(&open(), &target, Owner::Router, &direct_ids(), None, &mut remove);
     assert_eq!(raced, Err(PrivError::Code(Code::BadPath)), "an entry that went before its change");
 }
 
@@ -1449,12 +1450,21 @@ async fn u14_control_reaches_post_org_control() {
 /// The other calls of the client against a `FakeShard`: read-only, snapshot, events and close.
 #[tokio::test]
 async fn the_other_calls_of_the_client() {
-    let (_dir, fake, client) = fake_shard();
+    let (dir, fake, client) = fake_shard();
     client.open(&open_body("a")).await.unwrap();
     assert_eq!(client.read_only("a", true).await.unwrap(), Some(42));
     assert_eq!(client.read_only("a", false).await.unwrap(), None);
-    assert_eq!(client.snapshot("a", Path::new("/srv/x")).await.unwrap().files, ["data.sqlite"]);
-    assert!(client.events("a").await.unwrap().events.is_empty());
+    // The fake checks the directory of a snapshot as the shard does: an empty 0700 directory; another is refused.
+    assert_eq!(client.snapshot("a", Path::new("/srv/x")).await.unwrap_err().code(), Some("invalid_request"));
+    let snap = dir.path().join("snap");
+    std::fs::create_dir(&snap).unwrap();
+    std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(client.snapshot("a", &snap).await.unwrap().files, ["data.sqlite"]);
+    assert_eq!(std::fs::read(snap.join("data.sqlite")).unwrap(), ferrobase_router::test_support::FAKE_SNAPSHOT);
+    // `GET /org/events` is a long poll: the fake answers when the queue of the org has an event.
+    let claim = ferrobase_shard_protocol::OrgEvent::Claim { kind: "hostname".into(), value: "shop.example".into() };
+    fake.push_events("a", vec![claim.clone()]);
+    assert_eq!(client.events("a").await.unwrap().events, [claim]);
     client.close("a", Duration::from_secs(10)).await.unwrap();
     assert_eq!(fake.state().closes[0].drain_ms, Some(10_000));
     assert_eq!(client.close("a", Duration::from_secs(10)).await.unwrap_err().code(), Some("not_open"));

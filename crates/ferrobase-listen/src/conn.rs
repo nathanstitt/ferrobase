@@ -114,8 +114,9 @@ impl Conn {
             buffer: Vec::new(),
             peer: parts.peer,
             local: parts.local,
-            // A connection whose TLS a front ended is TLS for the handler: no STARTTLS, and the name of the front.
-            info: parts.front_tls.map(|front| TlsInfo::in_front(front.server_name)),
+            // A connection whose TLS a front ended (or started with STARTTLS) is TLS for the handler: no STARTTLS, and
+            // the name of the front.
+            info: parts.front_tls.map(|front| TlsInfo::in_front(front.server_name, front.started)),
             mode: parts.mode,
             tls: parts.tls,
             idle: Idle::default(),
@@ -165,13 +166,18 @@ impl Conn {
     }
 
     /// The TLS facts of the connection; `None` for a plain connection.
+    ///
+    /// When `started_in_front` is true, the front ran STARTTLS for this connection (plan 9-3, ruling 33): it sent the
+    /// greeting and answered the commands before STARTTLS. The handler then sends no greeting (RFC 3207: the client
+    /// sends `EHLO` again, and the server sends no new greeting), offers no STARTTLS ([`Conn::can_start_tls`] is false),
+    /// and treats the session as TLS. A handler that greets anyway breaks the client.
     #[must_use]
     pub fn tls(&self) -> Option<&TlsInfo> {
         self.info.as_ref()
     }
 
     /// True when the handler may offer STARTTLS: a plain connection of a `StartTls` listener that has a TLS
-    /// configuration (ruling 6).
+    /// configuration (ruling 6). False for each connection with TLS facts, also TLS that a front ended or started.
     #[must_use]
     pub fn can_start_tls(&self) -> bool {
         self.mode == TlsMode::StartTls && self.tls.is_some() && self.info.is_none()

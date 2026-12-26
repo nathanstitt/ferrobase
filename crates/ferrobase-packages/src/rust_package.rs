@@ -209,6 +209,8 @@ pub struct PackageContext {
     convert: Option<PackageConvert>,
     /// The supervisor of the server: the events of the package go to it (plan 9-1, ruling 22).
     supervisor: Arc<dyn Supervisor>,
+    /// The value of the core key `supervisor.verifyName` (plan 9-3, Q9), when the settings set it.
+    verify_name: Option<String>,
 }
 
 /// A bound listener: its sources of connections, its mode, its TLS configuration and its throttle. A listener that the
@@ -287,6 +289,7 @@ impl PackageContext {
             handles: HandleTable::default(),
             convert: None,
             supervisor: Arc::new(NoSupervisor),
+            verify_name: None,
         }
     }
 
@@ -302,6 +305,22 @@ impl PackageContext {
     #[must_use]
     pub fn supervisor(&self) -> Arc<dyn Supervisor> {
         Arc::clone(&self.supervisor)
+    }
+
+    /// The same context with the value `name` of the core key `supervisor.verifyName` (plan 9-3, Q9).
+    #[must_use]
+    pub fn with_verify_name(mut self, name: Option<String>) -> PackageContext {
+        self.verify_name = name;
+        self
+    }
+
+    /// The name that a DNS proof of a custom name must point to (the core key `supervisor.verifyName`, plan 9-3, Q9): a
+    /// CNAME to it, or the TXT text `ferrobase-verify=<it>` at `_ferrobase.<name>`. In a shard the supervisor (the
+    /// router) sets the key, and a plan cannot set it. In plain `serve` it comes from the settings like each other key
+    /// (an env variable or a settings file of the operator can set it); `None` when nothing sets it.
+    #[must_use]
+    pub fn verify_name(&self) -> Option<&str> {
+        self.verify_name.as_deref()
     }
 
     /// The same context with the bound listeners, by short name.

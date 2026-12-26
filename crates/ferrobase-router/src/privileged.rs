@@ -19,6 +19,7 @@ use tokio::{
 };
 
 use crate::{
+    binaries::BinaryHash,
     build_key::{BuildName, SealedBuild},
     cgroup::CgroupRoot,
     child::{ChildExit, Sig},
@@ -201,15 +202,15 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Opens the root `root` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+/// Opens the root `root` by descriptors from `/`, with no follow of a link at any component
+/// ([`crate::fsat::open_dir_path`]): a link in the path gives an error that names it. Each later step uses this
+/// descriptor, not the path.
 ///
 /// # Errors
 ///
-/// The error of the system.
+/// `InvalidInput` for a link in the path; the error of the system.
 pub fn open_root(root: &Path) -> io::Result<OwnedFd> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW).open(root)?;
-    Ok(OwnedFd::from(file))
+    crate::fsat::open_dir_path(root)
 }
 
 impl Privileged {
@@ -261,7 +262,7 @@ impl Privileged {
     /// A [`PrivError`].
     pub async fn spawn(&self, form: SpawnForm) -> Result<ChildHandle, PrivError> {
         match self {
-            Privileged::Direct(direct) => direct.spawn(&form),
+            Privileged::Direct(direct) => direct.spawn(&form).await,
             Privileged::Helper(client) => client.spawn(form).await,
         }
     }
@@ -342,6 +343,22 @@ impl Privileged {
         }
     }
 
+    /// The binaries of `bin/` that pass their checks (plan 9-3, ruling 32): at most 64. The helper reads `bin/` as
+    /// root; `Direct` mode reads it with the same checks, with the router's uid as the owner.
+    ///
+    /// # Errors
+    ///
+    /// A [`PrivError`].
+    pub async fn list_binaries(&self) -> Result<Vec<BinaryHash>, PrivError> {
+        match self {
+            Privileged::Direct(direct) => direct.engine.list_binaries().await,
+            Privileged::Helper(client) => match client.request(Request::ListBinaries {}).await? {
+                Answer::Binaries { names } => Ok(names),
+                other => Err(unexpected(&other)),
+            },
+        }
+    }
+
     /// The reap of leftover shards (rulings 19 and 46) and, in `Direct` mode, of leftover jobs (R-9-2): `Direct` runs it;
     /// `Helper` gives the `reaped` pids of the last `Hello` (the helper ran it before that answer, and it ends its jobs
     /// itself when the router dies, ruling 40). The start runs it before the resume, so before any restore.
@@ -353,8 +370,8 @@ impl Privileged {
         match self {
             Privileged::Direct(direct) => {
                 let mut reaped = direct.engine.reap().await;
-                let root = Arc::clone(&direct.engine.root);
-                match ferrobase_spawn::spawn_blocking(move || crate::jobs::reap(&root)).await {
+                let (root, stats) = (Arc::clone(&direct.engine.root), direct.engine.read_stats());
+                match ferrobase_spawn::spawn_blocking(move || crate::jobs::reap(&root, stats.as_deref())).await {
                     Ok(jobs) => {
                         crate::reap::wait_gone(&jobs).await;
                         reaped.extend(jobs.into_iter().map(|one| one.pid));
@@ -465,6 +482,21 @@ impl Direct {
         Direct { engine: self.engine.with_seal_entries(most) }
     }
 
+    /// This `Direct` mode with the counts of its directory reads in `stats`, which the test owns (a test seam of A8).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_read_stats(self, stats: Arc<crate::fsat::ReadStats>) -> Direct {
+        Direct { engine: self.engine.with_read_stats(Some(stats)) }
+    }
+
+    /// This `Direct` mode with the owner `owner` that each binary of `bin/` must have in place of the router's uid (a
+    /// test seam of the owner check of plan 9-3, ruling 29).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_binary_owner(self, owner: u32) -> Direct {
+        Direct { engine: self.engine.with_binary_owner(Some(owner)) }
+    }
+
     /// The events of the children, for a test of the order of the steps.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -473,8 +505,8 @@ impl Direct {
     }
 
     /// Starts the child of `form`; a drop of its handle stops it.
-    fn spawn(&self, form: &SpawnForm) -> Result<ChildHandle, PrivError> {
-        let (id, started) = self.engine.spawn(0, form)?;
+    async fn spawn(&self, form: &SpawnForm) -> Result<ChildHandle, PrivError> {
+        let (id, started) = self.engine.spawn(0, form).await?;
         // R-9-2: a build or a package job gets a pid file, so the next start kills it when this router is killed. (A
         // shard has its own pid file, `run/<shard>/<generation>.pid`.) In `Helper` mode the helper ends its children
         // when the router dies (ruling 40).

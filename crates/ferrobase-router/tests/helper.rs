@@ -21,6 +21,7 @@ use ferrobase_router::{
     cgroup::Limits,
     child::{ChildExit, GroupState, GroupWatch, RunEvent, Sig, StartFault},
     forms::{ChildSpec, Hidden, Layout, SpawnForm, child_spec},
+    fsat::{Batches, LIST_BATCH, ReadStats},
     helper::{
         self, HelperArgs, HelperConfig,
         checks::{
@@ -44,7 +45,7 @@ use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, private_dir_i
 // The harness.
 
 /// A shard name of the tests.
-const SHARD: &str = "shard-0123456789ab-1";
+pub(crate) const SHARD: &str = "shard-0123456789ab-1";
 
 /// A build id of the tests.
 const BUILD_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -55,9 +56,9 @@ fn own_ids() -> (u32, u32) {
 }
 
 /// A helper of a test in this process.
-struct Running {
+pub(crate) struct Running {
     _parent: tempfile::TempDir,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     bin: PathBuf,
     clock: TestClock,
     events: broadcast::Receiver<RunEvent>,
@@ -74,7 +75,7 @@ impl Drop for Running {
 impl Running {
     /// Starts a helper whose `ferrobase` is the script `body` (or the real binary for `None`), with the changes `with`
     /// to its config, and waits until it serves.
-    async fn start(body: Option<&str>, with: impl FnOnce(HelperConfig, &Path) -> HelperConfig) -> Running {
+    pub(crate) async fn start(body: Option<&str>, with: impl FnOnce(HelperConfig, &Path) -> HelperConfig) -> Running {
         let parent = private_dir();
         Running::start_in(parent, body, with).await
     }
@@ -106,12 +107,12 @@ impl Running {
     }
 
     /// A new connection to the helper.
-    async fn connect(&self) -> Conn {
+    pub(crate) async fn connect(&self) -> Conn {
         Conn(UnixStream::connect(self.root.join("helper/helper.sock")).await.unwrap())
     }
 
     /// A control connection with a live session, and the session id.
-    async fn session(&self) -> (Conn, u64) {
+    pub(crate) async fn session(&self) -> (Conn, u64) {
         let mut conn = self.connect().await;
         let answer = conn.ask(json!({"op": "hello"})).await;
         assert_eq!(answer["answer"], "hello", "{answer}");
@@ -119,7 +120,7 @@ impl Running {
     }
 
     /// Waits for the first event that `pick` takes.
-    async fn event(&mut self, pick: impl Fn(&RunEvent) -> bool) -> RunEvent {
+    pub(crate) async fn event(&mut self, pick: impl Fn(&RunEvent) -> bool) -> RunEvent {
         tokio::time::timeout(HANG_GUARD, async {
             loop {
                 let event = self.events.recv().await.unwrap();
@@ -138,7 +139,7 @@ impl Running {
     }
 
     /// Waits for the end of the session `session`.
-    async fn session_ended(&mut self, session: u64) {
+    pub(crate) async fn session_ended(&mut self, session: u64) {
         self.event(|event| *event == RunEvent::SessionEnded { session }).await;
     }
 
@@ -150,14 +151,14 @@ impl Running {
     }
 
     /// Makes `shards/<name>/{home,tmp}` of the test.
-    fn shard_dirs(&self, name: &str) {
+    pub(crate) fn shard_dirs(&self, name: &str) {
         for dir in ["home", "tmp"] {
             std::fs::create_dir_all(self.root.join("shards").join(name).join(dir)).unwrap();
         }
     }
 
     /// Spawns `form` on a new connection: the connection and the answer.
-    async fn spawn(&self, session: u64, form: &SpawnForm) -> (Conn, Value) {
+    pub(crate) async fn spawn(&self, session: u64, form: &SpawnForm) -> (Conn, Value) {
         let mut conn = self.connect().await;
         let answer = conn.ask(json!({"op": "spawn", "session": session, "form": form})).await;
         (conn, answer)
@@ -251,6 +252,7 @@ fn build_form(slug: &str, slot: Option<u32>) -> SpawnForm {
         memory_mb: 512,
         seconds: 60,
         limits: None,
+        binary: None,
     }
 }
 
@@ -269,12 +271,13 @@ fn package_form(slug: &str, slot: Option<u32>) -> SpawnForm {
         files_gone: false,
         env: BTreeMap::new(),
         limits: None,
+        binary: None,
     }
 }
 
 /// A shard form of `name` for the slot `slot`.
-fn shard_form(name: &str, slot: Option<u32>) -> SpawnForm {
-    SpawnForm::Shard { name: name.into(), generation: 7, slot, set: BTreeMap::new(), sentry_dsn: None, limits: None }
+pub(crate) fn shard_form(name: &str, slot: Option<u32>) -> SpawnForm {
+    SpawnForm::Shard { name: name.into(), generation: 7, slot, set: BTreeMap::new(), sentry_dsn: None, limits: None, binary: None }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -482,6 +485,7 @@ fn h5_the_shard_form() {
         set: set.clone(),
         sentry_dsn: Some(Hidden("https://key@sentry.example/1".into())),
         limits: None,
+        binary: None,
     };
     let spec = child_spec(&form, &layout(false), &ids).unwrap();
     let run = format!("/srv/root/run/{SHARD}/7");
@@ -536,7 +540,15 @@ fn h5_the_shard_form() {
     for (key, value) in [("files.maxUploadMb", "5"), ("auth.jwtSecret", "x"), ("shard.maxOrgs", "5\n"), ("shard.maxOrgs", "5\0")] {
         let mut bad_set = set.clone();
         bad_set.insert(key.into(), value.into());
-        let bad = SpawnForm::Shard { name: SHARD.into(), generation: 7, slot: Some(3), set: bad_set, sentry_dsn: None, limits: None };
+        let bad = SpawnForm::Shard {
+            name: SHARD.into(),
+            generation: 7,
+            slot: Some(3),
+            set: bad_set,
+            sentry_dsn: None,
+            limits: None,
+            binary: None,
+        };
         assert_eq!(refusal(&bad, &layout(false), &ids), Code::BadName, "{key}={value:?}");
     }
     let bad_dsn = SpawnForm::Shard {
@@ -546,6 +558,7 @@ fn h5_the_shard_form() {
         set: BTreeMap::new(),
         sentry_dsn: Some(Hidden("http://x".into())),
         limits: None,
+        binary: None,
     };
     assert_eq!(refusal(&bad_dsn, &layout(false), &ids), Code::BadName);
     assert_eq!(refusal(&shard_form("shard-x-1", Some(3)), &layout(false), &ids), Code::BadName);
@@ -593,6 +606,7 @@ fn h5_the_build_form() {
         memory_mb: 900,
         seconds: 600,
         limits,
+        binary: None,
     };
     let spec = child_spec(&form, &layout(true), &ids).unwrap();
     assert_eq!(
@@ -669,6 +683,7 @@ fn h5_the_package_form() {
         files_gone: false,
         env: env.clone(),
         limits: Limits::of_builds(&builds),
+        binary: None,
     };
     let spec = child_spec(&form, &layout(true), &ids).unwrap();
     assert_eq!(
@@ -714,6 +729,7 @@ fn h5_the_package_form() {
         files_gone: false,
         env: BTreeMap::new(),
         limits: None,
+        binary: None,
     };
     assert_eq!(
         args_of(&child_spec(&grant, &layout(false), &ids).unwrap()),
@@ -1498,6 +1514,7 @@ async fn h13_the_log_holds_no_value() {
         set: BTreeMap::new(),
         sentry_dsn: Some(Hidden("https://marker-dsn-13@sentry.example/1".into())),
         limits: None,
+        binary: None,
     };
     let (mut conn, answer) = running.spawn(session, &shard).await;
     assert_eq!(answer["answer"], "spawned", "{answer}");
@@ -2709,4 +2726,366 @@ async fn h17b_body() {
     let (mut conn, _) = null.spawn(session, &build_form("a", Some(0))).await;
     let (frames, _) = conn.until_exit().await;
     assert_eq!(frames[0]["text"], "/dev/null");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P1: the root and the cgroup root are opened by descriptors from `/`, with no follow of a link at any component.
+
+/// True when `result` is an error whose text names `link`.
+fn names_link<T>(result: &Result<T, String>, link: &Path) -> bool {
+    result.as_ref().err().is_some_and(|text| text.contains(&format!("{} is a symbolic link", link.display())))
+}
+
+/// P1 (Task 2 of plan 9-3, the controller's item): a root or a cgroup root below a symbolic link (`<parent>/via` is a
+/// link to `<parent>`) is refused by `Direct` and by the helper, with an error that names the link; a root that is a
+/// link itself too; a path with `..` is refused. The twins: the same directories by a path with no link open, and
+/// the helper serves.
+#[tokio::test]
+async fn p1_a_root_below_a_link_is_refused_with_the_name_of_the_link() {
+    let parent = private_dir();
+    let base = parent.path().to_path_buf();
+    std::fs::create_dir(base.join("root")).unwrap();
+    std::fs::create_dir(base.join("cgroup")).unwrap();
+    std::os::unix::fs::symlink(&base, base.join("via")).unwrap();
+    std::os::unix::fs::symlink(base.join("root"), base.join("link-root")).unwrap();
+    let bin = Path::new("/usr/local/bin/ferrobase");
+    let clock = || -> Arc<dyn Timer> { Arc::new(TestClock::at(0)) };
+    let direct = |root: &Path, cgroup: Option<&Path>| Direct::with(root, bin, cgroup, clock()).map(drop).map_err(|error| error.to_string());
+
+    assert!(names_link(&direct(&base.join("via/root"), None), &base.join("via")), "{:?}", direct(&base.join("via/root"), None));
+    assert!(names_link(&direct(&base.join("link-root"), None), &base.join("link-root")), "the root is a link itself");
+    let cgroup_below = direct(&base.join("root"), Some(&base.join("via/cgroup")));
+    assert!(names_link(&cgroup_below, &base.join("via")), "the cgroup root: {cgroup_below:?}");
+    let up = ferrobase_router::fsat::open_dir_path(&base.join("root/../root")).map(drop).map_err(|error| error.to_string());
+    assert!(up.as_ref().is_err_and(|text| text.contains("`..`")), "{up:?}");
+    let relative = ferrobase_router::fsat::open_dir_path(Path::new("root")).map(drop).map_err(|error| error.to_string());
+    assert!(relative.as_ref().is_err_and(|text| text.contains("is not absolute")), "{relative:?}");
+    // A component that is not a directory at its open is named (fix round 1, M4).
+    std::fs::write(base.join("root/file"), "x").unwrap();
+    let through = ferrobase_router::fsat::open_dir_path(&base.join("root/file/x")).map(drop).map_err(|error| error.to_string());
+    let named = format!("{} is not a directory", base.join("root/file").display());
+    assert!(through.as_ref().is_err_and(|text| text.contains(&named)), "{through:?}");
+    std::fs::remove_file(base.join("root/file")).unwrap();
+    let config = HelperConfig::for_test(&base.join("via/root"), bin);
+    let served = tokio::time::timeout(HANG_GUARD, helper::serve(config, clock())).await.expect("the start ends");
+    let served = served.map_err(|error| error.to_string());
+    assert!(names_link(&served, &base.join("via")), "the helper: {served:?}");
+
+    // The twins.
+    assert_eq!(direct(&base.join("root"), Some(&base.join("cgroup"))), Ok(()));
+    assert!(ferrobase_router::fsat::open_dir_path(&base.join("root")).is_ok());
+    let running = Running::start_in(parent, Some("exit 0"), |config, _| config).await;
+    let (_control, session) = running.session().await;
+    assert!(session > 0, "the helper of the root with no link serves");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A8: bounded directory reads (plan 9-3, ruling 36). Each test has a directory of BIG entries (more than three batches)
+// and checks that the result is the same set as before and that no read gave more than LIST_BATCH names; the counts
+// come from a `ReadStats` that the test owns.
+
+/// The entries of the large directory of each A8 test: three batches and a part of one.
+const BIG: usize = 3 * LIST_BATCH + 7;
+
+/// `engine::MAX_LIST` (a private module): the most names that `ListBuilds` gives.
+const MAX_LIST: usize = 10_000;
+
+/// The map of `Direct` mode with the test's own ids.
+fn own_direct_ids() -> UidMap {
+    let (uid, gid) = own_ids();
+    UidMap { root_uid: uid, router_uid: uid, router_gid: gid, range: None, own: Some((uid, gid)) }
+}
+
+/// The names of the directory `dir`.
+fn names_in(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// The names `<prefix><n><suffix>` for `n` in `0..count`.
+fn numbered(prefix: &str, count: usize, suffix: &str) -> BTreeSet<String> {
+    (0..count).map(|n| format!("{prefix}{n}{suffix}")).collect()
+}
+
+/// Makes an empty file for each name of `names` in `dir`.
+fn files_in(dir: &Path, names: &BTreeSet<String>) {
+    std::fs::create_dir_all(dir).unwrap();
+    for name in names {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+}
+
+/// The twin of the A8 bug of ruling 36: a `Batches` that is read past its first batch gives the next names, not the
+/// first ones again, and each name comes once.
+#[test]
+fn a8_batches_give_the_next_names_after_the_first_batch() {
+    let parent = private_dir();
+    let dir = parent.path().join("big");
+    let want = numbered("f", BIG, "");
+    files_in(&dir, &want);
+    let fd = std::os::fd::OwnedFd::from(std::fs::File::open(&dir).unwrap());
+    let stats = ReadStats::default();
+    let mut batches = Batches::open(&fd, Some(&stats)).unwrap();
+    let mut sizes = Vec::new();
+    let mut all = Vec::new();
+    // A bound on the count of reads: a stream that gives the first batch again never ends.
+    for _ in 0..8 {
+        let batch = batches.next_batch().unwrap();
+        sizes.push(batch.len());
+        if batch.is_empty() {
+            break;
+        }
+        all.extend(batch.iter().map(|name| name.to_string_lossy().into_owned()));
+    }
+    assert_eq!(sizes, vec![LIST_BATCH, LIST_BATCH, LIST_BATCH, 7, 0]);
+    assert_eq!(all.len(), BIG, "each name once");
+    assert_eq!(all.into_iter().collect::<BTreeSet<_>>(), want);
+    assert_eq!(stats.max_read_seen(), LIST_BATCH);
+    assert_eq!(stats.names_seen(), BIG);
+    // A read of at most 3 names gives 3; the next full batch goes on after them.
+    let mut short = Batches::open(&fd, None).unwrap();
+    assert_eq!(short.next_at_most(3).unwrap().len(), 3);
+    assert_eq!(short.next_at_most(usize::MAX).unwrap().len(), LIST_BATCH, "never more than LIST_BATCH");
+}
+
+/// G40 (ruling 36): the give reads a large directory in batches and changes each entry once (the same set and the
+/// same digest as the plan), and it applies the plan of each directory before it reads the next one. Tree `b`: `one/f`
+/// and `two/p` (a FIFO, which the walk refuses). The seam removes `two/p` at the change of `f`: the walk of `two`
+/// comes after the apply of `one`, so the give passes. The twin: with `p` in place the give is `bad_path`, and `one`
+/// was applied first.
+#[test]
+fn g40_give_applies_each_directory_before_the_next() {
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let want_files = numbered("f", BIG, "");
+    files_in(&root.join("orgs/a/big"), &want_files);
+    let root_fd = ferrobase_router::privileged::open_root(&root).unwrap();
+    let stats = ReadStats::default();
+    let mut given = BTreeSet::new();
+    let target = GiveTarget::Org("a".into());
+    let plan = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), Some(&stats), &mut |name| {
+        assert!(given.insert(name.to_string_lossy().into_owned()), "each entry is changed once");
+    })
+    .unwrap();
+    let mut want = want_files;
+    want.insert("big".into());
+    assert_eq!(given, want);
+    assert_eq!(plan.entries, u64::try_from(BIG + 1).unwrap());
+    assert_eq!(plan.digest, uids::digest(&uids::plan(&root_fd, &target, &own_direct_ids()).unwrap()), "the digest of the same walk");
+    assert_eq!(stats.max_read_seen(), LIST_BATCH, "no read gave more than LIST_BATCH names");
+
+    let org = root.join("orgs/b");
+    files_in(&org.join("one"), &["f".to_string()].into_iter().collect());
+    std::fs::create_dir(org.join("two")).unwrap();
+    let fifo = org.join("two/p");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let target = GiveTarget::Org("b".into());
+    let mut seen = Vec::new();
+    let refused = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
+        seen.push(name.to_string_lossy().into_owned());
+    });
+    assert_eq!(refused.map(|_| ()), Err(PrivError::Code(Code::BadPath)), "the twin: the FIFO stops the walk");
+    assert_eq!(seen, ["f", "one"], "the twin: the first directory was applied before the plan of the second");
+    let mut seen = Vec::new();
+    let given = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
+        seen.push(name.to_string_lossy().into_owned());
+        if name == "f" {
+            std::fs::remove_file(&fifo).unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(seen, ["f", "one", "two"]);
+    assert_eq!(given.entries, 3);
+
+    // In one batch the plan comes first: `c/a` (a file) is not changed when `c/z` (a FIFO) of the same batch stops the
+    // walk. The twin above: the same file passes when the batch has no FIFO.
+    let org = root.join("orgs/c");
+    files_in(&org, &["a".to_string()].into_iter().collect());
+    nix::unistd::mkfifo(&org.join("z"), nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let mut seen = Vec::new();
+    let refused = uids::give_racing(&root_fd, &GiveTarget::Org("c".into()), Owner::Router, &own_direct_ids(), None, &mut |name| {
+        seen.push(name.to_string_lossy().into_owned());
+    });
+    assert_eq!(refused.map(|_| ()), Err(PrivError::Code(Code::BadPath)));
+    assert_eq!(seen, Vec::<String>::new(), "no entry of a refused batch is changed");
+}
+
+/// The group of `path` (with no follow of a link).
+fn gid_of(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path).unwrap().gid()
+}
+
+/// A group of the test user that is not its own group: a change to it, and from it, needs no root. The test fails when
+/// the user has none.
+fn supplementary_gid() -> u32 {
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    let groups = String::from_utf8(groups.stdout).unwrap();
+    let own = own_ids().1;
+    groups.split_whitespace().map(|gid| gid.parse().unwrap()).find(|gid| *gid != own).expect("a supplementary group")
+}
+
+/// G42 (fix round 1, I2): an entry that a slot uid swaps after the check of its batch and before its change is
+/// `bad_path`, and the file or link that took its name does not change. The seam swaps the checked file `f` for a hard
+/// link to a file of another org (another inode, two links), then the checked link `l` for another link. The twin:
+/// with no swap the give passes, and it changes the group of each entry. A change shows in the group, not in the change
+/// time, which can be equal for two changes of one clock tick: each entry has another group before the give.
+#[test]
+fn g42_an_entry_swapped_after_its_check_is_bad_path_and_changes_nothing() {
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let data = root.join("orgs/a/data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("f"), "f").unwrap();
+    std::os::unix::fs::symlink("f", data.join("l")).unwrap();
+    std::fs::create_dir_all(root.join("orgs/b")).unwrap();
+    let other = root.join("orgs/b/y");
+    std::fs::write(&other, "y").unwrap();
+    let root_fd = ferrobase_router::privileged::open_root(&root).unwrap();
+    let target = GiveTarget::Org("a".into());
+    let (own, foreign) = (own_ids().1, supplementary_gid());
+    let entries = [data.clone(), data.join("f"), data.join("l")];
+    for path in entries.iter().chain([&other]) {
+        std::os::unix::fs::lchown(path, None, Some(foreign)).unwrap();
+    }
+    let twin = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |_| {});
+    assert_eq!(twin.map(|plan| plan.entries), Ok(3), "the twin: data, f and l");
+    assert_eq!(entries.each_ref().map(|path| gid_of(path)), [own; 3], "the twin: the give changed the group of each entry");
+
+    let raced = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
+        if name == "f" {
+            std::fs::remove_file(data.join("f")).unwrap();
+            std::fs::hard_link(&other, data.join("f")).unwrap();
+        }
+    });
+    assert_eq!(raced.map(|_| ()), Err(PrivError::Code(Code::BadPath)), "a file swapped for a hard link");
+    assert_eq!(gid_of(&other), foreign, "the file of the other org did not change");
+
+    std::fs::remove_file(data.join("f")).unwrap();
+    std::fs::write(data.join("f"), "f").unwrap();
+    let raced = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), None, &mut |name| {
+        if name == "l" {
+            // The new link is made while the checked one still exists, so it has another inode: a file system can give
+            // the inode of a removed link to the next new one at once.
+            let next = root.join("orgs/l.next");
+            std::os::unix::fs::symlink("elsewhere", &next).unwrap();
+            std::os::unix::fs::lchown(&next, None, Some(foreign)).unwrap();
+            std::fs::rename(&next, data.join("l")).unwrap();
+        }
+    });
+    assert_eq!(raced.map(|_| ()), Err(PrivError::Code(Code::BadPath)), "a link swapped for another link");
+    assert_eq!(gid_of(&data.join("l")), foreign, "the new link did not change");
+}
+
+/// The key of the tree of S1 with the code of the seal before its read in batches (fix round 1, I3): the read in
+/// batches must give the same key for an equal tree.
+const S1_KEY: &str = "7899683f195a08174aee4e57f97c9d790152d99b4723b8d271044e4ed800bd26-5dca082aaa874b71";
+
+/// S1 (fix round 1, I3): the seal reads each directory in batches of at most LIST_BATCH names and gives the same key
+/// as before for an equal tree. The tree has a large directory, and the names `a/b` and `a-c`, whose order in the
+/// hash (the order of the whole paths: `-` is below `/`) is not the order of a walk that takes `a` and its tree first.
+#[tokio::test]
+async fn s1_the_seal_reads_in_batches_and_keeps_the_key() {
+    let stats = Arc::new(ReadStats::default());
+    let with = Arc::clone(&stats);
+    let running = Running::start(Some("exit 0"), move |config, _| config.with_read_stats(with)).await;
+    let builds = running.root.join("builds");
+    let (mut control, _) = running.session().await;
+    assert_eq!(control.ask(json!({"op": "makeBuildDir", "n": 1, "slot": 0})).await["answer"], "done");
+    let out = out_dir(&builds, 1);
+    write_build_json(&out, &json!({"schema": [1]}));
+    std::fs::create_dir(out.join("a")).unwrap();
+    std::fs::write(out.join("a/b"), "1").unwrap();
+    std::fs::write(out.join("a-c"), "2").unwrap();
+    files_in(&out.join("big"), &numbered("f", BIG, ""));
+    std::fs::write(out.join("z"), "z").unwrap();
+    let sealed = control.ask(json!({"op": "sealBuild", "n": 1, "maxMb": 2048})).await;
+    assert_eq!(sealed["answer"], "sealed", "{sealed}");
+    let key = sealed["key"].as_str().unwrap().to_string();
+    assert_eq!(stats.max_read_seen(), LIST_BATCH, "no read gave more than LIST_BATCH names (the key: {key})");
+    assert_eq!(key, S1_KEY, "the key of the code before the read in batches");
+}
+
+/// G41 (ruling 36): the removal of the sockets of a give reads in batches and removes each socket of a large directory;
+/// the file stays.
+#[test]
+fn g41_remove_sockets_in_batches() {
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let generation = root.join("run").join(SHARD).join("5");
+    std::fs::create_dir_all(&generation).unwrap();
+    for name in numbered("s", BIG, "") {
+        drop(std::os::unix::net::UnixListener::bind(generation.join(name)).unwrap());
+    }
+    std::fs::write(generation.join("data"), "x").unwrap();
+    let root_fd = ferrobase_router::privileged::open_root(&root).unwrap();
+    let stats = ReadStats::default();
+    let target = GiveTarget::RunDir(SHARD.into(), 5);
+    let plan = uids::give_racing(&root_fd, &target, Owner::Router, &own_direct_ids(), Some(&stats), &mut |_| {}).unwrap();
+    assert_eq!(names_in(&generation), ["data".to_string()].into_iter().collect(), "each socket went, the file stays");
+    assert_eq!(plan.entries, 1);
+    assert_eq!(stats.max_read_seen(), LIST_BATCH, "no read gave more than LIST_BATCH names");
+}
+
+/// L1 (ruling 36): `ListBuilds` of the helper reads `builds/` in batches and gives each name of a large directory; a
+/// directory of more than MAX_LIST entries is read only to MAX_LIST + 1 names, and MAX_LIST names are given.
+#[tokio::test]
+async fn l1_list_builds_reads_at_most_max_list_plus_one() {
+    let stats = Arc::new(ReadStats::default());
+    let with = Arc::clone(&stats);
+    let running = Running::start(Some("exit 0"), move |config, _| config.with_read_stats(with)).await;
+    let builds = running.root.join("builds");
+    for n in 0..BIG {
+        std::fs::create_dir(builds.join(format!("tmp-{n}"))).unwrap();
+    }
+    let (uid, _) = own_ids();
+    let client = HelperClient::connect_as(&running.root, &test_fields(&running.bin), Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
+    let helper = Privileged::Helper(client);
+    let listed: BTreeSet<BuildName> = helper.list_builds().await.unwrap().into_iter().collect();
+    let want: BTreeSet<BuildName> = (0..BIG).map(|n| BuildName::Tmp(u32::try_from(n).unwrap())).collect();
+    assert_eq!(listed, want);
+    assert_eq!(stats.max_read_seen(), LIST_BATCH, "no read gave more than LIST_BATCH names");
+
+    for n in BIG..MAX_LIST + 7 {
+        std::fs::create_dir(builds.join(format!("tmp-{n}"))).unwrap();
+    }
+    let before = stats.names_seen();
+    let listed = helper.list_builds().await.unwrap();
+    assert_eq!(stats.names_seen() - before, MAX_LIST + 1, "the read stops at MAX_LIST + 1 names");
+    assert_eq!(listed.len(), MAX_LIST);
+    assert_eq!(stats.max_read_seen(), LIST_BATCH);
+}
+
+/// R20 (ruling 36): the reap of the in-process helper at its start reads `run/` and `run/<shard>/` in batches: each
+/// temp file of a pid file below a large directory goes, with the pid file and its generation directory, and each other
+/// entry of `run/` stays.
+#[tokio::test]
+async fn r20_reap_batches() {
+    let parent = private_dir();
+    let root = root_with_run(parent.path(), 5);
+    write_pid(&root, 5, 999_999_999);
+    let junk = numbered("junk-", BIG, "");
+    files_in(&root.join("run"), &junk);
+    files_in(&root.join("run").join(SHARD), &numbered("", BIG, ".pid.tmp"));
+    let stats = Arc::new(ReadStats::default());
+    let with = Arc::clone(&stats);
+    let _running = Running::start_in(parent, Some("exit 0"), move |config, _| config.with_read_stats(with)).await;
+    assert_eq!(names_in(&root.join("run").join(SHARD)), BTreeSet::new(), "each temp file, the pid file and its directory went");
+    let mut want = junk;
+    want.insert(SHARD.into());
+    assert_eq!(names_in(&root.join("run")), want);
+    assert_eq!(stats.max_read_seen(), LIST_BATCH, "no read gave more than LIST_BATCH names");
+}
+
+/// J10 (ruling 36): the reap of leftover jobs of `Direct` mode reads `run/jobs/` in batches and removes each file of a
+/// large directory (none is a job pid file).
+#[tokio::test]
+async fn j10_job_reap_batches() {
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    files_in(&root.join("run/jobs"), &numbered("x", BIG, ""));
+    let stats = Arc::new(ReadStats::default());
+    let direct = Direct::with(&root, Path::new("/usr/local/bin/ferrobase"), None, Arc::new(TestClock::at(0))).unwrap();
+    let direct = Privileged::Direct(direct.with_read_stats(Arc::clone(&stats)));
+    assert_eq!(direct.reap().await.unwrap(), Vec::<u32>::new());
+    assert_eq!(names_in(&root.join("run/jobs")), BTreeSet::new(), "each file went");
+    assert_eq!(stats.max_read_seen(), LIST_BATCH, "no read gave more than LIST_BATCH names");
 }
