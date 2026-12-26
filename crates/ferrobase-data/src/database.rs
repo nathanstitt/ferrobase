@@ -6040,7 +6040,7 @@ fn writer_loop(
                 let _ = reply.send(answer);
             }
             WriterCommand::Transaction(command) => {
-                let TransactionCommand { origin, authority, mut session, requests, begun, ended, span } = *command;
+                let TransactionCommand { origin, authority, mut session, requests, begun, ended, span, js_cpu } = *command;
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
@@ -6060,7 +6060,7 @@ fn writer_loop(
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
-                let open = Open { origin: &origin, authority, session: session.as_mut(), requests, begun, ended, at: now };
+                let open = Open { origin: &origin, authority, session: session.as_mut(), requests, begun, ended, js_cpu, at: now };
                 let end = serve_transaction(&mut conn, &schema, &feed, tools, open);
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");

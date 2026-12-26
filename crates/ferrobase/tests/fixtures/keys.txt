@@ -175,6 +175,7 @@ serverCode.sharedThreads Deployment Shard false --shared-threads ignored
 serverCode.sharedTurnLimitMs Deployment Org false --shared-turn-limit-ms ignored
 serverCode.transactionHookLimitMs Deployment Org false --transaction-hook-limit-ms ignored
 serverCode.transactionLimitMs Deployment Org false --transaction-limit-ms ignored
+serverCode.transactionWallLimitMs Deployment Org false --transaction-wall-limit-ms ignored
 serverCode.writeRuntimes Deployment Shard false --write-runtimes ignored
 shard.maxKeptRuntimes Deployment Shard false - ignored
 shard.maxOrgs Deployment Shard false - ignored

@@ -958,10 +958,11 @@ pub(crate) fn prepare_raw<'c>(
     })?;
     let seen = Arc::new(Mutex::new(Seen::default()));
     let fence = Fence::install(conn, (end, timer), raw_layer(&seen, auth_triggers, peers), &raw_limits(), ends)?;
-    // On the stack of the writer an earlier end below can be the end of the statement: its stop names that limit.
-    let limit = fence.limit(end.limit);
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
+    // On the stack of the writer an earlier end below, or the CPU limit of the transaction, can end the statement: its
+    // stop names that limit. Read after the first prepare, which the stop can end.
+    let limit = fence.limit(end.limit);
     let (actions, denied, not_a_peer, writes_users) = {
         let seen = Seen::lock(&seen);
         (seen.actions, seen.denied.clone(), seen.not_a_peer.clone(), seen.writes_users)
@@ -1148,7 +1149,11 @@ impl Prepared<'_> {
                     let message = format!("a row or a value of the statement is larger than {MAX_STORED_VALUE_BYTES} bytes");
                     return Err(refused("row_too_large", message, None));
                 }
-                Err(error) => return Err(stopped_read(self.stopped.as_ref(), &error).unwrap_or_else(|| step_error(error, limit))),
+                Err(error) => {
+                    // The stop of this step can be by the CPU limit of the transaction, which names its own limit.
+                    let limit = self._fence.limit(limit);
+                    return Err(stopped_read(self.stopped.as_ref(), &error).unwrap_or_else(|| step_error(error, limit)));
+                }
             };
             if out.len() == MAX_FIND_ROWS {
                 return Err(refused("too_many_rows", format!("the result has more than {MAX_FIND_ROWS} rows"), None));
@@ -1330,7 +1335,7 @@ pub(crate) fn run_sql_command(
         at,
         None,
         crate::database::StoredAnswer::default(),
-        Some((end, tools.timer.as_ref())),
+        Some((end, tools.timer.as_ref(), None)),
         command.claim.as_deref(),
         tools.audit(schema, &actor),
         &command.origin,

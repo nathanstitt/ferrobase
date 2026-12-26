@@ -290,15 +290,29 @@ struct TxServer {
 
 impl TxServer {
     /// A pool of `code` (after `TX_PRELUDE`) with `settings`, over a database whose transaction limit is
-    /// `db_transaction`. The other limits of the database are one hour: only the limit of a transaction can end one.
+    /// `db_transaction` (its wall backstop the same). The other limits of the database are one hour: only the limit of a
+    /// transaction can end one.
     fn start(code: &str, settings: PoolSettings, db_transaction: Duration) -> TxServer {
+        TxServer::start_with_wall(code, settings, db_transaction, db_transaction)
+    }
+
+    /// As `start`, with its own wall backstop of a transaction.
+    fn start_with_wall(code: &str, settings: PoolSettings, db_transaction: Duration, db_transaction_wall: Duration) -> TxServer {
         let timer = TestTimer::held();
         let schema = support::pool_schema();
         let bundle = support::bundle(&format!("{TX_PRELUDE}{code}"));
         let pool = Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone())
             .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
         let dir = ferrobase_testlog::private_tempdir();
-        let hook_limits = HookLimits { record: HOUR, commit: HOUR, transaction: HOUR, wall: HOUR, db_transaction, ..HookLimits::default() };
+        let hook_limits = HookLimits {
+            record: HOUR,
+            commit: HOUR,
+            transaction: HOUR,
+            wall: HOUR,
+            db_transaction,
+            db_transaction_wall,
+            ..HookLimits::default()
+        };
         let options = Options { durability: Durability::Off, hook_timer: timer.clone(), hook_limits, ..Options::default() };
         let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
         let ddl = data_support::ddl(&schema);
@@ -322,10 +336,11 @@ impl TxServer {
 }
 
 /// The pool settings of the hold tests: one shared thread of 8 places, no idle runtime (each start is a load), and the
-/// transaction limit of the pool (the bound of a hold) 1 s.
+/// transaction limit and wall backstop of the pool (the bound of a hold) 1 s.
 fn hold_settings() -> PoolSettings {
+    let second = Duration::from_secs(1);
     PoolSettings {
-        guard_limits: HookLimits { db_transaction: Duration::from_secs(1), ..HookLimits::default() },
+        guard_limits: HookLimits { db_transaction: second, db_transaction_wall: second, ..HookLimits::default() },
         idle_runtimes: 0,
         ..shared_settings(1, 8)
     }
@@ -391,6 +406,63 @@ fn a_writer_hold_ends_at_the_transaction_limit() {
     pool.open_for_tests("w");
     assert_eq!(job_result(&t, "T"), Ok("1".to_string()));
     assert_eq!(marks_of(pool), ["mark:a", "mark:t"]);
+}
+
+/// G112: the hold of the writer lasts to the wall backstop (3 s), not to the CPU limit of `db.transaction` (1 s): a
+/// transaction that waits can hold the writer that long.
+#[test]
+fn the_writer_hold_lasts_to_the_wall_backstop() {
+    let runtime = tokio_runtime();
+    let second = Duration::from_secs(1);
+    let settings = PoolSettings {
+        guard_limits: HookLimits { db_transaction: second, db_transaction_wall: 3 * second, ..HookLimits::default() },
+        ..hold_settings()
+    };
+    let server = TxServer::start(HOLDER, settings, HOUR);
+    let pool = &server.pool;
+    let (t, a, before) = hold_then_wait(&runtime, &server);
+    // The hold looked at its end one time and waits.
+    pool.wait_for_requests_containing_for_tests("writer_hold:", 1);
+    server.timer.advance_wall(2 * second);
+    pool.wake_limits_for_tests();
+    pool.wait_for_requests_containing_for_tests("writer_hold:", 2);
+    let checks: Vec<String> = pool.requests_for_tests().into_iter().filter(|text| text.starts_with("writer_hold:")).collect();
+    assert_eq!(checks, ["writer_hold:waits", "writer_hold:waits"], "the hold goes on past the CPU limit");
+    assert_eq!(pool.shared_loads_for_tests(0), before, "no call starts while the hold goes on");
+    server.timer.advance_wall(second);
+    pool.wake_limits_for_tests();
+    pool.wait_for_requests_for_tests("mark:a", 1);
+    assert_eq!(job_result(&a, "A"), Ok("1".to_string()), "the hold ends at the wall backstop");
+    pool.open_for_tests("w");
+    assert_eq!(job_result(&t, "T"), Ok("1".to_string()));
+}
+
+/// The code of the test of the CPU time of the holding call: job `spin` runs on in its transaction after the answer of
+/// its write, at the gate `spin`.
+const SPINNER: &str = "jobs.define('spin', async () => {
+    try {
+        await db.transaction(async () => { await kv.set('n', 1); __test.block('spin') })
+        return 'ok'
+    } catch (error) {
+        return [error?.code ?? 'error', error?.reason].filter(Boolean).join(':')
+    }
+})
+";
+
+/// G112: the CPU time of the JS turns of the call that holds a transaction counts in the limit of `db.transaction`
+/// (1 s): 1.1 s of it in one turn refuses the commit. The writer used no CPU, and the wall backstop is far.
+#[test]
+fn the_js_cpu_of_the_turns_of_the_holding_call_counts() {
+    let runtime = tokio_runtime();
+    let server = TxServer::start_with_wall(SPINNER, shared_settings(1, 8), Duration::from_secs(1), HOUR);
+    let pool = &server.pool;
+    let gate = pool.shared_gate_for_tests(0, "spin");
+    let call = spawn_job(&runtime, pool, "spin", HOUR);
+    seen(pool, "block:spin");
+    server.timer.advance(Duration::from_millis(1100));
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&call, "spin"), Ok("\"hook_timeout:db_transaction\"".to_string()));
+    assert_eq!(server.kv_value("n"), None, "the transaction rolled back");
 }
 
 /// The code of the test of two holds of one call. Job `c` waits for two answers (`wc`, `wc2`); the turn of each holds
@@ -498,8 +570,9 @@ jobs.define('tx', async () => {
 #[test]
 fn twenty_transactions_behind_gated_loads_get_no_refusal() {
     let runtime = tokio_runtime();
+    let second = Duration::from_secs(1);
     let settings = PoolSettings {
-        guard_limits: HookLimits { db_transaction: Duration::from_secs(1), ..HookLimits::default() },
+        guard_limits: HookLimits { db_transaction: second, db_transaction_wall: second, ..HookLimits::default() },
         // Each start is a load: no idle runtime.
         idle_runtimes: 0,
         ..shared_settings(1, 32)

@@ -1504,7 +1504,18 @@ impl Engine {
     /// is open: a call that ended in the turn dropped its requests, so the request of a promise that it did not await
     /// is never served, and nothing of it is written (spec 7.3).
     async fn turn(&mut self, id: u64, action: Action) -> Flow {
+        // A turn of the call that holds an explicit transaction counts in the CPU limit of that transaction (G112).
+        // It is added before the requests of the turn go out, so the writer sees it at a commit of this turn.
+        let holder = self.control.writer_meter(id).map(|meter| (meter, self.start.timer.thread_cpu(), self.start.timer.now()));
         let flow = self.run_turn(id, action).await;
+        if let Some((meter, cpu, wall)) = holder {
+            // With no CPU clock the wall time of the turn counts (fail closed).
+            let used = match (cpu, self.start.timer.thread_cpu()) {
+                (Some(from), Some(now)) => now.saturating_sub(from),
+                _ => self.start.timer.now().saturating_duration_since(wall),
+            };
+            meter.fetch_add(u64::try_from(used.as_nanos()).unwrap_or(u64::MAX), Ordering::SeqCst);
+        }
         // The turn has ended on each path of `run_turn`: `running()` names no call when a request reaches its caller.
         self.control.set_running(None);
         // On a shared thread the CPU time of the call stops at the end of its turn (ruling 14 of g88).

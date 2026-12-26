@@ -631,7 +631,12 @@ fn answer_of<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T 
 /// a statement in an explicit transaction are stopped too.
 #[test]
 fn a_statement_that_never_ends_is_stopped_at_the_limit_and_the_writer_serves_the_next_write() {
-    let fx = open_stepping(HookLimits { db_transaction: Duration::from_secs(3600), ..long_limits() });
+    // The CPU of this timer lags its wall clock: the wall backstop is far above the CPU limit, which ends first.
+    let fx = open_stepping(HookLimits {
+        db_transaction: Duration::from_secs(3600),
+        db_transaction_wall: Duration::from_secs(4 * 3600),
+        ..long_limits()
+    });
     let db = fx.db.clone();
     let error = answer_of(move || db.sql(origin(), FOR_EVER, &[])).unwrap_err();
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "{}", error.message);
@@ -1317,7 +1322,11 @@ fn the_commit_writes_the_version_of_each_raw_row_whatever_the_statement_wrote() 
 /// does: the commit is `hook_timeout` and nothing is stored; outside and inside a transaction.
 #[test]
 fn the_stamp_of_many_raw_rows_stops_at_the_end_of_the_time() {
-    let fx = open_stepping(HookLimits { db_transaction: Duration::from_secs(3600), ..long_limits() });
+    let fx = open_stepping(HookLimits {
+        db_transaction: Duration::from_secs(3600),
+        db_transaction_wall: Duration::from_secs(4 * 3600),
+        ..long_limits()
+    });
     let many = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200) \
                 INSERT INTO demo_audit (id, note) SELECT printf('7%025d', x), 'n' FROM c";
     let db = fx.db.clone();

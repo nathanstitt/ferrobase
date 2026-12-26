@@ -832,8 +832,8 @@ declare module 'ferrobase:server' {
          * `SIGHUP` reload or a package operation that gives a new build. It runs in one transaction with full authority:
          * its writes and its done-mark commit together. A hook that fails (a throw, a limit) leaves nothing, does not stop
          * the server, and runs again at the next start. A package has at most one (a second is the load error
-         * `build_twice`). The limits are `--call-limit-ms` and `--transaction-limit-ms`, and the calls that wait on a peer
-         * (`fetch`, `mail`) throw: enqueue a job for slow work.
+         * `build_twice`). The limits are `--call-limit-ms`, `--transaction-limit-ms` and `--transaction-wall-limit-ms`, and
+         * the calls that wait on a peer (`fetch`, `mail`) throw: enqueue a job for slow work.
          */
         build(run: Run<BuildContext>): void
         guard<A extends Address>(collection: A, operation: 'create', run: Run<GuardCreateContext<NoInfer<A>>>): void

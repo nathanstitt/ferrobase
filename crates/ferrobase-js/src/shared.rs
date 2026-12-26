@@ -1100,7 +1100,8 @@ impl Drop for ReleaseOnDrop {
 
 /// Ends at the bound of a hold of the writer that ends at `end` on the clock of the pool's timer. In a test that holds
 /// the limits (or on a held timer), it ends at a wake of the test (`wake_limits`) when the timer is past `end`. Unlike
-/// `call_limit`, it does not count in `started_limits`.
+/// `call_limit`, it does not count in `started_limits`. Such a held hold notes `writer_hold:waits` at each check before
+/// its end and `writer_hold:ends` at its end, so that a test knows the answer of the check of a wake.
 async fn hold_end(shared: Arc<Shared>, end: Instant) {
     #[cfg(feature = "test-support")]
     {
@@ -1112,8 +1113,10 @@ async fn hold_end(shared: Arc<Shared>, end: Instant) {
                 let mut notified = std::pin::pin!(notified);
                 notified.as_mut().enable();
                 if shared.timer.now() >= end {
+                    threads.note_for_tests("writer_hold:ends", &shared.changes);
                     return;
                 }
+                threads.note_for_tests("writer_hold:waits", &shared.changes);
                 notified.await;
             }
         }
@@ -2021,14 +2024,14 @@ impl Place {
                     if let Some(runtime) = self.thread.runtime().as_ref() {
                         // The hold changes before the answer goes: the thread sees a new hold when it takes the answer
                         // "begun" (ruling R15).
-                        match (&hold, matches!(scope, CallScope::InTransaction { .. })) {
-                            (Hold::Free, true) => {
-                                runtime.hold_writer(id);
+                        match (&hold, &scope) {
+                            (Hold::Free, CallScope::InTransaction { tx, .. }) => {
+                                runtime.hold_writer(id, tx.cpu_meter());
                                 let end = end_after(shared.timer.now(), shared.writer_hold);
                                 hold = Hold::Held(Box::pin(hold_end(shared.clone(), end)));
                             }
                             // The commit or the rollback: its answer follows and makes the thread try a start.
-                            (Hold::Held(_) | Hold::Spent, false) => {
+                            (Hold::Held(_) | Hold::Spent, scope) if !matches!(scope, CallScope::InTransaction { .. }) => {
                                 runtime.release_writer(id, false);
                                 hold = Hold::Free;
                             }

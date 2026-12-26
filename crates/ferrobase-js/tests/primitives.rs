@@ -1023,10 +1023,18 @@ const HOLD_BOUND: Duration = Duration::from_secs(1);
 /// The server of `body` for a test where a call starts while another call holds a transaction open: the pool's bound
 /// of a hold is `HOLD_BOUND`, and the limits of the database are one hour.
 fn hold_server(body: &str) -> Server {
-    let settings = PoolSettings { guard_limits: HookLimits { db_transaction: HOLD_BOUND, ..HookLimits::default() }, ..settings() };
+    let guard_limits = HookLimits { db_transaction: HOLD_BOUND, db_transaction_wall: HOLD_BOUND, ..HookLimits::default() };
+    let settings = PoolSettings { guard_limits, ..settings() };
     let hour = support::HOUR;
-    let hook_limits =
-        HookLimits { record: hour, commit: hour, transaction: hour, wall: hour, db_transaction: hour, ..HookLimits::default() };
+    let hook_limits = HookLimits {
+        record: hour,
+        commit: hour,
+        transaction: hour,
+        wall: hour,
+        db_transaction: hour,
+        db_transaction_wall: hour,
+        ..HookLimits::default()
+    };
     let options = Options { hook_limits, ..options() };
     server_with(body, settings, options)
 }

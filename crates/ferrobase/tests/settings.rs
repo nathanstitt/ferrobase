@@ -21,7 +21,7 @@ const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
 /// `fetch` (ruling 33 of plan 3b), then the flag of the writes.
-const FLAGS: [&str; 39] = [
+const FLAGS: [&str; 40] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -41,6 +41,7 @@ const FLAGS: [&str; 39] = [
     "--call-limit-ms",
     "--call-wall-limit-ms",
     "--transaction-limit-ms",
+    "--transaction-wall-limit-ms",
     "--migration-step-limit-ms",
     "--read-hold-max-ms",
     "--hook-depth",
@@ -115,6 +116,7 @@ fn the_defaults_are_those_of_the_spec() {
         call_limit,
         call_wall_limit,
         transaction_limit,
+        transaction_wall_limit,
         migration_step_limit,
         read_hold_max,
         hook_depth,
@@ -163,6 +165,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(call_limit, ms(10_000));
     assert_eq!(call_wall_limit, ms(30_000));
     assert_eq!(transaction_limit, ms(1000));
+    assert_eq!(transaction_wall_limit, ms(3000));
     assert_eq!(migration_step_limit, ms(600_000));
     assert_eq!(read_hold_max, ms(600_000));
     assert_eq!(hook_depth, 8);
@@ -228,6 +231,22 @@ fn a_wall_limit_for_hooks_below_the_transaction_limit_for_hooks_is_refused() {
     assert!(error.contains("--hook-wall-limit-ms (299)") && error.contains("--transaction-hook-limit-ms (300)"), "{error}");
     let equal = settings_of(&["--transaction-hook-limit-ms", "300", "--hook-wall-limit-ms", "300"]);
     assert_eq!((equal.transaction_hook_limit, equal.hook_wall_limit), (ms(300), ms(300)));
+}
+
+/// G112: a given wall backstop of `db.transaction` below its CPU limit refuses the start, with a message that names
+/// both. A value equal to the limit passes, the default follows a limit above 3 s, and the values reach the writer.
+#[test]
+fn transaction_wall_below_transaction_limit_is_refused() {
+    let below_default = parse(&["--transaction-wall-limit-ms", "999"]).unwrap();
+    let error = format!("{:#}", below_default.settings().unwrap_err());
+    assert!(error.contains("--transaction-wall-limit-ms (999)") && error.contains("--transaction-limit-ms (1000)"), "{error}");
+    let below_given = parse(&["--transaction-limit-ms", "300", "--transaction-wall-limit-ms", "299"]).unwrap();
+    let error = format!("{:#}", below_given.settings().unwrap_err());
+    assert!(error.contains("--transaction-wall-limit-ms (299)") && error.contains("--transaction-limit-ms (300)"), "{error}");
+    let equal = settings_of(&["--transaction-limit-ms", "300", "--transaction-wall-limit-ms", "300"]);
+    assert_eq!((equal.transaction_limit, equal.transaction_wall_limit), (ms(300), ms(300)));
+    assert_eq!((equal.hooks().db_transaction, equal.hooks().db_transaction_wall), (ms(300), ms(300)));
+    assert_eq!(settings_of(&["--transaction-limit-ms", "7000"]).transaction_wall_limit, ms(7000));
 }
 
 /// Ruling 16 of g88: the wall backstop of the call limit is three call limits when it is not given, and a given value
@@ -549,6 +568,7 @@ fn each_flag_sets_its_field() {
         "27",
         "30001",
         "29",
+        "6003",
         "61",
         "65",
         "4",
@@ -595,6 +615,7 @@ fn each_flag_sets_its_field() {
         call_limit: ms(27),
         call_wall_limit: ms(30_001),
         transaction_limit: ms(29),
+        transaction_wall_limit: ms(6003),
         migration_step_limit: ms(61),
         read_hold_max: ms(65),
         hook_depth: 4,

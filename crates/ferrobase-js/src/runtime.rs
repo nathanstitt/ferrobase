@@ -456,7 +456,7 @@ struct ControlState {
     /// the serial of its hold: while one of them is a started call of the thread, the thread starts no new call (G107).
     /// More than one, because a writer scope can outlive its transaction for a short time (fact 10g). The serial tells
     /// two holds of one call apart (transactions back to back), so that one start comes between them (ruling R16).
-    writer_holds: BTreeMap<u64, u64>,
+    writer_holds: BTreeMap<u64, WriterHold>,
     /// The serial of the last hold of the writer.
     hold_serial: u64,
     /// The gates of `__test.block`.
@@ -465,6 +465,13 @@ struct ControlState {
     /// The flags of `__test.flag`.
     #[cfg(feature = "test-support")]
     flags: HashSet<String>,
+}
+
+/// The hold of the writer of one call.
+struct WriterHold {
+    serial: u64,
+    /// The CPU meter of the transaction of the call (`TxHandle::cpu_meter`): the engine adds each turn of the call.
+    js_cpu: Arc<AtomicU64>,
 }
 
 impl ControlState {
@@ -654,12 +661,17 @@ impl Control {
         state.drop_permits(call);
     }
 
-    /// Notes that the call `call` holds the writer (G107), with a new serial.
-    fn hold_writer(&self, call: u64) {
+    /// Notes that the call `call` holds the writer (G107), with a new serial and the CPU meter of its transaction.
+    fn hold_writer(&self, call: u64, js_cpu: Arc<AtomicU64>) {
         let mut state = self.state();
         state.hold_serial = state.hold_serial.wrapping_add(1);
         let serial = state.hold_serial;
-        state.writer_holds.insert(call, serial);
+        state.writer_holds.insert(call, WriterHold { serial, js_cpu });
+    }
+
+    /// The CPU meter of the transaction that the call `call` holds the writer for (G112).
+    pub(crate) fn writer_meter(&self, call: u64) -> Option<Arc<AtomicU64>> {
+        self.state().writer_holds.get(&call).map(|hold| hold.js_cpu.clone())
     }
 
     /// Ends the hold of the writer of the call `call`; true when the call held it.
@@ -670,7 +682,7 @@ impl Control {
     /// The serial of the hold of the smallest call that holds the writer and for which `started` is true (a started call
     /// of the thread). The hold of any other call is ignored.
     pub(crate) fn writer_hold(&self, started: impl Fn(u64) -> bool) -> Option<u64> {
-        self.state().writer_holds.iter().find(|(call, _)| started(**call)).map(|(_, serial)| *serial)
+        self.state().writer_holds.iter().find(|(call, _)| started(**call)).map(|(_, hold)| hold.serial)
     }
 
     /// Drops the channel of each call.
@@ -1159,8 +1171,8 @@ impl RuntimeThread {
 
     /// Notes that the call `call` of this shared thread holds the writer: the thread starts no new call until the hold
     /// ends (G107). The pool task sets it before it sends the answer "begun" of the transaction.
-    pub(crate) fn hold_writer(&self, call: u64) {
-        self.control.hold_writer(call);
+    pub(crate) fn hold_writer(&self, call: u64, js_cpu: Arc<AtomicU64>) {
+        self.control.hold_writer(call, js_cpu);
     }
 
     /// Ends the hold of the writer of the call `call`. With `wake`, a thread that can be parked tries a start again
@@ -2696,10 +2708,10 @@ mod writer_hold_tests {
     #[test]
     fn two_holds_of_one_call_have_two_serials() {
         let control = Control::new(0, EngineCounts::new());
-        control.hold_writer(7);
+        control.hold_writer(7, Default::default());
         let first = control.writer_hold(|call| call == 7);
         assert!(control.release_writer(7));
-        control.hold_writer(7);
+        control.hold_writer(7, Default::default());
         let second = control.writer_hold(|call| call == 7);
         assert!(first.is_some() && second.is_some() && first != second, "{first:?} {second:?}");
         assert_eq!(control.writer_hold(|call| call != 7), None, "the hold of a call that is not started is ignored");

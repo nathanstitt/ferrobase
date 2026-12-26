@@ -103,8 +103,11 @@ pub struct ServerCodeSettings {
     /// `--call-wall-limit-ms`: the wall backstop of the calls of `--call-limit-ms`, and the limit of a Rust function and
     /// a Rust rule; three call limits when it is not given, never below the call limit (ruling 16 of g88).
     pub call_wall_limit: Duration,
-    /// `--transaction-limit-ms`: `db.transaction`, 1 s.
+    /// `--transaction-limit-ms`: the CPU limit of `db.transaction`, 1 s.
     pub transaction_limit: Duration,
+    /// `--transaction-wall-limit-ms`: the wall backstop of `db.transaction`, the longest hold of the writer by one
+    /// transaction; 3 s (or the transaction limit when that is longer) when it is not given, never below the limit.
+    pub transaction_wall_limit: Duration,
     /// `--migration-step-limit-ms`: one call of the data step of a migration, `up` or `down`, 10 min.
     pub migration_step_limit: Duration,
     /// `--read-hold-max-ms`: the longest hold (`holdMs`) of a read with SQL as a user (`db.read`), 10 min.
@@ -194,7 +197,7 @@ fn whole_places(thread: usize, call: usize) -> usize {
 }
 
 impl ServerCodeSettings {
-    /// The 30 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// The 31 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
     /// (`routes.*`, `fetch.*`, named in `ROUTE_FLAGS`) and `writes.maxChangeBytes`, each a deployment value. The five
     /// sizes of the pool and the largest memory of a call are keys of the shard.
     pub const KEYS: &'static [KeySpec] = &[
@@ -218,6 +221,7 @@ impl ServerCodeSettings {
         code_key("serverCode.callLimitMs"),
         code_key("serverCode.callWallLimitMs"),
         code_key("serverCode.transactionLimitMs"),
+        code_key("serverCode.transactionWallLimitMs"),
         code_key("serverCode.migrationStepLimitMs"),
         code_key("serverCode.readHoldMaxMs"),
         code_key("serverCode.hookDepth"),
@@ -375,6 +379,7 @@ impl ServerCodeSettings {
             transaction: self.transaction_hook_limit,
             wall: self.hook_wall_limit,
             db_transaction: self.transaction_limit,
+            db_transaction_wall: self.transaction_wall_limit,
             guard: self.guard_limit,
             depth: self.hook_depth,
             // The default `timeoutMs` of a statement of `db.read` (design section 7); server code gives 1 to 30,000 ms.
@@ -469,9 +474,14 @@ pub struct ServerCodeFlags {
     /// below it).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub call_wall_limit_ms: Option<u64>,
-    /// A `db.transaction` of server code, in ms (default 1000).
+    /// The CPU time of one `db.transaction` of server code, in ms (default 1000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub transaction_limit_ms: Option<u64>,
+    /// The wall time of one `db.transaction`, in ms: a backstop beside --transaction-limit-ms, which counts CPU time,
+    /// and the longest hold of the writer by one transaction (default 3000, or --transaction-limit-ms when that is
+    /// longer; it cannot be below it).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub transaction_wall_limit_ms: Option<u64>,
     /// One call of the data step of a migration (`up` or `down`), in ms (default 600000). A step that runs longer fails
     /// the start, and its migration rolls back.
     #[arg(long, value_name = "MS", value_parser = millis())]
@@ -738,6 +748,17 @@ impl ServerCodeFlags {
             layers,
             registry,
             filled,
+            transaction_wall_limit_ms,
+            "serverCode.transactionWallLimitMs",
+            "--transaction-wall-limit-ms",
+            1,
+            size
+        );
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
             migration_step_limit_ms,
             "serverCode.migrationStepLimitMs",
             "--migration-step-limit-ms",
@@ -802,6 +823,7 @@ impl ServerCodeFlags {
             (self.call_limit_ms.is_some(), "serverCode.callLimitMs"),
             (self.call_wall_limit_ms.is_some(), "serverCode.callWallLimitMs"),
             (self.transaction_limit_ms.is_some(), "serverCode.transactionLimitMs"),
+            (self.transaction_wall_limit_ms.is_some(), "serverCode.transactionWallLimitMs"),
             (self.migration_step_limit_ms.is_some(), "serverCode.migrationStepLimitMs"),
             (self.read_hold_max_ms.is_some(), "serverCode.readHoldMaxMs"),
             (self.hook_depth.is_some(), "serverCode.hookDepth"),
@@ -837,7 +859,8 @@ impl ServerCodeFlags {
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
     /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
     /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`. A given `--hook-wall-limit-ms` below
-    /// `--transaction-hook-limit-ms` (the given value or its default).
+    /// `--transaction-hook-limit-ms` (the given value or its default). A given `--transaction-wall-limit-ms` below
+    /// `--transaction-limit-ms` (the given value or its default).
     pub fn settings_with_sources(&self, filled: &FilledFrom) -> anyhow::Result<ServerCodeSettings> {
         let settings = self.resolve();
         if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
@@ -922,6 +945,15 @@ impl ServerCodeFlags {
         }
         // The wall limit for hooks is a backstop beside the CPU limits: below the transaction limit for hooks it would
         // end a batch before the CPU budget does (ruling 5 of lane hook-limit-cpu). The default equals it.
+        if settings.transaction_wall_limit < settings.transaction_limit {
+            bail!(
+                "{} ({}) is below {} ({}): the wall limit of a transaction cannot be below the transaction limit",
+                filled.named("--transaction-wall-limit-ms"),
+                settings.transaction_wall_limit.as_millis(),
+                filled.named("--transaction-limit-ms"),
+                settings.transaction_limit.as_millis()
+            );
+        }
         if settings.hook_wall_limit < settings.transaction_hook_limit {
             bail!(
                 "{} ({}) is below {} ({}): the wall limit for hooks cannot be below the transaction limit for hooks",
@@ -1009,6 +1041,9 @@ impl ServerCodeFlags {
                 .call_wall_limit_ms
                 .map_or_else(|| ferrobase_data::call_backstop(ms(self.call_limit_ms, 10_000)), Duration::from_millis),
             transaction_limit: ms(self.transaction_limit_ms, 1000),
+            transaction_wall_limit: self
+                .transaction_wall_limit_ms
+                .map_or_else(|| ferrobase_data::transaction_wall_default(ms(self.transaction_limit_ms, 1000)), Duration::from_millis),
             migration_step_limit: ms(self.migration_step_limit_ms, 600_000),
             read_hold_max: ms(self.read_hold_max_ms, 600_000),
             hook_depth: self.hook_depth.unwrap_or(8),

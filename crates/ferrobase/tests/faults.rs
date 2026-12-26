@@ -771,8 +771,10 @@ fn f12_the_end_of_a_thread_while_a_job_has_a_transaction_open() {
         let written = result_of(&mut alice, "w1").await;
         assert_eq!(written["ok"], true, "{written}");
         assert_eq!(note_ids(&built), [test_id("n2")], "the transaction of A was rolled back");
-        let timeouts: Vec<Event> =
-            events(&log, "hook_timeout").into_iter().filter(|event| event.field("limit") == Some("db_transaction")).collect();
+        let timeouts: Vec<Event> = events(&log, "hook_timeout")
+            .into_iter()
+            .filter(|event| matches!(event.field("limit"), Some("db_transaction" | "db_transaction_wall")))
+            .collect();
         assert!(timeouts.is_empty(), "{timeouts:?}");
         // The two runs that the thread took with it must have ended, so that each retry waits on the clock: a clock that
         // moves before a retry is waiting does not wake it, and `idle()` then reads the rows before A ran again.

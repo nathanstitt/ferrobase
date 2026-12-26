@@ -236,9 +236,11 @@ fn shown_value(shown: &Value, key: &str) -> Option<String> {
 }
 
 /// The plans of O2c and O2d: `slow` raises the limits and gives no backstop; `given` gives the backstops too.
-const BACKSTOP_PLANS: &str = "[plans.slow]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.transactionHookLimitMs\" = \"8000\" }\n\n\
+const BACKSTOP_PLANS: &str = "[plans.slow]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.transactionHookLimitMs\" = \"8000\", \
+                              \"serverCode.transactionLimitMs\" = \"5000\" }\n\n\
                               [plans.given]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.callWallLimitMs\" = \"70000\", \
-                              \"serverCode.transactionHookLimitMs\" = \"8000\", \"serverCode.hookWallLimitMs\" = \"9000\" }\n";
+                              \"serverCode.transactionHookLimitMs\" = \"8000\", \"serverCode.hookWallLimitMs\" = \"9000\", \
+                              \"serverCode.transactionLimitMs\" = \"5000\", \"serverCode.transactionWallLimitMs\" = \"6000\" }\n";
 
 /// The set of the org `acme` on the plan `plan` of [`BACKSTOP_PLANS`].
 fn backstop_set(plan: &str) -> BTreeMap<String, String> {
@@ -279,6 +281,24 @@ fn o2d_the_wall_limit_for_hooks_follows_the_transaction_limit_of_the_plan() {
     // The twin: the plan's own backstop wins.
     let set = backstop_set("given");
     assert_eq!(set.get(key).map(String::as_str), Some("9000"));
+    assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
+}
+
+/// O2e (G112): a `serverCode.transactionWallLimitMs` that the plan does not give follows the effective
+/// `serverCode.transactionLimitMs` (the core's own default rule), and the core takes the pair. A backstop that the plan
+/// gives wins. Mutation: a fixed ceiling of 3000 → 3000, and the core refuses the start.
+#[test]
+fn o2e_the_wall_limit_of_a_transaction_follows_the_transaction_limit_of_the_plan() {
+    let key = "serverCode.transactionWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("5000"), "the plan's transaction limit");
+    let (started, shown) = core_show_of(&set);
+    assert!(started, "the core refuses the set: {set:?}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("5000"), "{shown}");
+
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("6000"));
     assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
 }
 

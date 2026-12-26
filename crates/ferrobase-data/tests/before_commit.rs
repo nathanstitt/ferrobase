@@ -801,7 +801,7 @@ fn the_end_of_db_transaction_limits_a_before_commit_hook() {
     assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
     timer.advance(Duration::from_secs(59 * 60));
     let error = failed(tx.request(TxRequest::Commit { key: None }));
-    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction_wall")));
     assert_eq!(seen.count(), 1);
     assert_eq!(state(&fx), start);
 }

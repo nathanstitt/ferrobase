@@ -300,8 +300,11 @@ pub enum Limit {
     Commit,
     /// All `before` and `beforeCommit` hooks of one transaction.
     Transaction,
-    /// The limit of `db.transaction`.
+    /// The limit of `db.transaction`: the CPU time of the transaction, and the wall end of the raw statements and the
+    /// reads that take this limit.
     DbTransaction,
+    /// The wall backstop of `db.transaction`: how long one transaction can hold the single writer.
+    DbTransactionWall,
     /// The guards of one op, together.
     Guard,
     /// The guards of one batch, together.
@@ -317,8 +320,8 @@ pub enum Limit {
 }
 
 impl Limit {
-    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch`,
-    /// `seat`, `hook_wall` or `read_statement`.
+    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `db_transaction_wall`,
+    /// `guard`, `guard_batch`, `seat`, `hook_wall` or `read_statement`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -326,6 +329,7 @@ impl Limit {
             Limit::Commit => "commit",
             Limit::Transaction => "transaction",
             Limit::DbTransaction => "db_transaction",
+            Limit::DbTransactionWall => "db_transaction_wall",
             Limit::Guard => "guard",
             Limit::GuardBatch => "guard_batch",
             Limit::Seat => "seat",
@@ -455,6 +459,17 @@ pub fn hook_wall_default(transaction: Duration) -> Duration {
     transaction
 }
 
+/// The smallest default of the wall backstop of `db.transaction`.
+const TRANSACTION_WALL: Duration = Duration::from_secs(3);
+
+/// The default of the wall backstop of `db.transaction` (`serverCode.transactionWallLimitMs`) for the transaction limit
+/// `limit`: 3 s, or the limit when that is longer, so that a raised limit never gets a backstop below it (which the
+/// core refuses). The core and the router read this one rule.
+#[must_use]
+pub fn transaction_wall_default(limit: Duration) -> Duration {
+    TRANSACTION_WALL.max(limit)
+}
+
 /// The time limits of hooks and the hook depth (spec section 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookLimits {
@@ -467,8 +482,12 @@ pub struct HookLimits {
     /// The wall time of all outermost `before` and `beforeCommit` hooks of one transaction (the wall limit for hooks):
     /// the backstop of the limits that count CPU time.
     pub wall: Duration,
-    /// The limit of `db.transaction`, from "begun" to the commit.
+    /// The limit of `db.transaction`: the CPU time of the writer thread from "begun" to the commit, and of the JS turns
+    /// of the call that holds the transaction. Also the wall time of a raw statement and of a read that take it.
     pub db_transaction: Duration,
+    /// The wall backstop of one `db.transaction`, from "begun" to the commit: how long it can hold the single writer.
+    /// Read it with [`HookLimits::transaction_wall`].
+    pub db_transaction_wall: Duration,
     /// The guards of one op, together.
     pub guard: Duration,
     /// The deepest hook chain: a write at a greater depth fails.
@@ -488,11 +507,20 @@ impl Default for HookLimits {
             transaction: Duration::from_secs(5),
             wall: Duration::from_secs(5),
             db_transaction: Duration::from_secs(1),
+            db_transaction_wall: TRANSACTION_WALL,
             guard: Duration::from_millis(100),
             depth: 8,
             read_statement: crate::user_read::MAX_READ_TIMEOUT,
             read_hold_max: Duration::from_secs(600),
         }
+    }
+}
+
+impl HookLimits {
+    /// The wall backstop of `db.transaction` that the writer and the pool use: never below the limit itself.
+    #[must_use]
+    pub fn transaction_wall(&self) -> Duration {
+        self.db_transaction_wall.max(self.db_transaction)
     }
 }
 

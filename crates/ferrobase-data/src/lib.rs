@@ -144,7 +144,7 @@ pub use server_read::{ByteStop, FindQuery, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
     Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
     HookTable, JobChecked, JobCommit, Limit, NoServerCode, OpKind, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply,
-    TxRequest, TxServer, WriteSource, Written, call_backstop, hook_wall_default, write_error,
+    TxRequest, TxServer, WriteSource, Written, call_backstop, hook_wall_default, transaction_wall_default, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};

@@ -112,7 +112,7 @@ async fn a_hook_past_the_transaction_limit_leaves_no_row_and_no_mark() {
     let running = pool.clone();
     let run = ferrobase_log::spawn(async move { running.run_build_hooks().await });
     seen(&pool, "wait:hold");
-    timer.advance_wall(HookLimits::default().db_transaction);
+    timer.advance_wall(HookLimits::default().transaction_wall());
     pool.open_for_tests("hold");
     tokio::time::timeout(HANG_GUARD, run).await.unwrap().unwrap();
 

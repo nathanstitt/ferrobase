@@ -25,7 +25,8 @@ use crate::{
     database::{Deadline, Feed, HookTimer, WriteError, deleted_version},
     departures::DEPARTURE_STATEMENT,
     names::CollectionName,
-    session::OpKind,
+    progress::TxCpu,
+    session::{Limit, OpKind},
 };
 
 /// The name of the system column that holds the sequence number of a row's last change.
@@ -222,19 +223,22 @@ fn stamped_version(conn: &Connection, touched: &Touched, key: &(CollectionName, 
     Ok(known.map_or(1, |known| known.saturating_add(1)))
 }
 
-/// The end of the time of the commit, and the timer that reads it: the stamp of many rows that a raw statement
-/// changed stops there, as the statement does.
-pub(crate) type StampEnd<'e> = Option<(Deadline, &'e dyn HookTimer)>;
+/// The end of the time of the commit, the timer that reads it, and the CPU limit of an explicit transaction: the stamp
+/// of many rows that a raw statement changed stops there, as the statement does.
+pub(crate) type StampEnd<'e> = Option<(Deadline, &'e dyn HookTimer, Option<&'e TxCpu>)>;
 
 /// `hook_timeout` when the time of the commit is over.
 fn past(end: StampEnd<'_>) -> Result<(), WriteError> {
-    match end {
-        Some((end, timer)) if timer.now() >= end.at => {
-            tracing::error!(event = "hook_timeout", limit = end.limit.as_str(), "the stamp of a commit did not end in time; it is stopped");
-            Err(WriteError::HookTimeout { limit: end.limit, op: OpKind::Write })
-        }
-        _ => Ok(()),
-    }
+    let Some((end, timer, cpu)) = end else { return Ok(()) };
+    let limit = if cpu.is_some_and(|cpu| cpu.over(timer)) {
+        Limit::DbTransaction
+    } else if timer.now() >= end.at {
+        end.limit
+    } else {
+        return Ok(());
+    };
+    tracing::error!(event = "hook_timeout", limit = limit.as_str(), "the stamp of a commit did not end in time; it is stopped");
+    Err(WriteError::HookTimeout { limit, op: OpKind::Write })
 }
 
 /// Runs the stamping pass for the commit `seq` at the time `at` (milliseconds). With `end`, each statement of the

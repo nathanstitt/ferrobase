@@ -530,8 +530,9 @@ pub(crate) struct Shared {
     public_url: Option<Arc<url::Url>>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
-    /// The longest hold of the writer by a call of a shared thread, from its start on the pool's timer: the transaction
-    /// limit of the pool (`PoolSettings::guard_limits`, `db_transaction`; G107, ruling R18).
+    /// The longest hold of the writer by a call of a shared thread, from its start on the pool's timer: the wall
+    /// backstop of a transaction of the pool (`PoolSettings::guard_limits`, `HookLimits::transaction_wall`; G107,
+    /// ruling R18, and G112).
     pub(crate) writer_hold: Duration,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
     pub(crate) stalled: tokio::sync::watch::Sender<bool>,
@@ -959,7 +960,7 @@ impl Pool {
             schema_names: names,
             public_url: settings.public_url.clone().map(Arc::new),
             seed_turn_limit: settings.seed_turn_limit,
-            writer_hold: settings.guard_limits.db_transaction,
+            writer_hold: settings.guard_limits.transaction_wall(),
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,
             queue_limit: settings.queue_limit,

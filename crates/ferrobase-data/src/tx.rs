@@ -1,12 +1,14 @@
 //! The requests of server code on an open transaction (spec sections 6.4, 8.5 and 8.8): [`TxScope`] serves them on
 //! the writer's connection, for a hook while its call runs and for an explicit transaction ([`Database::transaction_for`]).
 //! The explicit transaction holds the single writer from "begun" to its end. It ends with a commit, a rollback,
-//! a dropped [`TxHandle`] (also when its owner panics), the limit of `db.transaction`, or a fatal error. Each end
+//! a dropped [`TxHandle`] (also when its owner panics), a limit of `db.transaction` (CPU time, or the wall
+//! backstop), or a fatal error. Each end
 //! that is not a commit rolls back on the writer thread, and the writer then serves the next command.
 use std::{
     rc::Rc,
     sync::{
         Arc, OnceLock,
+        atomic::AtomicU64,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::Instant,
@@ -24,6 +26,7 @@ use crate::{
     },
     job_tx::{self, JobTx},
     names::{CollectionName, PackageName, RowId},
+    progress::TxCpu,
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{FindQuery, find_shaped_on, get_on},
@@ -433,15 +436,21 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         if self.outer.is_some() { OpKind::Write } else { request.op_kind() }
     }
 
-    /// `hook_timeout` when the time of this scope is over, as the hook timer says: for a hook, its deadline; for an
-    /// explicit transaction, the end of `db.transaction`. The error is not a decision, so it is fatal.
+    /// `hook_timeout` when the time of this scope is over, as the hook timer says: the CPU limit of an explicit
+    /// transaction; else for a hook its deadline, and for an explicit transaction its wall backstop. The error is not
+    /// a decision, so it is fatal.
     fn past_end(&self, op: OpKind) -> Option<WriteError> {
-        let end = self.end()?;
-        if self.w.timer.now() < end.at {
-            return None;
-        }
-        tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = end.limit.as_str(), "a request of server code came after the end of its time; its transaction fails");
-        Some(WriteError::HookTimeout { limit: end.limit, op })
+        let limit = if self.w.ends.cpu_over(self.w.timer.as_ref()) {
+            Limit::DbTransaction
+        } else {
+            let end = self.end()?;
+            if self.w.timer.now() < end.at {
+                return None;
+            }
+            end.limit
+        };
+        tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = limit.as_str(), "a request of server code came after the end of its time; its transaction fails");
+        Some(WriteError::HookTimeout { limit, op })
     }
 
     /// `dispatch` under the progress handler of the end of this scope (G93): the end stops a statement that runs (a find,
@@ -521,6 +530,8 @@ pub(crate) struct TransactionCommand {
     /// handle puts it in the `reason` of `transaction_closed`.
     pub(crate) ended: Arc<OnceLock<&'static str>>,
     pub(crate) span: crate::TraceContext,
+    /// The CPU time of the JS turns of the call that holds the transaction ([`TxHandle::cpu_meter`]).
+    pub(crate) js_cpu: Arc<AtomicU64>,
 }
 
 /// The parts of a [`TransactionCommand`] that `serve_transaction` uses, and the time of its tombstones.
@@ -531,6 +542,7 @@ pub(crate) struct Open<'o> {
     pub(crate) requests: Receiver<Envelope>,
     pub(crate) begun: Sender<Result<(), WriteError>>,
     pub(crate) ended: Arc<OnceLock<&'static str>>,
+    pub(crate) js_cpu: Arc<AtomicU64>,
     /// The time in milliseconds, for tombstones.
     pub(crate) at: i64,
 }
@@ -590,9 +602,10 @@ fn roll_back(tx: rusqlite::Transaction<'_>, origin: &Origin) {
 }
 
 /// Runs an explicit transaction on the writer thread: `begin_batch`, "begun", then each request until the end. The
-/// requests come with `recv_timeout` until the end of `db.transaction` (`limits.db_transaction` from "begun"). The
+/// requests come with `recv_timeout` until the wall backstop (`limits.transaction_wall()` from "begun"), and the CPU
+/// limit (`limits.db_transaction`, `TxCpu`) is checked at each request, at the commit and inside a statement. The
 /// transaction ends at `Commit` (`run_before_commit` when there is a change, then `finish_batch`), `Rollback`, a
-/// closed channel (the handle was dropped), the limit, or the first fatal error of a request; each end but a commit
+/// closed channel (the handle was dropped), a limit, or the first fatal error of a request; each end but a commit
 /// rolls back here. The receiver of the
 /// requests is dropped at the end, so a later request gets `transaction_closed`.
 pub(crate) fn serve_transaction(
@@ -602,7 +615,7 @@ pub(crate) fn serve_transaction(
     tools: Tools<'_>,
     open: Open<'_>,
 ) -> Ended {
-    let Open { origin, authority, session, requests, begun, ended, at } = open;
+    let Open { origin, authority, session, requests, begun, ended, js_cpu, at } = open;
     let limits = tools.limits;
     let (tx, seq) = match begin_batch(conn, None) {
         Ok(Begun::Open(tx, seq)) => (tx, seq),
@@ -617,13 +630,15 @@ pub(crate) fn serve_transaction(
     };
     // Each check of the writer reads the end on the clock of the hook timer; the wait for a request ends at the end on
     // the real clock.
-    let end = Deadline::after(tools.timer.as_ref(), limits.db_transaction, Limit::DbTransaction);
+    let end = Deadline::after(tools.timer.as_ref(), limits.transaction_wall(), Limit::DbTransactionWall);
+    let cpu = TxCpu::start(tools.timer.as_ref(), limits.db_transaction, js_cpu);
     if begun.send(Ok(())).is_err() {
         // The caller went away before "begun": nobody can end the transaction.
         roll_back(tx, origin);
         return Ended::RolledBack;
     }
     let mut w: Writing<'_, '_> = tools.writing(&tx, schema, feed, Batch::new(seq), Some(end));
+    w.ends.count_cpu(cpu.clone());
     let stop = loop {
         if let Some(fatal) = &w.batch.fatal {
             let _ = ended.set(fatal.code());
@@ -645,8 +660,8 @@ pub(crate) fn serve_transaction(
         let (request, reply, claim) = match message {
             Ok(envelope) => envelope,
             Err(RecvTimeoutError::Timeout) => {
-                let _ = ended.set(Limit::DbTransaction.as_str());
-                tracing::error!(event = "hook_timeout", request_id = %origin.request_id, limit = Limit::DbTransaction.as_str(), "a transaction did not end in time; it is rolled back");
+                let _ = ended.set(Limit::DbTransactionWall.as_str());
+                tracing::error!(event = "hook_timeout", request_id = %origin.request_id, limit = Limit::DbTransactionWall.as_str(), "a transaction did not end in time; it is rolled back");
                 break Stop::Rollback(None);
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -661,9 +676,9 @@ pub(crate) fn serve_transaction(
             break Stop::Rollback(None);
         }
         match request {
-            // The limit of `db.transaction` counts to the commit (spec section 8.7): a commit that comes after the end
-            // is refused as any request after it is (fatal `hook_timeout`, reason `db_transaction`), and the next turn
-            // of the loop rolls the transaction back.
+            // The limits of `db.transaction` count to the commit (spec section 8.7): a commit that comes after one is
+            // refused as any request after it is (fatal `hook_timeout`, reason `db_transaction` or
+            // `db_transaction_wall`), and the next turn of the loop rolls the transaction back.
             TxRequest::Commit { key } => match TxScope::for_transaction(&mut w, origin).past_end(OpKind::Write) {
                 Some(late) => {
                     let answer = TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(late)));
@@ -783,9 +798,9 @@ pub(crate) fn serve_transaction(
                 }
             }
         }
-        // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
+        // The stamp of the commit stops at the limits of `db.transaction`, as each statement of the transaction does.
         (Stop::Commit(reply, claim, keyed), None) => {
-            let stamp_end = Some((end, tools.timer.as_ref()));
+            let stamp_end = Some((end, tools.timer.as_ref(), Some(&cpu)));
             // A transaction stores its callback's result, and its creates.
             let stored = crate::database::StoredAnswer {
                 answer: keyed.as_ref().and_then(|store| store.result.as_deref()),
@@ -821,15 +836,24 @@ pub(crate) fn serve_transaction(
 pub struct TxHandle {
     requests: Sender<Envelope>,
     ended: Arc<OnceLock<&'static str>>,
+    js_cpu: Arc<AtomicU64>,
 }
 
 impl TxHandle {
+    /// The count of the CPU time, in nanoseconds, that the JS of the holder of the transaction used since "begun". The
+    /// runtime adds each turn of the holding call to it; it counts in the limit of `db.transaction`, which the writer
+    /// checks at each request and at the commit.
+    #[must_use]
+    pub fn cpu_meter(&self) -> Arc<AtomicU64> {
+        self.js_cpu.clone()
+    }
+
     /// Sends one request and waits for its reply. `Commit` answers `Committed(seq)` after the commit and after
     /// `on_commit` has run; the commit survives a crash of the process, and a power loss can lose it (spec section
-    /// 8.10). `Rollback` answers `Done`. After the transaction ended (a commit, a rollback, the
+    /// 8.10). `Rollback` answers `Done`. After the transaction ended (a commit, a rollback, a
     /// limit of `db.transaction`, a fatal error, a failed commit) each request gets
     /// `DbError { code: "transaction_closed", .. }` and does nothing; when the transaction ended by itself, the
-    /// `reason` names why (`db_transaction`, or the code of the error).
+    /// `reason` names why (`db_transaction_wall`, or the code of the error).
     pub fn request(&self, request: TxRequest) -> TxReply {
         self.send(request, None)
     }
@@ -862,7 +886,9 @@ impl Database {
     /// then on the transaction holds the single writer: each other write waits in the writer's queue, in order,
     /// and runs after the transaction ends. Readers are not blocked and see the state before the transaction
     /// until it commits. `session` runs the hooks of its record writes; their hook deadlines end no later than
-    /// the limit of `db.transaction` (`HookLimits::db_transaction`, from "begun").
+    /// the wall backstop of `db.transaction` (`HookLimits::transaction_wall`, from "begun"). The CPU limit of
+    /// `db.transaction` (`HookLimits::db_transaction`) counts the writer and the JS of the holder
+    /// ([`TxHandle::cpu_meter`]).
     ///
     /// `authority` is how the transaction runs: `User` for one that is bound to its caller (`ctx.db.transaction` of a
     /// route), whose every write has the rules of the caller; else `Full`. Its `beforeCommit` and `after` hooks get
@@ -877,10 +903,12 @@ impl Database {
         let (begun, started) = mpsc::channel();
         let ended = Arc::new(OnceLock::new());
         let span = crate::TraceContext::capture();
-        let command = TransactionCommand { origin, authority, session, requests: inbox, begun, ended: ended.clone(), span };
+        let js_cpu = Arc::new(AtomicU64::new(0));
+        let command =
+            TransactionCommand { origin, authority, session, requests: inbox, begun, ended: ended.clone(), span, js_cpu: js_cpu.clone() };
         self.writer.send(WriterCommand::Transaction(Box::new(command))).map_err(|_| WriteError::Busy)?;
         started.recv().map_err(|_| WriteError::Busy)??;
-        Ok(TxHandle { requests, ended })
+        Ok(TxHandle { requests, ended, js_cpu })
     }
 }
 

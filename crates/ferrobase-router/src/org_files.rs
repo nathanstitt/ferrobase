@@ -113,6 +113,9 @@ pub enum Ceiling {
     /// `serverCode.hookWallLimitMs`: the core's default for the effective `serverCode.transactionHookLimitMs` of the set
     /// ([`ferrobase_data::hook_wall_default`], ruling 5 of lane hook-limit-cpu).
     HookWall,
+    /// `serverCode.transactionWallLimitMs`: the core's default for the effective `serverCode.transactionLimitMs` of the
+    /// set ([`ferrobase_data::transaction_wall_default`], G112).
+    TransactionWall,
 }
 
 /// The core's rule of the default of a wall backstop for the effective value of its limit.
@@ -125,6 +128,7 @@ impl Ceiling {
         match self {
             Ceiling::CallWall => Some(("serverCode.callLimitMs", ferrobase_data::call_backstop)),
             Ceiling::HookWall => Some(("serverCode.transactionHookLimitMs", ferrobase_data::hook_wall_default)),
+            Ceiling::TransactionWall => Some(("serverCode.transactionLimitMs", ferrobase_data::transaction_wall_default)),
             Ceiling::Fixed(_) | Ceiling::RouteCalls | Ceiling::AfterHookConcurrency | Ceiling::JobConcurrency | Ceiling::IdleRuntimes => {
                 None
             }
@@ -194,6 +198,7 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("serverCode.sharedTurnLimitMs", Ceiling::Fixed("1000")),
     ("serverCode.transactionHookLimitMs", Ceiling::Fixed("5000")),
     ("serverCode.transactionLimitMs", Ceiling::Fixed("1000")),
+    ("serverCode.transactionWallLimitMs", Ceiling::TransactionWall),
     ("sync.maxClosingSockets", Ceiling::Fixed("1024")),
     ("sync.maxConnections", Ceiling::Fixed("10000")),
     ("sync.maxConnectionsPerUser", Ceiling::Fixed("32")),
@@ -510,7 +515,7 @@ pub fn ceiling_defaults(shards: &ShardsSettings) -> BTreeMap<&'static str, Strin
                 Ceiling::JobConcurrency => jobs.to_string(),
                 Ceiling::IdleRuntimes => CORE_IDLE_RUNTIMES.to_string(),
                 // A backstop follows the default of its limit, below.
-                Ceiling::CallWall | Ceiling::HookWall => return None,
+                Ceiling::CallWall | Ceiling::HookWall | Ceiling::TransactionWall => return None,
             };
             Some((*key, value))
         })
