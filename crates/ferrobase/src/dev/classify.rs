@@ -339,14 +339,15 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let server_code = top == "server" || (top == "packages" && parts.len() >= 3 && folded[2] == "server") || seed;
     // The migrations of a package, and the app's own (`<app>/migrations`, the extra fields of `users`).
     let migrations_dir = (package && parts.len() == 3 && folded[2] == "migrations") || (top == "migrations" && parts.len() == 1);
-    let new_migrations_dir = migrations_dir && change.kind == ChangeKind::Create;
     // `mkdir` alone changes no schema: the Create of the file that follows does. A directory that is moved in with its
     // files can be the only change of the batch, so one with an entry, or one that cannot be read, is server code.
-    if new_migrations_dir && std::fs::read_dir(&change.path).is_ok_and(|mut entries| entries.next().is_none()) {
+    if migrations_dir
+        && change.kind == ChangeKind::Create
+        && std::fs::read_dir(&change.path).is_ok_and(|mut entries| entries.next().is_none())
+    {
         return Classes::default();
     }
-    let migration =
-        (package && parts.len() >= 3 && folded[2] == "migrations") || (top == "migrations" && parts.len() >= 2) || new_migrations_dir;
+    let migration = (package && parts.len() >= 3 && folded[2] == "migrations") || top == "migrations";
     // `<app>/users.ts` declares the extra fields of `users`. A new one is in no `server_read` yet (no bundle read it).
     let users_extension = parts.len() == 1 && name == ferrobase_build::USERS_FILE;
     // Production's route walk reads each `.ts` and `.tsx` file under `app/`, also in a dot directory. A Delete can be
@@ -692,6 +693,15 @@ mod tests {
     fn a_new_migrations_dir_with_a_file_is_server() {
         for (dir, got) in new_migrations_dirs(Some("0001_init.sql")) {
             assert!(got.server, "{dir}: {got:?}");
+        }
+    }
+
+    /// The twins: a deleted `migrations` directory of a package and the one of the app.
+    #[test]
+    fn a_deleted_migrations_dir_is_server() {
+        let layout = layout();
+        for path in ["packages/notes/migrations", "migrations"] {
+            assert!(classify(&layout, &FileChange { path: path_of(path), kind: ChangeKind::Delete }).server, "{path}");
         }
     }
 
