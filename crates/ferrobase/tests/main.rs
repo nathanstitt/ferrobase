@@ -195,6 +195,7 @@ mod rust_routing;
 mod rust_rpc;
 mod rust_sealed;
 mod rust_users;
+mod rust_yjs;
 mod seat_rule;
 mod seed_command;
 mod seed_run;

@@ -18,7 +18,7 @@ use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
 use ferrobase_js::push::AppPush;
-use ferrobase_js::{PackageConfig, PackageSecrets};
+use ferrobase_js::{AppYjs, PackageConfig, PackageSecrets};
 use ferrobase_listen::{Accept, Accepted, ChannelAccept, ConnThrottle, MailTls, TlsMode};
 use ferrobase_packages::Supervisor;
 use ferrobase_packages::package_auth::PackageAuth;
@@ -28,6 +28,7 @@ use ferrobase_packages::package_data::{CodeSource, DataParts, EntryOwner, EntryR
 use ferrobase_packages::package_handles::{PackageMac, PackagePush, PackageSeal, PackageUsers};
 use ferrobase_packages::package_rpc::{RustFunction, check_functions};
 use ferrobase_packages::package_tls::PackageTls;
+use ferrobase_packages::package_yjs::YjsServices;
 use ferrobase_packages::peer_handles::HandleTable;
 use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
 use ferrobase_packages::rust_package::{BoundListener, PackageContext, PackageHandle, PoolSource};
@@ -43,7 +44,8 @@ use crate::dev::native::{is_bundle_path, is_refused_path};
 use crate::files_http;
 use crate::http::CORE_PATH_PREFIXES;
 use crate::listener_settings::Sockets;
-use crate::routes_http::{self, NoCallers, RouteCaller};
+use crate::routes_http::{self, MasterTokenKey, NoCallers, RouteCaller};
+use crate::yjs_triggers::RustYjsTriggers;
 
 /// The route of one installed Rust package.
 #[derive(Clone)]
@@ -474,6 +476,8 @@ pub struct RustRunning {
     peers: HandleTable,
     /// The listeners of an org of a shard, by full name (plan 9-1, ruling 19); empty for `serve`.
     pub doors: ListenerDoors,
+    /// The triggers of the `yjs` fields of the packages: a package that stops has none.
+    yjs_triggers: RustYjsTriggers,
 }
 
 /// The listeners of the started packages of an org of a shard, by full name (`<package>.<name>`, plan 9-1, ruling 19):
@@ -519,6 +523,7 @@ impl RustRunning {
             channels,
             peers,
             doors: ListenerDoors::default(),
+            yjs_triggers: RustYjsTriggers::default(),
         }
     }
 
@@ -535,6 +540,7 @@ impl RustRunning {
         };
         self.functions.remove(name.as_str());
         self.channels.remove(name.as_str());
+        self.yjs_triggers.stopped(name.as_str());
         // No other package gets a handle of a package that stops.
         self.peers.remove(name.as_str());
         handle.stop().await;
@@ -548,6 +554,7 @@ impl RustRunning {
         for (package, handle) in handles.into_iter().rev() {
             self.functions.remove(package.as_str());
             self.channels.remove(package.as_str());
+            self.yjs_triggers.stopped(package.as_str());
             self.peers.remove(package.as_str());
             handle.stop().await;
             tracing::info!(event = "package_stopped", package = %package, "package_stopped: the services of the package {package} ended");
@@ -660,6 +667,32 @@ pub struct RustStart<'a> {
     /// supervisor, each context sends its events to it, and each listener that an active package declares is a bound
     /// listener with a channel source and no socket ([`RustRunning::doors`]); `listeners` is then empty.
     pub supervised: Option<Arc<dyn Supervisor>>,
+    /// The `yjs` documents of the packages and their triggers.
+    pub yjs: RustYjs,
+}
+
+/// What `PackageContext::yjs` and the triggers of the packages need. The default gives each context no service.
+#[derive(Default)]
+pub struct RustYjs {
+    /// The service over the rooms of the hub.
+    pub service: Option<Arc<dyn AppYjs>>,
+    /// The table of the triggers, declared before the start.
+    pub triggers: RustYjsTriggers,
+}
+
+/// At its drop, turns off the triggers of `names`: the packages that did not start, or each package when the start
+/// fails. A job that waits for one then ends.
+struct UnstartedTriggers {
+    triggers: RustYjsTriggers,
+    names: Vec<String>,
+}
+
+impl Drop for UnstartedTriggers {
+    fn drop(&mut self) {
+        for name in &self.names {
+            self.triggers.off(name);
+        }
+    }
 }
 
 /// Server code with the generation of the writer that it belongs to: its `pinned` gives both (plan dav-1b, ruling
@@ -882,7 +915,10 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         convert,
         convert_background,
         supervised,
+        yjs,
     } = start;
+    let names = app.packages.iter().map(|package| package.name.to_string()).collect();
+    let mut unstarted = UnstartedTriggers { triggers: yjs.triggers.clone(), names };
     let mut doors = BTreeMap::new();
     let access = Arc::new(app.access()?);
     // The names of the functions and the channels are checked before any package starts (rulings 17 and 20 of plan 2d-2),
@@ -995,6 +1031,13 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                 Some(supervisor) => context.with_supervisor(Arc::clone(supervisor)),
                 None => context,
             };
+            let context = match &yjs.service {
+                Some(service) => {
+                    let key = Arc::new(MasterTokenKey::of(auth));
+                    context.with_yjs(YjsServices { service: Arc::clone(service), key })
+                }
+                None => context,
+            };
             let cx = Arc::new(context);
             let router = rust.router(&cx);
             match rust.start(cx.clone()).await {
@@ -1022,6 +1065,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
                     functions.install(&package.name, &cx, declared.remove(&package.name).unwrap_or_default());
                     // The same for channels: a channel of a package that is not active is `unknown_channel`.
                     channels.install(&package.name, &cx, own_channels);
+                    // The same for triggers.
+                    yjs.triggers.install(package.name.as_str(), &cx);
                 }
                 Err(error) => {
                     RustRunning::stopping(handles, functions, channels, peers).stop().await;
@@ -1035,7 +1080,11 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     }
     let routes =
         RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: peers.clone() };
-    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels, peers, doors: ListenerDoors(Arc::new(doors)) })
+    // Only a package that did not start is off now.
+    unstarted.names.retain(|name| !handles.iter().any(|(package, _)| package.as_str() == name));
+    let doors = ListenerDoors(Arc::new(doors));
+    let yjs_triggers = yjs.triggers;
+    Ok(RustRunning { states, routes, handles: Mutex::new(handles), functions, channels, peers, doors, yjs_triggers })
 }
 
 /// The state of each Rust row of `rows`, computed with no server (ruling 23): the process env, the `.env` file and the
@@ -1293,6 +1342,7 @@ mod tests {
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
             supervised: None,
+            yjs: Default::default(),
         })
         .await;
         let text = format!("{:#}", result.err().expect("the start fails"));
@@ -1361,6 +1411,7 @@ mod tests {
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
             supervised: None,
+            yjs: Default::default(),
         })
         .await;
         let text = result.err().map_or_default(|error| format!("{error:#}"));
@@ -1413,6 +1464,7 @@ mod tests {
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
             supervised: None,
+            yjs: Default::default(),
         })
         .await;
         (result, ends)
@@ -1521,6 +1573,7 @@ mod tests {
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
             supervised: None,
+            yjs: Default::default(),
         })
         .await
         .expect("the package starts");
@@ -1647,6 +1700,7 @@ mod tests {
             convert: unused_convert(),
             convert_background: BackgroundGate::new(),
             supervised: None,
+            yjs: Default::default(),
         })
         .await;
         let started = starts.lock().unwrap().clone();

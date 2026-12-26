@@ -215,6 +215,8 @@ fn the_shared_migration_is_what_the_generator_gives() {
     let fbtest = PackageName::parse("fbtest").expect("name");
     core.merge(ferrobase_data::Schema::from_compiled(&fbtest, DECL.schema.expect("schema")).expect("fbtest schema")).expect("merge");
     core.validate().expect("valid");
+    // `docs` is of `0005_docs.sql`, a later file.
+    core.collections.remove(&ferrobase_data::CollectionName::parse("fbtest/docs").expect("name"));
     let files = |first: usize| -> Vec<MigrationFile> {
         DECL.migrations.iter().take(first).map(|file| MigrationFile::new(file.name, file.sql)).collect()
     };

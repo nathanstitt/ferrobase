@@ -1268,9 +1268,15 @@ async fn start_rust(
         convert: backend.convert.clone(),
         convert_background: backend.convert_background.clone(),
         supervised: None,
+        yjs: crate::rust_runtime::RustYjs {
+            service: Some(crate::yjs_service::service_of(&backend.hub, &backend.database, backend.yjs_triggers.clone())),
+            triggers: backend.yjs_triggers.clone(),
+        },
     })
     .await?;
     backend.rust = Some(running);
+    // The start-up scan of the backend ran before the Rust packages started: their triggers are on now.
+    backend.hub.enqueue_pending_triggers();
     Ok(())
 }
 

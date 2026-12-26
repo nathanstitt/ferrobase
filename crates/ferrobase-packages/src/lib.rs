@@ -13,6 +13,7 @@ pub mod package_data;
 pub mod package_handles;
 pub mod package_rpc;
 pub mod package_tls;
+pub mod package_yjs;
 pub mod peer_handles;
 pub mod plan;
 pub mod rust;

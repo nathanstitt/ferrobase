@@ -96,6 +96,7 @@ pub mod types_command;
 pub mod utc_zone;
 pub mod yjs_service;
 pub mod yjs_settings;
+pub mod yjs_triggers;
 
 use std::{
     collections::BTreeMap,
@@ -1729,6 +1730,7 @@ async fn start(
     let mut opened = backend::open_backend_checking(&inputs, data, &settings, pool, timer, settings.harness.is_none())
         .map_err(StartFailure::into_error)?;
     opened.source = Some(live.pool_source());
+    let seeded = opened.seeded;
     #[cfg(feature = "test-support")]
     if settings.test.hold_start {
         tracing::info!("the start waits for a line on stdin (--test-hold-start)");
@@ -1769,6 +1771,7 @@ async fn start(
         js_listeners: _,
         rust_functions,
         rust_channels,
+        yjs_triggers,
         commit,
         channels,
         // `serve` builds its call service below, on the live generation.
@@ -1979,6 +1982,10 @@ async fn start(
             convert: convert.clone(),
             convert_background: convert_background.clone(),
             supervised: supervisor.clone(),
+            yjs: rust_runtime::RustYjs {
+                service: Some(yjs_service::service_of(&hub, &database, yjs_triggers.clone())),
+                triggers: yjs_triggers.clone(),
+            },
         })
         .await?;
         anyhow::Ok((Arc::new(running), listener_binds.ports, js_listeners))
@@ -2011,6 +2018,10 @@ async fn start(
         handle: tokio::runtime::Handle::current(),
         help_values,
     }));
+    // The start-up scan of `finish_backend` ran before the Rust packages started: their triggers are on now.
+    if !seeded {
+        hub.enqueue_pending_triggers();
+    }
     // A later generation (a reload, an operation) can add the first after-append trigger of a field, and the documents
     // that have appends already get its job (spec 2d section 15.3). The watch starts here: the start itself enqueued them
     // (`finish_backend`). The task ends with the live value.
@@ -2086,6 +2097,7 @@ async fn start(
                 rust: Arc::downgrade(&rust_running),
                 commit: commit.clone(),
                 channels: channels.clone(),
+                yjs_triggers: yjs_triggers.clone(),
                 dir: operation::steps::DirSettings {
                     server_code: settings.server_code.clone(),
                     counts: counts.clone(),

@@ -41,7 +41,7 @@ impl RouteCaller for TestCaller {
 }
 
 /// A token key of a fixed text, for the share tokens.
-struct FixedKey;
+pub(crate) struct FixedKey;
 
 impl ferrobase_js::TokenKey for FixedKey {
     fn token_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
@@ -63,7 +63,7 @@ impl ferrobase_js::TokenKey for FixedKey {
 
 /// Where a string item goes.
 #[derive(Clone, Copy)]
-enum At {
+pub(crate) enum At {
     /// The start of the root text.
     Root(&'static str),
     /// After the item with this id.
@@ -124,19 +124,19 @@ fn update(groups: &[Group], deletes: &[(u64, u64, u64)]) -> Vec<u8> {
 }
 
 /// One string item of `client` at `clock`.
-fn item(client: u64, clock: u64, at: At, text: &str) -> Vec<u8> {
+pub(crate) fn item(client: u64, clock: u64, at: At, text: &str) -> Vec<u8> {
     update(&[(client, clock, vec![(at, text.to_string())])], &[])
 }
 
 /// An item at the start of the root `t`.
-fn first(client: u64, text: &str) -> Vec<u8> {
+pub(crate) fn first(client: u64, text: &str) -> Vec<u8> {
     item(client, 0, At::Root("t"), text)
 }
 
 /// About 1 MiB: 40 clients of 8 items of 3,200 letters each, in the root `t`. The wire has the higher client first, and
 /// each item of a client above 100 that starts a run has its origin in the client 100 below, so an origin crosses the
 /// slices in wire order.
-fn large(crossing: bool) -> Vec<u8> {
+pub(crate) fn large(crossing: bool) -> Vec<u8> {
     let text = "a".repeat(3_200);
     let groups: Vec<Group> = (0..40u64)
         .rev()
@@ -159,7 +159,7 @@ fn large(crossing: bool) -> Vec<u8> {
 }
 
 /// The text of the root `root` after `updates`, none of which may leave pending content.
-fn text_of(updates: &[Vec<u8>], root: &str) -> String {
+pub(crate) fn text_of(updates: &[Vec<u8>], root: &str) -> String {
     let doc = YDoc::new(1);
     for update in updates {
         let scanned = doc.scan(update).unwrap();
@@ -169,7 +169,7 @@ fn text_of(updates: &[Vec<u8>], root: &str) -> String {
 }
 
 /// The clients of the blocks of `update`.
-fn clients_of(update: &[u8]) -> Vec<u64> {
+pub(crate) fn clients_of(update: &[u8]) -> Vec<u64> {
     scan_update(update, &PRODUCTION_READ_LIMITS).unwrap().groups.iter().map(|group| group.0).collect()
 }
 
@@ -344,24 +344,29 @@ impl Scene {
 
     /// A client of alice with the document of `name` open, and the state that it got.
     async fn open(&self, name: &str) -> Watcher {
-        let client = Client::connect(self.built.server.port, &test_id("alice")).await;
-        let mut watcher = Watcher {
-            client,
-            clock: self.built.clock.clone(),
-            document: ulid_bytes(&DocumentId::from(document_of(name))).unwrap(),
-            sent: 0,
-            updates: Vec::new(),
-        };
-        watcher.send(FrameKind::StateRequest, 0, vec![0]).await;
-        let reply = watcher.next().await;
-        assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
-        watcher.updates.push(read_state_reply(&reply.payload).unwrap().diff.to_vec());
-        watcher
+        watch(&self.built, &document_of(name)).await
     }
 }
 
+/// A client of alice with the document `document` open, and the state that it got.
+pub(crate) async fn watch(built: &Built, document: &str) -> Watcher {
+    let client = Client::connect(built.server.port, &test_id("alice")).await;
+    let mut watcher = Watcher {
+        client,
+        clock: built.clock.clone(),
+        document: ulid_bytes(&DocumentId::from(document.to_string())).unwrap(),
+        sent: 0,
+        updates: Vec::new(),
+    };
+    watcher.send(FrameKind::StateRequest, 0, vec![0]).await;
+    let reply = watcher.next().await;
+    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+    watcher.updates.push(read_state_reply(&reply.payload).unwrap().diff.to_vec());
+    watcher
+}
+
 /// A sync client of one document; `updates` is all that it got, in order.
-struct Watcher {
+pub(crate) struct Watcher {
     client: Client,
     clock: Arc<TestClock>,
     document: [u8; 16],
@@ -376,7 +381,7 @@ impl Watcher {
     }
 
     /// The next binary frame, with the chunks of a transfer put together; the JSON frames are skipped.
-    async fn next(&mut self) -> YjsFrame {
+    pub(crate) async fn next(&mut self) -> YjsFrame {
         let mut parts = Vec::new();
         loop {
             let Frame::Binary(frame) = self.client.next_frame().await else { continue };
@@ -412,7 +417,7 @@ impl Watcher {
     }
 
     /// Reads until `count` more updates and, when `ack`, the ack of the last update that this client sent.
-    async fn expect(&mut self, count: usize, mut ack: bool) {
+    pub(crate) async fn expect(&mut self, count: usize, mut ack: bool) {
         let want = self.updates.len() + count;
         while ack || self.updates.len() < want {
             let frame = self.next().await;
@@ -428,7 +433,7 @@ impl Watcher {
         }
     }
 
-    fn text(&self, root: &str) -> String {
+    pub(crate) fn text(&self, root: &str) -> String {
         text_of(&self.updates, root)
     }
 }

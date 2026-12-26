@@ -977,16 +977,20 @@ fn checked_name(down: bool) -> &'static str {
     if down { "down" } else { "up" }
 }
 
+/// The collection and the field of `address` (`<package>/<collection>.<field>`) when it is a `yjs` field of `package`.
+#[must_use]
+pub fn yjs_field_of(schema: &Schema, package: &PackageName, address: &str) -> Option<(CollectionName, String)> {
+    let (collection, field) = address.rsplit_once('.')?;
+    let collection = CollectionName::parse(collection).ok().filter(|found| found.package() == Some(package))?;
+    let found = schema.collections.get(&collection)?.fields.get(field)?;
+    matches!(found.field_type, FieldType::Yjs(_)).then(|| (collection, field.to_string()))
+}
+
 /// The checks of a `yjs.onAppend` call: a `yjs` field of the calling package (ruling 70: the call takes the one
 /// trigger slot of the field, so no other package takes it), a `delayMs` of at least 1,000 and a function.
 fn check_trigger(raw: &RawRegistration, schema: &Schema, function: &str, position: &str) -> Result<YjsTriggerEntry, LoadError> {
     let address = raw.collection.as_deref().unwrap_or_default();
-    let own = address.rsplit_once('.').and_then(|(collection, field)| {
-        let collection = CollectionName::parse(collection).ok().filter(|found| found.package() == Some(&raw.package))?;
-        let found = schema.collections.get(&collection)?.fields.get(field)?;
-        matches!(found.field_type, FieldType::Yjs(_)).then(|| (collection, field.to_string()))
-    });
-    let Some((collection, field)) = own else {
+    let Some((collection, field)) = yjs_field_of(schema, &raw.package, address) else {
         return Err(refuse(format!("{function}: `{}` is not a `yjs` field of the package {}", shown(address), raw.package), position));
     };
     let delay =

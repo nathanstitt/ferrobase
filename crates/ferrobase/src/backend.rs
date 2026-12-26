@@ -50,7 +50,9 @@ use crate::{
     server_ops::{LiveSeed, SeedSetup},
     store_service::{START_SWEEP_LIMIT, StoreStart, open_store, start_store, sweep_at_start},
     types_command,
+    yjs_triggers::RustYjsTriggers,
 };
+use ferrobase_packages::package_yjs::check_yjs_triggers;
 
 /// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
 /// settings, the `FERROBASE_` values (the master key reads them), the master key of the start, and the clock and the
@@ -450,6 +452,9 @@ pub(crate) struct Backend {
     /// The channels of the Rust packages, as [`Backend::rust_functions`]: the channel service of the hub reads this table,
     /// and the start of the Rust packages fills it.
     pub rust_channels: RustChannels,
+    /// The after-append triggers of the Rust packages, declared by [`finish_backend`]; the start of the packages turns
+    /// each one on or off.
+    pub yjs_triggers: RustYjsTriggers,
     /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
     pub commit: Arc<CommitCell>,
     /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
@@ -790,6 +795,8 @@ pub(crate) struct Services {
     pub(crate) convert: Arc<ferrobase_convert::service::Convert>,
     /// The hub of the backend, whose rooms serve the `yjs` functions.
     pub(crate) hub: Arc<Hub>,
+    /// The after-append triggers of the Rust packages: one table for each pool of the backend.
+    pub(crate) yjs_triggers: RustYjsTriggers,
 }
 
 /// Gives `pool` the services of the backend (ruling 41 of plan 4c): the database, push, the secrets of the packages of
@@ -814,7 +821,7 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
     pool.attach_convert(Arc::new(crate::convert_bridge::AppConvertService(services.convert.clone())));
-    crate::yjs_service::attach(pool, &services.hub, &services.database);
+    crate::yjs_service::attach_with(pool, &services.hub, &services.database, services.yjs_triggers.clone());
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -1009,6 +1016,7 @@ pub(crate) fn finish_backend(
     let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert } = *with;
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source, channels } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
+    let yjs_triggers = RustYjsTriggers::default();
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
     // review of Task 13).
     let hint = match (seeded, dev_mark) {
@@ -1055,8 +1063,17 @@ pub(crate) fn finish_backend(
             channels: channels.clone(),
             convert: convert.clone(),
             hub: hub.clone(),
+            yjs_triggers: yjs_triggers.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
+        // The triggers of each installed Rust package, active or not (ruling 70), before the job runner: a job of one
+        // waits for the start of its package. A seed run starts no package.
+        for package in &inputs.app.packages {
+            let Some(rust) = package.rust() else { continue };
+            let checked = check_yjs_triggers(rust.decl().name, &rust.yjs_triggers(), &inputs.app.schema)
+                .map_err(|error| StartFailure::After(anyhow::anyhow!("{}: {}", error.code, error.message)))?;
+            yjs_triggers.declare(checked, !seeded);
+        }
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
         // operation replaces (ruling 16 of plan 4c).
         let source: ferrobase_js::JobsPoolSource = match source {
@@ -1108,6 +1125,7 @@ pub(crate) fn finish_backend(
                 js_listeners: None,
                 rust_functions,
                 rust_channels,
+                yjs_triggers,
                 commit,
                 channels,
                 calls: Arc::new(ferrobase_sync::calls::NoCalls),

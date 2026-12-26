@@ -10,18 +10,19 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use ferrobase_data::{
     CollectionName, DbError, NewVersion, PackageName, RowId, TxHandle, TxReply, TxRequest, User, UserId, WriteClaim,
-    yjs::{AppendBatch, AppendRefusal, BatchSource, DocTarget, DocumentId, Loaded, VersionKind, VersionRow, VersionWrite},
+    yjs::{AppendBatch, AppendRefusal, BatchSource, DocTarget, DocumentId, Loaded, VersionKind, VersionRow, VersionWrite, YjsTrigger},
 };
 use serde_json::{Map, Value, json};
 
 use crate::primitives::{CallScope, Outside, blocking, error, invalid, on_handle_claimed, recheck_caller, unavailable};
 use crate::route_call::{RouteScopes, ScopeNeed};
-use crate::tokens::{self, SignRequest};
+use crate::tokens::{self, SignRequest, TokenKey};
 
 /// The purpose of a share token (plan 2d-3 ruling 17).
 const SHARE_PURPOSE: &str = "yjs.share";
@@ -63,7 +64,7 @@ impl PartialEq for TriggerRun {
 
 impl TriggerRun {
     /// The run of the job with `payload`, `{ target, seq, fromSeq }`; `None` when it is not one.
-    pub(crate) fn of_payload(payload: &str) -> Option<TriggerRun> {
+    pub fn of_payload(payload: &str) -> Option<TriggerRun> {
         let payload: Value = serde_json::from_str(payload).ok()?;
         let target = payload.get("target")?;
         let text = |key: &str| target.get(key).and_then(Value::as_str);
@@ -78,6 +79,11 @@ impl TriggerRun {
 
     fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The document of the run.
+    pub(crate) fn target(&self) -> &DocTarget {
+        &self.target
     }
 
     /// The sequence that the run covers.
@@ -121,6 +127,34 @@ impl TriggerRun {
     }
 }
 
+/// One run of a trigger that the host registered (a Rust package), and not server code.
+pub struct NativeTriggerRun {
+    /// The document.
+    pub target: DocTarget,
+    /// The document sequence at the enqueue.
+    pub seq: u64,
+    /// The document sequence that the runs before this one handled.
+    pub from_seq: u64,
+    /// The record of the appends of the run.
+    pub run: Arc<TriggerRun>,
+    /// The call limit (`serverCode.callLimitMs`).
+    pub limit: Duration,
+}
+
+/// The failure of a [`NativeTrigger`].
+#[derive(Debug)]
+pub struct NativeTriggerFailure {
+    /// The code; `read_only` counts no attempt when the run met the read-only mode.
+    pub code: &'static str,
+    /// What failed.
+    pub message: String,
+    /// True when no later attempt can pass: the job fails at once.
+    pub permanent: bool,
+}
+
+/// The function of a trigger that the host registered.
+pub type NativeTrigger = Box<dyn FnOnce(NativeTriggerRun) -> Pin<Box<dyn Future<Output = Result<(), NativeTriggerFailure>> + Send>> + Send>;
+
 /// The future of a call of [`AppYjs`].
 pub type YjsFuture<T> = Pin<Box<dyn Future<Output = Result<T, YjsCallError>> + Send>>;
 
@@ -151,6 +185,11 @@ pub trait AppYjs: Send + Sync {
         version: Option<String>,
         run: Option<Arc<TriggerRun>>,
     ) -> YjsFuture<u64>;
+    /// The triggers that the host registered for packages that started.
+    fn native_triggers(&self) -> Vec<YjsTrigger>;
+    /// The function of the job `name` of `package` when the host registered it, also for a package that did not start
+    /// yet.
+    fn native_trigger(&self, package: &str, name: &str) -> Option<NativeTrigger>;
     /// The job of the trigger of `document` ended: appends during it can make one more job.
     fn trigger_ran(&self, document: DocumentId);
     /// The sequence that the runs of the job of the trigger of `document` saw or made in this process; 0 with no run.
@@ -440,18 +479,7 @@ async fn run(
     let target = request.target()?;
     let writes = !matches!(op.as_str(), "yjs.state" | "yjs.versions");
     let caller = caller_of(scope, outside, name, &view, writes).await?;
-    // Ruling 66: a package may call across packages; the server says so. The line has the two packages only.
-    if let Some(owner) = target.collection.package()
-        && *owner != outside.package
-    {
-        // No parent span: a caller's span can name a user.
-        tracing::info!(
-            parent: None,
-            package = %outside.package.as_str(),
-            owner = %owner.as_str(),
-            "a yjs call on a field of another package"
-        );
-    }
+    log_other_package(&outside.package, &target);
     let done = |value: Value| Ok((json!({ "ok": value }), None));
     match (op.as_str(), tx) {
         ("yjs.state", _) => {
@@ -462,7 +490,7 @@ async fn run(
             let versions = service.versions(caller, target).await?;
             done(versions.iter().map(version_value).collect())
         }
-        ("yjs.shareToken", _) => done(share_token(outside, &*service, &request, caller, target).await?),
+        ("yjs.shareToken", _) => done(share_token_of(outside, &*service, &request, caller, target).await?),
         ("yjs.apply", None) => {
             let (expect_seq, label) = (request.optional_seq("expectSeq")?, request.optional_text("version")?);
             let update = bytes.ok_or_else(|| request.broken("update"))?;
@@ -645,9 +673,75 @@ async fn append(tx: &Arc<TxHandle>, caller: &YjsCaller, batch: Batch) -> Result<
     }
 }
 
-/// `yjs.shareToken` (spec 14.5; ruling 53 as amended): a signed token of the package that calls, for a share row of
-/// that package. The document can belong to another package.
-async fn share_token(
+/// Ruling 66: a package may call across packages; the server says so. The line has the two packages only.
+pub fn log_other_package(package: &PackageName, target: &DocTarget) {
+    if let Some(owner) = target.collection.package()
+        && owner != package
+    {
+        // No parent span: a caller's span can name a user.
+        tracing::info!(
+            parent: None,
+            package = %package.as_str(),
+            owner = %owner.as_str(),
+            "a yjs call on a field of another package"
+        );
+    }
+}
+
+/// What a share token is for.
+pub struct ShareRequest {
+    /// Who asks.
+    pub caller: YjsCaller,
+    /// The document.
+    pub target: DocTarget,
+    /// The share row.
+    pub share: (CollectionName, RowId),
+    /// True for the role `edit`, false for `read`.
+    pub edit: bool,
+    /// The end of the life of the token.
+    pub expires_at_ms: i64,
+}
+
+/// A share token (spec 14.5; ruling 53 as amended): a signed token of `package`, for a share row of that package. The
+/// document can belong to another package.
+///
+/// # Errors
+/// `invalid_argument`, `not_allowed`, `not_found`, `unknown_document`, or `unavailable_here` with no key.
+pub async fn share_token(
+    service: &dyn AppYjs,
+    key: Option<Arc<dyn TokenKey>>,
+    package: &PackageName,
+    now_ms: i64,
+    request: ShareRequest,
+) -> Result<String, YjsCallError> {
+    let ShareRequest { caller, target, share: (collection, id), edit, expires_at_ms } = request;
+    let ttl_ms = expires_at_ms.saturating_sub(now_ms);
+    if !SHARE_TTL_MS.contains(&ttl_ms) {
+        return Err(YjsCallError::new("invalid_argument", "expiresAt is 1 second to 30 days from now"));
+    }
+    if collection.package() != Some(package) {
+        return Err(YjsCallError::new("not_allowed", "the share row is of the package that makes the token"));
+    }
+    let data = json!({
+        "c": target.collection.to_string(),
+        "i": target.record.as_str(),
+        "f": target.field,
+        "r": if edit { "edit" } else { "read" },
+        "s": [collection.to_string(), id.as_str()],
+    })
+    .to_string();
+    let owner = target.collection.package().map_or("core", PackageName::as_str).to_string();
+    service.share_target(caller, target, (collection, id), edit).await?;
+    let key = key.ok_or_else(|| YjsCallError::new("unavailable_here", "yjs does not work here"))?;
+    let package = package.as_str();
+    let sign = SignRequest { purpose: SHARE_PURPOSE, subject: package, data: &data, ttl_ms };
+    let token = tokens::sign(key.as_ref(), package, &sign, now_ms)?;
+    tracing::info!(parent: None, package, owner = %owner, "a share token was made");
+    Ok(token)
+}
+
+/// `yjs.shareToken`: [`share_token`] with the parts of the request.
+async fn share_token_of(
     outside: &Outside,
     service: &dyn AppYjs,
     request: &Request<'_>,
@@ -661,31 +755,9 @@ async fn share_token(
     };
     let share = request.message.get("share").ok_or_else(|| request.broken("share"))?;
     let (collection, id) = (request.collection(share)?, RowId::from(request.member(share, "id")?.as_str()));
+    // An absent `expiresAt` is a life that is not allowed.
+    let expires_at_ms = request.message.get("expiresAt").and_then(Value::as_i64).unwrap_or(i64::MIN);
+    let asked = ShareRequest { caller, target, share: (collection, id), edit, expires_at_ms };
     let now_ms = outside.database.clock().now_ms();
-    let ttl_ms = request
-        .message
-        .get("expiresAt")
-        .and_then(Value::as_i64)
-        .map(|at| at.saturating_sub(now_ms))
-        .filter(|ttl| SHARE_TTL_MS.contains(ttl))
-        .ok_or_else(|| YjsCallError::new("invalid_argument", "expiresAt is 1 second to 30 days from now"))?;
-    if collection.package() != Some(&outside.package) {
-        return Err(YjsCallError::new("not_allowed", "the share row is of the package that makes the token"));
-    }
-    let data = json!({
-        "c": target.collection.to_string(),
-        "i": target.record.as_str(),
-        "f": target.field,
-        "r": if edit { "edit" } else { "read" },
-        "s": [collection.to_string(), id.as_str()],
-    })
-    .to_string();
-    let owner = target.collection.package().map_or("core", PackageName::as_str).to_string();
-    service.share_target(caller, target, (collection, id), edit).await?;
-    let key = outside.pool.token_key().ok_or_else(|| unavailable(request.name, "no key is attached"))?;
-    let package = outside.package.as_str();
-    let sign = SignRequest { purpose: SHARE_PURPOSE, subject: package, data: &data, ttl_ms };
-    let token = tokens::sign(key.as_ref(), package, &sign, now_ms)?;
-    tracing::info!(parent: None, package, owner = %owner, "a share token was made");
-    Ok(json!(token))
+    Ok(json!(share_token(service, outside.pool.token_key(), &outside.package, now_ms, asked).await?))
 }

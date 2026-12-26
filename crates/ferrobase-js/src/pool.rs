@@ -1990,7 +1990,9 @@ impl ServerCode for Pool {
     fn yjs_triggers(&self) -> Vec<YjsTrigger> {
         let registrations = self.shared.current().registrations.clone();
         let entries = registrations.yjs_triggers.values();
-        entries.map(|entry| YjsTrigger { collection: entry.collection.clone(), field: entry.field.clone(), delay: entry.delay }).collect()
+        let code = entries.map(|entry| YjsTrigger { collection: entry.collection.clone(), field: entry.field.clone(), delay: entry.delay });
+        // The triggers of the Rust packages that started: they are not of the bundle.
+        code.chain(self.yjs().map_or_else(Vec::new, |service| service.native_triggers())).collect()
     }
 
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {

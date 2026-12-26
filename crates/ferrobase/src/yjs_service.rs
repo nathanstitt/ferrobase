@@ -8,26 +8,41 @@ use std::{future::Future, sync::Arc};
 use bytes::Bytes;
 use ferrobase_data::{
     CheckOperation, CollectionName, Database, Row, RowId, Value,
-    yjs::{AppendRefusal, BatchSource, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow},
+    yjs::{AppendRefusal, BatchSource, DocTarget, DocumentId, Loaded, StoreError, VersionKind, VersionRow, YjsTrigger},
 };
-use ferrobase_js::{AppYjs, Pool, RestoreCopy, TriggerRun, YjsCallError, YjsCaller, YjsErrorCode, YjsFuture};
+use ferrobase_js::{AppYjs, NativeTrigger, Pool, RestoreCopy, TriggerRun, YjsCallError, YjsCaller, YjsErrorCode, YjsFuture};
 use ferrobase_sync::{
     rooms::{AppendOptions, Rooms, ServerAppendError},
     server::Hub,
 };
 use tokio::{runtime::Handle, task::JoinHandle};
 
+pub use crate::yjs_triggers::RustYjsTriggers;
+
 /// Gives the server code of `pool` the documents of the rooms of `hub`. Call it on the runtime of the server: the calls
 /// run there, as the writer of the rooms does.
 pub fn attach(pool: &Arc<Pool>, hub: &Arc<Hub>, database: &Arc<Database>) {
+    attach_with(pool, hub, database, RustYjsTriggers::default());
+}
+
+/// [`attach`] with the triggers of the Rust packages; the answer is the service, for the contexts of those packages.
+pub fn attach_with(pool: &Arc<Pool>, hub: &Arc<Hub>, database: &Arc<Database>, triggers: RustYjsTriggers) -> Arc<dyn AppYjs> {
+    let service = service_of(hub, database, triggers);
+    pool.attach_yjs(service.clone());
+    service
+}
+
+/// The service over the rooms of `hub`, with no pool.
+pub(crate) fn service_of(hub: &Arc<Hub>, database: &Arc<Database>, triggers: RustYjsTriggers) -> Arc<dyn AppYjs> {
     let service = Service { rooms: hub.rooms().clone(), database: database.clone() };
-    pool.attach_yjs(Arc::new(HubYjs { service: Arc::new(service), runtime: Handle::current() }));
+    Arc::new(HubYjs { service: Arc::new(service), runtime: Handle::current(), triggers })
 }
 
 /// [`AppYjs`] over the hub.
 struct HubYjs {
     service: Arc<Service>,
     runtime: Handle,
+    triggers: RustYjsTriggers,
 }
 
 /// What a call uses.
@@ -272,6 +287,14 @@ impl AppYjs for HubYjs {
         run: Option<Arc<TriggerRun>>,
     ) -> YjsFuture<u64> {
         self.run(self.service.clone().apply(caller, target, update, expect_seq, version, run))
+    }
+
+    fn native_triggers(&self) -> Vec<YjsTrigger> {
+        self.triggers.triggers()
+    }
+
+    fn native_trigger(&self, package: &str, name: &str) -> Option<NativeTrigger> {
+        self.triggers.job(package, name)
     }
 
     fn trigger_ran(&self, document: DocumentId) {

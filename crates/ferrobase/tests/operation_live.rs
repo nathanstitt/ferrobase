@@ -1155,7 +1155,8 @@ jobs.define('b', async () => { await db.create('notes/results', { name: 'b-new' 
             panic!("the jobs did not become idle");
         }
         assert_eq!(names(&db), ["a-old", "b-new"], "the held run ends once, on its pool");
-        assert_eq!((jobs.running_on(&old), jobs.running()), (0, 0));
+        // Not `running()`: `idle` read it at 0, and the runner counts its next claim there before it finds no row.
+        assert_eq!(jobs.running_on(&old), 0);
         assert_eq!(jobs.ended(), 2, "one end for each job: no second attempt");
         let left: i64 = db.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _jobs", [], |row| row.get(0))).unwrap();
         assert_eq!(left, 0, "each run ended its row: no row waits for a second attempt");

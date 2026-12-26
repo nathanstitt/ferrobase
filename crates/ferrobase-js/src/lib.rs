@@ -69,7 +69,10 @@ mod web;
 mod web_crypto;
 mod web_natives;
 mod yjs;
-pub use yjs::{AppYjs, RestoreCopy, TriggerRun, YjsCallError, YjsCaller, YjsErrorCode, YjsFuture};
+pub use yjs::{
+    AppYjs, NativeTrigger, NativeTriggerFailure, NativeTriggerRun, RestoreCopy, ShareRequest, TriggerRun, YjsCallError, YjsCaller,
+    YjsErrorCode, YjsFuture, log_other_package, share_token,
+};
 
 pub use bundle::{Bundle, BundleModule, BundlePackage, instance_of, module_of};
 pub use bytes::{DataViewGetters, js_bytes_to_vec};
@@ -114,7 +117,7 @@ pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES,
-    MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
+    MAX_REGISTRATIONS, MIN_TRIGGER_DELAY_MS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry, yjs_field_of,
 };
 pub use tokens::{ByteSource, TokenKey, Verified, claimed_subject, digit_of, make_code, verify};
 pub use trace::TraceContext;

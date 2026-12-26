@@ -22,7 +22,10 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 
 use crate::trace::{Outcome, record_end};
-use crate::{CallError, Class, Place, Pool, PoolKey, PoolSettings, RegistrationKind, Registrations, TopCall, TopTarget, TriggerRun};
+use crate::{
+    CallError, Class, NativeTrigger, NativeTriggerRun, Place, Pool, PoolKey, PoolSettings, RegistrationKind, Registrations, TopCall,
+    TopTarget, TriggerRun,
+};
 
 /// The job permits of each shared thread by default (spec 11.3).
 const PERMITS_PER_THREAD: usize = 4;
@@ -636,7 +639,12 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     // The generation of the place runs the job (spec 11.5): its build id, and its table below.
     let span = span_of(&job, &request_id, place.build_id(), claim.pool);
     let started = Instant::now();
-    let trigger = trigger_of(&place.registrations(), &job);
+    // A trigger that the host registered (a Rust package) has no registration in the bundle.
+    let native = inner.pool().yjs().and_then(|service| service.native_trigger(&job.package, &job.name));
+    let trigger = match &native {
+        Some(_) => TriggerRun::of_payload(&job.payload).map(Arc::new),
+        None => trigger_of(&place.registrations(), &job),
+    };
     // An earlier attempt of the job covered its own appends: this one goes on from there.
     let tried_of = job.key.as_deref().filter(|_| trigger.is_some()).map(DocumentId::from);
     // Read at the start: a swap of the server code during the run drops what this run tried.
@@ -646,7 +654,10 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     {
         run.cover(service.trigger_tried(document));
     }
-    let (end, outcome) = run_on_place(&inner, &job, place, request_id, trigger.clone()).instrument(span.clone()).await;
+    let (end, outcome) = match native {
+        Some(handler) => run_native(&inner, &job, place, handler, trigger.clone()).instrument(span.clone()).await,
+        None => run_on_place(&inner, &job, place, request_id, trigger.clone()).instrument(span.clone()).await,
+    };
     record_end(&span, started, outcome);
     // Before the end of the row, for each end: a run that failed for good does not enqueue its own appends again.
     if let Some(run) = &trigger
@@ -805,6 +816,41 @@ async fn run_on_place(
         }
         Err(failure) => (failed_attempt(inner, &registrations, (job, entries), &failure), outcome),
     }
+}
+
+/// The run of a trigger that the host registered: its function, not a call of server code. The place goes first, so the
+/// function holds no runtime while the writes it makes run hooks. It ends as a run of server code does.
+async fn run_native(
+    inner: &Inner,
+    job: &ClaimedJob,
+    place: Place,
+    handler: NativeTrigger,
+    run: Option<Arc<TriggerRun>>,
+) -> (JobEnd, Outcome) {
+    let registrations = place.registrations();
+    drop(place);
+    let payload: serde_json::Value = serde_json::from_str(&job.payload).unwrap_or_default();
+    let number = |key: &str| payload.get(key).and_then(serde_json::Value::as_u64);
+    let (Some(run), Some(seq), Some(from_seq)) = (run, number("seq"), number("fromSeq")) else {
+        tracing::error!(job_id = %job.id, name = %job.name, "job_payload_invalid: the stored payload is not that of a trigger; the job fails");
+        return (JobEnd::Failed { error: "the stored payload is not that of a trigger".to_string() }, Outcome::ERROR);
+    };
+    let entries = inner.database.read_only().entries();
+    let call = NativeTriggerRun { target: run.target().clone(), seq, from_seq, run, limit: inner.pool().call_limit() };
+    let Err(failure) = handler(call).await else { return (JobEnd::Done, Outcome::OK) };
+    let thrown = CallError::Thrown {
+        code: Some(failure.code.to_string()),
+        reason: None,
+        field: None,
+        message: failure.message,
+        stack: String::new(),
+    };
+    let outcome = Outcome::of_result(&Err(thrown.clone()));
+    if failure.permanent {
+        tracing::error!(name = %job.name, job_id = %job.id, error = %error_text(&thrown), "job_failed: a job can not run");
+        return (JobEnd::Failed { error: error_text(&thrown) }, outcome);
+    }
+    (failed_attempt(inner, &registrations, (job, entries), &thrown), outcome)
 }
 
 /// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the limit,

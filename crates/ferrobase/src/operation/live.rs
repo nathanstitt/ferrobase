@@ -69,6 +69,7 @@ pub(crate) struct OperationsParts {
     pub(crate) commit: Arc<CommitCell>,
     /// The delivery of a server publish to the hub (it holds the hub weakly): step 4 gives it to the pool of the new set.
     pub(crate) channels: Arc<dyn ferrobase_js::channels::AppChannels>,
+    pub(crate) yjs_triggers: crate::yjs_triggers::RustYjsTriggers,
     /// The settings of the start: the layers, the registry before the keys of the packages, auth, server code, files.
     pub(crate) dir: DirSettings,
     /// The Rust packages of the binary, as the start has them.
@@ -114,6 +115,7 @@ struct Context {
     cron: Option<Arc<Cron>>,
     rust: Arc<RustRunning>,
     channels: Arc<dyn ferrobase_js::channels::AppChannels>,
+    yjs_triggers: crate::yjs_triggers::RustYjsTriggers,
 }
 
 /// What the task of one operation takes: steps 3 to 7 and the end of its row.
@@ -644,6 +646,7 @@ impl Operations {
             },
             rust: parts.rust.upgrade()?,
             channels: parts.channels.clone(),
+            yjs_triggers: parts.yjs_triggers.clone(),
         })
     }
 
@@ -1133,6 +1136,7 @@ impl Operations {
                 channels: context.channels.clone(),
                 convert: context.convert.clone(),
                 hub: context.hub.clone(),
+                yjs_triggers: context.yjs_triggers.clone(),
             };
             backend::attach_services(&pool, &services, app);
             // `secret set` and `secrets.get` of the new set know its secret keys (ruling 41).

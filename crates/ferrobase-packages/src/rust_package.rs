@@ -26,6 +26,7 @@ use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, Pa
 use crate::package_handles::{Follow, PackageMac, PackagePush, PackageSeal, PackageUsers};
 use crate::package_rpc::RustFunction;
 use crate::package_tls::PackageTls;
+use crate::package_yjs::{PackageYjs, RustYjsTrigger, YjsServices};
 use crate::peer_handles::{HandleTable, PackageHandles};
 use crate::rust::{PackageDecl, compile_rust};
 use crate::shared_path::SharedPath;
@@ -192,6 +193,7 @@ pub struct PackageContext {
     /// The typed handles of the started packages, shared by each context of one start (ruling 14).
     handles: HandleTable,
     convert: Option<PackageConvert>,
+    yjs: Option<YjsServices>,
     /// The supervisor of the server: the events of the package go to it (plan 9-1, ruling 22).
     supervisor: Arc<dyn Supervisor>,
 }
@@ -271,6 +273,7 @@ impl PackageContext {
             follow: None,
             handles: HandleTable::default(),
             convert: None,
+            yjs: None,
             supervisor: Arc::new(NoSupervisor),
         }
     }
@@ -634,6 +637,14 @@ pub trait RustPackage: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The after-append triggers of the `yjs` fields of the package (plan 2d-3, Task 17; spec 2d section 15.3). The binary
+    /// reads the list at the start of each installed package, active or not, and checks it
+    /// ([`crate::package_yjs::check_yjs_triggers`]); only an active package that started has its triggers. It takes no
+    /// context: the handler gets one at each run.
+    fn yjs_triggers(&self) -> Vec<RustYjsTrigger> {
+        Vec::new()
+    }
+
     /// The typed handles that this package gives to other packages (ruling 14), for [`PackagePool::handle`]. The binary
     /// calls it one time, after a successful `start`, with the context of that start; it removes the handles before the
     /// package stops. The default gives none.
@@ -944,5 +955,19 @@ impl PackageContext {
     #[must_use]
     pub fn convert(&self) -> Option<&PackageConvert> {
         self.convert.as_ref()
+    }
+
+    /// The same context with the services of the `yjs` documents.
+    #[must_use]
+    pub fn with_yjs(mut self, services: YjsServices) -> PackageContext {
+        self.yjs = Some(services);
+        self
+    }
+
+    /// The documents of the `yjs` fields, with full authority: the fields of this package and, with a log line, of
+    /// another package (ruling 66). With no service, each call is `unavailable_here`.
+    #[must_use]
+    pub fn yjs(&self) -> PackageYjs {
+        PackageYjs { package: self.package.clone(), services: self.yjs.clone(), clock: self.db.clock(), run: None }
     }
 }
