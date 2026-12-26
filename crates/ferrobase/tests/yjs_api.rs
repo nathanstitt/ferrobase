@@ -806,9 +806,12 @@ async fn a_large_apply_is_sent_as_slices() {
     watcher.expect(slices.len() + 1, false).await;
     assert_eq!(watcher.text("t"), scene.text("d1", "t"));
     assert_eq!(watcher.text("t").len(), 1_024_000 + 7);
-    // An update of at most the slice size is one row.
-    ok_of(scene.apply("d1", &[], item(11, 0, At::Root("u"), &"b".repeat(SLICE_BYTES - 100))).await);
-    assert_eq!(scene.rows("d1").len(), rows.len() + 1);
+    // An update of at most the slice size is one row: it takes one sequence. The rows are not counted: this update puts
+    // the log over `yjs.compactLogBytes`, so a compaction can prune it after the commit and before a read.
+    let before = scene.seq("d1");
+    let small = scene.apply("d1", &[], item(11, 0, At::Root("u"), &"b".repeat(SLICE_BYTES - 100))).await;
+    assert_eq!(ok_of(small), json!(before + 1));
+    assert_eq!(scene.seq("d1"), before + 1);
 }
 
 /// J14.

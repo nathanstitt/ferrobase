@@ -107,10 +107,15 @@ fn start(app: &App, data: &Path) -> Server {
     start_command(&mut serve(app, data))
 }
 
-/// SIGKILL, and the end of the process.
+/// SIGKILL, and the end of the process. `Child::wait` closes the stdin of the child before it waits, and the end of stdin
+/// releases a held append (`--test-hold-yjs-append`). A SIGKILL does not end the process at once: on a loaded machine its
+/// writer thread could see the end of stdin and commit before the process ends. So the stdin stays open until the
+/// process is gone.
 fn crash(mut server: Server) {
+    let stdin = server.child.stdin.take();
     server.child.kill().unwrap();
     server.child.wait().unwrap();
+    drop(stdin);
 }
 
 /// `ferrobase backup <args> --data <data> --json`, and its answer.
