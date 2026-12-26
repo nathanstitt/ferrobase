@@ -667,7 +667,7 @@ mod tests {
     /// The classes of the Create of each `migrations` directory (a package's and the app's) in a new app, with the file
     /// `entry` in it when there is one.
     fn new_migrations_dirs(entry: Option<&str>) -> Vec<(&'static str, Classes)> {
-        let root = tempfile::tempdir().unwrap();
+        let root = ferrobase_testlog::private_tempdir();
         let layout = Layout { app: root.path().to_path_buf(), ..layout() };
         ["packages/notes/migrations", "migrations"]
             .map(|dir| {
