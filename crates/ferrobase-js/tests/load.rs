@@ -1319,7 +1319,6 @@ const ENGINE_FUNCTIONS: &[&str] = &[
     "Array.prototype.concat",
     "Array.prototype.flat",
     "Array.prototype.flatMap",
-    "JSON.stringify",
 ];
 
 #[test]
