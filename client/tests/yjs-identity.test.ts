@@ -55,16 +55,31 @@ async function connected() {
         onProtocolError: () => {},
     })
     connections.push(connection)
+    const socketAt = async (index: number): Promise<FakeSocket> => {
+        while (made.length <= index) await new Promise<void>((resolve) => (arrived = resolve))
+        return made[index] as FakeSocket
+    }
     /** The socket number `index`, open and with the `ready` of `user`. */
     const online = async (index: number, user: string): Promise<FakeSocket> => {
-        while (made.length <= index) await new Promise<void>((resolve) => (arrived = resolve))
-        const socket = made[index] as FakeSocket
+        const socket = await socketAt(index)
         socket.fireOpen()
         await socket.sentFrame((frame) => frame.t === 'hello')
         socket.receive({ ...ready(), user: { id: user, role: 'member' } })
         return socket
     }
-    return { auth, connection, online }
+    return { auth, connection, online, socketAt }
+}
+
+/** User A opens and edits a document before the first `ready`: the connection is offline. */
+async function offlineEdit() {
+    const scene = await connected()
+    await scene.socketAt(0)
+    const doc = new Y.Doc()
+    const provider = openDocument(scene.connection, DOC, doc)
+    const closed: string[] = []
+    provider.on('closed', (error) => closed.push(error.code))
+    doc.getText('t').insert(0, 'offline of A')
+    return { ...scene, provider, closed }
 }
 
 function serve(socket: FakeSocket, kind: FrameKind, seq: number, payload: Uint8Array, documentId = DOC): void {
@@ -117,6 +132,24 @@ describe('a change of the user of a connection with no queue', () => {
         await sent(socket, Kind.stateRequest)
         expect([opened.status, next.getText('t').toString()]).toEqual(['loading', ''])
         expect(() => openDocument(connection, DOC2, doc)).toThrow(expect.objectContaining({ code: 'refused_state' }))
+    })
+
+    it('a_document_opened_offline_does_not_go_out_as_the_new_user', async () => {
+        const { auth, online, closed } = await offlineEdit()
+        await auth.impersonate('B')
+        const socket = await online(1, 'B')
+        expect([closed, socket.sentBinary]).toEqual([['other_user'], []])
+    })
+
+    it('a_document_opened_offline_goes_out_as_its_own_user', async () => {
+        const { online, closed } = await offlineEdit()
+        const socket = await online(0, 'A')
+        await sent(socket, Kind.stateRequest)
+        serve(socket, Kind.stateReply, 1, emptyReply())
+        const update = await sent(socket, Kind.update)
+        const server = new Y.Doc()
+        Y.applyUpdate(server, update.payload)
+        expect([closed, server.getText('t').toString()]).toEqual([[], 'offline of A'])
     })
 
     it('the_new_user_sees_nothing_before_the_ready_of_its_socket', async () => {

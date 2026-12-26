@@ -761,6 +761,16 @@ describe('a Yjs document on a fake socket', () => {
         expect(await recovered(connection)).toEqual([[DOC, 'refused', 'a']])
     })
 
+    it('CP27 a_first_open_after_the_socket_closed_does_not_join_as_another_user', async () => {
+        const { connection, socket, reconnect } = connectFake()
+        socket(0).fireClose()
+        const provider = openDocument(connection, DOC, makeDoc(1))
+        const closes: string[] = []
+        provider.on('closed', (error) => closes.push(error.code))
+        reconnect(1, { id: 'bob', role: 'member' })
+        expect([closes, sentOf(socket(1))]).toEqual([['other_user'], []])
+    })
+
     it('CP9d a_discard_of_an_open_refused_document_is_not_undone_by_a_later_save', async () => {
         const { connection, provider, doc } = refusedDocument()
         await connection.yjs.discard(DOC)

@@ -852,6 +852,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     // The Yjs documents (protocol 8): their binary frames go at once, with no place in the paced send queue.
     const yjs = createYjsSlot({
         ready: () => (isReady && socket !== null && readyLimits !== null && readyUser !== null ? { limits: readyLimits, user: readyUser } : null),
+        user: () => readyUser?.id ?? null,
         failure: () => permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null),
         send: (frame) => {
             if (isReady) {

@@ -152,8 +152,8 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
     const table = port.documents()
     const memory: Parameters<typeof memoryDocuments>[0] = new Map()
     const store = createYjsStore(table ?? memoryDocuments(memory))
-    // The user whose documents the memory holds.
-    let user: string | null = port.ready()?.user.id ?? null
+    // The user of the last `ready`: the memory and the open providers are this user's.
+    let user: string | null = port.user()
     let refusals = 0
     const providers = new Map<string, DocumentProvider>()
     let transfer = 0
@@ -195,12 +195,13 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
         }
     }
     // With a queue, the connection of another user stops and its store goes. With none, the connection goes on, so
-    // the documents in memory go here: the next user gets none of them. A refused provider of the user before adds
-    // only to an entry that is there, so it writes none of them again.
+    // the providers and the documents in memory go here: the next user gets none of them. A provider that opened
+    // offline has no user of its own, so each one ends. The end of a provider saves, so the memory is cleared after.
     const forgetUser = () => {
         if (table !== null) {
             return
         }
+        all((provider) => provider.finish(new FerrobaseError('other_user', 'The user of the connection changed since the document was opened')))
         memory.clear()
         host.refusedIds.clear()
         user = null
