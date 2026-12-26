@@ -79,6 +79,15 @@ try {
 
 The client sends a write again, with its key, after `server_busy`, after `hook_timeout` and after `write_conflict` (a row that a guard read changed in each attempt of the server, so the server did not run the write): up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. A queued write goes again with no such limit, and its optimistic change stays on the screen with no error (main README, "Offline writes"). It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
 
+## The token storage of `createAuth`
+
+`storage` and `plainStorage` are a `TokenStorage`: `get(key)` and `set(key, value)`, where `set(key, null)` removes the key.
+
+- The client runs the calls of one key in order, so your store does not have to. A `get` that started before a `set` gives the old value.
+- Each call has the time limit `storageTimeoutMs` (default 10 s), from the time it starts. Then it fails with `storage`, and the next call of the key starts.
+- No call fails only because it waited. Behind `n` calls that hang, a call starts after at most `n` times `storageTimeoutMs`.
+- A sign-out that cannot read the refresh token sends nothing: `(await result.server).error.code` is `storage`, and the session stays on the server until it ends.
+
 ## Server functions: `call()`
 
 `connection.call(name, args)` calls a function that a package defines with `rpc.define` (or a function of a Rust package) and resolves with its result. The main README has the server side ("The exports of `ferrobase:server`" and "Calls of server functions").

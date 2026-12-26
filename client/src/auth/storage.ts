@@ -2,10 +2,75 @@
 // a script in `storage` (a store for secrets: the OS key store on native), and the id of the last signed-in user in
 // `plainStorage` (not a secret). On web the refresh token is in the HttpOnly cookie, so `storage` holds nothing.
 
-/** A key-value store of text. `set(key, null)` removes the key. */
+/**
+ * A key-value store of text. `set(key, null)` removes the key.
+ *
+ * The client runs the calls of one key in order ({@link keyOrdered}), so a store does not have to (G141: a delete that
+ * ran during a read of the Android key store made the read fail).
+ */
 export interface TokenStorage {
     get(key: string): Promise<string | null>
     set(key: string, value: string | null): Promise<void>
+}
+
+/** The default of `storageTimeoutMs`. */
+export const STORAGE_TIMEOUT_MS = 10_000
+
+/** Runs `call` after the earlier calls of `key`. */
+export type KeyOrder = <T>(key: string, call: () => Promise<T>) => Promise<T>
+
+/**
+ * A new {@link KeyOrder}: the calls of one key run one at a time, in the order in which they were asked for.
+ *
+ * A call that did not end `timeoutMs` after its start is passed by: the next call of its key starts. No call fails
+ * only because it waited: behind `n` calls that hang, it starts after at most `n` times `timeoutMs`.
+ *
+ * The queue of a key has no length limit: each entry is a call of the app that runs, and each hung call is passed by.
+ */
+export function inKeyOrder(timeoutMs = STORAGE_TIMEOUT_MS): KeyOrder {
+    // The calls that wait, of each key that has a call that runs.
+    const waiting = new Map<string, (() => void)[]>()
+    const next = (key: string) => {
+        const start = waiting.get(key)?.shift()
+        if (start === undefined) waiting.delete(key)
+        else start()
+    }
+    // Starts `call` at once, and gives the turn to the next call of `key` when it ends or is passed by.
+    const run = <T>(key: string, call: () => Promise<T>): Promise<T> => {
+        const result = new Promise<T>((resolve) => resolve(call()))
+        let passed = false
+        const pass = () => {
+            if (passed) return
+            passed = true
+            clearTimeout(timer)
+            next(key)
+        }
+        const timer = setTimeout(pass, timeoutMs)
+        // A failure is the caller's (`result`); the next call of the key runs after it too.
+        result.then(pass, pass)
+        return result
+    }
+    return <T>(key: string, call: () => Promise<T>): Promise<T> => {
+        const queue = waiting.get(key)
+        // A call of an idle key starts at once: a removal of a token does not wait for a later turn.
+        if (queue === undefined) {
+            waiting.set(key, [])
+            return run(key, call)
+        }
+        return new Promise<T>((resolve, reject) => {
+            queue.push(() => {
+                run(key, call).then(resolve, reject)
+            })
+        })
+    }
+}
+
+/** `store` with the calls of one key in `order`. */
+export function keyOrdered(store: TokenStorage, order: KeyOrder = inKeyOrder()): TokenStorage {
+    return {
+        get: (key) => order(key, () => store.get(key)),
+        set: (key, value) => order(key, () => store.set(key, value)),
+    }
 }
 
 /** A {@link TokenStorage} in memory: nothing lives past the process. The default `storage`. */
