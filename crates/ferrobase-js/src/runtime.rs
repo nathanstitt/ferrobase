@@ -92,6 +92,9 @@ pub struct EngineCounts {
     /// The reads of the thread CPU clock in the interrupt handlers (see [`EngineCounts::interrupt_cpu_reads`]).
     #[cfg(feature = "test-support")]
     interrupt_cpu_reads: AtomicU64,
+    /// The budget checks of the natives (see [`EngineCounts::native_budget_checks`]).
+    #[cfg(feature = "test-support")]
+    native_budget_checks: AtomicU64,
     /// The largest loaded size of the runtimes of this start (see [`EngineCounts::loaded_bytes`]).
     loaded_bytes: AtomicUsize,
 }
@@ -110,6 +113,8 @@ impl EngineCounts {
             interrupt_polls: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             interrupt_cpu_reads: AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            native_budget_checks: AtomicU64::new(0),
             loaded_bytes: AtomicUsize::new(0),
         })
     }
@@ -137,6 +142,14 @@ impl EngineCounts {
     #[must_use]
     pub fn interrupt_polls(&self) -> u64 {
         self.interrupt_polls.load(Ordering::SeqCst)
+    }
+
+    /// The budget checks that the natives of the runtimes of this start made, so far (feature `test-support`):
+    /// `native.budget` of the `JSON` wrappers and the checks inside the natives that grow with their input.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn native_budget_checks(&self) -> u64 {
+        self.native_budget_checks.load(Ordering::SeqCst)
     }
 
     /// The runtime threads that the host abandoned: a load or a stop that did not answer in its limit plus
@@ -746,6 +759,12 @@ impl Control {
     #[cfg(feature = "test-support")]
     pub(crate) fn note_interrupt_poll(&self) {
         self.counts.interrupt_polls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts one budget check of a native of a runtime of this thread (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_native_budget_check(&self) {
+        self.counts.native_budget_checks.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Counts one read of the thread CPU clock in the interrupt handler of a runtime of this thread (feature
@@ -1554,6 +1573,8 @@ pub(crate) struct State {
     pub(crate) out_of_memory: Cell<bool>,
     /// The heap of the runtime.
     heap: Arc<Heap>,
+    /// The limits of the runtime, which the natives check (`budget_check`).
+    interrupt: Arc<crate::engine::Interrupt>,
     /// The call whose JS runs now.
     pub(crate) call: Cell<Option<u64>>,
     /// The package of each registration of the load, by its index.
@@ -1684,9 +1705,11 @@ impl State {
         schema_names: Arc<SchemaNames>,
         public_url: Option<Arc<url::Url>>,
         heap: Arc<Heap>,
+        interrupt: Arc<crate::engine::Interrupt>,
     ) -> State {
         State {
             heap,
+            interrupt,
             open: Cell::new(false),
             raw: RefCell::default(),
             too_many: RefCell::default(),
@@ -1715,6 +1738,30 @@ impl State {
             public_url,
             refusals: Arc::default(),
         }
+    }
+
+    /// The check of the limits of the call from a native (G137). QuickJS polls its interrupt handler only once for each
+    /// 10,000 polls, and a native polls rarely or never, so a native that grows with its input, and the `JSON` wrappers
+    /// (`native.budget`), check here. A limit that fired stays fired: each later check throws at once, and the next
+    /// poll of the handler throws the error that JS cannot catch.
+    ///
+    /// # Errors
+    ///
+    /// An `InternalError` `interrupted` when a limit of the runtime is past.
+    pub(crate) fn budget_check(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        if self.interrupt.poll(true) {
+            return Err(rquickjs::Exception::throw_internal(ctx, "interrupted"));
+        }
+        Ok(())
+    }
+
+    /// The result of `work`, a native that grows with its input, with a [`State::budget_check`] before and after it: a
+    /// native past a limit throws, and never gives a part of its result.
+    pub(crate) fn budgeted<T>(&self, ctx: &Ctx<'_>, work: impl FnOnce() -> rquickjs::Result<T>) -> rquickjs::Result<T> {
+        self.budget_check(ctx)?;
+        let result = work()?;
+        self.budget_check(ctx)?;
+        Ok(result)
     }
 
     /// The seed source and the stream of the call, when a call (not a module load) of a seeded pool runs. The stream
@@ -1961,11 +2008,14 @@ impl State {
     /// bytes.
     fn request_bytes<'js>(&self, ctx: &Ctx<'js>, text: String, view: Value<'js>, asker: Asker) -> rquickjs::Result<Promise<'js>> {
         let kind = self.check_request("requestBytes", &text, &asker)?;
+        // The copy grows with the bytes.
+        self.budget_check(ctx)?;
         let (bytes, fit) = match self.bytes_of_parts(ctx, text.len(), &view)? {
             Parts::Copied(bytes) => (Some(::bytes::Bytes::from(bytes)), true),
             Parts::TooLarge(limit) => return parts_too_large(ctx, kind, limit),
             Parts::NotAList => (self.bytes_of("requestBytes", ctx, &view)?.map(::bytes::Bytes::from), false),
         };
+        self.budget_check(ctx)?;
         self.send_request(ctx, "requestBytes", (text, bytes, kind), (true, asker, fit))
     }
 
@@ -2023,7 +2073,8 @@ impl State {
 
     /// The native `subtle(op, json, view, slot, generation)`: one operation of `crypto.subtle` (`web_crypto.rs`). It gives
     /// `[text, buffer]`: the JSON text of the outcome (`"ok": false` with `error` and `message` for a failure) and an
-    /// `ArrayBuffer` of the result bytes, or `null`. It is synchronous: each operation is bounded by its input.
+    /// `ArrayBuffer` of the result bytes, or `null`. It is synchronous: each operation is bounded by its input. It checks
+    /// the budget before and after, and a digest or an HMAC also at each MiB.
     fn subtle<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -2032,6 +2083,7 @@ impl State {
         view: &Value<'js>,
         id: (Option<u32>, Option<u32>),
     ) -> rquickjs::Result<rquickjs::Array<'js>> {
+        self.budget_check(ctx)?;
         // The buffer and the request text can hold a key: they are overwritten when this call of the native ends.
         let data = zeroize::Zeroizing::new(self.bytes_of("subtle", ctx, view)?.unwrap_or_default());
         let json = zeroize::Zeroizing::new(json);
@@ -2039,7 +2091,10 @@ impl State {
             .map_err(|error| native_error("subtle", &format!("the request is not JSON: {error}")))?;
         // The id of the key is two numbers, outside the JSON that a `toJSON` of the app could rewrite.
         let id = id.0.zip(id.1).and_then(|(slot, generation)| Some((usize::try_from(slot).ok()?, generation)));
-        let outcome = crate::web_crypto::run(&mut self.keys.borrow_mut(), op, &request, id, &data);
+        let mut check = || self.interrupt.poll(true);
+        let outcome = crate::web_crypto::run(&mut self.keys.borrow_mut(), op, &request, id, &data, &mut check);
+        // A limit that fired in the operation, or past its end: no result.
+        self.budget_check(ctx)?;
         let (text, bytes) = match outcome {
             Ok(reply) => (reply.json.to_string(), reply.bytes),
             Err(failure) => (crate::web_crypto::failure_json(&failure).to_string(), None),
@@ -2379,8 +2434,10 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, view: Value<'js>, fatal: bool, ignore_bom: bool| -> rquickjs::Result<Value<'js>> {
-                let bytes = decode.bytes_of("utf8Decode", &ctx, &view)?.unwrap_or_default();
-                crate::web_natives::utf8_decode(ctx, &bytes, fatal, ignore_bom)
+                decode.budgeted(&ctx, || {
+                    let bytes = decode.bytes_of("utf8Decode", &ctx, &view)?.unwrap_or_default();
+                    crate::web_natives::utf8_decode(ctx.clone(), &bytes, fatal, ignore_bom)
+                })
             },
         )?,
     )?;
@@ -2405,7 +2462,11 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
         Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |seed| seed.source.next_f64(seed.stream())) })?,
     )?;
     // The parse of the reply of a committed write (G121-(2)). Its rows may not fit in the call.
-    natives.set("parseWritten", parse_written_native(ctx, state.heap.clone())?)?;
+    let parsed = state.clone();
+    natives.set("parseWritten", parse_written_native(ctx, state.heap.clone(), move |ctx: &Ctx<'_>| parsed.budget_check(ctx))?)?;
+    // The check of the `JSON` wrappers of `server_module.js`.
+    let budget = state.clone();
+    natives.set("budget", Function::new(ctx.clone(), move |ctx: Ctx<'js>| budget.budget_check(&ctx))?)?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
     // The ids of a job run (spec 11.4): the same in each run of the job.
@@ -2478,7 +2539,7 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
     natives.set(
         "compress",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, target: Value<'js>, view: Value<'js>, finish: Value<'js>| {
-            compress.compress(&ctx, &target, &view, &finish)
+            compress.budgeted(&ctx, || compress.compress(&ctx, &target, &view, &finish))
         })?,
     )?;
     let entry = state.clone();
@@ -2490,7 +2551,7 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
     )?;
     #[cfg(feature = "test-support")]
     natives.set("test", test_natives(ctx, state)?)?;
-    crate::web_natives::set_web_natives(ctx, &natives)?;
+    crate::web_natives::set_web_natives(ctx, &natives, state)?;
     ctx.globals().set("__ferrobaseNative", natives)
 }
 
@@ -2505,8 +2566,17 @@ struct WrittenHead {
 
 /// The native `parseWritten(text)` (`parse_written`). Its argument is a [`Text`]: a copy of the text that does not fit
 /// ends the call `out_of_memory`.
-fn parse_written_native<'js>(ctx: &Ctx<'js>, heap: Arc<Heap>) -> rquickjs::Result<Function<'js>> {
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| parse_written(&ctx, &heap, &text))
+fn parse_written_native<'js>(
+    ctx: &Ctx<'js>,
+    heap: Arc<Heap>,
+    check: impl Fn(&Ctx<'_>) -> rquickjs::Result<()> + 'js,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| {
+        check(&ctx)?;
+        let parsed = parse_written(&ctx, &heap, &text)?;
+        check(&ctx)?;
+        Ok::<_, rquickjs::Error>(parsed)
+    })
 }
 
 /// `JSON.parse` of the reply text of a committed write (`{"seq":N,"written":[…]}`). QuickJS marks its out-of-memory
@@ -2518,6 +2588,9 @@ fn parse_written_native<'js>(ctx: &Ctx<'js>, heap: Arc<Heap>) -> rquickjs::Resul
 ///
 /// This is the one refusal of an allocation that does not end the call (G125): no JS saw it, so Rust takes it back
 /// from `heap`. A refusal from before the parse stays.
+///
+/// The native checks the budget before and after the parse (`parse_written_native`, G137). The write is committed
+/// already, so a throw there ends the call at its limit and the write stays, as a fire of the handler there does.
 fn parse_written<'js>(ctx: &Ctx<'js>, heap: &Heap, text: &str) -> rquickjs::Result<Value<'js>> {
     let refused_before = heap.refused();
     match ctx.json_parse(text) {
@@ -2794,7 +2867,10 @@ mod native_argument_tests {
         let runtime = Runtime::new().unwrap();
         runtime.set_memory_limit(8 * 1024 * 1024);
         let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| ctx.globals().set("parseWritten", parse_written_native(&ctx, Heap::new()).unwrap()).unwrap());
+        context.with(|ctx| {
+            let native = parse_written_native(&ctx, Heap::new(), |_: &rquickjs::Ctx<'_>| Ok(())).unwrap();
+            ctx.globals().set("parseWritten", native).unwrap();
+        });
         (runtime, context)
     }
 

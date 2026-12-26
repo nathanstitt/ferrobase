@@ -1,7 +1,8 @@
 // The JS half of server code (docs/specs/2026-12-06-js-runtime-3-design.md, sections 6 and 14.1), as the module
 // `ferrobase:runtime` (plan 4a-2, ruling 4). Rust declares this text and evaluates it before the bundle. It also sets the
-// globals of part 3a (section 6.7). It changes no built-in function of the engine: the bundle sees each one as the
-// engine gives it. The shared native functions come from the global `__ferrobaseNative`, which this module takes and
+// globals of part 3a (section 6.7). It changes two built-in functions of the engine, `JSON.stringify` and
+// `JSON.parse`, which get a check of the budget of the call (G137); the bundle sees each other one as the engine gives
+// it. The shared native functions come from the global `__ferrobaseNative`, which this module takes and
 // removes before any code of the app runs.
 //
 // The module has two exports, `stage` (for Rust only) and `bind`. Each package has its own instance of
@@ -51,8 +52,8 @@ const ObjectCreate = Object.create
 const ObjectKeys = Object.keys
 const StringConstructor = String
 const StringFromCharCode = String.fromCharCode
-const JSONStringify = JSON.stringify
-const JSONParse = JSON.parse
+const NativeStringify = JSON.stringify
+const NativeParse = JSON.parse
 const MapConstructor = Map
 const ErrorConstructor = Error
 const TypeErrorConstructor = TypeError
@@ -64,6 +65,38 @@ const Uint8ArrayConstructor = Uint8Array
 const ArrayBufferIsView = ArrayBuffer.isView
 const ArrayIsArray = Array.isArray
 const TypedArrayPrototype = ReflectGetPrototypeOf(Uint8Array.prototype)
+
+// `JSON.stringify` and `JSON.parse` of the app and of this module check the budget of the call (G137): the engine does
+// not poll its interrupt handler in the native of either one. Method definitions have no `prototype` and are not
+// constructors, as the natives.
+function identity(key, value) {
+    return value
+}
+const jsonWrappers = {
+    stringify(value, replacer, space) {
+        native.budget()
+        // With a replacer function the native calls JS for each key, so the engine polls inside one long stringify. An
+        // array replacer keeps its meaning, and then the native runs to its end.
+        const each = typeof replacer === 'function' || ArrayIsArray(replacer) ? replacer : identity
+        const text = NativeStringify(value, each, space)
+        native.budget()
+        return text
+    },
+    parse(text, reviver) {
+        native.budget()
+        const value = ReflectApply(NativeParse, undefined, arguments)
+        native.budget()
+        return value
+    },
+}
+const JSONStringify = jsonWrappers.stringify
+const JSONParse = jsonWrappers.parse
+// The text of what a hook, a job or a step settled with, after its code ran. It has no check of its own: a call with no
+// CPU budget that settles past its wall end, with no poll past it, keeps its result. The replacer still makes the
+// engine poll inside a large value.
+const settledText = (value) => NativeStringify(value, identity)
+ReflectDefineProperty(JSON, 'stringify', { __proto__: null, value: JSONStringify, writable: true, enumerable: false, configurable: true })
+ReflectDefineProperty(JSON, 'parse', { __proto__: null, value: JSONParse, writable: true, enumerable: false, configurable: true })
 
 /**
  * The build identity of the bundle (`native.buildJson`, the JSON text of `BuildIdentity`) as one deep-frozen object.
@@ -3209,10 +3242,10 @@ async function runCall(kind, index, input) {
         defineValue(context, 'db', dbFor(entry.P, kind))
     }
     const value = await entry.run(context)
-    const result = JSONStringify(value)
+    const result = settledText(value)
     let record = null
     // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
-    if (given !== null && isPlainObject(context.record)) record = JSONStringify(recordPatch(given, context.record))
+    if (given !== null && isPlainObject(context.record)) record = settledText(recordPatch(given, context.record))
     return { __proto__: null, result: result === undefined ? 'null' : result, record }
 }
 

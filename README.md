@@ -6791,6 +6791,14 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 
 `--always-reuse-runtimes` is a flag of `ferrobase dev` and `ferrobase test-server` only: `serve` has no such flag, and no key sets it. With it, each shared thread keeps each runtime of a call that ended clean and gives it to the next call, so a fault that depends on module state shows at once. The seed pool of `dev --seed` keeps its runtimes too.
 
+**The CPU limit inside native calls.** The engine checks the limits of a call while its JS runs, but not inside most of its native functions. So `JSON.stringify`, `JSON.parse` and these functions of Ferrobase, which grow with their input, check the limits before and after their work: the text encoders and decoders, the form text of `URLSearchParams`, `crypto.subtle`, `CompressionStream` and the bytes that go with a request. A digest and an HMAC also check at each MiB. A check that finds a limit passed ends the call with an error that `catch` cannot take. Because of this, `String(JSON.stringify)` and `String(JSON.parse)` show JS source, not `[native code]`. After a CPU budget passes:
+
+1. A `JSON.stringify` with no replacer, or with a replacer function, ends in 10,000 more keys at most.
+2. A `JSON.stringify` with an array replacer runs to its end. It is one call, and its output must fit in the memory of the call.
+3. One `JSON.parse` runs to its end. It takes about 10 ms for each MB of JSON with many objects (measured on a Mac), so about 170 ms at most for the 16 MiB of a call on a shared thread. A runtime with more memory can parse a longer text.
+
+**A database read on the writer** (of a guard, a hook or a `db.transaction`) has no check of the CPU budget during the read. Its CPU time counts after the read ends, so one read can pass the budget by its full time. A call that sends more than one read at a time can have each of them run. The read limits bound what one read gives: at most 10,000 rows, and for `db.get` and `db.find` the byte bound of "The default byte bound" (a quarter of the memory of the call, or `maxBytes`). The result of `db.sql` has at most 10,000 rows and 16 MiB. These limits do not bound the rows that the read examines: a count, an aggregate, or a filter that examines many rows ends only at a wall limit (of the hook or of the transaction), or at the CPU limit of its transaction.
+
 **When the limit of a call starts, and which call starts first.** These rules apply to each call on a shared thread:
 
 - The wall limit of an `after` run and of one run of a job (`--call-wall-limit-ms`) counts from its start on its thread. A wait in the queue of the thread does not use its time. The run also ends with `timeout` when it waits for its start longer than the wall limit, from the time that it got its place.

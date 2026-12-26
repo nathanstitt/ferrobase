@@ -224,12 +224,34 @@ impl Ends {
     }
 }
 
-/// The interrupt handler of one runtime: true (stop) when its heap refused an allocation (G125), when the stop flag is
-/// set, when the owner cut the call that runs, or when one end of the runtime is past. It reads only the heap and the
-/// ends of its own runtime, and the CPU clock of its own thread, only through the cheap check of [`CpuEnd`].
+/// What the checks of the limits of one runtime read. QuickJS polls it through its interrupt handler, and the natives
+/// poll it themselves ([`State::budget_check`], G137). Both run on the runtime thread only.
+pub(crate) struct Interrupt {
+    ends: Arc<Mutex<Ends>>,
+    heap: Arc<Heap>,
+    control: Arc<Control>,
+    timer: Arc<dyn HookTimer>,
+}
+
+impl Interrupt {
+    /// True (stop) when [`interrupt`] says so. `from_native` says who asks, for the counts of the tests.
+    pub(crate) fn poll(&self, from_native: bool) -> bool {
+        #[cfg(feature = "test-support")]
+        if from_native {
+            self.control.note_native_budget_check();
+        } else {
+            self.control.note_interrupt_poll();
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = from_native;
+        interrupt(&self.ends, &self.heap, &self.control, self.timer.as_ref())
+    }
+}
+
+/// The limits of one runtime: true (stop) when its heap refused an allocation (G125), when the stop flag is set, when
+/// the owner cut the call that runs, or when one end of the runtime is past. It reads only the heap and the ends of its
+/// own runtime, and the CPU clock of its own thread, only through the cheap check of [`CpuEnd`].
 fn interrupt(ends: &Mutex<Ends>, heap: &Heap, control: &Control, timer: &dyn HookTimer) -> bool {
-    #[cfg(feature = "test-support")]
-    control.note_interrupt_poll();
     let mut ends = ends.lock().unwrap_or_else(PoisonError::into_inner);
     if ends.fired.is_some() {
         return true;
@@ -374,12 +396,9 @@ impl Unit {
         heap.set_limit(memory);
         runtime.set_max_stack_size(JS_STACK_BYTES).await;
         let ends = Arc::new(Mutex::new(Ends::default()));
-        let (handler_ends, handler_heap, handler_control, handler_timer) = (ends.clone(), heap.clone(), control.clone(), timer.clone());
-        runtime
-            .set_interrupt_handler(Some(Box::new(move || {
-                interrupt(&handler_ends, &handler_heap, &handler_control, handler_timer.as_ref())
-            })))
-            .await;
+        let interrupt = Arc::new(Interrupt { ends: ends.clone(), heap: heap.clone(), control: control.clone(), timer: timer.clone() });
+        let handler = interrupt.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || handler.poll(false)))).await;
         let state = Rc::new(State::new(
             control.clone(),
             start.package_config.clone(),
@@ -387,6 +406,7 @@ impl Unit {
             start.schema_names.clone(),
             start.public_url.clone(),
             heap.clone(),
+            interrupt,
         ));
         runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
         let context = AsyncContext::full(&runtime).await?;
