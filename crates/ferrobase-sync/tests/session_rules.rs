@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 /// readable and writable by its owner; its `secret` is hidden from an API token. `marks`: one readable row for each
 /// session kind (`kind` names it), so a read shows the kind that the rule saw; `proved` reads with `mfa`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "docs": {
             "fields": { "owner": { "type": "text", "required": true }, "title": { "type": "text", "required": true } },
@@ -178,7 +178,7 @@ async fn impersonation_rule_values() {
 /// `session.kind = 'package'`. `demo` passes a package session of `demo`, `bare` a session with no package, `helped` a
 /// package session with the reason `support`, and `packaged` any package session.
 const PACKAGE_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "demo": {
             "fields": { "title": { "type": "text", "required": true } },

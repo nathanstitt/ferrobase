@@ -83,7 +83,7 @@ fn schema(rule: Rule) -> Schema {
     let n = r#"{ "type": "int", "required": false }"#;
     let r = r#"{ "type": "real", "required": false }"#;
     let json = format!(
-        r#"{{ "formatVersion": 6, "collections": {{
+        r#"{{ "formatVersion": 7, "collections": {{
             "lines": {{ "fields": {{ "account": {t}, "date": {t}, "debit": {n}, "credit": {n}, "posted": {n}, "entry": {t},
                 "company": {t}, "branch": {t}, "score": {r} }}, "indexes": [], "rules": {{ "read": {read} }} }},
             "entries": {{ "fields": {{ "memo": {t} }}, "indexes": [], "rules": {{ "read": {{}} }} }},
@@ -507,7 +507,7 @@ mod structured {
         let exists = r#"{"_exists":{"_collection":"grants","_on":{"company":{"_field":"company"},"user":{"_user":"id"}}}}"#;
         let t = r#"{ "type": "text", "required": false }"#;
         let json = format!(
-            r#"{{ "formatVersion": 6, "collections": {{
+            r#"{{ "formatVersion": 7, "collections": {{
                 "accounts": {{ "fields": {{ "code": {t}, "company": {t} }}, "indexes": [], "rules": {{ "read": {exists} }} }},
                 "lines": {{ "fields": {{ "account": {{ "type": "relation", "target": "accounts", "onDelete": "setNull", "required": false }},
                     "debit": {{ "type": "int", "required": false }}, "memo": {t}, "company": {t},

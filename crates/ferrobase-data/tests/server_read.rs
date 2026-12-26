@@ -15,7 +15,7 @@ use crate::support;
 /// owner; `vault` by an admin only (hidden from a member in every row). `label`, `other` and `rank` can
 /// be null and have no read rule. Each user may create, update and delete.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

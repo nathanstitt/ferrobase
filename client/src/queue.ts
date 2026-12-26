@@ -3,7 +3,7 @@
 // no TanStack DB; connection.ts drives it. It imports nothing from npm.
 
 import { FerrobaseError } from './protocol.ts'
-import type { QueueScope, QueueStorage, QueueStore, RefusedWrite, StoredEntry, StoredLimits, StoredMutation } from './queue-storage.ts'
+import type { DocumentTable, QueueScope, QueueStorage, QueueStore, RefusedWrite, StoredEntry, StoredLimits, StoredMutation } from './queue-storage.ts'
 
 export { MAX_REFUSED, QUEUE_FORMAT } from './queue-storage.ts'
 
@@ -161,6 +161,11 @@ export interface QueueHooks {
 
 export interface QueueCore {
     readonly api: WriteQueue
+    /**
+     * The Yjs documents of the store, after `start`. Each call runs in the order of the storage operations: one that is
+     * made before `close` or `signOut` is done before it. Rejects with `queue_storage` when no store is open.
+     */
+    readonly documents: DocumentTable
     bind(hooks: QueueHooks): void
     /** Opens the store and loads it. The entries in `n` order; null when the open or the load failed (reported one time as `queue_storage`). */
     start(): Promise<QueueEntry[] | null>
@@ -422,6 +427,26 @@ export function createQueue(deps: QueueDeps): QueueCore {
         },
     }
 
+    function documentStep<T>(work: (table: DocumentTable) => Promise<T>): Promise<T> {
+        const run = () =>
+            serial(async () => {
+                try {
+                    if (store === null) throw new Error('the store is not open')
+                    return await work(store.documents)
+                } catch (error) {
+                    throw storageError('use the local documents', error)
+                }
+            })
+        // With an open store the step takes its place in the chain now, before a `close` that follows.
+        return store === null ? started.then(run) : run()
+    }
+
+    const documents: DocumentTable = {
+        get: (id) => documentStep((table) => table.get(id)),
+        change: (id, next) => documentStep((table) => table.change(id, next)),
+        recoverable: () => documentStep((table) => table.recoverable()),
+    }
+
     /** Opens the store and loads it (`start`). */
     async function begin(): Promise<QueueEntry[] | null> {
         let opened: QueueStore
@@ -489,6 +514,7 @@ export function createQueue(deps: QueueDeps): QueueCore {
 
     return {
         api,
+        documents,
         bind(next) {
             hooks = next
         },

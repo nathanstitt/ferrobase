@@ -99,6 +99,15 @@ pub enum TopTarget {
         /// The name of `jobs.define`.
         name: String,
     },
+    /// The job of a `yjs.onAppend` trigger: a [`TopTarget::Job`] whose own appends the run records.
+    Trigger {
+        /// The package of the trigger.
+        package: PackageName,
+        /// The reserved name of its job.
+        name: String,
+        /// The appends of this run.
+        run: Arc<crate::yjs::TriggerRun>,
+    },
     /// A route function: the entry that the request matched. The attempt compares it with the entry at its index in the
     /// table of the generation of its place, and fails closed on any difference (ruling 31).
     Route {
@@ -1740,10 +1749,12 @@ impl Place {
                 }
             }
             // The table of this place's generation, not the one of the first place of the call.
-            TopTarget::Job { package, name } => match self.generation.registrations.job_of(package, name) {
-                Some(index) => CallTarget::Job { index },
-                None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
-            },
+            TopTarget::Job { package, name } | TopTarget::Trigger { package, name, .. } => {
+                match self.generation.registrations.job_of(package, name) {
+                    Some(index) => CallTarget::Job { index },
+                    None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
+                }
+            }
             // The entry is of the table that the request matched. The table of this place must have the same entry at
             // the same index (method, pattern, `public`, `stream`), else the call fails: it must never run another
             // function than the one that the request matched.
@@ -1871,7 +1882,11 @@ impl Place {
         let _release = ReleaseOnDrop { thread: self.thread.clone(), call: id };
         // The writes of a job run count from 0 in each attempt (plan 2, Task 2B): an attempt whose thread ended before
         // the call started made no write.
-        let job = call.job.clone().map(JobRun::new);
+        let trigger = match &call.target {
+            TopTarget::Trigger { run, .. } => Some(run.clone()),
+            _ => None,
+        };
+        let job = call.job.clone().map(|id| JobRun::new(id, trigger));
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
@@ -1971,7 +1986,7 @@ impl Place {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Some(CallEvent::Request { request, text, bytes: payload, package }) if is_database(&text) => {
+                Some(CallEvent::Request { request, text, bytes, package }) if is_database(&text) => {
                     let package = package.unwrap_or_else(|| call_package.clone());
                     // The limit of the call also ends a request that waits (for a write runtime, the writer or a
                     // read). A record write that the writer has begun is the exception: no write commits after the
@@ -1986,7 +2001,7 @@ impl Place {
                             (&mut scope, &mut reads),
                             call,
                             deadline,
-                            (&text, payload.as_deref()),
+                            (&text, bytes),
                             (claim.clone(), job.clone(), proof.clone()),
                             package,
                         );
@@ -2048,7 +2063,8 @@ impl Place {
                             }
                             _ => {}
                         }
-                        let _ = runtime.answer(id, request, answer);
+                        let (answer, bytes) = answer;
+                        let _ = runtime.answer_bytes(id, request, answer, bytes);
                     }
                     #[cfg(feature = "test-support")]
                     if !in_transaction && matches!(scope, CallScope::InTransaction { .. }) {
@@ -2250,21 +2266,22 @@ impl Place {
         (scope, reads): (&mut CallScope, &mut crate::user_reads::UserReads),
         call: &TopCall,
         ends: Instant,
-        request: (&str, Option<&[u8]>),
+        request: (&str, Option<bytes::Bytes>),
         (claim, job, proof): (Arc<WriteClaim>, Option<JobRun>, Arc<crate::package_sessions::ProofSlot>),
         package: PackageName,
-    ) -> String {
+    ) -> (String, Option<bytes::Bytes>) {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
-            return crate::primitives::error_text(&ferrobase_data::DbError {
+            let refusal = crate::primitives::error_text(&ferrobase_data::DbError {
                 code: "unavailable_here",
                 message: "db does not work here: the pool has ended".to_string(),
                 field: None,
                 reason: None,
             });
+            return (refusal, None);
         };
         let database = match crate::primitives::attached(&pool) {
             Ok(database) => database,
-            Err(answer) => return answer,
+            Err(answer) => return (answer, None),
         };
         let route = call.route.as_ref().map(|route| route.scope(proof));
         let access = self.generation.access.clone();

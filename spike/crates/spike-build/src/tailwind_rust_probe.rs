@@ -18,7 +18,11 @@ pub fn run(css_file: &Path, package: Option<&Path>, candidates: &[String]) -> an
         }
         // Q6: the crate's own loader (feature `cli`) is off; a file next to `base` or in its node_modules.
         _ => {
-            let path = if id.starts_with('.') { Path::new(base).join(id) } else { Path::new(base).join("node_modules").join(id).join("index.css") };
+            let path = if id.starts_with('.') {
+                Path::new(base).join(id)
+            } else {
+                Path::new(base).join("node_modules").join(id).join("index.css")
+            };
             let content = std::fs::read_to_string(&path).map_err(|e| tailwind::Error::new(format!("{}: {e}", path.display())))?;
             Ok(Stylesheet { base: path.parent().unwrap().display().to_string(), path: path.display().to_string(), content })
         }

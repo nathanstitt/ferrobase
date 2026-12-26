@@ -21,7 +21,7 @@ use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

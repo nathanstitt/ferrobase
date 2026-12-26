@@ -53,7 +53,7 @@ fn name(text: &str) -> PackageName {
 /// Core `users` (with the columns that auth guards), `demo/items` with a search index, and `other/things`.
 fn schema() -> Schema {
     let core = format!(
-        r#"{{"formatVersion": 6, "collections": {{ "users": {{
+        r#"{{"formatVersion": 7, "collections": {{ "users": {{
             "fields": {{
                 "name": {{ "type": "text", "required": true, "default": "" }},
                 "email": {{ "type": "text", "required": false }},
@@ -63,10 +63,10 @@ fn schema() -> Schema {
             "indexes": [], {ALLOW} }} }} }}"#
     );
     let demo = format!(
-        r#"{{"formatVersion": 6, "collections": {{ "items": {{ "fields": {{ "title": {{ "type": "text", "required": false }} }}, "indexes": [], {ALLOW} }} }} }}"#
+        r#"{{"formatVersion": 7, "collections": {{ "items": {{ "fields": {{ "title": {{ "type": "text", "required": false }} }}, "indexes": [], {ALLOW} }} }} }}"#
     );
     let other = format!(
-        r#"{{"formatVersion": 6, "collections": {{ "things": {{ "fields": {{ "label": {{ "type": "text", "required": false }} }}, "indexes": [], {ALLOW} }} }} }}"#
+        r#"{{"formatVersion": 7, "collections": {{ "things": {{ "fields": {{ "label": {{ "type": "text", "required": false }} }}, "indexes": [], {ALLOW} }} }} }}"#
     );
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).expect("core");
     let mut own = Schema::from_compiled(&name("demo"), &demo).expect("demo");

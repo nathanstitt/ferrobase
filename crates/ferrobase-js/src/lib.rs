@@ -76,6 +76,11 @@ mod watchdog;
 mod web;
 mod web_crypto;
 mod web_natives;
+mod yjs;
+pub use yjs::{
+    AppYjs, NativeTrigger, NativeTriggerFailure, NativeTriggerRun, RestoreCopy, ShareRequest, TriggerRun, YjsCallError, YjsCaller,
+    YjsErrorCode, YjsFuture, log_other_package, share_token,
+};
 
 pub use bundle::{Bundle, BundleModule, BundlePackage, instance_of, module_of};
 pub use bytes::{DataViewGetters, js_bytes_to_vec};
@@ -114,6 +119,8 @@ pub use route_call::{
     RouteIdentity, RouteLimits, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed, answer_of,
 };
 pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
+#[cfg(feature = "test-support")]
+pub use runtime::time_interrupts_off_for_tests;
 pub use runtime::{EngineCounts, LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE};
 #[cfg(feature = "test-support")]
 pub use shared::LIMIT_HELD_AFTER_WAKE;
@@ -124,10 +131,10 @@ pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES,
-    MAX_REGISTRATIONS, RESERVED_PAGE_SEGMENTS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
-    after_fingerprint,
+    MAX_REGISTRATIONS, MIN_TRIGGER_DELAY_MS, RESERVED_PAGE_SEGMENTS, RawRegistration, Registration, RegistrationKind, Registrations,
+    RegistryEntry, after_fingerprint, yjs_field_of,
 };
-pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
+pub use tokens::{ByteSource, TokenKey, Verified, claimed_subject, digit_of, make_code, verify};
 pub use trace::TraceContext;
 #[cfg(feature = "test-support")]
 pub use watchdog::WatchdogPauses;

@@ -1,0 +1,86 @@
+diff --git a/src/doc/codec/any.rs b/src/doc/codec/any.rs
+index c5c95df6..2d2b259f 100644
+--- a/src/doc/codec/any.rs
++++ b/src/doc/codec/any.rs
+@@ -160,6 +160,15 @@ impl Any {
+         }
+     }
+
++    // ferrobase spike patch (a) and (b): an integer as a number of JavaScript: `Integer` when it fits 32 bits, else a
++    // float64 (exact up to 53 bits; `Any::write` writes it as tag 123, which Yjs reads as the same number).
++    fn from_js_integer(value: i64) -> Any {
++        match i32::try_from(value) {
++            Ok(small) => Any::Integer(small),
++            Err(_) => Any::Float64((value as f64).into()),
++        }
++    }
++
+     fn read_nested_head<R: CrdtReader>(reader: &mut R, depth: usize, max_depth: usize) -> JwstCodecResult<AnyHead> {
+         if depth > max_depth {
+             return Err(JwstCodecError::IncompleteDocument(format!(
+@@ -176,13 +185,13 @@ impl Any {
+             1 => Any::Null,
+             // in yjs implementation, flag 2 only save 32bit integer
+             2 => {
+-                let (value, negative) = reader.read_var_i32_with_sign()?;
++                let (value, negative) = reader.read_var_i64_with_sign()?; // ferrobase spike patch (a)
+                 // Yjs can encode -0 with the integer tag; use a float to retain
+                 // its sign.
+                 if value == 0 && negative {
+                     Any::Float32((-0.0_f32).into())
+                 } else {
+-                    Any::Integer(value)
++                    Any::from_js_integer(value) // ferrobase spike patch (a)
+                 }
+             }
+             3 => Any::Float32(reader.read_f32_be()?.into()), // Float32
+@@ -642,6 +651,16 @@ impl<'de> serde::Deserialize<'de> for Any {
+                 V: MapAccess<'de>,
+             {
+                 match visitor.next_key::<String>()? {
++                    // ferrobase spike patch (b): with `arbitrary_precision`, serde_json gives each number as a map
++                    // of one entry, this key and the number's text: read it as a number (as vendor/yrs change 1).
++                    Some(k) if k == "$serde_json::private::Number" => {
++                        let text: String = visitor.next_value()?;
++                        if let Ok(int) = text.parse::<i64>() {
++                            Ok(Any::from_js_integer(int))
++                        } else {
++                            text.parse::<f64>().map(|float| Any::Float64(OrderedFloat(float))).map_err(V::Error::custom)
++                        }
++                    }
+                     Some(k) => {
+                         let mut values = HashMap::new();
+
+diff --git a/src/doc/codec/io/codec_v1.rs b/src/doc/codec/io/codec_v1.rs
+index 5d16ff17..7da9c2ac 100644
+--- a/src/doc/codec/io/codec_v1.rs
++++ b/src/doc/codec/io/codec_v1.rs
+@@ -84,6 +84,12 @@ impl CrdtReader for RawDecoder<'_> {
+         Ok((self.read_var_i32()?, negative))
+     }
+
++    // ferrobase spike patch (a)
++    fn read_var_i64_with_sign(&mut self) -> JwstCodecResult<(i64, bool)> {
++        let negative = self.rest_ref().first().is_some_and(|byte| byte & 0x40 != 0);
++        Ok((self.read_var_i64()?, negative))
++    }
++
+     fn read_var_string(&mut self) -> JwstCodecResult<String> {
+         read_with_cursor(&mut self.buffer, read_var_string)
+     }
+diff --git a/src/doc/codec/io/reader.rs b/src/doc/codec/io/reader.rs
+index 63d45add..b4a0532f 100644
+--- a/src/doc/codec/io/reader.rs
++++ b/src/doc/codec/io/reader.rs
+@@ -22,6 +22,11 @@ pub trait CrdtReader {
+         let value = self.read_var_i32()?;
+         Ok((value, value < 0))
+     }
++    // ferrobase spike patch (a): the `Any` varInt of lib0 has 53 bits; the same sign rule as above.
++    fn read_var_i64_with_sign(&mut self) -> JwstCodecResult<(i64, bool)> {
++        let value = self.read_var_i64()?;
++        Ok((value, value < 0))
++    }
+     fn read_var_string(&mut self) -> JwstCodecResult<String>;
+     fn read_var_buffer(&mut self) -> JwstCodecResult<Vec<u8>>;
+     fn read_u8(&mut self) -> JwstCodecResult<u8>;

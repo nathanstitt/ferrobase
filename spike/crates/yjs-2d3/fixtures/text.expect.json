@@ -1,0 +1,148 @@
+{
+  "roots": {
+    "prosemirror": {
+      "kind": "xml",
+      "value": [
+        {
+          "tag": "heading",
+          "attrs": {
+            "level": 2,
+            "textAlign": "center"
+          },
+          "children": [
+            {
+              "text": [
+                {
+                  "insert": "Quarterly plan ✓ 😀",
+                  "attrs": {}
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "paragraph",
+          "attrs": {
+            "textAlign": "left"
+          },
+          "children": [
+            {
+              "text": [
+                {
+                  "insert": "Ship the ",
+                  "attrs": {}
+                },
+                {
+                  "insert": "first",
+                  "attrs": {
+                    "bold": {}
+                  }
+                },
+                {
+                  "insert": " draft, see ",
+                  "attrs": {}
+                },
+                {
+                  "insert": "the notes",
+                  "attrs": {
+                    "link": {
+                      "href": "https://example.com/notes",
+                      "target": "_blank"
+                    }
+                  }
+                },
+                {
+                  "insert": " and ",
+                  "attrs": {}
+                },
+                {
+                  "insert": "size",
+                  "attrs": {
+                    "textStyle": {
+                      "fontSize": 12.5
+                    }
+                  }
+                },
+                {
+                  "insert": ".",
+                  "attrs": {}
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "bulletList",
+          "attrs": {},
+          "children": [
+            {
+              "tag": "listItem",
+              "attrs": {},
+              "children": [
+                {
+                  "tag": "paragraph",
+                  "attrs": {},
+                  "children": [
+                    {
+                      "text": [
+                        {
+                          "insert": "two",
+                          "attrs": {}
+                        }
+                      ]
+                    },
+                    {
+                      "tag": "hardBreak",
+                      "attrs": {},
+                      "children": []
+                    },
+                    {
+                      "text": [
+                        {
+                          "insert": "lines",
+                          "attrs": {}
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "string": "<heading level=\"2\" textAlign=\"center\">Quarterly plan ✓ 😀</heading><paragraph textAlign=\"left\">Ship the <bold>first</bold> draft, see <link href=\"https://example.com/notes\" target=\"_blank\">the notes</link> and <textStyle fontSize=\"12.5\">size</textStyle>.</paragraph><bulletlist><listitem><paragraph>two<hardbreak></hardbreak>lines</paragraph></listitem></bulletlist>"
+    },
+    "clientAuthors": {
+      "kind": "map",
+      "value": {
+        "11": "user-a",
+        "12": "user-b"
+      }
+    },
+    "suggestions": {
+      "kind": "map",
+      "value": {
+        "s1": {
+          "kind": "insert",
+          "author": "user-b",
+          "createdAt": 1797400000000,
+          "resolved": false,
+          "weight": 0.25,
+          "note": null
+        }
+      }
+    }
+  },
+  "stateVector": [
+    [
+      11,
+      82
+    ],
+    [
+      12,
+      43
+    ]
+  ],
+  "updates": 4
+}

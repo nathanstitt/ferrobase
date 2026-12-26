@@ -50,7 +50,7 @@ impl Kind {
             FieldType::Enum(values) => Kind::Enum(values.clone()),
             FieldType::Json => Kind::Json,
             FieldType::Relation { .. } => Kind::Relation,
-            FieldType::File(_) => unreachable!("the property tests make no file field"),
+            FieldType::File(_) | FieldType::Yjs(_) => unreachable!("the property tests make no file or yjs field"),
         }
     }
 

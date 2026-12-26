@@ -197,8 +197,8 @@ mod tests {
 
     /// The built-in `users` (each signed-in user reads it) and `demo/notes`, read by its owner only.
     fn merged() -> Schema {
-        let core = r#"{"formatVersion":6,"collections":{"users":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
-        let demo = r#"{"formatVersion":6,"collections":{"notes":{"fields":{
+        let core = r#"{"formatVersion":7,"collections":{"users":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+        let demo = r#"{"formatVersion":7,"collections":{"notes":{"fields":{
             "title":{"type":"text","required":false},
             "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"}
         },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;

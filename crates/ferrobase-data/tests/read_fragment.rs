@@ -53,7 +53,7 @@ pub(crate) fn ledger_json(required: bool) -> String {
     let note = r#"{ "type": "text", "required": false, "read": {"amount":{"_gt":0}} }"#;
     format!(
         r#"{{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {{
             "companies": {{ "fields": {{ "name": {t} }}, "indexes": [], "rules": {{ "read": {companies} }} }},
             "members": {{
@@ -666,7 +666,7 @@ fn hidden_schema() -> String {
     };
     format!(
         r#"{{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {{
             "cards": {}, "notes": {}, "routes": {}, "labels": {}, "docs": {}, "pages": {}, "memos": {}, "trips": {},
             "reals": {{ "fields": {{ "owner": {t}, "team": {t}, "title": {t}, "score": {{ "type": "real", "required": false }} }},
@@ -839,7 +839,7 @@ fn tuple_schema(negated: bool) -> Schema {
     let rule = if negated { format!(r#"{{"_not":{exists}}}"#) } else { exists.to_string() };
     let t = text(false);
     let json = format!(
-        r#"{{ "formatVersion": 6, "collections": {{
+        r#"{{ "formatVersion": 7, "collections": {{
             "cells": {{ "fields": {{ "h": {t}, "k": {t} }}, "indexes": [], "rules": {{ "read": {rule} }} }},
             "grants": {{ "fields": {{ "h": {t}, "k": {t}, "user": {t} }}, "indexes": [], "rules": {{}} }}
         }} }}"#

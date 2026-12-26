@@ -515,6 +515,24 @@ impl ServerLog {
         }
     }
 
+    /// Each line from now on, up to and with the first one whose `fields.event` is `event`: for work that the server does
+    /// after it answered, which a stop can end. A line that never comes fails at the hang guard.
+    pub fn until(&self, event: &str) -> Vec<Value> {
+        let mut all = Vec::new();
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) => {
+                    let found = line["fields"]["event"] == event;
+                    all.push(line);
+                    if found {
+                        return all;
+                    }
+                }
+                Err(error) => panic!("no line of {event:?} in the log: {error}\n{all:?}"),
+            }
+        }
+    }
+
     /// The line at the end of the next name task of a listing (`dav_listed_names_done`, with `written` or `code`), or of
     /// a listing whose names were dropped (`dav_listed_names_dropped`). A server of [`DavApp::start_names_logged`] writes
     /// it; a test waits here after a listing, so the next step does not race the write.

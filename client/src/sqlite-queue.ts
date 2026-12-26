@@ -23,7 +23,9 @@ export interface OpSqliteDb {
 }
 
 function cell(value: unknown): SqlValue {
-    if (value === null || typeof value === 'string' || typeof value === 'number') return value
+    if (value === null || typeof value === 'string' || typeof value === 'number' || value instanceof Uint8Array) return value
+    // op-sqlite gives a BLOB as an `ArrayBuffer`.
+    if (value instanceof ArrayBuffer) return new Uint8Array(value)
     if (typeof value === 'boolean') return value ? 1 : 0
     throw new Error(`op-sqlite gave a value of type ${typeof value}`)
 }

@@ -370,7 +370,7 @@ async fn below_the_horizon_recomputes() {
 /// The schema of now with the collection `mailproto/extra` added.
 fn schema_with_extra(now: &Schema) -> Schema {
     let package = PackageName::parse("mailproto").expect("the package name");
-    let json = r#"{ "formatVersion": 6, "collections": { "extra": {
+    let json = r#"{ "formatVersion": 7, "collections": { "extra": {
         "fields": { "title": { "type": "text", "required": false } }, "indexes": [], "rules": {} } } }"#;
     let extra = Schema::from_compiled(&package, json).expect("the extra schema");
     let mut next = now.clone();

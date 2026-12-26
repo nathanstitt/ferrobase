@@ -40,7 +40,7 @@ const GUARD: AuthGuard = AuthGuard {
 };
 
 const CORE: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {
@@ -59,7 +59,7 @@ const CORE: &str = r#"{
 
 /// The `notes` collection of `tests/offboard.rs`, with the json field `data`.
 const NOTES: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

@@ -156,7 +156,7 @@ fn an_actor_and_a_long_list_of_collections_have_one_statement() {
     let fields =
         r#"{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}"#;
     let collections: Vec<String> = names.iter().map(|name| format!(r#""{name}":{fields}"#)).collect();
-    let demo = format!(r#"{{"formatVersion":6,"collections":{{{}}}}}"#, collections.join(","));
+    let demo = format!(r#"{{"formatVersion":7,"collections":{{{}}}}}"#, collections.join(","));
     let mut schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &demo).unwrap();
     let entries = names.iter().enumerate().map(|(n, name)| {
         let readers = if n == 0 { AuditReaders::Rule } else { AuditReaders::Managers };

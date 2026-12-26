@@ -719,7 +719,7 @@ mod tests {
     use crate::names::PackageName;
 
     fn schema() -> Schema {
-        let json = r#"{"formatVersion":6,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":7,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         Schema::from_compiled(&PackageName::parse("demo").unwrap(), json).unwrap()
     }
 
@@ -868,7 +868,7 @@ mod tests {
     /// A stored json text with a token key of serde_json does not convert: its row is unreadable.
     #[test]
     fn an_old_row_with_a_token_key_in_its_json_is_unreadable() {
-        let json = r#"{"formatVersion":6,"collections":{"items":{"fields":{"data":{"type":"json","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":7,"collections":{"items":{"fields":{"data":{"type":"json","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), json).unwrap();
         let columns = BTreeMap::from([(items(), vec!["id".into(), "data".into(), "_version".into()])]);
         for marker in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
@@ -903,6 +903,7 @@ mod tests {
             watched: &watched,
             audit: known.audit(),
             after: &crate::after_rows::AfterSet::default(),
+            yjs_fields: &BTreeMap::new(),
         };
         hooked_changes(&feed, schema, |_| true)
             .into_iter()
@@ -936,7 +937,7 @@ mod tests {
     /// never left out with no word.
     #[test]
     fn a_hooked_change_of_a_collection_that_the_schema_does_not_know_is_unreadable() {
-        let other = r#"{"formatVersion":6,"collections":{"labels":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let other = r#"{"formatVersion":7,"collections":{"labels":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         let other = Schema::from_compiled(&PackageName::parse("demo").unwrap(), other).unwrap();
         let change = || vec![raw(None, Some(stored("i1", "a", 0, 1)))];
         assert_eq!(hooked(change(), &other), vec![(Operation::Create, None)]);

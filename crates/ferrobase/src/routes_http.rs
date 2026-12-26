@@ -203,6 +203,92 @@ impl ferrobase_js::TokenKey for MasterTokenKey {
     }
 }
 
+/// The purpose of a share token (plan 2d-3 ruling 17).
+pub const SHARE_PURPOSE: &str = "yjs.share";
+
+/// The share verifier of the binary (spec 2d section 14.5; plan 2d-3 ruling 17): a share token is a token of `tokens`
+/// (purpose `yjs.share`) bound to its package, whose subject is that package and whose data is
+/// `{ "c": collection, "i": row id, "f": field, "r": "read" | "edit", "s": [share collection, share row id] }`. The
+/// share collection is a collection of the same package. The MAC covers the package, so the subject that chooses the
+/// key cannot name another package. Each failure but the expiry is the one refusal `invalid_token`.
+pub struct ShareTokens {
+    key: Arc<dyn ferrobase_js::TokenKey>,
+    clock: Arc<dyn Clock>,
+}
+
+impl ShareTokens {
+    /// The verifier with the keys of `auth`, on the clock `clock` (the clock of the database, as `tokens.verify`).
+    #[must_use]
+    pub fn of(auth: &Arc<Auth>, clock: Arc<dyn Clock>) -> ShareTokens {
+        ShareTokens::with_key(Arc::new(MasterTokenKey::of(auth)), clock)
+    }
+
+    /// The verifier with the token key `key`, on the clock `clock`.
+    #[must_use]
+    pub fn with_key(key: Arc<dyn ferrobase_js::TokenKey>, clock: Arc<dyn Clock>) -> ShareTokens {
+        ShareTokens { key, clock }
+    }
+}
+
+/// The claims of the data of a verified share token of `package` that ends at `expires_at`; `None` for data of another
+/// shape, a role that is not `read` or `edit`, or a share collection of another package.
+fn share_claims(package: &str, data: &Value, expires_at: i64) -> Option<ferrobase_sync::rooms::share::ShareClaims> {
+    let text = |name: &str| data.get(name).and_then(Value::as_str);
+    let collection = ferrobase_data::CollectionName::parse(text("c")?).ok()?;
+    let record = text("i").filter(|id| !id.is_empty())?;
+    let field = text("f").filter(|field| !field.is_empty())?;
+    let edit = match text("r")? {
+        "edit" => true,
+        "read" => false,
+        _ => return None,
+    };
+    let [share_collection, share_id] = data.get("s")?.as_array()?.as_slice() else { return None };
+    let share_collection = ferrobase_data::CollectionName::parse(share_collection.as_str()?).ok()?;
+    let share_id = share_id.as_str().filter(|id| !id.is_empty())?;
+    if share_collection.package().map(PackageName::as_str) != Some(package) {
+        return None;
+    }
+    Some(ferrobase_sync::rooms::share::ShareClaims {
+        document: ferrobase_data::yjs::DocTarget { collection, record: ferrobase_data::RowId::from(record), field: field.to_string() },
+        edit,
+        share: (share_collection, ferrobase_data::RowId::from(share_id)),
+        package: package.to_string(),
+        expires_at,
+    })
+}
+
+impl ferrobase_sync::rooms::share::ShareVerifier for ShareTokens {
+    fn verify(&self, token: &str) -> Result<ferrobase_sync::rooms::share::ShareClaims, AuthRefusal> {
+        let package = ferrobase_js::claimed_subject(token).ok_or(AuthRefusal::InvalidToken)?;
+        let verified =
+            ferrobase_js::verify(self.key.as_ref(), &package, token, SHARE_PURPOSE, self.clock.now_ms()).map_err(
+                |refused| match refused.code {
+                    "token_expired" => AuthRefusal::TokenExpired,
+                    "server_busy" => AuthRefusal::Busy,
+                    _ => AuthRefusal::InvalidToken,
+                },
+            )?;
+        // The MAC covers the package: a verified token's subject is the package that signed it.
+        if verified.subject != package {
+            return Err(AuthRefusal::InvalidToken);
+        }
+        let claims = share_claims(&package, &verified.data, verified.expires_at).ok_or(AuthRefusal::InvalidToken)?;
+        // Plan 2d-3 ruling 53 (owner decision): a package may share a document of another package. The line names the
+        // two packages only: no token, no row and no user.
+        let document_package = claims.document.collection.package().map(PackageName::as_str);
+        if document_package != Some(package.as_str()) {
+            // No parent span: a caller's span can name a user (review N1).
+            tracing::info!(
+                parent: None,
+                minter = %package,
+                document_package = document_package.unwrap_or("core"),
+                "a share token for a document of another package"
+            );
+        }
+        Ok(claims)
+    }
+}
+
 /// The refusal of a bearer, by its code (fact F36): the map that Rust package routes use too.
 fn refusal_of(refusal: &AuthRefusal) -> CallerRefusal {
     let refusal = bearer_refusal(refusal);
@@ -1322,6 +1408,117 @@ mod tests {
     use tokio::time::Instant;
 
     use super::*;
+
+    /// A token key whose MAC is SHA-256 over the parts, each with its length: a test needs no master key.
+    struct FixedKey;
+
+    impl ferrobase_js::TokenKey for FixedKey {
+        fn token_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+            use sha2::Digest as _;
+            let mut hash = sha2::Sha256::new();
+            for part in parts {
+                hash.update(u64::try_from(part.len()).unwrap().to_be_bytes());
+                hash.update(part);
+            }
+            Ok(hash.finalize().into())
+        }
+
+        fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+            self.token_mac(parts)
+        }
+    }
+
+    /// A token of the form of `tokens.sign` (`fb1.<payload>.<mac>`) with the payload `payload`, signed for `package`.
+    fn signed(package: &str, payload: &Value) -> String {
+        use ferrobase_js::TokenKey as _;
+        let payload = data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes());
+        let mac = FixedKey.token_mac(&[b"ferrobase-route-token", package.as_bytes(), payload.as_bytes()]).unwrap();
+        format!("fb1.{payload}.{}", data_encoding::BASE64URL_NOPAD.encode(&mac))
+    }
+
+    /// The payload of a share token of `notes` with the data `data`, purpose `purpose`, that ends at `end`.
+    fn share_payload(purpose: &str, subject: &str, data: &Value, end: i64) -> Value {
+        json!({"p": purpose, "s": subject, "d": data, "e": end})
+    }
+
+    /// Plan 2d-3 ruling 17: the share verifier of the binary takes a `yjs.share` token of the package whose subject is the
+    /// package, and parses its data. Each failure but the expiry is `invalid_token`: a MAC of another package, a changed
+    /// payload, another purpose, a role that is not `read` or `edit`, a share collection of another package. The pass
+    /// twin: the token as signed.
+    #[test]
+    fn the_share_verifier_takes_only_a_share_token_of_its_package() {
+        use ferrobase_sync::rooms::share::ShareVerifier as _;
+        let clock = Arc::new(TestClock::at(1_000_000));
+        let verifier = ShareTokens::with_key(Arc::new(FixedKey), clock.clone());
+        let data = json!({"c": "notes/docs", "i": "r1", "f": "body", "r": "edit", "s": ["notes/links", "l1"]});
+        let good = signed("notes", &share_payload(SHARE_PURPOSE, "notes", &data, 2_000_000));
+        let claims = verifier.verify(&good).unwrap();
+        assert_eq!(claims.document.collection.to_string(), "notes/docs");
+        assert_eq!((claims.document.record.as_str(), claims.document.field.as_str(), claims.edit), ("r1", "body", true));
+        assert_eq!((claims.share.0.to_string(), claims.share.1.as_str()), ("notes/links".to_string(), "l1"));
+        assert_eq!((claims.package.as_str(), claims.expires_at), ("notes", 2_000_000));
+        let with = |field: &str, value: Value| {
+            let mut changed = data.clone();
+            changed[field] = value;
+            changed
+        };
+        let read = json!({"c": "notes/docs", "i": "r1", "f": "body", "r": "read", "s": ["notes/links", "l1"]});
+        let refused = [
+            ("another package's MAC", signed("other", &share_payload(SHARE_PURPOSE, "notes", &data, 2_000_000))),
+            ("a subject of another package", signed("notes", &share_payload(SHARE_PURPOSE, "other", &data, 2_000_000))),
+            ("another purpose", signed("notes", &share_payload("other.purpose", "notes", &data, 2_000_000))),
+            ("a role of no kind", signed("notes", &share_payload(SHARE_PURPOSE, "notes", &with("r", json!("admin")), 2_000_000))),
+            (
+                "a share of another package",
+                signed("notes", &share_payload(SHARE_PURPOSE, "notes", &with("s", json!(["crm/links", "l1"])), 2_000_000)),
+            ),
+            ("no share", signed("notes", &share_payload(SHARE_PURPOSE, "notes", &with("s", json!(null)), 2_000_000))),
+            ("a changed payload", {
+                let other = signed("notes", &share_payload(SHARE_PURPOSE, "notes", &read, 2_000_000));
+                let (head, rest) = good.split_at(4);
+                let mac = rest.split('.').nth(1).unwrap();
+                let payload = other.split('.').nth(1).unwrap();
+                format!("{head}{payload}.{mac}")
+            }),
+            ("no token", "fb1.x.y".to_string()),
+        ];
+        for (what, token) in refused {
+            assert_eq!(verifier.verify(&token), Err(AuthRefusal::InvalidToken), "{what}");
+        }
+        assert!(
+            verifier.verify(&signed("notes", &share_payload(SHARE_PURPOSE, "notes", &read, 2_000_000))).is_ok_and(|claims| !claims.edit)
+        );
+        clock.set(2_000_000);
+        assert_eq!(verifier.verify(&good), Err(AuthRefusal::TokenExpired), "at the end");
+    }
+
+    /// Plan 2d-3 ruling 53 (owner decision): a package may mint a share for a document of another package. The verifier
+    /// takes it and logs one line with the minting package and the document's package, and no token value. The twin: a
+    /// share of a document of its own package logs no such line.
+    #[test]
+    fn a_share_of_a_document_of_another_package_is_taken_and_logged() {
+        use ferrobase_sync::rooms::share::ShareVerifier as _;
+        let verifier = ShareTokens::with_key(Arc::new(FixedKey), Arc::new(TestClock::at(1_000_000)));
+        let foreign = json!({"c": "crm/docs", "i": "r1", "f": "body", "r": "read", "s": ["notes/links", "l1"]});
+        let own = json!({"c": "notes/docs", "i": "r1", "f": "body", "r": "read", "s": ["notes/links", "l1"]});
+        let foreign_token = signed("notes", &share_payload(SHARE_PURPOSE, "notes", &foreign, 2_000_000));
+        let own_token = signed("notes", &share_payload(SHARE_PURPOSE, "notes", &own, 2_000_000));
+        // Review N1: a call from a span that names a user puts no user in the line.
+        let (logs, (foreign_claims, own_claims)) = ferrobase_testlog::capture(|| {
+            let _user = tracing::info_span!("connection", user.id = "u1-of-a-span").entered();
+            (verifier.verify(&foreign_token), verifier.verify(&own_token))
+        });
+        assert_eq!(foreign_claims.map(|claims| claims.document.collection.to_string()), Ok("crm/docs".to_string()));
+        assert!(own_claims.is_ok());
+        let lines = logs.events_named("a share token for a document of another package");
+        assert_eq!(lines.len(), 1, "one line, for the foreign document only: {lines:?}");
+        assert_eq!((lines[0].field("minter"), lines[0].field("document_package")), (Some("notes"), Some("crm")), "{lines:?}");
+        let text = format!("{:?}", lines[0]);
+        assert!(lines[0].spans.is_empty(), "the line has no parent span: {text}");
+        for secret in [foreign_token.as_str(), "r1", "l1", "u1-of-a-span"] {
+            assert!(!text.contains(secret), "the line holds no token and no row: {text}");
+        }
+    }
 
     /// The recheck of a caller (of a route and of a socket call): a fault of the read (`storage`, and `server_busy` of a
     /// stop round) is a fault, so the write is refused with `server_busy` and no session ends. Each other refusal is a

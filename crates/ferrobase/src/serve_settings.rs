@@ -104,6 +104,7 @@ const SERVE_KEY_GROUPS: &[&[KeySpec]] = &[
     ServerCodeSettings::KEYS,
     crate::shard_settings::KEYS,
     TlsSettings::KEYS,
+    crate::yjs_settings::KEYS,
 ];
 
 /// The groups of [`SERVE_KEY_GROUPS`] that `dev` reads too (plan 4b, ruling 24; plan 3c-2, ruling 4; plan 4d, rulings 13,
@@ -113,7 +114,7 @@ const DEV_KEY_GROUPS: &[&[KeySpec]] = &[listener_settings::KEYS, listener_settin
 
 /// The flags of the keys of `serve` that a module gives as a table, in the order of the module names.
 const FLAG_GROUPS: &[&[(&str, &str)]] =
-    &[crate::channel_settings::FLAGS, crate::convert_settings::FLAGS, listener_settings::FLAGS, SERVE_FLAGS];
+    &[crate::channel_settings::FLAGS, crate::convert_settings::FLAGS, listener_settings::FLAGS, SERVE_FLAGS, crate::yjs_settings::FLAGS];
 
 /// Each key of `groups`.
 fn keys_of(groups: &'static [&'static [KeySpec]]) -> impl Iterator<Item = KeySpec> {
@@ -215,6 +216,7 @@ pub fn read(
         max_closing_sockets: values.max_closing_sockets,
         max_calls_in_flight: values.max_calls_in_flight,
         channels: values.channels,
+        yjs: values.yjs,
         allowed_origins: values.allowed_origins,
         local_origins: true,
         ..sync
@@ -258,7 +260,7 @@ impl ServeGiven {
             (self.rpc_max_in_flight.is_some(), "rpc.maxInFlight"),
         ];
         let serve = given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key));
-        serve.chain(self.channels.given_keys()).chain(self.convert.given_keys()).collect()
+        serve.chain(self.channels.given_keys()).chain(self.convert.given_keys()).chain(self.yjs.given_keys()).collect()
     }
 }
 
@@ -321,6 +323,8 @@ pub struct ServeGiven {
     pub channels: crate::channel_settings::ChannelFlags,
     /// The flags of the convert service (`--convert-*`).
     pub convert: crate::convert_settings::ConvertGiven,
+    /// The flags of the keys `yjs.*`.
+    pub yjs: crate::yjs_settings::YjsFlags,
 }
 
 /// The values of the keys of [`SERVE_KEYS`].
@@ -348,6 +352,8 @@ pub struct ServeValues {
     pub channels: crate::channel_settings::ChannelSettings,
     /// The `convert.*` keys.
     pub convert: ferrobase_convert::service::ConvertSettings,
+    /// The keys `yjs.*`.
+    pub yjs: crate::yjs_settings::YjsSettings,
 }
 
 /// The one text of a value that the layers give, or an error that names the key and the source.
@@ -449,6 +455,7 @@ pub fn resolve(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyh
         max_calls_in_flight: usize::try_from(max_calls).with_context(|| "the setting rpc.maxInFlight does not fit this machine")?,
         channels: crate::channel_settings::ChannelSettings::resolve(&given.channels, layers, registry)?,
         convert: crate::convert_settings::resolve(&given.convert, layers, registry)?,
+        yjs: crate::yjs_settings::YjsSettings::resolve(&given.yjs, layers, registry)?,
     })
 }
 

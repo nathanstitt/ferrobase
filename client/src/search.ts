@@ -9,7 +9,7 @@ import type { CollectionConfig, UtilsRecord } from '@tanstack/db'
 import type { FerrobaseRow } from './collection.ts'
 import type { Connection, SubscriptionHandlers, SubscriptionQuery } from './connection.ts'
 import { type ExpandedNode, FerrobaseError, type OrderTerm, type Row, type SearchSpec, type UntilValue } from './protocol.ts'
-import { type CollectionHandle, compileFilter, type FieldsOf, type FilterExpr, type KindOf, type RowRefs, type SearchFieldsOf } from './schema.ts'
+import { type CollectionHandle, compileFilter, type FieldsOf, type FilterExpr, type KindOf, type RowRefs, type SearchFieldsOf, type SentFieldsOf } from './schema.ts'
 
 /** The most bytes of UTF-8 of a search text (spec section 8.1); the server has the same limit. */
 export const MAX_SEARCH_TEXT_BYTES = 256
@@ -99,10 +99,13 @@ export interface SearchUtils extends UtilsRecord {
 /** A row of a search collection: a row of the collection, with the parts of its snippets under `_snippets` (spec 8.6). */
 export type SearchRow<C extends CollectionHandle, S extends string = never> = FerrobaseRow<C> & { readonly _snippets?: { readonly [K in S]?: readonly string[] } }
 
-/** `id` and each field that is not a json field. The server checks the rest of the order (`invalid_order`). */
+/**
+ * `id` and each field that is not a json field and not a derived field. The server checks the rest of the order
+ * (`invalid_order`).
+ */
 export type SearchOrderField<C extends CollectionHandle> =
     | 'id'
-    | { [K in Extract<keyof FieldsOf<C>, string>]: KindOf<FieldsOf<C>[K]> extends 'json' ? never : K }[Extract<keyof FieldsOf<C>, string>]
+    | { [K in Extract<keyof SentFieldsOf<C>, string>]: KindOf<FieldsOf<C>[K]> extends 'json' ? never : K }[Extract<keyof SentFieldsOf<C>, string>]
 
 /** One term of the order of a search; a term with no `nulls` is sent with `nulls: 'last'`. */
 export interface SearchOrderTerm<C extends CollectionHandle> {

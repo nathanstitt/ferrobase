@@ -1,4 +1,4 @@
-import { and, collection, defineSchema, eq, exists, ferrobaseTables, ne, relation, text, user } from '@ferrobase/client/schema'
+import { and, collection, defineSchema, eq, exists, ferrobaseTables, ne, relation, text, user, yjs } from '@ferrobase/client/schema'
 
 // The collections of the test package. A signed-in user reads `items`. A user creates an item whose title is not `locked`:
 // the function `fbtest.addNote` writes with the rules of its caller, and the title `locked` is the write that the rule
@@ -13,6 +13,16 @@ export default defineSchema({
             read: () => and(),
             create: (item) => ne(item.title, 'locked'),
             update: (item) => ne(item.title, 'locked'),
+        },
+    }),
+    // A document for the Yjs API of Rust packages. `mode` tells the after-append trigger what to do.
+    docs: collection({
+        fields: {
+            body: yjs({ protectedKeys: [] }),
+            mode: text(),
+        },
+        rules: {
+            read: () => and(),
         },
     }),
     // A row of a group. Its read rule is the rule of a package that reads `group_members`: a member of the group reads it.

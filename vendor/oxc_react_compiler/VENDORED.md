@@ -107,9 +107,15 @@ Each line that it adds ends with `// ferrobase: local change, see VENDORED.md`.
   `3dddf0b848b49d66514d72b23355fa0fa3a84f612cb74eb7d904bd53eed72777`. The copy with change 1 had `6fb05314191aaa64e0da9a09141c4c01e36721e143ae9d44335db80d82c04933`.
   The copy with both changes had `cd7513ea5356a16f54d59c5c78328fddfb04b58ed8e0ffbaa718c44fd8276083`. Then (dav-3,
   Task 1) `vendor/Cargo.toml` got the member `calcard` and a comment, and the hash leaves out `vendor/calcard/` too
-  (another copy, with its own record). The exact copy now has
-  `472bdd10b287b4a9a7151ad3c36b668c06a86ab2e5b115bbc0da645802755a4c` (now `UPSTREAM_HASH`), and the copy with both
-  changes has `f1459b1e69e1e193c31b0987217cad086f73d0a36cbd8faf7090639e3e0671f4`, the hash below.
+  (another copy, with its own record). The exact copy had
+  `472bdd10b287b4a9a7151ad3c36b668c06a86ab2e5b115bbc0da645802755a4c`, and the copy with both changes had
+  `f1459b1e69e1e193c31b0987217cad086f73d0a36cbd8faf7090639e3e0671f4`. On a branch at the same time,
+  `vendor/Cargo.toml` got the member `yrs`, then the members `y-octo` and `y-octo-core` in its place (each again a
+  change of a file beside the crate). When the two lines came together, `vendor/Cargo.toml` got all of the members
+  and a comment, and the hash leaves out `vendor/y-octo/` and `vendor/y-octo-core/` too (other copies, each with its
+  own record). The exact copy now has `e76a3f4ea5ff342f0296947e2d23e0a6f4f2b543c33de7997b8e784cc8f8750b` (now
+  `UPSTREAM_HASH`), and the copy with both changes has
+  `473fa20d2a2663f915a37ff927dc63c2176eb28530e90c1d3bd6fd0771f2f327`, the hash below.
 
 The files beside this directory are this repository's, not Oxc's:
 
@@ -121,7 +127,8 @@ The files beside this directory are this repository's, not Oxc's:
 ## The hash
 
 SHA-256 over a list of the files of `vendor/`, with this file (`oxc_react_compiler/VENDORED.md`) and the directories
-`vendor/quick-xml/` and `vendor/calcard/` (other copies, each with its own record) not included: for
+`vendor/quick-xml/`, `vendor/calcard/`, `vendor/y-octo/` and `vendor/y-octo-core/` (other copies, each with its own
+record) not included: for
 each file, sorted by its path from `vendor/` (bytes, `/` between the parts), the path on one line and the SHA-256
 of its bytes (hex) on the next line. The list includes `vendor/Cargo.toml` (it sets the dependency features and
 the `rust-version` of the crate) and `vendor/.rustfmt.toml`. `.gitattributes` has `vendor/** -text`, so that git
@@ -129,11 +136,12 @@ does not change a line end of these files on checkout.
 
 ```sh
 cd vendor
-find . -type f ! -path ./oxc_react_compiler/VENDORED.md ! -path './quick-xml/*' ! -path './calcard/*' | sed 's|^\./||' \
+find . -type f ! -path ./oxc_react_compiler/VENDORED.md ! -path './quick-xml/*' ! -path './calcard/*' \
+  ! -path './y-octo/*' ! -path './y-octo-core/*' | sed 's|^\./||' \
   | LC_ALL=C sort | while read -r f; do printf '%s\n%s\n' "$f" "$(shasum -a 256 < "$f" | cut -d' ' -f1)"; done | shasum -a 256
 ```
 
-hash: f1459b1e69e1e193c31b0987217cad086f73d0a36cbd8faf7090639e3e0671f4
+hash: 473fa20d2a2663f915a37ff927dc63c2176eb28530e90c1d3bd6fd0771f2f327
 
 ## When the toolchain changes
 

@@ -329,7 +329,7 @@ mod tests {
     use crate::{names::PackageName, schema::Schema};
 
     fn schema() -> Schema {
-        let json = r#"{"formatVersion":6,"collections":{"items":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":7,"collections":{"items":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         Schema::from_compiled(&PackageName::parse("demo").unwrap(), json).unwrap()
     }
 
@@ -353,6 +353,7 @@ mod tests {
             tables: &tables,
             columns: &no_columns,
             file_fields: &no_files,
+            yjs_fields: &no_files,
             auth_triggers: &[],
             access: None,
             triggers: &triggers,
@@ -380,7 +381,7 @@ mod tests {
         conn.execute_batch(crate::departures::DEPARTURES_DDL).unwrap();
         let capture = Capture::default();
         capture.install(&conn);
-        let json = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"op":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":7,"collections":{"audit":{"fields":{"op":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
         let schema = Schema::from_compiled(&PackageName::builtin(), json).unwrap();
         (conn, capture, schema)
     }
@@ -405,6 +406,7 @@ mod tests {
             tables: &tables,
             columns: &columns,
             file_fields: &no_files,
+            yjs_fields: &no_files,
             auth_triggers: &[],
             access: None,
             triggers: &triggers,

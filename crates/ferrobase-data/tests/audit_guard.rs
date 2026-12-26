@@ -22,7 +22,7 @@ use ferrobase_data::{
 };
 
 /// `demo/items`, registered with its field `title`; each user may write it.
-const DEMO: &str = r#"{"formatVersion":6,"collections":{
+const DEMO: &str = r#"{"formatVersion":7,"collections":{
     "items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 /// A trigger that a package migration could make on its own table: each change of a title deletes the audit log.
@@ -351,7 +351,7 @@ fn the_audit_writer_and_the_trim_still_write() {
 /// `read`, validated.
 fn package_schema(fields: &str, read: &str) -> Result<(), String> {
     let json = format!(
-        r#"{{"formatVersion":6,"collections":{{"items":{{"fields":{{"title":{{"type":"text","required":false}}{fields}}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+        r#"{{"formatVersion":7,"collections":{{"items":{{"fields":{{"title":{{"type":"text","required":false}}{fields}}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
     );
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &audit_fixture::core_audit()).map_err(|e| e.to_string())?;
     schema.merge(Schema::from_compiled(&demo(), &json).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;

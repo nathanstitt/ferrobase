@@ -16,6 +16,11 @@ test-support = ["dep:tempfile", "dep:ferrobase-testlog", "dep:ferrobase-migrate"
 tracing.workspace = true
 thiserror.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The decode limits of a Yjs update (`YjsLimits::read_limits`, plan 2d-3 ruling 25). This crate decodes no update in
+# itself: `ferrobase-yjs` is the only crate that names the engine (ruling 8).
+ferrobase-yjs = { path = "../ferrobase-yjs" }
+# The payload of a binary Yjs frame (`yjs_wire::YjsFrame`): one buffer that the frame, its chunks and the fan-out share.
+bytes.workspace = true
 axum.workspace = true
 tokio.workspace = true
 ferrobase-spawn = { path = "../ferrobase-spawn" }

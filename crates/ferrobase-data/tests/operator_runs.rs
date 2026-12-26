@@ -18,7 +18,7 @@ const NOW: i64 = 1_796_860_800_000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },

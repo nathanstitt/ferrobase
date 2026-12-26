@@ -19,7 +19,7 @@ use ferrobase_sync::{
 use serde_json::json;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

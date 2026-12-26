@@ -997,7 +997,7 @@ mod tests {
     /// `users.ts` in `ferrobase:server`.
     #[test]
     fn an_app_with_users_ts_gets_its_users_fields_and_handle() {
-        const EXTENSION: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{"nickname":{"type":"text","required":false,"read":{}},"metadata":{"type":"json","required":false,"read":{}}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        const EXTENSION: &str = r#"{"formatVersion":7,"collections":{"users":{"fields":{"nickname":{"type":"text","required":false,"read":{}},"metadata":{"type":"json","required":false,"read":{}}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         let (compiled, extra) = crate::core_package::compiled_schema_with_users(&[], Some(EXTENSION)).unwrap();
         assert_eq!(extra, BTreeSet::from(["nickname".to_string(), "metadata".to_string()]));
         let app = App {
@@ -1080,7 +1080,7 @@ mod tests {
     /// `core` is not read as the built-in package.
     #[test]
     fn a_package_named_core_gets_its_collections_and_the_built_in_ones_once() {
-        const THINGS: &str = r#"{"formatVersion":6,"collections":{"things":{"fields":{"name":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        const THINGS: &str = r#"{"formatVersion":7,"collections":{"things":{"fields":{"name":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         let core = PackageName::parse("core").unwrap();
         let mut schema = crate::core_package::schema(&[]).unwrap();
         schema.merge(ferrobase_data::Schema::from_compiled(&core, THINGS).unwrap()).unwrap();

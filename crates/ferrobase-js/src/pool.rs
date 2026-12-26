@@ -14,7 +14,7 @@ use ferrobase_data::files::Files;
 use ferrobase_data::{
     Authority, Busy, Database, DbError, FindQuery, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
     HookSession, HookTable, HookTimer, Limit, Op, OpKind, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode,
-    SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
+    SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error, yjs::YjsTrigger,
 };
 
 use crate::auth_events::AppAuthEvents;
@@ -38,6 +38,7 @@ use crate::shared::{self, CallError, ThreadStart, Threads, TopCall};
 use crate::tokens::TokenKey;
 use crate::user_reads::SchemaNames;
 use crate::watchdog;
+use crate::yjs::AppYjs;
 use crate::{Bundle, EngineCounts, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
 use crate::{Class, Place, RouteLookup};
 
@@ -879,6 +880,8 @@ pub struct Pool {
     push: Mutex<Option<Arc<dyn AppPush>>>,
     /// The convert service of `convert` (`attach_convert`).
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
+    /// The service of the `yjs` functions (`attach_yjs`).
+    yjs: Mutex<Option<Arc<dyn AppYjs>>>,
     /// The read of the auth event log of `ctx.auth.events` (`attach_auth_events`).
     auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
     /// The sessions service of `codes.issue` with a proof and of `ctx.auth` (`attach_sessions`).
@@ -1007,6 +1010,7 @@ impl Pool {
             channels: Mutex::new(None),
             push: Mutex::new(None),
             convert: Mutex::new(None),
+            yjs: Mutex::new(None),
             auth_events: Mutex::new(None),
             sessions: Mutex::new(None),
             auth_delete: Mutex::new(None),
@@ -1816,6 +1820,16 @@ impl Pool {
         *self.convert.lock().unwrap_or_else(PoisonError::into_inner) = Some(convert);
     }
 
+    /// Gives the pool the service of the `yjs` functions. With none attached, each of them is `unavailable_here`.
+    pub fn attach_yjs(&self, yjs: Arc<dyn AppYjs>) {
+        *self.yjs.lock().unwrap_or_else(PoisonError::into_inner) = Some(yjs);
+    }
+
+    /// The attached service of the `yjs` functions.
+    pub(crate) fn yjs(&self) -> Option<Arc<dyn AppYjs>> {
+        self.yjs.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// The attached convert service.
     pub(crate) fn convert(&self) -> Option<Arc<dyn AppConvert>> {
         self.convert.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -2440,6 +2454,14 @@ fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {
 }
 
 impl ServerCode for Pool {
+    fn yjs_triggers(&self) -> Vec<YjsTrigger> {
+        let registrations = self.shared.current().registrations.clone();
+        let entries = registrations.yjs_triggers.values();
+        let code = entries.map(|entry| YjsTrigger { collection: entry.collection.clone(), field: entry.field.clone(), delay: entry.delay });
+        // The triggers of the Rust packages that started: they are not of the bundle.
+        code.chain(self.yjs().map_or_else(Vec::new, |service| service.native_triggers())).collect()
+    }
+
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
         // A retired pool takes no new call (ruling 30 of plan 4c): the write is refused as busy, and its client sends it
         // again to the current generation.

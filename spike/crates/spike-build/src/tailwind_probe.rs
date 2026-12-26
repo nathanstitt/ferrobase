@@ -35,7 +35,8 @@ pub fn run(css_file: &Path, package: &Path, candidates: &[String]) -> anyhow::Re
     let context = rquickjs::Context::full(&runtime)?;
     context.with(|ctx| -> anyhow::Result<String> {
         let globals = ctx.globals();
-        globals.set("__readFile", rquickjs::Function::new(ctx.clone(), |path: String| std::fs::read_to_string(path).unwrap_or_default())?)?;
+        globals
+            .set("__readFile", rquickjs::Function::new(ctx.clone(), |path: String| std::fs::read_to_string(path).unwrap_or_default())?)?;
         // `tailwindcss` → the package's index.css; a relative id → relative to the importing file
         globals.set(
             "__resolveStylesheet",

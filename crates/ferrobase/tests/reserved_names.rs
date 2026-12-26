@@ -114,6 +114,10 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_tombstones",
     "_totp",
     "_writes",
+    "_yjs_checkpoints",
+    "_yjs_documents",
+    "_yjs_updates",
+    "_yjs_versions",
 ];
 
 /// R3: the first word of each table that the core names in code is reserved.

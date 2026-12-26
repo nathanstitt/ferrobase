@@ -123,7 +123,7 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
     assert_eq!(result["formatVersion"], 5);
     // One entry module for each package with server code, in the load order: `drive` needs `notes`.
     let entries: Vec<&str> = result["server"]["packages"].as_array().unwrap().iter().map(|p| p["entry"].as_str().unwrap()).collect();
-    assert_eq!(entries, ["server/calendar.js", "server/contacts.js", "server/notes.js", "server/drive.js"]);
+    assert_eq!(entries, ["server/calendar.js", "server/contacts.js", "server/driveref.js", "server/notes.js", "server/drive.js"]);
     for entry in entries {
         assert!(target.join(entry).is_file() && target.join(format!("{entry}.map")).is_file(), "{entry}");
     }

@@ -27,7 +27,7 @@ use sha2::Sha256;
 use support::{Events, HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },
@@ -301,6 +301,37 @@ fn a_signed_token_verifies_with_its_purpose_subject_and_data() {
     let mac = FixedKey.token_mac(&[b"ferrobase-route-token", b"notes", parts[1].as_bytes()]);
     assert_eq!(parts[2], BASE64URL_NOPAD.encode(&mac));
     assert!(!token.contains('='), "no padding");
+}
+
+/// Plan 2d-3 ruling 53: the purposes that start with `yjs.` are the server's (a share token of spec 14.5 is minted only
+/// by the server path). `tokens.sign` from the JS of a package refuses them with `not_allowed`. The twins: a purpose
+/// that only holds `yjs` elsewhere signs.
+#[test]
+fn tokens_sign_refuses_a_purpose_of_the_server() {
+    let server = server(
+        r"
+        jobs.define('j', async () => {
+            const sign = async (purpose) => {
+                try { await tokens.sign({ purpose, subject: 'notes', ttl: 60000 }); return 'worked' } catch (error) { return error.code }
+            }
+            return {
+                share: await sign('yjs.share'),
+                other: await sign('yjs.anything'),
+                bare: await sign('yjs.'),
+                twinPrefix: await sign('yjsx.share'),
+                twinInside: await sign('share.yjs.x'),
+                twinWord: await sign('yjs'),
+            }
+        })
+        ",
+    );
+    let out = server.run("j", &json!({}));
+    for name in ["share", "other", "bare"] {
+        assert_eq!(out[name], "not_allowed", "{name}: {out}");
+    }
+    for name in ["twinPrefix", "twinInside", "twinWord"] {
+        assert_eq!(out[name], "worked", "{name}: {out}");
+    }
 }
 
 /// T2.

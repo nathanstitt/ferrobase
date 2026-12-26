@@ -4,15 +4,42 @@
 
 import {
     MAX_REFUSED,
+    type DocumentTable,
     type NewEntry,
     type QueueNotice,
     type QueueScope,
     type QueueStorage,
     type QueueStore,
     type RefusedWrite,
+    type StoredDocument,
     type StoredEntry,
     type StoredLimits,
 } from './queue-storage.ts'
+
+/** The documents of a scope in memory. */
+export function memoryDocuments(documents: Map<string, StoredDocument>, guard: () => void = () => {}): DocumentTable {
+    const copyOf = (id: string) => {
+        const found = documents.get(id)
+        return found === undefined ? null : { ...found }
+    }
+    return {
+        async get(id) {
+            guard()
+            return copyOf(id)
+        },
+        async change(id, next) {
+            guard()
+            const changed = next(copyOf(id))
+            if (changed === null) documents.delete(id)
+            else documents.set(id, changed)
+        },
+        async recoverable() {
+            guard()
+            const found = [...documents.values()].filter((each) => each.recoverable)
+            return found.sort((a, b) => a.id.localeCompare(b.id)).map((each) => ({ ...each }))
+        },
+    }
+}
 
 interface Waiter {
     store: MemoryStore
@@ -30,6 +57,7 @@ interface Scope {
     /** Oldest first: by `refusedAt`, then by the order of their `settle`. */
     refused: RefusedWrite[]
     limits: StoredLimits | null
+    documents: Map<string, StoredDocument>
     /** The mark of `markClear`. */
     clear: boolean
     next: number
@@ -93,6 +121,11 @@ function wake(scope: Scope): void {
 
 class MemoryStore implements QueueStore {
     readonly mode = 'memory'
+    readonly documents: DocumentTable = {
+        get: (id) => this.table().get(id),
+        change: (id, next) => this.table().change(id, next),
+        recoverable: () => this.table().recoverable(),
+    }
     readonly notices: readonly QueueNotice[]
     private closed = false
     private readonly listeners = new Set<(entries: StoredEntry[]) => void>()
@@ -109,6 +142,10 @@ class MemoryStore implements QueueStore {
 
     private guard(): void {
         if (this.closed) throw new Error('the queue store is closed')
+    }
+
+    private table(): DocumentTable {
+        return memoryDocuments(this.scope.documents, () => this.guard())
     }
 
     async durable(): Promise<boolean | null> {
@@ -217,6 +254,7 @@ class MemoryStore implements QueueStore {
         scope.entries.clear()
         scope.refused = []
         scope.limits = null
+        scope.documents.clear()
         scope.clear = false
         this.end()
         if (scope.open.size === 0 && this.scopes.get(this.name) === scope) this.scopes.delete(this.name)
@@ -278,6 +316,7 @@ export function memoryQueue(): QueueStorage {
                     entries: new Map(),
                     refused: [],
                     limits: null,
+                    documents: new Map(),
                     clear: false,
                     next: 1,
                     open: new Map(),

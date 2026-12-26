@@ -93,6 +93,8 @@ percent-encoding.workspace = true
 getrandom = { version = "=0.3.4", features = ["std"] }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-sync = { path = "../ferrobase-sync" }
+# `yjs_settings`: the decode limits of production, which no key changes (plan 2d-3 ruling 25).
+ferrobase-yjs = { path = "../ferrobase-yjs" }
 ferrobase-build = { path = "../ferrobase-build" }
 ferrobase-migrate = { path = "../ferrobase-migrate" }
 # `manifest::load_manifest`: the compiled manifest of a package.

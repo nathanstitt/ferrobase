@@ -15,7 +15,7 @@ use crate::support;
 use crate::two_valued;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "projects": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [], "rules": {} },
         "members": {
@@ -1328,7 +1328,7 @@ fn join_schema(read: &str) -> Result<Schema, ferrobase_data::SchemaError> {
     let wide = (0..9).map(|n| format!(r#""f{n}": {{ "type": "text", "required": false }}"#)).collect::<Vec<_>>().join(", ");
     let json = format!(
         r#"{{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {{
             "mailboxes": {{ "fields": {{ "name": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{}} }},
             "user_groups": {{ "fields": {{ "name": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{}} }},

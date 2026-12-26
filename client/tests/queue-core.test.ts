@@ -103,6 +103,7 @@ function stubStorage(notices: QueueNotice[], mode: 'persistent' | 'memory', dura
             const stub: QueueStore = {
                 mode,
                 notices,
+                documents: store.documents,
                 durable: async () => durable,
                 load: () => store.load(),
                 add: (entry) => store.add(entry),

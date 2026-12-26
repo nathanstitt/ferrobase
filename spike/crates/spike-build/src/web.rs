@@ -1,21 +1,22 @@
 //! Q1: SPA web build of a One app with the Rolldown crate.
-use std::{borrow::Cow, path::{Path, PathBuf}};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use rolldown::{
     plugin::{
-        HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-        HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage,
-        Plugin, PluginContext, SharedLoadPluginContext, SharedTransformPluginContext,
-        __inner::Pluginable,
+        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
+        HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+        SharedTransformPluginContext,
     },
-    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat,
-    Platform, RawMinifyOptions, ResolveOptions,
+    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat, Platform, RawMinifyOptions,
+    ResolveOptions,
 };
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
-const WEB_EXTENSIONS: &[&str] =
-    &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".mjs", ".js", ".ts", ".tsx", ".json"];
+const WEB_EXTENSIONS: &[&str] = &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".mjs", ".js", ".ts", ".tsx", ".json"];
 
 /// One's `virtual:one-entry`: the route table and the `createApp` call.
 #[derive(Debug)]
@@ -76,8 +77,8 @@ impl Plugin for OneEntryPlugin {
             if args.specifier == "react-native" && !importer.contains("/node_modules/uniwind/") {
                 return Ok(Some(HookResolveIdOutput::from_id(uniwind.join("index.js").display().to_string())));
             }
-            let is_style_sheet = args.specifier == "./createOrderedCSSStyleSheet"
-                && importer.contains("react-native-web/dist/exports/StyleSheet");
+            let is_style_sheet =
+                args.specifier == "./createOrderedCSSStyleSheet" && importer.contains("react-native-web/dist/exports/StyleSheet");
             if is_style_sheet {
                 return Ok(Some(HookResolveIdOutput::from_id(uniwind.join("createOrderedCSSStyleSheet.js").display().to_string())));
             }
@@ -100,7 +101,11 @@ impl Plugin for OneEntryPlugin {
             let name = format!("{}.css", path.file_stem().and_then(|s| s.to_str()).unwrap_or("style"));
             std::fs::write(self.out.join("assets").join(&name), css)?;
             self.stylesheets.lock().unwrap().push(format!("/assets/{name}"));
-            return Ok(Some(HookLoadOutput { code: "export {}".into(), module_type: Some(rolldown::ModuleType::Js), ..Default::default() }));
+            return Ok(Some(HookLoadOutput {
+                code: "export {}".into(),
+                module_type: Some(rolldown::ModuleType::Js),
+                ..Default::default()
+            }));
         }
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
@@ -162,12 +167,7 @@ fn defines() -> Vec<(&'static str, &'static str)> {
         ("import.meta.env.MODE", "\"production\""),
     ];
     // Vite's define plugin does the same in a client build: an env name with no value reads as undefined.
-    let fallbacks = [
-        ("process.env", "{}"),
-        ("global.process.env", "{}"),
-        ("globalThis.process.env", "{}"),
-        ("import.meta.env", "{}"),
-    ];
+    let fallbacks = [("process.env", "{}"), ("global.process.env", "{}"), ("globalThis.process.env", "{}"), ("import.meta.env", "{}")];
     for (key, value) in env {
         out.push((Box::leak(format!("process.env.{key}").into_boxed_str()), value));
         out.push((Box::leak(format!("import.meta.env.{key}").into_boxed_str()), value));
@@ -186,7 +186,12 @@ const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><met
 pub type Stylesheets = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// The Rolldown options and plugins of the web build. `dev.rs` uses the same ones.
-pub fn config(app: &Path, out: &Path, minify: bool, react_compiler: bool) -> anyhow::Result<(BundlerOptions, Vec<rolldown::plugin::__inner::SharedPluginable>, Stylesheets, PathBuf)> {
+pub fn config(
+    app: &Path,
+    out: &Path,
+    minify: bool,
+    react_compiler: bool,
+) -> anyhow::Result<(BundlerOptions, Vec<rolldown::plugin::__inner::SharedPluginable>, Stylesheets, PathBuf)> {
     std::fs::create_dir_all(out)?;
     let out = out.canonicalize()?;
     let mut define = <_>::default();
@@ -218,20 +223,23 @@ pub fn config(app: &Path, out: &Path, minify: bool, react_compiler: bool) -> any
         ..Default::default()
     };
     let stylesheets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let plugin = std::sync::Arc::new(Pluginable::new(OneEntryPlugin { app: app.to_path_buf(), out: out.clone(), stylesheets: stylesheets.clone(), react_compiler }));
+    let plugin = std::sync::Arc::new(Pluginable::new(OneEntryPlugin {
+        app: app.to_path_buf(),
+        out: out.clone(),
+        stylesheets: stylesheets.clone(),
+        react_compiler,
+    }));
     Ok((options, vec![plugin], stylesheets, out))
 }
 
 /// Writes `index.html` for the entry chunk. `extra_head` is for the dev reload script.
 pub fn write_html(out: &Path, file_names: &[String], stylesheets: &Stylesheets, extra_head: &str) -> anyhow::Result<()> {
-    let entry = file_names
-        .iter()
-        .find(|name| name.starts_with("entry"))
-        .ok_or_else(|| anyhow::anyhow!("no entry chunk in the output"))?;
+    let entry = file_names.iter().find(|name| name.starts_with("entry")).ok_or_else(|| anyhow::anyhow!("no entry chunk in the output"))?;
     let mut hrefs = stylesheets.lock().unwrap().clone();
     hrefs.dedup();
     let links: String = hrefs.iter().map(|href| format!("<link rel=\"stylesheet\" href=\"{href}\">\n")).collect();
-    let html = format!("{HTML_HEAD}{links}{extra_head}<script type=\"module\" src=\"/assets/{entry}\"></script>\n</head><body></body></html>\n");
+    let html =
+        format!("{HTML_HEAD}{links}{extra_head}<script type=\"module\" src=\"/assets/{entry}\"></script>\n</head><body></body></html>\n");
     std::fs::write(out.join("index.html"), html)?;
     Ok(())
 }

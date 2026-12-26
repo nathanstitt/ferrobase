@@ -5,42 +5,51 @@ use swc_ecma_codegen::{text_writer::JsWriter, Emitter};
 use swc_ecma_parser::{parse_file_as_program, EsSyntax, FlowSyntax, Syntax, TsSyntax};
 use swc_ecma_transforms_base::{fixer::fixer, hygiene::hygiene, resolver};
 
-fn run(id: &str, code: &str, syntax: Syntax, minify: bool, passes: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn FnOnce(&mut Program)>) -> anyhow::Result<String> {
+fn run(
+    id: &str,
+    code: &str,
+    syntax: Syntax,
+    minify: bool,
+    passes: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn FnOnce(&mut Program)>,
+) -> anyhow::Result<String> {
     // SWC's parser and passes read thread-local state (marks, the error handler), so all work runs inside both scopes.
     GLOBALS.set(&Globals::new(), || {
         let cm: Lrc<SourceMap> = Default::default();
         let handler = swc_common::errors::Handler::with_emitter_writer(Box::new(std::io::stderr()), Some(cm.clone()));
         let helpers = swc_ecma_transforms_base::helpers::Helpers::new(false);
-        swc_common::errors::HANDLER.set(&handler, || swc_ecma_transforms_base::helpers::HELPERS.set(&helpers, || {
-            let fm = cm.new_source_file(FileName::Custom(id.to_string()).into(), code.to_string());
-            let mut recovered = vec![];
-            let mut program = parse_file_as_program(&fm, syntax, EsVersion::latest(), None, &mut recovered)
-                .map_err(|e| anyhow::anyhow!("{id}: parse error: {:?}", e.kind()))?;
-            let unresolved = Mark::new();
-            let top_level = Mark::new();
-            resolver(unresolved, top_level, matches!(syntax, Syntax::Flow(_))).process(&mut program);
-            passes(cm.clone(), unresolved, top_level)(&mut program);
-            swc_ecma_transforms_base::helpers::inject_helpers(unresolved).process(&mut program);
-            hygiene().process(&mut program);
-            fixer(None).process(&mut program);
-            let mut buf = vec![];
-            {
-                let mut emitter = Emitter {
-                    cfg: swc_ecma_codegen::Config::default().with_minify(minify),
-                    cm: cm.clone(),
-                    comments: None,
-                    wr: JsWriter::new(cm.clone(), "\n", &mut buf, None),
-                };
-                emitter.emit_program(&program)?;
-            }
-            Ok(String::from_utf8(buf)?)
-        }))
+        swc_common::errors::HANDLER.set(&handler, || {
+            swc_ecma_transforms_base::helpers::HELPERS.set(&helpers, || {
+                let fm = cm.new_source_file(FileName::Custom(id.to_string()).into(), code.to_string());
+                let mut recovered = vec![];
+                let mut program = parse_file_as_program(&fm, syntax, EsVersion::latest(), None, &mut recovered)
+                    .map_err(|e| anyhow::anyhow!("{id}: parse error: {:?}", e.kind()))?;
+                let unresolved = Mark::new();
+                let top_level = Mark::new();
+                resolver(unresolved, top_level, matches!(syntax, Syntax::Flow(_))).process(&mut program);
+                passes(cm.clone(), unresolved, top_level)(&mut program);
+                swc_ecma_transforms_base::helpers::inject_helpers(unresolved).process(&mut program);
+                hygiene().process(&mut program);
+                fixer(None).process(&mut program);
+                let mut buf = vec![];
+                {
+                    let mut emitter = Emitter {
+                        cfg: swc_ecma_codegen::Config::default().with_minify(minify),
+                        cm: cm.clone(),
+                        comments: None,
+                        wr: JsWriter::new(cm.clone(), "\n", &mut buf, None),
+                    };
+                    emitter.emit_program(&program)?;
+                }
+                Ok(String::from_utf8(buf)?)
+            })
+        })
     })
 }
 
 /// Removes Flow types. JSX stays; Rolldown transforms it afterwards.
 pub fn strip_flow(id: &str, code: &str) -> anyhow::Result<String> {
-    let syntax = Syntax::Flow(FlowSyntax { jsx: true, all: true, enums: true, components: true, pattern_matching: true, ..Default::default() });
+    let syntax =
+        Syntax::Flow(FlowSyntax { jsx: true, all: true, enums: true, components: true, pattern_matching: true, ..Default::default() });
     run(id, code, syntax, false, |_, unresolved, top_level| {
         // `no_empty_export`: SWC otherwise adds `export {}` when it removes the last type import,
         // and that turns a CommonJS file (react-native/index.js) into an ES module.

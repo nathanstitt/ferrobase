@@ -20,7 +20,7 @@ use ferrobase_data::{
 };
 
 /// The core: `users` (with `superuser`), `user_groups`, `group_members` and `audit` with its read rule.
-const CORE: &str = r#"{"formatVersion":6,"collections":{
+const CORE: &str = r#"{"formatVersion":7,"collections":{
     "users":{"fields":{"name":{"type":"text","required":false},"superuser":{"type":"bool","required":true,"default":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "user_groups":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":null,"update":null,"delete":null}},
     "group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":null,"update":null,"delete":null}},
@@ -38,7 +38,7 @@ fn demo() -> String {
         )
     };
     format!(
-        r#"{{"formatVersion":6,"collections":{{"shared":{},"chain":{},"memo":{},"loose":{},"sealed":{}}}}}"#,
+        r#"{{"formatVersion":7,"collections":{{"shared":{},"chain":{},"memo":{},"loose":{},"sealed":{}}}}}"#,
         collection(MEMBER),
         collection(THROUGH),
         collection("{}"),
@@ -261,7 +261,7 @@ fn a_target_rule_that_does_not_compile_gives_no_branch() {
 #[test]
 fn the_audit_target_node_is_refused_outside_the_read_rule_of_audit() {
     let place = "\"_auditTarget\" is allowed only in the read rule of the built-in collection audit";
-    let package = r#"{"formatVersion":6,"collections":{"notes":{"fields":{},"indexes":[],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
+    let package = r#"{"formatVersion":7,"collections":{"notes":{"fields":{},"indexes":[],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
     let message = |error: SchemaError| error.to_string();
     let error = Schema::from_compiled(&PackageName::parse("demo").unwrap(), package).unwrap_err();
     assert!(message(error).contains(place), "a package schema");

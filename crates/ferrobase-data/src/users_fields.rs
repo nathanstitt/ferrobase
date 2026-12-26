@@ -170,7 +170,7 @@ mod tests {
     /// A built-in schema in the form of `core/schema.compiled.json`: `users` with a public and a private field.
     fn core() -> String {
         json!({
-            "formatVersion": 6,
+            "formatVersion": 7,
             "collections": {
                 "users": {
                     "fields": {
@@ -193,7 +193,7 @@ mod tests {
     /// An extension with these fields, as `extendUsers` compiles it.
     fn extension(fields: &Value) -> Value {
         json!({
-            "formatVersion": 6,
+            "formatVersion": 7,
             "collections": {
                 "users": {"fields": fields, "indexes": [], "rules": {"read": null, "create": null, "update": null, "delete": null}}
             }

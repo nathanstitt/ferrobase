@@ -681,6 +681,30 @@ pub enum TxRequest {
         /// The number of the run in `_seed_runs`.
         run: i64,
     },
+    /// One Yjs batch in the open transaction (ruling 14): it is checked and appended as `Database::yjs_append` does, and
+    /// commits with the transaction (one commit sequence with its row writes); a rollback leaves none of it. The answer is
+    /// [`TxReply::YjsAppended`]. A guard gets `unavailable_here`.
+    YjsAppend(crate::yjs::AppendBatch),
+    /// The stored parts of the document of `target` as the open transaction sees them (its own rows and appends too), for
+    /// an append or a version of the same transaction. With a `user`, the user must pass the update rule of the row. The
+    /// answer is [`TxReply::YjsLoaded`]; a guard gets `unavailable_here`.
+    YjsLoad {
+        /// The field of the row.
+        target: crate::yjs::DocTarget,
+        /// The caller; `None` for full authority.
+        user: Option<crate::scalar::User>,
+    },
+    /// A version of a document with its full state, in the open transaction. The answer is [`TxReply::Done`]. A guard
+    /// gets `unavailable_here`.
+    YjsVersion(Box<NewVersion>),
+    /// The state of a version of a document as the open transaction sees it (its own versions too). The answer is
+    /// [`TxReply::YjsVersionState`]; a guard gets `unavailable_here`.
+    YjsVersionState {
+        /// The document.
+        document: crate::yjs::DocumentId,
+        /// The id of the version.
+        id: String,
+    },
     /// The end of a build hook (`hooks.build`): sets the done-mark of `package` at `build_id` in the open transaction, so
     /// the mark and the work of the hook commit together. The answer is [`TxReply::Done`]. A guard gets
     /// `unavailable_here`; only the call of a build hook makes it.
@@ -756,7 +780,9 @@ impl TxRequest {
             | TxRequest::Check { .. }
             | TxRequest::SeedOwned { .. }
             | TxRequest::JobBegin { .. }
-            | TxRequest::JobCheck { .. } => OpKind::Read,
+            | TxRequest::JobCheck { .. }
+            | TxRequest::YjsLoad { .. }
+            | TxRequest::YjsVersionState { .. } => OpKind::Read,
             TxRequest::Kv(op) if !op.writes() => OpKind::Read,
             TxRequest::Write { .. }
             | TxRequest::JobWrite { .. }
@@ -766,10 +792,23 @@ impl TxRequest {
             | TxRequest::SeedMark { .. }
             | TxRequest::BuildDone { .. }
             | TxRequest::AuditEvent(_)
+            | TxRequest::YjsAppend(_)
+            | TxRequest::YjsVersion(_)
             | TxRequest::Commit { .. }
             | TxRequest::Rollback => OpKind::Write,
         }
     }
+}
+
+/// The version of [`TxRequest::YjsVersion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewVersion {
+    /// The document.
+    pub document: crate::yjs::DocumentId,
+    /// The row of the version.
+    pub row: crate::yjs::VersionRow,
+    /// The full state.
+    pub state: Vec<u8>,
 }
 
 /// The answer to a [`TxRequest`].
@@ -793,6 +832,12 @@ pub enum TxReply {
     Enqueued(String),
     /// The answer of `Kv`.
     Kv(crate::kv::KvAnswer),
+    /// The answer of `YjsAppend`: the outcome of the batch.
+    YjsAppended(crate::yjs::Appended),
+    /// The answer of `YjsLoad`.
+    YjsLoaded(Box<crate::yjs::Loaded>),
+    /// The answer of `YjsVersionState`.
+    YjsVersionState(Vec<u8>),
     /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as
     /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
     /// survives a crash of the process; a power loss can lose it (spec section 8.10).
@@ -828,6 +873,11 @@ pub struct Busy;
 
 /// What the sync server and the binary hold: the server code of the app.
 pub trait ServerCode: Send + Sync {
+    /// The after-append triggers of the `yjs` fields (spec 15.3); none with no server code.
+    fn yjs_triggers(&self) -> Vec<crate::yjs::YjsTrigger> {
+        Vec::new()
+    }
+
     /// A session for the batch when it can need one (a collection of `ops` has a guard or a `before` hook, or the
     /// bundle has a `beforeCommit` hook); `None` when it cannot.
     ///

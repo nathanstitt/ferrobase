@@ -103,6 +103,9 @@ pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
 pub mod utc_zone;
+pub mod yjs_service;
+pub mod yjs_settings;
+pub mod yjs_triggers;
 
 use std::{
     collections::BTreeMap,
@@ -195,6 +198,8 @@ pub struct SyncSettings {
     /// The keys `channels.*`: the channel subscriptions of a connection, the size of a message, the publish rate and the
     /// queue of a connection.
     pub channels: channel_settings::ChannelSettings,
+    /// The keys `yjs.*`: the bounds of Yjs documents (`Limits::yjs`).
+    pub yjs: yjs_settings::YjsSettings,
     /// The origins that may open a socket, in addition to the local ones when `local_origins` is true.
     pub allowed_origins: Vec<AllowedOrigin>,
     /// Whether `localhost`, `127.0.0.1` and `[::1]` with any port may open a socket (true by default; `ferrobase dev`
@@ -220,6 +225,7 @@ impl Default for SyncSettings {
             max_closing_sockets: limits.max_closing_sockets,
             max_calls_in_flight: limits.max_calls_in_flight,
             channels: channel_settings::ChannelSettings::default(),
+            yjs: yjs_settings::YjsSettings::default(),
             allowed_origins: Vec::new(),
             local_origins: true,
             ping_interval: limits.ping_interval,
@@ -681,6 +687,9 @@ pub struct TestSeams {
     pub hold_start: bool,
     /// `--test-kill-writer`: after the ready line, a line on stdin makes the writer thread panic.
     pub kill_writer: bool,
+    /// `--test-hold-yjs-append`: the first Yjs append of the writer waits just before its commit for a line on stdin, and
+    /// the `info` event `yjs_append_held` says so (plan 2d-3, Task 20: no ack before the commit).
+    pub hold_yjs_append: bool,
     /// `--test-held-limits`: the pool and the writer get one frozen timer (`FrozenTimer`), so that no hook limit, call
     /// limit, turn limit or wait of the queue comes by real time, and a test of the server does not depend on the
     /// speed of the machine.
@@ -721,6 +730,7 @@ impl std::fmt::Debug for TestSeams {
         f.debug_struct("TestSeams")
             .field("hold_start", &self.hold_start)
             .field("kill_writer", &self.kill_writer)
+            .field("hold_yjs_append", &self.hold_yjs_append)
             .field("held_limits", &self.held_limits)
             .field("timer", &self.timer.is_some())
             .field("hold_job_ends", &self.hold_job_ends)
@@ -1824,6 +1834,7 @@ async fn start(
     let mut opened = backend::open_backend_checking(&inputs, data, &settings, pool, timer, settings.harness.is_none())
         .map_err(StartFailure::into_error)?;
     opened.source = Some(live.pool_source());
+    let seeded = opened.seeded;
     #[cfg(feature = "test-support")]
     if settings.test.hold_start {
         tracing::info!("the start waits for a line on stdin (--test-hold-start)");
@@ -1867,6 +1878,7 @@ async fn start(
         js_listeners: _,
         rust_functions,
         rust_channels,
+        yjs_triggers,
         started_packages,
         channels,
         // `serve` builds its call service below, on the live generation.
@@ -2081,6 +2093,10 @@ async fn start(
             convert: convert.clone(),
             convert_background: convert_background.clone(),
             supervised: supervisor.clone(),
+            yjs: rust_runtime::RustYjs {
+                service: Some(yjs_service::service_of(&hub, &database, yjs_triggers.clone())),
+                triggers: yjs_triggers.clone(),
+            },
         })
         .await?;
         anyhow::Ok((Arc::new(running), listener_binds.ports, js_listeners))
@@ -2112,6 +2128,23 @@ async fn start(
         write_stamp: database.write_generation(),
         handle: tokio::runtime::Handle::current(),
         help_values,
+    }));
+    // The start-up scan of `finish_backend` ran before the Rust packages started: their triggers are on now.
+    if !seeded {
+        hub.enqueue_pending_triggers();
+    }
+    // A later generation (a reload, an operation) can add the first after-append trigger of a field, and the documents
+    // that have appends already get its job (spec 2d section 15.3). The watch starts here: the start itself enqueued them
+    // (`finish_backend`). The task ends with the live value.
+    let mut replaced = live.replaced();
+    let triggered = Arc::downgrade(&hub);
+    drop(ferrobase_spawn::spawn(async move {
+        while replaced.changed().await.is_ok() {
+            let Some(hub) = triggered.upgrade() else { break };
+            // A fixed handler runs a document that failed before.
+            hub.forget_trigger_runs();
+            hub.enqueue_pending_triggers();
+        }
     }));
     let site = Arc::new(static_files::Site::new(site));
     // The one-run mutex of the seed runs, the operations and the reloads (ruling 2 of plan 4c).
@@ -2178,6 +2211,7 @@ async fn start(
                 cron: cron.as_ref().map(Arc::downgrade),
                 rust: Arc::downgrade(&rust_running),
                 channels: channels.clone(),
+                yjs_triggers: yjs_triggers.clone(),
                 dir: operation::steps::DirSettings {
                     server_code: settings.server_code.clone(),
                     counts: counts.clone(),

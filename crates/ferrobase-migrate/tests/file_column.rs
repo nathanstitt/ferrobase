@@ -17,7 +17,7 @@ fn package() -> PackageName {
 /// Core `users` and the collection `notes` of the package `notes` with these fields.
 fn notes(fields: &str) -> Schema {
     let compiled = |package: &PackageName, body: &str| {
-        Schema::from_compiled(package, &format!(r#"{{"formatVersion":6,"collections":{{{body}}}}}"#)).expect("schema")
+        Schema::from_compiled(package, &format!(r#"{{"formatVersion":7,"collections":{{{body}}}}}"#)).expect("schema")
     };
     let mut schema = compiled(&PackageName::builtin(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     schema.merge(compiled(&package(), &format!(r#""notes":{{"fields":{{{fields}}},"indexes":[],{NO_RULES}}}"#))).expect("merge");

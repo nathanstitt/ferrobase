@@ -19,7 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, JobKind, Origin, PackageName, WriteError};
+use ferrobase_data::{
+    ClaimedJob, Clock, Database, JobEnd, JobKind, Origin, PackageName, WriteError,
+    yjs::{DocumentId, StoreError},
+};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -28,7 +31,10 @@ use tracing::Instrument;
 use crate::after::AfterRun;
 use crate::shared::PlaceWait;
 use crate::trace::{Outcome, record_end};
-use crate::{CallError, Class, Place, Pool, PoolKey, PoolSettings, Registrations, TopCall, TopTarget};
+use crate::{
+    CallError, Class, NativeTrigger, NativeTriggerRun, Place, Pool, PoolKey, PoolSettings, RegistrationKind, Registrations, TopCall,
+    TopTarget, TriggerRun,
+};
 
 /// The kind of the rows that a runner claims: jobs, or the runs of `after` hooks (plan g88, ruling 8).
 pub type RunnerKind = JobKind;
@@ -626,6 +632,9 @@ async fn run_loop(inner: Arc<Inner>) {
             }
             continue;
         }
+        // The number of the server code, read before the place: the run of a trigger then never records what it tried
+        // for code that came after its place (ruling 72).
+        let mut epoch = trigger_epoch_of(&inner);
         let Some((place, key)) = place_of(&inner, None).await else { return };
         #[cfg(feature = "test-support")]
         inner.hold_at(&inner.places).await;
@@ -679,6 +688,7 @@ async fn run_loop(inner: Arc<Inner>) {
                         break;
                     }
                     drop((place, pool));
+                    epoch = trigger_epoch_of(&inner);
                     let Some((next, next_key)) = place_of(&inner, Some(&job)).await else { return };
                     (place, key) = (next, next_key);
                 }
@@ -686,7 +696,7 @@ async fn run_loop(inner: Arc<Inner>) {
                 // The path form, as in `start_with_source`: `tracing::Instrument` is in scope.
                 ferrobase_log::spawn_in(
                     &mut runs,
-                    crate::TraceContext::instrument(&inner.trace, run_job(inner.clone(), job, place, permit, claim)),
+                    crate::TraceContext::instrument(&inner.trace, run_job(inner.clone(), job, place, permit, claim, epoch)),
                 );
                 continue;
             }
@@ -1051,18 +1061,24 @@ impl Inner {
     }
 }
 
+/// The number of the server code of the `yjs` triggers now; 0 with no `yjs` service.
+fn trigger_epoch_of(inner: &Inner) -> u64 {
+    inner.pool().yjs().map_or(0, |service| service.trigger_epoch())
+}
+
 /// One run of a claimed row on `place`, then the end of its row. The permit and the claim (with the count of its pool) go
-/// at the end.
-async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
+/// at the end. `epoch` is [`trigger_epoch_of`] from before the place.
+async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim, epoch: u64) {
     let started = Instant::now();
+    let mut trigger = None;
     let (end, span) = if job.kind == inner.settings.kind {
         match inner.settings.kind {
             RunnerKind::Job => {
                 let request_id = request_id(inner.clock.now_ms());
                 // The generation of the place runs the job (spec 11.5): its build id, and its table below.
                 let span = span_of(&job, &request_id, place.build_id(), claim.pool);
-                let (end, outcome) = run_on_place(&inner, &job, place, request_id).instrument(span.clone()).await;
-                record_end(&span, started, outcome);
+                let (end, run) = run_claimed_job(&inner, &job, place, (request_id, &span, started), epoch).await;
+                trigger = run;
                 (end, span)
             }
             RunnerKind::After => run_after(&inner, &job, place, claim.pool, started).await,
@@ -1132,9 +1148,91 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
             inner.keep_unended(UnendedRun { id: job.id.clone(), package: job.package.clone(), name: job.name.clone(), error });
         }
     });
+    // The row has its end: appends that came during the run can make one more job.
+    if trigger.is_some()
+        && let (Some(key), Some(service)) = (&job.key, inner.pool().yjs())
+    {
+        service.trigger_ran(DocumentId::from(key.as_str()));
+    }
     inner.ended.fetch_add(1, Ordering::SeqCst);
     drop(permit);
     drop(claim);
+}
+
+/// The run of a claimed row of the job runner: a job of server code, or the job of a `yjs.onAppend` trigger (of server
+/// code or of a Rust package), in `span`. It records the end of the span, and gives the end of the row and the record of
+/// the run of a trigger. `epoch` is [`trigger_epoch_of`] from before the place.
+async fn run_claimed_job(
+    inner: &Inner,
+    job: &ClaimedJob,
+    place: Place,
+    (request_id, span, started): (String, &tracing::Span, Instant),
+    epoch: u64,
+) -> (JobEnd, Option<Arc<TriggerRun>>) {
+    // A trigger that the host registered (a Rust package) has no registration in the bundle.
+    let native = inner.pool().yjs().and_then(|service| service.native_trigger(&job.package, &job.name));
+    let trigger = match &native {
+        Some(_) => TriggerRun::of_payload(&job.payload).map(Arc::new),
+        None => trigger_of(&place.registrations(), job),
+    };
+    // An earlier attempt of the job covered its own appends: this one goes on from there.
+    let tried_of = job.key.as_deref().filter(|_| trigger.is_some()).map(DocumentId::from);
+    if let Some(run) = &trigger
+        && let (Some(document), Some(service)) = (&tried_of, inner.pool().yjs())
+    {
+        run.cover(service.trigger_tried(document));
+    }
+    let (end, outcome) = match native {
+        Some(handler) => run_native(inner, job, place, handler, trigger.clone()).instrument(span.clone()).await,
+        None => run_on_place(inner, job, place, request_id, trigger.clone()).instrument(span.clone()).await,
+    };
+    record_end(span, started, outcome);
+    // Before the end of the row, for each end: a run that failed for good does not enqueue its own appends again.
+    if let Some(run) = &trigger
+        && let (Some(document), Some(service)) = (&tried_of, inner.pool().yjs())
+    {
+        service.set_trigger_tried(document, run.covered(), epoch);
+    }
+    // The mark comes before the end of the row, so a stop between them runs the job again (at least once, spec 15.3).
+    if let Some(run) = &trigger
+        && matches!(end, JobEnd::Done)
+    {
+        mark_notified(inner, job, run.covered()).instrument(span.clone()).await;
+    }
+    (end, trigger)
+}
+
+/// The record of the run when the job is one of `yjs.onAppend`. The job of a trigger has a reserved name, so only the
+/// trigger enqueues it, with its payload.
+fn trigger_of(registrations: &Registrations, job: &ClaimedJob) -> Option<Arc<TriggerRun>> {
+    let package = PackageName::parse(&job.package).ok()?;
+    let registration = registrations.all.get(registrations.job_of(&package, &job.name)?)?;
+    if registration.kind != RegistrationKind::YjsTrigger {
+        return None;
+    }
+    TriggerRun::of_payload(&job.payload).map(Arc::new)
+}
+
+/// Sets the mark of the document of `job` to `seq` after a run that ended with no error. In read-only mode it waits, as
+/// the end of the row does.
+async fn mark_notified(inner: &Inner, job: &ClaimedJob, seq: u64) {
+    let Some(key) = &job.key else { return };
+    loop {
+        let (database, document) = (inner.database.clone(), DocumentId::from(key.as_str()));
+        match blocking(move || Ok(database.yjs_mark_notified(&document, seq))).await {
+            Ok(Err(StoreError::ReadOnly)) => inner.database.read_only().off().await,
+            // A document that is gone has no mark.
+            Ok(Ok(()) | Err(StoreError::UnknownDocument(_))) => return,
+            Ok(Err(error)) => {
+                tracing::error!(job_id = %job.id, error = %error, "the mark of a trigger was not stored; the next start runs it again");
+                return;
+            }
+            Err(error) => {
+                tracing::error!(job_id = %job.id, error = %error, "the mark of a trigger was not stored; the next start runs it again");
+                return;
+            }
+        }
+    }
 }
 
 /// The span of a job run (spec 12.2, item 2): `info`, with the request id of the run and `enqueued_by`, the request id
@@ -1160,7 +1258,13 @@ fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str, pool: Option<Pool
 }
 
 /// The call of the job on its place, with the request id of the run: how its row ends, and the outcome of its span.
-async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id: String) -> (JobEnd, Outcome) {
+async fn run_on_place(
+    inner: &Inner,
+    job: &ClaimedJob,
+    place: Place,
+    request_id: String,
+    trigger: Option<Arc<TriggerRun>>,
+) -> (JobEnd, Outcome) {
     let registrations = place.registrations();
     let payload: serde_json::Value = match ferrobase_json::from_str(&job.payload) {
         Ok(payload) => payload,
@@ -1180,7 +1284,10 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
     let call = TopCall {
         // By its package and its name: each attempt finds the function in the table of its own place's generation (a
         // thread end can move the call to a new generation).
-        target: TopTarget::Job { package, name: job.name.clone() },
+        target: match trigger {
+            Some(run) => TopTarget::Trigger { package, name: job.name.clone(), run },
+            None => TopTarget::Job { package, name: job.name.clone() },
+        },
         input,
         // The run's writes carry the impersonation mark of the write that enqueued the job; a job that the system
         // enqueued has none (ruling 3 of the merge of 3a into 1c).
@@ -1301,6 +1408,47 @@ async fn larger_after_place(pool: &Arc<Pool>, memory: usize) -> Option<Place> {
             PlaceWait::Closed => return None,
         }
     }
+}
+
+/// The run of a trigger that the host registered: its function, not a call of server code. The place goes first, so the
+/// function holds no runtime while the writes it makes run hooks. It ends as a run of server code does.
+async fn run_native(
+    inner: &Inner,
+    job: &ClaimedJob,
+    place: Place,
+    handler: NativeTrigger,
+    run: Option<Arc<TriggerRun>>,
+) -> (JobEnd, Outcome) {
+    let registrations = place.registrations();
+    drop(place);
+    let payload: serde_json::Value = ferrobase_json::from_str(&job.payload).unwrap_or_default();
+    let number = |key: &str| payload.get(key).and_then(serde_json::Value::as_u64);
+    let (Some(run), Some(seq), Some(from_seq)) = (run, number("seq"), number("fromSeq")) else {
+        tracing::error!(job_id = %job.id, name = %job.name, "job_payload_invalid: the stored payload is not that of a trigger; the job fails");
+        return (JobEnd::Failed { error: "the stored payload is not that of a trigger".to_string() }, Outcome::ERROR);
+    };
+    let entries = inner.database.read_only().entries();
+    let call = NativeTriggerRun { target: run.target().clone(), seq, from_seq, run, limit: inner.pool().call_limit() };
+    let Err(failure) = handler(call).await else { return (JobEnd::Done, Outcome::OK) };
+    let thrown = CallError::Thrown {
+        code: Some(failure.code.to_string()),
+        reason: None,
+        field: None,
+        message: failure.message,
+        stack: String::new(),
+    };
+    let outcome = Outcome::of_result(&Err(thrown.clone()));
+    if failure.permanent {
+        tracing::error!(name = %job.name, job_id = %job.id, error = %error_text(&thrown), "job_failed: a job can not run");
+        return (JobEnd::Failed { error: error_text(&thrown) }, outcome);
+    }
+    if failure.uncounted {
+        let delay = i64::try_from(inner.settings.retry_delay(1).as_millis()).unwrap_or(i64::MAX);
+        tracing::info!(name = %job.name, job_id = %job.id, error = %error_text(&thrown), "job_not_run: this process cannot run the job; it waits again");
+        return (JobEnd::Again { run_at_ms: inner.clock.now_ms().saturating_add(delay), error: error_text(&thrown) }, outcome);
+    }
+    let limit = attempts_limit(&registrations, &inner.settings, &job.package, &job.name);
+    (failed_attempt(inner, limit, (job, entries), &thrown, None), outcome)
 }
 
 /// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the attempts

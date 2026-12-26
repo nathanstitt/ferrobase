@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ferrobase_data::{CronRow, Database, Options, Origin, PackageName, Schema, TestClock};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },

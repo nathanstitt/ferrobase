@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 
 /// `notes`: a user reads only the notes that they own.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {
@@ -943,7 +943,7 @@ async fn the_commit_feed_is_not_slowed() {
 /// `boards`: a user reads a board when a `members` row gives it to them, and updates it when an `editors` row does.
 /// `logs` is read by no rule of `boards`.
 const BOARDS: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "boards": {
             "fields": { "title": { "type": "text", "required": true } },

@@ -162,6 +162,12 @@ pub enum AggregateError {
         /// The field.
         field: String,
     },
+    /// A group field or a measure names a `derived` field: no user reads it (spec 10.1).
+    #[error("the field \"{field}\" is derived: no user reads it, so it cannot be aggregated")]
+    DerivedField {
+        /// The field.
+        field: String,
+    },
     /// A group field of a kind that cannot group rows (`real`, `json`).
     #[error("the field \"{field}\" is a {kind} field; it cannot group rows")]
     GroupKind {
@@ -213,7 +219,7 @@ pub enum AggregateError {
 
 /// True for a kind whose values compare as text (`text`, `enum`, `relation`; `id` is `text`).
 fn text_kind(field_type: &FieldType) -> bool {
-    matches!(field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_))
+    matches!(field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_) | FieldType::Yjs(_))
 }
 
 /// True when `name` is a valid measure name (spec section 8.2).
@@ -226,11 +232,12 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Collection {
-    /// The field `name` for an aggregate: known, and without a read rule unless `full` (full authority).
+    /// The field `name` for an aggregate: known, not derived, and without a read rule unless `full` (full authority).
     fn aggregate_field(&self, name: &str, full: bool) -> Result<&Field, AggregateError> {
         match self.fields.get(name) {
             None => Err(AggregateError::UnknownField { field: name.to_string() }),
             Some(field) if field.read.is_some() && !full => Err(AggregateError::HiddenField { field: name.to_string() }),
+            Some(field) if field.derived => Err(AggregateError::DerivedField { field: name.to_string() }),
             Some(field) => Ok(field),
         }
     }
@@ -239,7 +246,7 @@ impl Collection {
     /// [`MAX_GROUP_FIELDS`] distinct group fields, each `id` or a field of kind text, enum, bool, int,
     /// date or relation; each measure's function with a field of a kind that it takes (`count`: any kind
     /// or none; `sum`, `avg`: int, real; `min`, `max`: every kind but json); no group field and no
-    /// measure's field with a read rule; each name valid and unique among the measures and the group
+    /// measure's field with a read rule or `derived`; each name valid and unique among the measures and the group
     /// fields. It does not depend on the user, so a refusal tells nothing of a row or of a rule's answer.
     ///
     /// # Errors
@@ -512,7 +519,7 @@ mod tests {
     };
 
     const SCHEMA: &str = r#"{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {
             "things": {
                 "fields": {

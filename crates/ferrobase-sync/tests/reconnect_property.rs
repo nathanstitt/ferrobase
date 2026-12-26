@@ -35,7 +35,7 @@ use proptest::{
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },

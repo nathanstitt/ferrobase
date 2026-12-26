@@ -782,7 +782,7 @@ mod tests {
     #[tokio::test]
     async fn the_sweep_skips_a_pending_hash() {
         let dir = ferrobase_testlog::private_tempdir();
-        let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
+        let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 7, "collections": {}}"#).unwrap();
         let options = Options { durability: Durability::Off, ..Options::default() };
         let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());
         let limits = FileLimits { max_upload_bytes: 1024, url_life: Duration::from_secs(60), unattached: Duration::from_secs(60) };

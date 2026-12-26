@@ -33,7 +33,7 @@ const FOR_EVER: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 
 
 /// `notes` (no rule), `lines` (no rule), `mine` (its read rule reads `grants` with an `exists`), `grants`, `other`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "body": { "type": "text", "required": false } },

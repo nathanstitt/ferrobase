@@ -13,7 +13,7 @@ use ferrobase_sync::{
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },
@@ -185,7 +185,9 @@ async fn ready_tells_the_limits_of_the_server() {
             "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 25, "maxSubscriptions": 100,
             "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30,
             "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000,
-            "callLimitMs": 30_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384
+            "callLimitMs": 30_000, "maxCallsInFlight": 16, "maxChannels": 64, "maxChannelBytes": 16_384,
+            "maxDocuments": 32, "maxUpdateBytes": 262_144, "chunkBytes": 262_144, "chunkWindow": 8,
+            "maxTransferBytes": 67_108_864, "yjsRatePerSecond": 100, "yjsRateBurst": 400
         }),
     );
 }

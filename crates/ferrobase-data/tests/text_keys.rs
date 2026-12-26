@@ -177,7 +177,7 @@ fn order_by_natural_sorts_numbers_by_value() {
 #[test]
 fn db_sql_can_call_fold_and_natural() {
     let dir = ferrobase_testlog::private_tempdir();
-    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 7, "collections": {}}"#).unwrap();
     let ddl = support::ddl(&schema);
     let db =
         Database::open(&dir.path().join("data"), schema, Options { durability: ferrobase_data::Durability::Off, ..Options::default() })

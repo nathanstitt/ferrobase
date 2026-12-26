@@ -675,7 +675,7 @@ jobs:
             # `tsconfig.ferrobase.json` of `drive` holds the paths of its peer `notes`, and `ferrobase-installed.json` is the
             # list that the vite plugin reads.
             - run: ./target/release/ferrobase types --app example
-            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/calendar/server example/packages/contacts/server example/packages/drive/tsconfig.ferrobase.json example/ferrobase-installed.json
+            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/driveref/server example/packages/calendar/server example/packages/contacts/server example/packages/drive/tsconfig.ferrobase.json example/ferrobase-installed.json
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
             - run: pnpm exec tsc --noEmit -p tsconfig.typecheck.json

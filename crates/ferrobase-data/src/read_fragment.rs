@@ -712,7 +712,7 @@ mod tests {
     };
 
     const SCHEMA: &str = r#"{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {
             "items": {
                 "fields": { "f": { "type": "int", "required": false }, "g": { "type": "text", "required": false } },

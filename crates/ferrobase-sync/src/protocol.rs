@@ -26,7 +26,10 @@ use serde::{Deserialize, Serialize};
 /// Version 8: `call`, `callResult` (2d-1); `chsub`, … (2d-2). `ready.limits` has `callLimitMs` and `maxCallsInFlight`,
 /// and the error of a `callResult` can have `seq`.
 ///
-/// Version 9, change signals: the frames `watch`, `unwatch`, `watching` and `changed`.
+/// Version 9, change signals: the frames `watch`, `unwatch`, `watching` and `changed`. Yjs documents (2d-3): binary
+/// frames (`crate::yjs_wire`), `hello.share` (a `hello` has exactly one of `token` and `share`), and the `ready.limits`
+/// keys `maxDocuments`, `maxUpdateBytes`, `chunkBytes`, `chunkWindow`, `maxTransferBytes`, `yjsRatePerSecond` and
+/// `yjsRateBurst`.
 pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
@@ -65,9 +68,15 @@ pub enum ClientMessage {
         /// serves: the client of the thin slice gets `unsupported_protocol`.
         #[serde(default)]
         protocol: u32,
-        /// The access token or the API token (1c spec section 9.2). Required: a `hello` with no token, a null token,
-        /// or the removed `userId` fails the strict parse (`invalid_message`).
-        token: String,
+        /// The access token or the API token (1c spec section 9.2). A `hello` has exactly one of `token` and `share`
+        /// (spec 2d section 7.1): both or neither is `invalid_message`. A null token or the removed `userId` fails the
+        /// strict parse (`invalid_message`).
+        #[serde(default, deserialize_with = "present_text")]
+        token: Option<String>,
+        /// A share token of a Yjs document (spec 2d section 14.5): the connection opens that one document and has no
+        /// user. A null `share` fails the parse.
+        #[serde(default, deserialize_with = "present_text")]
+        share: Option<String>,
         /// The schema version that the client was built for. When it is given and it differs from the current one,
         /// the hello gets `generation_changed` and the close 4005.
         #[serde(default)]
@@ -257,6 +266,12 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: 
 /// `#[serde(default)]`.
 fn present_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// An optional text key that may not be null: `None` when the key is missing, and a parse failure for null or a value
+/// that is not a string. With `#[serde(default)]`.
+fn present_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// The set of a key subscription in a `sub`: the key field and its values.
@@ -690,7 +705,7 @@ pub struct ReadyUser {
 /// The `auth` of `ready`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadyAuth {
-    /// `user`, `api_token`, `impersonation` or `package`.
+    /// `user`, `api_token`, `impersonation` or `package`; `share` for a share connection (2d spec section 14.5).
     pub kind: &'static str,
     /// True when the session used a second factor.
     pub mfa: bool,
@@ -722,8 +737,9 @@ pub enum ServerMessage {
         resumed: bool,
         /// The server's clock in milliseconds since the Unix epoch, read after `seq`. A client measures the age of a write key with it.
         time: i64,
-        /// The user of the connection and the role that `hello` read (1c spec section 9.2).
-        user: ReadyUser,
+        /// The user of the connection and the role that `hello` read (1c spec section 9.2); null for a share connection,
+        /// which has no user (2d spec section 14.5).
+        user: Option<ReadyUser>,
         /// The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2).
         auth: ReadyAuth,
         /// The limits of this server that a client can use.
@@ -1013,6 +1029,20 @@ pub struct WireLimits {
     pub max_channels: usize,
     /// The largest message that a client can publish to a channel, in bytes.
     pub max_channel_bytes: usize,
+    /// The most open Yjs documents of one connection (`yjs.maxDocumentsPerConnection`).
+    pub max_documents: usize,
+    /// The largest client update that is not the first diff after a `state_reply`, in bytes (`yjs.maxUpdateBytes`).
+    pub max_update_bytes: usize,
+    /// The most data bytes of one chunk (`yjs.chunkBytes`).
+    pub chunk_bytes: usize,
+    /// The chunks that a sender sends with no `chunk_ack` (`yjs.chunkWindow`).
+    pub chunk_window: usize,
+    /// The largest reassembled transfer, in bytes (`yjs.maxTransferBytes`).
+    pub max_transfer_bytes: u64,
+    /// The refill of the binary bucket of the connection, in frames a second (`yjs.ratePerSecond`).
+    pub yjs_rate_per_second: u32,
+    /// The size of the binary bucket of the connection, in frames (`yjs.rateBurst`).
+    pub yjs_rate_burst: u32,
 }
 
 /// A name of a `watch` that the server does not watch, and why.
@@ -1047,7 +1077,7 @@ mod tests {
         let user_id = serde_json::from_str::<ClientMessage>(&format!(r#"{{"t":"hello","protocol":7,"userId":"{alice}"}}"#));
         assert!(user_id.is_err(), "a hello with userId does not parse");
         let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":7,"token":"a.b.c"}"#).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 7, token, .. } if token == "a.b.c"));
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 7, token: Some(token), share: None, .. } if token == "a.b.c"));
         let token: ClientMessage = serde_json::from_str(r#"{"t":"token","id":"t1"}"#).unwrap();
         assert!(matches!(token, ClientMessage::Token { id } if id == "t1"));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();

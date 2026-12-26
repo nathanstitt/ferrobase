@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 import {
     and,
     auditTarget,
@@ -14,6 +14,9 @@ import {
     ferrobaseTables,
     type FieldRef,
     file,
+    type InferInsert,
+    type InferRow,
+    type RowRefs,
     gt,
     gte,
     inList,
@@ -38,8 +41,11 @@ import {
     text,
     user,
     userOrManager,
+    yjs,
 } from '../src/schema.ts'
 import { FerrobaseError } from '../src/protocol.ts'
+import type { GroupField } from '../src/aggregate.ts'
+import type { SearchOrderField } from '../src/search.ts'
 
 /** The read rule of a private field of `users`: the user, or a manager (spec 1c, section 5.1). */
 const PRIVATE = { _or: [{ id: { _eq: { _user: 'id' } } }, { _user: { role: { _in: ['$managerRoles'] } } }] }
@@ -58,7 +64,7 @@ const OWNER = { user: { _eq: { _user: 'id' } } }
  * `app_passwords` (plan dav-1a, ruling 10): the owner reads and deletes, and no client creates or updates a row.
  */
 const CORE_COMPILED = {
-    formatVersion: 6,
+    formatVersion: 7,
     collections: {
         users: {
             fields: {
@@ -154,7 +160,7 @@ const notes = () =>
 describe('compiled schema', () => {
     it('compiles the example of the spec, with the keys in a fixed order', () => {
         const expected = {
-            formatVersion: 6,
+            formatVersion: 7,
             collections: {
                 notes: {
                     fields: {
@@ -296,7 +302,7 @@ describe('compiled schema', () => {
                 },
             }),
         })
-        expect(compiled.formatVersion).toBe(6)
+        expect(compiled.formatVersion).toBe(7)
         expect(compiled.collections.notes?.fields.photo).toEqual({
             type: 'file',
             required: true,
@@ -1296,7 +1302,7 @@ describe('the same bytes on two evaluations', () => {
     })
 })
 
-describe('the JSON form of the compiled schema (format 6)', () => {
+describe('the JSON form of the compiled schema (format 7)', () => {
     it('writes a row rule in the Hasura spelling: _or, _eq, a value of the user, and a user value on the left', () => {
         const { compiled } = defineSchema({
             notes: collection({
@@ -1304,7 +1310,7 @@ describe('the JSON form of the compiled schema (format 6)', () => {
                 rules: { read: (row) => or(eq(row.owner, user.id), eq(user.role, 'admin')) },
             }),
         })
-        expect(compiled.formatVersion).toBe(6)
+        expect(compiled.formatVersion).toBe(7)
         expect(compiled.collections.notes?.rules.read).toEqual({ _or: [{ owner: { _eq: { _user: 'id' } } }, { _user: { role: { _eq: 'admin' } } }] })
     })
 
@@ -1322,7 +1328,7 @@ describe('the JSON form of the compiled schema (format 6)', () => {
         expect(compiled.collections.docs?.fields.body?.read).toEqual({ owner: { _is_null: false } })
     })
 
-    it('the core schema has format 6 and its read rules in the JSON form, with the manager roles marker', () => {
+    it('the core schema has format 7 and its read rules in the JSON form, with the manager roles marker', () => {
         expect(MANAGER_ROLES_MARKER).toBe('$managerRoles')
         expect(ferrobaseSchema.compiled).toEqual(CORE_COMPILED)
         // The server hashes the text of the compiled file, so the order of the fields is part of the result.
@@ -1374,7 +1380,7 @@ describe('session values in rules (spec 1c, section 22a)', () => {
     it('compiles eq(session.mfa, true) to {"_session": {"mfa": {"_eq": true}}}', () => {
         const { compiled } = docs({ read: () => eq(session.mfa, true) })
         expect(compiled.collections.docs?.rules.read).toEqual({ _session: { mfa: { _eq: true } } })
-        expect(compiled.formatVersion).toBe(6)
+        expect(compiled.formatVersion).toBe(7)
     })
 
     it('compiles the example of the spec, and a session value as the operand of a field', () => {
@@ -1467,6 +1473,92 @@ describe('session values in rules (spec 1c, section 22a)', () => {
     })
 })
 
+describe('the yjs field type and derived text fields (format 7, spec 10.1)', () => {
+    const docs = () =>
+        collection({
+            fields: {
+                title: text({ required: true }),
+                body: yjs({ protectedKeys: ['clientAuthors'], text: { field: 'body_text', from: 'xmlFragment:prosemirror' } }),
+                body_text: text({ derived: true }),
+            },
+            rules: { read: () => eq(user.role, 'member') },
+            search: { fields: ['title', 'body_text'] },
+        })
+
+    it('compiles a yjs field and a derived text field as the server reads them', () => {
+        const { compiled } = defineSchema({ docs: docs() })
+        expect(compiled.formatVersion).toBe(7)
+        const fields = compiled.collections.docs?.fields
+        expect(fields?.body).toEqual({
+            type: 'yjs',
+            required: true,
+            protectedKeys: ['clientAuthors'],
+            text: { field: 'body_text', from: 'xmlFragment:prosemirror' },
+        })
+        expect(Object.keys(fields?.body ?? {})).toEqual(['type', 'required', 'protectedKeys', 'text'])
+        expect(fields?.body_text).toEqual({ type: 'text', required: false, derived: true })
+        expect(fields?.title).toEqual({ type: 'text', required: true })
+        expect(compiled.collections.docs?.search?.fields).toEqual(['title', 'body_text'])
+        const plain = defineSchema({ notes: collection({ fields: { body: yjs() } }) }).compiled
+        expect(plain.collections.notes?.fields.body).toEqual({ type: 'yjs', required: true, protectedKeys: [] })
+    })
+
+    it('types a yjs field as a string that a row always has and an insert may leave out, and leaves derived fields out', () => {
+        const schema = defineSchema({ docs: docs() })
+        expectTypeOf<InferRow<typeof schema.docs>>().toEqualTypeOf<{ id: string; title: string; body: string }>()
+        expectTypeOf<InferInsert<typeof schema.docs>>().toEqualTypeOf<{ id: string; title: string; body?: string }>()
+        // A filter, an order of a search and a group of an aggregate cannot name the derived field (the server refuses it).
+        expectTypeOf<keyof RowRefs<typeof schema.docs>>().toEqualTypeOf<'id' | 'title' | 'body'>()
+        expectTypeOf<SearchOrderField<typeof schema.docs>>().toEqualTypeOf<'id' | 'title' | 'body'>()
+        expectTypeOf<GroupField<typeof schema.docs>>().toEqualTypeOf<'id' | 'title' | 'body'>()
+        // @ts-expect-error: an extractor names its kind, text, xmlFragment or map
+        yjs({ text: { field: 'body_text', from: 'html:x' } })
+    })
+
+    it('refuses each wrong yjs or derived field, as the server does, and names the field', () => {
+        const build = (fields: Record<string, unknown>, more: object = {}) => () =>
+            defineSchema({ docs: collection({ fields, ...more } as never) })
+        const derived = text({ derived: true })
+        const toText = (from = 'text:a') => yjs({ text: { field: 'body_text', from: from as 'text:a' } })
+        const cases: [() => unknown, RegExp][] = [
+            [build({ body: yjs() }, { fieldRules: { body: { read: () => eq(user.role, 'x') } } }), /^yjs_field_rule: collection "docs", field "body"/],
+            [build({ body: yjs() }, { fieldRules: { body: { write: () => eq(user.role, 'x') } } }), /^yjs_field_rule: collection "docs", field "body"/],
+            [build({ body: yjs() }, { indexes: [{ fields: ['body'] }] }), /the field "body": an index cannot hold a yjs field/],
+            [build({ title: text(), body: yjs() }, { search: { fields: ['title', 'body'] } }), /the field "body" is yjs; a search index holds text fields only/],
+            [build({ body: toText('text:a'), other: toText('text:b'), body_text: derived }), /the field "other": the yjs field "body" also writes its text to "body_text"/],
+            [build({ body: toText() }), /the field "body": text\.field "body_text" must be a text field of this collection with derived: true/],
+            [build({ body: toText(), body_text: text() }), /text\.field "body_text" must be a text field of this collection with derived: true/],
+            [build({ body_text: derived }, { fieldRules: { body_text: { read: () => eq(user.role, 'x') } } }), /the field "body_text": a derived field cannot have a field rule/],
+            [build({ body_text: derived }, { fieldRules: { body_text: { write: () => eq(user.role, 'x') } } }), /the field "body_text": a derived field cannot have a field rule/],
+            [build({ body_text: text({ derived: true, default: 'x' } as never) }), /the field "body_text": a derived field cannot have a default/],
+            [build({ body_text: text({ derived: true, required: true } as never) }), /the field "body_text": a derived field cannot be required/],
+            [build({ body_text: derived }, { indexes: [{ fields: ['body_text'], unique: true }] }), /the field "body_text": a unique index cannot hold a derived field/],
+            [build({ body: yjs({ protectedKeys: Array.from({ length: 33 }, (_, i) => `k${i}`) }) }), /the field "body": a yjs field has at most 32 protected keys/],
+            [build({ body: yjs({ protectedKeys: [''] }) }), /the protected key "" must have 1 to 64 bytes/],
+            [build({ body: yjs({ protectedKeys: ['é'.repeat(33)] }) }), /the protected key "é+" must have 1 to 64 bytes/],
+            [build({ body: yjs({ protectedKeys: ['a', 'b', 'a'] }) }), /the field "body": the protected key "a" is given twice/],
+            [build({ body: toText('map:'), body_text: derived }), /the root "" of the extractor must have 1 to 64 bytes/],
+            [build({ body: toText(`text:${'r'.repeat(65)}`), body_text: derived }), /the root "r+" of the extractor must have 1 to 64 bytes/],
+            [build({ body: toText('html:x'), body_text: derived }), /the extractor "html:x" is not text:<root>, xmlFragment:<root> or map:<root>/],
+        ]
+        for (const [run, message] of cases) {
+            expect(run).toThrow(message)
+        }
+        // The twins: each limit at its edge, and a derived field in a plain index and in the search.
+        const edge = yjs({ protectedKeys: Array.from({ length: 32 }, (_, i) => `${i}`.padStart(64, 'k')), text: { field: 'body_text', from: `map:${'r'.repeat(64)}` } })
+        const twin = build({ title: text(), body: edge, body_text: derived }, { indexes: [{ fields: ['body_text'] }], search: { fields: ['title', 'body_text'] } })
+        expect(twin).not.toThrow()
+        expect(() => defineSchema({ docs: docs() })).not.toThrow()
+    })
+
+    it('refuses an ordering operator on a yjs field; eq is the twin', () => {
+        const build = (rule: (row: { body: FieldRef<'ordered'> }) => ReturnType<typeof eq>) => () =>
+            defineSchema({ docs: collection({ fields: { body: yjs() }, rules: { read: rule as never } }) })
+        expect(build((row) => lt(row.body, 'x'))).toThrow(/compares the yjs field "body" with "lt"/)
+        expect(build((row) => eq(row.body, 'x'))).not.toThrow()
+    })
+})
+
 describe('extendUsers', () => {
     const nickname = () => extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and() } } })
 
@@ -1474,7 +1566,7 @@ describe('extendUsers', () => {
         const result = nickname()
         expect(Object.keys(result.compiled.collections)).toEqual(['users'])
         expect(result.compiled).toEqual({
-            formatVersion: 6,
+            formatVersion: 7,
             collections: {
                 users: {
                     fields: { nickname: { type: 'text', required: false, read: {} } },

@@ -12,7 +12,7 @@ use ferrobase_js::{LoadError, Pool, PoolSettings, Registrations, RuntimeSettings
 use support::{HANG_GUARD, TestTimer, bundle, seen};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },

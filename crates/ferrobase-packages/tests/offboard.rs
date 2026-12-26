@@ -29,7 +29,7 @@ use serde_json::json;
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
 /// The schema of the package `demo`: one collection `notes`.
-const APP: &str = r#"{"formatVersion":6,"collections":{
+const APP: &str = r#"{"formatVersion":7,"collections":{
 "notes":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 /// TinyCld's roles and managers, and the schema of `demo`.

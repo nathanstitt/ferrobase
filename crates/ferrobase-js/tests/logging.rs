@@ -21,7 +21,7 @@ use ferrobase_testlog::{Captured, Capturing, Event, Span};
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer, bundle, on_thread, seen, within_guard};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

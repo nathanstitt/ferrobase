@@ -26,7 +26,8 @@
         "react-native": "0.88.0",
         "react-native-keychain": "11.0.0",
         "react-native-screens": "~4.30.0",
-        "react-native-web": "^0.21.2"
+        "react-native-web": "^0.21.2",
+        "yjs": "13.6.33"
     },
     "devDependencies": {
         "@babel/plugin-syntax-typescript": "^7.29.17",

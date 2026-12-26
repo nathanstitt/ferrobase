@@ -25,12 +25,28 @@ fn cases() -> Vec<(String, Field)> {
     for (index, (field_type, default)) in types.into_iter().enumerate() {
         cases.push((
             format!("f{index}_nullable"),
-            Field { field_type: field_type.clone(), required: false, default: None, read: None, write: None, max_bytes: None },
+            Field {
+                field_type: field_type.clone(),
+                required: false,
+                default: None,
+                read: None,
+                write: None,
+                derived: false,
+                max_bytes: None,
+            },
         ));
         if !matches!(field_type, FieldType::Relation { on_delete: OnDelete::SetNull, .. }) {
             cases.push((
                 format!("f{index}_required"),
-                Field { field_type: field_type.clone(), required: true, default: None, read: None, write: None, max_bytes: None },
+                Field {
+                    field_type: field_type.clone(),
+                    required: true,
+                    default: None,
+                    read: None,
+                    write: None,
+                    derived: false,
+                    max_bytes: None,
+                },
             ));
         }
         if let Some(default) = default {
@@ -42,12 +58,13 @@ fn cases() -> Vec<(String, Field)> {
                     default: Some(default.clone()),
                     read: None,
                     write: None,
+                    derived: false,
                     max_bytes: None,
                 },
             ));
             cases.push((
                 format!("f{index}_required_default"),
-                Field { field_type, required: true, default: Some(default), read: None, write: None, max_bytes: None },
+                Field { field_type, required: true, default: Some(default), read: None, write: None, derived: false, max_bytes: None },
             ));
         }
     }
@@ -85,14 +102,16 @@ const MAX_DATE: i64 = 8_640_000_000_000_000;
 
 #[test]
 fn a_text_column_with_max_bytes_checks_its_bytes() {
-    let field = Field { field_type: FieldType::Text, required: false, default: None, read: None, write: None, max_bytes: Some(10) };
+    let field =
+        Field { field_type: FieldType::Text, required: false, default: None, read: None, write: None, derived: false, max_bytes: Some(10) };
     let definition = column_definition("demo_notes", "body", &field).expect("definition");
     assert_eq!(definition, r#""body" TEXT CONSTRAINT "ck_demo_notes_body" CHECK (octet_length("body") <= 10)"#);
 }
 
 #[test]
 fn a_json_column_with_max_bytes_checks_its_bytes_and_stays_json() {
-    let field = Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, max_bytes: Some(10) };
+    let field =
+        Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None, derived: false, max_bytes: Some(10) };
     let definition = column_definition("demo_notes", "data", &field).expect("definition");
     assert_eq!(definition, r#""data" TEXT CONSTRAINT "ck_demo_notes_data" CHECK (json_valid("data") AND octet_length("data") <= 10)"#);
     let conn = ferrobase_data::connection::open_in_memory().expect("open");
@@ -111,7 +130,7 @@ fn an_int_and_a_date_column_check_their_range_and_a_nullable_one_takes_null() {
         (FieldType::Int, MAX_INT, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -9007199254740991 AND 9007199254740991)"#),
         (FieldType::Date, MAX_DATE, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -8640000000000000 AND 8640000000000000)"#),
     ] {
-        let field = Field { field_type, required: false, default: None, read: None, write: None, max_bytes: None };
+        let field = Field { field_type, required: false, default: None, read: None, write: None, derived: false, max_bytes: None };
         let definition = column_definition("t", "v", &field).expect("definition");
         assert_eq!(definition, format!(r#""v" INTEGER {check}"#));
         let conn = ferrobase_data::connection::open_in_memory().expect("open");

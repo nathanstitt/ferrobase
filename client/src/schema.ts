@@ -61,7 +61,9 @@ export type OnDelete = 'restrict' | 'cascade' | 'setNull'
 /** A field of the compiled schema. `read` and `write`, its field rules, are in the JSON form (spec section 5). */
 export type CompiledField =
     // `maxBytes`: the most UTF-8 bytes of the text, or of the JSON text; absent when the field has no limit.
-    | { type: 'text' | 'json'; required: boolean; maxBytes?: number; default?: unknown; read?: Condition; write?: Condition }
+    | { type: 'json'; required: boolean; maxBytes?: number; default?: unknown; read?: Condition; write?: Condition }
+    // `derived: true`: only the server writes the field, and no row that a user gets holds it (spec 10.1).
+    | { type: 'text'; required: boolean; maxBytes?: number; default?: unknown; derived?: true; read?: Condition; write?: Condition }
     | { type: 'int' | 'real' | 'bool' | 'date'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | {
@@ -86,6 +88,31 @@ export type CompiledField =
           read?: Condition
           write?: Condition
       }
+    // The id of the Yjs document of the row (spec 10.1). It has no default and no field rule.
+    | {
+          type: 'yjs'
+          required: true
+          protectedKeys: string[]
+          text?: CompiledYjsText
+          default?: undefined
+          read?: undefined
+          write?: undefined
+      }
+
+/** Where the server writes the text of a Yjs document: a derived text field, and the root that the text comes from. */
+export interface CompiledYjsText {
+    field: string
+    from: YjsExtractor
+}
+
+/** A root of a Yjs document by its kind and name: a `Y.Text`, a `Y.XmlFragment`, or a `Y.Map` of text cells. */
+export type YjsExtractor = `${'text' | 'xmlFragment' | 'map'}:${string}`
+
+/** The most protected keys of a `yjs` field. */
+export const MAX_PROTECTED_KEYS = 32
+
+/** The most bytes of a protected key and of the root name of an extractor. */
+export const MAX_YJS_NAME_BYTES = 64
 
 export interface CompiledIndex {
     fields: string[]
@@ -124,7 +151,7 @@ export interface CompiledCollection {
 }
 
 export interface CompiledSchema {
-    formatVersion: 6
+    formatVersion: 7
     collections: Record<string, CompiledCollection>
 }
 
@@ -416,18 +443,34 @@ declare const textType: unique symbol
 /** `text()` returns this: a `FieldSpec<string, R, D, 'ordered'>` that the types know as a text field (for `search`). */
 export type TextSpec<R extends boolean, D extends boolean> = FieldSpec<string, R, D, 'ordered'> & { readonly [textType]: true }
 
+declare const derivedType: unique symbol
+
+/** The options of `text()`. `derived: true`: only the server writes the field, and no user reads it (spec 10.1). */
 export interface TextOptions extends FieldOptions<string> {
     /** The most bytes of the text as UTF-8 (not characters); with no value, no limit. */
     maxBytes?: number
+    derived?: boolean
 }
 
-export function text<O extends TextOptions = {}>(options?: O): TextSpec<IsRequired<O>, HasDefault<O>> {
-    // The brand is a phantom type, as the value type is: the object is the same as for every field.
-    const made = scalar<string, O, 'ordered'>('text', options)
-    if (options?.maxBytes !== undefined && made.compiled.type === 'text') {
-        made.compiled.maxBytes = options.maxBytes
+/**
+ * `text({ derived: true })` returns this: a text field that the server writes (from a `yjs` field). It is not in
+ * `InferRow` or `InferInsert`; a search index can hold it.
+ */
+export type DerivedSpec = TextSpec<false, false> & { readonly [derivedType]: true }
+
+export function text<O extends TextOptions & { derived: true }>(options: O): DerivedSpec
+export function text<O extends TextOptions = {}>(options?: O): TextSpec<IsRequired<O>, HasDefault<O>>
+export function text(options?: TextOptions): AnySpec {
+    const compiled: Extract<CompiledField, { type: 'text' }> = { type: 'text', required: options?.required === true }
+    withDefault(compiled, options)
+    if (options?.maxBytes !== undefined) {
+        compiled.maxBytes = options.maxBytes
     }
-    return made as TextSpec<IsRequired<O>, HasDefault<O>>
+    if (options?.derived === true) {
+        compiled.derived = true
+    }
+    // The brands are phantom types, as the value type is: the object is the same as for every field.
+    return spec(compiled, options?.unique)
 }
 export function int<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
     return scalar('int', options)
@@ -531,6 +574,109 @@ export function file<O extends FileOptions = {}>(options?: O): FieldSpec<string,
         thumbs: [...(options?.thumbs ?? [])],
     }
     return spec(compiled, options?.unique)
+}
+
+/** The options of `yjs()` (spec 10.1). */
+export interface YjsFieldOptions {
+    /** Root names that only server code may change: at most 32, each of 1 to 64 bytes. */
+    protectedKeys?: readonly string[]
+    /** The server writes the text of the root `from` into `field`, a `text({ derived: true })` field of the collection. */
+    text?: { field: string; from: YjsExtractor }
+}
+
+/**
+ * The id of the Yjs document of the row: a ULID, fixed for the life of the row. A row always has one; an insert may
+ * leave it out, and the server makes one. A rule compares it with eq and ne only. It cannot have a field rule, be in an
+ * index, or be in a search index.
+ */
+export function yjs(options?: YjsFieldOptions): FieldSpec<string, false, true, 'equality'> {
+    const compiled: Extract<CompiledField, { type: 'yjs' }> = { type: 'yjs', required: true, protectedKeys: [...(options?.protectedKeys ?? [])] }
+    if (options?.text !== undefined) {
+        compiled.text = { field: options.text.field, from: options.text.from }
+    }
+    return spec(compiled, false)
+}
+
+/** The bytes of a text in UTF-8, as the server counts them. The schema evaluator has no `TextEncoder`. */
+function utf8Bytes(text: string): number {
+    let bytes = 0
+    for (const character of text) {
+        const code = character.codePointAt(0) ?? 0
+        bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+    }
+    return bytes
+}
+
+const EXTRACTOR_KINDS: readonly string[] = ['text', 'xmlFragment', 'map']
+
+/**
+ * Refuses, as the server does, a wrong `yjs` or `derived` field (spec 10.1): the options of a yjs field, a yjs field in
+ * an index, and a derived field that is required, has a default, is in a unique index, or is not the text of at most
+ * one yjs field. The field rules are refused where they compile, and the search in `compileSearch`.
+ */
+function refuseYjsProblems(collectionName: string, fields: Readonly<Record<string, CompiledField>>, indexes: readonly CompiledIndex[]): void {
+    const fail = (fieldName: string, problem: string): never => {
+        throw new Error(`collection "${collectionName}": the field "${fieldName}": ${problem}`)
+    }
+    const sources = new Map<string, string>()
+    for (const [fieldName, field] of Object.entries(fields)) {
+        if (field.type === 'text' && field.derived === true) {
+            if (field.required) {
+                fail(fieldName, 'a derived field cannot be required: the server writes it after the insert')
+            }
+            if (field.default !== undefined) {
+                fail(fieldName, 'a derived field cannot have a default')
+            }
+        }
+        if (field.type !== 'yjs') {
+            continue
+        }
+        if (field.protectedKeys.length > MAX_PROTECTED_KEYS) {
+            fail(fieldName, `a yjs field has at most ${MAX_PROTECTED_KEYS} protected keys`)
+        }
+        const badKey = field.protectedKeys.find((key) => typeof key !== 'string' || key.length === 0 || utf8Bytes(key) > MAX_YJS_NAME_BYTES)
+        if (badKey !== undefined) {
+            fail(fieldName, `the protected key "${String(badKey)}" must have 1 to ${MAX_YJS_NAME_BYTES} bytes`)
+        }
+        const twice = field.protectedKeys.find((key, index) => field.protectedKeys.indexOf(key) !== index)
+        if (twice !== undefined) {
+            fail(fieldName, `the protected key "${twice}" is given twice`)
+        }
+        if (field.text === undefined) {
+            continue
+        }
+        const from = String(field.text.from)
+        const colon = from.indexOf(':')
+        const kind = colon < 0 ? '' : from.slice(0, colon)
+        const root = from.slice(colon + 1)
+        if (!EXTRACTOR_KINDS.includes(kind)) {
+            fail(fieldName, `the extractor "${from}" is not text:<root>, xmlFragment:<root> or map:<root>`)
+        }
+        if (root.length === 0 || utf8Bytes(root) > MAX_YJS_NAME_BYTES) {
+            fail(fieldName, `the root "${root}" of the extractor must have 1 to ${MAX_YJS_NAME_BYTES} bytes`)
+        }
+        const target = field.text.field
+        const derived = Object.hasOwn(fields, target) ? fields[target] : undefined
+        if (derived?.type !== 'text' || derived.derived !== true) {
+            fail(fieldName, `text.field "${target}" must be a text field of this collection with derived: true`)
+        }
+        const other = sources.get(target)
+        if (other !== undefined) {
+            fail(fieldName, `the yjs field "${other}" also writes its text to "${target}"; a derived field has one source`)
+        }
+        sources.set(target, fieldName)
+    }
+    for (const index of indexes) {
+        for (const fieldName of index.fields) {
+            const field = fields[fieldName]
+            if (field?.type === 'yjs') {
+                fail(fieldName, 'an index cannot hold a yjs field')
+            }
+            if (index.unique && field?.type === 'text' && field.derived === true) {
+                fail(fieldName, 'a unique index cannot hold a derived field (a plain index can)')
+            }
+        }
+    }
 }
 
 // ---- Collections ----
@@ -702,8 +848,8 @@ function finishRule(walk: RuleWalk, expr: RuleTree): RuleTree {
             if (type === 'json') {
                 fail(`compares the json field "${item.field}" with "${operator}"; a json field cannot be compared`)
             }
-            if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation' || type === 'file')) {
-                fail(`compares the ${type} field "${item.field}" with "${operator}"; a bool, enum, relation or file field has eq and ne only`)
+            if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation' || type === 'file' || type === 'yjs')) {
+                fail(`compares the ${type} field "${item.field}" with "${operator}"; a bool, enum, relation, file or yjs field has eq and ne only`)
             }
         } else if ('value' in item && item.value === null) {
             fail(
@@ -1113,6 +1259,17 @@ export function collection<F extends FieldMap, R = {}, const X extends TextField
             fieldRuleTrees[fieldName] = { read, write }
             const readForm = wireRule(scope, `${fieldName}.read`, read)
             const writeForm = wireRule(scope, `${fieldName}.write`, write)
+            const ruled = readForm !== null || writeForm !== null
+            // The rules of the row give the access to a document (spec 14); no user reads or writes a derived field.
+            if (ruled && target.type === 'yjs') {
+                throw new Error(`yjs_field_rule: collection "${name}", field "${fieldName}": a yjs field cannot have a field rule`)
+            }
+            if (ruled && target.type === 'text' && target.derived === true) {
+                throw new Error(`collection "${name}": the field "${fieldName}": a derived field cannot have a field rule`)
+            }
+            if (target.type === 'yjs') {
+                continue
+            }
             if (readForm !== null) {
                 target.read = readForm
             }
@@ -1122,6 +1279,7 @@ export function collection<F extends FieldMap, R = {}, const X extends TextField
         }
         refuseFieldRulesOnHiddenFields(name, fields, fieldRuleTrees)
         refuseUniqueOnHiddenFields(name, fields, indexes)
+        refuseYjsProblems(name, fields, indexes)
         // The type `search?: SearchOptions` allows `undefined`, so `search: undefined` is the same as no search.
         if (options.search !== undefined) {
             compiled.search = compileSearch(name, fields, options.search)
@@ -1181,20 +1339,35 @@ export type ReadRulesOf<C> = C extends { readonly [readRulesType]: PropertyKey }
 /** The field map of a collection definition or handle. */
 export type FieldsOf<C> = C extends { readonly [fieldsType]: infer F extends FieldMap } ? F : never
 
+/** The derived fields of a field map: no user reads or writes them. */
+type DerivedKeys<F extends FieldMap> = { [K in keyof F]: F[K] extends DerivedSpec ? K : never }[keyof F]
+
+/** The fields of a collection that a user can get: all but the derived fields. */
+type SentKeys<C> = Exclude<keyof FieldsOf<C>, DerivedKeys<FieldsOf<C>>>
+
 /**
- * The row of a collection: `id`, and each field. A field with `required: true` or with a `default` is not null.
- * A field with a read rule is optional: a user who fails the rule does not get it.
+ * The field map of a collection with no derived field: the fields that a filter, an order or an aggregate of a user
+ * can name (the server refuses a derived field there).
+ */
+export type SentFieldsOf<C> = Pick<FieldsOf<C>, SentKeys<C>>
+
+/**
+ * The row of a collection: `id`, and each field but a derived field. A field with `required: true` or with a
+ * `default` is not null. A field with a read rule is optional: a user who fails the rule does not get it.
  */
 export type InferRow<C extends { readonly [fieldsType]: FieldMap }> = Simplify<
-    { id: string } & { [K in Exclude<keyof FieldsOf<C>, ReadRulesOf<C>>]: FieldValue<FieldsOf<C>[K]> } & {
-        [K in Extract<keyof FieldsOf<C>, ReadRulesOf<C>>]?: FieldValue<FieldsOf<C>[K]>
+    { id: string } & { [K in Exclude<SentKeys<C>, ReadRulesOf<C>>]: FieldValue<FieldsOf<C>[K]> } & {
+        [K in Extract<SentKeys<C>, ReadRulesOf<C>>]?: FieldValue<FieldsOf<C>[K]>
     }
 >
 
-/** The row of an insert: a field with a default, and a field that is not required, can be left out. `id` is required. */
+/**
+ * The row of an insert: a field with a default, and a field that is not required, can be left out. `id` is required.
+ * A derived field is not in it: only the server writes one.
+ */
 export type InferInsert<C extends { readonly [fieldsType]: FieldMap }> = Simplify<
-    { id: string } & { [K in RequiredOnInsert<FieldsOf<C>>]: FieldValue<FieldsOf<C>[K]> } & {
-        [K in Exclude<keyof FieldsOf<C>, RequiredOnInsert<FieldsOf<C>>>]?: FieldValue<FieldsOf<C>[K]>
+    { id: string } & { [K in Extract<RequiredOnInsert<FieldsOf<C>>, SentKeys<C>>]: FieldValue<FieldsOf<C>[K]> } & {
+        [K in Exclude<SentKeys<C>, RequiredOnInsert<FieldsOf<C>>>]?: FieldValue<FieldsOf<C>[K]>
     }
 >
 
@@ -1261,10 +1434,10 @@ export type ExpandPath<C extends CollectionHandle> = PathsOf<Depth3<Graph<C[type
 // ---- Filters of aggregates ----
 
 /**
- * The typed row of a collection in a filter: `id` and each field of the collection, as `FieldRef`s. It is the
- * argument of the functions of `compileFilter` and of the `where` of `ferrobaseAggregate`.
+ * The typed row of a collection in a filter: `id` and each field of the collection but a derived field, as
+ * `FieldRef`s. It is the argument of the functions of `compileFilter` and of the `where` of `ferrobaseAggregate`.
  */
-export type RowRefs<C extends CollectionHandle> = RowProxy<FieldsOf<C>>
+export type RowRefs<C extends CollectionHandle> = RowProxy<SentFieldsOf<C>>
 
 /**
  * The most nodes that the server takes in a client filter (`MAX_NODES` in ferrobase-data). A field, a value and a
@@ -1316,9 +1489,9 @@ function filterOperand(handle: CollectionHandle, operator: string, item: RuleTre
         if (type === 'json') {
             throw invalidFilter(`collection "${handle.name}": the filter compares the json field "${item.field}" with "${operator}"; a json field cannot be compared`)
         }
-        if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation' || type === 'file')) {
+        if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation' || type === 'file' || type === 'yjs')) {
             throw invalidFilter(
-                `collection "${handle.name}": the filter compares the ${type} field "${item.field}" with "${operator}"; a bool, enum, relation or file field has eq and ne only`
+                `collection "${handle.name}": the filter compares the ${type} field "${item.field}" with "${operator}"; a bool, enum, relation, file or yjs field has eq and ne only`
             )
         }
         return { field: item.field }
@@ -1467,7 +1640,7 @@ export function isSchema(value: unknown): boolean {
 }
 
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
-    const compiled: CompiledSchema = { formatVersion: 6, collections: {} }
+    const compiled: CompiledSchema = { formatVersion: 7, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
     // An exists names a collection of this schema by its name, and a built-in collection that is not in it as
     // `ferrobase/<name>`.
@@ -1818,7 +1991,7 @@ export function extendUsers<F extends FieldMap, R = {}>(options: UsersExtensionO
     // built-in schema is enough.
     const builtinNames = new Map<object, string>(Object.entries(ferrobaseTables).map(([name, definition]) => [definition, name]))
     const extra = collection({ fields: options.fields, fieldRules: options.fieldRules }).compile('users', (definition) => builtinNames.get(definition))
-    const compiled: CompiledSchema = { formatVersion: 6, collections: { users: extra } }
+    const compiled: CompiledSchema = { formatVersion: 7, collections: { users: extra } }
     const users = { name: 'users', compiled: { ...ferrobaseSchema.users.compiled, fields: { ...builtin, ...extra.fields } } }
     const extension = Object.freeze({ compiled, users })
     madeExtensions.add(extension)

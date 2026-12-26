@@ -15,7 +15,7 @@ use crate::support;
 
 /// The schema of `tests/server_read.rs`: `notes`, whose `secret` is readable by the row's owner and `vault` by an admin.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {
@@ -285,7 +285,7 @@ fn get_with_fields_gives_the_listed_fields() {
 /// relation to `authors`, and `comments.note` (with an index) makes `comments_via_note` a back relation of `notes`.
 /// `authors.secret` is readable only by the author's owner.
 const EXPAND_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "authors": {
             "fields": {

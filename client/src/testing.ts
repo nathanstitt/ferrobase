@@ -78,9 +78,9 @@ export interface TestServer {
     fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
         /**
-         * Resolves when no schedule is due, no job runs and nothing is due NOW at the server's clock: a delayed job or a
-         * retry in backoff does not run (use `drain` for those). Rejects with `job_end_failed` when the server could not
-         * store the end of a run.
+         * Resolves when no schedule is due, no `yjs.onAppend` trigger is due, no job runs and nothing is due NOW at the
+         * server's clock: a delayed job or a retry in backoff does not run (use `drain` for those). Rejects with
+         * `job_end_failed` when the server could not store the end of a run.
          */
         idle(): Promise<void>
         /**
@@ -104,7 +104,10 @@ export interface TestServer {
     readonly clock: {
         /**
          * Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since
-         * the Unix epoch.
+         * the Unix epoch. Channels and Yjs documents read this clock too: the `at` of each `chmsg`, the publish limits, the
+         * delay of `yjs.onAppend`, and the times of parks, batches and transfers. An append of `db.transaction` starts its
+         * `yjs.onAppend` delay a moment after the commit: to end that delay, first wait for something that shows the
+         * append, for example its update on a connected document.
          */
         advance(ms: number): Promise<number>
         /**

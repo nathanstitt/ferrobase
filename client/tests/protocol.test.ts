@@ -118,7 +118,15 @@ describe('parseServerMessage', () => {
         maxCallsInFlight: 16,
         maxChannels: 64,
         maxChannelBytes: 16_384,
+        maxDocuments: 32,
+        maxUpdateBytes: 262_144,
+        chunkBytes: 262_144,
+        chunkWindow: 8,
+        maxTransferBytes: 67_108_864,
+        yjsRatePerSecond: 100,
+        yjsRateBurst: 400,
     }
+    const yjsLimitKeys = ['maxDocuments', 'maxUpdateBytes', 'chunkBytes', 'chunkWindow', 'maxTransferBytes', 'yjsRatePerSecond', 'yjsRateBurst']
     const user = { id: testId('alice'), role: 'member' }
     const auth = { kind: 'user', mfa: false, scopes: null, package: null, reason: null }
     const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, user, auth, limits }
@@ -155,6 +163,15 @@ describe('parseServerMessage', () => {
         }
     })
 
+    it('reads the ready of a share connection, with no user, and refuses a null user of any other kind (2d spec section 14.5)', () => {
+        const share = { ...fullReady, resumed: false, user: null, auth: { kind: 'share', mfa: false, scopes: null, package: null, reason: null } }
+        expect(parseServerMessage(JSON.stringify(share))).toEqual(share)
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, user: null })), 'a user session with no user').toBeNull()
+        expect(parseServerMessage(JSON.stringify({ ...share, user })), 'a share with a user').toBeNull()
+        const { user: _removed, ...noUser } = share
+        expect(parseServerMessage(JSON.stringify(noUser)), 'a share with no user field').toBeNull()
+    })
+
     it('reads a token frame (1c spec section 9.2), and refuses one that lacks a field', () => {
         const frame = { t: 'token', id: 't1', token: 'eyJ.a.b', expiresAt: 1_765_400_000_000 }
         expect(parseServerMessage(JSON.stringify(frame))).toEqual(frame)
@@ -182,9 +199,41 @@ describe('parseServerMessage', () => {
         for (const key of Object.keys(limits)) {
             const { [key]: _removed, ...without } = limits as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: without })), key).toBeNull()
-            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: '1' } })), key).toBeNull()
+            // `ratePerSecond` may be 0 (a burst, then no refill); each other required limit is at least 1 on the server.
+            const bads = key === 'ratePerSecond' ? ['1', -1, 2.5, null] : ['1', 0, -1, 2.5, null]
+            for (const bad of bads) {
+                expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: bad } })), `${key} ${String(bad)}`).toBeNull()
+            }
         }
         expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: null }))).toBeNull()
+    })
+
+    it('takes a ready with a rate of 0, and refuses one with a burst of 0', () => {
+        const zeroRate = parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, ratePerSecond: 0 } }))
+        expect(zeroRate?.t === 'ready' ? zeroRate.limits.ratePerSecond : null).toBe(0)
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, rateBurst: 0 } }))).toBeNull()
+    })
+
+    it('reads the seven Yjs limits of a ready, and refuses a ready that lacks one (plan 2d-3 Task 8, X12)', () => {
+        const parsed = parseServerMessage(JSON.stringify(fullReady))
+        const read = parsed?.t === 'ready' ? yjsLimitKeys.map((key) => (parsed.limits as unknown as Record<string, unknown>)[key]) : []
+        expect(read).toEqual([32, 262_144, 262_144, 8, 67_108_864, 100, 400])
+        for (const key of yjsLimitKeys) {
+            const { [key]: _removed, ...without } = limits as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: without })), key).toBeNull()
+            for (const bad of ['1', 0, -1, 2.5, null]) {
+                expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: bad } })), `${key} ${String(bad)}`).toBeNull()
+            }
+        }
+    })
+
+    it('types a hello with exactly one of token and share (plan 2d-3 Task 8)', () => {
+        const share: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, share: 's1', schemaVersion: null, build: null, platform: null }
+        // @ts-expect-error a hello with both credentials is not a ClientMessage (tsc --noEmit checks this line)
+        const both: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, token: 'a', share: 'b', schemaVersion: null, build: null, platform: null }
+        // @ts-expect-error a hello with neither credential is not a ClientMessage
+        const neither: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, schemaVersion: null, build: null, platform: null }
+        expect([share, both, neither].map((message) => message.t)).toEqual(['hello', 'hello', 'hello'])
     })
 
     it('reads a callResult in both forms, and refuses one that lacks a field', () => {

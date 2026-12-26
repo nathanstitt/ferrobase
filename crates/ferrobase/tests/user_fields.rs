@@ -18,7 +18,7 @@ use serde_json::json;
 /// later task), `metadata` (json) and `phone` (text) that the user of the row or a manager reads and no client writes.
 /// Each of the others is read by each user who is no guest.
 const EXTENSION: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {

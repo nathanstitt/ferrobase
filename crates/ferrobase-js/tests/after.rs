@@ -24,7 +24,7 @@ use ferrobase_js::{Bundle, JobSettings, Jobs, JobsPoolSource, LoadError, Pool, P
 use support::{CALL_MEMORY, Events, HANG_GUARD, TestTimer, bundle, collect_events, seen, wait_for};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

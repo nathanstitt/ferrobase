@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// The app schema: `notes.owner` and `members.user` are reassign fields; `members.user` is unique.
-const APP: &str = r#"{"formatVersion":6,"collections":{
+const APP: &str = r#"{"formatVersion":7,"collections":{
 "members":{"fields":{"user":{"type":"relation","target":"users","onDelete":"restrict","required":false,"offboard":"reassign"}},"indexes":[{"fields":["user"],"unique":true}],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
 "notes":{"fields":{"title":{"type":"text","required":false},"owner":{"type":"relation","target":"users","onDelete":"restrict","required":false,"offboard":"reassign"}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 

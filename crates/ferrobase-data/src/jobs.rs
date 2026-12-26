@@ -135,6 +135,18 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
     }
 }
 
+/// The id of the job with the name and the key of `job` that waits or runs. The index of `_jobs` dedupes `waiting` rows
+/// only (`Database::enqueue_job_if_idle`).
+pub(crate) fn active_on(conn: &Connection, package: &str, name: &str, key: Option<&str>) -> Result<Option<String>, DbError> {
+    conn.query_row(
+        "SELECT id FROM _jobs WHERE package = ?1 AND name = ?2 AND key = ?3 AND state IN ('waiting', 'running') LIMIT 1",
+        params![package, name, key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| storage(&error))
+}
+
 /// The row of one run of an `after` hook before its insert (ruling 1 of g88): the package of the hook, the reference
 /// text of the hook (`<collection>:<operation>:<ordinal>`), the context of the run without its row values as JSON text,
 /// and `record`, `old` (an update only) and the `texts` of their `json` values (`hook_input::row_texts`) as JSON texts.
@@ -290,6 +302,8 @@ pub struct ClaimedJob {
     pub package: String,
     /// The name of the job.
     pub name: String,
+    /// The key of the enqueue, when it had one.
+    pub key: Option<String>,
     /// The payload as JSON text.
     pub payload: String,
     /// The runs that started, this one included.
@@ -346,7 +360,8 @@ pub(crate) enum JobCommand {
 /// The answer of a [`JobCommand`].
 #[derive(Debug)]
 pub(crate) enum JobAnswer {
-    Claimed(Option<ClaimedJob>),
+    /// Boxed: a claimed row is much larger than the other answers.
+    Claimed(Option<Box<ClaimedJob>>),
     /// The end is stored; the id of the waiting twin when the row ended `replaced`.
     Ended(Option<String>),
     Recovered(usize),
@@ -357,14 +372,14 @@ pub(crate) enum JobAnswer {
 const CLAIM_JOB: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
      WHERE id = (SELECT id FROM _jobs WHERE kind = 'job' AND state = 'waiting' AND run_at <= ?1 \
          AND (package || char(0) || name) NOT IN (SELECT value FROM json_each(?2)) ORDER BY run_at, id LIMIT 1) \
-     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at";
+     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at, key";
 
 /// The claim of the after runner, a constant: the due waiting `after` row with the lowest `run_at`, then id. `?2` is as
 /// in [`CLAIM_JOB`]; the after runner has no cap for a name, so it sends `[]`.
 const CLAIM_AFTER: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
      WHERE id = (SELECT id FROM _jobs WHERE kind = 'after' AND state = 'waiting' AND run_at <= ?1 \
          AND (package || char(0) || name) NOT IN (SELECT value FROM json_each(?2)) ORDER BY run_at, id LIMIT 1) \
-     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at";
+     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at, key";
 
 /// The claim statement of the kind `kind`.
 fn claim_of(kind: JobKind) -> &'static str {
@@ -415,6 +430,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                         origin: row.get(6)?,
                         mark: mark_of(row.get(7)?, row.get(8)?, row.get(9)?),
                         created_at_ms: row.get(10)?,
+                        key: row.get(11)?,
                     })
                 })
                 .optional()
@@ -426,7 +442,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                 }
                 claimed => claimed,
             };
-            JobAnswer::Claimed(claimed)
+            JobAnswer::Claimed(claimed.map(Box::new))
         }
         JobCommand::End { id, end } => {
             let mut replaced_by = None;
@@ -655,10 +671,16 @@ fn cut_to(text: &str, limit: usize) -> &str {
 }
 
 /// True when the transaction commits: it has a net change of its records, it added a job (spec 10.4; plan 2, E10), it
-/// wrote KV (ruling 20), or it has an event of a package for the audit log (`Batch::events`). A mark of a seeded row alone
-/// is no commit of this kind: the transaction ends, with its mark kept and no stamp (`tx.rs`).
+/// wrote KV (ruling 20), it appended a Yjs batch or a Yjs version (`TxRequest::YjsAppend`, `TxRequest::YjsVersion`,
+/// ruling 14), or it has an event of a package for the audit log (`Batch::events`). A mark of a seeded row alone is no
+/// commit of this kind: the transaction ends, with its mark kept and no stamp (`tx.rs`).
 pub(crate) fn commits(feed: &Feed<'_>, batch: &Batch) -> bool {
-    crate::capture::has_net_change(feed) || batch.jobs_added > 0 || batch.kv_written > 0 || !batch.events.is_empty()
+    crate::capture::has_net_change(feed)
+        || batch.jobs_added > 0
+        || batch.kv_written > 0
+        || batch.yjs_appended.iter().any(|appended| appended.outcome.is_ok())
+        || batch.yjs_versions > 0
+        || !batch.events.is_empty()
 }
 
 /// The id of a new job: a ULID from the time and 10 random bytes. A database with a seed takes the id from it, so a

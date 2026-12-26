@@ -25,7 +25,7 @@ use support::{CALL_MEMORY, HANG_GUARD, TestTimer};
 use zeroize::Zeroizing;
 
 const NOTES_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "items": {
             "fields": { "title": { "type": "text", "required": false } },
@@ -44,7 +44,7 @@ fn name(text: &str) -> PackageName {
 }
 
 const CORE_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": { "name": { "type": "text", "required": false } },

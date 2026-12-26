@@ -18,7 +18,7 @@ use ferrobase_data::{Database, DbError, Durability, Options, PackageName, Schema
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
+const SCHEMA: &str = r#"{"formatVersion": 7, "collections": {}}"#;
 
 struct Key;
 

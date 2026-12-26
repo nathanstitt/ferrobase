@@ -52,7 +52,7 @@ fn bundle(entries: &[(&str, &str)], access: PackageAccess) -> Bundle {
 }
 
 const CRM_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "deals": {
             "fields": { "title": { "type": "text", "required": false } },
@@ -63,7 +63,7 @@ const CRM_SCHEMA: &str = r#"{
 }"#;
 
 const CORE_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": { "name": { "type": "text", "required": false } },

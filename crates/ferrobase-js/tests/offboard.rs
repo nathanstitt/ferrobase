@@ -41,7 +41,7 @@ const PRIVATE_DDL: &str = r#"
 "#;
 
 const CORE: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {
@@ -61,7 +61,7 @@ const CORE: &str = r#"{
 
 /// `alpha/notes.owner` is a reassign field.
 const ALPHA_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "log": {
             "fields": { "entry": { "type": "text", "required": false } },
@@ -84,7 +84,7 @@ const ALPHA_SCHEMA: &str = r#"{
 }"#;
 
 const BETA_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "log": {
             "fields": { "entry": { "type": "text", "required": false } },

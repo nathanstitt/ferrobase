@@ -111,7 +111,7 @@ fn every_writable_shape_reads_back_as_the_same_shape() {
 #[test]
 fn an_index_that_ends_with_seq_is_written_and_reads_back() {
     let collection = r#""log":{"fields":{"at":{"type":"date","required":true}},"indexes":[{"fields":["at","_seq"],"unique":false}],"rules":{"read":null,"create":null,"update":null,"delete":null}}"#;
-    let json = format!(r#"{{"formatVersion":6,"collections":{{{collection}}}}}"#);
+    let json = format!(r#"{{"formatVersion":7,"collections":{{{collection}}}}}"#);
     let parsed = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("demo").expect("package"), &json);
     assert!(parsed.is_ok(), "the schema check takes the index: {parsed:?}");
     let schema = parsed.expect("schema");

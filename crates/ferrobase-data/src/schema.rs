@@ -28,8 +28,15 @@ use crate::{
 /// `{"_session": "mfa"}`, `{"_session": "kind"}`, `{"_session": "package"}` and `{"_session": "reason"}` of a rule (1c
 /// spec section 22a; the last two from the package-sessions plan). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
-/// `thumbs` (part 1e-2); a `text` or `json` field can also have `maxBytes`.
-pub const FORMAT_VERSION: u64 = 6;
+/// `thumbs` (part 1e-2); a `text` or `json` field can also have `maxBytes`. Format 7 adds the field type `yjs` with its options `protectedKeys` and `text`, and the
+/// flag `derived` of a `text` field (part 2d-3); format 6 is refused.
+pub const FORMAT_VERSION: u64 = 7;
+
+/// The most protected keys (root names) of a `yjs` field.
+pub const MAX_PROTECTED_KEYS: usize = 32;
+
+/// The most bytes of a protected key and of the root name of an extractor of a `yjs` field.
+pub const MAX_YJS_NAME_BYTES: usize = 64;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.
@@ -220,6 +227,66 @@ pub enum FieldType {
     },
     /// The id of an uploaded file (a ULID of 26 characters). A rule compares it as a relation.
     File(FileOptions),
+    /// The id of the Yjs document of the row (a ULID of 26 characters), fixed for the life of the row. A rule
+    /// compares it as a relation (spec 10.1).
+    Yjs(YjsOptions),
+}
+
+/// Where the server reads the text of a Yjs document from: one root of the document, by its name (spec 10.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Extractor {
+    /// `text:<root>`: the root is a `Y.Text`.
+    Text(String),
+    /// `xmlFragment:<root>`: the root is a `Y.XmlFragment`.
+    XmlFragment(String),
+    /// `map:<root>`: the root is a `Y.Map` of text cells.
+    Map(String),
+}
+
+impl Extractor {
+    /// Reads `text:<root>`, `xmlFragment:<root>` or `map:<root>`. The length of the root is checked with the schema
+    /// (`check_collection`).
+    ///
+    /// # Errors
+    /// The problem as text: no `:`, or an unknown kind.
+    pub fn parse(text: &str) -> Result<Extractor, String> {
+        let wrong = || format!("the extractor \"{text}\" is not text:<root>, xmlFragment:<root> or map:<root>");
+        let (kind, root) = text.split_once(':').ok_or_else(wrong)?;
+        let root = root.to_string();
+        match kind {
+            "text" => Ok(Extractor::Text(root)),
+            "xmlFragment" => Ok(Extractor::XmlFragment(root)),
+            "map" => Ok(Extractor::Map(root)),
+            _ => Err(wrong()),
+        }
+    }
+
+    /// The name of the root that the extractor reads.
+    #[must_use]
+    pub fn root(&self) -> &str {
+        match self {
+            Extractor::Text(root) | Extractor::XmlFragment(root) | Extractor::Map(root) => root,
+        }
+    }
+}
+
+/// The `text` option of a `yjs` field: the server writes the text of the document into `field` (spec 10.1, 17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YjsText {
+    /// A `text` field of the same collection with `derived: true`.
+    pub field: String,
+    /// The root that the text comes from.
+    pub from: Extractor,
+}
+
+/// The options of a `yjs` field (spec 10.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct YjsOptions {
+    /// The root names that only server code may change: at most [`MAX_PROTECTED_KEYS`], each of 1 to
+    /// [`MAX_YJS_NAME_BYTES`] bytes.
+    pub protected_keys: Vec<String>,
+    /// Where the server writes the text of the document, if anywhere.
+    pub text: Option<YjsText>,
 }
 
 /// The options of a `file` field (spec 6.1).
@@ -262,6 +329,7 @@ impl FieldType {
             FieldType::Json => "json",
             FieldType::Relation { .. } => "relation",
             FieldType::File(_) => "file",
+            FieldType::Yjs(_) => "yjs",
         }
     }
 
@@ -270,7 +338,12 @@ impl FieldType {
     #[must_use]
     pub fn column_type(&self) -> &'static str {
         match self {
-            FieldType::Text | FieldType::Enum(_) | FieldType::Json | FieldType::Relation { .. } | FieldType::File(_) => "TEXT",
+            FieldType::Text
+            | FieldType::Enum(_)
+            | FieldType::Json
+            | FieldType::Relation { .. }
+            | FieldType::File(_)
+            | FieldType::Yjs(_) => "TEXT",
             FieldType::Int | FieldType::Bool | FieldType::Date => "INTEGER",
             FieldType::Real => "REAL",
         }
@@ -290,6 +363,9 @@ pub struct Field {
     pub read: Option<Expr>,
     /// Who may change the field's value: a condition on the user and the row. `None`: every user who may write the row.
     pub write: Option<Expr>,
+    /// True for a `text` field that only the server writes (spec 10.1, 17): it is never sent to a user in a row, a
+    /// client write of it is `invalid_row`, and a search index can hold it.
+    pub derived: bool,
     /// The most bytes of a value as the store holds it: the UTF-8 text of a text field, the JSON text of a json field;
     /// `None`: no limit. Only a text and a json field have one.
     pub max_bytes: Option<u64>,
@@ -359,11 +435,12 @@ pub struct Collection {
 }
 
 impl Collection {
-    /// True when any field has a read rule: when false, every user who may read a row may read all of it, and
-    /// `project` returns the row as it is.
+    /// True when a user can get a row of the collection without some of its fields: a field has a read rule, or a
+    /// field is `derived`. When false, every user who may read a row may read all of it, and `project` returns the
+    /// row as it is (with only its fields and `_version`).
     #[must_use]
-    pub fn has_field_read_rules(&self) -> bool {
-        self.fields.values().any(|field| field.read.is_some())
+    pub fn hides_fields(&self) -> bool {
+        self.fields.values().any(|field| field.read.is_some() || field.derived)
     }
 
     /// True when `field` is the first column of an index that the collection declares: a read by its
@@ -375,19 +452,16 @@ impl Collection {
 
     /// The names of the fields that `user` may read in `row`: `id`, each field without a read rule, and each
     /// field whose read rule is true. A read rule that is false or unknown hides the field (spec 3.2). A rule
-    /// sees the whole `row`, also the fields that it hides from `user`.
+    /// sees the whole `row`, also the fields that it hides from `user`. A `derived` field is hidden from each user
+    /// (spec 10.1).
     /// Give it the full row: a field that the row lacks reads as null, as in `Expr::eval`.
     #[must_use]
     pub fn visible_fields(&self, row: &Row, user: &User) -> BTreeSet<&str> {
-        self.fields
-            .iter()
-            .filter(|(name, field)| name.as_str() == "id" || field.read.as_ref().is_none_or(|rule| rule.eval(row, user)))
-            .map(|(name, _)| name.as_str())
-            .collect()
+        self.fields.iter().filter(|(name, field)| visible(name, field, row, user)).map(|(name, _)| name.as_str()).collect()
     }
 
-    /// The row as `user` may see it: the fields of the collection that `user` may read (`visible_fields`),
-    /// and `_version`. Every other key is dropped, also one that is not a field of the collection.
+    /// The row as `user` may see it: the fields of the collection that `user` may read (`visible_fields`; never a
+    /// `derived` field), and `_version`. Every other key is dropped, also one that is not a field of the collection.
     ///
     /// Give it the FULL row. The rules run on the row as given, so a row that was projected already, or that
     /// lacks fields, can give other answers: a missing field reads as null, as in `Expr::eval`. It does not
@@ -397,7 +471,7 @@ impl Collection {
         let mut projected = Row::new();
         for (name, field) in &self.fields {
             if let Some(value) = row.get(name)
-                && (name == "id" || field.read.as_ref().is_none_or(|rule| rule.eval(row, user)))
+                && visible(name, field, row, user)
             {
                 projected.insert(name.clone(), value.clone());
             }
@@ -530,7 +604,10 @@ impl Collection {
             .iter()
             .map(|term| {
                 let text = self.fields.get(&term.field).is_some_and(|spec| {
-                    matches!(spec.field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_))
+                    matches!(
+                        spec.field_type,
+                        FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_) | FieldType::Yjs(_)
+                    )
                 });
                 let collate = if text { " COLLATE BINARY" } else { "" };
                 let direction = match term.direction {
@@ -572,16 +649,22 @@ impl Collection {
         authority.user().is_some_and(|user| self.statically_hidden(field, user))
     }
 
-    /// True when `field` has a read rule that names no field of the row (it reads only the user and
-    /// literals) and the rule is false for `user`: the field is hidden in every row. False when the field has
-    /// no read rule, when its rule names a row field, and when the collection has no such field.
+    /// True when `field` is hidden from `user` in every row: a `derived` field (no user reads it), or a field with a
+    /// read rule that names no field of the row (it reads only the user and literals) and is false for `user`. False
+    /// when the field has no read rule and is not derived, when its rule names a row field, and when the collection
+    /// has no such field. A filter or an order of a user cannot name such a field: its result would show the value.
     #[must_use]
     pub fn statically_hidden(&self, field: &str, user: &User) -> bool {
-        self.fields
-            .get(field)
-            .and_then(|field| field.read.as_ref())
-            .is_some_and(|rule| rule.row_fields().is_empty() && !rule.eval(&Row::new(), user))
+        self.fields.get(field).is_some_and(|field| {
+            field.derived || field.read.as_ref().is_some_and(|rule| rule.row_fields().is_empty() && !rule.eval(&Row::new(), user))
+        })
     }
+}
+
+/// True when `user` may read the field `name` in `row`: `id`, a field with no read rule, or a field whose read rule
+/// is true; never a `derived` field.
+fn visible(name: &str, field: &Field, row: &Row, user: &User) -> bool {
+    name == "id" || (!field.derived && field.read.as_ref().is_none_or(|rule| rule.eval(row, user)))
 }
 
 /// The prefix of the column of a masked field in the source of `Collection::filter_sql`.
@@ -718,6 +801,17 @@ pub enum SchemaError {
         /// The package of that collection.
         owner: String,
     },
+    /// `yjs_field_rule`: a `yjs` field has a field rule; the rules of the row give the access to its document
+    /// (spec 10.1, 14).
+    #[error(
+        "yjs_field_rule: collection \"{collection}\", field \"{field}\": a yjs field cannot have a field rule; the read and update rules of the row give the access to its document"
+    )]
+    YjsFieldRule {
+        /// The collection's address.
+        collection: String,
+        /// The `yjs` field.
+        field: String,
+    },
     /// `offboard_field_invalid`: a field has the key `offboard` with a value other than `reassign`, or is not a relation
     /// to the core collection `users`.
     #[error("offboard_field_invalid: collection \"{collection}\", field \"{field}\": {message}")]
@@ -732,13 +826,14 @@ pub enum SchemaError {
 }
 
 impl SchemaError {
-    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, `offboard_field_invalid`, else
-    /// `schema_invalid`.
+    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, `yjs_field_rule`,
+    /// `offboard_field_invalid`, else `schema_invalid`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             SchemaError::ForeignCollection { .. } => "schema_foreign_collection",
             SchemaError::OptionalPeerReference { .. } => "optional_peer_reference",
+            SchemaError::YjsFieldRule { .. } => "yjs_field_rule",
             SchemaError::OffboardField { .. } => "offboard_field_invalid",
             _ => "schema_invalid",
         }
@@ -876,10 +971,27 @@ struct CompiledField {
     max_bytes: Option<serde_json::Value>,
     types: Option<Vec<String>>,
     thumbs: Option<Vec<String>>,
+    protected_keys: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_yjs_text")]
+    text: Option<CompiledYjsText>,
+    derived: Option<bool>,
     read: Option<Json>,
     write: Option<Json>,
     /// Not a part of the `Field`: `from_compiled_with_peers` takes it out before `compile_field`.
     offboard: Option<String>,
+}
+
+/// The `text` option of a compiled `yjs` field.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompiledYjsText {
+    field: String,
+    from: String,
+}
+
+/// A key `text` that is present must be the option, so that `"text": null` is refused.
+fn present_yjs_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<CompiledYjsText>, D::Error> {
+    CompiledYjsText::deserialize(deserializer).map(Some)
 }
 
 /// A key that is present is `Some`, also with the value `null`, so that `"default": null` is refused.
@@ -890,6 +1002,7 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<serde_js
 const NULL_DEFAULT: &str = "a default cannot be null; leave the default out";
 const RELATION_DEFAULT: &str = "a relation field cannot have a default";
 const FILE_DEFAULT: &str = "a file field cannot have a default";
+const YJS_DEFAULT: &str = "a field of type yjs cannot have a default: each row has its own document";
 
 /// The largest `maxBytes` of a file field and of a server find: 2^53 - 1, the largest integer that a JavaScript number
 /// holds exactly.
@@ -996,6 +1109,7 @@ fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Valu
         (_, J::Null) => Err(NULL_DEFAULT.into()),
         (FieldType::Relation { .. }, _) => Err(RELATION_DEFAULT.into()),
         (FieldType::File(_), _) => Err(FILE_DEFAULT.into()),
+        (FieldType::Yjs(_), _) => Err(YJS_DEFAULT.into()),
         (FieldType::Json, json) => Ok(Value::Json(json)),
         (FieldType::Text, J::String(text)) => Ok(Value::Text(text)),
         (FieldType::Enum(values), J::String(text)) => {
@@ -1095,6 +1209,9 @@ fn compile_field(
         max_bytes,
         types,
         thumbs,
+        protected_keys,
+        text,
+        derived,
         read,
         write,
         offboard: _,
@@ -1129,6 +1246,17 @@ fn compile_field(
             return Err(only("thumbs", "file"));
         }
     }
+    if field_type != "yjs" {
+        if protected_keys.is_some() {
+            return Err(only("protectedKeys", "yjs"));
+        }
+        if text.is_some() {
+            return Err(only("text", "yjs"));
+        }
+    }
+    if derived.is_some() && field_type != "text" {
+        return Err(only("derived", "text"));
+    }
     // A file field takes its own `maxBytes` into its options below.
     let value_limit = match &max_bytes {
         Some(json) if field_type == "text" || field_type == "json" => value_max_bytes(json.clone())?,
@@ -1146,6 +1274,10 @@ fn compile_field(
             max_bytes: file_max_bytes(max_bytes.ok_or("a field of type file needs \"maxBytes\"")?)?,
             types: types.ok_or("a field of type file needs \"types\"")?,
             thumbs: thumbs.ok_or("a field of type file needs \"thumbs\"")?,
+        }),
+        "yjs" => FieldType::Yjs(YjsOptions {
+            protected_keys: protected_keys.ok_or("a field of type yjs needs \"protectedKeys\"")?,
+            text: text.map(|CompiledYjsText { field, from }| Extractor::parse(&from).map(|from| YjsText { field, from })).transpose()?,
         }),
         "enum" => FieldType::Enum(values.ok_or("a field of type enum needs \"values\"")?),
         "relation" => {
@@ -1170,7 +1302,7 @@ fn compile_field(
         other => return Err(format!("unknown type \"{other}\"")),
     };
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
-    Ok(Field { field_type, required, default, read, write, max_bytes: value_limit })
+    Ok(Field { field_type, required, default, read, write, derived: derived == Some(true), max_bytes: value_limit })
 }
 
 /// Refuses an `offboard` value other than `reassign`, and the option on a field that is not a relation to the core
@@ -1189,7 +1321,7 @@ fn check_offboard(field: &Field, option: &str) -> Result<(), String> {
 
 /// The implicit `id` field of every collection. It has no field rules.
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, max_bytes: None }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None, derived: false, max_bytes: None }
 }
 
 /// The checks of one field that need no other collection.
@@ -1243,6 +1375,58 @@ fn field_problem(field: &Field) -> Option<String> {
     None
 }
 
+/// The checks of a `yjs` field and of a `derived` field against the fields of their collection (spec 10.1), other
+/// than the field rules of a `yjs` field (`SchemaError::YjsFieldRule`) and the indexes.
+fn yjs_problem(name: &str, field: &Field, fields: &BTreeMap<String, Field>) -> Option<String> {
+    // `derived` on a field that is not text is refused where the field compiles (`compile_field`).
+    if field.derived {
+        // The server writes the field and no user reads it, so a rule, a default or `required` has no meaning.
+        if field.read.is_some() {
+            return Some("a derived field cannot have a read rule: no user reads it".into());
+        }
+        if field.write.is_some() {
+            return Some("a derived field cannot have a write rule: no user writes it".into());
+        }
+        if field.default.is_some() {
+            return Some("a derived field cannot have a default".into());
+        }
+        if field.required {
+            return Some("a derived field cannot be required: the server writes it after the insert".into());
+        }
+    }
+    // A default of a yjs field is refused where the field compiles (`default_value`).
+    let FieldType::Yjs(options) = &field.field_type else { return None };
+    if !field.required {
+        return Some("a field of type yjs must be required: each row has a document".into());
+    }
+    if options.protected_keys.len() > MAX_PROTECTED_KEYS {
+        return Some(format!("a yjs field has at most {MAX_PROTECTED_KEYS} protected keys"));
+    }
+    if let Some(key) = options.protected_keys.iter().find(|key| key.is_empty() || key.len() > MAX_YJS_NAME_BYTES) {
+        return Some(format!("the protected key \"{key}\" must have 1 to {MAX_YJS_NAME_BYTES} bytes"));
+    }
+    let mut seen = BTreeSet::new();
+    if let Some(key) = options.protected_keys.iter().find(|key| !seen.insert(key.as_str())) {
+        return Some(format!("the protected key \"{key}\" is given twice"));
+    }
+    let text = options.text.as_ref()?;
+    let root = text.from.root();
+    if root.is_empty() || root.len() > MAX_YJS_NAME_BYTES {
+        return Some(format!("the root \"{root}\" of the extractor must have 1 to {MAX_YJS_NAME_BYTES} bytes"));
+    }
+    let target = &text.field;
+    if !fields.get(target).is_some_and(|f| f.field_type == FieldType::Text && f.derived) {
+        return Some(format!("text.field \"{target}\" must be a text field of this collection with derived: true"));
+    }
+    let other = fields.iter().find(|(other, f)| {
+        other.as_str() != name && matches!(&f.field_type, FieldType::Yjs(o) if o.text.as_ref().is_some_and(|t| &t.field == target))
+    });
+    if let Some((other, _)) = other {
+        return Some(format!("the yjs field \"{other}\" also writes its text to \"{target}\"; a derived field has one source"));
+    }
+    None
+}
+
 /// The checks of one collection that need no other collection: names, fields, indexes and rules.
 fn check_collection(name: &CollectionName, collection: &Collection) -> Result<(), SchemaError> {
     let invalid = |field: Option<&str>, message: String| SchemaError::Invalid {
@@ -1265,6 +1449,13 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             return Err(invalid(Some(field_name), problem.into()));
         }
         if let Some(problem) = field_problem(field) {
+            return Err(invalid(Some(field_name), problem));
+        }
+        // The read and update rules of the row give the access to its document (spec 14).
+        if matches!(field.field_type, FieldType::Yjs(_)) && (field.read.is_some() || field.write.is_some()) {
+            return Err(SchemaError::YjsFieldRule { collection: name.to_string(), field: field_name.clone() });
+        }
+        if let Some(problem) = yjs_problem(field_name, field, &collection.fields) {
             return Err(invalid(Some(field_name), problem));
         }
     }
@@ -1323,8 +1514,16 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
                 Some(Field { field_type: FieldType::Json, .. }) => {
                     return Err(invalid(Some(field_name), "an index cannot hold a json field".into()));
                 }
+                Some(Field { field_type: FieldType::Yjs(_), .. }) => {
+                    return Err(invalid(Some(field_name), "an index cannot hold a yjs field".into()));
+                }
                 Some(_) if !seen.insert(field_name.as_str()) => {
                     return Err(invalid(Some(field_name), "an index names the field more than once".into()));
+                }
+                // The server writes the text of each document edit: a `conflict` would refuse an edit because some
+                // other document holds the same text, and the user would learn that.
+                Some(Field { derived: true, .. }) if index.unique => {
+                    return Err(invalid(Some(field_name), "a unique index cannot hold a derived field (a plain index can)".into()));
                 }
                 // A user who cannot read the field could write a guessed value and learn from `conflict`
                 // that some row holds it.
@@ -1636,6 +1835,20 @@ impl Schema {
         self.collections
             .iter()
             .filter(|(_, definition)| definition.rules.read.as_ref().is_some_and(|rule| self.rule_dependencies(rule).contains(collection)))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The collections whose update rule names `collection` in an `exists`, sorted. A change to a row of `collection`
+    /// can change which of their rows a user may edit: a Yjs room checks the edit right of its connections again
+    /// (plan 2d-3 Task 12). As `dependents_of`, it reads the rules on each call.
+    #[must_use]
+    pub fn update_dependents_of(&self, collection: &CollectionName) -> Vec<CollectionName> {
+        self.collections
+            .iter()
+            .filter(|(_, definition)| {
+                definition.rules.update.as_ref().is_some_and(|rule| self.rule_dependencies(rule).contains(collection))
+            })
             .map(|(name, _)| name.clone())
             .collect()
     }

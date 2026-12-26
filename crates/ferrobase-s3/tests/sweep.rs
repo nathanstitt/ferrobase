@@ -55,7 +55,7 @@ async fn a_sweep_clears_the_trash_row_of_a_blob_that_s3_does_not_have() {
     let store = S3Blobs::new(config, Arc::new(Secret), Arc::new(clock.clone())).expect("store");
 
     let schema =
-        Schema::from_compiled(&PackageName::parse("demo").expect("name"), r#"{"formatVersion": 6, "collections": {}}"#).expect("schema");
+        Schema::from_compiled(&PackageName::parse("demo").expect("name"), r#"{"formatVersion": 7, "collections": {}}"#).expect("schema");
     let options = Options { durability: Durability::Off, ..Options::default() };
     let database = Arc::new(Database::open(&dir.path().join("data"), schema, options).expect("database"));
     let limits = FileLimits { max_upload_bytes: 1024, url_life: Duration::from_secs(60), unattached: Duration::from_secs(60) };
@@ -132,7 +132,7 @@ async fn a_connect_error_stops_the_sweep() {
     let store = Arc::new(DeadDeletes { live, dead, deletes: AtomicUsize::new(0) });
 
     let schema =
-        Schema::from_compiled(&PackageName::parse("demo").expect("name"), r#"{"formatVersion": 6, "collections": {}}"#).expect("schema");
+        Schema::from_compiled(&PackageName::parse("demo").expect("name"), r#"{"formatVersion": 7, "collections": {}}"#).expect("schema");
     let options = Options { durability: Durability::Off, ..Options::default() };
     let database = Arc::new(Database::open(&dir.path().join("data"), schema, options).expect("database"));
     let limits = FileLimits { max_upload_bytes: 1024, url_life: Duration::from_secs(60), unattached: Duration::from_secs(60) };

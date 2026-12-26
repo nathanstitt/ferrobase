@@ -255,7 +255,7 @@ mod tests {
     /// A compiled package schema with `read` as the read rule of its one collection.
     fn package_schema(read: &str) -> String {
         format!(
-            r#"{{"formatVersion":6,"collections":{{"notes":{{"fields":{{"label":{{"type":"text","required":false}}}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":7,"collections":{{"notes":{{"fields":{{"label":{{"type":"text","required":false}}}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
         )
     }
 

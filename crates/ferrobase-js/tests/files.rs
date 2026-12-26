@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use support::{HANG_GUARD, TestTimer, bundle};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

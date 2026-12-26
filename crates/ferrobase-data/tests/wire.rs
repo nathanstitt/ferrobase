@@ -557,6 +557,7 @@ fn an_unknown_session_field_and_a_session_value_in_a_filter_are_refused() {
             default: None,
             read: None,
             write: None,
+            derived: false,
             max_bytes: None,
         },
     )]
@@ -617,6 +618,7 @@ fn session_package_and_reason_parse_and_print() {
             default: None,
             read: None,
             write: None,
+            derived: false,
             max_bytes: None,
         },
     )]

@@ -21,10 +21,10 @@ const ALLOW_WRITES: &str = r#""create": {}, "update": {}, "delete": {}"#;
 /// index of `words` on `title` and `body`. `demo/projects` has no search.
 fn ruled_schema() -> Schema {
     let core = format!(
-        r#"{{"formatVersion": 6, "collections": {{ "users": {{ "fields": {{}}, "indexes": [], "rules": {{ "read": {{}}, {ALLOW_WRITES} }} }} }} }}"#
+        r#"{{"formatVersion": 7, "collections": {{ "users": {{ "fields": {{}}, "indexes": [], "rules": {{ "read": {{}}, {ALLOW_WRITES} }} }} }} }}"#
     );
     let app = format!(
-        r#"{{"formatVersion": 6, "collections": {{
+        r#"{{"formatVersion": 7, "collections": {{
             "projects": {{ "fields": {{ "name": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{ "read": {{}}, {ALLOW_WRITES} }} }},
             "notes": {{
                 "fields": {{

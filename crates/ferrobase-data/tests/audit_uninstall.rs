@@ -12,11 +12,11 @@ use ferrobase_data::{
 };
 
 /// One collection `items` with a field `title`; each user may write it.
-const ITEMS: &str = r#"{"formatVersion":6,"collections":{
+const ITEMS: &str = r#"{"formatVersion":7,"collections":{
     "items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 /// `items` and `gone`, each with a field `title`; each user may write them.
-const ITEMS_AND_GONE: &str = r#"{"formatVersion":6,"collections":{
+const ITEMS_AND_GONE: &str = r#"{"formatVersion":7,"collections":{
     "items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
     "gone":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 

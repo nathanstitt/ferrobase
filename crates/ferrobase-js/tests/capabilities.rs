@@ -21,7 +21,7 @@ use ferrobase_migrate::{DataStep, Direction};
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer};
 
 const ITEMS_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "items": {
             "fields": { "title": { "type": "text", "required": false } },
@@ -32,7 +32,7 @@ const ITEMS_SCHEMA: &str = r#"{
 }"#;
 
 const CORE_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": { "name": { "type": "text", "required": false } },

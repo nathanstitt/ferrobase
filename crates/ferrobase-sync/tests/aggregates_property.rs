@@ -54,7 +54,7 @@ use crate::aggregate_model;
 use aggregate_model::{ModelGroup, compare_values, model, same};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },

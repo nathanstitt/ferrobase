@@ -621,7 +621,9 @@ fn a_refused_and_a_gone_row_do_not_stop_the_walk() {
     });
     assert_eq!(marks[&test_id("walk-l")], Value::Null, "the refused row stays unmarked");
 
-    let lines = log.stop(dav);
+    // The walk ends after its last mark: a stop between the two would leave its end to the next start.
+    let mut lines = log.until("dav_walk_done");
+    lines.extend(log.stop(dav));
     let failed: Vec<&Value> = lines.iter().filter(|line| line["fields"]["event"] == "dav_walk_row_failed").collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0]["fields"]["row"], Value::from(test_id("walk-l")), "{}", failed[0]);

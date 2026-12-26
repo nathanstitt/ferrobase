@@ -8,6 +8,7 @@ import { type Connection, connect, newWriteKey, type QueueLink, queueLinkOf } fr
 import type { FerrobaseError, WriteOp } from '../src/protocol.ts'
 import type { WriteQueue } from '../src/queue.ts'
 import type { NewEntry, QueueStorage, QueueStore, RefusedWrite, StoredEntry, StoredLimits, StoredMutation } from '../src/queue-storage.ts'
+import { memoryDocuments } from '../src/memory-queue.ts'
 import { type FakeSocket, fakeSockets, fakeToken, LIMITS, READY_TIME, readyFor } from './fake-socket.ts'
 import { type Faults, faulty, type StorageOp } from './faulty-storage.ts'
 import { note, testId, untilEvent } from './helpers.ts'
@@ -100,6 +101,9 @@ export function observed(storage: QueueStorage) {
             get notices() {
                 return store.notices
             },
+            get documents() {
+                return store.documents
+            },
             durable: () => store.durable(),
             load: op('load', () => store.load()),
             add: op('add', (entry: NewEntry) => {
@@ -147,6 +151,7 @@ export function counterStorage(): QueueStorage {
     const store: QueueStore = {
         mode: 'memory',
         notices: [],
+        documents: memoryDocuments(new Map()),
         durable: async () => null,
         load: async () => ({ entries: [], refused: [], limits: null }),
         add: async () => next++,

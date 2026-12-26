@@ -22,7 +22,7 @@ use support::{HANG_GUARD, TestTimer, collect_events, shared_settings, tokio_runt
 
 /// `members` (a user in a company), `accounts` and `lines`: a user reads the accounts and the lines of its companies.
 const BOOKS: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "members": {
             "fields": { "company": { "type": "text", "required": true }, "member": { "type": "text", "required": true } },
@@ -54,7 +54,7 @@ const BOOKS: &str = r#"{
 
 /// A package that is installed and is no peer of `books`.
 const CRM: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "deals": { "fields": { "title": { "type": "text", "required": false } }, "indexes": [], "rules": { "read": {} } }
     }

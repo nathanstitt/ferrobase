@@ -46,7 +46,7 @@ fn reset_peak() -> usize {
 }
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "folders": {
             "fields": { "title": { "type": "text", "required": false } },

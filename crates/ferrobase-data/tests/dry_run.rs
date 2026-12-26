@@ -17,7 +17,7 @@ use scripted::{Script, Scripted};
 /// `notes`: each user reads each note, but only an admin reads `secret`. `drops`: each user can create a drop, and
 /// only an admin reads one. `audits`: the rows that a `beforeCommit` hook writes.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

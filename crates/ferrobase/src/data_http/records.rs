@@ -202,7 +202,7 @@ mod tests {
         let dir = ferrobase_testlog::private_tempdir();
         let schema = ferrobase_data::Schema::from_compiled(
             &ferrobase_data::PackageName::parse("demo").unwrap(),
-            r#"{"formatVersion":6,"collections":{}}"#,
+            r#"{"formatVersion":7,"collections":{}}"#,
         )
         .unwrap();
         let database = Database::open(dir.path(), schema, ferrobase_data::Options::default()).unwrap();

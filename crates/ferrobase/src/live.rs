@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock, Weak},
 };
 
-use ferrobase_data::{Busy, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError, grants::Grants};
+use ferrobase_data::{Busy, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError, grants::Grants, yjs::YjsTrigger};
 use ferrobase_js::{Bundle, Pool};
 
 use crate::backend::{BackendInputs, Ledger};
@@ -263,6 +263,10 @@ impl Live {
 pub(crate) struct LiveCode(pub(crate) Weak<Live>);
 
 impl ServerCode for LiveCode {
+    fn yjs_triggers(&self) -> Vec<YjsTrigger> {
+        self.0.upgrade().map_or_else(Vec::new, |live| live.current().pool.yjs_triggers())
+    }
+
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
         match self.0.upgrade() {
             Some(live) => live.current().pool.session(ops),

@@ -356,6 +356,7 @@ mod tests {
                 origin: None,
                 mark: None,
                 created_at_ms: 0,
+                key: None,
             })
         };
         let marked = || serde_json::json!({ "data": { "t": 0 }, "title": "a", "count": 1, "done": true, "memo": null });

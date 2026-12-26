@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use bytes::Bytes;
 use ferrobase_data::{
     AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Cut, Database, DbError, Decided, ExpandPlan,
     FindQuery, GUARD_ATTEMPTS, HookSession, JobChecked, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin,
@@ -140,12 +141,14 @@ pub(crate) struct JobRun {
     since: Arc<OnceLock<u64>>,
     /// True when the run read a key that an earlier diverged run replaced.
     met_replaced: Arc<AtomicBool>,
+    /// The record of the run when the job is a `yjs.onAppend` trigger.
+    pub(crate) trigger: Option<Arc<crate::yjs::TriggerRun>>,
 }
 
 impl JobRun {
     /// A run of the job `id` whose writes count from 0.
-    pub(crate) fn new(id: String) -> JobRun {
-        JobRun { id, next: Arc::default(), diverged: Arc::default(), since: Arc::default(), met_replaced: Arc::default() }
+    pub(crate) fn new(id: String, trigger: Option<Arc<crate::yjs::TriggerRun>>) -> JobRun {
+        JobRun { id, next: Arc::default(), diverged: Arc::default(), since: Arc::default(), met_replaced: Arc::default(), trigger }
     }
 
     /// The key of the next write: the job's own key, or the next order number (an own key takes no number). After a
@@ -249,6 +252,11 @@ pub(crate) struct Outside {
 }
 
 impl Outside {
+    /// The record of the run of a `yjs.onAppend` trigger, when the call is one.
+    pub(crate) fn trigger(&self) -> Option<&Arc<crate::yjs::TriggerRun>> {
+        self.job.as_ref().and_then(|run| run.trigger.as_ref())
+    }
+
     /// Records the sequence of a commit that the call made (ruling 5).
     fn note_commit(&self, seq: u64) {
         if let Some(record) = &self.seq {
@@ -398,7 +406,7 @@ struct Parsed {
     actor: Option<ferrobase_data::UserId>,
 }
 
-fn error(code: &'static str, message: impl Into<String>) -> DbError {
+pub(crate) fn error(code: &'static str, message: impl Into<String>) -> DbError {
     DbError { code, message: message.into(), field: None, reason: None }
 }
 
@@ -424,13 +432,13 @@ fn refuse_ungranted(request: &TxRequest, name: &str, package: &PackageName, gran
     ))
 }
 
-fn unavailable(name: &str, why: &str) -> DbError {
+pub(crate) fn unavailable(name: &str, why: &str) -> DbError {
     error("unavailable_here", format!("{name} does not work here: {why}"))
 }
 
 /// A refusal of a request whose form is wrong. The JS half checks the types first (a `TypeError`), so this is a defect
 /// of the JS half: `server_error`.
-fn invalid(name: &str, why: &str) -> DbError {
+pub(crate) fn invalid(name: &str, why: &str) -> DbError {
     error("server_error", format!("{name}: the request of the primitive is not valid: {why}"))
 }
 
@@ -1041,10 +1049,9 @@ fn caller_check(request: &mut Request, caller: &User) {
 /// (its session ended, its user disabled, its actor demoted, its token ended) gets `session_ended`. `None` for a request
 /// that needs no check, and for a call with no caller.
 async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<RouteIdentity>, DbError> {
-    let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
     // Each request that may change data: a record write, a begin, a commit, a raw statement (it may write), an enqueue, an
-    // event of the audit log, a KV write, and the issue or the use of a one-time code (each writes the table of the codes). A caller that is gone
-    // makes none of them, in any view that acts in the call of that caller. `tokens.sign` and `tokens.verify` write
+    // event of the audit log, a KV write, and the issue or the use of a one-time code (each writes the table of the
+    // codes). A caller that is gone makes none of them, in any view that acts in the call of that caller. `tokens.sign` and `tokens.verify` write
     // nothing.
     // A read of the audit log reads the caller again too, as `ctx.auth.events` does: a caller whose session ended reads
     // nothing.
@@ -1062,8 +1069,18 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
                     | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. } | KvOp::Limit { .. })
             )
     );
-    let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
-    let name = parsed.name.clone();
+    if !needs || parsed.view == View::Global {
+        return Ok(None);
+    }
+    recheck_caller(outside, &parsed.name).await
+}
+
+/// The caller of a route call as it is now; `None` for a call with no caller to read again. A caller that is gone gets
+/// `session_ended`.
+pub(crate) async fn recheck_caller(outside: &Outside, name: &str) -> Result<Option<RouteIdentity>, DbError> {
+    let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
+    let Some(recheck) = recheck else { return Ok(None) };
+    let name = name.to_string();
     // A function call marks its record: the hub closes the socket of a caller that is gone also when the function catches
     // the refusal and answers with a value.
     let record = outside.seq.clone();
@@ -1359,6 +1376,14 @@ fn token_value(pool: &Pool, package: &PackageName, name: &str, secret: &Secret) 
     let database = pool.database().ok_or_else(|| unavailable(name, "the database is not attached to the pool"))?;
     let now_ms = database.clock().now_ms();
     match secret {
+        // Plan 2d-3 ruling 53: the `yjs.` purposes are the server's (a share token of spec 14.5 is minted only by the
+        // server path, which checks the caller's rights); the JS of a package cannot mint one by hand.
+        Secret::Sign { purpose, .. } if purpose.starts_with(tokens::SERVER_PURPOSE_PREFIX) => Err(DbError {
+            code: "not_allowed",
+            message: format!("{name}: a purpose that starts with `{}` is the server's", tokens::SERVER_PURPOSE_PREFIX),
+            field: None,
+            reason: None,
+        }),
         Secret::Sign { purpose, subject, data, ttl_ms } => {
             let request = SignRequest { purpose, subject, data, ttl_ms: *ttl_ms };
             tokens::sign(key.as_ref(), package.as_str(), &request, now_ms).map(|token| json!({ "token": token }))
@@ -1607,6 +1632,9 @@ pub(crate) fn hook_request(
     who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
     memory_bytes: Option<NonZeroU64>,
 ) -> Result<TxRequest, String> {
+    if crate::yjs::request_of(request.0).is_some() {
+        return Err(error_text(&unavailable("yjs", "a guard, a hook, a seat rule and a data step have no yjs")));
+    }
     let parsed = match parse(request, schema, (who.0, who.1), memory_bytes) {
         Ok(parsed) => parsed,
         // A seat rule learns nothing from a request, not even why its form is wrong.
@@ -1683,7 +1711,7 @@ pub(crate) fn hook_request(
 }
 
 /// Runs `work` on tokio's blocking pool. A panic of the work is a server error.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
     // The work runs in the context of its call (its span and its subscriber), as the writer does.
     let context = crate::TraceContext::capture();
     match ferrobase_log::spawn_blocking(move || context.run(work)).await {
@@ -1696,7 +1724,25 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// The answer is the JSON text for the JS half.
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
+/// A request of `yjs` carries its bytes (an update) and can answer with bytes (a state); the bytes of another request
+/// are its payload (the payload of an `enqueue`).
 pub(crate) async fn serve_outside(
+    (scope, reads): (&mut CallScope, &mut UserReads),
+    outside: &Outside,
+    (request, bytes): (&str, Option<Bytes>),
+) -> (String, Option<Bytes>) {
+    match crate::yjs::request_of(request) {
+        Some(message) => {
+            let (text, bytes) = crate::yjs::serve(scope, outside, message, bytes).await;
+            let diverged = outside.job.as_ref().is_some_and(JobRun::has_diverged);
+            (if diverged { with_diverged(text) } else { text }, bytes)
+        }
+        None => (serve_database((scope, reads), outside, (request, bytes.as_deref())).await, None),
+    }
+}
+
+/// One request of the database primitive that is not of `yjs`.
+async fn serve_database(
     (scope, reads): (&mut CallScope, &mut UserReads),
     outside: &Outside,
     (request, payload): (&str, Option<&[u8]>),
@@ -1900,6 +1946,9 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
             let reply = on_handle(tx, TxRequest::Commit { key: commit }, outside).await;
             if matches!(reply, TxReply::Committed(_)) {
                 deliver_published(outside, published);
+                if let Some(trigger) = outside.trigger() {
+                    trigger.committed();
+                }
             }
             reply
         }
@@ -1925,6 +1974,9 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
                 Ok(ids) => ids,
                 Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
             };
+            if let Some(trigger) = outside.trigger() {
+                trigger.begun();
+            }
             match begin(outside, actor.as_ref(), bound.is_some()).await {
                 Ok(tx) => {
                     let tx = Arc::new(tx);
@@ -1963,9 +2015,10 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
 }
 
 /// Refuses an enqueue of a job that its package does not define in this generation: a package that is not installed or has
-/// no server code defines none. The JS half knows only the jobs of the package of the call, and a request can skip it.
+/// no server code defines none, and the job of a `yjs.onAppend` trigger is not one that server code may enqueue. The JS
+/// half knows only the jobs of the package of the call, and a request can skip it.
 pub(crate) fn check_enqueue(registrations: &crate::Registrations, job: &NewJob) -> Result<(), DbError> {
-    let defined = PackageName::parse(&job.package).is_ok_and(|package| registrations.job_of(&package, &job.name).is_some());
+    let defined = PackageName::parse(&job.package).is_ok_and(|package| registrations.defines(&package, &job.name));
     if defined {
         return Ok(());
     }
@@ -2205,8 +2258,14 @@ async fn stored_transaction(outside: &Outside, key: Option<JobWriteKey>) -> Resu
 /// A request on the handle of the open transaction, on the blocking pool, with the claim of the request: at the end of
 /// the call, a request that the writer has not begun does not run, and a `Commit` that the call abandons before the
 /// commit step rolls back (`TxHandle::request_claimed`).
-async fn on_handle(tx: Arc<TxHandle>, request: TxRequest, outside: &Outside) -> TxReply {
-    let claim = AbandonOnDrop(outside.claim.clone());
+pub(crate) async fn on_handle(tx: Arc<TxHandle>, request: TxRequest, outside: &Outside) -> TxReply {
+    on_handle_claimed(tx, request, outside.claim.clone()).await
+}
+
+/// [`on_handle`] with its own claim. A claim is for one request of the handle, so a primitive request that asks the
+/// handle more than one time (`yjs`: a load, then an append) makes a claim for each ask.
+pub(crate) async fn on_handle_claimed(tx: Arc<TxHandle>, request: TxRequest, claim: Arc<WriteClaim>) -> TxReply {
+    let claim = AbandonOnDrop(claim);
     let held = claim.0.clone();
     let answer = blocking(move || Ok(tx.request_claimed(request, held))).await.unwrap_or_else(TxReply::Failed);
     drop(claim);
@@ -2405,6 +2464,10 @@ async fn outside_request(
             .await;
             drop(claim);
             answered
+        }
+        // `parse` makes none of these: a `yjs` request outside a transaction goes to the service (`yjs::serve`).
+        TxRequest::YjsAppend(_) | TxRequest::YjsLoad { .. } | TxRequest::YjsVersion(_) | TxRequest::YjsVersionState { .. } => {
+            Err(unavailable("yjs", "this request works only in a transaction"))
         }
         TxRequest::AuditEvent(event) => {
             // A commit of its own, with the claim of the request, as a record write has. In a job run it has the key of
@@ -2811,6 +2874,9 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
         TxReply::Committed(seq) => Ok(json!({ "committed": seq })),
         TxReply::Enqueued(id) => Ok(json!({ "enqueued": id })),
         TxReply::Kv(answer) => Ok(kv_answer(answer)),
+        TxReply::YjsAppended(appended) => Ok(appended_value(appended)),
+        // The server reads a loaded document itself: its state never goes to the JS half as this answer.
+        TxReply::YjsLoaded(_) | TxReply::YjsVersionState(_) => Err(serde::ser::Error::custom("a loaded document has no JSON form")),
         // Served by the commit of `serve_parsed`: server code sends no such request.
         TxReply::JobChecked(_) => Ok(error_value(&error("server_error", "the check of a job transaction was not served"))),
         TxReply::Failed(refusal) => Ok(error_value(refusal)),
@@ -2818,6 +2884,22 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
     value
         .unwrap_or_else(|cause| error_value(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))))
         .to_string()
+}
+
+/// The JSON of the outcome of one Yjs batch: the new document sequence, or the code of its refusal (with the document
+/// sequence for `stale_revision`).
+fn appended_value(appended: &ferrobase_data::Appended) -> Value {
+    let document = appended.document.as_str();
+    match appended.outcome {
+        Ok(seq) => json!({ "appended": { "document": document, "seq": seq } }),
+        Err(ferrobase_data::AppendRefusal::NotAllowed) => json!({ "appended": { "document": document, "refused": "not_allowed" } }),
+        Err(ferrobase_data::AppendRefusal::Gone) => json!({ "appended": { "document": document, "refused": "unknown_document" } }),
+        Err(ferrobase_data::AppendRefusal::VersionTaken) => json!({ "appended": { "document": document, "refused": "conflict" } }),
+        Err(ferrobase_data::AppendRefusal::DatabaseChanged) => json!({ "appended": { "document": document, "refused": "storage" } }),
+        Err(ferrobase_data::AppendRefusal::Stale { seq }) => {
+            json!({ "appended": { "document": document, "refused": "stale_revision", "seq": seq } })
+        }
+    }
 }
 
 /// The JSON of the answer of a KV operation. A value is JSON text that the data core stored, so it stays text here: the JS

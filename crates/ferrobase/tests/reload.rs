@@ -40,16 +40,18 @@ pub(crate) fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Receiver
     ferrobase_log::spawn_thread(move || {
         for line in stderr.lines() {
             let Ok(line) = line else { break };
-            if let Ok(value) = serde_json::from_str::<Value>(&line)
-                && sent.send(value).is_err()
-            {
+            // A line that is not JSON is the error of a start: it stays text.
+            let value = serde_json::from_str::<Value>(&line).unwrap_or(Value::String(line));
+            if sent.send(value).is_err() {
                 break;
             }
         }
     });
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    // With no ready line the server has ended: its log says why.
+    let ready: Value =
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?} {:?}", lines.iter().collect::<Vec<_>>()));
     assert_eq!(ready["event"], "ready");
     let build_id = ready["buildId"].as_str().unwrap().to_string();
     (Server { child, url: ready["url"].as_str().unwrap().to_string() }, lines, build_id)
@@ -418,6 +420,119 @@ fn audit_count(data: &Path, id: &str) -> i64 {
     let conn =
         ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     conn.query_row("SELECT count(*) FROM audit WHERE collection = 'notes/notes' AND record = ?1", [test_id(id)], |row| row.get(0)).unwrap()
+}
+
+/// The server code of the trigger tests with no trigger: a route that writes a `notes/docs` row and appends to its
+/// document in one transaction, so the document is not notified.
+const APPENDING: &str = "import { routes, yjs } from 'ferrobase:server'
+
+routes.post(
+    '/append',
+    async (_request, ctx) => {
+        await ctx.admin.db.create('notes/docs', { id: 'DOC', body: 'BODY', mode: '' })
+        await ctx.admin.db.transaction(async () => {
+            await yjs.apply({ collection: 'notes/docs', id: 'DOC', field: 'body' }, new Uint8Array([1, 1, 77, 0, 4, 1, 1, 116, 1, 122, 0]))
+        })
+        return Response.json({ ok: true })
+    },
+    { public: true }
+)
+";
+
+/// A trigger of the field, whose run writes a log line.
+const TRIGGER: &str = "
+import { log } from 'ferrobase:server'
+
+yjs.onAppend('notes/docs.body', async ({ seq }) => log.info('test', 'the trigger ran', { seq }))
+";
+
+/// A copy of the fixture app of the trigger with the migrations of its two packages, and the server code [`appending`].
+fn appending_app() -> tempfile::TempDir {
+    let app = crate::server_code::fixture_copy("yjs_trigger");
+    set_server_code(app.path(), &appending());
+    for package in ["notes", "other"] {
+        let args = ["migrate", "generate", "--app", app.path().to_str().unwrap(), "--package", package, "--name", "init"];
+        let output = ferrobase(&args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    app
+}
+
+fn appending() -> String {
+    APPENDING.replace("DOC", &test_id("d1")).replace("BODY", &test_id("bd1"))
+}
+
+fn append_by_route(server: &Server) {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    write!(stream, "POST /api/notes/append HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+}
+
+/// Waits for a line that holds `text`. `HANG_GUARD` is a failure path only.
+fn wait_line(lines: &Receiver<Value>, text: &str) {
+    loop {
+        match lines.recv_timeout(HANG_GUARD) {
+            Ok(line) if line.to_string().contains(text) => return,
+            Ok(_) => {}
+            Err(error) => panic!("no line with `{text}` in {HANG_GUARD:?}: {error}"),
+        }
+    }
+}
+
+/// Waits for the line of the run of [`TRIGGER`].
+fn trigger_ran(lines: &Receiver<Value>) {
+    wait_line(lines, "the trigger ran");
+}
+
+/// Spec 15.3: each start enqueues the job of each document that is not notified (`finish_backend`).
+#[tokio::test]
+async fn a_start_runs_the_trigger_of_a_pending_document() {
+    let app = appending_app();
+    let data = ferrobase_testlog::private_tempdir();
+    let (server, _lines, _) = serve(app.path(), data.path(), &[]);
+    append_by_route(&server);
+    drop(server);
+    set_server_code(app.path(), &format!("{}{TRIGGER}", appending()));
+    let (_server, lines, _) = serve(app.path(), data.path(), &[]);
+    trigger_ran(&lines);
+}
+
+/// A reload that adds the first trigger runs it for the pending documents, with no room open.
+#[tokio::test]
+async fn a_reload_that_adds_a_trigger_runs_it() {
+    let app = appending_app();
+    let data = ferrobase_testlog::private_tempdir();
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    append_by_route(&server);
+    set_server_code(app.path(), &format!("{}{TRIGGER}", appending()));
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed"]);
+    assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+    trigger_ran(&lines);
+}
+
+/// A trigger of the field whose run fails.
+const FAILING_TRIGGER: &str = "
+yjs.onAppend('notes/docs.body', async () => {
+    throw new Error('the trigger fails')
+})
+";
+
+/// Ruling 72: a reload runs a document whose trigger failed for good again, with the new handler.
+#[tokio::test]
+async fn a_reload_runs_a_failed_document_again() {
+    let app = appending_app();
+    let data = ferrobase_testlog::private_tempdir();
+    let (server, lines, _) = serve(app.path(), data.path(), &["--job-attempts", "1"]);
+    append_by_route(&server);
+    set_server_code(app.path(), &format!("{}{FAILING_TRIGGER}", appending()));
+    sighup(&server);
+    wait_line(&lines, "job_failed");
+    set_server_code(app.path(), &format!("{}{TRIGGER}", appending()));
+    sighup(&server);
+    trigger_ran(&lines);
 }
 
 /// The server code of the audit test: `notes/notes` is registered for the audit log with its field `title`.

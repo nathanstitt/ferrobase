@@ -95,6 +95,10 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
             TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
+            TxRequest::YjsAppend(_) | TxRequest::YjsVersion(_) => {
+                Some(unavailable("a guard cannot write a Yjs document: a guard reads only"))
+            }
+            TxRequest::YjsLoad { .. } | TxRequest::YjsVersionState { .. } => Some(unavailable("a guard cannot load a Yjs document")),
             TxRequest::AuditEvent(_) => Some(unavailable("a guard cannot write an event of the audit log")),
             TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
                 Some(unavailable("a guard cannot read or change the record of seeding"))
@@ -159,6 +163,10 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Sql { text, params, scope } => self.raw(&text, &params, scope.as_ref()),
             TxRequest::Enqueue(job) => self.enqueue(&job),
             TxRequest::Kv(op) => self.kv(&op),
+            TxRequest::YjsAppend(batch) => self.yjs_append(batch),
+            TxRequest::YjsLoad { target, user } => self.yjs_load_for_write(&target, user.as_ref()),
+            TxRequest::YjsVersion(version) => self.yjs_version(&version),
+            TxRequest::YjsVersionState { document, id } => self.yjs_version_state_in_tx(&document, &id),
             TxRequest::SeedOwned { package, env, collection, id } => self.seed_owned(&package, &env, &collection, &id),
             TxRequest::SeedMark { package, env, collection, id, run } => self.seed_mark(&package, &env, &collection, &id, run),
             TxRequest::BuildDone { package, build_id } => self.build_done(&package, &build_id),
@@ -262,6 +270,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         // The jobs that the hooks of this write enqueue are undone with the savepoint, so their count is too.
         let jobs_before = self.w.batch.jobs_added;
         let kv_before = self.w.batch.kv_written;
+        let yjs_before = self.w.batch.yjs_appended.len();
+        let versions_before = self.w.batch.yjs_versions;
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
@@ -303,6 +313,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         self.w.feed.capture.truncate(start);
         self.w.batch.jobs_added = jobs_before;
         self.w.batch.kv_written = kv_before;
+        self.w.batch.yjs_appended.truncate(yjs_before);
+        self.w.batch.yjs_versions = versions_before;
         self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
         if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
     }
@@ -376,6 +388,85 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
             Err(error) => TxReply::Failed(error),
+        }
+    }
+
+    /// `TxRequest::YjsLoad`: the document rows of the rows of this transaction are made first (they are else made at its
+    /// commit), so that the document of a new row is there.
+    fn yjs_load_for_write(&mut self, target: &crate::yjs::DocTarget, user: Option<&User>) -> TxReply {
+        if self.w.cap.is_none() {
+            return unavailable("a Yjs load works only in an explicit transaction (db.transaction)");
+        }
+        if let Err(error) = crate::yjs::settle(self.w.conn, self.w.feed, self.w.clock.now_ms()) {
+            return self.failure(error);
+        }
+        match crate::yjs::load_for_write_on(self.w.conn, self.w.schema, target, user) {
+            Ok(Ok(loaded)) => TxReply::YjsLoaded(Box::new(loaded)),
+            Ok(Err(refusal)) => TxReply::Failed(DbError {
+                code: if refusal == crate::yjs::AppendRefusal::NotAllowed { "not_allowed" } else { "unknown_document" },
+                message: "the document cannot be written by this caller, or it is not there".into(),
+                field: None,
+                reason: None,
+            }),
+            Err(error) => self.fail(WriteError::Storage(error.to_string())),
+        }
+    }
+
+    /// `TxRequest::YjsVersionState`: the state of a version, read in the transaction.
+    fn yjs_version_state_in_tx(&mut self, document: &crate::yjs::DocumentId, id: &str) -> TxReply {
+        if self.w.cap.is_none() {
+            return unavailable("a Yjs version works only in an explicit transaction (db.transaction)");
+        }
+        match crate::yjs::version_state_on(self.w.conn, document, id) {
+            Ok((_, state)) => TxReply::YjsVersionState(state),
+            Err(error @ (crate::yjs::StoreError::UnknownVersion(_) | crate::yjs::StoreError::UnknownDocument(_))) => {
+                TxReply::Failed(DbError { code: error.code(), message: error.to_string(), field: None, reason: None })
+            }
+            Err(error) => self.fail(WriteError::Storage(error.to_string())),
+        }
+    }
+
+    /// `TxRequest::YjsVersion`: a version row in the transaction.
+    fn yjs_version(&mut self, version: &crate::session::NewVersion) -> TxReply {
+        if self.w.cap.is_none() {
+            return unavailable("a Yjs version works only in an explicit transaction (db.transaction)");
+        }
+        match crate::yjs::version_on(self.w.conn, &version.document, &version.row, &version.state) {
+            Ok(()) => {
+                self.w.batch.yjs_versions += 1;
+                TxReply::Done
+            }
+            Err(crate::yjs::StoreError::VersionTaken(_)) => {
+                TxReply::Failed(DbError { code: "conflict", message: "a version has this id already".into(), field: None, reason: None })
+            }
+            Err(error) => self.fail(WriteError::Storage(error.to_string())),
+        }
+    }
+
+    /// One Yjs batch on the transaction (ruling 14): its outcome counts in `Batch::yjs_appended`, so the transaction
+    /// commits for an appended batch, and the writer gives the outcomes to `Options::on_yjs_append` after the commit. A
+    /// refused batch writes nothing and leaves the transaction usable; a failure of SQLite is fatal.
+    fn yjs_append(&mut self, batch: crate::yjs::AppendBatch) -> TxReply {
+        // Only the commit of an explicit transaction gives the outcomes to `on_yjs_append`: an append of a hook of a
+        // plain write would reach no room (review I5).
+        if self.w.cap.is_none() {
+            return unavailable("a Yjs append works only in an explicit transaction (db.transaction)");
+        }
+        let now = self.w.clock.now_ms();
+        match crate::yjs::append_on(self.w.conn, self.w.schema, &batch, now) {
+            // A used version id leaves this batch out, and the transaction goes on (ruling 13).
+            Ok(Err(crate::yjs::AppendRefusal::VersionTaken)) => TxReply::Failed(DbError {
+                code: "conflict",
+                message: "the before_apply version of the batch has the id of a version that exists".into(),
+                field: None,
+                reason: None,
+            }),
+            Ok(outcome) => {
+                let appended = crate::yjs::Appended { document: batch.document, outcome };
+                self.w.batch.yjs_appended.push(appended.clone());
+                TxReply::YjsAppended(appended)
+            }
+            Err(error) => self.fail(WriteError::Storage(error.to_string())),
         }
     }
 
@@ -549,8 +640,9 @@ pub(crate) struct Open<'o> {
 
 /// How an explicit transaction ended.
 pub(crate) enum Ended {
-    /// The transaction committed as `seq`. The writer publishes it and then answers `reply`.
-    Committed { seq: u64, reply: Sender<TxReply> },
+    /// The transaction committed as `seq`. The writer publishes it, gives `appended` (its Yjs batches) to
+    /// `Options::on_yjs_append`, and then answers `reply`.
+    Committed { seq: u64, reply: Sender<TxReply>, appended: Vec<crate::yjs::Appended> },
     /// A commit with no net change (none, or changes that cancel out): the transaction rolled back, with no number, no
     /// stamp and no publish. The writer
     /// answers `reply` with `Committed(seq)`, the current number.
@@ -810,7 +902,7 @@ pub(crate) fn serve_transaction(
             let actor = crate::audit::AuditActor::of(origin);
             let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added).with_events(&batch.events);
             match finish_batch(tx, feed, batch.seq, at, key, stored, stamp_end, claim.as_deref(), audit, origin, authority) {
-                Ok(seq) => Ended::Committed { seq, reply },
+                Ok(seq) => Ended::Committed { seq, reply, appended: batch.yjs_appended },
                 Err(error) => {
                     // `finish_batch` dropped the transaction, which rolled it back.
                     let _ = ended.set(error.code());
@@ -953,7 +1045,7 @@ mod tests {
         let dir = ferrobase_testlog::private_tempdir();
         let schema = Schema::from_compiled(
             &PackageName::parse("demo").unwrap(),
-            r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],
+            r#"{"formatVersion":7,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],
                 "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#,
         )
         .unwrap();

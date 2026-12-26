@@ -31,7 +31,7 @@ const GUARD: AuthGuard = AuthGuard {
 };
 
 const CORE: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {
@@ -50,7 +50,7 @@ const CORE: &str = r#"{
 
 /// `labels` sorts before `members`, so its rewrite runs before the unique clash of `members`.
 const NOTES: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "labels": {
             "fields": {

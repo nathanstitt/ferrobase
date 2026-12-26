@@ -25,7 +25,7 @@ use scripted::{Script, Scripted};
 
 /// `users` as the auth crate has it (the seat fields), open to each client: the client write tests need the rules.
 const CORE: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {
@@ -45,7 +45,7 @@ const CORE: &str = r#"{
 
 /// `users` with no `deleted` column: the count of the live rows cannot be read.
 const CORE_NO_DELETED: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {
@@ -61,7 +61,7 @@ const CORE_NO_DELETED: &str = r#"{
 }"#;
 
 const APP: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },

@@ -207,6 +207,30 @@ async fn the_socket_applies_the_rules_of_user_groups() {
     assert!(seen.is_empty(), "a guest reads no group: {seen:?}");
 }
 
+/// `0005_docs.sql` is what the generator gives from the shape that the core migrations and the four first migrations of
+/// `fbtest` make. Set `FERROBASE_BLESS=1` to write the file again.
+#[test]
+fn the_docs_migration_is_what_the_generator_gives() {
+    let mut core = ferrobase::core_package::schema(&[]).expect("core schema");
+    let fbtest = PackageName::parse("fbtest").expect("name");
+    core.merge(ferrobase_data::Schema::from_compiled(&fbtest, DECL.schema.expect("schema")).expect("fbtest schema")).expect("merge");
+    core.validate().expect("valid");
+    let files = DECL.migrations.iter().take(4).map(|file| MigrationFile::new(file.name, file.sql)).collect();
+    let mut conn = ferrobase_data::connection::open_in_memory().expect("database");
+    let private_tables = Some(DECL.private_tables.iter().map(|table| (*table).to_string()).collect());
+    let packages = vec![ferrobase::core_package::migrations(), PackageMigrations { package: fbtest.clone(), files, private_tables }];
+    up(&mut conn, &packages).expect("the migrations run");
+    let migration = generate(&read_shape(&conn).expect("shape"), &core, &fbtest, &Decisions::default()).expect("generate");
+    let text = migration.map_or_default(|migration| render(&migration));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-fbtest/migrations/0005_docs.sql");
+    if std::env::var_os("FERROBASE_BLESS").is_some() {
+        std::fs::write(&path, &text).expect("write");
+        return;
+    }
+    assert!(!text.is_empty(), "the generator gives a migration");
+    assert_eq!(DECL.migrations[4].sql, text, "0005_docs.sql is not what the generator gives; run with FERROBASE_BLESS=1");
+}
+
 /// `0003_shared.sql` is what the generator gives from the shape that the core migrations and the two first migrations of
 /// `fbtest` make. Set `FERROBASE_BLESS=1` to write the file again.
 #[test]
@@ -215,6 +239,8 @@ fn the_shared_migration_is_what_the_generator_gives() {
     let fbtest = PackageName::parse("fbtest").expect("name");
     core.merge(ferrobase_data::Schema::from_compiled(&fbtest, DECL.schema.expect("schema")).expect("fbtest schema")).expect("merge");
     core.validate().expect("valid");
+    // `docs` is of `0005_docs.sql`, a later file.
+    core.collections.remove(&ferrobase_data::CollectionName::parse("fbtest/docs").expect("name"));
     let files = |first: usize| -> Vec<MigrationFile> {
         DECL.migrations.iter().take(first).map(|file| MigrationFile::new(file.name, file.sql)).collect()
     };

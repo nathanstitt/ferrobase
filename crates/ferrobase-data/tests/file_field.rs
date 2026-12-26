@@ -14,12 +14,13 @@ fn compiled(field: &str) -> String {
     compiled_of(5, field)
 }
 
-fn compiled6(field: &str) -> String {
-    compiled_of(6, field)
+/// The format that this server reads.
+fn compiled_now(field: &str) -> String {
+    compiled_of(7, field)
 }
 
 fn parse(field: &str) -> Result<Schema, String> {
-    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &compiled6(field)).map_err(|error| error.to_string())
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &compiled_now(field)).map_err(|error| error.to_string())
 }
 
 const NONE: &str = r#""public": false, "maxBytes": null, "types": [], "thumbs": []"#;
@@ -76,11 +77,11 @@ fn f2_each_option_is_checked() {
 }
 
 #[test]
-fn f4_the_format_is_6() {
-    assert_eq!(ferrobase_data::schema::FORMAT_VERSION, 6);
+fn f4_a_format_before_the_file_field_is_refused() {
+    assert_eq!(ferrobase_data::schema::FORMAT_VERSION, 7);
     let old = compiled(&format!(r#"{{"type": "file", "required": false, {NONE}}}"#));
     let error = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &old).err().unwrap().to_string();
-    assert!(error.contains("formatVersion 5") && error.contains("reads formatVersion 6"), "{error}");
+    assert!(error.contains("formatVersion 5") && error.contains("reads formatVersion 7"), "{error}");
 }
 
 #[test]
