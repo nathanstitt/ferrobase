@@ -42,7 +42,6 @@ mod engine;
 mod error;
 mod fetch;
 mod files;
-#[allow(dead_code, reason = "the engine takes it in the next commit")]
 mod heap;
 mod jobs;
 mod lease;

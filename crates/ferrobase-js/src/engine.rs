@@ -29,6 +29,7 @@ use rquickjs::{
 use crate::bundle::{RUNTIME_MODULE, instance_of};
 use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf, end_after};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
+use crate::heap::{CountingAllocator, Heap};
 use crate::resolver::ImportTable;
 use crate::runtime::{
     Budget, Control, JS_STACK_BYTES, Message, Open, Settle, Start, State, load_error, note_kept, rejection_tracker, set_natives,
@@ -81,7 +82,8 @@ pub(crate) enum Fired {
     Load,
     /// The owner cut the call.
     Cut,
-    /// The answers of the call that wait in the mailbox went over its memory limit (the M5 ruling).
+    /// The answers of the call that wait in the mailbox went over its memory limit (the M5 ruling), or the heap of the
+    /// runtime refused an allocation (G125).
     Memory,
     /// The owner is dropped.
     Stop,
@@ -222,14 +224,18 @@ impl Ends {
     }
 }
 
-/// The interrupt handler of one runtime: true (stop) when the stop flag is set, when the owner cut the call that runs,
-/// or when one end of the runtime is past. It reads only the ends of its own runtime, and the CPU clock of its own
-/// thread, only through the cheap check of [`CpuEnd`].
-fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bool {
+/// The interrupt handler of one runtime: true (stop) when its heap refused an allocation (G125), when the stop flag is
+/// set, when the owner cut the call that runs, or when one end of the runtime is past. It reads only the heap and the
+/// ends of its own runtime, and the CPU clock of its own thread, only through the cheap check of [`CpuEnd`].
+fn interrupt(ends: &Mutex<Ends>, heap: &Heap, control: &Control, timer: &dyn HookTimer) -> bool {
     #[cfg(feature = "test-support")]
     control.note_interrupt_poll();
     let mut ends = ends.lock().unwrap_or_else(PoisonError::into_inner);
     if ends.fired.is_some() {
+        return true;
+    }
+    if heap.refused() {
+        ends.fired = Some(Fired::Memory);
         return true;
     }
     if let Some(halt) = control.halt() {
@@ -337,6 +343,8 @@ pub(crate) struct Unit {
     job_failed: Cell<bool>,
     /// The memory limit, in bytes.
     memory: usize,
+    /// The count, the limit and the refusal of the heap of the runtime.
+    heap: Arc<Heap>,
     /// The places of a shared thread that the runtime holds (`call::places_of` of `memory`); 1 for a write runtime.
     places: usize,
 }
@@ -347,18 +355,26 @@ impl Unit {
     /// `places` places of a shared thread.
     async fn create(memory: usize, places: usize, control: &Arc<Control>, start: &Start) -> Result<Unit, LoadError> {
         let timer = &start.timer;
-        let runtime = AsyncRuntime::new()?;
-        runtime.set_memory_limit(memory).await;
+        // The limit is in the allocator, not in QuickJS (`heap.rs`). It comes after the runtime itself: QuickJS does not
+        // take a refusal while it makes one.
+        let heap = Heap::new();
+        let runtime = AsyncRuntime::new_with_alloc(CountingAllocator(heap.clone()))?;
+        heap.set_limit(memory);
         runtime.set_max_stack_size(JS_STACK_BYTES).await;
         let ends = Arc::new(Mutex::new(Ends::default()));
-        let (handler_ends, handler_control, handler_timer) = (ends.clone(), control.clone(), timer.clone());
-        runtime.set_interrupt_handler(Some(Box::new(move || interrupt(&handler_ends, &handler_control, handler_timer.as_ref())))).await;
+        let (handler_ends, handler_heap, handler_control, handler_timer) = (ends.clone(), heap.clone(), control.clone(), timer.clone());
+        runtime
+            .set_interrupt_handler(Some(Box::new(move || {
+                interrupt(&handler_ends, &handler_heap, &handler_control, handler_timer.as_ref())
+            })))
+            .await;
         let state = Rc::new(State::new(
             control.clone(),
             start.package_config.clone(),
             start.seed.clone(),
             start.schema_names.clone(),
             start.public_url.clone(),
+            heap.clone(),
         ));
         runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
         let context = AsyncContext::full(&runtime).await?;
@@ -369,6 +385,7 @@ impl Unit {
             ends,
             job_failed: Cell::new(false),
             memory,
+            heap,
             places,
         })
     }
@@ -461,6 +478,10 @@ impl Unit {
         }
         .await;
         self.state.open.set(false);
+        // Before each other end: a load that caught its refusal and went on is out of memory too (G125).
+        if self.heap.refused() {
+            return Err(LoadError::MemoryLimit { bytes: self.memory });
+        }
         if self.fired() || matches!(result, Err(LoadError::Timeout(_))) {
             return Err(LoadError::Timeout(limit));
         }
@@ -674,12 +695,14 @@ impl Unit {
             })
             .await;
         let mut job_error = None;
-        while !self.fired() {
+        // `idle()` runs the jobs of the queue: none after a refusal, so no rejection handler takes it. A refusal inside
+        // `idle()` ends its script with an error that no handler takes, or the interrupt handler stops the script.
+        while !self.fired() && !self.heap.refused() {
             let Err(job) = self.runtime.idle().await else {
                 break;
             };
             self.job_failed.set(true);
-            if job_error.is_none() && !self.fired() {
+            if job_error.is_none() && !self.fired() && !self.heap.refused() {
                 let end =
                     self.context.with(|ctx| job.into_value(&ctx).map_or_else(|error| call_end_of_error(&ctx, error), call_end_of)).await;
                 job_error = Some(end);
@@ -812,7 +835,7 @@ impl Unit {
 /// of a call (`Action` and `Ran` hold none). A value that is left beside a pending or a failed job is not seen, and the
 /// drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
-    let Unit { runtime, context, state, ends: _, job_failed, memory: _, places } = unit;
+    let Unit { runtime, context, state, ends: _, job_failed, memory: _, heap: _, places } = unit;
     state.clear_values();
     drop(state);
     drop(ManuallyDrop::into_inner(context));
@@ -1614,7 +1637,8 @@ impl Engine {
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
         self.control.set_running(Some((id, running_end(deadline, turn_end, timer.now()))));
         let ran = unit.run(id, action).await;
-        let stopped = unit.fired();
+        // A call of a refused heap is judged by its refusal alone: no more JS of it runs.
+        let stopped = unit.fired() || unit.heap.refused();
         if let Some(call) = self.calls.get_mut(&id)
             && call.job_error.is_none()
         {
@@ -1640,8 +1664,14 @@ impl Engine {
         *unit.state.call_package.borrow_mut() = None;
         let budget = unit.state.budget.get();
         let fired = unit.take_fired();
+        let refused = unit.heap.refused();
         if let Some(call) = self.calls.get_mut(&top) {
             call.budget = budget;
+        }
+        // A heap that refused an allocation ends the call `out_of_memory`, whatever its JS returned or caught (G125),
+        // also past a time limit of the call.
+        if refused && fired != Some(Fired::Stop) {
+            return self.finish(id, CallEnd::OutOfMemory).await;
         }
         if counted {
             // The end of the turn, before its requests go out: a call that used its CPU budget in a turn that did not

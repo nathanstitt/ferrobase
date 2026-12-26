@@ -36,6 +36,7 @@ mod mail;
 mod migration_step;
 mod native_loops;
 mod offboard;
+mod out_of_memory;
 mod package_config;
 mod packages_load;
 mod packages_primitives;

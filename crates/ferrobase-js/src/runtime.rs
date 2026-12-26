@@ -22,6 +22,7 @@ use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime,
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
 use crate::engine::{Engine, Fired, Next};
 use crate::error::{Text, Thrown, cut, escape_control, with_cause};
+use crate::heap::Heap;
 use crate::package_config::PackageConfig;
 use crate::routes::MAX_ROUTE_PATH_BYTES;
 use crate::side::Taken;
@@ -1526,6 +1527,8 @@ pub(crate) struct State {
     pub(crate) rejection: RefCell<Option<String>>,
     /// True when a rejection that nothing handled was the out-of-memory error.
     pub(crate) out_of_memory: Cell<bool>,
+    /// The heap of the runtime.
+    heap: Arc<Heap>,
     /// The call whose JS runs now.
     pub(crate) call: Cell<Option<u64>>,
     /// The package of each registration of the load, by its index.
@@ -1655,8 +1658,10 @@ impl State {
         seed: Option<Arc<SeedSource>>,
         schema_names: Arc<SchemaNames>,
         public_url: Option<Arc<url::Url>>,
+        heap: Arc<Heap>,
     ) -> State {
         State {
+            heap,
             open: Cell::new(false),
             raw: RefCell::default(),
             too_many: RefCell::default(),
@@ -2375,7 +2380,7 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, build_json: &s
         Function::new(ctx.clone(), move || -> f64 { random.seed_of_call().map_or(-1.0, |seed| seed.source.next_f64(seed.stream())) })?,
     )?;
     // The parse of the reply of a committed write (G121-(2)). Its rows may not fit in the call.
-    natives.set("parseWritten", parse_written_native(ctx)?)?;
+    natives.set("parseWritten", parse_written_native(ctx, state.heap.clone())?)?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
     // The ids of a job run (spec 11.4): the same in each run of the job.
@@ -2475,8 +2480,8 @@ struct WrittenHead {
 
 /// The native `parseWritten(text)` (`parse_written`). Its argument is a [`Text`]: a copy of the text that does not fit
 /// ends the call `out_of_memory`.
-fn parse_written_native<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-    Function::new(ctx.clone(), |ctx: Ctx<'js>, Text(text): Text| parse_written(&ctx, &text))
+fn parse_written_native<'js>(ctx: &Ctx<'js>, heap: Arc<Heap>) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| parse_written(&ctx, &heap, &text))
 }
 
 /// `JSON.parse` of the reply text of a committed write (`{"seq":N,"written":[…]}`). QuickJS marks its out-of-memory
@@ -2485,7 +2490,11 @@ fn parse_written_native<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> 
 /// `{ notSent: true, seq, diverged, message }`, with no prototype and read-only fields: the write is stored, its rows are not
 /// sent. Each other exception is thrown again as it was (facts test
 /// `a_native_parse_that_runs_out_of_memory_can_be_taken_in_rust`; ruling R22).
-fn parse_written<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
+///
+/// This is the one refusal of an allocation that does not end the call (G125): no JS saw it, so Rust takes it back
+/// from `heap`. A refusal from before the parse stays.
+fn parse_written<'js>(ctx: &Ctx<'js>, heap: &Heap, text: &str) -> rquickjs::Result<Value<'js>> {
+    let refused_before = heap.refused();
     match ctx.json_parse(text) {
         Err(rquickjs::Error::Exception) => {
             let thrown = ctx.catch();
@@ -2497,6 +2506,9 @@ fn parse_written<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>
                 return Err(ctx.throw(thrown));
             };
             drop(thrown);
+            if !refused_before {
+                heap.take_back_refusal();
+            }
             let not_sent = Object::new(ctx.clone())?;
             not_sent.set_prototype(None)?;
             not_sent.prop("notSent", Property::from(true))?;
@@ -2747,13 +2759,14 @@ mod native_argument_tests {
     use super::parse_written_native;
     use crate::call::CallEnd;
     use crate::error::call_end_of_error;
+    use crate::heap::Heap;
 
     /// A runtime of 8 MiB whose global `parseWritten` is the native of the module.
     fn context() -> (Runtime, Context) {
         let runtime = Runtime::new().unwrap();
         runtime.set_memory_limit(8 * 1024 * 1024);
         let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| ctx.globals().set("parseWritten", parse_written_native(&ctx).unwrap()).unwrap());
+        context.with(|ctx| ctx.globals().set("parseWritten", parse_written_native(&ctx, Heap::new()).unwrap()).unwrap());
         (runtime, context)
     }
 

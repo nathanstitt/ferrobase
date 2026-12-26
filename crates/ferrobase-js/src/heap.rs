@@ -42,9 +42,15 @@ impl Heap {
         self.limit.store(limit, Ordering::Relaxed);
     }
 
-    /// True when an allocation of the runtime was refused. It stays true: the runtime is not used again.
+    /// True when an allocation of the runtime was refused. It stays true, and the runtime is not used again.
     pub(crate) fn refused(&self) -> bool {
         self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Takes a refusal back. Only for Rust code whose own allocation was refused and that freed all that it made, so
+    /// that no JS saw the refusal (`parseWritten`, G121).
+    pub(crate) fn take_back_refusal(&self) {
+        self.refused.store(false, Ordering::Relaxed);
     }
 
     fn refuse(&self) -> *mut u8 {
