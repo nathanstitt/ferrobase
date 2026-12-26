@@ -683,7 +683,8 @@ async fn enters_and_leaves_of_one_org_run_one_at_a_time() {
     assert_eq!(guarded("the leave", leaving).await.unwrap(), None);
     let read_only = app.read_only().unwrap();
     assert!(!read_only.is_on() && !read_only.is_held(), "the leave came last");
-    assert_eq!(write_note(&app, "after").await.status, 200);
+    let after = write_note(&app, "after").await;
+    assert_eq!(after.status, 200, "{after:?}");
     // The enter of the close runs the hook again.
     gate.add_permits(1);
     stop(&shard).await;

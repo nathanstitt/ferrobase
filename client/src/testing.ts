@@ -452,10 +452,11 @@ interface Launched {
 
 /**
  * The child, once it printed the ready line. A child that exits before it rejects with what it wrote to stderr; a ready
- * line with bad listeners rejects, and the child gets SIGTERM.
+ * line with bad listeners rejects, and the child gets SIGTERM. The child gets the environment of this process, with the
+ * variables of `env` over it.
  */
-function launch(binary: string, args: string[]): Promise<Launched> {
-    const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+function launch(binary: string, args: string[], env?: Record<string, string>): Promise<Launched> {
+    const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'], env: env === undefined ? process.env : { ...process.env, ...env } })
     running.add(child)
     const exited = new Promise<Exit>((resolveExit) => {
         child.once('close', (code, signal) => {
@@ -551,6 +552,36 @@ function signedIn(url: string, path: string, answer: unknown, trustProxy: boolea
         fetch: bearerFetch(url, token),
         fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init, new Headers({ Authorization: `Bearer ${token}` })),
     }
+}
+
+/** `value` when it is a whole number of `least` or more; else an `Error` that names the option `name`. */
+function wholeNumber(name: string, value: number, least: number, most: number): string {
+    if (!Number.isSafeInteger(value) || value < least || value > most) {
+        throw new Error(`startServer: ${name} must be a whole number from ${least} to ${most}, not ${value}`)
+    }
+    return String(value)
+}
+
+/** The largest `--shared-idle-runtimes` of the binary (`MAX_IDLE_RUNTIMES` of `crates/ferrobase/src/server_code_settings.rs`). */
+const MAX_IDLE_RUNTIMES = 1024
+/** The largest `--after-hook-concurrency` of the binary (`MAX_AFTER_HOOK_CONCURRENCY` of the same file). */
+const MAX_AFTER_HOOK_CONCURRENCY = 1_000_000
+
+/** The env of the child for the server-code options of `startServer`. */
+function serverCodeEnv(options: { sharedIdleRuntimes?: number; afterHookConcurrency?: number }): Record<string, string> {
+    const env: Record<string, string> = {}
+    if (options.sharedIdleRuntimes !== undefined) {
+        env.FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES = wholeNumber('sharedIdleRuntimes', options.sharedIdleRuntimes, 0, MAX_IDLE_RUNTIMES)
+    }
+    if (options.afterHookConcurrency !== undefined) {
+        env.FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY = wholeNumber(
+            'afterHookConcurrency',
+            options.afterHookConcurrency,
+            1,
+            MAX_AFTER_HOOK_CONCURRENCY
+        )
+    }
+    return env
 }
 
 /** The answer of `server.hooks.settled()`: the failed `after` runs and the failed attempts since the start or the last reset. */
@@ -842,6 +873,13 @@ function recordOf(answer: unknown): StoredRecord {
  * as `serve` does (`--set test.throttles=on`), for the tests of a limit. `trustProxy` (`--trusted-proxy 127.0.0.1/32`)
  * makes the loopback address a trusted proxy: the server then reads `X-Forwarded-For` of the test's own requests, so
  * that `fetchFrom` can set the client address of a request. A reset keeps it.
+ * `sharedIdleRuntimes` and `afterHookConcurrency` go to the child as `FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES` and
+ * `FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY` (test-server reads them as `serve` does; left out: the defaults of
+ * `serve`). A `FERROBASE_SERVER_CODE_*` variable of this process also applies to the child, and an option of
+ * `startServer` wins over it; a `serverCode.*` key of `settings` wins over both, as `--set` does. `alwaysReuseRuntimes`
+ * adds `--always-reuse-runtimes`. A number that is not valid (not whole, or outside the bounds of the binary: 0 to 1024
+ * idle runtimes, 1 to 1,000,000 `after` runs) throws before the spawn, with an error that names the option, the bounds
+ * and the value.
  */
 export async function startServer(options: {
     app: string
@@ -851,16 +889,21 @@ export async function startServer(options: {
     throttles?: boolean
     trustProxy?: boolean
     binary?: string
+    sharedIdleRuntimes?: number
+    afterHookConcurrency?: number
+    alwaysReuseRuntimes?: boolean
 }): Promise<TestServer> {
+    const childEnv = serverCodeEnv(options)
     const binary = options.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase'
     const trustProxy = options.trustProxy === true
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
     if (trustProxy) args.push('--trusted-proxy', '127.0.0.1/32')
+    if (options.alwaysReuseRuntimes === true) args.push('--always-reuse-runtimes')
     for (const [key, value] of Object.entries(options.settings ?? {})) args.push('--set', `${key}=${value}`)
     if (options.throttles !== undefined) args.push('--set', `test.throttles=${options.throttles ? 'on' : 'off'}`)
-    const launched = await launch(binary, args)
+    const launched = await launch(binary, args, childEnv)
     const { child, url, listeners, exited, stderr } = launched
     // A child that printed its ready line was spawned, so it has a pid.
     const pid = child.pid

@@ -247,6 +247,7 @@ impl Driver {
             input: input.to_string(),
             origin: Origin::new(format!("call-{id}"), None),
             deadline,
+            run_limit: None,
             cpu: None,
             events: events.into(),
             // The context of the test thread: the events of the turns of the call go to its capture.
@@ -255,6 +256,7 @@ impl Driver {
             permits: None,
             turn_limit: None,
             memory_bytes: None,
+            ahead: false,
         }
     }
 

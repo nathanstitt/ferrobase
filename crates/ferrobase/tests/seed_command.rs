@@ -37,11 +37,19 @@ fn seed_cli(app: &Path, data: &Path, env: &str, more: &[&str]) -> Command {
     command
 }
 
+/// [`seed_cli`] with `--test-held-limits`: no hook limit comes by the clock, so that a test that is not about time does
+/// not depend on the speed of the machine.
+fn held_cli(app: &Path, data: &Path, env: &str, more: &[&str]) -> Command {
+    let mut command = seed_cli(app, data, env, more);
+    command.arg("--test-held-limits");
+    command
+}
+
 /// A fixture copy, and a data directory that `ferrobase seed` made from it.
 fn seeded() -> (tempfile::TempDir, tempfile::TempDir) {
     let app = fixture_app();
     let data = ferrobase_testlog::private_tempdir();
-    report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    report_of(&run(&mut held_cli(app.path(), data.path(), "test", &[])));
     (app, data)
 }
 
@@ -179,7 +187,8 @@ fn wait_line(lines: &Receiver<String>, needle: &str) -> String {
     }
 }
 
-/// `ferrobase-test serve` of `app` on `data` with `more`: the server, its stdin, and the lines of its stderr.
+/// `ferrobase-test serve` of `app` on `data` with `more`: the server, its stdin, and the lines of its stderr. It has
+/// `--test-held-limits`: a seed with a server up uses the server's timer.
 fn start_test_server(app: &Path, data: &Path, more: &[&str]) -> (Server, ChildStdin, Receiver<String>) {
     let mut command = ferrobase_test(&[
         "serve",
@@ -191,6 +200,7 @@ fn start_test_server(app: &Path, data: &Path, more: &[&str]) -> (Server, ChildSt
         "0",
         "--public-url",
         PUBLIC_URL,
+        "--test-held-limits",
     ]);
     command.args(more).env("RUST_LOG", "info").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
@@ -224,7 +234,7 @@ fn person(data: &Path, email: &str, role: &str, superuser: bool) -> String {
 fn seed_a_new_data_directory() {
     let app = fixture_app();
     let (data, reference) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
-    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    let report = report_of(&run(&mut held_cli(app.path(), data.path(), "test", &[])));
     assert_eq!(report["seeded"], json!(["demo", "extra"]), "{report}");
     assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(1), Some("done")), "{report}");
     report_of(&run(&mut seed_command(app.path(), reference.path(), "test", &[])));
@@ -245,7 +255,7 @@ async fn the_demo_reset_on_a_running_server() {
     let app = fixture_app();
     demo_reset_seed(app.path());
     let data = ferrobase_testlog::private_tempdir();
-    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    let report = report_of(&run(&mut held_cli(app.path(), data.path(), "test", &[])));
     assert_eq!(report["run"], 1, "{report}");
     let server = start_command(&mut serve_command(app.path(), data.path()));
     let ann = seed_user_id("ann@example.test");
@@ -272,7 +282,7 @@ async fn the_demo_reset_on_a_running_server() {
     assert_eq!(patched.status(), 200);
     person(data.path(), "visitor@example.test", "member", false);
 
-    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    let report = report_of(&run(&mut held_cli(app.path(), data.path(), "test", &[])));
     assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
     // The client that was open all along gets the change of the run.
     watch.until(|watch| watch.title(&n1) == Some("first")).await;
@@ -288,7 +298,7 @@ async fn the_demo_reset_on_a_running_server() {
     let changed = auth_json(data.path(), &["set-password", "--user", &ann, "--password-stdin"], "a long password of the visitor\n");
     assert_eq!(changed["ok"], true, "{changed}");
     assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 401, "the password is the visitor's now");
-    report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    report_of(&run(&mut held_cli(app.path(), data.path(), "test", &[])));
     assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 200, "the seed password works again");
 }
 
@@ -303,7 +313,7 @@ async fn a_seed_that_no_longer_writes_a_row() {
     let mut watch = Watch::connect(&server, &token_of(data.path(), &seed_user_id("ann@example.test"))).await;
     let n2 = seed_row_id("demo", "test", "n2").unwrap();
     assert!(watch.notes.contains_key(&n2));
-    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    let report = report_of(&run(&mut held_cli(app.path(), data.path(), "test", &[])));
     assert_eq!((report["run"].as_i64(), report["deleted"].as_u64()), (Some(2), Some(1)), "{report}");
     watch.until(|watch| !watch.notes.contains_key(&n2)).await;
 }
@@ -338,7 +348,7 @@ async fn a_second_pool_writes_to_a_live_database() {
     with_n4(app.path());
     let server = start_command(&mut serve_command(app.path(), data.path()));
     let mut watch = Watch::connect(&server, &token_of(data.path(), &seed_user_id("ann@example.test"))).await;
-    report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    report_of(&run(&mut held_cli(app.path(), data.path(), "test", &[])));
     let n4 = seed_row_id("demo", "test", "n4").unwrap();
     let logged = |watch: &Watch| watch.logs.values().any(|log| log["text"].as_str().is_some_and(|text| text.starts_with("log:fourth:")));
     watch.until(|watch| watch.notes.contains_key(&n4) && logged(watch)).await;
@@ -357,12 +367,12 @@ fn a_production_directory_needs_the_flag() {
     assert!(meta(&db, "dev").is_none(), "a start of serve writes no dev mark");
     let before = std::fs::read(&db).unwrap();
 
-    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
     assert!(stderr_of(&refused).contains("production_seed_needed"), "{}", stderr_of(&refused));
     assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
 
-    let output = run(&mut seed_cli(app.path(), data.path(), "test", &["--production-seed"]));
+    let output = run(&mut held_cli(app.path(), data.path(), "test", &["--production-seed"]));
     let report = report_of(&output);
     assert_eq!(report["seeded"], json!(["demo", "extra"]), "{report}");
     let stderr = stderr_of(&output);
@@ -379,9 +389,9 @@ fn a_production_directory_needs_the_flag() {
 fn one_run_at_a_time() {
     let (app, data) = seeded();
     let (_server, mut stdin, lines) = start_test_server(app.path(), data.path(), &["--test-hold-seed"]);
-    let mut first = seed_cli(app.path(), data.path(), "test", &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut first = held_cli(app.path(), data.path(), "test", &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     wait_line(&lines, "seed_run_held");
-    let second = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let second = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!second.status.success());
     assert!(stderr_of(&second).contains("seed_running"), "{}", stderr_of(&second));
     stdin.write_all(b"\n").unwrap();
@@ -407,7 +417,7 @@ fn pending_migrations_are_refused() {
     add_pending_migration(app.path());
     let db = db_of(data.path());
     let before = std::fs::read(&db).unwrap();
-    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
     let stderr = stderr_of(&refused);
     assert!(stderr.contains("seed_migrations_pending"), "{stderr}");
@@ -428,7 +438,7 @@ fn pending_migrations_of_a_production_database_name_serve() {
     let db = db_of(data.path());
     assert!(meta(&db, "dev").is_none(), "a start of serve writes no dev mark");
     let before = std::fs::read(&db).unwrap();
-    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &["--production-seed"]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "test", &["--production-seed"]));
     assert!(!refused.status.success());
     let stderr = stderr_of(&refused);
     assert!(stderr.contains("seed_migrations_pending"), "{stderr}");
@@ -444,7 +454,7 @@ fn pending_migrations_of_a_production_database_name_serve() {
 fn a_lost_package_refuses_the_seed_with_a_seed_hint() {
     let (app, data) = seeded();
     std::fs::remove_dir_all(app.path().join("packages/extra")).unwrap();
-    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
     let stderr = stderr_of(&refused);
     assert!(stderr.contains("package_removed") && stderr.contains("extra"), "{stderr}");
@@ -463,13 +473,13 @@ fn a_reload_holds_the_seed_op() {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(server.child.id()).unwrap());
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
     wait_line(&lines, "reloaded");
-    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
     assert!(stderr_of(&refused).contains("seed_reload_pending"), "{}", stderr_of(&refused));
     drop(server);
 
     let (_again, _stdin, _lines) = start_test_server(app.path(), data.path(), &[]);
-    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &[])));
+    let report = report_of(&run(&mut held_cli(app.path(), data.path(), "test", &[])));
     assert_eq!(report["state"], "done", "{report}");
 }
 
@@ -479,11 +489,47 @@ fn a_failed_new_directory_stays_empty() {
     let app = fixture_app();
     std::fs::write(app.path().join(EXTRA_SEED), "export default async () => { throw new Error('broken seed') }\n").unwrap();
     let data = ferrobase_testlog::private_tempdir();
-    let output = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let output = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!output.status.success());
     assert!(stderr_of(&output).contains("seed_failed"), "{}", stderr_of(&output));
     assert!(!data.path().join("db").exists(), "no database");
     assert!(!data.path().join("seed-run").exists(), "no scratch directory");
+}
+
+/// The fixture `before` hook of `demo/notes` with a loop of 2,000,000 steps: its CPU time is far above a record limit of
+/// 1 ms on any machine (a forced slow hook, as a slow CPU clock under load makes it).
+fn with_slow_before_hook(app: &Path) {
+    let server = std::fs::read_to_string(app.join(DEMO_SERVER)).unwrap();
+    let stamp = "    record.stamp = Date.now()\n";
+    let slow = "    let sum = 0\n    for (let step = 0; step < 2_000_000; step++) sum += step\n    record.stamp = Date.now() + (sum < 0 ? 1 : 0)\n";
+    assert!(server.contains(stamp));
+    std::fs::write(app.join(DEMO_SERVER), server.replace(stamp, slow)).unwrap();
+}
+
+/// The record limit of 1 ms, through the environment of the process.
+const RECORD_LIMIT_1_MS: (&str, &str) = ("FERROBASE_SERVER_CODE_HOOK_LIMIT_MS", "1");
+
+/// The seam of the seed harnesses (g105 Task 9): with no seam, a hook past its record limit fails the seed
+/// (`hook_timeout`); with `--test-held-limits`, no hook limit comes by the clock, on a fresh run and on an in-place run, so
+/// that a test that is not about time does not depend on the speed of the machine.
+#[test]
+fn held_limits_hold_the_hook_limits_of_a_seed() {
+    let app = fixture_app();
+    with_slow_before_hook(app.path());
+    let data = ferrobase_testlog::private_tempdir();
+    let output = run(seed_cli(app.path(), data.path(), "test", &[]).env(RECORD_LIMIT_1_MS.0, RECORD_LIMIT_1_MS.1));
+    assert!(!output.status.success(), "the slow hook passed its record limit: {}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("hook_timeout"), "{}", stderr_of(&output));
+
+    let held = || {
+        let mut command = seed_cli(app.path(), data.path(), "test", &["--test-held-limits"]);
+        command.env(RECORD_LIMIT_1_MS.0, RECORD_LIMIT_1_MS.1);
+        command
+    };
+    let fresh = report_of(&run(&mut held()));
+    assert_eq!((fresh["run"].as_i64(), fresh["state"].as_str()), (Some(1), Some("done")), "{fresh}");
+    let in_place = report_of(&run(&mut held()));
+    assert_eq!((in_place["run"].as_i64(), in_place["state"].as_str()), (Some(2), Some("done")), "{in_place}");
 }
 
 /// With no public URL the run stops with a message that names the setting and the ways that `seed` can get it. `seed` has
@@ -493,7 +539,7 @@ fn a_failed_new_directory_stays_empty() {
 fn no_public_url_names_the_setting() {
     let app = fixture_app();
     let data = ferrobase_testlog::private_tempdir();
-    let output = run(seed_cli(app.path(), data.path(), "test", &[]).env_remove("FERROBASE_HTTP_PUBLIC_URL"));
+    let output = run(held_cli(app.path(), data.path(), "test", &[]).env_remove("FERROBASE_HTTP_PUBLIC_URL"));
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr_of(&output);
     for part in ["http.publicUrl", "FERROBASE_HTTP_PUBLIC_URL", "[http]"] {
@@ -509,14 +555,14 @@ fn a_new_directory_keeps_its_env_key() {
     let app = fixture_app();
     let key = data_encoding::BASE64URL_NOPAD.encode(&[7_u8; 32]);
     let data = ferrobase_testlog::private_tempdir();
-    report_of(&run(seed_cli(app.path(), data.path(), "test", &[]).env(SECRET_KEY_ENV, &key)));
+    report_of(&run(held_cli(app.path(), data.path(), "test", &[]).env(SECRET_KEY_ENV, &key)));
     assert!(!data.path().join("secret.key").exists(), "the key is in the environment only");
     let server = start_command(serve_command(app.path(), data.path()).env(SECRET_KEY_ENV, &key));
     assert_eq!(sign_in_status(&server, "ann@example.test", SEED_PASSWORD), 200);
     drop(server);
 
     let plain = ferrobase_testlog::private_tempdir();
-    report_of(&run(&mut seed_cli(app.path(), plain.path(), "test", &[])));
+    report_of(&run(&mut held_cli(app.path(), plain.path(), "test", &[])));
     let mode = std::fs::metadata(plain.path().join("secret.key")).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
@@ -538,7 +584,7 @@ fn cut_restore_directory() -> tempfile::TempDir {
 fn a_cut_restore_is_refused_before_any_removal() {
     let app = fixture_app();
     let data = cut_restore_directory();
-    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success(), "{}", stderr_of(&refused));
     assert!(stderr_of(&refused).contains("cut in the middle"), "{}", stderr_of(&refused));
     assert_eq!(std::fs::read_to_string(data.path().join("secret.key")).unwrap(), "restored key");
@@ -555,7 +601,7 @@ fn a_bad_setting_is_refused_before_any_removal() {
     std::fs::write(data.path().join("secret.key"), "a key").unwrap();
     std::fs::create_dir_all(data.path().join("files")).unwrap();
     std::fs::write(data.path().join("files/keep"), "a file").unwrap();
-    let refused = run(&mut seed_cli(app.path(), data.path(), "Bad_Name", &[]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "Bad_Name", &[]));
     assert!(!refused.status.success(), "{}", stderr_of(&refused));
     assert!(stderr_of(&refused).contains("seed_env_name"), "{}", stderr_of(&refused));
     assert_eq!(std::fs::read_to_string(data.path().join("secret.key")).ok().as_deref(), Some("a key"));
@@ -569,11 +615,11 @@ fn the_op_needs_the_production_flag() {
     let app = fixture_app();
     let data = ferrobase_testlog::private_tempdir();
     let _server = start_command(&mut serve_command(app.path(), data.path()));
-    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
     assert!(stderr_of(&refused).contains("production_seed_needed"), "{}", stderr_of(&refused));
     assert!(table(&db_of(data.path()), "users").is_empty(), "a refusal seeds nothing");
-    let report = report_of(&run(&mut seed_cli(app.path(), data.path(), "test", &["--production-seed"])));
+    let report = report_of(&run(&mut held_cli(app.path(), data.path(), "test", &["--production-seed"])));
     assert_eq!(report["state"], "done", "{report}");
     assert_eq!(column(&table(&db_of(data.path()), "users"), "email"), ["ann@example.test"]);
 }
@@ -585,7 +631,7 @@ fn the_op_refuses_another_app() {
     let _server = start_command(&mut serve_command(app.path(), data.path()));
     let other = fixture_app();
     let before = dump(&db_of(data.path()));
-    let refused = run(&mut seed_cli(other.path(), data.path(), "test", &[]));
+    let refused = run(&mut held_cli(other.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
     assert!(stderr_of(&refused).contains("seed_app_mismatch"), "{}", stderr_of(&refused));
     assert_eq!(dump(&db_of(data.path())), before, "a refusal seeds nothing");
@@ -599,7 +645,7 @@ fn the_op_refuses_another_app() {
 fn a_reload_during_a_run_waits_for_the_run() {
     let (app, data) = seeded();
     let (server, mut stdin, lines) = start_test_server(app.path(), data.path(), &["--test-hold-seed"]);
-    let mut first = seed_cli(app.path(), data.path(), "test", &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut first = held_cli(app.path(), data.path(), "test", &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     wait_line(&lines, "seed_run_held");
     let path = app.path().join(DEMO_SERVER);
     let code = std::fs::read_to_string(&path).unwrap();
@@ -614,7 +660,7 @@ fn a_reload_during_a_run_waits_for_the_run() {
     let report = report_of(&output);
     assert_eq!(report["state"], "done", "the reload waited for the run: {report}");
     wait_line(&lines, "reloaded");
-    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
+    let refused = run(&mut held_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
     assert!(stderr_of(&refused).contains("seed_reload_pending"), "{}", stderr_of(&refused));
 }
@@ -627,7 +673,7 @@ mod clock_inputs {
 
     /// `ferrobase seed` on a new data directory, with more variables in its environment; the run must succeed.
     fn seed_with(app: &Path, data: &Path, env: &[(&str, &str)]) {
-        let mut command = seed_cli(app, data, "test", &[]);
+        let mut command = held_cli(app, data, "test", &[]);
         command.envs(env.iter().copied());
         report_of(&run(&mut command));
     }
@@ -708,12 +754,12 @@ mod dates {
         let app = fixture_app();
         let data = ferrobase_testlog::private_tempdir();
         let db = db_of(data.path());
-        report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
+        report_of(&run(with_seed_clock(&mut held_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
         let (due, start, anchor, first) = dates_of(&db);
         assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_MARCH_15_PLUS_60, "2025-12-01", "2026-03-15"));
 
         // The direct run in place, on the seeded directory, with the later day of its own environment.
-        let report = report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-04-02", "60")));
+        let report = report_of(&run(with_seed_clock(&mut held_cli(app.path(), data.path(), "test", &[]), "2026-04-02", "60")));
         assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
         let (due, start, anchor, in_place) = dates_of(&db);
         // Three months before April 2026 is January 2026, day 1.
@@ -721,7 +767,7 @@ mod dates {
         assert!(in_place > first, "a new version: {first} then {in_place}");
 
         let _server = start_command(with_seed_clock(&mut serve_command(app.path(), data.path()), "2026-04-02", "-300"));
-        let report = report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
+        let report = report_of(&run(with_seed_clock(&mut held_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
         assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(3), Some("done")), "{report}");
         let (due, start, anchor, second) = dates_of(&db);
         // Three months before April 2026 is January 2026, day 1.

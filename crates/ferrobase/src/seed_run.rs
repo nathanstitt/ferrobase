@@ -155,8 +155,8 @@ pub(crate) struct FreshRun<'a> {
     pub push: PushSettings,
     /// The timer of the hook limits of the caller's start (`crate::hook_timer` of its settings): the seed pool and the
     /// writer of the run share it, as an in-place run shares the timer of its backend. It is the real clock, except in a
-    /// start of the tests with `serve --test-held-limits`, where a hook of the run ends by its work, never by the speed of the
-    /// machine.
+    /// start of the tests with `serve --test-held-limits` or `seed --test-held-limits`, where a hook of the run ends by
+    /// its work, never by the speed of the machine.
     pub timer: Arc<dyn HookTimer>,
 }
 
@@ -333,7 +333,7 @@ async fn fresh(inputs: &BackendInputs, dir: &Path, auth: FreshAuth, pool: FreshP
     let auth_inputs = &auth_inputs_on(dir, auth, source.clock())?;
     let mut settings = Settings { seed: Some(source.clone()), ..settings };
     settings.server_code.public_url = Some(auth_inputs.settings.public_url.clone());
-    let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit.time);
+    let base = seed_pool_settings(settings.server_code.pool(), source.clone(), true, limit.time);
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
@@ -391,7 +391,7 @@ async fn in_place(
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
-    let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit.time);
+    let base = seed_pool_settings(server_code.pool(), source.clone(), false, limit.time);
     let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));

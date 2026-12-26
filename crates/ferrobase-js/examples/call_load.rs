@@ -223,6 +223,7 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
         origin: Origin::new("call-load".to_string(), None),
         deadline: Instant::now() + Duration::from_secs(3600),
+        run_limit: None,
         cpu: None,
         events: events.into(),
         trace: ferrobase_js::TraceContext::capture(),
@@ -230,6 +231,7 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         permits: None,
         turn_limit: None,
         memory_bytes: None,
+        ahead: false,
     };
     if thread.begin(call).is_err() {
         eprintln!("the runtime thread ended");

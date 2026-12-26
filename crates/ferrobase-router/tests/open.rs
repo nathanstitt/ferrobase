@@ -168,6 +168,7 @@ impl World {
              [router.http]\nbind = \"127.0.0.1:0\"\n\n[apps]\none = \"{}\"\n\n\
              [plans.shared]\nshared = true\nset = {{ \"files.maxUploadMb\" = \"5\" }}\n\n\
              [plans.bigger]\nshared = true\nset = {{ \"files.maxUploadMb\" = \"50\" }}\n\n\
+             [plans.idle4]\nshared = true\nset = {{ \"serverCode.sharedIdleRuntimes\" = \"4\" }}\n\n\
              [plans.solo]\nshared = false\n\n[shards]\n{shards_toml}\n",
             bin.display(),
             app.display(),
@@ -423,6 +424,20 @@ async fn p2_a_shared_plan_fills_a_shard_then_starts_a_second() {
     }
     assert_eq!(world.opens(), vec![vec!["a", "b"], vec!["c"]]);
     assert_eq!(caps(&world.shards), ["2", "2"]);
+}
+
+/// P2 (fix round 1 of g105): an org counts its own MiB in the room of a shard. A `shard.memoryMb` of 480 MiB holds 3
+/// orgs of 160 MiB (`cap = 3`). An org of a plan with 4 idle runtimes counts 2 × 64 + 1 × 4 × 16 = 192 MiB: `a` (160)
+/// and `b` (192) use 352 MiB, so `c` (192) does not fit, and the placement starts a second shard for it before any open.
+#[tokio::test]
+async fn p2_an_org_with_more_idle_runtimes_counts_its_larger_memory() {
+    let world = World::start(Mode::Direct, "cap = 3\n[shards.set]\n\"shard.memoryMb\" = \"480\"\n", false).await;
+    for (n, (slug, plan)) in [("a", "shared"), ("b", "idle4"), ("c", "idle4")].into_iter().enumerate() {
+        world.ready(slug, plan, u8::try_from(n).unwrap() + 1).await;
+        world.get(slug).await.unwrap();
+    }
+    assert_eq!(world.opens(), vec![vec!["a", "b"], vec!["c"]], "the first shard has no room for 192 MiB more");
+    assert_eq!(world.open_count(), 3, "no open went to a shard that is full for the org");
 }
 
 /// P3: a plan that does not share gets a shard of its own (cap 1), and a shared org does not go there.

@@ -729,10 +729,8 @@ pub(crate) fn start_backend_with(
 ) -> Result<Backend, StartFailure> {
     let timer = crate::hook_timer(settings);
     // Before the database opens: a bundle that does not load leaves it as it was.
-    let pool_settings = inputs
-        .app
-        .pool_settings(settings.server_code.pool(&inputs.app), inputs.package_config.clone(), counts)
-        .map_err(StartFailure::Unchanged)?;
+    let pool_settings =
+        inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone(), counts).map_err(StartFailure::Unchanged)?;
     let pool = Pool::start_with_timer(inputs.bundle.clone(), Arc::new(inputs.app.schema.clone()), pool_settings, timer.clone())
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))
         .map_err(StartFailure::Unchanged)?;

@@ -98,6 +98,40 @@ fn write_and_build(server: &mut DevServer, app: &Path) -> Value {
     built
 }
 
+/// The value of the field `name` of the event line `line` (`name=value`, a whole token).
+fn field_of<'a>(line: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name}=");
+    line.split_whitespace().find_map(|token| token.strip_prefix(&prefix)).unwrap_or_else(|| panic!("no {name}: {line}"))
+}
+
+/// The settings event of server code of `server` (`RUST_LOG=info`).
+fn settings_line(server: &DevServer) -> String {
+    server.wait_stderr(|line| line.contains("server_code_settings"));
+    server.stderr_now().into_iter().find(|line| line.contains("server_code_settings")).unwrap_or_default()
+}
+
+/// T6b of the g105 fix wave: with no value, `dev` resolves the defaults of g105: 2 idle runtimes on each shared thread
+/// and 2 `after` runs for each shared thread (at most half of the places). `dev` has no flag and reads no key for them
+/// (only the route flags and `--always-reuse-runtimes`). The twin: `--always-reuse-runtimes` sets its own field and
+/// leaves the two defaults as they are.
+#[test]
+fn dev_resolves_the_defaults_of_idle_runtimes_and_after_runs() {
+    for (args, always) in [(&[][..], "false"), (&["--always-reuse-runtimes"][..], "true")] {
+        let (_dir, app, data) = dev_copy();
+        let mut command = dev_command(&app, &data);
+        command.args(args).env("RUST_LOG", "info");
+        let server = start_dev_command(command);
+        let line = settings_line(&server);
+        let threads: usize = field_of(&line, "shared_threads").parse().unwrap();
+        let places = field_of(&line, "shared_thread_memory_mb").parse::<usize>().unwrap()
+            / field_of(&line, "shared_call_memory_mb").parse::<usize>().unwrap();
+        let after = (2 * threads).min(threads * places / 2).max(1).to_string();
+        assert_eq!(field_of(&line, "shared_idle_runtimes"), "2", "{args:?}: {line}");
+        assert_eq!(field_of(&line, "after_hook_concurrency"), after, "{args:?}: {line}");
+        assert_eq!(field_of(&line, "always_reuse_runtimes"), always, "{args:?}: {line}");
+    }
+}
+
 #[test]
 fn the_ready_line_has_the_fields_of_the_spec() {
     let (_dir, app, data) = dev_copy();

@@ -58,13 +58,15 @@ pub fn free_with_cgroup(meminfo: &str, root: &Path, proc_cgroup: &str) -> Option
     Some(cgroup_free(root, proc_cgroup).map_or(available, |free| available.min(free)))
 }
 
-/// The need of a loaded idle pool of `settings` (ruling 23): one runtime of each write runtime and one call place of
-/// each shared thread. It is not a cap of the calls.
+/// The need of a loaded idle pool of `settings` (ruling 23): one runtime of each write runtime, and on each shared thread
+/// one call place for each runtime that the thread keeps (`PoolSettings::kept_runtimes`; g105), at least one (a call)
+/// and at most the places of the thread. It is not a cap of the calls.
 #[must_use]
 pub fn pool_need_bytes(settings: &ferrobase_js::PoolSettings) -> u64 {
     let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
     let runtimes = wide(settings.write_runtimes).saturating_mul(wide(settings.runtime.memory_bytes));
-    let calls = wide(settings.shared_threads).saturating_mul(wide(settings.shared_call_memory_bytes));
+    let places = settings.kept_runtimes().min(settings.places_of_a_thread()).max(1);
+    let calls = wide(settings.shared_threads).saturating_mul(wide(places)).saturating_mul(wide(settings.shared_call_memory_bytes));
     runtimes.saturating_add(calls)
 }
 

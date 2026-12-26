@@ -532,6 +532,82 @@ fn test_server_reads_the_call_limit_of_its_environment() {
     }
 }
 
+/// G105 (e): `test-server --always-reuse-runtimes` gives the pool the setting, and the start event of the settings of
+/// server code has it. The twin: with no flag it is false.
+#[test]
+fn test_server_takes_always_reuse_runtimes() {
+    let harness = harness();
+    for (more, expected) in [(&[][..], false), (&["--always-reuse-runtimes"][..], true)] {
+        let tmp = ferrobase_testlog::private_tempdir();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), &[("RUST_LOG", "info")], more, stderr);
+        server.end_stdin();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = text.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {text}"));
+        assert!(line.contains(&format!("always_reuse_runtimes={expected}")), "{more:?}: {line}");
+    }
+}
+
+/// The value of the field `name` of the event line `line` (`name=value`, a whole token).
+fn field_of<'a>(line: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name}=");
+    line.split_whitespace().find_map(|token| token.strip_prefix(&prefix)).unwrap_or_else(|| panic!("no {name}: {line}"))
+}
+
+/// Owner ruling 2 and controller ruling 1 of g105: with no env, `test-server` takes the defaults of `serve`, 2 idle
+/// runtimes on each shared thread and 2 `after` runs for each shared thread. The twin: the env values win, as in `serve`.
+#[test]
+fn test_server_takes_the_defaults_of_serve_for_idle_runtimes_and_after_runs() {
+    let harness = harness();
+    let given =
+        [("RUST_LOG", "info"), ("FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES", "3"), ("FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY", "5")];
+    for (env, by_default) in [(&[("RUST_LOG", "info")][..], true), (&given[..], false)] {
+        let tmp = ferrobase_testlog::private_tempdir();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), env, &[], stderr);
+        server.end_stdin();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = text.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {text}"));
+        let threads: usize = field_of(line, "shared_threads").parse().unwrap();
+        let (idle, after) = if by_default { ("2".to_string(), (2 * threads).to_string()) } else { ("3".to_string(), "5".to_string()) };
+        assert_eq!(field_of(line, "shared_idle_runtimes"), idle, "{env:?}: {line}");
+        assert_eq!(field_of(line, "after_hook_concurrency"), after, "{env:?}: {line}");
+    }
+}
+
+/// T5 of the g105 fix wave: the field `idleRuntimes` of `GET /_test/live` is the count of idle runtimes that each shared
+/// thread keeps in effect: the setting (2 by default, 3 when given), and with `--always-reuse-runtimes` every place of
+/// a thread, whatever the setting.
+#[test]
+fn the_live_idle_runtimes_are_the_effective_count() {
+    let harness = harness();
+    let given = [("RUST_LOG", "info"), ("FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES", "3")];
+    let plain = [("RUST_LOG", "info")];
+    for (more, env, case) in
+        [(&["--always-reuse-runtimes"][..], &given[..], "always"), (&[][..], &plain[..], "default"), (&[][..], &given[..], "given")]
+    {
+        let tmp = ferrobase_testlog::private_tempdir();
+        let log = tmp.path().join("stderr.log");
+        let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+        let mut server = start_test_server_with(&harness.app, &harness.web, tmp.path(), env, more, stderr);
+        let text = ureq::get(&format!("{}/_test/live", server.url)).call().unwrap().into_string().unwrap();
+        server.end_stdin();
+        let line = std::fs::read_to_string(&log).unwrap();
+        let line = line.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {line}"));
+        let places = field_of(line, "shared_thread_memory_mb").parse::<u64>().unwrap()
+            / field_of(line, "shared_call_memory_mb").parse::<u64>().unwrap();
+        let expected = match case {
+            "default" => 2,
+            "given" => 3,
+            _ => places,
+        };
+        let live: Value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{case}: {error}: {text}"));
+        assert_eq!(live["idleRuntimes"], json!(expected), "{case}: {live}");
+    }
+}
+
 /// Ruling 16 of g88: `test-server` reads the wall backstop of the call limit from its environment and from its flag
 /// `--call-wall-limit-ms`, as `serve` does; with neither it is three times the call limit of the environment. The start
 /// event of the settings of server code has the value. Mutation: the env name is not read → 3702 in the first case.

@@ -57,6 +57,12 @@ path = "tests/main.rs"
 name = "numbers"
 path = "tests/numbers/main.rs"
 
+# The real-clock measurements of G105 and G107 (ruling 5 of their plan): no test runs them, as their numbers depend on
+# the speed of the machine.
+[[example]]
+name = "after_burst"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 # `json`: `serve --log-format json` (spec 12.2 item 7).

@@ -1336,6 +1336,100 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     assert_eq!(server.names(), ["one"]);
 }
 
+/// The bundle of the burst test: two empty `after` hooks of a create of a note, each with a mark at its first turn, a
+/// public route with a mark at its first turn and then a gate `route` that holds the thread, and a top-level gate `load`
+/// that holds the one load that takes it. The first load of each thread runs before the test makes the gate, so it
+/// throws there; so does each load after the one that took the gate.
+const BURST: &str = "import { hooks, routes } from 'ferrobase:server'
+try { __test.block('load') } catch {}
+hooks.after('notes/notes', 'create', async () => { __test.mark('after') })
+hooks.after('notes/notes', 'create', () => { __test.mark('after') })
+routes.get('/ping', () => { __test.mark('route'); __test.block('route'); return Response.json({ ok: true }) }, { public: true })
+";
+
+/// G105, ruling 5: the cargo form of the burst bar. The load of the first `after` run holds the one shared thread at
+/// the gate `load`. Then the after runner gives places to as many runs as the cap of the class lets it (the other rows
+/// stay due), and a public route takes its place: each begin waits in the mailbox of the thread. The test opens the
+/// gate. The route must start before the loads of the queued `after` runs (the route class goes first), and no run is
+/// lost, fails (a start past its deadline ends `timeout`) or abandons its thread. The timer is held: no limit comes, so
+/// the order and the counts alone decide. The order is read from the thread: the task of each call records its own
+/// marks, so the marks of two calls can be in either order. The route holds the thread at its gate, and the loads that
+/// the thread made by then are those before the route and its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_starts_before_queued_after_loads_and_no_run_is_lost() {
+    // 4 notes, two hooks each: 8 runs. 4 fill the cap of `after` runs, 4 wait as due rows.
+    const NOTES: usize = 4;
+    const AFTER_CAP: usize = 4;
+    // No idle runtime: the gate holds a load, so each call must load its own runtime, also if the default changes.
+    let settings = PoolSettings { after_calls: AFTER_CAP, route_calls: 4, idle_runtimes: 0, ..settings() };
+    let server = server_with(SCHEMA, BURST, settings, HookLimits::default());
+    let load_gate = server.pool.shared_gate_for_tests(0, "load");
+    let ops = (0..NOTES).map(|index| insert_note(&format!("n{index}"), "burst", "alice")).collect();
+    server.write(&alice(), ops).unwrap();
+    seen(&server.pool, "block:load");
+    support::wait_for_shared(&server.pool, |counts| counts.begun_calls == 4);
+    assert_eq!((server.after.running(), server.after_rows().len()), (AFTER_CAP, 2 * NOTES));
+    let matched = match server.pool.find_route("notes", "GET", "/ping") {
+        ferrobase_js::RouteLookup::Found(found) => found,
+        other => panic!("GET /ping finds no route: {other:?}"),
+    };
+    let request = ferrobase_js::RouteRequest {
+        matched,
+        method: "GET".to_string(),
+        url: "https://app.test/ping".to_string(),
+        headers: Vec::new(),
+        caller: None,
+        client: None,
+        body: None,
+        request_id: "request-ping".to_string(),
+        session_slot: None,
+    };
+    let limits = ferrobase_js::RouteLimits {
+        call: Duration::from_secs(10),
+        call_wall: Duration::from_secs(30),
+        stream_call: Duration::from_secs(10),
+        wait: Duration::from_secs(5),
+    };
+    let pool = server.pool.clone();
+    let route = ferrobase_log::spawn_on(&tokio::runtime::Handle::current(), async move { pool.route(request, limits).await });
+    support::wait_for_shared(&server.pool, |counts| counts.begun_calls == 5);
+    let route_gate = server.pool.shared_gate_for_tests(0, "route");
+    // A load counts before the bundle runs: the load of the first run, at its gate, is in this count.
+    let loads = server.pool.shared_loads_for_tests(0);
+    load_gate.send(()).unwrap();
+    seen(&server.pool, "block:route");
+    let loads_to_route = server.pool.shared_loads_for_tests(0);
+    route_gate.send(()).unwrap();
+    let answer = match tokio::time::timeout(HANG_GUARD, route).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(error)) => panic!("the route task ended: {error}"),
+        Err(_) => panic!("the route did not answer in {HANG_GUARD:?}; counts {:?}", server.pool.counts()),
+    };
+    server.settle().await;
+    let marks: Vec<String> = server.pool.requests_for_tests().into_iter().filter(|text| text.starts_with("mark:")).collect();
+    let answer = match answer {
+        ferrobase_js::RouteResponse::Head { status, .. } => (status, String::new()),
+        ferrobase_js::RouteResponse::Error { status, code, .. } => (status, code),
+    };
+    // One assertion of all the parts: a red shows each part that differs, not only the first.
+    let outcome = (
+        loads_to_route,
+        answer,
+        server.pool.counts().abandoned,
+        server.after.after_failures(),
+        server.after_rows().len(),
+        marks.iter().filter(|text| *text == "mark:after").count(),
+    );
+    assert_eq!(
+        outcome,
+        (loads.map(|loads| loads + 1), (200, String::new()), 0, (0, 0), 0, 2 * NOTES),
+        "(loads of the thread when the route runs, the route answer, abandoned threads, failed runs and attempts, after \
+         rows left, after marks): the route starts right after the run whose load held the thread, before the loads of \
+         the queued after runs, and each run starts and ends clean; marks {marks:?}; events {:?}",
+        server.events.all()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hooked_write_of_an_after_hook_takes_a_server_session() {
     let server = server(

@@ -115,12 +115,14 @@ jobs.define('counted', async ({ job, db }) => {
 
 // The jobs of F5, F9, F10, F10b and F12. `name` is the row of the run, and the label of the job in the test. At the first
 // attempt only, the job waits at the gate `gate`, and then does `then`: `loop` (no end), `fill` (all memory), `panic` (a
-// panic in a primitive) or `tx` (a transaction that creates the note `note` and waits at its gate inside it). A run that
-// goes on writes the row `name` with its attempt.
+// panic in a primitive) or `tx` (a transaction that creates the note `note` and waits at its gate inside it; with
+// `before`, it waits at the gate `before` first, with no transaction open). A run that goes on writes the row `name`
+// with its attempt.
 jobs.define('work', async ({ payload, job, db }) => {
-    const spec: { name: string; gate?: string; then?: string; note?: string } = payload
+    const spec: { name: string; gate?: string; then?: string; note?: string; before?: string } = payload
     const first = job.attempt === 1
     if (spec.then === 'tx') {
+        if (first && spec.before) await __test.wait(spec.before)
         await db.transaction(async (tx) => {
             await tx.create('notes/notes', { id: spec.note, title: spec.name })
             if (first && spec.gate) await __test.wait(spec.gate)

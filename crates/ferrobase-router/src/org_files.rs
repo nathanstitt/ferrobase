@@ -100,11 +100,12 @@ pub enum Ceiling {
     Fixed(&'static str),
     /// `routes.calls`: half of the places of the shared threads, at least 1 (`server_code_settings.rs`).
     RouteCalls,
-    /// `serverCode.afterHookConcurrency`: half of the places of the shared threads, at least 1.
+    /// `serverCode.afterHookConcurrency`: two for each shared thread, at most half of the places of the shared threads,
+    /// at least 1.
     AfterHookConcurrency,
     /// `serverCode.jobConcurrency`: four for each shared thread, at least 1.
     JobConcurrency,
-    /// `serverCode.sharedIdleRuntimes`: the core's default for an app with a JS listener.
+    /// `serverCode.sharedIdleRuntimes`: the core's default.
     IdleRuntimes,
     /// `serverCode.callWallLimitMs`: the core's default for the effective `serverCode.callLimitMs` of the set
     /// ([`ferrobase_data::call_backstop`], ruling 16 of g88).
@@ -140,9 +141,8 @@ fn backstop_text(rule: BackstopRule, limit: &str) -> Option<String> {
 
 /// The process ceilings that are keys of an org (prep R-4): each bounds the memory, the CPU time, the connections or
 /// the work at one time that one org takes from the shared process. A file of the org could raise each of them, so the
-/// router always gives each in `set`. `serverCode.sharedIdleRuntimes` is pinned to the core's default for an app with a
-/// JS listener (ruling R-5-1): a package with a `listen` grant then has its idle runtime, and an org file cannot hold
-/// more runtimes in memory; an app with no listener also keeps one idle runtime. Not here: `serverCode.serverSessions`
+/// router always gives each in `set`. `serverCode.sharedIdleRuntimes` is pinned to the core's default (ruling R-5-1,
+/// g105): each app keeps its idle runtimes, and an org file cannot hold more runtimes in memory. Not here: `serverCode.serverSessions`
 /// (the shard's `writeRuntimes` bounds it) and the keys of level `Shard` (the shard gives them itself). The fixed
 /// defaults are those of the core (`ferrobase config show`; the test O2 compares them).
 pub const CEILINGS: &[(&str, Ceiling)] = &[
@@ -200,21 +200,27 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("writes.maxChangeBytes", Ceiling::Fixed("268435456")),
 ];
 
-/// The defaults of the core of the two `shard.org.*` sizes that the derived ceilings read.
-const CORE_SHARED_THREADS: u64 = 1;
+/// The default of the core of `shard.org.sharedThreads`. The derived ceilings and the memory of an org
+/// (`ShardsSettings::org_memory_mb`) read it.
+pub(crate) const CORE_SHARED_THREADS: u64 = 1;
 
 /// The default of the core of `shard.org.sharedCallMemoryMb`.
-const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
+pub(crate) const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
 
 /// The default of the core of `shard.org.sharedThreadMemoryMb`.
-const CORE_SHARED_THREAD_MEMORY_MB: u64 = 64;
+pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 64;
 
 /// The bound of the core of `routes.calls` and `serverCode.afterHookConcurrency`.
 const MOST_CALLS: u64 = 1_000_000;
 
-/// The core's `IDLE_RUNTIMES_WITH_LISTENERS` (`crates/ferrobase/src/server_code_settings.rs`): the default of
-/// `serverCode.sharedIdleRuntimes` for an app that can define a JS listener.
-const CORE_IDLE_RUNTIMES_WITH_LISTENERS: u64 = 1;
+/// The core's `DEFAULT_IDLE_RUNTIMES` (`crates/ferrobase-js/src/pool.rs`): the default of
+/// `serverCode.sharedIdleRuntimes`. The pin of the ceiling and the memory of an org (`ShardsSettings::org_memory_mb`)
+/// both read it, so the two follow one value; the test O2 compares it with the core's default.
+pub(crate) const CORE_IDLE_RUNTIMES: u64 = 2;
+
+/// The core's `AFTER_RUNS_PER_THREAD` (`crates/ferrobase-js/src/pool.rs`): the `after` runs at one time for
+/// each shared thread in the default of `serverCode.afterHookConcurrency`.
+const CORE_AFTER_RUNS_PER_THREAD: u64 = 2;
 
 /// The bound of the core of `serverCode.jobConcurrency`.
 const MOST_JOBS: u64 = 100_000;
@@ -490,16 +496,19 @@ pub fn ceiling_defaults(shards: &ShardsSettings) -> BTreeMap<&'static str, Strin
     let threads = size("shard.org.sharedThreads", CORE_SHARED_THREADS);
     let call = size("shard.org.sharedCallMemoryMb", CORE_SHARED_CALL_MEMORY_MB).max(1);
     let places = size("shard.org.sharedThreadMemoryMb", CORE_SHARED_THREAD_MEMORY_MB) / call;
-    let calls = (threads.saturating_mul(places) / 2).clamp(1, MOST_CALLS);
+    let half_of_the_places = threads.saturating_mul(places) / 2;
+    let calls = half_of_the_places.clamp(1, MOST_CALLS);
+    let after = CORE_AFTER_RUNS_PER_THREAD.saturating_mul(threads).min(half_of_the_places).clamp(1, MOST_CALLS);
     let jobs = threads.saturating_mul(4).clamp(1, MOST_JOBS);
     let mut defaults: BTreeMap<&'static str, String> = CEILINGS
         .iter()
         .filter_map(|(key, ceiling)| {
             let value = match ceiling {
                 Ceiling::Fixed(value) => (*value).to_string(),
-                Ceiling::RouteCalls | Ceiling::AfterHookConcurrency => calls.to_string(),
+                Ceiling::RouteCalls => calls.to_string(),
+                Ceiling::AfterHookConcurrency => after.to_string(),
                 Ceiling::JobConcurrency => jobs.to_string(),
-                Ceiling::IdleRuntimes => CORE_IDLE_RUNTIMES_WITH_LISTENERS.to_string(),
+                Ceiling::IdleRuntimes => CORE_IDLE_RUNTIMES.to_string(),
                 // A backstop follows the default of its limit, below.
                 Ceiling::CallWall | Ceiling::HookWall => return None,
             };

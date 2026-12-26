@@ -826,7 +826,7 @@ impl Operations {
         let settings = crate::package_settings::resolve_package_settings(&app, &dir.layers, &mut dir.registry)
             .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;
         let pool_settings = app
-            .pool_settings(dir.server_code.pool(&app), settings.config.clone(), &dir.counts)
+            .pool_settings(dir.server_code.pool(), settings.config.clone(), &dir.counts)
             .map_err(|error| OpRefused::new("plan_internal_error", format!("{error:#}")))?;
         let memory_need = crate::memory::pool_need_bytes(&pool_settings);
         let mut secret_keys: Vec<String> = dir.registry.secret_keys().map(String::from).collect();
@@ -1128,7 +1128,7 @@ impl Operations {
             }
             let app = &planned.new_app;
             let settings = app
-                .pool_settings(dir.server_code.pool(app), planned.package_config.clone(), &dir.counts)
+                .pool_settings(dir.server_code.pool(), planned.package_config.clone(), &dir.counts)
                 .map_err(|error| failed("load_failed", "load", format!("{error:#}")))?;
             let pool = backend::start_pool(loaded.server.clone(), app.schema.clone(), settings, dir.timer.clone())
                 .await

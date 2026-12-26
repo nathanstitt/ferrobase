@@ -224,7 +224,7 @@ impl Fixture {
 
     /// `ferrobase seed --production-seed --json` with no server.
     fn seed(&self) -> Run {
-        let mut command = ferrobase(&["seed", "--production-seed", "--json"]);
+        let mut command = ferrobase(&["seed", "--production-seed", "--json", "--test-held-limits"]);
         command.env("FERROBASE_HTTP_PUBLIC_URL", "http://127.0.0.1:1").arg("--app").arg(self.app()).arg("--data").arg(self.data());
         Run::of(&mut command)
     }

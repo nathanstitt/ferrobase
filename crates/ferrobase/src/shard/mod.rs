@@ -576,7 +576,7 @@ impl Shard {
                 )));
             }
         }
-        let need = need_mb(&self.inner.settings.org);
+        let need = need_mb(&self.inner.settings.org, &request.set);
         let boot = {
             let mut table = self.inner.table.lock().unwrap_or_else(PoisonError::into_inner);
             if table.stopping {
@@ -978,9 +978,10 @@ fn used_mb(table: &Table) -> u64 {
     open.chain(opening).fold(0, u64::saturating_add)
 }
 
-/// The memory that an org of the sizes `sizes` counts, in MiB: the need of its pool (`memory::pool_need_bytes`), one
-/// runtime of each write runtime and one call place of each shared thread. It counts limits, not use (ruling 12).
-fn need_mb(sizes: &OrgSizes) -> u64 {
+/// The memory that an org of the sizes `sizes` and the supervisor settings `set` counts, in MiB: the need of its pool
+/// (`memory::pool_need_bytes`), one runtime of each write runtime and, on each shared thread, one call place for each
+/// idle runtime that the org keeps (at least 1, at most the places of the thread). It counts limits, not use (ruling 12).
+fn need_mb(sizes: &OrgSizes, set: &BTreeMap<String, String>) -> u64 {
     const MIB: usize = 1024 * 1024;
     let pool = ferrobase_js::PoolSettings {
         write_runtimes: sizes.write_runtimes,
@@ -990,9 +991,23 @@ fn need_mb(sizes: &OrgSizes) -> u64 {
             ..ferrobase_js::RuntimeSettings::default()
         },
         shared_call_memory_bytes: sizes.shared_call_memory_mb.saturating_mul(MIB),
+        shared_thread_memory_bytes: sizes.shared_thread_memory_mb.saturating_mul(MIB),
+        idle_runtimes: idle_runtimes_of(set),
         ..ferrobase_js::PoolSettings::default()
     };
     crate::memory::pool_need_bytes(&pool).div_ceil(1024 * 1024)
+}
+
+/// The idle runtimes that an org keeps on each shared thread, as the check of an open can know them:
+/// `serverCode.sharedIdleRuntimes` of the supervisor's `set`, else the core's default (`DEFAULT_IDLE_RUNTIMES`). The
+/// effective settings of the org are not reachable here: the files of the org (its `.env`, its `ferrobase.toml`) are read
+/// in the boot, after this check. The router always gives the key in `set` (a ceiling, pinned to the default), and
+/// `set` is above the files of the org, so with the router the value of `set` is the effective one. A value that is not
+/// a number counts as the default; the boot refuses it.
+fn idle_runtimes_of(set: &BTreeMap<String, String>) -> usize {
+    set.get("serverCode.sharedIdleRuntimes")
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(crate::server_code_settings::DEFAULT_IDLE_RUNTIMES)
 }
 
 /// The clock time now, in ms since the Unix epoch.
@@ -1415,10 +1430,19 @@ mod tests {
         assert!(refused.contains("takes only the keys shard.*, convert.*"), "{refused}");
     }
 
-    /// Ruling 12: the need of an org of the default sizes: 2 write runtimes of 64 MiB and 1 call place of 16 MiB.
+    /// Ruling 12 and g105: the need of an org of the default sizes: 2 write runtimes of 64 MiB, and on its one shared
+    /// thread (4 places of 16 MiB) one call place for each idle runtime that it keeps, at least 1 and at most 4. The kept
+    /// count is `serverCode.sharedIdleRuntimes` of the supervisor's `set` (the router pins 2), else the core's default 2.
     #[test]
-    fn the_need_of_an_org() {
-        assert_eq!(need_mb(&OrgSizes::default()), 2 * 64 + 16);
+    fn the_need_of_an_org_counts_its_idle_runtimes() {
+        let set = |value: &str| BTreeMap::from([("serverCode.sharedIdleRuntimes".to_string(), value.to_string())]);
+        let sizes = OrgSizes::default();
+        assert_eq!(need_mb(&sizes, &BTreeMap::new()), 2 * 64 + 2 * 16, "no value in set: the core's default of 2");
+        assert_eq!(need_mb(&sizes, &set("2")), 2 * 64 + 2 * 16, "the router's pin");
+        assert_eq!(need_mb(&sizes, &set("0")), 2 * 64 + 16, "no idle runtime: still the place of one call");
+        assert_eq!(need_mb(&sizes, &set("3")), 2 * 64 + 3 * 16);
+        assert_eq!(need_mb(&sizes, &set("9")), 2 * 64 + 4 * 16, "no more than the 4 places of the thread");
+        assert_eq!(need_mb(&sizes, &set("x")), 2 * 64 + 2 * 16, "a value that is not a number (the boot refuses it): the default");
     }
 
     /// The Task 5 ruling I2: the total only grows, and a flush that comes late adds nothing twice.

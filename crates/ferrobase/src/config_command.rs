@@ -165,7 +165,7 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
         SecretCommand::Set { common, .. } | SecretCommand::Remove { common, .. } => (common, true),
         SecretCommand::List { common } => (common, false),
     };
-    let answer = secret_answer(&command, common, registry, wrote).await;
+    let answer = secret_answer(&command, common, registry, wrote, true).await;
     let ok = answer["ok"] == true;
     if common.json {
         return Outcome { code: u8::from(!ok), stdout: json_line(&answer), stderr: String::new() };
@@ -176,6 +176,9 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
     }
     Outcome { code: 0, stdout: secret_text(&command, &answer["result"]), stderr: String::new() }
 }
+
+/// The warning of a command that lists keys, for an app that does not load.
+const PACKAGE_KEYS_UNLISTED: &str = "the keys of the packages are not listed, as the app does not load";
 
 /// Adds the settings and secrets of each package of the app (`--app`, else the current directory) and of each operator
 /// package of the data directory (its stored manifest in `_packages`, plan 4c: a package that an operation installed) to
@@ -207,7 +210,8 @@ async fn with_package_keys(common: &ConfigCommon, registry: &Registry) -> anyhow
     Ok(registry)
 }
 
-async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool) -> Value {
+/// `warn_unlisted` is false for `config show`, which gives the warning of an app that does not load itself.
+async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool, warn_unlisted: bool) -> Value {
     // The manifests of the app are read for a package key only: a core secret needs none, and an app that does not load
     // must not stop it. A `list` goes on with the core keys and says why the package keys are missing.
     let registry = match command {
@@ -215,7 +219,9 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
         _ => match with_package_keys(common, &registry).await {
             Ok(with_packages) => with_packages,
             Err(error) if matches!(command, SecretCommand::List { .. }) => {
-                tracing::warn!("the keys of the packages are not listed, as the app does not load: {error:#}");
+                if warn_unlisted {
+                    tracing::warn!("{PACKAGE_KEYS_UNLISTED}: {error:#}");
+                }
                 registry
             }
             Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
@@ -339,7 +345,7 @@ async fn apply_stored(entries: &mut [Entry], common: &ConfigCommon, registry: &R
         return None;
     }
     let list = SecretCommand::List { common: common.clone() };
-    let answer = secret_answer(&list, common, registry.clone(), false).await;
+    let answer = secret_answer(&list, common, registry.clone(), false, false).await;
     let Some(views) = answer["result"]["secrets"].as_array().filter(|_| answer["ok"] == true) else {
         for entry in entries.iter_mut() {
             if let Entry::Secret { source: None, unread, .. } = entry {
@@ -362,9 +368,8 @@ async fn apply_stored(entries: &mut [Entry], common: &ConfigCommon, registry: &R
     None
 }
 
-/// The installed set of the app (`--app`, else the current directory) with the operator packages of the data directory, as
-/// a start loads it: a default that follows the packages (the idle runtimes of a `listen` grant, ruling 20 of plan 3c-2)
-/// is shown as the pool of `serve` takes it. A set that does not load gives no package and a warning: `serve` refuses it.
+/// The installed set of the app (`--app`, else the current directory) with the operator packages of the data directory, for
+/// the keys of the packages. A set that does not load gives no package and a warning, so the core keys are still listed.
 async fn installed_packages(common: &ConfigCommon) -> Vec<Package> {
     let dir = common.app.clone().unwrap_or_else(|| PathBuf::from("."));
     let load = async {
@@ -375,7 +380,7 @@ async fn installed_packages(common: &ConfigCommon) -> Vec<Package> {
         crate::app::installed_set(&dir, &mut BTreeSet::new(), &rust, &operator, Some(&common.data)).await
     };
     load.await.unwrap_or_else(|error: anyhow::Error| {
-        tracing::warn!("the defaults that follow the packages are shown for no package, as the app does not load: {error:#}");
+        tracing::warn!("{PACKAGE_KEYS_UNLISTED}: {error:#}");
         Vec::new()
     })
 }
@@ -432,7 +437,7 @@ fn failure(error: &anyhow::Error, json: bool) -> Outcome {
 struct Defaults {
     serve: ServeValues,
     code: ServerCodeSettings,
-    /// The settings of the pool of the installed set (`ServerCodeSettings::pool_of`).
+    /// The settings of the pool (`ServerCodeSettings::pool`).
     pool: ferrobase_js::PoolSettings,
     auth: AuthSettings,
     files: FileSettings,
@@ -480,7 +485,7 @@ pub(crate) fn entries_of(
     let backup = BackupSettings::resolve(layers, registry, data)?;
     let tls = TlsSettings::resolve(layers, registry)?;
     let backup_dir = BackupSettings::default_dir(data);
-    let pool = code.pool_of(packages);
+    let pool = code.pool();
     let defaults = Defaults { serve, code, pool, auth, files, mail, push, log, backup, tls, backup_dir };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, layers, registry, &defaults, packages)).collect();
     entries.extend(provider_secrets(layers, registry));
@@ -625,8 +630,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         // It follows `serverCode.sharedCallMemoryMb` and `serverCode.sharedThreadMemoryMb` (ruling 16 of user-sql-read).
         "serverCode.callMemoryMaxMb" => derived(json!(code.call_memory_max_mb)),
         "serverCode.sharedTurnLimitMs" => plain(millis(code.shared_turn_limit)),
-        // A JS package with a `listen` grant raises the default (ruling 20 of plan 3c-2).
-        "serverCode.sharedIdleRuntimes" => derived(json!(pool.idle_runtimes)),
+        "serverCode.sharedIdleRuntimes" => plain(json!(code.shared_idle_runtimes)),
         "serverCode.runtimeLoadLimitMs" => plain(millis(code.runtime_load_limit)),
         "serverCode.hookLimitMs" => plain(millis(code.hook_limit)),
         "serverCode.beforeCommitLimitMs" => plain(millis(code.before_commit_limit)),

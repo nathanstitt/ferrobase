@@ -460,6 +460,7 @@ async fn each_bundle_path_carries_the_step_modules() {
         "--env",
         "test",
         "--json",
+        "--test-held-limits",
     ]);
     seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
     common::seed::report_of(&common::seed::run(&mut seed));

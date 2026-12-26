@@ -379,6 +379,10 @@ enum Command {
         /// 127.0.0.1 with a free port; the ready line gives its port.
         #[command(flatten)]
         listeners: ferrobase::listener_settings::ListenerFlags,
+        /// Each shared thread keeps every runtime of a call that ended clean, and gives it to the next call: a fault of
+        /// server code that depends on module state shows at once. A dev and test setting; `serve` has no such flag.
+        #[arg(long)]
+        always_reuse_runtimes: bool,
         /// A setting, such as --set seed.clock=2026-03-15. Any number of times. A flag wins over the environment and
         /// package.json. In auth.urls.reset, verify, emailChange, invite, setup and oauthReturn a leading {origin} is
         /// http://127.0.0.1:<port> of this server, such as --set 'auth.urls.invite={origin}/invite#token={token}'.
@@ -590,6 +594,10 @@ enum Command {
         /// Print the report as one JSON document.
         #[arg(long)]
         json: bool,
+        /// A test setting (feature `test-support`): no hook limit, call limit or turn limit of the seed comes by real time.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_held_limits: bool,
     },
 }
 
@@ -999,6 +1007,10 @@ struct DevRunArgs {
     /// 127.0.0.1 with a free port, which the line listener_bound of the log gives; a restart keeps the port.
     #[command(flatten)]
     listeners: ferrobase::listener_settings::ListenerFlags,
+    /// Each shared thread keeps every runtime of a call that ended clean, and gives it to the next call: a fault of
+    /// server code that depends on module state shows at once. A dev and test setting; `serve` has no such flag.
+    #[arg(long)]
+    always_reuse_runtimes: bool,
     /// Seed the database at the start. An empty database gets the snapshot of the environment (made one time in
     /// <app>/.ferrobase/cache/seed); a database with data gets an in-place run of the seeds, which sets back the rows
     /// that a seed owns and touches no other row. A backend restart of the session does not seed again.
@@ -2128,7 +2140,7 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, call_wall_limit_ms, listeners, set } => {
+        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, call_wall_limit_ms, listeners, always_reuse_runtimes, set } => {
             let server_code = ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() };
             ferrobase::test_server::run(ferrobase::test_server::TestServerArgs {
                 app,
@@ -2137,6 +2149,7 @@ async fn run(
                 trusted_proxy,
                 server_code,
                 listeners,
+                always_reuse_runtimes,
                 set,
             })
             .await
@@ -2193,6 +2206,7 @@ async fn run(
                 routes,
                 call_wall_limit_ms,
                 listeners,
+                always_reuse_runtimes,
                 seed,
                 env,
                 ..
@@ -2204,14 +2218,11 @@ async fn run(
             // layers, with the env and the `.env` file.
             flags.extend(listeners.flags());
             let auth = ferrobase::AuthStart { flags, set, env_file, config: None, no_config: true };
-            let settings = ferrobase::Settings {
-                auth,
-                allow_acl,
-                server_code: ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() }
-                    .settings()?,
-                js_listener_defaults: true,
-                ..ferrobase::Settings::default()
-            };
+            let flag_code = ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() };
+            // A flag of `dev` alone: no key of the layers gives it.
+            let server_code = ferrobase::ServerCodeSettings { always_reuse_runtimes, ..flag_code.settings()? };
+            let settings =
+                ferrobase::Settings { auth, allow_acl, server_code, js_listener_defaults: true, ..ferrobase::Settings::default() };
             let args = ferrobase::dev::DevArgs {
                 app,
                 data,
@@ -2279,9 +2290,28 @@ async fn run(
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,
-        Command::Seed { data, app, env, production_seed, seed_limit_ms, json } => {
+        Command::Seed {
+            data,
+            app,
+            env,
+            production_seed,
+            seed_limit_ms,
+            json,
+            #[cfg(feature = "test-support")]
+            test_held_limits,
+        } => {
             let limit = seed_limit_ms.map(std::time::Duration::from_millis);
-            ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs { data, app, env, production_seed, json, limit }).await
+            ferrobase::seed_command::run(ferrobase::seed_command::SeedArgs {
+                data,
+                app,
+                env,
+                production_seed,
+                json,
+                limit,
+                #[cfg(feature = "test-support")]
+                held_limits: test_held_limits,
+            })
+            .await
         }
         Command::Push { command } => {
             let (data, json, command) = command.into_parts();
