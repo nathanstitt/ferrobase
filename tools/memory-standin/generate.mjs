@@ -10,8 +10,9 @@ import { join } from 'node:path'
 // (the log event `runtime_memory_loaded`) to about 8 MiB; change it when the engine counts the code differently.
 const PACKAGES = [
     { name: 'core', modules: 145, collections: ['items', 'tags', 'folders', 'activity'] },
-    // A small package: one module adds about 50 KiB.
-    { name: 'extra', modules: 1, collections: ['entries'] },
+    // The size chosen for one typical TinyCld package: this adds about 1.5 MiB to the loaded size of a runtime
+    // (measured on a Mac: 8,235 KiB to 9,735 KiB), so that its effect on the resident size is above the noise.
+    { name: 'extra', modules: 30, collections: ['entries'] },
 ]
 // The functions of one module.
 const FUNCTIONS = 24
