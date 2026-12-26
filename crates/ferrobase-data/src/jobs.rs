@@ -469,13 +469,13 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                         changed
                     }
                     None => tx.execute(
-                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
+                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'running'",
                         params![id, run_at_ms, capped(&error), now_ms],
                     ),
                 },
                 JobEnd::Failed { error } => tx
                     .execute(
-                        "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+                        "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'running'",
                         params![id, capped(&error), now_ms],
                     )
                     .and_then(|changed| redact_after(&tx, &id).map(|()| changed)),
@@ -488,7 +488,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                     }
                     None => tx.execute(
                         "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4, attempts = max(attempts - 1, 0) \
-                         WHERE id = ?1",
+                         WHERE id = ?1 AND state = 'running'",
                         params![id, run_at_ms, capped(&error), now_ms],
                     ),
                 },
@@ -526,7 +526,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
     Ok(answer)
 }
 
-/// The id of the waiting twin of the row `id`: a waiting job with the same package, name and key (spec 11.2 makes one
+/// The id of the waiting twin of the running row `id`: a waiting job with the same package, name and key (spec 11.2 makes one
 /// while the row runs). The key means "at most one job waiting", so the row cannot wait again beside it. A twin is
 /// always of the kind of the row.
 fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
@@ -534,7 +534,7 @@ fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>>
         "SELECT twin.id FROM _jobs AS row JOIN _jobs AS twin \
          ON twin.kind = row.kind AND twin.package = row.package AND twin.name = row.name AND twin.key = row.key \
          AND twin.state = 'waiting' AND twin.id <> row.id \
-         WHERE row.id = ?1 AND row.key IS NOT NULL",
+         WHERE row.id = ?1 AND row.state = 'running' AND row.key IS NOT NULL",
         [id],
         |row| row.get(0),
     )

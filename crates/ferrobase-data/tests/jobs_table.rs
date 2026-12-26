@@ -588,6 +588,34 @@ fn an_end_failed_redacts_an_after_row_only() {
     assert_eq!(kept(&fx.db, "job-end"), row_of(PRIVATE, 0, "boom"));
 }
 
+/// A stale end, of a row that does not run, changes and redacts nothing. The keyed row has a waiting twin, which is the
+/// other path of a retry. The twin of the test is `an_end_failed_redacts_an_after_row_only`, on rows that run.
+#[test]
+fn an_end_of_a_row_that_does_not_run_changes_nothing() {
+    let fx = open();
+    insert_private(&fx, "after-waiting", "after", "waiting");
+    insert_private(&fx, "job-failed", "job", "failed");
+    let keyed = fx.db.enqueue_job(&origin("a"), job("j", Some("k"), 0), None).unwrap();
+    fx.db.claim_job(JobKind::Job, "[]").unwrap().expect("a due job");
+    fx.db.enqueue_job(&origin("b"), job("j", Some("k"), 0), None).unwrap();
+    fx.db.end_job(&keyed, JobEnd::Failed { error: "boom".to_string() }).unwrap();
+    let before = kinds(&fx);
+    for id in ["after-waiting", "job-failed", keyed.as_str()] {
+        let ends = [
+            JobEnd::Failed { error: "stale".to_string() },
+            JobEnd::Retry { run_at_ms: NOW, error: "stale".to_string() },
+            JobEnd::Again { run_at_ms: NOW, error: "stale".to_string() },
+        ];
+        for end in ends {
+            assert_eq!(fx.db.end_job(id, end).unwrap(), None, "{id}");
+        }
+    }
+    assert_eq!(kinds(&fx), before);
+    assert_eq!(kept(&fx.db, "after-waiting"), row_of(PRIVATE, 1, "broken"));
+    assert_eq!(kept(&fx.db, "job-failed"), row_of(PRIVATE, 0, "broken"));
+    assert_eq!(kept(&fx.db, &keyed), row_of("{}", 0, "boom"));
+}
+
 /// G144: the recovery redacts a cut `after` row that it fails at its limit, and keeps one that waits again.
 #[test]
 fn the_recovery_redacts_an_after_row_at_its_limit() {
