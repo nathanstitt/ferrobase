@@ -15,6 +15,7 @@ use ferrobase_sync::{
     rooms::AppendOptions,
     test_support::{CORE_SCHEMA, HANG_GUARD, test_id},
 };
+use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 
 use crate::server_code::{self, Built};
@@ -195,6 +196,26 @@ async fn a_run_whose_place_is_from_before_a_swap_records_nothing() {
     scene.ended(1).await;
     assert_eq!(scene.runs(), vec![(1, 0)]);
     assert_eq!(scene.built.server.hub.rooms().trigger_tried(&document("d1")), 0);
+}
+
+/// The wait of `/_test/jobs-idle` for the triggers: a timer that is not due holds it not, and a due one holds it until
+/// its job is enqueued, also while the writer is in the pass.
+#[tokio::test]
+async fn the_idle_wait_of_the_triggers_ends_after_the_due_job_is_enqueued() {
+    let scene = scene("").await;
+    scene.append(7).await;
+    let rooms = scene.built.server.hub.rooms();
+    guard("idle with a timer that is not due", rooms.triggers_idle()).await;
+    assert_eq!(rooms.trigger_passes(), 0);
+    let gate = rooms.hold_next_trigger_enqueue();
+    scene.advance(DELAY);
+    let mut idle = std::pin::pin!(rooms.triggers_idle());
+    assert!(idle.as_mut().now_or_never().is_none(), "a trigger is due");
+    guard("the pass", gate.reached()).await;
+    assert!(idle.as_mut().now_or_never().is_none(), "the pass has not enqueued the job");
+    gate.release();
+    guard("idle", idle).await;
+    assert_eq!(rooms.trigger_passes(), 1);
 }
 
 /// G1: three appends inside the delay make one job, with `fromSeq` 0 and `seq` 3.
@@ -429,15 +450,17 @@ async fn a_busy_read_of_an_append_starts_the_delay() {
 /// Another failure of that read is logged, with the document and the code only.
 #[tokio::test]
 async fn a_failed_read_of_an_append_is_logged() {
-    let scene = scene_with_d2().await;
-    let rooms = scene.built.server.hub.rooms();
-    rooms.fail_next_trigger_read(false);
-    let (captured, ()) = ferrobase_testlog::capture_async(async {
-        // The runtime has one thread, so the capture gets the events of the writer task, which started before it.
+    // The capture starts before the scene: a task keeps the subscriber of the code that spawns it, so a writer task
+    // that starts before the capture sends its events to the global subscriber of another test, when one is installed.
+    let (captured, scene) = ferrobase_testlog::capture_async(async {
+        let scene = scene_with_d2().await;
+        scene.built.server.hub.rooms().fail_next_trigger_read(false);
         scene.transaction_append("d2", 7);
         scene.passes(1).await;
+        scene
     })
     .await;
+    let rooms = scene.built.server.hub.rooms();
     let events = captured.events_named("the append of a trigger was not read");
     assert_eq!(events.len(), 1, "{:?}", captured.events);
     assert_eq!(events[0].level, tracing::Level::WARN);

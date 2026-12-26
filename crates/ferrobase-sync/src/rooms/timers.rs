@@ -67,6 +67,11 @@ impl Timers {
         self.running.contains_key(document)
     }
 
+    /// True when a timer ends at `at_ms` or before it.
+    pub(crate) fn ends_by(&self, at_ms: i64) -> bool {
+        self.running.values().any(|(_, _, end)| *end <= at_ms)
+    }
+
     /// The time when the timer of `document` ends.
     #[cfg(feature = "test-support")]
     pub(crate) fn deadline(&self, document: &DocumentId) -> Option<i64> {

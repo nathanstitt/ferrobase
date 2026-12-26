@@ -412,6 +412,7 @@ impl Instance {
                 cron: cron.as_ref().map(Arc::downgrade),
                 clock: harness.clock,
                 auth: mail.clone(),
+                hub: Arc::downgrade(&hub),
             };
             test_server::control_router(Arc::new(running), port)
         });

@@ -963,10 +963,11 @@ pub(crate) fn open_backend_checking(
     if settings.test.hold_yjs_append {
         options.yjs_append_hold = Some(Box::new(wait_for_stdin_in_yjs_append));
     }
-    // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers; the limits of the hooks
-    // stay on the timer (ruling 27).
+    // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers, and the clock of the
+    // Yjs rooms (the delay of a `yjs.onAppend` trigger); the limits of the hooks stay on the timer (ruling 27).
     if let Some(harness) = harness {
         options.clock = harness.clock.clone();
+        hub.attach_clock(harness.clock.clone());
     }
     // A fresh seed run: the writer's ids and the clock of the jobs, the files and the timers come from the seed source
     // (`Database::open` refuses a source whose clock is not the clock of the options).

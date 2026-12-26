@@ -33,7 +33,10 @@ export interface TestServer {
      */
     fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
-        /** Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. */
+        /**
+         * Resolves when no schedule is due, no `yjs.onAppend` trigger is due, no job runs and no job is due at the time of
+         * the server's clock.
+         */
         idle(): Promise<void>
     }
     readonly hooks: {

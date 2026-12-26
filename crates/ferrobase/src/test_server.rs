@@ -25,6 +25,7 @@ use axum::{
 use ferrobase_auth::{Actor, Auth, AuthError, ops, ops::UserCreate, random};
 use ferrobase_data::ShiftedClock;
 use ferrobase_js::{Cron, Jobs, Pool};
+use ferrobase_sync::server::Hub;
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
@@ -244,6 +245,8 @@ pub(crate) struct Running {
     pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) clock: Arc<ShiftedClock>,
     pub(crate) auth: Arc<Auth>,
+    /// Its rooms hold the `yjs.onAppend` triggers.
+    pub(crate) hub: Weak<Hub>,
 }
 
 impl Control for Running {
@@ -252,7 +255,7 @@ impl Control for Running {
     }
 
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let (jobs, cron) = (self.jobs.clone(), self.cron.clone());
+        let (jobs, cron, hub) = (self.jobs.clone(), self.cron.clone(), self.hub.clone());
         // A task that ended with the server ends the wait. A request holds the tasks until it answers, so a stop that comes
         // while a test still waits stops the runner at the end of that request.
         Box::pin(async move {
@@ -264,11 +267,16 @@ impl Control for Running {
                 },
                 None => None,
             };
+            let Some(hub) = hub.upgrade() else { return };
+            // The schedules and the due triggers of `yjs.onAppend`: each of them can add a job.
             let idle = |cron: &Option<Arc<Cron>>| -> Pin<Box<dyn Future<Output = ()> + Send>> {
-                match cron {
-                    Some(cron) => Box::pin(cron.idle()),
-                    None => Box::pin(std::future::ready(())),
-                }
+                let (cron, hub) = (cron.as_ref().map(|cron| cron.idle()), hub.clone());
+                Box::pin(async move {
+                    if let Some(cron) = cron {
+                        cron.await;
+                    }
+                    hub.rooms().triggers_idle().await;
+                })
             };
             if !until_quiet(|| idle(&cron), || jobs.idle(), IDLE_ROUNDS).await {
                 tracing::warn!(

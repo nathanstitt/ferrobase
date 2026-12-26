@@ -17,6 +17,7 @@ use ferrobase_data::{
     yjs::{DocTarget, DocumentId, StoreError, YjsTrigger, trigger_job_name},
 };
 use serde_json::json;
+use tokio::sync::watch;
 
 use super::{Room, Rooms, locked, timers::Timers};
 use crate::server::blocking;
@@ -30,12 +31,23 @@ pub(crate) struct Triggers {
     code: OnceLock<CodeSlot>,
     timers: Mutex<Timers>,
     /// The documents that the writer enqueues now.
-    due: Mutex<Vec<DocumentId>>,
+    due: Mutex<Due>,
+    /// Sent at each change of the timers and of `due`, for `triggers_idle`.
+    moved: watch::Sender<()>,
     /// The documents whose enqueue waits for the end of a job.
     deferred: Mutex<HashSet<DocumentId>>,
     /// Set by `queue_pending_triggers_at_start`; the writer takes it.
     scan: AtomicBool,
     tried: Mutex<Tried>,
+}
+
+/// The work of the writer on due triggers.
+#[derive(Default)]
+struct Due {
+    /// The documents that wait for the writer.
+    queued: Vec<DocumentId>,
+    /// The passes that the writer took and has not ended.
+    firing: usize,
 }
 
 /// For each document whose job ran with the server code of now: the sequence that its runs saw or made. A document with
@@ -129,8 +141,36 @@ impl Rooms {
         trigger_of(&triggers, target).map(|trigger| trigger.delay.unwrap_or(self.limits().append_delay))
     }
 
+    /// Resolves when no trigger is due at the time of the rooms' clock: no timer that has ended has its pass still to
+    /// do. A job that the pass enqueued is the job runner's. `ferrobase test-server` waits for this.
+    pub async fn triggers_idle(&self) {
+        let mut moved = self.triggers.moved.subscribe();
+        loop {
+            moved.borrow_and_update();
+            if self.no_trigger_due() || moved.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn no_trigger_due(&self) -> bool {
+        let now_ms = i64::try_from(self.now().as_millis()).unwrap_or(i64::MAX);
+        // The timers' lock is held while the due list is read: a document goes from one to the other under it.
+        let timers = locked(&self.triggers.timers);
+        !timers.ends_by(now_ms) && {
+            let due = locked(&self.triggers.due);
+            due.queued.is_empty() && due.firing == 0
+        }
+    }
+
+    /// Something that `no_trigger_due` reads has changed.
+    fn triggers_moved(&self) {
+        self.triggers.moved.send_replace(());
+    }
+
     fn start_trigger(&self, document: &DocumentId, delay: Duration) {
         Timers::start(&self.triggers.timers, self, document, delay, Rooms::trigger_due);
+        self.triggers_moved();
         self.notify_changed();
     }
 
@@ -209,24 +249,32 @@ impl Rooms {
     }
 
     fn trigger_due(&self, document: DocumentId, number: u64) {
-        if locked(&self.triggers.timers).ended(&document, number) {
+        let mut timers = locked(&self.triggers.timers);
+        if timers.ended(&document, number) {
             self.queue_trigger(document);
         }
     }
 
     fn queue_trigger(&self, document: DocumentId) {
-        locked(&self.triggers.due).push(document);
+        locked(&self.triggers.due).queued.push(document);
         self.wake.notify_one();
     }
 
-    /// The documents whose job the writer enqueues now.
+    /// The documents whose job the writer enqueues now; it calls `fire_trigger` for each.
     pub(crate) fn take_triggers(&self) -> Vec<DocumentId> {
-        std::mem::take(&mut *locked(&self.triggers.due))
+        let mut due = locked(&self.triggers.due);
+        due.firing += due.queued.len();
+        std::mem::take(&mut due.queued)
     }
 
-    /// True when a trigger timer of `document` ran: a park enqueues its job now.
+    /// True when a trigger timer of `document` ran: a park enqueues its job now, with `fire_trigger`.
     pub(crate) fn stop_trigger(&self, document: &DocumentId) -> bool {
-        locked(&self.triggers.timers).stop(document)
+        let mut timers = locked(&self.triggers.timers);
+        let ran = timers.stop(document);
+        if ran {
+            locked(&self.triggers.due).firing += 1;
+        }
+        ran
     }
 
     /// The job of the trigger of `document` ended: appends during it get one more job. A timer that runs does it at its
@@ -237,8 +285,14 @@ impl Rooms {
         }
     }
 
-    /// One trigger pass of `document`, on the writer task.
+    /// One trigger pass of `document`, on the writer task, after `take_triggers` or `stop_trigger`.
     pub(crate) async fn fire_trigger(&self, document: DocumentId) {
+        self.trigger_pass(document).await;
+        locked(&self.triggers.due).firing -= 1;
+        self.triggers_moved();
+    }
+
+    async fn trigger_pass(&self, document: DocumentId) {
         let Ok(database) = self.database() else { return };
         let (triggers, request_id) = (self.triggers_of_code(), self.new_version_id());
         // Before the enqueue: a job that ends during it finds the document.
