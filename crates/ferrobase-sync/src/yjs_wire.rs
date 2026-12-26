@@ -122,13 +122,14 @@ impl WireError {
 ///
 /// # Errors
 /// [`WireError::Short`] for fewer than 25 bytes, [`WireError::UnknownKind`] for a kind byte that no kind has.
-pub fn decode_frame(bytes: &[u8]) -> Result<YjsFrame, WireError> {
-    let Some((header, payload)) = bytes.split_first_chunk::<HEADER_BYTES>() else { return Err(WireError::Short(bytes.len())) };
+pub fn decode_frame(bytes: &Bytes) -> Result<YjsFrame, WireError> {
+    let Some((header, _)) = bytes.split_first_chunk::<HEADER_BYTES>() else { return Err(WireError::Short(bytes.len())) };
     let kind = FrameKind::from_byte(header[0]).ok_or(WireError::UnknownKind(header[0]))?;
     let (document, seq) = header[1..].split_at(16);
     let document: [u8; 16] = document.try_into().map_err(|_| WireError::Short(bytes.len()))?;
     let seq: [u8; 8] = seq.try_into().map_err(|_| WireError::Short(bytes.len()))?;
-    Ok(YjsFrame { kind, document, seq: u64::from_be_bytes(seq), payload: Bytes::copy_from_slice(payload) })
+    // A slice of the frame and no copy, so that the members of a room share one large update (ruling 84).
+    Ok(YjsFrame { kind, document, seq: u64::from_be_bytes(seq), payload: bytes.slice(HEADER_BYTES..) })
 }
 
 /// The bytes of `frame`: the header, then the payload.

@@ -97,15 +97,27 @@ impl OpenRefusal {
 }
 
 /// The answer of an open that joined the room: its `state_reply`, and the awareness snapshot that goes after it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Joined {
     /// The document sequence that the reply covers.
     pub seq: u64,
     /// The payload of the `state_reply`.
-    pub payload: Vec<u8>,
+    pub(crate) reply: Reply,
     /// The awareness states of the room at the join (spec 12.5), as awareness updates that each fit in one frame. Empty
     /// when the room has no state.
     pub awareness: Vec<Vec<u8>>,
+}
+
+/// The payload of a `state_reply`, as the [`ByteBound`] of its connection takes it (ruling 84).
+#[derive(Debug)]
+pub(crate) enum Reply {
+    /// It goes in one frame.
+    Whole(Bytes),
+    /// It goes in chunks, and the bound counts it.
+    Chunked(Bytes, Charge),
+    /// It goes in chunks and does not fit in the bound now: its length. The server does not keep it; the open runs
+    /// again when the bound has room.
+    Waits(u64),
 }
 
 /// Closes a connection with `fell_behind` (ruling 44): the hub drops it from its index, as for a commit feed that is
@@ -126,8 +138,9 @@ impl std::fmt::Debug for Closer {
     }
 }
 
-/// The bytes of the room frames that wait for one connection, and their bound (ruling 83): 2 x
-/// `yjs.maxTransferBytes`.
+/// The bytes that wait for one connection, and their bound (rulings 83 and 84): `yjs.maxStateBytes` + 2 x
+/// `yjs.maxTransferBytes`. They are the room frames that did not go out, and the payload of each chunked transfer that
+/// the server sends, until its last `chunk_ack`.
 #[derive(Debug)]
 pub struct ByteBound {
     used: AtomicU64,
@@ -140,14 +153,51 @@ impl ByteBound {
     pub fn new(max: u64) -> Arc<ByteBound> {
         Arc::new(ByteBound { used: AtomicU64::new(0), max })
     }
+
+    /// Counts `len` bytes, until the drop of the charge; `None` when they would pass the bound.
+    pub(crate) fn charge(self: &Arc<Self>, len: u64) -> Option<Charge> {
+        let counted =
+            self.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(len).filter(|used| *used <= self.max));
+        counted.is_ok().then(|| Charge { len, bound: self.clone() })
+    }
+
+    /// True when `len` more bytes stay in the bound.
+    pub(crate) fn fits(&self, len: u64) -> bool {
+        self.used.load(Ordering::SeqCst).checked_add(len).is_some_and(|used| used <= self.max)
+    }
 }
 
-/// A frame of a room that waits for one connection: in its queue, in the hold of its room, or behind a `state_reply`.
-/// Its bytes are shared by the members of the room, and count against the [`ByteBound`] of its connection until the drop.
+/// Bytes that count against a [`ByteBound`] until the drop.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    len: u64,
+    bound: Arc<ByteBound>,
+}
+
+impl Charge {
+    /// The same charge for `len` bytes, when `len` is less than what it holds.
+    pub(crate) fn shrink(mut self, len: u64) -> Charge {
+        if len < self.len {
+            self.bound.used.fetch_sub(self.len - len, Ordering::SeqCst);
+            self.len = len;
+        }
+        self
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.bound.used.fetch_sub(self.len, Ordering::SeqCst);
+    }
+}
+
+/// A frame of a room that waits for one connection: in its queue, in the hold of its room, behind a `state_reply`, or on
+/// its way to the socket. Its bytes are shared by the members of the room, and count against the [`ByteBound`] of its
+/// connection until the drop.
 #[derive(Debug)]
 pub struct RoomFrame {
     bytes: Bytes,
-    bound: Arc<ByteBound>,
+    charge: Charge,
 }
 
 impl RoomFrame {
@@ -156,11 +206,10 @@ impl RoomFrame {
     pub fn bytes(&self) -> &Bytes {
         &self.bytes
     }
-}
 
-impl Drop for RoomFrame {
-    fn drop(&mut self) {
-        self.bound.used.fetch_sub(len_of(&self.bytes), Ordering::SeqCst);
+    /// The charge of the frame, for `len` bytes of it: the payload that a chunked transfer of the frame keeps.
+    pub(crate) fn into_charge(self, len: u64) -> Charge {
+        self.charge.shrink(len)
     }
 }
 
@@ -215,15 +264,11 @@ impl RoomConn {
     /// Counts `bytes` against the byte bound of the connection. Past the bound it gives `None` and closes the connection
     /// with `fell_behind` (ruling 83).
     pub(crate) fn count(&self, bytes: Bytes) -> Option<RoomFrame> {
-        let len = len_of(&bytes);
-        let max = self.waiting.max;
-        let counted =
-            self.waiting.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(len).filter(|used| *used <= max));
-        if counted.is_err() {
+        let Some(charge) = self.waiting.charge(len_of(&bytes)) else {
             self.fell_behind();
             return None;
-        }
-        Some(RoomFrame { bytes, bound: self.waiting.clone() })
+        };
+        Some(RoomFrame { bytes, charge })
     }
 
     /// Closes the connection with `fell_behind`: the frames of a room for it fill its queue (ruling 44).
@@ -312,6 +357,10 @@ struct Hooks {
     recheck_fault: Mutex<Option<access::RecheckFault>>,
     /// The gate that the answer of the next open waits at, after the join (`hold_next_open_answer`).
     held_open_answer: Mutex<Option<LoadGate>>,
+    /// The opens that a connection answered.
+    answered_opens: std::sync::atomic::AtomicUsize,
+    /// The gate that the next join with a batch in progress waits at before it loads its copy (`hold_next_join_copy`).
+    held_join_copy: Mutex<Option<LoadGate>>,
     /// Woken at each change of the state of a room, for `until`.
     changed: Arc<tokio::sync::Notify>,
 }
@@ -933,6 +982,13 @@ impl Rooms {
         self.notify_changed();
     }
 
+    /// Counts an open that a connection answered (a test reading).
+    pub(crate) fn count_answered_open(&self) {
+        #[cfg(feature = "test-support")]
+        self.hooks.answered_opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify_changed();
+    }
+
     /// Counts a text pass that ended (a test reading).
     fn count_text_pass(&self) {
         #[cfg(feature = "test-support")]
@@ -1171,6 +1227,28 @@ impl Rooms {
         let gate = LoadGate::new();
         *locked(&self.hooks.held_open_answer) = Some(gate.clone());
         gate
+    }
+
+    /// The opens that connections answered so far (a test reading).
+    #[must_use]
+    pub fn answered_opens(&self) -> usize {
+        self.hooks.answered_opens.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next join with a batch in progress waits at the gate that this gives, under the work lock of its room, before
+    /// it loads its copy of the committed state (a test hook).
+    pub fn hold_next_join_copy(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_join_copy) = Some(gate.clone());
+        gate
+    }
+
+    /// Waits at the gate of `hold_next_join_copy`, once.
+    pub(crate) fn hold_join_copy(&self) {
+        let gate = locked(&self.hooks.held_join_copy).take();
+        if let Some(gate) = gate {
+            tokio::runtime::Handle::current().block_on(gate.wait());
+        }
     }
 
     /// Waits at the gate of `hold_next_open_answer`, once.

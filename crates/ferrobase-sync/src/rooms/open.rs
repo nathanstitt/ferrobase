@@ -15,8 +15,8 @@ use ferrobase_data::{
 };
 
 use super::{
-    Joined, OpenRefusal, RoomConn, RoomState, Rooms, ServerAppendError,
-    compact::{load_document, store_refusal},
+    Joined, OpenRefusal, Reply, RoomConn, RoomState, Rooms, ServerAppendError,
+    compact::{len_of, load_document, store_refusal},
     room::{Member, Opened, Room},
 };
 use crate::{
@@ -198,8 +198,15 @@ impl Rooms {
             None
         } else {
             let database = self.database()?;
+            #[cfg(feature = "test-support")]
+            self.hold_join_copy();
             Some(load_document(&database, room.document(), &self.limits().read_limits, Some(opened.server_id), Some(self.apply_budget()))?)
         };
+        // A transaction append can commit between the reload above and the load of the copy.
+        if copy.as_ref().is_some_and(|load| load.seq > work.seq) {
+            self.rebuild(room, &mut work);
+            let _ = room.opened()?;
+        }
         let (doc, seq) = match &copy {
             Some(load) => (&load.doc, load.seq),
             None => (&opened.doc, work.seq),
@@ -228,6 +235,13 @@ impl Rooms {
             }
         };
         drop(copy);
+        // Ruling 84: a reply that goes in chunks counts from here, so that no payload that does not fit is kept.
+        let len = len_of(&payload);
+        let reply = if payload.len() <= self.limits().chunk_bytes {
+            Reply::Whole(payload.into())
+        } else {
+            conn.waiting.charge(len).map_or(Reply::Waits(len), |charge| Reply::Chunked(payload.into(), charge))
+        };
         // The snapshot and the entry in the room under the awareness lock (spec 12.5): each awareness update of the room
         // is in the snapshot or goes to the new connection after it, never both and never neither.
         #[cfg(feature = "test-support")]
@@ -249,7 +263,7 @@ impl Rooms {
         #[cfg(feature = "test-support")]
         self.hold_join_end();
         drop(work);
-        Ok(Joined { seq, payload, awareness: snapshot })
+        Ok(Joined { seq, reply, awareness: snapshot })
     }
 
     /// The load of a new room, in a task of its own: an open that goes away (its connection ended) does not stop it, so

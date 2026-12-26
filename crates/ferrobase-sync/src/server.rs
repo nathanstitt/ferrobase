@@ -341,6 +341,10 @@ struct Probe {
     /// Each decision of a channel function rule takes a read guard between its join and its handling;
     /// `Hub::hold_rule_decisions` holds the write guard.
     decisions: Arc<tokio::sync::RwLock<()>>,
+    /// Each send of binary frames takes a read guard before it starts; `Hub::hold_binary_sends` holds the write guard.
+    binary_sends: Arc<tokio::sync::RwLock<()>>,
+    /// The sends that wait at that gate now.
+    at_binary_send: AtomicUsize,
     /// The decisions that wait at that gate now.
     at_decision: AtomicUsize,
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
@@ -1221,6 +1225,20 @@ impl Hub {
     #[cfg(feature = "test-support")]
     pub async fn hold_room_frames(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         self.slots.probe.room_frames.clone().write_owned().await
+    }
+
+    /// Makes each send of binary frames wait, as a send to a client that does not read, until the guard is dropped (a
+    /// test hook).
+    #[cfg(feature = "test-support")]
+    pub async fn hold_binary_sends(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.binary_sends.clone().write_owned().await
+    }
+
+    /// The sends that wait at the gate of [`Hub::hold_binary_sends`] now. A test reading; [`Hub::until`] sees each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn binary_sends_held(&self) -> usize {
+        self.slots.probe.at_binary_send.load(Ordering::SeqCst)
     }
 
     /// The client frames that wait at the gate of [`Hub::hold_frame_handles`] now. A test reading; [`Hub::until`] sees
@@ -6052,6 +6070,8 @@ async fn serve(
                 connection.yjs_room_frame(frame);
                 Vec::new()
             }
+            // A `state_reply` that waited for room in the byte bound (ruling 84): its open runs again.
+            () = std::future::ready(()), if connection.yjs.can_resume() => connection.yjs_resume().await,
             // A stalled inbound transfer, a chunked `state_reply` with no `chunk_ack` in time, or the end of the second of an
             // awareness frame that waits (spec 12.5), on the hub's clock.
             () = yjs_wait => {
@@ -6077,6 +6097,13 @@ async fn serve(
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         let binary = std::mem::take(&mut connection.yjs.pending);
+        // The room frames in `binary` count against the byte bound until their send ends (ruling 84).
+        let sending = std::mem::take(&mut connection.yjs.sending);
+        #[cfg(feature = "test-support")]
+        if !binary.is_empty() {
+            let probe = &connection.hub.slots.probe;
+            wait_at_gate(&connection.hub, &probe.binary_sends, &probe.at_binary_send).await;
+        }
         // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes
         // first: frames that are ready (the `error` of a refused `token` frame whose end closed this connection) go
         // out before the close.
@@ -6096,6 +6123,7 @@ async fn serve(
                 break;
             }
         };
+        drop(sending);
         if !sent {
             break;
         }

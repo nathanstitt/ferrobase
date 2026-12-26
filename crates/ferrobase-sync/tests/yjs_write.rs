@@ -1,7 +1,10 @@
 //! The Yjs write path (plan 2d-3 Task 10; spec 2d sections 11.2, 11.3, 15.1): the batch of a room, its commit with the
 //! ack after it, the refusals of a client update, the rebuild, compaction and park, and the server appends and restores.
 //! Each refusal has a pass twin. The batch window and the park time run on a `TestClock`; the Yjs client ids are fixed.
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use ferrobase_data::{
@@ -12,7 +15,7 @@ use ferrobase_sync::{
     limits::{HubConfig, Limits, YjsLimits},
     rooms::{AppendOptions, ServerAppendError},
     test_support::{Client, Frame, TestClock, TestServer, start_with_config_and_clock, test_id},
-    yjs_wire::{ChunkHeader, FrameKind, YjsFrame, chunk_ack_payload, read_ack, read_chunk_ack, read_state_reply, ulid_bytes},
+    yjs_wire::{ChunkHeader, FrameKind, YjsFrame, chunk_ack_payload, read_ack, read_chunk_ack, read_state_reply, ulid_bytes, ulid_text},
 };
 use ferrobase_yjs::{YDoc, server_client_id};
 use serde_json::{Value, json};
@@ -916,46 +919,66 @@ fn big(index: u64) -> Vec<u8> {
     item(9, index * BIG as u64, origin, &"f".repeat(BIG))
 }
 
-/// A server whose byte bound of a connection is 4,000 bytes (2 x `yjs.maxTransferBytes`), with the row `d1` and two
-/// connections of alice that have its document open.
+/// The limits of a byte bound of 4,000 bytes (`yjs.maxStateBytes` + 2 x `yjs.maxTransferBytes`).
+fn bound_of_4000(limits: &mut YjsLimits) {
+    limits.max_state_bytes = 3_500;
+    limits.max_transfer_bytes = 250;
+}
+
+/// A server with that bound, the rows `d1` and `d2`, and two connections of alice that have both documents open.
 async fn small_bound() -> (TestServer, String, Client, Client) {
-    let (server, _clock, document, a, b) = two_clients("docs", |limits| limits.max_transfer_bytes = 2_000).await;
+    let (server, _clock, document, mut a, mut b) = two_clients("docs", bound_of_4000).await;
+    insert(&server, "docs", &["d2"], "alice");
+    open(&mut a, &document_of("d2")).await;
+    open(&mut b, &document_of("d2")).await;
     (server, document, a, b)
 }
 
-/// Appends the first `count` updates of the chain of [`big`] as server code, then one small update; `reader` gets each
-/// one. The writer commits one after the other, so at the answer of the small one the frames of the others are sent.
-async fn append_big(server: &TestServer, reader: &mut Client, count: u64) {
+/// Appends the updates `range` of the chain of [`big`] to the row `name` as server code.
+async fn append_range(server: &TestServer, name: &str, range: std::ops::Range<u64>) {
     let rooms = server.hub.rooms().clone();
-    let updates = (0..count).map(big).chain([item(11, 0, None, "p")]);
-    for (seq, update) in (1..).zip(updates) {
-        assert_eq!(rooms.server_append(&target(server, "d1"), update, server_options()).await, Ok(seq));
+    for index in range {
+        assert_eq!(rooms.server_append(&target(server, name), big(index), server_options()).await, Ok(index + 1));
+    }
+}
+
+/// Appends the first `first` updates of the chain of [`big`] to `d1` and the first `second` to `d2` as server code, then
+/// one small update to `d1`; `reader` gets each one. The writer commits one after the other, so at the answer of the
+/// small one the frames of the others are sent.
+async fn append_big(server: &TestServer, reader: &mut Client, first: u64, second: u64) {
+    let rooms = server.hub.rooms().clone();
+    let updates = (0..first)
+        .map(|index| ("d1", index + 1, big(index)))
+        .chain((0..second).map(|index| ("d2", index + 1, big(index))))
+        .chain([("d1", first + 1, item(11, 0, None, "p"))]);
+    for (name, seq, update) in updates {
+        assert_eq!(rooms.server_append(&target(server, name), update, server_options()).await, Ok(seq));
         assert_eq!(broadcast(reader).await, seq);
     }
 }
 
-/// Ruling 83: the frames that wait for one connection are at most 2 x `yjs.maxTransferBytes`. A reader that falls behind
-/// by more is closed with `fell_behind`; the other member gets all. The twin: under the bound the slow reader gets all.
+/// Ruling 84: a frame that is not a chunked transfer and that passes the byte bound closes the connection with
+/// `fell_behind`; the other member gets all. The twin: under the bound the slow reader gets all.
 #[tokio::test]
 async fn a_slow_reader_past_the_byte_bound_falls_behind() {
-    for (updates, kept) in [(3, true), (5, false)] {
+    for (second, kept) in [(0, true), (2, false)] {
         let (server, _document, mut a, mut b) = small_bound().await;
         // B's task waits at the gate of its next client frame, so it does not read the frames of the room.
         let hold = server.hub.hold_frame_handles().await;
         b.send(json!({"t": "ping"})).await;
         server.hub.clone().until("the ping waits at the gate", |hub| hub.frames_at_handle() == 1).await;
-        append_big(&server, &mut a, updates).await;
-        assert_eq!(server.hub.connection_count(), if kept { 2 } else { 1 }, "{updates} updates");
+        append_big(&server, &mut a, 3, second).await;
+        assert_eq!(server.hub.connection_count(), if kept { 2 } else { 1 }, "{second} updates of d2");
         if kept {
             drop(hold);
             let mut seen = Vec::new();
-            while (seen.len() as u64) <= updates {
+            while seen.len() < 4 {
                 match b.next_frame().await {
                     Frame::Binary(update) => seen.push(update.seq),
                     Frame::Json(message) => assert!(message["t"] == "pong" || message["t"] == "commit", "{message}"),
                 }
             }
-            assert_eq!(seen, (1..=updates + 1).collect::<Vec<u64>>());
+            assert_eq!(seen, [1, 2, 3, 4]);
         } else {
             drop(hold);
             let (frames, code) = b.frames_until_close().await;
@@ -967,27 +990,229 @@ async fn a_slow_reader_past_the_byte_bound_falls_behind() {
 /// Ruling 83: the frames that the connection holds behind a `state_reply` count against the same bound.
 #[tokio::test]
 async fn the_held_frames_of_an_open_count_against_the_byte_bound() {
-    for (updates, kept) in [(3, true), (5, false)] {
+    for (second, kept) in [(0, true), (2, false)] {
         let (server, document, mut a, _b) = small_bound().await;
         let rooms = server.hub.rooms().clone();
         let mut c = Client::connect(server.port, &test_id("alice")).await;
-        let gate = rooms.hold_next_open_answer();
-        c.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
-        gate.reached().await;
-        append_big(&server, &mut a, updates).await;
-        assert_eq!(server.hub.connection_count(), if kept { 3 } else { 2 }, "{updates} updates");
+        let mut gates = Vec::new();
+        for document in [document, document_of("d2")] {
+            let gate = rooms.hold_next_open_answer();
+            c.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+            gate.reached().await;
+            gates.push(gate);
+        }
+        append_big(&server, &mut a, 3, second).await;
+        assert_eq!(server.hub.connection_count(), if kept { 3 } else { 2 }, "{second} updates of d2");
+        for gate in &gates {
+            gate.release();
+        }
         if kept {
-            gate.release();
-            assert_eq!(next_yjs(&mut c).await.kind, FrameKind::StateReply);
-            for seq in 1..=updates + 1 {
-                assert_eq!(broadcast(&mut c).await, seq);
+            let mut seen = Vec::new();
+            while seen.len() < 6 {
+                let frame = next_yjs(&mut c).await;
+                seen.push((frame.kind, frame.seq));
             }
+            let updates: Vec<u64> = seen.iter().filter(|(kind, _)| *kind == FrameKind::Update).map(|(_, seq)| *seq).collect();
+            assert_eq!(updates, [1, 2, 3, 4], "{seen:?}");
         } else {
-            gate.release();
             let (frames, code) = c.frames_until_close().await;
             assert_eq!(code, Some(1013), "{frames:?}");
         }
     }
+}
+
+/// Ruling 84: the frames that are on their way to the socket count against the bound until their send ends. The twin:
+/// under the bound the connection gets all.
+#[tokio::test]
+async fn frames_on_their_way_to_the_socket_count_against_the_byte_bound() {
+    for (second, kept) in [(0, true), (1, false)] {
+        let (server, _clock) = server_with(bound_of_4000).await;
+        insert(&server, "docs", &["d1"], "alice");
+        insert(&server, "docs", &["d2"], "alice");
+        let mut b = Client::connect(server.port, &test_id("alice")).await;
+        open(&mut b, &document_of("d1")).await;
+        open(&mut b, &document_of("d2")).await;
+        let sends = server.hub.hold_binary_sends().await;
+        append_range(&server, "d1", 0..1).await;
+        server.hub.clone().until("the first frame is on its way", |hub| hub.binary_sends_held() == 1).await;
+        append_range(&server, "d1", 1..3).await;
+        append_range(&server, "d2", 0..second).await;
+        // The writer commits one after the other: at this answer the frames of the others are sent.
+        let rooms = server.hub.rooms().clone();
+        assert_eq!(rooms.server_append(&target(&server, "d1"), item(11, 0, None, "p"), server_options()).await, Ok(4));
+        assert_eq!(server.hub.connection_count(), usize::from(kept), "{second} updates of d2");
+        drop(sends);
+        if kept {
+            for seq in 1..=4 {
+                assert_eq!(broadcast(&mut b).await, seq);
+            }
+        } else {
+            let (frames, code) = b.frames_until_close().await;
+            assert_eq!(code, Some(1013), "{frames:?}");
+        }
+    }
+}
+
+/// The rows `d0` to `d<count - 1>` of alice, each with a text of [`BIG`] bytes in the store; their documents.
+fn large_documents(server: &TestServer, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| {
+            let name = format!("d{index}");
+            insert(server, "docs", &[&name], "alice");
+            let document = document_of(&name);
+            store_append(server, &document, item(11, 0, None, &"f".repeat(BIG)));
+            document
+        })
+        .collect()
+}
+
+/// The limits of chunked state replies, one chunk at a time, under a byte bound of `state` + 2 x `transfer`.
+fn chunked_replies(limits: &mut YjsLimits, state: u64, transfer: u64) {
+    limits.max_state_bytes = state;
+    limits.max_transfer_bytes = transfer;
+    limits.chunk_bytes = 100;
+    limits.chunk_window = 1;
+    limits.rate_burst = 10_000;
+}
+
+/// Acknowledges `chunk` of a `state_reply`; gives the bytes of its transfer and true for the last chunk.
+async fn acknowledge(client: &mut Client, chunk: &YjsFrame) -> (u64, bool) {
+    assert_eq!(chunk.kind, FrameKind::Chunk, "{chunk:?}");
+    let (header, _) = ChunkHeader::read(&chunk.payload).unwrap();
+    assert_eq!(header.inner, FrameKind::StateReply);
+    let ack = chunk_ack_payload(header.transfer, header.index).to_vec();
+    client.send_yjs(&frame(FrameKind::ChunkAck, ulid_text(chunk.document).as_str(), 0, ack)).await;
+    (header.total_bytes, header.index + 1 == header.count)
+}
+
+/// Ruling 84: the state replies of a client that is slow to acknowledge them hold at most the byte bound. A reply past it
+/// waits, the connection is not closed, and each one goes out as the client acknowledges.
+#[tokio::test]
+async fn large_state_replies_of_a_slow_client_hold_at_most_the_byte_bound() {
+    const BOUND: u64 = 5_000;
+    let (server, _clock) = server_with(|limits| chunked_replies(limits, 2_000, 1_500)).await;
+    let documents = large_documents(&server, 32);
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    for document in &documents {
+        b.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+    }
+    server.hub.rooms().until("each open is answered", |rooms| rooms.answered_opens() >= 32).await;
+    let mut queue: VecDeque<YjsFrame> = before_pong(&mut b).await.into();
+    // The bytes of the transfers that started and did not end.
+    let mut held: HashMap<[u8; 16], u64> = HashMap::new();
+    let mut done = HashSet::new();
+    while done.len() < documents.len() {
+        let chunk = match queue.pop_front() {
+            Some(chunk) => chunk,
+            None => next_yjs(&mut b).await,
+        };
+        let (header, _) = ChunkHeader::read(&chunk.payload).unwrap();
+        held.insert(chunk.document, header.total_bytes);
+        let total: u64 =
+            held.values().sum::<u64>() + queue.iter().filter(|other| !held.contains_key(&other.document)).map(total_of).sum::<u64>();
+        assert!(total <= BOUND, "{total} bytes of state replies are held");
+        if acknowledge(&mut b, &chunk).await.1 {
+            held.remove(&chunk.document);
+            assert!(done.insert(chunk.document));
+        }
+    }
+    probe(&mut b).await;
+    assert_eq!(server.hub.connection_count(), 1);
+}
+
+/// The bytes of the transfer of a chunk.
+fn total_of(chunk: &YjsFrame) -> u64 {
+    ChunkHeader::read(&chunk.payload).unwrap().0.total_bytes
+}
+
+/// Ruling 84: a second transfer that would pass the bound waits, and goes out after the first one ended. A third one that
+/// would fit does not go before it.
+#[tokio::test]
+async fn a_second_transfer_waits_for_the_first_one() {
+    let (server, _clock) = server_with(|limits| chunked_replies(limits, 1_500, 100)).await;
+    let documents = large_documents(&server, 2);
+    insert(&server, "docs", &["small"], "alice");
+    let small = document_of("small");
+    store_append(&server, &small, item(11, 0, None, &"f".repeat(300)));
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    b.send_yjs(&frame(FrameKind::StateRequest, &documents[0], 0, vec![0])).await;
+    let mut first = next_yjs(&mut b).await;
+    for (document, answered) in [(&documents[1], 2), (&small, 3)] {
+        b.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+        server.hub.rooms().until("the open is answered", |rooms| rooms.answered_opens() >= answered).await;
+        probe(&mut b).await;
+    }
+    while !acknowledge(&mut b, &first).await.1 {
+        first = next_yjs(&mut b).await;
+        assert_eq!(first.document, bits(&documents[0]), "{first:?}");
+    }
+    let (mut started, mut ended) = (Vec::new(), 0);
+    while ended < 2 {
+        let chunk = next_yjs(&mut b).await;
+        if !started.contains(&chunk.document) {
+            started.push(chunk.document);
+        }
+        ended += usize::from(acknowledge(&mut b, &chunk).await.1);
+    }
+    assert_eq!(started, [bits(&documents[1]), bits(&small)]);
+    probe(&mut b).await;
+}
+
+/// A reply that waits counts against `yjs.maxDocumentsPerConnection`: with the most documents open or waiting, the next
+/// one is `too_many_documents`. The twin: with one place more it waits too.
+#[tokio::test]
+async fn a_waiting_reply_counts_as_a_document_of_the_connection() {
+    for (most, kept) in [(3, true), (2, false)] {
+        let (server, _clock) = server_with(|limits| {
+            chunked_replies(limits, 1_500, 100);
+            limits.max_documents_per_connection = most;
+        })
+        .await;
+        let documents = large_documents(&server, 3);
+        let mut b = Client::connect(server.port, &test_id("alice")).await;
+        b.send_yjs(&frame(FrameKind::StateRequest, &documents[0], 0, vec![0])).await;
+        next_yjs(&mut b).await;
+        for (document, answered) in [(&documents[1], 2), (&documents[2], 3)] {
+            b.send_yjs(&frame(FrameKind::StateRequest, document, 0, vec![0])).await;
+            server.hub.rooms().until("the open is answered", |rooms| rooms.answered_opens() >= answered).await;
+        }
+        let frames = before_pong(&mut b).await;
+        if kept {
+            assert!(frames.is_empty(), "{frames:?}");
+        } else {
+            let [closed] = frames.as_slice() else { panic!("one closed: {frames:?}") };
+            let body: Value = serde_json::from_slice(&closed.payload).unwrap();
+            assert_eq!(
+                (closed.kind, closed.document, &body["code"]),
+                (FrameKind::Close, bits(&documents[2]), &json!("too_many_documents"))
+            );
+        }
+    }
+}
+
+/// Final re-review: a transaction append that commits after the join read the store's sequence and before it loaded its
+/// copy: the room loads again, so that it holds all that the reply holds.
+#[tokio::test]
+async fn an_append_during_the_copy_of_a_join_loads_the_room() {
+    let (server, clock, document, mut a, _b) = two_clients("docs", |_| {}).await;
+    let rooms = server.hub.rooms().clone();
+    send(&mut a, &document, 1, item(A_ID, 0, None, "x")).await;
+    let mut c = Client::connect(server.port, &test_id("alice")).await;
+    let gate = rooms.hold_next_join_copy();
+    c.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+    gate.reached().await;
+    let server_id = server_id(&server);
+    store_append(&server, &document, item(server_id, 0, None, "r"));
+    gate.release();
+    let reply = next_yjs(&mut c).await;
+    let seen = YDoc::new(99);
+    seen.apply(read_state_reply(&reply.payload).unwrap().diff).unwrap();
+    assert_eq!(text_of(&seen), "r", "the reply holds the committed state of the store");
+    send(&mut c, &document, 1, delete(server_id, 0, 1)).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut a, 1).await, 2);
+    assert_eq!(ack(&mut c, 1).await, 2);
+    assert_eq!(stored_text(&server, &document), "x");
 }
 
 /// Ruling 44: the `closed` of a room that breaks is never lost: a connection whose queue is full is closed with

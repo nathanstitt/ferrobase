@@ -81,7 +81,7 @@ fn the_frame_layout() {
         expected.extend(1..=8_u8);
         expected.extend([0xAA, 0xBB]);
         assert_eq!(encode_frame(&frame), expected, "{kind:?}");
-        assert_eq!(decode_frame(&expected), Ok(frame), "{kind:?}");
+        assert_eq!(decode_frame(&Bytes::from(expected)), Ok(frame), "{kind:?}");
     }
     assert_eq!(HEADER_BYTES, 25);
     assert_eq!(CHUNK_HEADER_BYTES, 21);
@@ -123,18 +123,29 @@ fn the_frame_layout() {
     }
 }
 
+/// Ruling 84: the payload of a decoded frame is a slice of the frame's bytes, not a copy, so that the members of a room
+/// share one large update.
+#[test]
+fn a_decoded_payload_shares_the_bytes_of_the_frame() {
+    let frame = YjsFrame { kind: FrameKind::Update, document: document(), seq: 1, payload: Bytes::from_static(&[1, 2, 3]) };
+    let bytes = Bytes::from(encode_frame(&frame));
+    let decoded = decode_frame(&bytes).unwrap();
+    assert_eq!(decoded.payload.as_ptr(), bytes[HEADER_BYTES..].as_ptr());
+}
+
 /// X2: a frame of fewer than 25 bytes, a kind that no kind has, a short chunk header, an inner kind that is not
 /// `update` or `state_reply`, and a fixed payload of the wrong length are each refused; each has a twin that passes.
 #[test]
 fn a_short_frame_or_unknown_kind_is_refused() {
     let mut frame = vec![1_u8];
     frame.extend([0; 24]);
-    assert_eq!(decode_frame(&frame).map(|frame| frame.payload.len()), Ok(0), "25 bytes are a frame with no payload");
-    assert_eq!(decode_frame(&frame[..24]), Err(WireError::Short(24)));
-    assert_eq!(decode_frame(&[]), Err(WireError::Short(0)));
+    let whole = |bytes: &[u8]| decode_frame(&Bytes::copy_from_slice(bytes));
+    assert_eq!(whole(&frame).map(|frame| frame.payload.len()), Ok(0), "25 bytes are a frame with no payload");
+    assert_eq!(whole(&frame[..24]), Err(WireError::Short(24)));
+    assert_eq!(whole(&[]), Err(WireError::Short(0)));
     for kind in [0_u8, 10, 0xFF] {
         frame[0] = kind;
-        assert_eq!(decode_frame(&frame), Err(WireError::UnknownKind(kind)), "kind {kind}");
+        assert_eq!(whole(&frame), Err(WireError::UnknownKind(kind)), "kind {kind}");
         assert_eq!(FrameKind::from_byte(kind), None);
     }
     assert_eq!(WireError::Short(3).code(), "invalid_message");
@@ -168,7 +179,7 @@ fn round_trip(payload: &[u8], limits: &YjsLimits) -> Vec<u8> {
     let mut reassembly: Option<Reassembly> = None;
     loop {
         let frame = sender.next_frame().expect("a chunk before the end");
-        let bytes = encode_frame(&frame);
+        let bytes = Bytes::from(encode_frame(&frame));
         let frame = decode_frame(&bytes).unwrap();
         assert_eq!((frame.kind, frame.document, frame.seq), (FrameKind::Chunk, document(), 5));
         let (header, data) = ChunkHeader::read(&frame.payload).unwrap();

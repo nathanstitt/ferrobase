@@ -128,7 +128,7 @@ struct Hold {
 }
 
 /// True for an `awareness` frame.
-fn is_awareness(frame: &[u8]) -> bool {
+fn is_awareness(frame: &Bytes) -> bool {
     decode_frame(frame).is_ok_and(|decoded| decoded.kind == FrameKind::Awareness)
 }
 
