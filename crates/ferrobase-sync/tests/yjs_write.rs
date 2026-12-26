@@ -1345,6 +1345,71 @@ async fn the_bytes_of_an_update_that_is_applied_count_against_the_inbound_bound(
     }
 }
 
+/// Ruling 88: a `close` and a `chunk_ack` are exempt from the inbound bound. With the bound full, both wait for the
+/// open of their document with no error, and after the reply the document closes.
+#[tokio::test]
+async fn a_close_and_a_chunk_ack_wait_at_a_full_inbound_bound() {
+    let (server, _clock) = server_with(|limits| limits.max_transfer_bytes = 240).await;
+    insert(&server, "docs", &["d1"], "alice");
+    insert(&server, "docs", &["d2"], "alice");
+    let (first, second) = (document_of("d1"), document_of("d2"));
+    let rooms = server.hub.rooms().clone();
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut b, &second).await;
+    // The held apply of `d2` fills the bound.
+    let apply = rooms.hold_next_apply();
+    b.send_yjs(&frame(FrameKind::Update, &second, 1, item(20, 0, None, &"g".repeat(200)))).await;
+    apply.reached().await;
+    let answer = rooms.hold_next_open_answer();
+    b.send_yjs(&frame(FrameKind::StateRequest, &first, 0, vec![0])).await;
+    answer.reached().await;
+    b.send_yjs(&frame(FrameKind::ChunkAck, &first, 0, chunk_ack_payload(0, 0).to_vec())).await;
+    b.send_yjs(&frame(FrameKind::Close, &first, 0, Vec::new())).await;
+    let refused = before_pong(&mut b).await;
+    assert!(refused.is_empty(), "{refused:?}");
+    answer.release();
+    assert_eq!(next_yjs(&mut b).await.kind, FrameKind::StateReply);
+    assert_eq!(error_code(&next_yjs(&mut b).await, 0), "transfer_order");
+    probe(&mut b).await;
+    let room = rooms.room(&DocumentId::from(first.as_str())).expect("the room is loaded");
+    assert_eq!(room.connections(), 0, "the document closed");
+    apply.release();
+}
+
+/// Ruling 88: a chunk of a running transfer that waits behind an apply counts one time only, as its transfer declared its
+/// bytes. A chunk past the declared bytes counts.
+#[tokio::test]
+async fn a_waiting_chunk_of_a_running_transfer_counts_one_time() {
+    let (server, _clock) = server_with(|limits| limits.max_transfer_bytes = 300).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = document_of("d1");
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut b, &document).await;
+    let data = item(21, 0, None, &"g".repeat(200));
+    let parts: Vec<&[u8]> = data.chunks(data.len().div_ceil(2)).collect();
+    let total = u64::try_from(data.len()).unwrap();
+    let chunk = |index: u32| {
+        let header = ChunkHeader { inner: FrameKind::Update, transfer: 1, index, count: 2, total_bytes: total };
+        frame(FrameKind::Chunk, &document, 2, header.write(parts[index as usize]))
+    };
+    b.send_yjs(&chunk(0)).await;
+    assert_eq!(next_yjs(&mut b).await.kind, FrameKind::ChunkAck);
+    let gate = server.hub.rooms().hold_next_apply();
+    b.send_yjs(&frame(FrameKind::Update, &document, 1, item(22, 0, None, "p"))).await;
+    gate.reached().await;
+    b.send_yjs(&chunk(1)).await;
+    let refused = before_pong(&mut b).await;
+    assert!(refused.is_empty(), "{refused:?}");
+    b.send_yjs(&chunk(1)).await;
+    let refused = before_pong(&mut b).await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(error_code(&refused[0], 2), "rate_limited");
+    gate.release();
+    let frames = settle(&mut b, &document).await;
+    let kinds: Vec<FrameKind> = frames.iter().map(|frame| frame.kind).collect();
+    assert_eq!(kinds, [FrameKind::ChunkAck], "{frames:?}");
+}
+
 /// Ruling 87: an apply that ends with an error gives its bytes back too.
 #[tokio::test]
 async fn a_refused_update_gives_back_its_bytes_of_the_inbound_bound() {

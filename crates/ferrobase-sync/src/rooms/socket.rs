@@ -266,9 +266,49 @@ impl ConnYjs {
     /// The bytes that count against the inbound bound: the client frames that wait in `waiting` and `behind`, the
     /// updates being applied, and the transfers that come in.
     fn inbound_bytes(&self) -> u64 {
-        let frames = self.waiting.values().chain(self.behind.values()).flatten();
-        let lines = frames.map(|frame| frame_len(&frame.payload)).fold(0, u64::saturating_add);
-        lines.saturating_add(self.applying).saturating_add(self.held())
+        let lines = self.waiting.iter().chain(self.behind.iter());
+        let lines = lines.map(|(document, line)| {
+            let mut declared = self.declared(*document);
+            line.iter().map(|frame| self.line_cost(frame, &mut declared)).fold(0, u64::saturating_add)
+        });
+        lines.fold(self.applying.saturating_add(self.held()), u64::saturating_add)
+    }
+
+    /// The bytes that `frame` adds to the inbound bytes when it waits in the line of its document.
+    fn cost_to_wait(&self, frame: &YjsFrame) -> u64 {
+        let mut declared = self.declared(frame.document);
+        for waits in self.waiting.get(&frame.document).or_else(|| self.behind.get(&frame.document)).into_iter().flatten() {
+            self.line_cost(waits, &mut declared);
+        }
+        self.line_cost(frame, &mut declared)
+    }
+
+    /// The bytes that the running transfer of `document` declared and that did not come yet (ruling 88).
+    fn declared(&self, document: [u8; 16]) -> u64 {
+        self.inbound.get(&document).map_or(0, |inbound| inbound.reassembly.remaining())
+    }
+
+    /// The bytes of a frame that waits, as the inbound bound counts them (ruling 88). A `close` and a `chunk_ack` of
+    /// their fixed size count nothing: the frames of a line have their own bound. A chunk of the running transfer of its
+    /// document counts nothing while its data is in `declared`, the bytes of that transfer that no chunk before it has.
+    fn line_cost(&self, frame: &YjsFrame, declared: &mut u64) -> u64 {
+        match frame.kind {
+            FrameKind::Close if frame.payload.is_empty() => return 0,
+            FrameKind::ChunkAck if frame.payload.len() == chunk_ack_payload(0, 0).len() => return 0,
+            FrameKind::Chunk => {
+                if let Some(inbound) = self.inbound.get(&frame.document)
+                    && inbound.seq == frame.seq
+                    && let Ok((header, data)) = ChunkHeader::read(&frame.payload)
+                    && header.transfer == inbound.reassembly.transfer()
+                    && let Some(left) = declared.checked_sub(len_of(data))
+                {
+                    *declared = left;
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+        frame_len(&frame.payload)
     }
 
     /// The earliest time, in milliseconds on the hub's clock, at which a transfer stalls, a sender waits too long for its
@@ -427,8 +467,12 @@ impl Connection {
         let most_bytes = self.hub.rooms().limits().max_transfer_bytes;
         let used = self.yjs.inbound_bytes();
         let full = used.saturating_add(len_of(&bytes)) > most_bytes;
+        let waits_full = match self.yjs.cost_to_wait(&frame) {
+            0 => false,
+            cost => used.saturating_add(cost) > most_bytes,
+        };
         if let Some(waiting) = self.yjs.line_of(frame.document) {
-            let full = full || waiting.len() >= bound;
+            let full = waits_full || waiting.len() >= bound;
             if full && frame.kind == FrameKind::Awareness {
                 // Over the bound an awareness frame is dropped with no error, as over the rate (spec 12.5; Task 9 N2).
             } else if full {

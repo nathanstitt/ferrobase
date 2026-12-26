@@ -226,6 +226,12 @@ impl Reassembly {
         self.reserved
     }
 
+    /// The bytes of the transfer that did not come yet.
+    #[must_use]
+    pub fn remaining(&self) -> u64 {
+        self.reserved.saturating_sub(self.received)
+    }
+
     /// The time of the start or of the last chunk: the transfer is stalled at this time plus `yjs.transferIdleMs`.
     #[must_use]
     pub fn last_chunk_at(&self) -> Duration {
