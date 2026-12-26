@@ -39,14 +39,20 @@ pub const KEYS: &[KeySpec] = &[
     shard_key("shard.org.runtimeMemoryMb"),
     shard_key("shard.org.sharedCallMemoryMb"),
     shard_key("shard.org.sharedThreadMemoryMb"),
+    shard_key("shard.org.loadedMemoryMaxMb"),
     shard_key("shard.org.readers"),
 ];
+
+/// The default of `shard.org.loadedMemoryMaxMb`: the largest size whose call place (60 + 16 + 4 MiB) fits the default
+/// shared thread of an org, 80 MiB, with calls of 16 MiB (G148). The default of a server with one app is larger
+/// (`DEFAULT_LOADED_MEMORY_MAX_MB`).
+pub const DEFAULT_ORG_LOADED_MEMORY_MAX_MB: usize = 60;
 
 /// The default of `shard.maxOrgs`, from the measurement of Task 11 of plan 9-1 (`tests/shard_measure.rs`, macOS, a
 /// release build): an org of the example app adds about 10.6 MiB of resident memory and 10 threads to a shard, so the
 /// resident size reaches 75% of the default `shard.memoryMb` (6144 MiB) at about 556 orgs, rounded down to a multiple
-/// of 10. With the default sizes of an org and its 2 idle runtimes (200 MiB of limits and growth caps), the memory check
-/// of `shard.memoryMb` stops the opens first, at 40 orgs: this cap binds only when an operator sets a higher
+/// of 10. With the default sizes of an org (360 MiB of loaded sizes, limits and growth caps; its shared thread keeps one
+/// runtime), the memory check of `shard.memoryMb` stops the opens first, at 22 orgs: this cap binds only when an operator sets a higher
 /// `shard.memoryMb` or smaller sizes.
 pub const DEFAULT_MAX_ORGS: usize = 550;
 
@@ -74,6 +80,9 @@ pub struct OrgSizes {
     pub shared_call_memory_mb: usize,
     /// `shard.org.sharedThreadMemoryMb`: `serverCode.sharedThreadMemoryMb` of each org, 80 (4 places).
     pub shared_thread_memory_mb: usize,
+    /// `shard.org.loadedMemoryMaxMb`: `serverCode.loadedMemoryMaxMb` of each org,
+    /// [`DEFAULT_ORG_LOADED_MEMORY_MAX_MB`].
+    pub loaded_memory_max_mb: usize,
     /// `shard.org.readers`: the database readers of each org at the open, and the most idle ones, 2.
     pub readers: usize,
 }
@@ -87,6 +96,7 @@ impl Default for OrgSizes {
             runtime_memory_mb: 64,
             shared_call_memory_mb: 16,
             shared_thread_memory_mb: 80,
+            loaded_memory_max_mb: DEFAULT_ORG_LOADED_MEMORY_MAX_MB,
             readers: 2,
         }
     }
@@ -103,6 +113,7 @@ impl OrgSizes {
             ("serverCode.runtimeMemoryMb", self.runtime_memory_mb),
             ("serverCode.sharedCallMemoryMb", self.shared_call_memory_mb),
             ("serverCode.sharedThreadMemoryMb", self.shared_thread_memory_mb),
+            ("serverCode.loadedMemoryMaxMb", self.loaded_memory_max_mb),
             (serve_settings::READERS_KEY, self.readers),
             (serve_settings::MAX_IDLE_READERS_KEY, self.readers),
         ]
@@ -145,7 +156,7 @@ impl ShardSettings {
     ///
     /// # Errors
     /// A value that is not a whole number in the range of its key, or a shared thread memory below the memory of a
-    /// call; the message names the key and its source.
+    /// call or below one place at `shard.org.loadedMemoryMaxMb`; the message names the key and its source.
     pub fn resolve(layers: &Layers, registry: &Registry) -> anyhow::Result<ShardSettings> {
         let defaults = ShardSettings::default();
         let number = |key: &str, max: u64, default: u64| -> anyhow::Result<u64> {
@@ -161,12 +172,22 @@ impl ShardSettings {
             runtime_memory_mb: size("shard.org.runtimeMemoryMb", usize::MAX, defaults.org.runtime_memory_mb)?,
             shared_call_memory_mb: size("shard.org.sharedCallMemoryMb", usize::MAX, defaults.org.shared_call_memory_mb)?,
             shared_thread_memory_mb: size("shard.org.sharedThreadMemoryMb", usize::MAX, defaults.org.shared_thread_memory_mb)?,
+            loaded_memory_max_mb: size("shard.org.loadedMemoryMaxMb", usize::MAX, defaults.org.loaded_memory_max_mb)?,
             readers: size("shard.org.readers", usize::try_from(serve_settings::MAX_READERS).unwrap_or(usize::MAX), defaults.org.readers)?,
         };
         if org.shared_thread_memory_mb < org.shared_call_memory_mb {
             bail!(
                 "the setting shard.org.sharedThreadMemoryMb ({}) is below shard.org.sharedCallMemoryMb ({}): a shared thread of an org would have no place for a call",
                 org.shared_thread_memory_mb,
+                org.shared_call_memory_mb
+            );
+        }
+        let place = crate::server_code_settings::place_mb(org.loaded_memory_max_mb, org.shared_call_memory_mb);
+        if org.shared_thread_memory_mb < place {
+            bail!(
+                "the setting shard.org.sharedThreadMemoryMb ({}) is below the {place} MiB of one call place: shard.org.loadedMemoryMaxMb ({}) and a call of shard.org.sharedCallMemoryMb ({}) with a quarter of it; raise shard.org.sharedThreadMemoryMb or lower shard.org.loadedMemoryMaxMb",
+                org.shared_thread_memory_mb,
+                org.loaded_memory_max_mb,
                 org.shared_call_memory_mb
             );
         }

@@ -288,9 +288,11 @@ impl PoolSettings {
             return Some("listener_calls is 0: no call of a listener could ever get a place".to_string());
         }
         // QuickJS takes a limit of 0 as no limit, and `read_memory` then gives the reads no default byte bound.
-        for (name, bytes) in
-            [("runtime.memory_bytes", self.runtime.memory_bytes), ("shared_call_memory_bytes", self.shared_call_memory_bytes)]
-        {
+        for (name, bytes) in [
+            ("runtime.memory_bytes", self.runtime.memory_bytes),
+            ("runtime.loaded_memory_max_bytes", self.runtime.loaded_memory_max_bytes),
+            ("shared_call_memory_bytes", self.shared_call_memory_bytes),
+        ] {
             if bytes == 0 {
                 return Some(format!("{name} is 0: it would give the code no memory limit and its reads no byte bound"));
             }
@@ -675,10 +677,10 @@ pub fn places_in(thread_memory: usize, call_memory: usize) -> usize {
     (thread_memory / place_bytes(0, call_memory)).max(1)
 }
 
-/// The first load of a shared thread runs under the limit of a call.
+/// A shared thread has the load limits of each runtime and the call memory of a shared call.
 fn shared_start(settings: &PoolSettings) -> ThreadStart {
     ThreadStart {
-        settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, load_limit: settings.runtime.load_limit },
+        settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, ..settings.runtime },
         kind: RuntimeKind::Shared {
             calls: settings.places_of_a_thread(),
             call_memory_bytes: settings.shared_call_memory_bytes,

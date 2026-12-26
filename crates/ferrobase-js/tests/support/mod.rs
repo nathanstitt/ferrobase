@@ -245,6 +245,7 @@ impl Driver {
             // The context of the test thread: the events of the turns of the call go to its capture.
             trace: ferrobase_js::TraceContext::capture(),
             clock: None,
+            date_clock: None,
             permits: None,
             turn_limit: None,
             memory_bytes: None,

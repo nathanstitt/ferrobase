@@ -499,11 +499,27 @@ fn a_cycle_that_a_hook_makes_in_a_json_value_is_refused() {
 
 #[test]
 fn a_reading_hook_of_9000_small_actions_counts_them() {
-    // Not a time test (D10): the limit is far above the run, so that a slow machine does not fail it (ruling R47).
-    let limits = HookLimits { record: Duration::from_secs(10), ..HookLimits::default() };
+    let limits = HookLimits::default();
     let server = server(&before_both("({ record }) => { record.count = record.actions.length }"), limits);
-    server.create("n1", &[("actions", json(&actions()))]).unwrap();
-    assert_eq!(server.row("n1")["count"], Value::Int(9000));
+    let row: Row = [
+        ("id".to_string(), text(&test_id("n1"))),
+        ("title".to_string(), Value::Null),
+        ("data".to_string(), Value::Null),
+        ("actions".to_string(), json(&actions())),
+        ("count".to_string(), Value::Null),
+    ]
+    .into();
+    let ops = vec![Op::Insert { collection: notes(), row }];
+    let cpu = Arc::new(Mutex::new(Duration::ZERO));
+    let session = server.pool.session(&ops).unwrap().expect("a session for the before hook");
+    let session: Box<dyn HookSession> = Box::new(Counted { session, cpu: cpu.clone() });
+    let origin = Origin::client("hook-json-text-test".to_string(), alice());
+    let written = server.db.write_keyed_with(&Authority::User(alice()), origin, None, ops, Some(session));
+    let (cpu, limit) = (*cpu.lock().unwrap(), limits.record);
+    let used = format!("used {cpu:?} of {limit:?}, margin {:?}", limit.saturating_sub(cpu));
+    eprintln!("{used}");
+    assert!(written.is_ok(), "{used}: {written:?}");
+    assert_eq!(server.row("n1")["count"], Value::Int(9000), "{used}");
 }
 
 /// The update of the `data` of the note `id` from `{"a":[1]}` to `{"a":[2]}`.

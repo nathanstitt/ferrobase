@@ -108,8 +108,9 @@ const SERVE_KEY_GROUPS: &[&[KeySpec]] = &[
 
 /// The groups of [`SERVE_KEY_GROUPS`] that `dev` reads too (plan 4b, ruling 24; plan 3c-2, ruling 4; plan 4d, rulings 13,
 /// 18, 46): `dev` binds the listeners of its active Rust packages and of its bundle, and `dev --seed` and `ferrobase seed`
-/// read the keys `seed.*`.
-const DEV_KEY_GROUPS: &[&[KeySpec]] = &[listener_settings::KEYS, listener_settings::LIMIT_KEYS, crate::seed_settings::KEYS];
+/// read the keys `seed.*`. It reads one key of server code, `serverCode.loadedMemoryMaxMb` (G148).
+const DEV_KEY_GROUPS: &[&[KeySpec]] =
+    &[listener_settings::KEYS, listener_settings::LIMIT_KEYS, crate::seed_settings::KEYS, crate::server_code_settings::DEV_KEYS];
 
 /// The flags of the keys of `serve` that a module gives as a table, in the order of the module names.
 const FLAG_GROUPS: &[&[(&str, &str)]] =
@@ -173,6 +174,17 @@ pub fn check(layers: &Layers, registry: &Registry) -> anyhow::Result<()> {
 pub fn server_code_of(mut code: crate::ServerCodeFlags, layers: &Layers, registry: &Registry) -> anyhow::Result<ServerCodeSettings> {
     let filled = code.fill_from(layers, registry)?;
     code.settings_with_sources(&filled)
+}
+
+/// `serverCode.loadedMemoryMaxMb` of the layers, or its default (G148), for a command that loads server code and takes
+/// no other key of server code from the layers (`dev`, `migrate down`, `test e2e` and the test commands of the seeds).
+///
+/// # Errors
+/// A value of a key of server code that does not fit its key.
+pub(crate) fn loaded_memory_max_mb_of(layers: &Layers, registry: &Registry) -> anyhow::Result<usize> {
+    let mut code = crate::ServerCodeFlags::default();
+    code.fill_from(layers, registry)?;
+    Ok(code.loaded_memory_max_mb.unwrap_or(crate::server_code_settings::DEFAULT_LOADED_MEMORY_MAX_MB))
 }
 
 /// What [`read`] gives: the settings of a start, and the two values that `serve` takes apart from them.

@@ -248,6 +248,36 @@ fn after_payload(conn: &Connection, id: &str, mut payload: String) -> rusqlite::
 /// The most bytes of the stored error of a job: 8 KiB (spec 11.1).
 pub const MAX_JOB_ERROR: usize = 8 * 1024;
 
+/// The payload of a `failed` `after` row (G144). Its context and its values hold the rows of the change, which can be
+/// records that are deleted since (a user delete removes the address of the user), and nothing runs a `failed` row
+/// again. The runner refuses this text as a context.
+pub(crate) const REDACTED_AFTER_PAYLOAD: &str = "{\"redacted\":true}";
+
+/// Removes the context and the values of the row `id` when it is a `failed` `after` row. It runs in the transaction that
+/// fails the row.
+fn redact_after(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    // A raw write to a core table, with no validated save: it replaces the stored copy with a constant.
+    let failed = conn.execute(
+        "UPDATE _jobs SET payload = ?2 WHERE id = ?1 AND kind = 'after' AND state = 'failed'",
+        params![id, REDACTED_AFTER_PAYLOAD],
+    )?;
+    if failed > 0 {
+        conn.execute("DELETE FROM _jobs_after_values WHERE job = ?1", [id])?;
+    }
+    Ok(())
+}
+
+/// Does [`redact_after`] for each `failed` `after` row, in one transaction: at the start, for the rows that an older
+/// version failed. Returns the count of the rows that still had their context.
+pub(crate) fn redact_failed_after(conn: &Connection) -> rusqlite::Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM _jobs_after_values WHERE job IN (SELECT id FROM _jobs WHERE kind = 'after' AND state = 'failed')", [])?;
+    let redacted =
+        tx.execute("UPDATE _jobs SET payload = ?1 WHERE kind = 'after' AND state = 'failed' AND payload <> ?1", [REDACTED_AFTER_PAYLOAD])?;
+    tx.commit()?;
+    Ok(redacted)
+}
+
 /// The kind of a row of `_jobs` (ruling 1 of g88): a job, or a run of an `after` hook. Each runner claims, recovers and
 /// waits for only its own kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -439,14 +469,16 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                         changed
                     }
                     None => tx.execute(
-                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
+                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4 WHERE id = ?1 AND state = 'running'",
                         params![id, run_at_ms, capped(&error), now_ms],
                     ),
                 },
-                JobEnd::Failed { error } => tx.execute(
-                    "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![id, capped(&error), now_ms],
-                ),
+                JobEnd::Failed { error } => tx
+                    .execute(
+                        "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'running'",
+                        params![id, capped(&error), now_ms],
+                    )
+                    .and_then(|changed| redact_after(&tx, &id).map(|()| changed)),
                 // The claim counted the run (`attempts + 1`); this end takes it back.
                 JobEnd::Again { run_at_ms, error } => match waiting_twin(&tx, &id).map_err(write_storage)? {
                     Some(twin) => {
@@ -456,7 +488,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                     }
                     None => tx.execute(
                         "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4, attempts = max(attempts - 1, 0) \
-                         WHERE id = ?1",
+                         WHERE id = ?1 AND state = 'running'",
                         params![id, run_at_ms, capped(&error), now_ms],
                     ),
                 },
@@ -472,6 +504,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                         "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'running'",
                         params![id, STOPPED_AT_LIMIT, now_ms],
                     )
+                    .and_then(|changed| redact_after(&tx, &id).map(|()| changed))
                 } else {
                     match waiting_twin(&tx, &id).map_err(write_storage)? {
                         Some(twin) => {
@@ -493,7 +526,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
     Ok(answer)
 }
 
-/// The id of the waiting twin of the row `id`: a waiting job with the same package, name and key (spec 11.2 makes one
+/// The id of the waiting twin of the running row `id`: a waiting job with the same package, name and key (spec 11.2 makes one
 /// while the row runs). The key means "at most one job waiting", so the row cannot wait again beside it. A twin is
 /// always of the kind of the row.
 fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
@@ -501,7 +534,7 @@ fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>>
         "SELECT twin.id FROM _jobs AS row JOIN _jobs AS twin \
          ON twin.kind = row.kind AND twin.package = row.package AND twin.name = row.name AND twin.key = row.key \
          AND twin.state = 'waiting' AND twin.id <> row.id \
-         WHERE row.id = ?1 AND row.key IS NOT NULL",
+         WHERE row.id = ?1 AND row.state = 'running' AND row.key IS NOT NULL",
         [id],
         |row| row.get(0),
     )

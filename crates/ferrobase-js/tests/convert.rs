@@ -6,6 +6,7 @@
 //! Test rules: no sleep, no bound on elapsed time, no random input. The database has a held timer that only the test
 //! moves. `HANG_GUARD` is a failure path only.
 use crate::data_support;
+use crate::files::TestKey;
 use crate::support;
 
 use std::collections::VecDeque;
@@ -13,6 +14,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use ferrobase_data::files::{FileLimits, Files};
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema};
 use ferrobase_js::convert::{AppConvert, ConvertCall, ConvertFuture, ConvertReply, UNSUPPORTED_MESSAGE};
 use ferrobase_js::{Pool, PoolError, PoolSettings, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody};
@@ -31,7 +33,7 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-const PRELUDE: &str = "import { jobs, hooks, routes, db, convert, reject } from 'ferrobase:server'\n";
+const PRELUDE: &str = "import { jobs, hooks, routes, db, convert, files, reject } from 'ferrobase:server'\n";
 
 fn schema() -> Schema {
     Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
@@ -110,7 +112,8 @@ impl RecordingConvert {
 }
 
 struct Server {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+    db: Arc<Database>,
     pool: Arc<Pool>,
     convert: Arc<RecordingConvert>,
 }
@@ -143,12 +146,13 @@ fn server_with(code: &str, attach: bool) -> Server {
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    pool.attach(Arc::new(db));
+    let db = Arc::new(db);
+    pool.attach(db.clone());
     let convert = Arc::new(RecordingConvert::default());
     if attach {
         pool.attach_convert(convert.clone());
     }
-    Server { _dir: dir, pool, convert }
+    Server { dir, db, pool, convert }
 }
 
 fn server(code: &str) -> Server {
@@ -253,7 +257,7 @@ async fn each_function_reaches_the_service() {
     assert_eq!(
         server.convert.recorded(),
         vec![
-            ConvertCall::File { from: "docx".to_string(), to: "pdf".to_string(), bytes: input.clone() },
+            ConvertCall::File { from: "docx".to_string(), to: "pdf".to_string(), bytes: input.clone(), store: None },
             ConvertCall::Read { format: "docx".to_string(), bytes: input.clone() },
             ConvertCall::Write {
                 format: "xlsx".to_string(),
@@ -443,7 +447,7 @@ async fn a_bad_format_name_is_refused_in_rust() {
     assert_eq!(
         server.convert.recorded(),
         vec![
-            ConvertCall::File { from: "docx".to_string(), to: "pdf".to_string(), bytes: Vec::new() },
+            ConvertCall::File { from: "docx".to_string(), to: "pdf".to_string(), bytes: Vec::new(), store: None },
             ConvertCall::Read { format: "xlsx".to_string(), bytes: Vec::new() },
             ConvertCall::Write { format: "docx".to_string(), model: r#"{"a":[1]}"#.to_string(), source: None },
             ConvertCall::Text { format: "abcdefghijklmnop".to_string(), bytes: Vec::new() },
@@ -584,4 +588,104 @@ async fn conversions_in_flight_are_capped_in_one_call() {
     assert!(recorded.iter().all(|call| matches!(call, ConvertCall::File { .. })), "{recorded:?}");
     // The twin: with nothing held, the permits of the ended call are free and a conversion works.
     assert_eq!(server.json("twin", "{}").await, json!("worked"));
+}
+
+/// Attaches a files service with the upload limit `limit` to the pool of `server`.
+fn attach_files(server: &Server, limit: u64, slots: usize) -> Arc<Files> {
+    let limits = FileLimits { max_upload_bytes: limit, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };
+    let root = server.dir.path().join("files");
+    let opened = Files::open(&root, server.db.clone(), Arc::new(TestKey), limits, "https://a.example".to_string()).unwrap();
+    let files = Arc::new(opened.with_upload_slots(slots));
+    server.pool.attach_files(files.clone());
+    files
+}
+
+/// G140: with `store`, the output is a file of the files service and the answer holds no bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn convert_file_with_store_gives_a_file() {
+    let server = server(
+        r"
+        const input = new Uint8Array([1, 2, 3])
+        const stored = async (store) => {
+            const answer = await convert.file(input, { from: 'docx', to: 'pdf', store })
+            const { body } = await files.get(answer.file.id)
+            const bytes = [...new Uint8Array(await new Response(body).arrayBuffer())]
+            return { keys: Object.keys(answer).sort(), name: answer.file.name, size: answer.file.size, warnings: answer.warnings, bytes }
+        }
+        jobs.define('j', async () => ({
+            named: await stored({ name: 'out.pdf' }),
+            unnamed: await stored({}),
+            plain: [...(await convert.file(input, { from: 'docx', to: 'pdf' })).bytes],
+        }))
+        ",
+    );
+    attach_files(&server, 1024, 64);
+    let answer = server.json("j", "{}").await;
+    let warnings = json!([{ "target": "omnidoc_xlsx", "message": "a merged cell is not kept" }]);
+    let expected =
+        |name: &str| json!({ "keys": ["file", "warnings"], "name": name, "size": 8, "warnings": warnings, "bytes": b"%PDF-out".to_vec() });
+    assert_eq!(answer, json!({ "named": expected("out.pdf"), "unnamed": expected("file"), "plain": b"%PDF-out".to_vec() }));
+    // The service gets the same conversion with and without `store`.
+    let call = ConvertCall::File { from: "docx".to_string(), to: "pdf".to_string(), bytes: vec![1, 2, 3], store: None };
+    assert_eq!(server.convert.recorded(), vec![call; 3]);
+}
+
+/// G140: a stored output is not in the memory of the call. An output over the call memory is stored, and the same output
+/// as bytes ends the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_output_does_not_count_against_the_call_memory() {
+    let server = server(
+        r"
+        const input = new Uint8Array([1])
+        jobs.define('stored', async () => (await convert.file(input, { from: 'docx', to: 'pdf', store: {} })).file.size)
+        jobs.define('plain', async () => (await convert.file(input, { from: 'docx', to: 'pdf' })).bytes.length)
+        ",
+    );
+    attach_files(&server, 64 * 1024 * 1024, 64);
+    let size = support::CALL_MEMORY + 1024 * 1024;
+    for _ in 0..2 {
+        server.convert.queue(Ok(ConvertReply { bytes: Some(vec![7; size]), ..ConvertReply::default() }));
+    }
+    assert_eq!(server.json("stored", "{}").await, json!(size));
+    let plain = tokio::time::timeout(HANG_GUARD, server.pool.run_for_tests("plain", "{}")).await;
+    let Ok(Err(error)) = plain else { panic!("the twin ends its call: {plain:?}") };
+    assert!(format!("{error:?}").contains("OutOfMemory"), "{error:?}");
+}
+
+/// G140: `store` writes as `files.put` does: the same upload limit and upload slots, a checked name and no new path. A
+/// server with no files service converts nothing for `store`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_the_files_service_refuses_is_refused() {
+    let code = r"
+        const input = new Uint8Array([1])
+        const attempt = async (store) => {
+            try { await convert.file(input, { from: 'docx', to: 'pdf', store }); return 'worked' } catch (error) { return `${error.name}:${error.code ?? error.message}` }
+        }
+        jobs.define('j', ({ payload }) => attempt(payload.store))
+        jobs.define('types', async () => [
+            await attempt(true),
+            await attempt({ name: 1 }),
+            await attempt({ type: 'text/plain' }),
+        ])
+    ";
+    let payload = r#"{"store":{}}"#;
+    let none = server_with(code, true);
+    assert_eq!(none.json("j", payload).await, json!("FerrobaseError:unavailable_here"));
+    assert!(none.convert.recorded().is_empty(), "nothing is converted with no files service");
+
+    let small = server(code);
+    attach_files(&small, 4, 64);
+    assert_eq!(small.json("j", payload).await, json!("FerrobaseError:too_large"));
+    assert_eq!(
+        small.json("types", "{}").await,
+        json!([
+            "TypeError:convert.file: store must be an object",
+            "TypeError:convert.file: name must be a string",
+            "FerrobaseError:invalid_request"
+        ])
+    );
+
+    let busy = server(code);
+    attach_files(&busy, 1024, 0);
+    assert_eq!(busy.json("j", payload).await, json!("FerrobaseError:limit_exceeded"));
 }

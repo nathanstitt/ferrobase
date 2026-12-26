@@ -228,6 +228,7 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         events: events.into(),
         trace: ferrobase_js::TraceContext::capture(),
         clock: None,
+        date_clock: None,
         permits: None,
         turn_limit: None,
         memory_bytes: None,

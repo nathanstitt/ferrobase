@@ -1355,7 +1355,9 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     let loaded = App::load_in(&app, &dir, &roles, rust.clone(), &operator).await?;
     let package_settings = crate::package_settings::resolve_package_settings(&loaded, &layers, &mut registry)?;
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
-    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&dir)).await?;
+    settings.server_code.loaded_memory_max_mb = crate::serve_settings::loaded_memory_max_mb_of(&layers, &registry)?;
+    let loaded_memory_max = settings.server_code.pool().runtime.loaded_memory_max_bytes;
+    let inputs = BackendInputs::load(&app, &roles, rust, package_settings.config, &operator, Some(&dir), loaded_memory_max).await?;
     let env = crate::seed_settings::seed_env_of(env.as_deref(), &layers, &registry, "test")?;
     let limit =
         SeedLimit { on_signal: limit_on_signal, ..SeedLimit::timer(crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?) };
@@ -1444,7 +1446,9 @@ mod tests {
         let layers = crate::serve_settings::layers(dir.path(), Some(app.path()), None, &start).unwrap();
         let (auth, env_values) = crate::load_auth_settings(layers, &registry).unwrap();
         let roles = crate::core_package::ManagerRoles::of(&auth);
-        let inputs = BackendInputs::load(app.path(), &roles, RustPackages::default(), Arc::default(), &[], Some(dir.path())).await.unwrap();
+        let loaded = crate::server_code_settings::DEFAULT_LOADED_MEMORY_MAX_MB << 20;
+        let inputs =
+            BackendInputs::load(app.path(), &roles, RustPackages::default(), Arc::default(), &[], Some(dir.path()), loaded).await.unwrap();
         let defaults = Settings::default();
         let kind = RunKind::Fresh(Box::new(FreshRun {
             dir: dir.path(),

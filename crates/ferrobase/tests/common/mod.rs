@@ -443,6 +443,13 @@ pub fn example_copy() -> tempfile::TempDir {
     app
 }
 
+/// Makes the server module `file` keep 80 MiB at its load: more than the default of `serverCode.loadedMemoryMaxMb`
+/// and less than 128 MiB (G148).
+pub fn keep_80_mib_at_load(file: &Path) {
+    let server = std::fs::read_to_string(file).unwrap();
+    std::fs::write(file, format!("{server}\n;(globalThis as any).kept = 'x'.repeat(80 << 20)\n")).unwrap();
+}
+
 /// Takes the entry of `drive` out of the slot `notes.cards` in the example copy `app`, for a test that gives `notes` a
 /// manifest with no slot: the build refuses an entry to an undeclared slot (`slot_unknown`).
 pub fn remove_drive_slot_entry(app: &Path) {

@@ -199,7 +199,7 @@ const MEMORY_ROW_LIMIT: Duration = Duration::from_secs(30);
 fn class_of(code: &str, limit: Duration) -> String {
     let counts = EngineCounts::new();
     // A small memory limit, so that a call that fills memory ends at once.
-    let settings = RuntimeSettings { load_limit: limit, memory_bytes: 8 * 1024 * 1024 };
+    let settings = RuntimeSettings { load_limit: limit, loaded_memory_max_bytes: 8 * 1024 * 1024, memory_bytes: 8 * 1024 * 1024 };
     let started = std::time::Instant::now();
     let result = start_counted(&bundle(code), &settings, &counts);
     let class = match &result {

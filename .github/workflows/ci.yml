@@ -588,6 +588,37 @@ jobs:
             - name: dev-session-numbers
               if: matrix.part == 'session'
               run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture 'dev_numbers::'
+    # The resident memory of a server on Linux, of a generated stand-in app (not TinyCld): one large package `core`, and
+    # `core` with one small package. The numbers go to the summary of the job and into the README; the job fails on an
+    # error, never on a number.
+    memory-standin:
+        needs: release
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-ubuntu-24.04
+                  path: target/release
+            - name: Check the downloaded binary
+              working-directory: target/release
+              run: |
+                  shasum -a 256 -c ferrobase.sha256
+                  chmod +x ferrobase
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            # The web build of the stand-in app takes one and react-native-web from the example.
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
+            - name: Memory of the stand-in app
+              run: |
+                  set -o pipefail
+                  node tools/memory-standin/measure.mjs target/release/ferrobase | tee -a "$GITHUB_STEP_SUMMARY"
     client:
         needs: release
         strategy:

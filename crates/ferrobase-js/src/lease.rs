@@ -419,6 +419,8 @@ impl Lease {
             trace: TraceContext::capture(),
             // A hook holds a write runtime: it has no timers.
             clock: None,
+            // `Date` of the hook still follows a clock that drives it.
+            date_clock: self.shared.pool.get().and_then(Weak::upgrade).and_then(|pool| pool.call_clock()),
             permits: None,
             turn_limit: None,
             memory_bytes: None,

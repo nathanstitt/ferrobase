@@ -10,8 +10,10 @@ use crate::support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, PackageName, Schema, TestClock, Value};
-use ferrobase_js::{Cron, CronSpec, JobSettings, Jobs, LoadError, Pool, PoolError, PoolSettings};
+use ferrobase_data::{
+    Authority, Clock, CollectionName, Database, Durability, NewJob, Options, Origin, PackageName, Schema, ShiftedClock, TestClock, Value,
+};
+use ferrobase_js::{Cron, CronRefusal, CronSpec, CronWaits, JobSettings, Jobs, LoadError, Pool, PoolError, PoolSettings};
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer, bundle};
 
 const SCHEMA: &str = r#"{
@@ -70,13 +72,35 @@ struct Stack {
 }
 
 fn disk() -> Disk {
-    let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
-    let options = Options { durability: Durability::Off, clock: Arc::new(clock.clone()), ..Options::default() };
+    let (dir, db) = database_on(Arc::new(clock.clone()));
+    Disk { _dir: dir, db, clock }
+}
+
+/// A database of the schema whose clock is `clock`, in a private directory.
+fn database_on(clock: Arc<dyn Clock>) -> (tempfile::TempDir, Arc<Database>) {
+    let dir = ferrobase_testlog::private_tempdir();
+    let options = Options { durability: Durability::Off, clock, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    Disk { _dir: dir, db: Arc::new(db), clock }
+    (dir, Arc::new(db))
+}
+
+/// The `text` of the rows of `notes/results`, sorted.
+fn runs_of(db: &Database) -> Vec<String> {
+    let collection = CollectionName::parse("notes/results").unwrap();
+    let mut texts: Vec<String> = db
+        .find_records(&Authority::Full, &collection, None, &[], None)
+        .unwrap()
+        .into_iter()
+        .map(|row| match row.get("text") {
+            Some(Value::Text(text)) => text.clone(),
+            other => panic!("a result has no text: {other:?}"),
+        })
+        .collect();
+    texts.sort();
+    texts
 }
 
 fn pool_of(code: &str) -> Result<Arc<Pool>, PoolError> {
@@ -99,19 +123,7 @@ impl Disk {
 
     /// The `text` of the rows of `notes/results`, sorted.
     fn runs(&self) -> Vec<String> {
-        let collection = CollectionName::parse("notes/results").unwrap();
-        let mut texts: Vec<String> = self
-            .db
-            .find_records(&Authority::Full, &collection, None, &[], None)
-            .unwrap()
-            .into_iter()
-            .map(|row| match row.get("text") {
-                Some(Value::Text(text)) => text.clone(),
-                other => panic!("a result has no text: {other:?}"),
-            })
-            .collect();
-        texts.sort();
-        texts
+        runs_of(&self.db)
     }
 
     /// The job keys in `_jobs`, sorted.
@@ -141,6 +153,111 @@ impl Stack {
         planned.sort();
         planned
     }
+}
+
+/// G146: a held scheduler fires a due schedule at a move of the clock and never because time passed. The clock is set
+/// one millisecond before the due minute, so the time itself passes it; `run_now` of another schedule then makes a full
+/// pass of the scheduler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_scheduler_fires_only_at_a_move_of_the_clock() {
+    let clock = ShiftedClock::new();
+    clock.set(START_MS - 1);
+    let (_dir, db) = database_on(Arc::new(clock.clone()));
+    let code = format!(
+        "{TICK}cron.schedule('minute', '* * * * *', 'tick', {{ payload: 'minute' }})
+cron.schedule('yearly', '0 0 1 7 *', 'tick', {{ payload: 'yearly' }})
+"
+    );
+    let pool = pool_of(&code).unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    pool.attach(db.clone());
+    let jobs = Jobs::start(pool.clone(), db.clone(), JobSettings::for_pool(&settings())).unwrap();
+    let source = pool.clone();
+    let cron = Cron::start_with_source(Arc::new(move || source.clone()), db.clone(), CronWaits::Held(clock.clone())).unwrap();
+    let stack = Stack { pool, jobs, cron };
+    while clock.now_ms() <= START_MS {
+        tokio::task::yield_now().await;
+    }
+    let run = tokio::time::timeout(HANG_GUARD, stack.cron.run_now("notes", "yearly")).await.expect("run_now ends");
+    assert!(run.is_ok(), "{run:?}");
+    stack.idle().await;
+    assert_eq!(runs_of(&db), [r#""yearly""#], "the due minute did not fire by time");
+    assert_eq!(stack.planned().await[0], ("minute".to_string(), START_MS), "it is still planned");
+    clock.advance(1);
+    stack.idle().await;
+    assert_eq!(runs_of(&db), [r#""minute""#, r#""yearly""#], "the move fires it");
+}
+
+/// The retry of a failed fire is not a fire by time: a held scheduler tries again after its second with no move of the
+/// clock, so `idle` ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_scheduler_tries_a_failed_fire_again_without_a_move() {
+    let clock = ShiftedClock::new();
+    clock.set(START_MS - 1);
+    let (_dir, db) = database_on(Arc::new(clock.clone()));
+    let code = format!("{TICK}cron.schedule('minute', '* * * * *', 'tick', {{ payload: 'minute' }})\n");
+    let pool = pool_of(&code).unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    pool.attach(db.clone());
+    let jobs = Jobs::start(pool.clone(), db.clone(), JobSettings::for_pool(&settings())).unwrap();
+    let source = pool.clone();
+    let cron = Cron::start_with_source(Arc::new(move || source.clone()), db.clone(), CronWaits::Held(clock.clone())).unwrap();
+    let stack = Stack { pool, jobs, cron };
+    stack.idle().await;
+    db.with_writer(|conn| conn.execute_batch("ALTER TABLE _cron RENAME TO _cron_away")).unwrap().unwrap();
+    clock.advance(1);
+    tokio::time::timeout(HANG_GUARD, stack.cron.failed_for_tests(1)).await.expect("the first failure");
+    db.with_writer(|conn| conn.execute_batch("ALTER TABLE _cron_away RENAME TO _cron")).unwrap().unwrap();
+    stack.idle().await;
+    assert_eq!(runs_of(&db), [r#""minute""#], "the retry enqueued the run");
+}
+
+/// `run_now` enqueues one run of the schedule and leaves its next run; a name that the package does not have is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_now_fires_one_schedule_and_keeps_its_next_run() {
+    let disk = disk();
+    let code = format!("{TICK}cron.schedule('five', '*/5 * * * *', 'tick', {{ payload: 1 }})\n");
+    let stack = disk.start(&code);
+    stack.idle().await;
+    for runs in 1..=2 {
+        disk.advance(Duration::from_millis(1));
+        let run = tokio::time::timeout(HANG_GUARD, stack.cron.run_now("notes", "five")).await.expect("run_now ends");
+        assert!(run.is_ok(), "{run:?}");
+        stack.idle().await;
+        assert_eq!(disk.runs().len(), runs);
+    }
+    assert_eq!(stack.planned().await, [("five".to_string(), START_MS + 5 * MINUTE)]);
+    for (package, name) in [("notes", "six"), ("other", "five"), ("Not A Name", "five")] {
+        let run = tokio::time::timeout(HANG_GUARD, stack.cron.run_now(package, name)).await.expect("run_now ends");
+        assert!(matches!(run, Err(CronRefusal::UnknownSchedule)), "{package}/{name}: {run:?}");
+    }
+    assert_eq!(disk.runs().len(), 2);
+    disk.advance(Duration::from_secs(5 * 60));
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 3, "the planned run fires as before");
+}
+
+/// A waiting job with the key of a run keeps the run from adding a job, and `run_now` says so. The twin: a run of the
+/// next millisecond has another key and adds its job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_now_refuses_a_run_that_adds_no_job() {
+    let disk = disk();
+    let code = format!("{TICK}cron.schedule('five', '*/5 * * * *', 'tick', {{ payload: 1 }})\n");
+    let stack = disk.start(&code);
+    stack.idle().await;
+    let waiting = NewJob {
+        package: "notes".into(),
+        name: "tick".into(),
+        payload: "1".into(),
+        key: Some(format!("cron:five:{START_MS}")),
+        delay_ms: 3_600_000,
+    };
+    disk.db.enqueue_job(&Origin::new("app".into(), None), waiting, None).unwrap();
+    let run = tokio::time::timeout(HANG_GUARD, stack.cron.run_now("notes", "five")).await.expect("run_now ends");
+    assert!(matches!(run, Err(CronRefusal::AlreadyQueued)), "{run:?}");
+    disk.advance(Duration::from_millis(1));
+    let run = tokio::time::timeout(HANG_GUARD, stack.cron.run_now("notes", "five")).await.expect("run_now ends");
+    assert!(run.is_ok(), "{run:?}");
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 1);
 }
 
 /// Milliseconds since the epoch of a UTC time. Its own civil arithmetic, checked against one known constant.

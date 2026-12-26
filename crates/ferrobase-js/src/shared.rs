@@ -1843,6 +1843,8 @@ impl Place {
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
             clock: services.clock.clone(),
+            // `clock` is the clock of `Date` too.
+            date_clock: None,
             // The permits of the fetches, the sends and the files of the call: the thread takes them as the JS asks.
             permits: Some(Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call()))),
             // Only a seed call has a turn limit of its own (ruling 46).

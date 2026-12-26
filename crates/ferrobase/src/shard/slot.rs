@@ -12,7 +12,6 @@ use std::time::Duration;
 use ferrobase_data::read_only::PastLimit;
 use ferrobase_js::EngineCounts;
 use ferrobase_sync::time::Timer;
-use tower::ServiceExt as _;
 
 use super::{
     KeptTally, OrgName, ShardCode, ShardError,
@@ -219,10 +218,7 @@ impl OrgApp {
         if request.uri().path() == HOLD_PATH_FOR_TESTS {
             return self.hold_for_tests().await;
         }
-        match self.router.clone().oneshot(request).await {
-            Ok(response) => response,
-            Err(never) => match never {},
-        }
+        crate::outer_route::forward(self.router.clone(), request).await
     }
 
     /// Counts a request in flight, or `None` after the mark of the close.

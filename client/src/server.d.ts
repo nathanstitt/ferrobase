@@ -638,11 +638,13 @@ declare module 'ferrobase:server' {
     /**
      * The stored run of an `after` hook. A run happens at least one time and can happen more than one time. `id` is the
      * same at each attempt of the run: use it as the key of an effect outside the database (a mail, a `fetch`). `attempt`
-     * is 1 for the first attempt.
+     * is 1 for the first attempt. `committedAt` is the time of the commit of the write, in milliseconds since 1970: the
+     * same at each attempt.
      */
     export interface AfterRun {
         readonly id: string
         readonly attempt: number
+        readonly committedAt: number
     }
     /**
      * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
@@ -1717,6 +1719,12 @@ declare module 'ferrobase:server' {
     export const convert: {
         /** The file `bytes` of the format `from`, as a file of the format `to`. */
         file(bytes: Uint8Array, options: { from: string; to: string }): Promise<{ bytes: Uint8Array; warnings: ConvertWarning[] }>
+        /**
+         * With `store`, the output goes to the files service and not to the call, so it does not count against the memory
+         * limit of the call. `file` is the answer of `files.put`, and the write has its authority, limits and errors. A
+         * server with no files service is `unavailable_here`.
+         */
+        file(bytes: Uint8Array, options: { from: string; to: string; store: { name?: string } }): Promise<{ file: StoredFile; warnings: ConvertWarning[] }>
         /** The model of the document `bytes`. */
         read(bytes: Uint8Array, options: { format: 'docx' | 'xlsx' }): Promise<{ model: unknown; warnings: ConvertWarning[] }>
         /** The model `model` as a file; with `source`, written into that file, so that the parts that the model does not hold stay. */

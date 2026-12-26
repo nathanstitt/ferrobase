@@ -159,6 +159,108 @@ fn five_hundred_user_creates_under_a_held_runner_all_run() {
     });
 }
 
+/// The email address of the user that the G144 tests delete: a delete of a user removes it from the `users` row.
+const EMAIL: &str = "a@example.com";
+
+/// G144: the failed `after` run of a user delete keeps no record. The row keeps its package, name, attempts and error.
+/// Mutation: no redaction at the end → the payload or a row of its values holds the address.
+#[test]
+fn a_failed_after_row_keeps_no_record() {
+    let hook = "hooks.after('users', 'update', ({ old }) => {\n\
+                \x20   if (old.email !== 'a@example.com') return\n\
+                \x20   throw new Error('the hook throws')\n\
+                })\n";
+    after_a_user_delete(hook, |database, after| async move {
+        tokio::time::timeout(HANG_GUARD, after.idle()).await.expect("the after runs did not settle");
+        assert_eq!(after_rows(&database, "failed"), 1);
+        let (row, values): ((String, String, i64, String, String), Vec<String>) = database
+            .read_for_tests(|conn| {
+                let sql = "SELECT package, name, attempts, error, payload FROM _jobs WHERE kind = 'after'";
+                let row = conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+                let values = conn
+                    .prepare("SELECT text FROM _jobs_after_values")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok((row, values))
+            })
+            .unwrap();
+        let (package, name, attempts, error, payload) = row;
+        assert!(!payload.contains(EMAIL) && values.iter().all(|text| !text.contains(EMAIL)), "{payload} {values:?}");
+        assert_eq!((package.as_str(), name.as_str(), attempts), ("notes", "users:update:0", 2));
+        assert!(error.contains("the hook throws"), "{error}");
+    });
+}
+
+/// The twin: a row that waits for its retry keeps its context, so the next attempt gets the old row.
+#[test]
+fn a_waiting_after_row_keeps_its_context() {
+    let hook = "hooks.after('users', 'update', async ({ record, old, run, db }) => {\n\
+                \x20   if (run.attempt === 1) throw new Error('again')\n\
+                \x20   await db.create('notes/results', { name: old.email, tag: 'user' })\n\
+                })\n";
+    after_a_user_delete(hook, |database, after| async move {
+        tokio::time::timeout(HANG_GUARD, after.idle()).await.expect("the after runs did not settle");
+        assert_eq!(results(&database), BTreeSet::from([EMAIL.to_string()]));
+    });
+}
+
+/// Starts the fixture `faults` with the server code `hook` and an after runner of 2 attempts with no retry delay, makes
+/// the user [`EMAIL`] (the hook is on the updates of `users`, so the create stores no run), deletes it, and runs
+/// `check`.
+fn after_a_user_delete<Check, Fut>(hook: &'static str, check: Check)
+where
+    Check: FnOnce(Arc<ferrobase_data::Database>, Arc<Jobs>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    with_log(|_log| async move {
+        use ferrobase_data::{PackageName, Schema};
+        let app = server_code::fixture_copy("faults");
+        std::fs::write(app.path().join("packages/notes/server/index.ts"), format!("import {{ hooks }} from 'ferrobase:server'\n{hook}"))
+            .unwrap();
+        let bundle = server_code::built_bundle(app.path()).await;
+        let schema_json = server_code::compiled_schema(app.path()).await;
+        let patch = ferrobase_auth::test_support::SettingsPatch::default().app_package_schema("notes", &schema_json);
+        let auth = ferrobase_auth::test_support::TestAuth::start(patch).await;
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), ferrobase_sync::test_support::CORE_SCHEMA).unwrap();
+        schema.merge(Schema::from_compiled(&PackageName::parse("notes").unwrap(), &schema_json).unwrap()).unwrap();
+        let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
+        let (schema, pool_settings) = (Arc::new(schema), settings.clone());
+        let pool = ferrobase_log::spawn_blocking(move || Pool::start(bundle, schema, pool_settings))
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        pool.attach(auth.database().clone());
+        pool.hold_limits_for_tests();
+        let source: ferrobase_js::JobsPoolSource = {
+            let pool = pool.clone();
+            Arc::new(move || pool.clone())
+        };
+        let jobs_settings = JobSettings::for_pool(&settings);
+        let after_settings = JobSettings { attempts: 2, retry_base: std::time::Duration::ZERO, ..jobs_settings.for_after_of(&settings) };
+        let (_jobs, after) = Jobs::start_pair(source, auth.database().clone(), jobs_settings, after_settings).unwrap();
+
+        let phc = auth.auth().hasher().hash("the password of the user of the G144 tests").await.unwrap();
+        let create = ferrobase_auth::ops::UserCreate {
+            id: None,
+            email: EMAIL.to_string(),
+            name: None,
+            username: None,
+            role: "member".into(),
+            superuser: false,
+            password: None,
+            password_hash: Some(phc),
+            invite: None,
+        };
+        let user = ferrobase_auth::ops::user_create(auth.auth(), &ferrobase_auth::Actor::System, create).await.unwrap().user.id;
+        let deleting = auth.auth().clone();
+        ferrobase_log::spawn_blocking(move || ferrobase_auth::ops::user_delete(&deleting, &ferrobase_auth::Actor::System, &user))
+            .await
+            .unwrap()
+            .unwrap();
+        check(auth.database().clone(), after).await;
+    });
+}
+
 /// Runs `test` on a tokio runtime whose threads send their events to the capture that the test gets (as `faults::run`).
 fn with_log<Fut: Future<Output = ()>>(test: impl FnOnce(Arc<Capturing>) -> Fut) {
     let events = Arc::new(Capturing::start());

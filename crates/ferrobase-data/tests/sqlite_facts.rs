@@ -18,7 +18,29 @@ fn sqlite_version_is_recorded() {
     let conn = ferrobase_data::connection::open_in_memory().expect("open");
     let version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0)).expect("version");
     println!("SQLite version: {version}");
-    assert_eq!(version, "3.50.2", "the facts in section 12 of the spec were proved on this version");
+    assert_eq!(
+        version, "3.50.2",
+        "the facts in section 12 of the spec were proved on this version; warn TinyCld (G138) before any change of the bundled \
+         SQLite: 3.53+ adds SQLITE_LIMIT_PARSER_DEPTH and 3.55 counts nested subqueries in SQLITE_LIMIT_EXPR_DEPTH"
+    );
+}
+
+// ---- G138: the depth of an expression ----
+
+#[test]
+fn the_shapes_of_g138_run_on_the_bundled_sqlite() {
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
+    conn.execute_batch("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)").expect("table");
+
+    let joined = vec!["a IN (SELECT a FROM t)"; 1000].join(" AND ");
+    let refused = conn.prepare(&format!("SELECT a FROM t WHERE {joined}")).map(drop).expect_err("1,000 joined terms");
+    assert!(refused.to_string().contains("Expression tree is too large (maximum depth 1000)"), "{refused}");
+
+    let union = vec!["SELECT 1"; 400].join(" UNION ALL ");
+    assert_eq!(int(&conn, &format!("SELECT count(*) FROM t WHERE a IN ({union})")), 1);
+
+    let list = vec!["(SELECT 1)"; 1000].join(", ");
+    assert_eq!(int(&conn, &format!("SELECT {list}")), 1);
 }
 
 // ---- Fact A: the preupdate hook and foreign-key actions ----

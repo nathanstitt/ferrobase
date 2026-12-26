@@ -141,6 +141,22 @@ export function loadInflightWrites(url: string): InflightWrites | null {
     return { url, user: found.user, writes }
 }
 
+/**
+ * Removes the kept writes of `user` (null: of any user, for a tab that knows none) from `sessionStorage`: after an
+ * account delete no id of the user stays (G147).
+ */
+export function forgetInflightWritesOf(user: string | null, onError: (cause: unknown) => void): void {
+    const storage = sessionStorageOf()
+    try {
+        const text = storage?.getItem(INFLIGHT_WRITES_KEY) ?? null
+        if (text !== null && (user === null || (JSON.parse(text) as { user?: unknown } | null)?.user === user)) {
+            storage?.removeItem(INFLIGHT_WRITES_KEY)
+        }
+    } catch (cause) {
+        onError(cause)
+    }
+}
+
 /** Keeps `stored` in `sessionStorage` (removes the item when it has no write). A full or refusing storage loses the entry (the write then has no second send): `onError` gets the cause. */
 export function saveInflightWrites(stored: InflightWrites, onError: (cause: unknown) => void): void {
     const storage = sessionStorageOf()

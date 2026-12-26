@@ -53,7 +53,7 @@ fn notes() -> CollectionName {
     CollectionName::parse("notes/notes").unwrap()
 }
 
-fn note(index: usize, body: &str) -> Op {
+pub(crate) fn note(index: usize, body: &str) -> Op {
     let row: Row = [
         ("id".to_string(), Value::Text(test_id(&format!("n{index}")))),
         ("title".to_string(), Value::Text(format!("t{index}"))),
@@ -67,15 +67,15 @@ const PRELUDE: &str = "import { hooks, jobs, db } from 'ferrobase:server'
 hooks.before('notes/notes', 'create', async () => {})
 ";
 
-struct Server {
+pub(crate) struct Server {
     _dir: tempfile::TempDir,
-    db: Arc<Database>,
+    pub(crate) db: Arc<Database>,
     pool: Arc<Pool>,
 }
 
 /// The server of the tests: a pool whose shared calls and write runtimes have `support::CALL_MEMORY` (16 MiB), on a
 /// database in a private temporary directory.
-fn server(body: &str) -> Server {
+pub(crate) fn server(body: &str) -> Server {
     server_with_runtime_memory(support::CALL_MEMORY, body)
 }
 
@@ -114,7 +114,7 @@ fn server_of(schema: fn() -> Schema, runtime_memory: usize, source: &str) -> Ser
 
 impl Server {
     /// The result of the job `name`, with no payload, as JSON.
-    fn ran(&self, name: &str) -> Result<Json, CallError> {
+    pub(crate) fn ran(&self, name: &str) -> Result<Json, CallError> {
         let runtime = tokio_runtime();
         let (sender, receiver) = std::sync::mpsc::channel();
         let (pool, name_text) = (self.pool.clone(), name.to_string());

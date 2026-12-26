@@ -179,8 +179,8 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     }
 
     // The default scheme and port, and other shard sizes.
-    // An org of two shared threads counts (2 × 64 + 2 × 2 × 16) × 5/4 = 240 MiB: 8192 MiB fits 34, below the default cap.
-    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 34\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
+    // An org of two shared threads counts 2 × 140 + 2 × 80 = 440 MiB: 8192 MiB fits 18, so `cap = 13` is allowed.
+    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 13\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
     let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
@@ -193,7 +193,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
 
     // Two shared threads of 102 places: the route calls are half of the places, the `after` runs two for each thread
     // (the core's rule of g105, `AFTER_RUNS_PER_THREAD`).
-    let sizes = "[plans.basic]\n\n[shards]\ncap = 34\nset = { \"shard.org.sharedThreads\" = \"2\",\"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
+    let sizes = "[plans.basic]\n\n[shards]\ncap = 13\nset = { \"shard.org.sharedThreads\" = \"2\",\"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
     let (_parent, root, settings) = world("", sizes);
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
@@ -345,7 +345,7 @@ fn o2_the_ceiling_defaults_are_those_of_the_core() {
     let config = dir.path().join("sizes.toml");
     private_file(
         &config,
-        "[serverCode]\nwriteRuntimes = 2\nsharedThreads = 1\nruntimeMemoryMb = 64\nsharedCallMemoryMb = 16\nsharedThreadMemoryMb = 80\n",
+        "[serverCode]\nwriteRuntimes = 2\nsharedThreads = 1\nruntimeMemoryMb = 64\nsharedCallMemoryMb = 16\nsharedThreadMemoryMb = 80\nloadedMemoryMaxMb = 60\n",
     );
     let output = std::process::Command::new(ferrobase_bin())
         .args(["config", "show", "--json", "--public-url", "http://a.example.test", "--data"])

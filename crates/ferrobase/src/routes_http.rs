@@ -1257,17 +1257,16 @@ fn reserved_cookie(value: &str) -> bool {
 }
 
 fn head_answer(status: u16, headers: Vec<(String, String)>, body: RouteResponseBody, head_only: bool) -> Response {
+    // The length of the body that a GET would send. A handler that gives a HEAD no body, or a stream, does not tell it.
     let length = match &body {
         RouteResponseBody::Bytes(bytes) => Some(bytes.len()),
-        RouteResponseBody::Empty => Some(0),
-        RouteResponseBody::Stream(_) => None,
+        RouteResponseBody::Empty | RouteResponseBody::Stream(_) => None,
     };
     let body = match body {
         RouteResponseBody::Bytes(bytes) if !head_only => Body::from(bytes),
         RouteResponseBody::Stream(chunks) if !head_only => streamed(chunks),
-        // The length of a streamed GET answer is not known, so the HEAD answer must not say 0: a body with no exact
-        // size sends no `Content-Length`.
-        RouteResponseBody::Stream(_) => Body::new(StreamBody::new(futures_util::stream::empty::<Result<Frame<Bytes>, io::Error>>())),
+        // With no known length the HEAD answer must not say 0.
+        RouteResponseBody::Empty | RouteResponseBody::Stream(_) if head_only => crate::outer_route::unknown_length(),
         _ => Body::empty(),
     };
     let mut response = Response::new(body);

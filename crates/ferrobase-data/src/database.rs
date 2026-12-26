@@ -5190,6 +5190,10 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    let redacted = crate::jobs::redact_failed_after(&conn).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    if redacted > 0 {
+        tracing::info!(redacted, "the start removed the records of failed after runs");
+    }
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -5941,7 +5945,7 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 let answer = cron_alone(&mut conn, &op, now, seed.as_deref(), &next_job);
-                if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true))) {
+                if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true) | crate::cron::CronAnswer::Ran(Some(true)))) {
                     tools.wake_jobs(1);
                 }
                 if let Err(problem) = close_open_transaction(&conn, "cron") {
@@ -8128,6 +8132,22 @@ impl Database {
         match self.cron_command(op)? {
             crate::cron::CronAnswer::Fired(fired) => Ok(fired),
             other => Err(DbError::from(&write_storage(format!("a schedule fire got the answer {other:?}")))),
+        }
+    }
+
+    /// Enqueues one run of the schedule `name` outside its plan, with the key `cron:<name>:<at>`; its `next_at` stays.
+    /// Gives `None` when the table has no such schedule, `Some(false)` when a waiting job already has the key, so no
+    /// job was added.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::cron_fire`].
+    pub fn cron_run(&self, package: &str, name: &str, at: i64, origin: &Origin) -> Result<Option<bool>, DbError> {
+        let (package, name, origin) = (package.to_string(), name.to_string(), Box::new(origin.clone()));
+        let op = crate::cron::CronOp::Run { package, name, at, origin };
+        match self.cron_command(op)? {
+            crate::cron::CronAnswer::Ran(added) => Ok(added),
+            other => Err(DbError::from(&write_storage(format!("a schedule run got the answer {other:?}")))),
         }
     }
 

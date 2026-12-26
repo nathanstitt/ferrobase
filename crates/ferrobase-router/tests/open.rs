@@ -426,18 +426,19 @@ async fn p2_a_shared_plan_fills_a_shard_then_starts_a_second() {
     assert_eq!(caps(&world.shards), ["2", "2"]);
 }
 
-/// P2 (fix round 1 of g105): an org counts its own MiB in the room of a shard. A `shard.memoryMb` of 600 MiB holds 3
-/// orgs of 200 MiB (`cap = 3`). An org of a plan with 4 idle runtimes counts (2 × 64 + 1 × 4 × 16) × 5/4 = 240 MiB: `a`
-/// (200) and `b` (240) use 440 MiB, so `c` (240) does not fit, and the placement starts a second shard for it before any
-/// open.
+/// P2 (fix round 1 of g105): an org counts its own MiB in the room of a shard. A `shard.memoryMb` of 1400 MiB holds 3
+/// orgs of 440 MiB (`cap = 3`; a shared thread of 320 MiB holds 4 places of 80 MiB, and the org keeps 2 runtimes). An
+/// org of a plan with 4 idle runtimes counts 2 × 140 + 4 × 80 = 600 MiB: `a` (440) and `b` (600) use 1040 MiB, so `c`
+/// (600) does not fit, and the placement starts a second shard for it before any open.
 #[tokio::test]
 async fn p2_an_org_with_more_idle_runtimes_counts_its_larger_memory() {
-    let world = World::start(Mode::Direct, "cap = 3\n[shards.set]\n\"shard.memoryMb\" = \"600\"\n", false).await;
+    let shards = "cap = 3\n[shards.set]\n\"shard.memoryMb\" = \"1400\"\n\"shard.org.sharedThreadMemoryMb\" = \"320\"\n";
+    let world = World::start(Mode::Direct, shards, false).await;
     for (n, (slug, plan)) in [("a", "shared"), ("b", "idle4"), ("c", "idle4")].into_iter().enumerate() {
         world.ready(slug, plan, u8::try_from(n).unwrap() + 1).await;
         world.get(slug).await.unwrap();
     }
-    assert_eq!(world.opens(), vec![vec!["a", "b"], vec!["c"]], "the first shard has no room for 240 MiB more");
+    assert_eq!(world.opens(), vec![vec!["a", "b"], vec!["c"]], "the first shard has no room for 600 MiB more");
     assert_eq!(world.open_count(), 3, "no open went to a shard that is full for the org");
 }
 
@@ -780,7 +781,7 @@ async fn p11_the_101st_waiting_request_of_one_org_is_refused() {
 /// refused; the 1000 that wait open.
 #[tokio::test]
 async fn p11_at_most_1000_requests_wait_in_all() {
-    let world = World::start(Mode::Direct, "cap = 20\n", false).await;
+    let world = World::start(Mode::Direct, "cap = 18\n", false).await;
     let slugs: Vec<String> = (0..11).map(|n| format!("o{n}")).collect();
     for (n, slug) in slugs.iter().enumerate() {
         world.ready(slug, "shared", u8::try_from(n).unwrap() + 1).await;

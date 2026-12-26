@@ -132,6 +132,32 @@ fn dev_resolves_the_defaults_of_idle_runtimes_and_after_runs() {
     }
 }
 
+/// `dev` refuses a most loaded size with which one call place does not fit the memory of a shared thread (G148), as
+/// `serve` does, and names both keys.
+#[test]
+fn dev_refuses_a_place_that_does_not_fit_a_shared_thread() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.arg("--watch-poll").env("FERROBASE_SERVER_CODE_LOADED_MEMORY_MAX_MB", "3000");
+    let output = finished(command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    let advice = "raise serverCode.sharedThreadMemoryMb or lower serverCode.loadedMemoryMaxMb";
+    assert!(stderr.contains(advice), "the refusal names the keys: {stderr}");
+}
+
+/// `dev` checks and runs the server code under `serverCode.loadedMemoryMaxMb` of its layers (G148), as `serve` does.
+#[test]
+fn dev_loads_server_code_under_the_loaded_memory_max_of_its_layers() {
+    let (_dir, app, data) = dev_copy();
+    common::keep_80_mib_at_load(&app.join("packages/notes/server/index.ts"));
+    let mut command = dev_command(&app, &data);
+    // This test changes no file, so it needs no event of the file system.
+    command.arg("--watch-poll").env("FERROBASE_SERVER_CODE_LOADED_MEMORY_MAX_MB", "128");
+    let server = start_dev_command(command);
+    assert_eq!(server.ready["state"], "ok", "{}", server.ready);
+}
+
 #[test]
 fn the_ready_line_has_the_fields_of_the_spec() {
     let (_dir, app, data) = dev_copy();

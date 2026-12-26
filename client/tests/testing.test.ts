@@ -286,6 +286,22 @@ it('settings, setupToken, clock.now and reset', async () => {
     expect(made.status, await made.clone().text()).toBe(200)
 })
 
+// G146: `cron: 'held'` and `cron: 'real'` reach the child as `--set test.cron`.
+it('the cron option reaches the child as its setting', async () => {
+    for (const cron of ['held', 'real'] as const) {
+        const out = join(root, `cron-option-${cron}.txt`)
+        const server = await startServer({ app, binary: recordingStub(`cron-${cron}.sh`, out), cron })
+        await server.stop()
+        expect(readFileSync(out, 'utf8').trim()).toBe(`test-server --app ${app} --set test.cron=${cron}`)
+    }
+})
+
+it('cron.run asks the server, which refuses a schedule that no package has', async () => {
+    const server = await startServer({ app, prebuilt: web, binary, cron: 'held' })
+    started.push(server)
+    await expect(server.cron.run('notes', 'nightly')).rejects.toThrow(/\/_test\/cron-run answered 404: .*unknown_schedule/)
+})
+
 // A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.
 it('a ready line with a bad listener port rejects', async () => {
     const ready = '{"event":"ready","url":"http://127.0.0.1:1","listeners":{"notes.hello":"4321"}}'

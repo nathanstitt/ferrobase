@@ -96,6 +96,10 @@ enum Command {
         /// give a larger value.
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..))]
         runtime_load_limit_ms: Option<u64>,
+        /// The most loaded size of the server code in one runtime, in MiB, for the check load, as the flag of `serve`.
+        /// Without it, the check has serverCode.loadedMemoryMaxMb of the layers of --data, or its default.
+        #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..))]
+        loaded_memory_max_mb: Option<u64>,
     },
     /// Build the React Native bundle of the app for iOS or Android into a directory.
     ///
@@ -1942,8 +1946,11 @@ async fn run(
             no_react_compiler,
             cache,
             runtime_load_limit_ms,
+            loaded_memory_max_mb,
         } => {
             let data = data.map(|dir| ferrobase::build_command::DataBuild { dir, set: set.into_iter().collect(), env_file, allow_acl });
+            // A value that does not fit this machine is no limit.
+            let loaded_memory_max = loaded_memory_max_mb.map(|mb| usize::try_from(mb).unwrap_or(usize::MAX).saturating_mul(1024 * 1024));
             let args = ferrobase::build_command::BuildArgs {
                 app,
                 out,
@@ -1956,6 +1963,7 @@ async fn run(
                 react_compiler: !no_react_compiler,
                 cache,
                 runtime_load_limit: runtime_load_limit_ms.map(std::time::Duration::from_millis),
+                loaded_memory_max,
             };
             Ok(ferrobase::build_command::run(&args).await)
         }

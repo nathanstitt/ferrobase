@@ -189,7 +189,9 @@ async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
     }
     let mut secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
     secret_keys.extend(package_settings.secret_keys);
-    let inputs = BackendInputs::load(&args.app, &roles, rust, package_settings.config, &operator, Some(&args.data)).await?;
+    let loaded_memory_max = settings.server_code.pool().runtime.loaded_memory_max_bytes;
+    let inputs =
+        BackendInputs::load(&args.app, &roles, rust, package_settings.config, &operator, Some(&args.data), loaded_memory_max).await?;
     Ok(Prepared { inputs, auth, env_values, secret_keys, restart_keys: package_settings.restart_keys, settings, plan })
 }
 

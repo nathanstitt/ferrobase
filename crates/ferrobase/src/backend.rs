@@ -287,18 +287,23 @@ impl BackendInputs {
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
         data: Option<&Path>,
+        loaded_memory_max: usize,
     ) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load_reading(app_dir, &mut BTreeSet::new(), manager_roles, rust, package_config, operator, data).await
+        let mut read = BTreeSet::new();
+        BackendInputs::load_reading(app_dir, &mut read, manager_roles, rust, package_config, operator, data, loaded_memory_max).await
     }
 
     /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
     /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c) and
     /// the audit set.
     /// `operator` is the rows of `_packages` of the data directory (ruling 36 of plan 4c), or `&[]` with no data directory.
+    /// The check load runs under `loaded_memory_max` bytes, the most loaded size of the backend that the caller starts
+    /// (G148).
     ///
     /// # Errors
     ///
     /// As [`BackendInputs::load`].
+    #[expect(clippy::too_many_arguments, reason = "the inputs of one load; a struct for one caller adds nothing")]
     pub(crate) async fn load_reading(
         app_dir: &Path,
         read: &mut BTreeSet<PathBuf>,
@@ -307,12 +312,13 @@ impl BackendInputs {
         package_config: Arc<PackageConfig>,
         operator: &[PackageRow],
         data: Option<&Path>,
+        loaded_memory_max: usize,
     ) -> anyhow::Result<BackendInputs> {
         // Watched also when a later step fails, so that the fix of a template loads the backend again.
         let (watched, mail_files) = mail_files(app_dir);
         read.extend(watched);
         let app = App::load_with_files(app_dir, read, manager_roles, rust, operator, data).await?;
-        let bundle = build_server(&app, read).await?;
+        let bundle = build_server(&app, read, loaded_memory_max).await?;
         let migrations = migrations_of(&app)?;
         let templates = load_templates(&app)?;
         Ok(BackendInputs { app, bundle, migrations, read: read.clone(), templates, mail_files, package_config })
@@ -788,6 +794,8 @@ pub(crate) struct OpenedBackend {
     /// True for the backend of a fresh seed run (`Settings::seed`) and of `ferrobase seed` on a database: it starts no
     /// scheduler.
     pub(crate) seeded: bool,
+    /// What ends the waits of the scheduler: the clock of `test-server` with `test.cron = held` is held, each other is not.
+    cron_waits: ferrobase_js::CronWaits,
     /// True when `finish_backend` writes the mark `_meta('dev', 1)` after the migrations: a fresh seed run and each backend
     /// start of `dev` (ruling 17).
     pub(crate) dev_mark: bool,
@@ -974,6 +982,7 @@ pub(crate) fn open_backend_checking(
     };
     // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers; the limits of the hooks
     // stay on the timer (ruling 27).
+    let cron_waits = harness.as_ref().map_or(ferrobase_js::CronWaits::Real, crate::test_server::Harness::cron_waits);
     if let Some(harness) = harness {
         options.clock = harness.clock.clone();
     }
@@ -1006,6 +1015,7 @@ pub(crate) fn open_backend_checking(
         step_limit: server_code.migration_step_limit,
         user_changes,
         seeded: seed.is_some(),
+        cron_waits,
         dev_mark: seed.is_some(),
         source: None,
     })
@@ -1040,7 +1050,8 @@ pub(crate) fn finish_backend(
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
     let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, thumbs, keep_mail } = *with;
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, source, channels } = opened;
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, cron_waits, dev_mark, source, channels } =
+        opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
     // review of Task 13).
@@ -1143,7 +1154,7 @@ pub(crate) fn finish_backend(
             None
         } else {
             Some(
-                Cron::start_with_source(source, database.clone())
+                Cron::start_with_source(source, database.clone(), cron_waits)
                     .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?,
             )
         };
@@ -1584,12 +1595,12 @@ const DEV_BUILD_ID: &str = "dev";
 /// `server_fields_stale`. As `build`, it writes nothing in the app: no file appears in the app directory of `dev`
 /// (spec 5d). Then it loads the module once in a scratch pool ([`check_load`]), so that an import, a throw at load or a
 /// registration for a collection that the schema does not have fail here, before a database opens. `read` gets the
-/// files that the module read, also when it fails.
+/// files that the module read, also when it fails. The load runs under `loaded_memory_max` bytes (G148).
 ///
 /// # Errors
 ///
 /// The server code does not build or load.
-pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Bundle> {
+pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>, loaded_memory_max: usize) -> anyhow::Result<Bundle> {
     let fields_modules = types_command::fields_modules(app)?;
     for warning in types_command::stale_declaration_warnings(app, &app.dir)? {
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
@@ -1603,7 +1614,9 @@ pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> any
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
     let bundle = bundle_of(app, &server, DEV_BUILD_ID)?;
-    check_load(app, bundle.clone(), None).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    check_load(app, bundle.clone(), None, Some(loaded_memory_max))
+        .await
+        .with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     Ok(bundle)
 }
 
@@ -1733,15 +1746,24 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
 /// session, and one shared thread: two loads, so that `registration_differs` has two tables to compare. The check runs
 /// no write; it has one server session all the same, because the pool refuses a bundle with jobs or `after` hooks and
 /// none (review 8 of 3a, item 3). `load_limit` is the limit of the load in one runtime (`--runtime-load-limit-ms`);
-/// `None` is the default of `serverCode.runtimeLoadLimitMs`.
+/// `None` is the default of `serverCode.runtimeLoadLimitMs`. `loaded_memory_max` is `serverCode.loadedMemoryMaxMb` in
+/// bytes; `None` is its default.
 ///
 /// # Errors
 ///
 /// The load failed, or the task of the check did not end.
-pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Duration>) -> anyhow::Result<()> {
+pub(crate) async fn check_load(
+    app: &App,
+    bundle: Bundle,
+    load_limit: Option<Duration>,
+    loaded_memory_max: Option<usize>,
+) -> anyhow::Result<()> {
     let mut settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
     if let Some(limit) = load_limit {
         settings.runtime.load_limit = limit;
+    }
+    if let Some(bytes) = loaded_memory_max {
+        settings.runtime.loaded_memory_max_bytes = bytes;
     }
     // The catalogue of the Rust packages: server code that provides a registry of one of them must load. The settings of
     // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.
@@ -1965,7 +1987,8 @@ mod tests {
     /// The inputs of [`BackendInputs::load`] with no manager roles. These tests make their data directories fresh, so
     /// they hold no operator rows.
     async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load(app, &crate::core_package::ManagerRoles::NONE, compiled_in(), Arc::default(), &[], None).await
+        let loaded = ferrobase_js::RuntimeSettings::default().loaded_memory_max_bytes;
+        BackendInputs::load(app, &crate::core_package::ManagerRoles::NONE, compiled_in(), Arc::default(), &[], None, loaded).await
     }
 
     /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that
@@ -2148,6 +2171,23 @@ mod tests {
         let pool = crate::migrate::steps_pool(&app, data.path()).await.unwrap();
         ferrobase_log::spawn_blocking(move || drop(pool)).await.unwrap();
         assert_eq!(log.named("route_memory_cut"), Vec::new());
+    }
+
+    /// The pool of the data steps of `migrate down` checks and loads the server code under
+    /// `serverCode.loadedMemoryMaxMb` of the layers of the data directory (G148).
+    #[tokio::test]
+    async fn the_data_step_pool_of_migrate_down_loads_under_the_loaded_memory_max() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, app) = example_app();
+        let server = app.join("packages/notes/server/index.ts");
+        let code = std::fs::read_to_string(&server).unwrap();
+        std::fs::write(&server, format!("{code}\n;(globalThis as any).kept = 'x'.repeat(80 << 20)\n")).unwrap();
+        let data = ferrobase_testlog::private_tempdir();
+        let config = data.path().join("ferrobase.toml");
+        std::fs::write(&config, "[serverCode]\nloadedMemoryMaxMb = 128\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let pool = crate::migrate::steps_pool(&app, data.path()).await.unwrap();
+        ferrobase_log::spawn_blocking(move || drop(pool)).await.unwrap();
     }
 
     /// Part 3a in the backend that `dev` starts again in the process (spec 15 of part 5d): a client write runs the hooks
