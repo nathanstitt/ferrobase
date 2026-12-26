@@ -441,6 +441,14 @@ impl Shards {
         let helper_mode = matches!(*privileged, Privileged::Helper(_));
         check_socket_paths(&settings.root)?;
         let limits = cgroup_limits(&settings.shards, helper_mode)?;
+        if settings.shards.cap_derived {
+            tracing::info!(
+                cap = settings.shards.cap,
+                shard_memory_mb = settings.shards.shard_memory_mb(),
+                org_memory_mb = settings.shards.org_memory_mb(),
+                "shards_cap_derived: shards.cap is not set, so the cap is the largest that fits the memory and the pids of a shard"
+            );
+        }
         if let Some(soft) = soft_nofile() {
             let _ = check_nofile(soft, settings);
         }

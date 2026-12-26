@@ -227,6 +227,7 @@ impl World {
              [plans.shared]\nshared = true\nset = {{ \"files.maxUploadMb\" = \"5\" }}\n\n\
              [plans.bigger]\nshared = true\nset = {{ \"files.maxUploadMb\" = \"50\" }}\n\n\
              [plans.solo]\nshared = false\nset = {{ \"files.maxUploadMb\" = \"5\" }}\n\n\
+             [plans.large]\nshared = true\nset = {{ \"serverCode.sharedIdleRuntimes\" = \"4\" }}\n\n\
              [shards]\n{shards}\n",
             bin.display(),
             app.display(),
@@ -556,6 +557,24 @@ async fn v1_a_named_shard() {
     assert_eq!(world.lifecycle.move_org("a", Target::Shard(s1.handle.name.clone())).await, Ok(MoveOutcome::Done));
     assert_eq!(world.open_in("a"), Some(s1.handle.generation));
     assert_eq!(world.started(), 2, "no new shard");
+}
+
+/// V1 with the memory count of a shard: a named shard below its cap whose `shard.memoryMb` does not hold the org is
+/// refused before the row and before read-only. An org of the plan `large` counts 256 MiB and one of `shared` 160 MiB,
+/// so a shard of 320 MiB does not hold both. Mutation: `fits` counts no memory → another error, after the check.
+#[tokio::test]
+async fn v1_a_named_shard_with_no_memory_room() {
+    let world = World::start("cap = 2\n[shards.set]\n\"shard.memoryMb\" = \"320\"\n", "").await;
+    for (n, (slug, plan)) in [("a", "large"), ("b", "shared")].into_iter().enumerate() {
+        world.ready(slug, plan, u8::try_from(n).unwrap() + 1).await;
+        world.open(slug).await;
+    }
+    let (s0, s1) = (world.shard(0).await, world.shard(1).await);
+    let moved = world.lifecycle.move_org("b", Target::Shard(s0.handle.name.clone())).await;
+    assert_eq!(moved, Err(MoveError::WrongShard), "the memory of the shard does not hold the org");
+    assert_eq!(s1.fake.state().read_only, Vec::<(String, bool)>::new(), "no read-only for a refused target");
+    assert_eq!(world.operations("b").await, Vec::<(String, String, bool)>::new(), "no row for a refused target");
+    assert_eq!(world.open_in("b"), Some(s1.handle.generation));
 }
 
 /// V1 (ruling 24 (d)): a named shard that runs but cannot take the org is refused before the row and before

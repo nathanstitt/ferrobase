@@ -47,6 +47,10 @@ pub const DEFAULT_DRAIN_MS: u64 = 10_000;
 /// The longest drain of a close, in ms (ruling 13).
 pub const MAX_DRAIN_MS: u64 = 60_000;
 
+/// The most orgs that `shard.maxOrgs` takes. The shard refuses a larger value, and the router never derives a larger
+/// `shards.cap`: both read this one value.
+pub const MAX_ORGS: u64 = 100_000;
+
 /// The header of a request on the HTTP socket that names its org (ruling 18), and of a request of `/org/*` on the
 /// config socket.
 pub const ORG_HEADER: &str = "Ferrobase-Org";

@@ -125,8 +125,14 @@ pub struct CallStart {
     pub input: String,
     /// Where the call comes from.
     pub origin: Origin,
-    /// The end of the call, on the clock of the thread's `HookTimer`.
+    /// The end of the call, on the clock of the thread's `HookTimer`. With `run_limit`, it is only the bound of the wait
+    /// for the start: a call that did not start by it ends `Timeout(Call)` with no start.
     pub deadline: Instant,
+    /// The limit of the run of the call from its start on a shared thread (G105): at the start the engine sets the
+    /// deadline of the call to the start plus this limit. The pool gives it (the wall backstop of the call) to an `after`
+    /// run and to a job, whose limit does not include a wait in the mailbox of the thread. `None`: `deadline` is the end
+    /// of the run (each other call, and each call of a write runtime).
+    pub run_limit: Option<Duration>,
     /// The CPU budget of the call, on the thread CPU clock of the thread's `HookTimer`. For a hook call of a lease: the
     /// CPU time of the turns of the call and of its nested calls, and the charges that come with its answers; a nested
     /// call shares the budget of the outermost call of its chain, and its own is not read. For a call of a shared thread:
@@ -154,6 +160,10 @@ pub struct CallStart {
     /// `routeMemoryMb` (ruling 16 of user-sql-read). It is also the limit of the bytes that Rust holds for the call. The
     /// pool gave the call its places for it. `None` keeps the one of the thread; a write runtime does not read it.
     pub memory_bytes: Option<usize>,
+    /// True for a call that a shared thread starts before the `after` runs and jobs that wait on it (G105): the pool
+    /// sets it from the class of the place (a route, a stream route, a registry entry or a listener call), never from
+    /// JS. A write runtime does not read it.
+    pub ahead: bool,
 }
 
 impl std::fmt::Debug for CallStart {
@@ -165,11 +175,33 @@ impl std::fmt::Debug for CallStart {
             .field("target", &self.target)
             .field("origin", &self.origin)
             .field("deadline", &self.deadline)
+            .field("run_limit", &self.run_limit)
             .field("cpu", &self.cpu)
             .field("clock", &self.clock.is_some())
             .field("memory_bytes", &self.memory_bytes)
+            .field("ahead", &self.ahead)
             .finish_non_exhaustive()
     }
+}
+
+/// The longest span of a deadline that never comes: about a hundred years.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// A deadline that never comes: the latest instant after `from` that the platform holds, up to `NEVER` after it.
+pub(crate) fn never_after(from: Instant) -> Instant {
+    let mut span = NEVER;
+    while !span.is_zero() {
+        if let Some(end) = from.checked_add(span) {
+            return end;
+        }
+        span /= 2;
+    }
+    from
+}
+
+/// The end of a run of `limit` from `from`: a limit too long for an `Instant` is a limit that never comes.
+pub(crate) fn end_after(from: Instant, limit: Duration) -> Instant {
+    from.checked_add(limit).unwrap_or_else(|| never_after(from))
 }
 
 /// The places of a shared thread that a call runtime of `memory` bytes takes, where one place holds `call_memory`
@@ -311,11 +343,13 @@ pub(crate) struct Begun {
     pub(crate) target: CallTarget,
     pub(crate) input: String,
     pub(crate) deadline: Instant,
+    pub(crate) run_limit: Option<Duration>,
     pub(crate) cpu: Option<Duration>,
     pub(crate) trace: TraceContext,
     pub(crate) clock: Option<Arc<dyn Clock>>,
     pub(crate) turn_limit: Option<std::time::Duration>,
     pub(crate) memory_bytes: Option<usize>,
+    pub(crate) ahead: bool,
 }
 
 impl std::fmt::Debug for Begun {

@@ -52,6 +52,35 @@ pub fn default_server_sessions(write_runtimes: usize) -> usize {
     (write_runtimes / 2).max(1).min(write_runtimes.saturating_sub(1))
 }
 
+/// The idle runtimes of each shared thread by default (owner ruling 2 of g105), for the library and for the binary
+/// (`serverCode.sharedIdleRuntimes`): a call with no idle runtime loads the whole bundle (about 55 ms for a bundle of
+/// 582 KB with zod on brokkr), a call with one does not (about 1 ms).
+pub const DEFAULT_IDLE_RUNTIMES: usize = 2;
+
+/// The `after` runs at one time for each shared thread by default (controller ruling 1 of g105), for the library and
+/// for the binary (`serverCode.afterHookConcurrency`). Each run that starts loads a runtime when no idle one is there,
+/// and a load holds its thread, so few runs at one time leave the thread to routes.
+///
+/// The measurement of g105 (example `after_burst`, brokkr, 24 cores, 1-min load 17-30): 1,000 creates with two `after`
+/// hooks each (2,000 runs), a bundle of 582 KB with zod, 3 shared threads, a call limit of 3 s. With 2 idle runtimes,
+/// each of 1, 2, 4, 8 runs per thread and 192 (the old default) ended all 2,000 runs (0 failed, lost, dropped,
+/// abandoned) with only 200s, route probe p50 1.0-2.1 ms and max under 121 ms, settled in 0.5-1.1 s, 2 s of CPU.
+/// Settle of 2 per thread: 511 and 512 ms (load 22-23; 794 and 1,054 ms at load 30), 1 per thread 579 and 594, 4 per
+/// thread 550 and 523, 8 per thread 500 and 517: 2, 4 and 8 are within 10 % of each other, so the smallest of them
+/// stays. With no idle runtime every value of 1 to 8 per thread also ended all runs but took 41-53 s and 124-159 s of
+/// CPU (probe p50 54-106 ms), and 192 failed 474 and 470 runs. With each hook adding 1 to a KV counter in a
+/// transaction, 2 per thread with 2 idle runtimes counted 2,000 runs that ended well in each of 3 rounds (load 19-27),
+/// 0 failed, lost, dropped, abandoned, only 200s, probe p50 1.2-1.6 ms and max under 107 ms; the write of each run made
+/// the settle 12-16 s.
+pub const AFTER_RUNS_PER_THREAD: usize = 2;
+
+/// The `after` runs at one time by default for `shared_threads` shared threads of `places` places each:
+/// [`AFTER_RUNS_PER_THREAD`] for each thread, at most half of the places of the threads, at least 1.
+#[must_use]
+pub fn default_after_calls(shared_threads: usize, places: usize) -> usize {
+    AFTER_RUNS_PER_THREAD.saturating_mul(shared_threads).min(shared_threads.saturating_mul(places) / 2).max(1)
+}
+
 /// The settings of a pool (spec section 13).
 #[derive(Debug, Clone)]
 pub struct PoolSettings {
@@ -71,8 +100,15 @@ pub struct PoolSettings {
     pub call_memory_max_bytes: usize,
     /// The longest time that the JS of one call on a shared thread runs with no wait: 1 s.
     pub turn_limit: Duration,
-    /// The runtimes of calls that ended clean that a shared thread keeps for the next calls: 0.
+    /// The idle runtimes of each shared thread: the runtimes of calls that ended clean that the thread keeps for the next
+    /// calls. [`DEFAULT_IDLE_RUNTIMES`] (2) by default.
     pub idle_runtimes: usize,
+    /// A dev and test setting (`--always-reuse-runtimes` of `dev` and `test-server`; `serve` has no such flag and no key
+    /// sets it): each shared thread keeps every runtime of a call that ended clean, up to `places_of_a_thread()`, in
+    /// place of `idle_runtimes`. Each shared call then gets an idle runtime when one exists, so a fault that depends on
+    /// module state shows at once. An idle runtime still holds its place, and the thread drops it when a call needs room.
+    /// `false` by default.
+    pub always_reuse_runtimes: bool,
     /// The CPU limit of a call that uses the call limit (a route that is not a `stream` route, a function, a function
     /// rule of a channel, an `after` run, a job run): 10 s.
     pub call_limit: Duration,
@@ -88,12 +124,14 @@ pub struct PoolSettings {
     /// The `waiting` after runs above which the after runner logs `after_hook_backlog` (ruling 10 of g88; no run is
     /// dropped): 10,000. `JobSettings::for_after` reads it.
     pub after_backlog: usize,
-    /// The `after` runs at one time: half of the places of the shared threads, at least 1.
+    /// The `after` runs at one time: 2 for each shared thread ([`AFTER_RUNS_PER_THREAD`]), at most half of the places of
+    /// the shared threads, at least 1 ([`default_after_calls`]).
     pub after_calls: usize,
     /// The route calls at one time: half of the places of the shared threads, at least 1.
     pub route_calls: usize,
     /// The registry calls at one time: a quarter of the places of the shared threads, at least 1. Route calls and registry
-    /// calls together hold at most `route_calls`, so `after` runs keep the other half.
+    /// calls together hold at most `route_calls`, so the other half of the places stays free for `after` runs and jobs,
+    /// each up to its own limit.
     pub registry_calls: usize,
     /// The longest wait of one function entry for a place: 5 s; then the entry is `EntryOutcome::Busy`.
     pub registry_wait: Duration,
@@ -154,7 +192,8 @@ impl Default for PoolSettings {
             shared_thread_memory_bytes: 2048 * MIB,
             call_memory_max_bytes: 256 * MIB,
             turn_limit: Duration::from_secs(1),
-            idle_runtimes: 0,
+            idle_runtimes: DEFAULT_IDLE_RUNTIMES,
+            always_reuse_runtimes: false,
             call_limit: Duration::from_secs(10),
             call_wall_limit: None,
             queue_limit: 1000,
@@ -177,7 +216,7 @@ impl Default for PoolSettings {
             seed_timers: None,
             counts: EngineCounts::new(),
         };
-        settings.after_calls = settings.half_of_the_places();
+        settings.after_calls = default_after_calls(settings.shared_threads, settings.places_of_a_thread());
         settings.route_calls = settings.half_of_the_places();
         settings.registry_calls = settings.quarter_of_the_places();
         settings.listener_calls = settings.quarter_of_the_places();
@@ -198,7 +237,8 @@ impl PoolSettings {
         (self.shared_threads.saturating_mul(self.places_of_a_thread()) / 4).max(1)
     }
 
-    /// Half of the places of the shared threads, at least 1: the default of `after_calls` and of `route_calls`.
+    /// Half of the places of the shared threads, at least 1: the default of `route_calls`, and the most of the default of
+    /// `after_calls`.
     #[must_use]
     pub fn half_of_the_places(&self) -> usize {
         (self.shared_threads.saturating_mul(self.places_of_a_thread()) / 2).max(1)
@@ -209,6 +249,12 @@ impl PoolSettings {
     #[must_use]
     pub fn places_of_a_thread(&self) -> usize {
         self.shared_thread_memory_bytes.checked_div(self.shared_call_memory_bytes).unwrap_or(0)
+    }
+
+    /// The idle runtimes that each shared thread keeps: every place with `always_reuse_runtimes`, else `idle_runtimes`.
+    #[must_use]
+    pub fn kept_runtimes(&self) -> usize {
+        if self.always_reuse_runtimes { self.places_of_a_thread() } else { self.idle_runtimes }
     }
 
     /// The settings that cannot work, as the text of `PoolError::Settings`.
@@ -471,6 +517,9 @@ pub(crate) struct Shared {
     pub(crate) schema_names: Arc<SchemaNames>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
+    /// The longest hold of the writer by a call of a shared thread, from its start on the pool's timer: the transaction
+    /// limit of the pool (`PoolSettings::guard_limits`, `db_transaction`; G107, ruling R18).
+    pub(crate) writer_hold: Duration,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
     pub(crate) stalled: tokio::sync::watch::Sender<bool>,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
@@ -603,7 +652,7 @@ fn shared_start(settings: &PoolSettings) -> ThreadStart {
             calls: settings.places_of_a_thread(),
             call_memory_bytes: settings.shared_call_memory_bytes,
             turn_limit: settings.turn_limit,
-            idle_runtimes: settings.idle_runtimes,
+            idle_runtimes: settings.kept_runtimes(),
         },
     }
 }
@@ -845,6 +894,13 @@ impl Pool {
         if let Some(refusal) = settings.refusal() {
             return Err(PoolError::Settings(refusal));
         }
+        if settings.always_reuse_runtimes {
+            // A seed run starts a pool of its own with the same settings (`seed` is set only there).
+            tracing::info!(
+                seed_pool = settings.seed.is_some(),
+                "always_reuse_runtimes: each clean runtime of a shared thread is kept for the next call (a dev and test setting)"
+            );
+        }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let names = Arc::new(SchemaNames::new(schema.clone(), Arc::new(bundle.access.clone()), &settings.guard_limits));
         let Loaded { write, shared: shared_threads, generation } = load(bundle, (&schema, &names), &settings, &timer, &dispatch, 0)?;
@@ -880,6 +936,7 @@ impl Pool {
             counts: settings.counts.clone(),
             schema_names: names,
             seed_turn_limit: settings.seed_turn_limit,
+            writer_hold: settings.guard_limits.db_transaction,
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,
             queue_limit: settings.queue_limit,
@@ -1057,11 +1114,11 @@ impl Pool {
         self.shared.swaps.subscribe()
     }
 
-    /// The idle runtimes that each shared thread of this pool keeps (`PoolSettings::idle_runtimes`).
+    /// The idle runtimes that each shared thread of this pool keeps (`PoolSettings::kept_runtimes`).
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn idle_runtimes_for_tests(&self) -> usize {
-        self.settings.idle_runtimes
+        self.settings.kept_runtimes()
     }
 
     /// The number of the current generation (0 at the start) and its build id.
@@ -1479,6 +1536,51 @@ impl Pool {
         let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
         let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
         control.loads.load(Ordering::SeqCst)
+    }
+
+    /// The loads of the bundle on the thread of the shared slot `slot` so far; `None` while the slot has no thread (a
+    /// test that asserts on it then fails on its assertion, also after an abandon).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn shared_loads_for_tests(&self, slot: usize) -> Option<u64> {
+        let thread = self.shared.threads.threads().into_iter().find(|(at, _)| *at == slot).map(|(_, thread)| thread);
+        thread.and_then(|thread| thread.runtime().as_ref().map(RuntimeThread::loads_for_tests))
+    }
+
+    /// Blocks until the thread of the shared slot `slot` is parked: it took each message of its mailbox and has nothing
+    /// to do (its count of the messages that it did not finish is 0, `RuntimeThread::parked`).
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the thread did not park in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_shared_parked_for_tests(&self, slot: usize) {
+        self.wait_for_shared_pending_for_tests(slot, |pending| pending == 0);
+    }
+
+    /// Blocks until `done` is true for the count of the messages that the thread of the shared slot `slot` did not
+    /// finish since it last parked (`RuntimeThread::parked`): a message counts from its send into the mailbox. While the
+    /// thread is held (at a gate of `__test.block`), the count only grows.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the count did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_shared_pending_for_tests(&self, slot: usize, done: impl Fn(usize) -> bool) {
+        let thread = self.shared.threads.threads().into_iter().find(|(at, _)| *at == slot).map(|(_, thread)| thread);
+        // The receiver is taken under the lock of the slot, and the wait runs after its release.
+        let parked = thread.and_then(|thread| thread.runtime().as_ref().map(RuntimeThread::parked));
+        let Some(mut parked) = parked else { panic!("the shared slot {slot} has no thread") };
+        let reached = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(runtime) => runtime
+                .block_on(async { matches!(tokio::time::timeout(WAIT_GUARD, parked.wait_for(|pending| done(*pending))).await, Ok(Ok(_))) }),
+            Err(error) => panic!("wait_for_shared_pending_for_tests: no runtime: {error}"),
+        };
+        assert!(
+            reached,
+            "wait_for_shared_pending_for_tests: the count of the shared slot {slot} is {}, not the one wanted, in {WAIT_GUARD:?}",
+            *parked.borrow()
+        );
     }
 
     /// The write slots that no session holds and whose runtime is not settled: a call still runs on it, or its new

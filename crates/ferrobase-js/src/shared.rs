@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use ferrobase_data::{Origin, PackageName, WriteClaim};
 
 use crate::RouteChannels;
+use crate::call::end_after;
 use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
 use crate::side::{Side, SideContext, SideKind, StreamTable, Taken, refused_in_transaction, side_kind};
@@ -58,6 +59,20 @@ impl Class {
     /// True for a route call, of a normal route or of a `stream` route.
     fn is_route(self) -> bool {
         matches!(self, Class::Route | Class::StreamRoute)
+    }
+
+    /// True for a class whose calls a thread starts before the `after` runs and jobs that wait on it (G105, ruling
+    /// R12): a client waits for each of these calls, and the route cap (half of the places) bounds them. Each class has
+    /// its own arm: a new class does not compile until it is placed.
+    fn is_ahead(self) -> bool {
+        match self {
+            Class::Route => true,
+            Class::StreamRoute => true,
+            Class::Registry => true,
+            Class::Listener => true,
+            Class::After => false,
+            Class::Job => false,
+        }
     }
 }
 
@@ -156,12 +171,14 @@ pub struct TopCall {
     /// `wall_limit` alone, and a constructor gives the two the same value. Each attempt of the call (`Place::attempt`)
     /// gets the whole of this budget again: a call that moves to a new thread after its thread ended runs again from
     /// its start, so the CPU time of the earlier attempt does not count. The wall backstop (`wall_limit`, from the first
-    /// attempt) still bounds the call, so the attempts together cannot run past it.
+    /// attempt) still bounds the call, so the attempts together cannot run past it (an `after` run and a job: see
+    /// `wall_limit`).
     pub limit: Duration,
     /// The wall backstop of the call, from its first attempt (when it first has a place): `--call-wall-limit-ms` for a
     /// call that uses `--call-limit-ms` (ruling 16 of g88), else [`call_backstop`] of `limit` (a listener call, a
     /// registry call). It covers each later attempt of the call and each wait for a new place when a thread ended before it
-    /// started the call.
+    /// started the call. An `after` run and a job (not a seed) get it again from their start on their thread: from the
+    /// place it bounds only the wait for the start (G105).
     pub wall_limit: Duration,
     /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
     /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
@@ -529,6 +546,8 @@ struct TestRequests {
     limits_ended: u64,
     /// The held limits that started so far (`SharedTestCounts::started_limits`).
     started_limits: u64,
+    /// The checks of held limits after a wake so far (`SharedTestCounts::woken_limits`).
+    woken_limits: u64,
     /// The names of the gates of hooks on write runtimes (`Pool::gate_hooks_for_tests`).
     hook_gates: HashSet<String>,
     /// True when the attempt of a call stops before it handles the end of its events (its thread ended), until the
@@ -538,6 +557,8 @@ struct TestRequests {
     held_ends: usize,
     /// The attempts whose begin went to their thread so far (`SharedTestCounts::begun_calls`).
     begun: u64,
+    /// The answers "begun" of a transaction that went to their thread so far (`SharedTestCounts::begun_transactions`).
+    begun_transactions: u64,
     /// The receiver of the last `Outgoing` that `__test.outgoing()` made: the test reads the chunks that the JS wrote.
     outgoing: Option<crate::side::OutgoingBody>,
     /// The `body.write` requests (call, request) that wait for their answer (`track_write`).
@@ -564,9 +585,16 @@ pub struct SharedTestCounts {
     /// The held limits of calls that started so far. A call reads the start of its limit (its first attempt, on the
     /// pool's timer) before its limit starts: after this count, a move of the timer is inside the limit.
     pub started_limits: u64,
+    /// The checks of held limits after a wake of the test (`Pool::wake_limits_for_tests`) so far, ended or not. A check
+    /// is counted before it reads the clock, in the poll that ends the limit when it ends: after this count, the end of
+    /// that limit, if it ends, is in its call's result.
+    pub woken_limits: u64,
     /// The attempts whose begin went to their thread so far. A place comes before the begin of its call, from the task
     /// of the caller: after this count, an end of the thread reaches the attempt as the end of its events.
     pub begun_calls: u64,
+    /// The answers "begun" of a transaction (`db.transaction`) that went to their thread so far. The hold of the writer
+    /// of the call (G107) is set before its answer: after this count, the thread sees the hold.
+    pub begun_transactions: u64,
 }
 
 /// What a new shared thread needs.
@@ -1014,6 +1042,65 @@ impl Drop for CutOnDrop {
     }
 }
 
+/// The hold of the writer by one attempt of a call (G107): while it is held, the thread of the call starts no new call.
+enum Hold {
+    /// The call holds no open transaction.
+    Free,
+    /// The call holds an open transaction; the future ends at the bound of the hold (`hold_end`).
+    Held(Pin<Box<dyn Future<Output = ()> + Send>>),
+    /// The bound of the hold passed while the transaction stays open: no new hold for this transaction.
+    Spent,
+}
+
+impl Hold {
+    /// Ends at the bound of a held hold; never for another state.
+    async fn bound(&mut self) {
+        match self {
+            Hold::Held(end) => end.as_mut().await,
+            Hold::Free | Hold::Spent => std::future::pending().await,
+        }
+    }
+}
+
+/// Ends the hold of the writer of the call `call` at the end of its attempt, on every path (fail-closed). The end of the
+/// call on its thread also ends it (`Control::forget`, `Control::end`); this covers a hold that the attempt set after
+/// that end.
+struct ReleaseOnDrop {
+    thread: Arc<SharedThread>,
+    call: u64,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.thread.runtime().as_ref() {
+            runtime.release_writer(self.call, false);
+        }
+    }
+}
+
+/// Ends at the bound of a hold of the writer that ends at `end` on the clock of the pool's timer. In a test that holds
+/// the limits (or on a held timer), it ends at a wake of the test (`wake_limits`) when the timer is past `end`. Unlike
+/// `call_limit`, it does not count in `started_limits`.
+async fn hold_end(shared: Arc<Shared>, end: Instant) {
+    #[cfg(feature = "test-support")]
+    {
+        let threads = &shared.threads;
+        let held = threads.state().tests.hold_limits || ferrobase_data::timer_is_held(shared.timer.as_ref());
+        if held {
+            loop {
+                let notified = threads.limits.notified();
+                let mut notified = std::pin::pin!(notified);
+                notified.as_mut().enable();
+                if shared.timer.now() >= end {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+    tokio::time::sleep(end.saturating_duration_since(shared.timer.now())).await;
+}
+
 /// How one attempt of a call on a thread ended.
 enum Attempt {
     Ended(Result<String, CallError>),
@@ -1391,8 +1478,15 @@ pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<R
     Ok(thread)
 }
 
-/// The longest span of a deadline that never comes: about a hundred years.
-const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+/// Moves each event that waits in `events` to the end of `later`, in its order. True when a `Started` is among them.
+fn started_in_channel(events: &mut tokio::sync::mpsc::UnboundedReceiver<CallEvent>, later: &mut VecDeque<CallEvent>) -> bool {
+    let mut started = false;
+    while let Ok(event) = events.try_recv() {
+        started |= matches!(event, CallEvent::Started);
+        later.push_back(event);
+    }
+    started
+}
 
 /// True when `text` is a request of the database primitive: a JSON object that is not a side request.
 fn is_database(text: &str) -> bool {
@@ -1409,16 +1503,68 @@ fn is_at_once(text: &str) -> bool {
     side_kind(text).is_some()
 }
 
-/// A deadline that never comes: the latest instant after `from` that the platform holds, up to `NEVER` after it.
-fn never_after(from: Instant) -> Instant {
-    let mut span = NEVER;
-    while !span.is_zero() {
-        if let Some(end) = from.checked_add(span) {
-            return end;
-        }
-        span /= 2;
+/// The limit of the pool side of one call, which the attempts of the call share. It ends at the limit of the call from
+/// its first attempt; an `after` run or a job that starts gets a new end (`rearm`), its start plus its limit (G105).
+struct CallLimit {
+    shared: Arc<Shared>,
+    limit: Duration,
+    /// In a test that holds the limits: the count of `end_limits` that the first poll of the limit read (`None` when the
+    /// limits are not held). A rearm keeps it: an `end_limits` after the first poll still ends the call, and the rearm
+    /// does not count as a new limit in `started_limits`.
+    #[cfg(feature = "test-support")]
+    held: Arc<std::sync::OnceLock<Option<u64>>>,
+    ended: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl CallLimit {
+    /// The limit `limit` of a call, which ends at `end` on the clock of the pool's timer.
+    fn new(shared: Arc<Shared>, limit: Duration, end: Instant) -> CallLimit {
+        let mut call_limit = CallLimit {
+            shared,
+            limit,
+            #[cfg(feature = "test-support")]
+            held: Arc::new(std::sync::OnceLock::new()),
+            ended: Box::pin(std::future::pending()),
+        };
+        call_limit.ended = call_limit.ending_at(end);
+        call_limit
     }
-    from
+
+    /// The limit now ends at `end`. Its wall time runs again from its first poll: the next poll of the attempt, or, in a
+    /// build with `test-support`, the poll of `prime` here at the rearm. A held limit of such a build does not run by wall
+    /// time: it ends at an `end_limits` of the test after the first poll of the limit before the rearm (a rearm keeps that
+    /// start), or at a wake of the test when the pool's timer is past `end`.
+    fn rearm(&mut self, end: Instant) {
+        self.ended = self.ending_at(end);
+        #[cfg(feature = "test-support")]
+        self.prime();
+    }
+
+    /// The future of the limit that ends at `end`.
+    fn ending_at(&self, end: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        #[cfg(feature = "test-support")]
+        let ended = call_limit(self.shared.clone(), self.limit, end, self.held.clone());
+        #[cfg(not(feature = "test-support"))]
+        let ended = call_limit(self.shared.clone(), self.limit, end);
+        Box::pin(ended)
+    }
+
+    /// Polls the rearmed limit once, at the rearm: in a test that holds the limits, it waits for a wake of the test from
+    /// here, so that a wake after the start of the call (which the test sees by a request of the call) reaches it,
+    /// also when the attempt has not polled it again yet. The next poll of the attempt gives it its own waker.
+    #[cfg(feature = "test-support")]
+    fn prime(&mut self) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        if self.ended.as_mut().poll(&mut context).is_ready() {
+            // An ended future must not be polled again; the next poll of the attempt sees the end.
+            self.ended = Box::pin(std::future::ready(()));
+        }
+    }
+
+    /// Ends when the limit has passed. A drop of this future keeps the limit: the next call goes on with it.
+    async fn ended(&mut self) {
+        self.ended.as_mut().await;
+    }
 }
 
 /// The note of the requests of the calls (`Pool::wait_for_requests_for_tests`) that a held limit of a call records when a
@@ -1428,22 +1574,29 @@ fn never_after(from: Instant) -> Instant {
 pub const LIMIT_HELD_AFTER_WAKE: &str = "limit_held_after_wake";
 
 /// Ends when the limit `limit` of a call has passed: wall time from the first poll, which `Place::run` makes at its
-/// first attempt. In a test that holds the limits, it ends at the next `end_limits` of the test, or at a wake of the
+/// first attempt (and the attempt that started an `after` run or a job, after its rearm). In a test that holds the
+/// limits, it ends at the next `end_limits` of the test after the first poll of the limit (`held`), or at a wake of the
 /// test (`wake_limits`) when the pool's timer is past `end`.
-async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
+async fn call_limit(
+    shared: Arc<Shared>,
+    limit: Duration,
+    end: Instant,
+    #[cfg(feature = "test-support")] held: Arc<std::sync::OnceLock<Option<u64>>>,
+) {
     #[cfg(feature = "test-support")]
     {
         let threads = &shared.threads;
         // A held timer (`HookTimer::held`) holds the limits too: no limit ends by real time.
-        let held = ferrobase_data::timer_is_held(shared.timer.as_ref());
-        let start = {
+        let held_timer = ferrobase_data::timer_is_held(shared.timer.as_ref());
+        // Only the first poll of the limit of a call reads the start and counts it; a rearm reads the same start.
+        let start = *held.get_or_init(|| {
             let mut state = threads.state();
-            let start = (state.tests.hold_limits || held).then_some(state.tests.limits_ended);
+            let start = (state.tests.hold_limits || held_timer).then_some(state.tests.limits_ended);
             if start.is_some() {
                 state.tests.started_limits += 1;
             }
             start
-        };
+        });
         if let Some(start) = start {
             // The event that the test waits for before it moves the timer: the end of this limit is set.
             shared.changes.bump();
@@ -1452,6 +1605,12 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
                 let notified = threads.limits.notified();
                 let mut notified = std::pin::pin!(notified);
                 notified.as_mut().enable();
+                // The count comes before the check: when the test sees it, this poll has read the clock and ends the
+                // limit, or not, by that read alone.
+                if woken {
+                    threads.state().tests.woken_limits += 1;
+                    shared.changes.bump();
+                }
                 if threads.state().tests.limits_ended > start || shared.timer.now() >= end {
                     return;
                 }
@@ -1476,7 +1635,9 @@ impl Place {
     /// The CPU limit (`TopCall::limit`) counts in the engine. The wall backstop (`TopCall::wall_limit`) runs from the
     /// first attempt (the start of `run`, on the clock of the pool's timer): it covers each later attempt of the call and
     /// each wait for a new place after a thread that ended before it started the call. The wait for the first place is
-    /// not in the limit.
+    /// not in the limit. For an `after` run and a job that backstop is only the bound of the wait for the start: when the
+    /// call starts on its thread, its backstop runs again from that start (G105). The other classes keep one backstop from
+    /// the first attempt, because a client waits for their answer.
     ///
     /// # Errors
     ///
@@ -1485,13 +1646,12 @@ impl Place {
     pub async fn run(mut self, call: TopCall) -> Result<String, CallError> {
         let shared = self.shared.clone();
         let first = shared.timer.now();
-        // A limit too long for an `Instant` is a limit that never comes. The one limit of the call runs from here; a
-        // new place after a thread end does not start it again.
-        let deadline = first.checked_add(call.wall_limit).unwrap_or_else(|| never_after(first));
-        let limit = call_limit(shared.clone(), call.wall_limit, deadline);
-        let mut limit = std::pin::pin!(limit);
+        // The one wall backstop of the call (or, for an `after` run and a job, its start bound) runs from here; a new
+        // place after a thread end does not start it again.
+        let start_by = end_after(first, call.wall_limit);
+        let mut limit = CallLimit::new(shared.clone(), call.wall_limit, start_by);
         loop {
-            match self.attempt(&call, deadline, limit.as_mut()).await {
+            match self.attempt(&call, start_by, &mut limit).await {
                 Attempt::Ended(result) => return result,
                 Attempt::NotStarted => {
                     let class = self.class;
@@ -1523,16 +1683,17 @@ impl Place {
                             PlaceWait::Place(next) => self = next,
                             PlaceWait::Closed | PlaceWait::Gone => return Err(CallError::Recreated("thread_ended")),
                         },
-                        () = limit.as_mut() => return Err(CallError::Timeout(TimeoutOf::Call)),
+                        () = limit.ended() => return Err(CallError::Timeout(TimeoutOf::Call)),
                     }
                 }
             }
         }
     }
 
-    /// One attempt of `call` on the thread of the place, with the engine deadline `deadline` (on the clock of the pool's
-    /// timer) and the limit of the pool `limit`, which the attempts of the call share.
-    async fn attempt(&self, call: &TopCall, deadline: Instant, mut limit: Pin<&mut impl Future<Output = ()>>) -> Attempt {
+    /// One attempt of `call` on the thread of the place, with the engine deadline `start_by` (on the clock of the pool's
+    /// timer) and the limit of the pool `limit`, which the attempts of the call share. For an `after` run and a job,
+    /// `start_by` bounds only the wait for the start: at its start the call gets its limit again from there (G105).
+    async fn attempt(&self, call: &TopCall, start_by: Instant, limit: &mut CallLimit) -> Attempt {
         let shared = &self.shared;
         let target = match &call.target {
             // The table of this place's generation: the hook of the reference there, or the call fails closed.
@@ -1622,13 +1783,22 @@ impl Place {
         let services = self.attached_services();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        // The limit of an `after` run and of a job runs from its start on the thread, not from its place: a wait in the
+        // mailbox of the thread does not take its time (G105). A client waits for the answer of each other class (a
+        // route, a function, a registry entry, a listener call), so its one limit runs from its place. A seed keeps
+        // its one limit too.
+        let run_limit =
+            (matches!(self.class, Class::After | Class::Job) && !matches!(call.target, TopTarget::Seed { .. })).then_some(call.wall_limit);
+        // The deadline of the requests of the database primitive of this attempt: the run deadline after the start.
+        let mut deadline = start_by;
         let start = CallStart {
             id,
             parent: None,
             target,
             input: call.input.clone(),
             origin: call.origin.clone(),
-            deadline,
+            deadline: start_by,
+            run_limit,
             // The CPU time of the call's own turns (ruling 14 of g88); the deadline is the wall backstop.
             cpu: call.cpu_limit(),
             events: EventSink::Tokio(sender),
@@ -1641,6 +1811,7 @@ impl Place {
             turn_limit: if matches!(call.target, TopTarget::Seed { .. }) { self.shared.seed_turn_limit } else { None },
             // The memory for which the place was given.
             memory_bytes: self.memory,
+            ahead: self.class.is_ahead(),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1657,6 +1828,9 @@ impl Place {
         // The writer scope of this call (spec 8.6): its own, not its thread's. Its drop at the end of the attempt drops
         // an open transaction, which the writer then rolls back.
         let mut scope = CallScope::Outside;
+        // The hold of the writer of this call (G107): set from the pool's own writer scope only, never from the JS.
+        let mut hold = Hold::Free;
+        let _release = ReleaseOnDrop { thread: self.thread.clone(), call: id };
         // The writes of a job run count from 0 in each attempt (plan 2, Task 2B): an attempt whose thread ended before
         // the call started made no write.
         let job = call.job.clone().map(JobRun::new);
@@ -1698,8 +1872,9 @@ impl Place {
                     }
                     // The thread is parked, no event waits in the channel, and the call has only timers open: it waits
                     // for time. The wait is registered with the clock before the pool says so, so the clock knows the
-                    // time that the run has to move it to. The events come first in this select, and a turn sends its
-                    // requests before its message ends, so an event that the turn made is read before the count is 0.
+                    // time that the run has to move it to. The select is not biased, so this branch checks that no event
+                    // waits in the channel before it engages; a turn sends its requests before its message ends, so an
+                    // event that the turn made is in the channel before the count is 0.
                     Some(()) = async {
                         match parked.as_mut() {
                             Some(parked) => parked.wait_for(|pending| *pending == 0).await.ok().map(|_| ()),
@@ -1713,7 +1888,22 @@ impl Place {
                         }
                         continue;
                     }
-                    () = limit.as_mut() => {
+                    // The bound of the hold passed: the thread may start calls again. The transaction goes on.
+                    () = hold.bound() => {
+                        if let Some(runtime) = self.thread.runtime().as_ref() {
+                            runtime.release_writer(id, true);
+                        }
+                        hold = Hold::Spent;
+                        continue;
+                    }
+                    () = limit.ended() => {
+                        // The select takes a random first branch, so the end of the start bound of an `after` run or a
+                        // job can win over a `Started` that is in the channel too (review Minor 1 of g105). A call that
+                        // started is not cut by its start bound: the events go to `later` in their order, and the
+                        // `Started` among them rearms the limit from the start.
+                        if run_limit.is_some() && !started && started_in_channel(&mut events, &mut later) {
+                            continue;
+                        }
                         side.clear();
                         guard.armed = false;
                         if let Some(runtime) = self.thread.runtime().as_ref() {
@@ -1726,6 +1916,12 @@ impl Place {
             match next {
                 Some(CallEvent::Started) => {
                     started = true;
+                    // The engine set the run deadline of the call at its start; the pool side follows it. The engine
+                    // took its start time a little before this, so the engine's end comes first.
+                    if let Some(run_limit) = run_limit {
+                        deadline = end_after(shared.timer.now(), run_limit);
+                        limit.rearm(deadline);
+                    }
                     self.started();
                     if let Some(route) = &call.route {
                         route.start(&context.streams, &context.head);
@@ -1746,48 +1942,79 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive(
-                        (&mut scope, &mut reads),
-                        call,
-                        deadline,
-                        &text,
-                        (claim.clone(), job.clone(), proof.clone()),
-                        package,
-                    );
-                    let mut primitive = std::pin::pin!(primitive);
-                    let mut closed = false;
-                    let answer = loop {
-                        tokio::select! {
-                            answer = primitive.as_mut() => break answer,
-                            // A side request (and a note of a test, which is no request) is served now: a database request
-                            // that waits holds none of them. The other events wait their turn, in order.
-                            event = events.recv(), if !closed => match event {
-                                Some(CallEvent::Request { request, text, bytes, package: asker }) if is_at_once(&text) => {
-                                    let asker = asker.unwrap_or_else(|| call_package.clone());
-                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &asker));
+                    // The block ends the borrow of the scope by the primitive: the scope after it is read below.
+                    let answer = {
+                        let primitive = self.primitive(
+                            (&mut scope, &mut reads),
+                            call,
+                            deadline,
+                            &text,
+                            (claim.clone(), job.clone(), proof.clone()),
+                            package,
+                        );
+                        let mut primitive = std::pin::pin!(primitive);
+                        let mut closed = false;
+                        loop {
+                            tokio::select! {
+                                answer = primitive.as_mut() => break answer,
+                                // A side request (and a note of a test, which is no request) is served now: a database
+                                // request that waits holds none of them. The other events wait their turn, in order.
+                                event = events.recv(), if !closed => match event {
+                                    Some(CallEvent::Request { request, text, bytes, package: asker }) if is_at_once(&text) => {
+                                        let asker = asker.unwrap_or_else(|| call_package.clone());
+                                        self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &asker));
+                                    }
+                                    Some(event) => later.push_back(event),
+                                    None => closed = true,
+                                },
+                                Some(answer) = side.next() => self.answer_side(id, answer),
+                                () = hold.bound() => {
+                                    if let Some(runtime) = self.thread.runtime().as_ref() {
+                                        runtime.release_writer(id, true);
+                                    }
+                                    hold = Hold::Spent;
                                 }
-                                Some(event) => later.push_back(event),
-                                None => closed = true,
-                            },
-                            Some(answer) = side.next() => self.answer_side(id, answer),
-                            () = limit.as_mut() => {
-                                if !claim.give_up() {
-                                    #[cfg(feature = "test-support")]
-                                    shared.threads.note_for_tests("call_end:waits_for_write", &shared.changes);
-                                    tracing::debug!(call = id, "the end of a call waits for the answer of a write that the writer began");
-                                    let _ = primitive.as_mut().await;
+                                () = limit.ended() => {
+                                    if !claim.give_up() {
+                                        #[cfg(feature = "test-support")]
+                                        shared.threads.note_for_tests("call_end:waits_for_write", &shared.changes);
+                                        tracing::debug!(
+                                            call = id,
+                                            "the end of a call waits for the answer of a write that the writer began"
+                                        );
+                                        let _ = primitive.as_mut().await;
+                                    }
+                                    side.clear();
+                                    guard.armed = false;
+                                    if let Some(runtime) = self.thread.runtime().as_ref() {
+                                        let _ = runtime.cut(id);
+                                    }
+                                    return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                                 }
-                                side.clear();
-                                guard.armed = false;
-                                if let Some(runtime) = self.thread.runtime().as_ref() {
-                                    let _ = runtime.cut(id);
-                                }
-                                return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                             }
                         }
                     };
                     if let Some(runtime) = self.thread.runtime().as_ref() {
+                        // The hold changes before the answer goes: the thread sees a new hold when it takes the answer
+                        // "begun" (ruling R15).
+                        match (&hold, matches!(scope, CallScope::InTransaction { .. })) {
+                            (Hold::Free, true) => {
+                                runtime.hold_writer(id);
+                                let end = end_after(shared.timer.now(), shared.writer_hold);
+                                hold = Hold::Held(Box::pin(hold_end(shared.clone(), end)));
+                            }
+                            // The commit or the rollback: its answer follows and makes the thread try a start.
+                            (Hold::Held(_) | Hold::Spent, false) => {
+                                runtime.release_writer(id, false);
+                                hold = Hold::Free;
+                            }
+                            _ => {}
+                        }
                         let _ = runtime.answer(id, request, answer);
+                    }
+                    #[cfg(feature = "test-support")]
+                    if !in_transaction && matches!(scope, CallScope::InTransaction { .. }) {
+                        shared.threads.count_begun_transaction(&shared.changes);
                     }
                 }
                 Some(CallEvent::Request { request, text, bytes, package }) => {
@@ -2166,13 +2393,21 @@ impl Threads {
             held_requeues: state.tests.held,
             held_ends: state.tests.held_ends,
             started_limits: state.tests.started_limits,
+            woken_limits: state.tests.woken_limits,
             begun_calls: state.tests.begun,
+            begun_transactions: state.tests.begun_transactions,
         }
     }
 
     /// Counts an attempt whose begin went to its thread.
     fn count_begun(&self, changes: &crate::queue::Changes) {
         self.state().tests.begun += 1;
+        changes.bump();
+    }
+
+    /// Counts an answer "begun" of a transaction that went to its thread.
+    fn count_begun_transaction(&self, changes: &crate::queue::Changes) {
+        self.state().tests.begun_transactions += 1;
         changes.bump();
     }
 

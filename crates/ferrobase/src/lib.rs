@@ -1421,8 +1421,8 @@ impl Hangups {
     }
 }
 
-/// The timer of the limits of the pool and of the writer of a backend, for `serve` and `dev`: the real clock, or with
-/// the feature `test-support` the timer of the test seams (one frozen timer for `--test-held-limits`).
+/// The timer of the limits of the pool and of the writer of a backend, for `serve`, `dev` and `seed`: the real
+/// clock, or with the feature `test-support` the timer of the test seams (one frozen timer for `--test-held-limits`).
 #[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
 pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
     #[cfg(feature = "test-support")]
@@ -1723,7 +1723,7 @@ async fn start(
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
     log_server_code_settings(&settings.server_code);
-    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(&inputs.app), package_config, &counts)?;
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), package_config, &counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
@@ -2316,6 +2316,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         shared_thread_memory_mb = settings.shared_thread_memory_mb,
         shared_turn_limit_ms = ms(settings.shared_turn_limit),
         shared_idle_runtimes = settings.shared_idle_runtimes,
+        always_reuse_runtimes = settings.always_reuse_runtimes,
         server_sessions = settings.server_sessions,
         after_hook_concurrency = settings.after_hook_concurrency,
         runtime_load_limit_ms = ms(settings.runtime_load_limit),

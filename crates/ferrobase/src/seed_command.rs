@@ -55,6 +55,10 @@ pub struct SeedArgs {
     /// `--seed-limit-ms`; else the setting `seed.limitMs`, else 600,000 ms. (`Option`: with a default here, the flag would
     /// win over the setting.)
     pub limit: Option<Duration>,
+    /// `--test-held-limits` (feature `test-support`): the pool and the writer of the run get one frozen timer, as for
+    /// `serve --test-held-limits`, so that no limit of a hook or a call comes by real time.
+    #[cfg(feature = "test-support")]
+    pub held_limits: bool,
 }
 
 /// The environment, the call limit, the first time of the seed clock and the offset of the seed's local midnight of one
@@ -167,6 +171,8 @@ async fn prepare(args: &SeedArgs) -> anyhow::Result<Prepared> {
         files: FileSettings::resolve(&layers, &registry)?,
         mail: MailSettings::resolve(&layers, &registry)?,
         push: PushSettings::resolve(&layers, &registry)?,
+        #[cfg(feature = "test-support")]
+        test: crate::TestSeams { held_limits: args.held_limits, ..crate::TestSeams::default() },
         ..Settings::default()
     };
     let rust = crate::rust_packages_of(&settings)?;
@@ -266,7 +272,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
     let timer = crate::hook_timer(&settings);
     // The command is one start with no server: its backend pool and its seed pool share one value.
     let counts = ferrobase_js::EngineCounts::new();
-    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(&inputs.app), inputs.package_config.clone(), &counts)?;
+    let pool_settings = inputs.app.pool_settings(settings.server_code.pool(), inputs.package_config.clone(), &counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;

@@ -1359,6 +1359,10 @@ fn spawn_start(
     let (data, auth, settings, convert, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), convert.clone(), counts.clone());
     let starting = threads.starting.clone();
     let started = ferrobase_log::spawn_blocking(move || {
+        // The same `info` event of the settings of server code as the start of `serve` and `test-server`, at each backend
+        // start of `dev`. Not in `start_backend_with`: its other callers (an in-place seed of the tests) start it with
+        // defaults that are not the settings of their pool.
+        crate::log_server_code_settings(&settings.server_code);
         #[cfg(feature = "test-support")]
         let after_open = match hook {
             Ok(()) => None,

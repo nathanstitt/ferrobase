@@ -787,7 +787,8 @@ async fn open(body: &[u8], shared: &Shared, now: u64) -> Result<Response<Full<By
         listener_conns: 0,
         last_activity_ms: now,
         kept_runtimes: 0,
-        memory_mb: 144,
+        // An org of the default sizes with its 2 idle runtimes, as the core counts it.
+        memory_mb: 160,
     };
     state.orgs.insert(open.org, report);
     Ok(json(StatusCode::OK, &OpenAnswer { opened: true }, bytes))
@@ -871,7 +872,7 @@ async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn 
                 sockets: 0,
                 listener_conns: 0,
                 kept_runtimes: 0,
-                memory_mb: 144 * u64::try_from(orgs).unwrap_or(0),
+                memory_mb: 160 * u64::try_from(orgs).unwrap_or(0),
                 stopping: false,
                 ceilings,
             };

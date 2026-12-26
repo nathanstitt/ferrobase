@@ -27,7 +27,7 @@ use rquickjs::{
 };
 
 use crate::bundle::{RUNTIME_MODULE, instance_of};
-use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf};
+use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf, end_after};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
 use crate::runtime::{
     Budget, Control, JS_STACK_BYTES, Message, Open, Settle, Start, State, load_error, note_kept, rejection_tracker, set_natives,
@@ -946,6 +946,55 @@ enum Flow {
     Stop,
 }
 
+/// What `Engine::start_next` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// One waiting call left the queue: it started, or it ended at its start (its deadline was past).
+    Started,
+    /// No waiting call can start now: none waits, the one that goes next has no room, or a hold of the writer holds the
+    /// starts back (G107).
+    Idle,
+    /// The thread must end.
+    Stop,
+}
+
+/// The rule of the starts of a shared thread while one of its calls holds the writer (G107, ruling R16): a hold holds
+/// the starts back, and after a hold ends one waiting call starts before a new hold holds them back again, so that a
+/// chain of transactions cannot hold the starts back for ever.
+#[derive(Debug, Default)]
+struct HoldGate {
+    /// The serial of the hold that held the starts back last (`Control::writer_hold`): two holds of one call are two
+    /// holds.
+    honored: Option<u64>,
+    /// True when a call started since `honored` began to hold the starts back.
+    started: bool,
+}
+
+impl HoldGate {
+    /// True when the first waiting call may start, with `hold` the serial of the hold of the writer now (`None`: no
+    /// hold). It only decides: a start counts when it happens (`note_start`), so a call that finds no room does not use
+    /// up the one start between two holds.
+    fn pick(&mut self, hold: Option<u64>) -> bool {
+        match hold {
+            None => true,
+            Some(hold) if self.honored == Some(hold) => false,
+            // A new hold holds at once when a call started since the last one (or there was none).
+            Some(hold) if self.honored.is_none() || self.started => {
+                self.honored = Some(hold);
+                self.started = false;
+                false
+            }
+            // An earlier hold ended and no call started since: one call starts first.
+            Some(_) => true,
+        }
+    }
+
+    /// Notes that a waiting call started.
+    fn note_start(&mut self) {
+        self.started = true;
+    }
+}
+
 /// The calls of one runtime thread and their runtimes.
 pub(crate) struct Engine {
     start: Start,
@@ -962,6 +1011,8 @@ pub(crate) struct Engine {
     calls: HashMap<u64, Call>,
     /// The calls that wait for their start, in arrival order.
     waiting: VecDeque<Begun>,
+    /// The rule of the starts of a shared thread while one of its calls holds the writer.
+    hold_gate: HoldGate,
 }
 
 impl Engine {
@@ -995,6 +1046,7 @@ impl Engine {
             idle: Vec::new(),
             calls: HashMap::new(),
             waiting: VecDeque::new(),
+            hold_gate: HoldGate::default(),
         };
         match start.kind {
             RuntimeKind::Write => engine.write = Some(unit),
@@ -1003,8 +1055,8 @@ impl Engine {
         Ok((engine, raw))
     }
 
-    /// Serves one message of the mailbox, and starts the calls that can start; false when the thread must end.
-    pub(crate) async fn handle(&mut self, message: Message) -> bool {
+    /// Serves one message of the mailbox and starts no waiting call (`start_next` does); false when the thread must end.
+    pub(crate) async fn take(&mut self, message: Message) -> bool {
         let flow = match message {
             Message::Stop => return false,
             Message::Begin(begun) => self.begin(begun).await,
@@ -1013,6 +1065,8 @@ impl Engine {
                 self.trace_of(call).instrument(self.answer(call, request, (text, bytes), charge)).await
             }
             Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
+            // A hold of the writer ended: the `start_next` after this message tries the start again.
+            Message::Wake => Flow::Go,
             Message::Prepare { reply } => {
                 let ready = self.prepare_write().await;
                 reply(ready);
@@ -1046,14 +1100,11 @@ impl Engine {
                 Flow::Go
             }
         };
-        if flow == Flow::Stop || self.control.stopping() {
-            return false;
-        }
-        self.schedule().await == Flow::Go && !self.control.stopping()
+        flow == Flow::Go && !self.control.stopping()
     }
 
-    /// Takes a call. A nested call of a write runtime starts at once; each other call waits in arrival order until
-    /// `schedule` starts it.
+    /// Takes a call. A nested call of a write runtime starts at once; each other call waits until `start_next` starts
+    /// it.
     async fn begin(&mut self, begun: Begun) -> Flow {
         let nested = self.start.kind == RuntimeKind::Write && begun.parent.is_some_and(|parent| self.calls.contains_key(&parent));
         if nested {
@@ -1095,11 +1146,11 @@ impl Engine {
         calls.saturating_add(idle).saturating_add(self.control.kept_places.load(Ordering::SeqCst))
     }
 
-    /// True when the first waiting call can start on this shared thread of `calls` places: an idle runtime of its memory
-    /// is there, or its places are free. An idle runtime of another memory never goes to it (a raised runtime must not
-    /// serve a normal call, nor the reverse); while such runtimes hold the places that it needs, they are dropped.
-    async fn shared_room(&mut self, calls: usize) -> bool {
-        let Some(memory) = self.waiting.front().map(|begun| self.memory_of(begun)) else {
+    /// True when the waiting call at `index` can start on this shared thread of `calls` places: an idle runtime of its
+    /// memory is there, or its places are free. An idle runtime of another memory never goes to it (a raised runtime must
+    /// not serve a normal call, nor the reverse); while such runtimes hold the places that it needs, they are dropped.
+    async fn shared_room(&mut self, index: usize, calls: usize) -> bool {
+        let Some(memory) = self.waiting.get(index).map(|begun| self.memory_of(begun)) else {
             return false;
         };
         if self.idle.iter().any(|unit| unit.memory == memory) {
@@ -1113,32 +1164,59 @@ impl Engine {
         true
     }
 
-    /// Starts the calls that wait, in arrival order, while the thread has room: a write runtime with no call, or a
-    /// free place (or an idle runtime) of a shared thread.
-    async fn schedule(&mut self) -> Flow {
-        loop {
-            if self.control.stopping() {
-                return Flow::Stop;
-            }
-            let room = match self.start.kind {
-                RuntimeKind::Write => self.calls.is_empty(),
-                RuntimeKind::Shared { calls, .. } => self.shared_room(calls).await,
-            };
-            if !room {
-                return Flow::Go;
-            }
-            let Some(begun) = self.waiting.pop_front() else {
-                return Flow::Go;
-            };
-            let trace = begun.trace.clone();
-            let flow = match self.start.kind {
-                RuntimeKind::Write => trace.instrument(self.start_write(begun)).await,
-                RuntimeKind::Shared { .. } => trace.instrument(self.start_shared(begun)).await,
-            };
-            if flow == Flow::Stop {
-                return Flow::Stop;
+    /// The index of the waiting call that goes next. A write thread keeps arrival order. A shared thread takes the first
+    /// ahead call (a route, a stream route, a registry entry or a listener call), else the first call (G105, ruling R12).
+    fn next_waiting(&self) -> Option<usize> {
+        if self.waiting.is_empty() {
+            return None;
+        }
+        match self.start.kind {
+            RuntimeKind::Write => Some(0),
+            RuntimeKind::Shared { .. } => Some(self.waiting.iter().position(|begun| begun.ahead).unwrap_or(0)),
+        }
+    }
+
+    /// Starts at most one waiting call: the one that `next_waiting` gives, when the thread has room for it (a write
+    /// runtime with no call, or free places or an idle runtime of a shared thread). The call that goes next keeps its
+    /// turn while it has no room: no other call starts in front of it.
+    pub(crate) async fn start_next(&mut self) -> Next {
+        if self.control.stopping() {
+            return Next::Stop;
+        }
+        let Some(index) = self.next_waiting() else {
+            return Next::Idle;
+        };
+        // While a started call of a shared thread holds the writer, no call starts (G107); the check comes before
+        // `shared_room`, so no idle runtime is dropped for a start that does not come. A write thread runs one top-level
+        // call at a time and has no start to hold back (ruling R21).
+        if let RuntimeKind::Shared { .. } = self.start.kind {
+            let calls = &self.calls;
+            let hold = self.control.writer_hold(|call| calls.contains_key(&call));
+            if !self.hold_gate.pick(hold) {
+                return Next::Idle;
             }
         }
+        let room = match self.start.kind {
+            RuntimeKind::Write => self.calls.is_empty(),
+            RuntimeKind::Shared { calls, .. } => self.shared_room(index, calls).await,
+        };
+        if !room {
+            return Next::Idle;
+        }
+        let Some(begun) = self.waiting.remove(index) else {
+            return Next::Idle;
+        };
+        // The call leaves the queue now (it starts, or ends at its start): this is the start between two holds.
+        self.hold_gate.note_start();
+        let trace = begun.trace.clone();
+        let flow = match self.start.kind {
+            RuntimeKind::Write => trace.instrument(self.start_write(begun)).await,
+            RuntimeKind::Shared { .. } => trace.instrument(self.start_shared(begun)).await,
+        };
+        if flow == Flow::Stop || self.control.stopping() {
+            return Next::Stop;
+        }
+        Next::Started
     }
 
     async fn start_write(&mut self, begun: Begun) -> Flow {
@@ -1169,8 +1247,19 @@ impl Engine {
         self.turn(id, action).await
     }
 
-    async fn start_shared(&mut self, begun: Begun) -> Flow {
+    async fn start_shared(&mut self, mut begun: Begun) -> Flow {
         let id = begun.id;
+        let now = self.start.timer.now();
+        // A call whose deadline passed while it waited ends as a cut of a waiting call: no `Started`, no load, no JS.
+        // With a run limit, that deadline is the bound of the wait for the start.
+        if begun.deadline <= now {
+            self.control.end(id, CallEnd::Timeout(TimeoutOf::Call));
+            return Flow::Go;
+        }
+        // The limit of an `after` run and of a job runs from here (G105): its load and its turns read this deadline.
+        if let Some(limit) = begun.run_limit {
+            begun.deadline = end_after(now, limit);
+        }
         self.control.send(id, CallEvent::Started);
         let action = Action::Enter { target: begun.target, input: begun.input.clone() };
         // Only an idle runtime of the memory of the call serves it.
@@ -1231,8 +1320,8 @@ impl Engine {
         unit.state.budget.set(budget);
         // `running()` names the call from the start of its limits, with the earlier of the wall backstop of the load and
         // the deadline of the call.
-        let control = &self.control;
-        let armed = |meter: &LoadMeter| control.set_running(Some((id, meter.backstop_end().map_or(deadline, |load| load.min(deadline)))));
+        let (control, timer) = (&self.control, self.start.timer.as_ref());
+        let armed = |meter: &LoadMeter| control.set_running(Some((id, running_end(deadline, meter.backstop_end(), timer.now()))));
         let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline), armed).await;
         self.control.set_running(None);
         unit.state.call.set(None);
@@ -1425,7 +1514,21 @@ impl Engine {
             call.meter = Some(Meter::at_turn(call.meter, Clocks { cpu: turn_cpu, wall: turn_wall }, shared));
         }
         let rest = self.calls.get(&top).and_then(|call| call.rest(turn_cpu, turn_wall));
-        if counted && let Some(of) = past_end(rest, deadline, turn_wall) {
+        // A call past its end before its turn runs no JS. On a shared thread that is its deadline (an answer that waited
+        // in the mailbox): the interrupt handler would let a short turn run to its end, as QuickJS polls it only now and
+        // then. On a write runtime it is the CPU budget or the deadline (`past_end`).
+        let early = if counted {
+            past_end(rest, deadline, turn_wall)
+        } else if deadline <= timer.now() {
+            Some(TimeoutOf::Call)
+        } else {
+            None
+        };
+        if let Some(of) = early {
+            // The JS value of the action (the resolve function of an answer) goes before the end. A JS value that Rust
+            // still holds at the drop of a runtime aborts the process (the abort case of the drop order), so the release
+            // of the runtime does not drop such a runtime: it keeps it aside for good, with its places.
+            drop(action);
             return self.finish(id, CallEnd::Timeout(of)).await;
         }
         let Some(unit) = self.unit_of(id) else {
@@ -1442,7 +1545,7 @@ impl Engine {
         let package = self.calls.get(&id).and_then(|call| unit.state.packages.borrow().get(call.begun.target.parts().1).cloned());
         *unit.state.call_package.borrow_mut() = package;
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
-        self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
+        self.control.set_running(Some((id, running_end(deadline, turn_end, timer.now()))));
         let ran = unit.run(id, action).await;
         let stopped = unit.fired();
         if let Some(call) = self.calls.get_mut(&id)
@@ -1757,6 +1860,14 @@ fn past_end_of_turn(rest: Option<Duration>, deadline: Instant, now: Instant, end
     past_end(rest, deadline, now)
 }
 
+/// The end of the running turn or load that the watchdog reads (`Control::set_running`): the earlier of the end of the
+/// turn (or the wall backstop of the load) and the deadline of the call.
+/// It is never before `now`, the start of the turn: a deadline that was already past at the start is not a turn that
+/// is stuck, so the watchdog gives it its full grace.
+fn running_end(deadline: Instant, turn_end: Option<Instant>, now: Instant) -> Instant {
+    turn_end.map_or(deadline, |end| end.min(deadline)).max(now)
+}
+
 /// The name of a kind for the log.
 fn kind_name(kind: RuntimeKind) -> &'static str {
     match kind {
@@ -1831,11 +1942,58 @@ mod table_key_tests {
 }
 
 #[cfg(test)]
+mod hold_gate_tests {
+    use super::HoldGate;
+
+    /// Review Focus 8 (G107, ruling R16): a hold holds the starts back; two holds one after the other let one call start
+    /// between them; a hold after a start holds at once. The holds are serials (`Control::writer_hold`).
+    #[test]
+    fn one_call_starts_between_two_holds() {
+        let mut gate = HoldGate::default();
+        assert!(gate.pick(None), "no hold: a call starts");
+        gate.note_start();
+        assert!(!gate.pick(Some(1)), "the first hold holds the starts back");
+        assert!(!gate.pick(Some(1)));
+        assert!(gate.pick(Some(2)), "a new hold right after the first: one call starts first");
+        gate.note_start();
+        assert!(!gate.pick(Some(2)), "then the new hold holds the starts back");
+        assert!(gate.pick(None));
+        gate.note_start();
+        assert!(!gate.pick(Some(3)), "a call started since the last hold: the new hold holds at once");
+    }
+
+    /// Fix round 1: the gate only decides; a start counts when it happens (`note_start`). A pick that found no room for
+    /// the call does not use up the one start between two holds.
+    #[test]
+    fn a_start_with_no_room_does_not_use_up_the_start_between_two_holds() {
+        let mut gate = HoldGate::default();
+        assert!(!gate.pick(Some(1)), "the first hold holds the starts back");
+        assert!(gate.pick(Some(2)), "a new hold: one call may start");
+        assert!(gate.pick(Some(2)), "it found no room and did not start: it still may");
+        gate.note_start();
+        assert!(!gate.pick(Some(2)), "it started: the hold holds the starts back");
+        assert!(gate.pick(None), "no hold: a call may start");
+        assert!(gate.pick(Some(3)), "no call started since the last hold (no room): one call may start first");
+    }
+}
+
+#[cfg(test)]
 mod turn_end_tests {
     use std::time::{Duration, Instant};
 
-    use super::past_end_of_turn;
+    use super::{past_end_of_turn, running_end};
     use crate::TimeoutOf;
+
+    /// G105 (a): the watchdog abandons a thread at the end of its turn plus the grace. A deadline that was past before
+    /// the turn started is not a turn that is stuck: the end that the watchdog reads is never before the start.
+    #[test]
+    fn the_end_that_the_watchdog_reads_is_never_before_the_start_of_the_turn() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(5);
+        assert_eq!(running_end(past, None, now), now);
+        assert_eq!(running_end(past, Some(now + Duration::from_secs(1)), now), now);
+        assert_eq!(running_end(now + Duration::from_secs(9), Some(now + Duration::from_secs(1)), now), now + Duration::from_secs(1));
+    }
 
     /// Final review item 4: a turn that ended its call by itself (a step that failed with an error that JS cannot catch,
     /// or an interrupt) keeps that end past the deadline; only a turn that did not end its call ends at the deadline.

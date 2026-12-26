@@ -753,10 +753,14 @@ fn f10b_a_panic_in_a_primitive_of_a_job() {
 fn f12_the_end_of_a_thread_while_a_job_has_a_transaction_open() {
     run(|log| async move {
         let built = start(settings()).await;
-        enqueue_work(&built, json!({ "name": "a", "then": "tx", "note": test_id("n1"), "gate": "a" }));
+        enqueue_work(&built, json!({ "name": "a", "then": "tx", "note": test_id("n1"), "before": "a-begin", "gate": "a" }));
         enqueue_work(&built, json!({ "name": "b", "gate": "b", "then": "panic" }));
-        requested(&built.pool, "wait:a", 1).await;
+        // B must be in its run before A has its transaction: the claim of B needs the writer, and a transaction holds
+        // the starts of its thread back (G107) for a bound that the held clock never ends.
+        requested(&built.pool, "wait:a-begin", 1).await;
         requested(&built.pool, "wait:b", 1).await;
+        built.pool.open_for_tests("a-begin");
+        requested(&built.pool, "wait:a", 1).await;
         let mut alice = connect(&built, "alice").await;
         alice.send(json!({"t": "write", "id": "w1", "key": fresh_key(), "ops": one("n2", "fine")})).await;
         built.pool.open_for_tests("b");

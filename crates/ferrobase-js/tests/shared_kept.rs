@@ -27,7 +27,8 @@ fn a_kept_runtime_holds_a_place_of_its_thread() {
 jobs.define('wait', async () => { await __test.wait('w'); return 'w' })
 jobs.define('ok', () => 'ok')
 ",
-            PoolSettings { counts: counts.clone(), ..shared_settings(1, 2) },
+            // No idle runtime: the runtime of the leak is dropped at the end of its call, so it is kept aside then.
+            PoolSettings { counts: counts.clone(), idle_runtimes: 0, ..shared_settings(1, 2) },
         );
         let hour = Duration::from_secs(3600);
         let leak = spawn_job(&runtime, &pool, "leak", hour);

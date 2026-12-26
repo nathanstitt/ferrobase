@@ -985,8 +985,8 @@ impl Inner {
         };
         // A named shard must take the org (its key, its kind of shard, room) before the row and before read-only.
         if let ShardChoice::Named(name) = &choice {
-            let shared = self.settings.plans.get(&row.plan).map(|plan| plan.shared);
-            if !shared.is_some_and(|shared| self.placement.fits(name, &row, shared)) {
+            let plan = self.settings.plans.get(&row.plan);
+            if !plan.is_some_and(|plan| self.placement.fits(name, &row, plan)) {
                 return Err(MoveError::WrongShard);
             }
         }
