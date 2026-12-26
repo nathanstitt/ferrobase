@@ -14,14 +14,15 @@ use ferrobase_packages::package_yjs::{CheckedTrigger, RustTriggerCall, RustYjsHa
 use ferrobase_packages::rust_package::PackageContext;
 use tokio::sync::watch;
 
-/// The package of the entry: it did not start yet, it runs, it does not start, or it does not run now (it stopped, or
-/// this process starts no package).
+/// The package of the entry: it did not start yet, it runs, it does not start, it ran and stopped, or this process
+/// starts no package.
 #[derive(Clone)]
 enum State {
     Pending,
     On(Arc<PackageContext>),
     Off,
     Stopped,
+    NoStarts,
 }
 
 struct Entry {
@@ -41,14 +42,14 @@ pub struct RustYjsTriggers {
 
 impl RustYjsTriggers {
     /// Adds the triggers of a package before its start. With `starts` false, this process starts no Rust package: a job
-    /// of the trigger that the runner claims fails, and is tried again, so a later start of the package does not find it
-    /// failed for good.
+    /// of the trigger that the runner claims waits again with no attempt counted, so a later start of the package does
+    /// not find it failed.
     pub fn declare(&self, triggers: Vec<CheckedTrigger>, starts: bool) {
         let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
         for CheckedTrigger { package, collection, field, delay, handler } in triggers {
             let job = trigger_job_name(&collection, &field);
             let trigger = YjsTrigger { collection, field, delay };
-            let (state, _) = watch::channel(if starts { State::Pending } else { State::Stopped });
+            let (state, _) = watch::channel(if starts { State::Pending } else { State::NoStarts });
             table.insert((package.as_str().to_string(), job), Entry { trigger, handler, state });
         }
     }
@@ -94,7 +95,7 @@ impl RustYjsTriggers {
 }
 
 fn failure(code: &'static str, message: impl Into<String>) -> NativeTriggerFailure {
-    NativeTriggerFailure { code, message: message.into(), permanent: false }
+    NativeTriggerFailure { code, message: message.into(), permanent: false, uncounted: false }
 }
 
 /// Aborts the task when the wait for it ends first, at the call limit or at a stop.
@@ -115,7 +116,10 @@ async fn run_handler(
     let inactive = || NativeTriggerFailure { permanent: true, ..failure("package_inactive", "the package of the trigger does not run") };
     let cx = match state.wait_for(|state| !matches!(state, State::Pending)).await.as_deref() {
         Ok(State::On(cx)) => cx.clone(),
-        Ok(State::Stopped) => return Err(failure("package_inactive", "the package of the trigger does not run now")),
+        Ok(State::Stopped) => return Err(failure("package_inactive", "the package of the trigger stopped")),
+        Ok(State::NoStarts) => {
+            return Err(NativeTriggerFailure { uncounted: true, ..failure("package_inactive", "this process starts no package") });
+        }
         _ => return Err(inactive()),
     };
     let NativeTriggerRun { target, seq, from_seq, run, limit } = run;

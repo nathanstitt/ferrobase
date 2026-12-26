@@ -150,6 +150,9 @@ pub struct NativeTriggerFailure {
     pub message: String,
     /// True when no later attempt can pass: the job fails at once.
     pub permanent: bool,
+    /// True when this process cannot run the handler at all (a seed run): the job waits again and the run counts no
+    /// attempt, so the runner never fails it here.
+    pub uncounted: bool,
 }
 
 /// The function of a trigger that the host registered.

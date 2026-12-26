@@ -11,6 +11,17 @@ export const MAX_STATE_BYTES = 134_217_728
  */
 export const MAX_INBOUND_BYTES = MAX_STATE_BYTES + 1_048_576
 
+// The most chunks of one transfer of the server: each one is an array that the reassembly holds.
+const MAX_INBOUND_CHUNKS = 4096
+
+/**
+ * True when the first chunk of a transfer names a size that the client takes: at most `MAX_INBOUND_BYTES`, in at most
+ * 4096 chunks, and no more chunks than bytes.
+ */
+export function takesTransfer(header: ChunkHeader): boolean {
+    return header.totalBytes <= MAX_INBOUND_BYTES && header.count <= MAX_INBOUND_CHUNKS && header.count <= header.totalBytes
+}
+
 /** The reassembly of one transfer of the server. */
 export class Reassembly {
     readonly header: ChunkHeader
@@ -70,9 +81,14 @@ export class ChunkSender {
         this.count = Math.ceil(payload.length / chunkBytes)
     }
 
+    /** True when a chunk is left and the window has room for it. */
+    get open(): boolean {
+        return this.next < this.count && this.next - this.acked < this.window
+    }
+
     /** The payload of the next `chunk` frame, or null when all are sent or the window is full. */
     nextChunk(): Uint8Array<ArrayBuffer> | null {
-        if (this.next >= this.count || this.next - this.acked >= this.window) {
+        if (!this.open) {
             return null
         }
         const header = { inner: this.inner, transfer: this.transfer, index: this.next, count: this.count, totalBytes: this.payload.length }

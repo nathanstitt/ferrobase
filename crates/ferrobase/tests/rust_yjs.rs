@@ -333,6 +333,34 @@ async fn a_process_that_starts_no_package_does_not_fail_a_job_for_good() {
     assert_eq!(scene.runs(), Vec::new());
 }
 
+/// A seed run can claim a job that an earlier run left: the runner counts no attempt for it, so it never fails there.
+#[tokio::test]
+async fn a_process_that_starts_no_package_counts_no_attempt_of_a_job() {
+    let scene = scene_of(Start { attempts: 1, ..USUAL }, "").await;
+    scene.built.jobs.hold_places_for_tests();
+    scene.apply(first(7, "a")).await;
+    let document = DocumentId::from(document_of("d1"));
+    let rooms = scene.built.server.hub.rooms();
+    rooms.until("the trigger timer", |rooms| rooms.trigger_deadline(&document).is_some()).await;
+    scene.built.clock.advance(TRIGGER_DELAY);
+    // The job is enqueued while the triggers are on, and the runner holds before its claim.
+    rooms.until("the trigger pass", |rooms| rooms.trigger_passes() >= 1).await;
+    guard("the place", scene.built.jobs.held_places_for_tests(1)).await;
+    let schema = scene.built.server.database.schema();
+    scene.triggers.declare(check_yjs_triggers("fbtest", &Fbtest::default().yjs_triggers(), &schema).unwrap(), false);
+    scene.built.jobs.release_places_for_tests();
+    guard("the job run", scene.built.jobs.ended_for_tests(1)).await;
+    let jobs: Vec<(String, i64)> = scene
+        .built
+        .server
+        .database
+        .read_for_tests(|conn| {
+            conn.prepare("SELECT state, attempts FROM _jobs")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+        })
+        .unwrap();
+    assert_eq!(jobs, vec![("waiting".to_string(), 0)]);
+}
+
 /// A handler that passes a failure of `yjs` on with `?` keeps its code: the runner counts no attempt for `read_only`.
 #[test]
 fn a_yjs_failure_keeps_its_code_as_a_package_error() {

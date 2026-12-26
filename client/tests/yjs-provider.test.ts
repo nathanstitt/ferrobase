@@ -269,7 +269,7 @@ describe('a Yjs document on a fake socket', () => {
     it('CP2c one_change_over_the_update_size_goes_as_the_first_diff_of_a_new_state_request', () => {
         const doc = makeDoc(1)
         const server = makeDoc(SERVER_ID)
-        const { socket } = open(doc, undefined, SMALL)
+        const { socket } = open(doc, undefined, { ...SMALL, maxTransferBytes: 1000 })
         reply(socket(0), server)
         type(doc, 'x'.repeat(100))
         batch()
@@ -379,7 +379,7 @@ describe('a Yjs document on a fake socket', () => {
     it('CP5 a_large_first_diff_is_chunked_with_the_window', () => {
         const doc = makeDoc(1, 'z'.repeat(400))
         const server = makeDoc(SERVER_ID)
-        const { socket, provider } = open(doc, undefined, SMALL)
+        const { socket, provider } = open(doc, undefined, { ...SMALL, maxTransferBytes: 1000 })
         reply(socket(0), server)
         expect(kinds(socket(0))).toEqual([Kind.stateRequest, Kind.chunk, Kind.chunk])
         // A change during the transfer waits until the last chunk went out: it depends on the diff.
@@ -435,7 +435,7 @@ describe('a Yjs document on a fake socket', () => {
         const { socket } = open(makeDoc(1), undefined, SMALL)
         expect(MAX_INBOUND_BYTES).toBeGreaterThan(MAX_STATE_BYTES)
         const chunk = (totalBytes: number) =>
-            serve(socket(0), Kind.chunk, 1, encodeChunk({ inner: Kind.stateReply, transfer: 1, index: 0, count: 9000, totalBytes }, new Uint8Array(64)))
+            serve(socket(0), Kind.chunk, 1, encodeChunk({ inner: Kind.stateReply, transfer: 1, index: 0, count: 4096, totalBytes }, new Uint8Array(64)))
         chunk(MAX_STATE_BYTES)
         expect(ofKind(socket(0), Kind.chunkAck).length).toBe(1)
         chunk(MAX_INBOUND_BYTES + 1)
@@ -573,7 +573,137 @@ describe('a Yjs document on a fake socket', () => {
         expect(reports.map((report) => report.code)).toEqual(['invalid_update'])
     })
 
-    it.each(['storage', 'server_busy'])('CP9 a_closed_%s_reopens_the_document', async (code) => {
+    it.each([
+        ['bad state vector', new Uint8Array([0xff]), new Uint8Array([0, 0])],
+        ['diff of 0 bytes', new Uint8Array([0]), new Uint8Array([])],
+    ])('CP11 a_reply_with_a_%s_is_asked_again_and_keeps_the_updates', (_what, stateVector, diff) => {
+        const doc = makeDoc(1)
+        const server = makeDoc(SERVER_ID)
+        const { socket, provider } = open(doc)
+        type(doc, 'a')
+        batch()
+        expect(provider.pending).toBe(1)
+        serve(socket(0), Kind.stateReply, 1, encodeStateReply({ readOnly: false, stateVector, diff }))
+        expect([provider.status, provider.pending]).toEqual(['loading', 1])
+        expect(reports.map((report) => report.code)).toEqual(['invalid_update'])
+        vi.advanceTimersByTime(RATE_RETRY_MS)
+        expect(ofKind(socket(0), Kind.stateRequest).length).toBe(2)
+        reply(socket(0), server)
+        Y.applyUpdate(server, last(socket(0), Kind.update).payload)
+        expect(text(server)).toBe('a')
+    })
+
+    it('CP12 the_chunks_of_a_dropped_transfer_are_nothing', () => {
+        const doc = makeDoc(1)
+        const server = makeDoc(SERVER_ID)
+        const { socket } = open(doc, undefined, { ...SMALL, maxTransferBytes: 1000 })
+        reply(socket(0), server)
+        const header = { inner: Kind.update, transfer: 7, index: 0, count: 3, totalBytes: 150 }
+        serve(socket(0), Kind.chunk, 2, encodeChunk(header, new Uint8Array(64)))
+        // A change over `maxUpdateBytes` asks for the state again while the transfer is on the way.
+        type(doc, 'z'.repeat(100))
+        batch()
+        expect(ofKind(socket(0), Kind.stateRequest).length).toBe(2)
+        serve(socket(0), Kind.chunk, 2, encodeChunk({ ...header, index: 1 }, new Uint8Array(64)))
+        // A new transfer is on the way: the old chunk is still nothing.
+        serve(socket(0), Kind.chunk, 3, encodeChunk({ ...header, transfer: 8 }, new Uint8Array(64)))
+        serve(socket(0), Kind.chunk, 2, encodeChunk({ ...header, index: 2 }, new Uint8Array(22)))
+        serve(socket(0), Kind.chunk, 3, encodeChunk({ ...header, transfer: 8, index: 1 }, new Uint8Array(64)))
+        vi.advanceTimersByTime(10_000)
+        expect(ofKind(socket(0), Kind.stateRequest).length).toBe(2)
+        expect(ofKind(socket(0), Kind.chunkAck).map((frame) => decodeChunkAck(frame.payload))).toEqual([
+            { transfer: 7, index: 0 },
+            { transfer: 8, index: 0 },
+            { transfer: 8, index: 1 },
+        ])
+    })
+
+    it('CP13 a_diff_over_the_transfer_limit_is_reported_and_not_sent', () => {
+        const doc = makeDoc(1)
+        const server = makeDoc(SERVER_ID)
+        const { socket, provider } = open(doc, undefined, SMALL)
+        reply(socket(0), server)
+        type(doc, 'z'.repeat(400))
+        batch()
+        reply(socket(0), server)
+        expect(kinds(socket(0))).toEqual([Kind.stateRequest, Kind.stateRequest])
+        expect(reports.map((report) => report.code)).toEqual(['transfer_too_large'])
+        expect(provider.pending).toBe(1)
+        vi.advanceTimersByTime(10_000)
+        expect(kinds(socket(0))).toEqual([Kind.stateRequest, Kind.stateRequest])
+    })
+
+    it('CP13b a_refused_chunked_update_does_not_block_the_later_ones', () => {
+        const doc = makeDoc(1)
+        const { socket } = open(doc, undefined, { ...SMALL, maxTransferBytes: 1000, chunkWindow: 1 })
+        type(doc, 'z'.repeat(400))
+        batch()
+        reply(socket(0), makeDoc(SERVER_ID))
+        expect(ofKind(socket(0), Kind.chunk).length).toBe(1)
+        fail(socket(0), Number(last(socket(0), Kind.chunk).seq), 'invalid_update')
+        type(doc, 'x')
+        batch()
+        expect(ofKind(socket(0), Kind.update).length).toBe(1)
+    })
+
+    it('CP14 a_refused_read_only_ends_a_waiting_retry', () => {
+        const doc = makeDoc(1)
+        const { socket, provider } = open(doc)
+        reply(socket(0), makeDoc(SERVER_ID))
+        type(doc, 'a')
+        batch()
+        fail(socket(0), 1, 'server_busy')
+        fail(socket(0), 0, 'refused_read_only')
+        vi.advanceTimersByTime(10_000)
+        expect(kinds(socket(0))).toEqual([Kind.stateRequest, Kind.update])
+        expect([provider.status, provider.reason]).toEqual(['readOnly', 'reopen'])
+    })
+
+    it('CP15 a_server_update_that_does_not_apply_asks_for_the_state_again', () => {
+        const { socket } = open(makeDoc(1))
+        reply(socket(0), makeDoc(SERVER_ID), false, 4)
+        serve(socket(0), Kind.update, 5, new Uint8Array([0xff]))
+        expect(reports.map((report) => report.code)).toEqual(['invalid_update'])
+        vi.advanceTimersByTime(RATE_RETRY_MS)
+        expect(ofKind(socket(0), Kind.stateRequest).map((frame) => frame.seq)).toEqual([0n, 4n])
+    })
+
+    it.each([
+        [4096, 10_000, 1],
+        [4097, 10_000, 0],
+        [64, 64, 1],
+        [65, 64, 0],
+    ])('CP16 a_transfer_of_%s_chunks_for_%s_bytes_takes_%s_ack', (count, totalBytes, acks) => {
+        const { socket } = open(makeDoc(1), undefined, SMALL)
+        serve(socket(0), Kind.chunk, 1, encodeChunk({ inner: Kind.stateReply, transfer: 1, index: 0, count, totalBytes }, new Uint8Array(1)))
+        expect(ofKind(socket(0), Kind.chunkAck).length).toBe(acks)
+        expect(reports.map((report) => report.code)).toEqual(acks === 0 ? ['transfer_too_large'] : [])
+    })
+
+    it('CP17 the_chunks_of_all_documents_keep_to_the_rate', () => {
+        const limits = { ...SMALL, maxTransferBytes: 1000, chunkWindow: 80, yjsRateBurst: 4, yjsRatePerSecond: 10 }
+        const doc = makeDoc(1)
+        const { connection, socket } = open(doc, undefined, limits)
+        // A second document takes a token of the one bucket of the connection.
+        openDocument(connection, '01J00000000000000000000D02', makeDoc(2))
+        type(doc, 'z'.repeat(400))
+        batch()
+        reply(socket(0), makeDoc(SERVER_ID))
+        const chunks = () => ofKind(socket(0), Kind.chunk).length
+        // 4 of the burst, less 2 `state_request`s, and 0.3 of the 30 ms of the batch: two chunks at once.
+        expect(chunks()).toBe(2)
+        vi.advanceTimersByTime(69)
+        expect(chunks()).toBe(2)
+        vi.advanceTimersByTime(1)
+        expect(chunks()).toBe(3)
+        vi.advanceTimersByTime(100)
+        expect(chunks()).toBe(4)
+        vi.advanceTimersByTime(2_000)
+        const header = decodeChunk(last(socket(0), Kind.chunk).payload)?.header
+        expect(chunks()).toBe(header?.count)
+    })
+
+    it.each(['storage', 'server_busy', 'hook_timeout', 'server_error', 'read_only'])('CP9 a_closed_%s_reopens_the_document', async (code) => {
         const doc = makeDoc(1)
         const server = makeDoc(SERVER_ID, 'v1')
         const { socket, provider, closes } = open(doc)

@@ -857,6 +857,11 @@ async fn run_native(
         tracing::error!(name = %job.name, job_id = %job.id, error = %error_text(&thrown), "job_failed: a job can not run");
         return (JobEnd::Failed { error: error_text(&thrown) }, outcome);
     }
+    if failure.uncounted {
+        let delay = i64::try_from(inner.settings.retry_delay(1).as_millis()).unwrap_or(i64::MAX);
+        tracing::info!(name = %job.name, job_id = %job.id, error = %error_text(&thrown), "job_not_run: this process cannot run the job; it waits again");
+        return (JobEnd::Again { run_at_ms: inner.clock.now_ms().saturating_add(delay), error: error_text(&thrown) }, outcome);
+    }
     (failed_attempt(inner, &registrations, (job, entries), &thrown), outcome)
 }
 

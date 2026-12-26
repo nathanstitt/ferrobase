@@ -13,7 +13,8 @@ import { isUlid } from '../id.ts'
 import { FerrobaseError } from '../protocol.ts'
 import { RATE_RETRY_MAX_MS } from '../queue.ts'
 import type { YjsPort, YjsSink } from '../yjs-link.ts'
-import { ChunkSender, MAX_INBOUND_BYTES, Reassembly } from './chunks.ts'
+import { TokenBucket } from './bucket.ts'
+import { ChunkSender, Reassembly, takesTransfer } from './chunks.ts'
 import {
     decodeAck,
     decodeChunk,
@@ -41,8 +42,8 @@ const SERVER_CLIENT_IDS = 2 ** 32
 const RETRY_UPDATE: ReadonlySet<string> = new Set(['rate_limited', 'server_busy', 'transfer_order', 'storage'])
 
 // The codes of a `closed` after which the provider opens the document again: the room could not send content that was
-// appended outside it (ruling 69), it broke, or the server was busy.
-const RETRY_CLOSED: ReadonlySet<string> = new Set(['storage', 'server_busy'])
+// appended outside it (ruling 69), it broke, or the server could not do its work for a while.
+const RETRY_CLOSED: ReadonlySet<string> = new Set(['storage', 'server_busy', 'hook_timeout', 'server_error', 'read_only'])
 
 /**
  * `loading`: no `state_reply` yet. `synced`: the doc follows the room. `offline`: the socket is down. `readOnly`: the
@@ -105,8 +106,20 @@ function hasNews(diff: Uint8Array, serverDiff: Uint8Array): boolean {
 export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocuments } {
     const providers = new Map<string, DocumentProvider>()
     let transfer = 0
+    // One bucket for all documents: the server has one for each socket, so each `ready` starts a new one.
+    let bucket: TokenBucket | null = null
+    const newBucket = () => {
+        const limits = port.ready()?.limits
+        bucket = limits === undefined ? null : new TokenBucket(limits.yjsRatePerSecond, limits.yjsRateBurst, port.now())
+    }
     const host: Host = {
         port,
+        send: (frame) => {
+            bucket?.spend(port.now())
+            port.send(frame)
+        },
+        takeToken: () => bucket?.take(port.now()) ?? 0,
+        sendPaid: (frame) => port.send(frame),
         nextTransfer: () => {
             transfer += 1
             return transfer
@@ -120,7 +133,10 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
     }
     return {
         sink: {
-            ready: () => all((provider) => provider.socketReady()),
+            ready: () => {
+                newBucket()
+                all((provider) => provider.socketReady())
+            },
             frame: (bytes) => {
                 const frame = decodeFrame(bytes)
                 if (frame === null) {
@@ -147,6 +163,10 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
                 if (providers.has(documentId)) {
                     throw new FerrobaseError('id_in_use', `The document ${documentId} is open already`)
                 }
+                // The first document can come after the `ready` of the socket.
+                if (bucket === null) {
+                    newBucket()
+                }
                 const provider = new DocumentProvider(host, documentId, doc, options?.awareness)
                 providers.set(documentId, provider)
                 provider.socketReady()
@@ -159,6 +179,12 @@ export function createYjsDocuments(port: YjsPort): { sink: YjsSink; api: YjsDocu
 /** What a provider needs of the documents of its connection. */
 interface Host {
     port: YjsPort
+    /** Sends a frame at once, and counts it in the bucket. */
+    send(frame: Uint8Array<ArrayBuffer>): void
+    /** Takes a token of the bucket and gives 0; with none, the milliseconds until there is one. */
+    takeToken(): number
+    /** Sends a frame whose token `takeToken` gave. */
+    sendPaid(frame: Uint8Array<ArrayBuffer>): void
     /** A new number of a transfer of this client. */
     nextTransfer(): number
     forget(documentId: string): void
@@ -195,8 +221,8 @@ class DocumentProvider implements YjsProvider {
     // The last document sequence that the client applied, and the client's counter of its updates.
     private lastSeq = 0
     private counter = 0
-    // The updates with no `ack`, by counter (spec 13.2).
-    private readonly unacked = new Map<number, Uint8Array>()
+    // The counters of the updates with no `ack` (spec 13.2); the doc holds their content.
+    private readonly unacked = new Set<number>()
     // The local updates of the running batch, one for each transaction.
     private batch: Uint8Array[] = []
     private batchTimer: Timer | null = null
@@ -209,6 +235,8 @@ class DocumentProvider implements YjsProvider {
     private inbound: Reassembly | null = null
     private lastAck: { transfer: number; index: number } | null = null
     private ackTimer: Timer | null = null
+    // The wait for a token of the next chunk.
+    private paceTimer: Timer | null = null
     private awarenessTimer: Timer | null = null
     private awarenessSentAt = Number.NEGATIVE_INFINITY
     // An awareness frame went out on an earlier join: the room has its clock.
@@ -303,8 +331,11 @@ class DocumentProvider implements YjsProvider {
                 this.stateReply(seq, payload)
                 break
             case Kind.update:
+                // A lost update leaves the doc behind: the state is asked for again.
                 if (this.apply(payload)) {
                     this.lastSeq = seq
+                } else {
+                    this.retry()
                 }
                 break
             case Kind.chunk:
@@ -350,6 +381,7 @@ class DocumentProvider implements YjsProvider {
     private leave(): void {
         this.clearRetry()
         this.clearTimer('ackTimer')
+        this.clearTimer('paceTimer')
         this.clearTimer('awarenessTimer')
         this.joined = false
         this.awaiting = false
@@ -362,9 +394,22 @@ class DocumentProvider implements YjsProvider {
     private stateReply(seq: number, payload: Uint8Array): void {
         const reply = decodeStateReply(payload)
         // A role change has a diff with no struct and no delete.
-        if (reply === null || (reply.diff.length > 0 && !this.apply(reply.diff))) {
+        if (reply === null || !this.apply(reply.diff)) {
             this.retry()
             return
+        }
+        // The diff for the server, made before anything is dropped: it needs a state vector that decodes.
+        let outgoing: Uint8Array | null = null
+        if (!reply.readOnly) {
+            try {
+                const diff = Y.encodeStateAsUpdate(this.doc, reply.stateVector)
+                outgoing = hasNews(diff, reply.diff) ? diff : null
+            } catch (cause) {
+                const detail = cause instanceof Error ? cause.message : String(cause)
+                this.host.port.report(new FerrobaseError('invalid_update', `The state vector of the server does not decode: ${detail}`))
+                this.retry()
+                return
+            }
         }
         const first = this.awaiting
         this.awaiting = false
@@ -378,11 +423,10 @@ class DocumentProvider implements YjsProvider {
             this.clearTimer('batchTimer')
             this.batch = []
             this.unacked.clear()
-            const diff = Y.encodeStateAsUpdate(this.doc, reply.stateVector)
-            if (hasNews(diff, reply.diff)) {
-                this.sendUpdate(diff)
-            } else {
+            if (outgoing === null) {
                 this.retries = 0
+            } else {
+                this.sendUpdate(outgoing)
             }
         }
         this.setStatus(reply.readOnly ? 'readOnly' : 'synced', reply.readOnly ? this.reason : null)
@@ -411,21 +455,23 @@ class DocumentProvider implements YjsProvider {
         }
         const { header, data } = decoded
         if (header.index === 0) {
-            if (header.totalBytes > MAX_INBOUND_BYTES) {
+            if (!takesTransfer(header)) {
                 this.inbound = null
-                this.host.port.report(new FerrobaseError('transfer_too_large', `The server sent a transfer of ${header.totalBytes} bytes`))
+                const size = `${header.totalBytes} bytes in ${header.count} chunks`
+                this.host.port.report(new FerrobaseError('transfer_too_large', `The server sent a transfer of ${size}`))
                 this.retry()
                 return
             }
             this.inbound = new Reassembly(header)
         }
-        const pushed = this.inbound?.push(header, data)
-        if (pushed === undefined || !pushed.ok) {
-            // A chunk of a transfer that this provider dropped is nothing.
-            if (this.retryTimer === null) {
-                this.inbound = null
-                this.retry()
-            }
+        // A later chunk of a transfer that this provider dropped is still on its way: it is nothing.
+        if (this.inbound === null || this.inbound.header.transfer !== header.transfer) {
+            return
+        }
+        const pushed = this.inbound.push(header, data)
+        if (!pushed.ok) {
+            this.inbound = null
+            this.retry()
             return
         }
         this.lastAck = { transfer: header.transfer, index: header.index }
@@ -450,6 +496,8 @@ class DocumentProvider implements YjsProvider {
         const { code, message } = error
         if (code === 'refused_read_only') {
             this.readOnly = true
+            // Only the app opens the document again.
+            this.clearRetry()
             this.setStatus('readOnly', 'reopen')
             return
         }
@@ -485,7 +533,9 @@ class DocumentProvider implements YjsProvider {
             this.outbound = null
             this.retry()
         } else {
-            // The update stays in the list: a later `state_request` sends the diff that holds it.
+            // The update stays in the list: a later `state_request` sends the diff that holds it. A transfer of it ends
+            // here, so the later updates do not wait for its acks.
+            this.outbound = null
             this.host.port.report(new FerrobaseError(code, message))
         }
     }
@@ -543,7 +593,7 @@ class DocumentProvider implements YjsProvider {
         const limit = ready?.limits.maxUpdateBytes ?? 0
         if (!open || updates.some((update) => update.length > limit)) {
             this.counter += 1
-            this.unacked.set(this.counter, Y.mergeUpdates(updates))
+            this.unacked.add(this.counter)
             // One change over the limit can go only as the first update after a `state_reply` (spec 12.4).
             if (open) {
                 this.join()
@@ -572,9 +622,15 @@ class DocumentProvider implements YjsProvider {
             return
         }
         this.counter += 1
-        this.unacked.set(this.counter, update)
+        this.unacked.add(this.counter)
         if (update.length <= Math.min(limits.chunkBytes, limits.maxUpdateBytes)) {
             this.send(Kind.update, this.counter, update)
+            return
+        }
+        // The server refuses such a transfer each time.
+        if (update.length > limits.maxTransferBytes) {
+            const detail = `An update of ${update.length} bytes is over the limit of a transfer, ${limits.maxTransferBytes}`
+            this.host.port.report(new FerrobaseError('transfer_too_large', detail))
             return
         }
         const sender = new ChunkSender(Kind.update, update, this.host.nextTransfer(), limits.chunkBytes, limits.chunkWindow)
@@ -582,14 +638,25 @@ class DocumentProvider implements YjsProvider {
         this.pump()
     }
 
-    // Sends the chunks that the window allows; after the last one, the updates that waited for them.
+    // Sends the chunks that the window and the rate allow; after the last one, the updates that waited for them.
     private pump(): void {
         const outbound = this.outbound
         if (outbound === null) {
             return
         }
-        for (let chunk = outbound.sender.nextChunk(); chunk !== null; chunk = outbound.sender.nextChunk()) {
-            this.send(Kind.chunk, outbound.counter, chunk)
+        while (outbound.sender.open) {
+            const wait = this.host.takeToken()
+            if (wait > 0) {
+                this.paceTimer ??= setTimeout(() => {
+                    this.paceTimer = null
+                    this.pump()
+                }, wait)
+                break
+            }
+            const chunk = outbound.sender.nextChunk()
+            if (chunk !== null) {
+                this.host.sendPaid(this.encode(Kind.chunk, outbound.counter, chunk))
+            }
         }
         if (outbound.sender.done) {
             this.outbound = null
@@ -686,8 +753,12 @@ class DocumentProvider implements YjsProvider {
         this.settleSynced.reject(error)
     }
 
+    private encode(kind: FrameKind, seq: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+        return encodeFrame({ kind, documentId: this.documentId, seq: BigInt(seq), payload })
+    }
+
     private send(kind: FrameKind, seq: number, payload: Uint8Array): void {
-        this.host.port.send(encodeFrame({ kind, documentId: this.documentId, seq: BigInt(seq), payload }))
+        this.host.send(this.encode(kind, seq, payload))
     }
 
     private setStatus(status: ProviderStatus, reason: ReadOnlyReason): void {
@@ -715,7 +786,7 @@ class DocumentProvider implements YjsProvider {
         this.clearTimer('retryTimer')
     }
 
-    private clearTimer(name: 'batchTimer' | 'retryTimer' | 'ackTimer' | 'awarenessTimer'): void {
+    private clearTimer(name: 'batchTimer' | 'retryTimer' | 'ackTimer' | 'paceTimer' | 'awarenessTimer'): void {
         const timer = this[name]
         if (timer !== null) {
             clearTimeout(timer)
