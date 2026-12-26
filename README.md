@@ -7183,7 +7183,7 @@ The other orgs are not touched. A close runs on a task of its own: if the superv
 
 If the stop of an org does not end in order (`stop_failed`), or the close panics, the shard quarantines the org and its data directory. It then closes the other orgs and exits with code 70. The data directory must not open again in that process.
 
-At SIGTERM or SIGINT the shard stops: it stops accepting on its three sockets and removes their files. It refuses each new open with `stopping`, waits up to 10 s for the boots that run, then closes each org in parallel as a close does, with a drain of 10 s. Then it exits with code 0. The exit code is 70 when the stop of an org failed, when a boot did not end in the wait, when the writer of an org died, or when the kept runtimes of the shard passed `shard.maxKeptRuntimes`. In each of these cases the shard also closes the other orgs first. The exit code is 1 for a failure at start.
+At SIGTERM or SIGINT the shard stops: it stops accepting on its three sockets and removes their files. It refuses each new open with `stopping`, waits up to 10 s for the boots that run, then closes each org in parallel as a close does, with a drain of 10 s. Then it exits with code 0. The exit code is 70 when the stop of an org failed, when a boot did not end in the wait, when the writer of an org died, or when the kept runtimes of the shard passed `shard.maxKeptRuntimes`. In each of these cases the shard also closes the other orgs first. Before the shard exits, it sends each answer of the config socket that is due (for example the `stop_failed` of a close), and a poll of `GET /org/events` that waits ends. A client that does not take its answer holds the exit for 10 s at most. The exit code is 1 for a failure at start.
 
 ### Read-only
 

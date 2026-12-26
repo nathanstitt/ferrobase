@@ -27,6 +27,11 @@ use super::{
     },
 };
 
+/// The time that the seam `late_close_answer` adds after the stop of the shard: longer than the end of the process
+/// takes, when nothing waits for the answer.
+#[cfg(feature = "test-support")]
+const LATE_CLOSE_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The router of the config socket of `shard`.
 pub fn router(shard: Arc<Shard>) -> Router {
     Router::new()
@@ -174,7 +179,13 @@ async fn close(State(shard): State<Arc<Shard>>, body: axum::body::Bytes) -> Resp
         }
         shard.close(&org, std::time::Duration::from_millis(drain_ms)).await
     };
-    match closed.await {
+    let closed = closed.await;
+    #[cfg(feature = "test-support")]
+    if shard.inner.seams.late_close_answer {
+        shard.stopped().await;
+        shard.inner.timer.sleep(LATE_CLOSE_ANSWER).await;
+    }
+    match closed {
         Ok(()) => Json(CloseAnswer { closed: true }).into_response(),
         Err(error) => refusal(&error),
     }

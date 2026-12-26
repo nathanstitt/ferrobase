@@ -463,6 +463,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true, value_name = "ORG")]
         test_panic_close: Option<String>,
+        /// The answer of each `/shard/close` waits for the stop of the shard, and a moment more.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_late_close_answer: bool,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -1891,6 +1895,8 @@ async fn run(
             test_panic_boot,
             #[cfg(feature = "test-support")]
             test_panic_close,
+            #[cfg(feature = "test-support")]
+            test_late_close_answer,
         } => {
             let Some(routes) = routes else { bail!("the shard started with no log routes") };
             #[cfg(feature = "test-support")]
@@ -1899,6 +1905,7 @@ async fn run(
                 kept_at_open: test_kept_at_open,
                 panic_boot: test_panic_boot,
                 panic_close: test_panic_close,
+                late_close_answer: test_late_close_answer,
                 ..ferrobase::shard::ShardSeams::default()
             };
             #[cfg(not(feature = "test-support"))]
