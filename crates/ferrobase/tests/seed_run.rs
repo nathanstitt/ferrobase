@@ -1180,17 +1180,25 @@ fn a_refused_end_of_a_job_fails_the_run() {
     assert!(error.contains("demo/log (the end of its run was not stored"), "{error}");
 }
 
-/// Fix round: the server-code settings of the operator reach the seed pool (here a runtime memory of 1 MiB, which no seed
-/// call fits).
+/// Fix round: the server-code settings of the operator reach the seed pool (here a runtime memory of 1 MiB, which a hook
+/// that makes 4 MiB on a write runtime does not fit). The twin is the run with the default memory.
 #[test]
 fn the_server_code_settings_reach_the_seed_pool() {
     let app = fixture_app();
+    let path = app.path().join("packages/demo/server/index.ts");
+    let code = std::fs::read_to_string(&path).unwrap();
+    let large = code.replace("record.stamp = Date.now()", "record.stamp = Date.now() + 0 * 'x'.repeat(4 << 20).length");
+    assert_ne!(large, code);
+    std::fs::write(&path, large).unwrap();
     let dir = ferrobase_testlog::private_tempdir();
     let output = run(&mut seed_command(app.path(), dir.path(), "test", &["--test-runtime-memory-mb", "1"]));
     let stderr = stderr_of(&output).to_lowercase();
     assert!(!output.status.success(), "{stderr}");
     assert!(!stderr.contains("unexpected argument"), "the flag is a flag of the command: {stderr}");
-    assert!(stderr.contains("failed to load"), "the server code does not fit in 1 MiB: {stderr}");
+    assert!(stderr.contains("out_of_memory"), "the seed call does not fit in 1 MiB: {stderr}");
+    let dir = ferrobase_testlog::private_tempdir();
+    let output = run(&mut seed_command(app.path(), dir.path(), "test", &[]));
+    assert!(output.status.success(), "{}", stderr_of(&output));
 }
 
 /// Fix round: the mark is written before the user, so a stop between the two cannot leave a seed user that no seed owns. A

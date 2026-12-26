@@ -365,8 +365,10 @@ pub(crate) struct Unit {
     /// context, so the object count of the runtime cannot tell a leftover (facts file, section 13.1, J10).
     job_failed: Cell<bool>,
     /// The call memory, in bytes: the memory limit is this much above the size of the runtime after its load, or after
-    /// its last call. During the load the limit is this value itself.
+    /// its last call.
     memory: usize,
+    /// The memory limit of the load: the most loaded size of a runtime (G148).
+    load_memory: usize,
     /// The count, the limit and the refusal of the heap of the runtime.
     heap: Arc<Heap>,
     /// The size that does not count against the growth cap: the size after the load, or after the last call that loaded
@@ -384,7 +386,7 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
-    /// A new runtime with the memory limit `memory`, the JS stack limit, its own interrupt handler and rejection
+    /// A new runtime of the call memory `memory`, with the memory limit of the load, the JS stack limit, its own interrupt handler and rejection
     /// tracker, and one `AsyncContext::full` (so it has `DOMException`: facts file, section 12, fact 1b). It holds
     /// `places` places of a shared thread.
     async fn create(memory: usize, places: usize, control: &Arc<Control>, start: &Start) -> Result<Unit, LoadError> {
@@ -393,7 +395,8 @@ impl Unit {
         // take a refusal while it makes one.
         let heap = Heap::new();
         let runtime = AsyncRuntime::new_with_alloc(CountingAllocator(heap.clone()))?;
-        heap.set_limit(memory);
+        let load_memory = start.settings.loaded_memory_max_bytes;
+        heap.set_limit(load_memory);
         runtime.set_max_stack_size(JS_STACK_BYTES).await;
         let ends = Arc::new(Mutex::new(Ends::default()));
         let interrupt = Arc::new(Interrupt { ends: ends.clone(), heap: heap.clone(), control: control.clone(), timer: timer.clone() });
@@ -409,7 +412,9 @@ impl Unit {
             interrupt,
         ));
         runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
-        let context = AsyncContext::full(&runtime).await?;
+        let context = AsyncContext::full(&runtime)
+            .await
+            .map_err(|error| if heap.refused() { LoadError::MemoryLimit { bytes: load_memory } } else { LoadError::from(error) })?;
         Ok(Unit {
             runtime: ManuallyDrop::new(runtime),
             context: ManuallyDrop::new(context),
@@ -417,6 +422,7 @@ impl Unit {
             ends,
             job_failed: Cell::new(false),
             memory,
+            load_memory,
             heap,
             loaded: Cell::new(0),
             first_loaded: Cell::new(0),
@@ -573,7 +579,7 @@ impl Unit {
         self.state.open.set(false);
         // Before each other end: a load that caught its refusal and went on is out of memory too (G125).
         if self.heap.refused() {
-            return Err(LoadError::MemoryLimit { bytes: self.memory });
+            return Err(LoadError::MemoryLimit { bytes: self.load_memory });
         }
         if self.fired() || matches!(result, Err(LoadError::Timeout(_))) {
             return Err(LoadError::Timeout(limit));
@@ -631,7 +637,7 @@ impl Unit {
         package: &BundlePackage,
         stage: &mut Option<Persistent<Function<'static>>>,
     ) -> Result<Loading, LoadError> {
-        let memory = self.memory;
+        let memory = self.load_memory;
         let Some(entry) = bundle.modules.iter().find(|module| module.name == package.entry) else {
             return Err(LoadError::Glue(format!("the bundle has no module {}", package.entry)));
         };
@@ -672,7 +678,7 @@ impl Unit {
         }
         // A dropped job leaves a module pending with no job left, which reads as a module that never loads.
         self.take_dropped_job().await;
-        let memory = self.memory;
+        let memory = self.load_memory;
         self.context
             .with(|ctx| -> Result<(), LoadError> {
                 let module = loading.module.restore(&ctx)?;

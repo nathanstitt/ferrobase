@@ -21,6 +21,9 @@ const MIB: usize = 1024 * 1024;
 
 /// The default of `--call-memory-max-mb` (design section 7 of user-sql-read).
 pub const DEFAULT_CALL_MEMORY_MAX_MB: usize = 256;
+/// The default of `--loaded-memory-max-mb` (G148): the loaded server code of TinyCld core is about 8 MiB, so 64 MiB
+/// holds it with nine packages of about 6 MiB each. It is a limit, not a reserved size.
+pub const DEFAULT_LOADED_MEMORY_MAX_MB: usize = 64;
 /// The largest `--write-runtimes`: each one is an OS thread with a heap of up to its memory.
 pub const MAX_WRITE_RUNTIMES: usize = 1024;
 /// The largest `--shared-threads`.
@@ -71,6 +74,9 @@ pub struct ServerCodeSettings {
     /// `--call-memory-max-mb`: the most memory that a package can give a route call or an `rpc.define` call (`routeMemoryMb`),
     /// 256; at least `--shared-call-memory-mb`, at most the call memory of the whole places of a thread (`floor(thread / (1.25 * call)) * call`).
     pub call_memory_max_mb: usize,
+    /// `--loaded-memory-max-mb`: the most loaded size of one runtime (the server code of all packages), 64. It is the
+    /// memory limit of each load (G148).
+    pub loaded_memory_max_mb: usize,
     /// `--shared-turn-limit-ms`: the JS of one call with no wait on a shared thread, 1 s.
     pub shared_turn_limit: Duration,
     /// `--shared-idle-runtimes`: the idle runtimes kept on one shared thread, 2.
@@ -202,9 +208,9 @@ fn whole_places(thread: usize, call: usize) -> usize {
 }
 
 impl ServerCodeSettings {
-    /// The 31 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// The 32 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
     /// (`routes.*`, `fetch.*`, named in `ROUTE_FLAGS`) and `writes.maxChangeBytes`, each a deployment value. The five
-    /// sizes of the pool and the largest memory of a call are keys of the shard.
+    /// sizes of the pool, the largest memory of a call and the most loaded size are keys of the shard.
     pub const KEYS: &'static [KeySpec] = &[
         size_key("serverCode.writeRuntimes"),
         size_key("serverCode.sharedThreads"),
@@ -213,6 +219,8 @@ impl ServerCodeSettings {
         size_key("serverCode.sharedThreadMemoryMb"),
         // A size of the shard too: an org cannot give its own routes more memory than the shard allows.
         size_key("serverCode.callMemoryMaxMb"),
+        // And the memory of each load of each runtime.
+        size_key("serverCode.loadedMemoryMaxMb"),
         code_key("serverCode.sharedTurnLimitMs"),
         code_key("serverCode.sharedIdleRuntimes"),
         code_key("serverCode.serverSessions"),
@@ -287,7 +295,11 @@ impl ServerCodeSettings {
         let mut pool = PoolSettings {
             write_runtimes: self.write_runtimes,
             shared_threads: self.shared_threads,
-            runtime: RuntimeSettings { memory_bytes: self.runtime_memory_mb.saturating_mul(MIB), load_limit: self.runtime_load_limit },
+            runtime: RuntimeSettings {
+                memory_bytes: self.runtime_memory_mb.saturating_mul(MIB),
+                loaded_memory_max_bytes: self.loaded_memory_max_mb.saturating_mul(MIB),
+                load_limit: self.runtime_load_limit,
+            },
             shared_call_memory_bytes: self.shared_call_memory_mb.saturating_mul(MIB),
             shared_thread_memory_bytes: self.shared_thread_memory_mb.saturating_mul(MIB),
             call_memory_max_bytes: self.call_memory_max_mb.saturating_mul(MIB),
@@ -438,6 +450,10 @@ pub struct ServerCodeFlags {
     /// operation that asks for more is refused; at start, a stored package that asks for more gets this value.
     #[arg(long, value_name = "MB", value_parser = count())]
     pub call_memory_max_mb: Option<usize>,
+    /// The most loaded size of one runtime, the server code of all packages together, in MiB (default 64). A load that
+    /// needs more stops the start.
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub loaded_memory_max_mb: Option<usize>,
     /// The longest time that the JS of one call on a shared thread runs with no wait, in ms (default 1000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub shared_turn_limit_ms: Option<u64>,
@@ -706,6 +722,7 @@ impl ServerCodeFlags {
             size
         );
         fill!(this, layers, registry, filled, call_memory_max_mb, "serverCode.callMemoryMaxMb", "--call-memory-max-mb", 1, size);
+        fill!(this, layers, registry, filled, loaded_memory_max_mb, "serverCode.loadedMemoryMaxMb", "--loaded-memory-max-mb", 1, size);
         fill!(this, layers, registry, filled, shared_turn_limit_ms, "serverCode.sharedTurnLimitMs", "--shared-turn-limit-ms", 1, size);
         fill!(this, layers, registry, filled, shared_idle_runtimes, "serverCode.sharedIdleRuntimes", "--shared-idle-runtimes", 0, size);
         fill!(this, layers, registry, filled, server_sessions, "serverCode.serverSessions", "--server-sessions", 1, size);
@@ -816,6 +833,7 @@ impl ServerCodeFlags {
             (self.shared_call_memory_mb.is_some(), "serverCode.sharedCallMemoryMb"),
             (self.shared_thread_memory_mb.is_some(), "serverCode.sharedThreadMemoryMb"),
             (self.call_memory_max_mb.is_some(), "serverCode.callMemoryMaxMb"),
+            (self.loaded_memory_max_mb.is_some(), "serverCode.loadedMemoryMaxMb"),
             (self.shared_turn_limit_ms.is_some(), "serverCode.sharedTurnLimitMs"),
             (self.shared_idle_runtimes.is_some(), "serverCode.sharedIdleRuntimes"),
             (self.server_sessions.is_some(), "serverCode.serverSessions"),
@@ -1024,6 +1042,7 @@ impl ServerCodeFlags {
             call_memory_max_mb: self.call_memory_max_mb.unwrap_or_else(|| {
                 DEFAULT_CALL_MEMORY_MAX_MB.min(whole_places(shared_thread_memory_mb, shared_call_memory_mb)).max(shared_call_memory_mb)
             }),
+            loaded_memory_max_mb: self.loaded_memory_max_mb.unwrap_or(DEFAULT_LOADED_MEMORY_MAX_MB),
             shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
             shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(DEFAULT_IDLE_RUNTIMES),
             // Only `dev` and `test-server` set it, after the resolve.

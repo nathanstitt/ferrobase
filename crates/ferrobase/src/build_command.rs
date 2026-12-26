@@ -558,7 +558,9 @@ async fn steps(
     let fields_modules = crate::types_command::fields_modules(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    let server_bundle = check_server_code(&app, &fields_modules, &app_argument, args.runtime_load_limit).await.map_err(&types_note)?;
+    let loaded_memory_max = loaded.as_ref().map(|loaded| loaded.loaded_memory_max_bytes);
+    let server_bundle =
+        check_server_code(&app, &fields_modules, &app_argument, args.runtime_load_limit, loaded_memory_max).await.map_err(&types_note)?;
     // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
     // holds no template) does not change (plan 1e-3, ruling 5).
     crate::backend::load_templates(&app).map_err(|e| failure_of(&e, "mail_template_invalid"))?;
@@ -613,6 +615,8 @@ struct DataLoaded {
     public_env: ferrobase_build::BuildEnv,
     /// The data directory, whose npm lock the inputs record.
     data: PathBuf,
+    /// `serverCode.loadedMemoryMaxMb` of the layers of the org, in bytes: the check load has the limit of the open.
+    loaded_memory_max_bytes: usize,
 }
 
 /// The app of `--data`: the app `app_dir` with the operator packages that `_packages` of the data directory names and the
@@ -655,7 +659,9 @@ async fn load_with_data(app_dir: &std::path::Path, out: &std::path::Path, data: 
         .await
         .map_err(|e| failure_of(&e, "app_invalid"))?;
     let public_env = crate::public_env(&layers);
-    Ok((app, DataLoaded { _lock: lock, manager_roles: auth.manager_roles, public_env, data: data.dir.clone() }))
+    let loaded_memory_max_bytes = server_code.pool().runtime.loaded_memory_max_bytes;
+    let loaded = DataLoaded { _lock: lock, manager_roles: auth.manager_roles, public_env, data: data.dir.clone(), loaded_memory_max_bytes };
+    Ok((app, loaded))
 }
 
 /// The failure for an error of the data directory: the code of a [`crate::StartRefusal`] in its chain (such as
@@ -709,6 +715,7 @@ async fn check_server_code(
     fields_modules: &std::collections::BTreeMap<String, String>,
     app_argument: &std::path::Path,
     load_limit: Option<Duration>,
+    loaded_memory_max: Option<usize>,
 ) -> Result<ferrobase_build::ServerBundle, BuildFailure> {
     let app_argument = app_argument.to_string_lossy();
     let server = crate::backend::build_server_bundle(app, fields_modules, &app_argument)
@@ -716,7 +723,7 @@ async fn check_server_code(
         .0
         .map_err(|error| BuildFailure { errors: error.diagnostics(), ..BuildFailure::default() })?;
     let bundle = crate::backend::bundle_of(app, &server, "build-check").map_err(|e| failure_of(&e, "server_code_invalid"))?;
-    crate::backend::check_load(app, bundle, load_limit).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    crate::backend::check_load(app, bundle, load_limit, loaded_memory_max).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
     Ok(server)
 }
 

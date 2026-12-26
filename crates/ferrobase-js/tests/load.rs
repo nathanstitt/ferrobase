@@ -308,7 +308,7 @@ fn a_rejected_top_level_await_fails_with_its_reason() {
 
 #[test]
 fn memory_growth_at_load_gives_the_memory_error() {
-    let settings = RuntimeSettings { memory_bytes: 32 * 1024 * 1024, ..untimed() };
+    let settings = RuntimeSettings { loaded_memory_max_bytes: 32 * 1024 * 1024, ..untimed() };
     // The bounded cases first: with no memory limit, the first of them loads and the test fails before an endless one.
     for code in [
         "const buffer = new ArrayBuffer(2 ** 30)\n",
@@ -327,7 +327,7 @@ fn memory_growth_at_load_gives_the_memory_error() {
 /// memory error in both cases, not as a module that never loads.
 #[test]
 fn a_promise_job_dropped_at_the_memory_limit_fails_the_load_with_the_memory_error() {
-    let settings = RuntimeSettings { memory_bytes: 16 * 1024 * 1024, ..untimed() };
+    let settings = RuntimeSettings { loaded_memory_max_bytes: 16 * 1024 * 1024, ..untimed() };
     for resolve in [false, true] {
         let error = load_error_with(&crate::support::dropped_job(resolve), &settings);
         assert!(matches!(error, LoadError::MemoryLimit { bytes } if bytes == 16 * 1024 * 1024), "{resolve}: {error:?}");
@@ -1241,7 +1241,7 @@ fn a_native_call_that_ends_past_the_deadline_fails_the_load() {
 #[test]
 fn memory_growth_in_a_floating_promise_chain_fails_the_load() {
     let limit = Duration::from_secs(10);
-    let settings = RuntimeSettings { memory_bytes: 32 * 1024 * 1024, load_limit: limit };
+    let settings = RuntimeSettings { loaded_memory_max_bytes: 32 * 1024 * 1024, load_limit: limit, ..RuntimeSettings::default() };
     let error = load_error_with("const again = () => Promise.resolve().then(again)\nagain()\n", &settings);
     let bounded = matches!(error, LoadError::MemoryLimit { .. }) || matches!(error, LoadError::Timeout(at) if at == limit);
     assert!(bounded, "the load did not end by the memory limit or by the load limit: {error:?}");

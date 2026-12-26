@@ -39,6 +39,7 @@ pub const KEYS: &[KeySpec] = &[
     shard_key("shard.org.runtimeMemoryMb"),
     shard_key("shard.org.sharedCallMemoryMb"),
     shard_key("shard.org.sharedThreadMemoryMb"),
+    shard_key("shard.org.loadedMemoryMaxMb"),
     shard_key("shard.org.readers"),
 ];
 
@@ -74,6 +75,8 @@ pub struct OrgSizes {
     pub shared_call_memory_mb: usize,
     /// `shard.org.sharedThreadMemoryMb`: `serverCode.sharedThreadMemoryMb` of each org, 80 (4 places).
     pub shared_thread_memory_mb: usize,
+    /// `shard.org.loadedMemoryMaxMb`: `serverCode.loadedMemoryMaxMb` of each org, 64.
+    pub loaded_memory_max_mb: usize,
     /// `shard.org.readers`: the database readers of each org at the open, and the most idle ones, 2.
     pub readers: usize,
 }
@@ -87,6 +90,7 @@ impl Default for OrgSizes {
             runtime_memory_mb: 64,
             shared_call_memory_mb: 16,
             shared_thread_memory_mb: 80,
+            loaded_memory_max_mb: crate::server_code_settings::DEFAULT_LOADED_MEMORY_MAX_MB,
             readers: 2,
         }
     }
@@ -103,6 +107,7 @@ impl OrgSizes {
             ("serverCode.runtimeMemoryMb", self.runtime_memory_mb),
             ("serverCode.sharedCallMemoryMb", self.shared_call_memory_mb),
             ("serverCode.sharedThreadMemoryMb", self.shared_thread_memory_mb),
+            ("serverCode.loadedMemoryMaxMb", self.loaded_memory_max_mb),
             (serve_settings::READERS_KEY, self.readers),
             (serve_settings::MAX_IDLE_READERS_KEY, self.readers),
         ]
@@ -161,6 +166,7 @@ impl ShardSettings {
             runtime_memory_mb: size("shard.org.runtimeMemoryMb", usize::MAX, defaults.org.runtime_memory_mb)?,
             shared_call_memory_mb: size("shard.org.sharedCallMemoryMb", usize::MAX, defaults.org.shared_call_memory_mb)?,
             shared_thread_memory_mb: size("shard.org.sharedThreadMemoryMb", usize::MAX, defaults.org.shared_thread_memory_mb)?,
+            loaded_memory_max_mb: size("shard.org.loadedMemoryMaxMb", usize::MAX, defaults.org.loaded_memory_max_mb)?,
             readers: size("shard.org.readers", usize::try_from(serve_settings::MAX_READERS).unwrap_or(usize::MAX), defaults.org.readers)?,
         };
         if org.shared_thread_memory_mb < org.shared_call_memory_mb {

@@ -134,6 +134,29 @@ routes.get('/chunk', async () => {{
     assert_eq!(routes.events.named("runtime_retired_memory").len(), 1);
 }
 
+/// The server code of all packages can be larger than the memory of one call (G148): the load has its own limit.
+#[test]
+fn a_load_above_the_call_memory_starts() {
+    let code = "import { jobs } from 'ferrobase:server'
+const code = 'c'.repeat(24 << 20)
+jobs.define('length', () => code.length)
+";
+    let (pool, runtime, events) = start(packages(&[("notes", code)], &[]), shared_settings(1, 1));
+    assert_eq!(job_result(&spawn_job(&runtime, &pool, "length", HOUR), "length"), Ok((24 * MIB).to_string()));
+    let loaded = events.named("runtime_memory_loaded");
+    let first = loaded.first().unwrap_or_else(|| panic!("no runtime_memory_loaded"));
+    assert!(number(first, "bytes") > CALL_MEMORY, "{first:?}");
+}
+
+#[test]
+fn a_load_above_the_most_loaded_size_is_refused_and_names_the_key() {
+    let code = "const code = 'c'.repeat(72 << 20)\n";
+    let settings = shared_settings(1, 1);
+    let started = Pool::start_with_timer(packages(&[("notes", code)], &[]), Arc::new(pool_schema()), settings, TestTimer::held());
+    let error = started.err().map_or_else(|| panic!("the pool started"), |error| error.to_string());
+    assert!(error.contains("serverCode.loadedMemoryMaxMb") && error.contains("--loaded-memory-max-mb"), "{error}");
+}
+
 #[test]
 fn a_kept_runtime_that_ran_out_of_memory_is_not_used_again() {
     let code = "import { jobs } from 'ferrobase:server'

@@ -234,9 +234,12 @@ pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64, p
 /// The limits of one runtime (spec section 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeSettings {
-    /// The memory of one call of a write runtime, in bytes: 128 MiB by default. It is the memory limit of the load, and
-    /// after the load the limit is this much above the size of the runtime (G125).
+    /// The memory of one call of a write runtime, in bytes: 128 MiB by default. After the load the limit is this much
+    /// above the size of the runtime (G125).
     pub memory_bytes: usize,
+    /// The most loaded size of one runtime, in bytes: the memory limit of the load of the server code of all packages,
+    /// 64 MiB by default (G148). It does not depend on the memory of a call.
+    pub loaded_memory_max_bytes: usize,
     /// The CPU time of the runtime thread that the load of the bundle can take, from the start of the entry module of
     /// the first package: 5 s by default. A wall backstop of two times this limit counts from the same point.
     pub load_limit: Duration,
@@ -244,7 +247,7 @@ pub struct RuntimeSettings {
 
 impl Default for RuntimeSettings {
     fn default() -> RuntimeSettings {
-        RuntimeSettings { memory_bytes: 128 * 1024 * 1024, load_limit: Duration::from_secs(5) }
+        RuntimeSettings { memory_bytes: 128 * 1024 * 1024, loaded_memory_max_bytes: 64 * 1024 * 1024, load_limit: Duration::from_secs(5) }
     }
 }
 
@@ -926,7 +929,7 @@ impl RuntimeThread {
     /// that nothing resolves (`LoadError::Bundle`); it runs past `settings.load_limit` of CPU time or past its wall
     /// backstop (`LoadError::Timeout`), also in a native call that ends after the limit or that never ends (then the
     /// thread is abandoned); it runs past
-    /// `settings.memory_bytes` (`LoadError::MemoryLimit`); it makes more than `MAX_REGISTRATIONS` registrations
+    /// `settings.loaded_memory_max_bytes` (`LoadError::MemoryLimit`); it makes more than `MAX_REGISTRATIONS` registrations
     /// (`LoadError::Registration`); the module `ferrobase:server` fails (`LoadError::Glue`); QuickJS fails
     /// (`LoadError::Engine`); or the thread does not start or ends (`LoadError::Thread`).
     pub fn start(bundle: &Bundle, settings: &RuntimeSettings) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {

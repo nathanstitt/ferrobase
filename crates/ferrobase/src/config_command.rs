@@ -618,6 +618,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "shard.org.runtimeMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().runtime_memory_mb)),
         "shard.org.sharedCallMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().shared_call_memory_mb)),
         "shard.org.sharedThreadMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().shared_thread_memory_mb)),
+        "shard.org.loadedMemoryMaxMb" => plain(json!(crate::shard_settings::OrgSizes::default().loaded_memory_max_mb)),
         "shard.org.readers" => plain(json!(crate::shard_settings::OrgSizes::default().readers)),
         "serverCode.writeRuntimes" => derived(json!(code.write_runtimes)),
         "serverCode.sharedThreads" => derived(json!(code.shared_threads)),
@@ -629,6 +630,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.sharedThreadMemoryMb" => plain(json!(code.shared_thread_memory_mb)),
         // It follows `serverCode.sharedCallMemoryMb` and `serverCode.sharedThreadMemoryMb` (ruling 16 of user-sql-read).
         "serverCode.callMemoryMaxMb" => derived(json!(code.call_memory_max_mb)),
+        "serverCode.loadedMemoryMaxMb" => plain(json!(code.loaded_memory_max_mb)),
         "serverCode.sharedTurnLimitMs" => plain(millis(code.shared_turn_limit)),
         "serverCode.sharedIdleRuntimes" => plain(json!(code.shared_idle_runtimes)),
         "serverCode.runtimeLoadLimitMs" => plain(millis(code.runtime_load_limit)),

@@ -1608,7 +1608,9 @@ pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> any
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
     let bundle = bundle_of(app, &server, DEV_BUILD_ID)?;
-    check_load(app, bundle.clone(), None).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    check_load(app, bundle.clone(), None, None)
+        .await
+        .with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     Ok(bundle)
 }
 
@@ -1738,15 +1740,24 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
 /// session, and one shared thread: two loads, so that `registration_differs` has two tables to compare. The check runs
 /// no write; it has one server session all the same, because the pool refuses a bundle with jobs or `after` hooks and
 /// none (review 8 of 3a, item 3). `load_limit` is the limit of the load in one runtime (`--runtime-load-limit-ms`);
-/// `None` is the default of `serverCode.runtimeLoadLimitMs`.
+/// `None` is the default of `serverCode.runtimeLoadLimitMs`. `loaded_memory_max` is `serverCode.loadedMemoryMaxMb` in
+/// bytes; `None` is its default.
 ///
 /// # Errors
 ///
 /// The load failed, or the task of the check did not end.
-pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Duration>) -> anyhow::Result<()> {
+pub(crate) async fn check_load(
+    app: &App,
+    bundle: Bundle,
+    load_limit: Option<Duration>,
+    loaded_memory_max: Option<usize>,
+) -> anyhow::Result<()> {
     let mut settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
     if let Some(limit) = load_limit {
         settings.runtime.load_limit = limit;
+    }
+    if let Some(bytes) = loaded_memory_max {
+        settings.runtime.loaded_memory_max_bytes = bytes;
     }
     // The catalogue of the Rust packages: server code that provides a registry of one of them must load. The settings of
     // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.

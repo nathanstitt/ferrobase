@@ -2330,6 +2330,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         runtime_memory_mb = settings.runtime_memory_mb,
         shared_call_memory_mb = settings.shared_call_memory_mb,
         shared_thread_memory_mb = settings.shared_thread_memory_mb,
+        loaded_memory_max_mb = settings.loaded_memory_max_mb,
         shared_turn_limit_ms = ms(settings.shared_turn_limit),
         shared_idle_runtimes = settings.shared_idle_runtimes,
         always_reuse_runtimes = settings.always_reuse_runtimes,

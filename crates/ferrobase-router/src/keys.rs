@@ -102,6 +102,7 @@ const REFUSED_KEYS: &[&str] = &[
     "serverCode.runtimeMemoryMb",
     "serverCode.sharedCallMemoryMb",
     "serverCode.sharedThreadMemoryMb",
+    "serverCode.loadedMemoryMaxMb",
 ];
 
 /// The one key of level `Shard` that a plan can set: the egress ranges of the server code of the org (the README warns

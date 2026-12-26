@@ -21,13 +21,14 @@ const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
 /// `fetch` (ruling 33 of plan 3b), then the flag of the writes.
-const FLAGS: [&str; 40] = [
+const FLAGS: [&str; 41] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
     "--shared-call-memory-mb",
     "--shared-thread-memory-mb",
     "--call-memory-max-mb",
+    "--loaded-memory-max-mb",
     "--shared-turn-limit-ms",
     "--shared-idle-runtimes",
     "--server-sessions",
@@ -140,7 +141,9 @@ fn the_defaults_are_those_of_the_spec() {
         public_url,
         development,
         max_change_bytes,
+        loaded_memory_max_mb,
     } = settings.clone();
+    assert_eq!(loaded_memory_max_mb, 64);
     assert_eq!((public_url, development), (None, false), "the start sets them, not a flag");
     assert_eq!(max_change_bytes, 256 * 1024 * 1024);
     assert_eq!(listeners, ferrobase::listener_settings::ListenerSettings::default());
@@ -389,6 +392,24 @@ fn call_memory_max_defaults_to_256_and_is_checked() {
     assert_eq!(settings_of(&["--shared-call-memory-mb", "512"]).call_memory_max_mb, 512);
 }
 
+/// `--loaded-memory-max-mb` / `serverCode.loadedMemoryMaxMb` (G148): the most loaded size of one runtime, 64 MiB by
+/// default. It reaches the pool in bytes. It does not depend on the memory of a call, so a value below it is taken.
+#[test]
+fn loaded_memory_max_defaults_to_64_and_reaches_the_pool() {
+    let loaded = |settings: ServerCodeSettings| settings.pool().runtime.loaded_memory_max_bytes;
+    assert_eq!(settings_of(&[]).loaded_memory_max_mb, 64);
+    assert_eq!(loaded(settings_of(&[])), 64 * MIB);
+    let flag = settings_of(&["--loaded-memory-max-mb", "40"]);
+    assert_eq!((flag.loaded_memory_max_mb, loaded(flag)), (40, 40 * MIB));
+    let key = code_of_file("[serverCode]\nloadedMemoryMaxMb = 48\n").unwrap();
+    assert_eq!(key.loaded_memory_max_mb, 48);
+    assert_eq!(settings_of(&["--loaded-memory-max-mb", "1"]).loaded_memory_max_mb, 1);
+    let error = parse(&["--loaded-memory-max-mb", "0"]).unwrap_err();
+    assert!(error.to_string().contains("--loaded-memory-max-mb"), "{error}");
+    let from_file = format!("{:#}", code_of_file("[serverCode]\nloadedMemoryMaxMb = 0\n").unwrap_err());
+    assert!(from_file.contains("loadedMemoryMaxMb") && from_file.contains("ferrobase.toml"), "{from_file}");
+}
+
 /// A thread memory that is not a whole number of places: the most memory of a call is the call memory of the whole
 /// places of a thread. A thread of 100 MiB has 5 places of 20 MiB, so calls of 16 MiB have 80 MiB at most.
 #[test]
@@ -559,6 +580,7 @@ fn each_flag_sets_its_field() {
         "9",
         "99",
         "67",
+        "71",
         "11",
         // Not the default (2), so that the given value is seen.
         "3",
@@ -605,6 +627,7 @@ fn each_flag_sets_its_field() {
         shared_call_memory_mb: 9,
         shared_thread_memory_mb: 99,
         call_memory_max_mb: 67,
+        loaded_memory_max_mb: 71,
         shared_turn_limit: ms(11),
         shared_idle_runtimes: 3,
         // No key and no flag of `serve` sets it.
@@ -676,6 +699,7 @@ fn each_flag_sets_its_field() {
         "--read-hold",
         "--guard",
         "--call",
+        "--loaded",
         "--after-hook",
         "--job",
         "--failed-job",
@@ -714,6 +738,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         shared_call_memory_mb: 9,
         shared_thread_memory_mb: 63,
         call_memory_max_mb: 45,
+        loaded_memory_max_mb: 29,
         shared_turn_limit: ms(11),
         shared_idle_runtimes: 4,
         always_reuse_runtimes: true,
@@ -796,7 +821,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert_eq!(listener_wait, Duration::from_secs(5));
     assert_eq!(write_runtimes, 3);
     assert_eq!(shared_threads, 2);
-    assert_eq!(runtime, RuntimeSettings { memory_bytes: 5 * MIB, load_limit: ms(13) });
+    assert_eq!(runtime, RuntimeSettings { memory_bytes: 5 * MIB, loaded_memory_max_bytes: 29 * MIB, load_limit: ms(13) });
     assert_eq!(shared_call_memory_bytes, 9 * MIB);
     assert_eq!(shared_thread_memory_bytes, 63 * MIB);
     assert_eq!(call_memory_max_bytes, 45 * MIB);

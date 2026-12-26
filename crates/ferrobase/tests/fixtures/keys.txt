@@ -161,6 +161,7 @@ serverCode.jobAttempts Deployment Org false --job-attempts ignored
 serverCode.jobConcurrency Deployment Org false --job-concurrency ignored
 serverCode.jobRetryBaseMs Deployment Org false --job-retry-base-ms ignored
 serverCode.jobRetryMaxMs Deployment Org false --job-retry-max-ms ignored
+serverCode.loadedMemoryMaxMb Deployment Shard false --loaded-memory-max-mb ignored
 serverCode.migrationStepLimitMs Deployment Org false --migration-step-limit-ms ignored
 serverCode.readHoldMaxMs Deployment Org false --read-hold-max-ms ignored
 serverCode.runtimeLoadLimitMs Deployment Org false --runtime-load-limit-ms ignored
@@ -180,6 +181,7 @@ serverCode.writeRuntimes Deployment Shard false --write-runtimes ignored
 shard.maxKeptRuntimes Deployment Shard false - ignored
 shard.maxOrgs Deployment Shard false - ignored
 shard.memoryMb Deployment Shard false - ignored
+shard.org.loadedMemoryMaxMb Deployment Shard false - ignored
 shard.org.readers Deployment Shard false - ignored
 shard.org.runtimeMemoryMb Deployment Shard false - ignored
 shard.org.sharedCallMemoryMb Deployment Shard false - ignored
