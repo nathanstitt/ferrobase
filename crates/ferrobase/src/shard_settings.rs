@@ -72,7 +72,7 @@ pub struct OrgSizes {
     pub runtime_memory_mb: usize,
     /// `shard.org.sharedCallMemoryMb`: `serverCode.sharedCallMemoryMb` of each org, 16.
     pub shared_call_memory_mb: usize,
-    /// `shard.org.sharedThreadMemoryMb`: `serverCode.sharedThreadMemoryMb` of each org, 64 (3 places).
+    /// `shard.org.sharedThreadMemoryMb`: `serverCode.sharedThreadMemoryMb` of each org, 80 (4 places).
     pub shared_thread_memory_mb: usize,
     /// `shard.org.readers`: the database readers of each org at the open, and the most idle ones, 2.
     pub readers: usize,
@@ -86,7 +86,7 @@ impl Default for OrgSizes {
             shared_threads: 1,
             runtime_memory_mb: 64,
             shared_call_memory_mb: 16,
-            shared_thread_memory_mb: 64,
+            shared_thread_memory_mb: 80,
             readers: 2,
         }
     }

@@ -206,8 +206,8 @@ fn the_numbers_of_the_memory_count_parse_as_the_core_parses_them() {
 }
 
 /// A plan whose org needs more than `shard.memoryMb` is a start error that names the plan, its org MiB and the
-/// `shard.memoryMb` (g105 fix wave, item 3). An org of the default sizes has 3 places on its one shared thread (64 MiB
-/// of 20 MiB places). With `shard.memoryMb` 210, 4 idle runtimes count (2 × 64 + 3 × 16) × 5/4 = 220 MiB; the twin with
+/// `shard.memoryMb` (g105 fix wave, item 3). An org of the default sizes has 4 places on its one shared thread (80 MiB
+/// of 20 MiB places). With `shard.memoryMb` 210, 4 idle runtimes count (2 × 64 + 4 × 16) × 5/4 = 240 MiB; the twin with
 /// 1 idle runtime (180 MiB) starts, and the default org (200 MiB) fits too.
 #[test]
 fn a_plan_whose_org_does_not_fit_a_shard_is_a_start_error() {
@@ -217,7 +217,7 @@ fn a_plan_whose_org_does_not_fit_a_shard_is_a_start_error() {
     let error = parse(&plan(4)).unwrap_err();
     assert!(matches!(error, SettingsError::PlanAboveShardMemory { .. }), "{error:?}");
     let text = error.to_string();
-    for part in ["plans.big", "220 MiB", "shard.memoryMb 210 MiB"] {
+    for part in ["plans.big", "240 MiB", "shard.memoryMb 210 MiB"] {
         assert!(text.contains(part), "the error names {part}: {text}");
     }
 }

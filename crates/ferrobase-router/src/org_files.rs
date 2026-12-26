@@ -213,7 +213,7 @@ pub(crate) const CORE_SHARED_THREADS: u64 = 1;
 pub(crate) const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
 
 /// The default of the core of `shard.org.sharedThreadMemoryMb`.
-pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 64;
+pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 80;
 
 /// The bound of the core of `routes.calls` and `serverCode.afterHookConcurrency`.
 const MOST_CALLS: u64 = 1_000_000;

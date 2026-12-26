@@ -7458,7 +7458,7 @@ Each org gets the same small sizes. The supervisor changes them for all orgs of 
 | `shard.org.sharedThreads` | 1 | `serverCode.sharedThreads` |
 | `shard.org.runtimeMemoryMb` | 64 | `serverCode.runtimeMemoryMb` |
 | `shard.org.sharedCallMemoryMb` | 16 | `serverCode.sharedCallMemoryMb` |
-| `shard.org.sharedThreadMemoryMb` | 64 | `serverCode.sharedThreadMemoryMb` (3 call places) |
+| `shard.org.sharedThreadMemoryMb` | 80 | `serverCode.sharedThreadMemoryMb` (4 call places) |
 | `shard.org.readers` | 2 | the database readers at the open, and the most idle readers |
 
 The ceilings of the shard:

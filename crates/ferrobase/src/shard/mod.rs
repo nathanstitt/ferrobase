@@ -1431,7 +1431,7 @@ mod tests {
     }
 
     /// Ruling 12 and g105: the need of an org of the default sizes: 2 write runtimes of 64 MiB, and on its one shared
-    /// thread (3 places of 16 MiB) one call place for each idle runtime that it keeps, at least 1 and at most 3. Each
+    /// thread (4 places of 16 MiB) one call place for each idle runtime that it keeps, at least 1 and at most 4. Each
     /// runtime also counts the growth cap, a quarter of its call memory (G125): 80 and 20 MiB. The kept
     /// count is `serverCode.sharedIdleRuntimes` of the supervisor's `set` (the router pins 2), else the core's default 2.
     #[test]
@@ -1442,7 +1442,7 @@ mod tests {
         assert_eq!(need_mb(&sizes, &set("2")), 2 * 80 + 2 * 20, "the router's pin");
         assert_eq!(need_mb(&sizes, &set("0")), 2 * 80 + 20, "no idle runtime: still the place of one call");
         assert_eq!(need_mb(&sizes, &set("3")), 2 * 80 + 3 * 20);
-        assert_eq!(need_mb(&sizes, &set("9")), 2 * 80 + 3 * 20, "no more than the 3 places of the thread");
+        assert_eq!(need_mb(&sizes, &set("9")), 2 * 80 + 4 * 20, "no more than the 4 places of the thread");
         assert_eq!(need_mb(&sizes, &set("x")), 2 * 80 + 2 * 20, "a value that is not a number (the boot refuses it): the default");
     }
 

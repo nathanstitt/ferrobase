@@ -427,9 +427,9 @@ async fn p2_a_shared_plan_fills_a_shard_then_starts_a_second() {
 }
 
 /// P2 (fix round 1 of g105): an org counts its own MiB in the room of a shard. A `shard.memoryMb` of 600 MiB holds 3
-/// orgs of 200 MiB (`cap = 3`). An org of a plan with 4 idle runtimes keeps the 3 places of its thread and counts
-/// (2 × 64 + 1 × 3 × 16) × 5/4 = 220 MiB: `a` (200) and `b` (220) use 420 MiB, so `c` (220) does not fit, and the
-/// placement starts a second shard for it before any open.
+/// orgs of 200 MiB (`cap = 3`). An org of a plan with 4 idle runtimes counts (2 × 64 + 1 × 4 × 16) × 5/4 = 240 MiB: `a`
+/// (200) and `b` (240) use 440 MiB, so `c` (240) does not fit, and the placement starts a second shard for it before any
+/// open.
 #[tokio::test]
 async fn p2_an_org_with_more_idle_runtimes_counts_its_larger_memory() {
     let world = World::start(Mode::Direct, "cap = 3\n[shards.set]\n\"shard.memoryMb\" = \"600\"\n", false).await;
@@ -437,7 +437,7 @@ async fn p2_an_org_with_more_idle_runtimes_counts_its_larger_memory() {
         world.ready(slug, plan, u8::try_from(n).unwrap() + 1).await;
         world.get(slug).await.unwrap();
     }
-    assert_eq!(world.opens(), vec![vec!["a", "b"], vec!["c"]], "the first shard has no room for 220 MiB more");
+    assert_eq!(world.opens(), vec![vec!["a", "b"], vec!["c"]], "the first shard has no room for 240 MiB more");
     assert_eq!(world.open_count(), 3, "no open went to a shard that is full for the org");
 }
 

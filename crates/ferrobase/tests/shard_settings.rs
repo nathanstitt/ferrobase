@@ -575,7 +575,7 @@ async fn default_org_sizes_open_an_app_with_jobs() {
         shared_threads: 1,
         runtime_memory_mb: 64,
         shared_call_memory_mb: 16,
-        shared_thread_memory_mb: 64,
+        shared_thread_memory_mb: 80,
         readers: 2,
     };
     let org = Org::built(example_copy_with_no_js_listener());

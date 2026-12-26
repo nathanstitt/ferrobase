@@ -146,7 +146,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["files.maxUploadMb"], "5", "the plan's value of a ceiling wins");
     assert_eq!(set["mail.from"], "a@example.test");
     assert_eq!(set["sync.maxConnections"], "10000");
-    assert_eq!(set["routes.calls"], "1", "half of the 3 places of one shared thread");
+    assert_eq!(set["routes.calls"], "2", "half of the 4 places of one shared thread");
     assert_eq!(set["serverCode.jobConcurrency"], "4");
     assert_eq!(set.get("serverCode.sharedIdleRuntimes").map(String::as_str), Some("2"), "pinned to the core's default (g105)");
     assert!(set.keys().all(|key| !key.starts_with("shard.")), "no shard.* key: {set:?}");
@@ -184,9 +184,9 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set.get("http.publicUrl").map(String::as_str), Some("https://acme.example.test"));
     assert_eq!(set.get(BACKUP_PREFIX_KEY), None, "a local store: no prefix");
     assert_eq!(set.get(FILES_PREFIX_KEY), None, "a local store: no prefix");
-    assert_eq!(set["routes.calls"], "3", "half of the 6 places of two shared threads");
+    assert_eq!(set["routes.calls"], "4", "half of the 8 places of two shared threads");
     assert_eq!(set["serverCode.jobConcurrency"], "8");
-    assert_eq!(set["serverCode.afterHookConcurrency"], "3", "not more than half of the places");
+    assert_eq!(set["serverCode.afterHookConcurrency"], "4");
 
     // Two shared threads of 102 places: the route calls are half of the places, the `after` runs two for each thread
     // (the core's rule of g105, `AFTER_RUNS_PER_THREAD`).
@@ -342,7 +342,7 @@ fn o2_the_ceiling_defaults_are_those_of_the_core() {
     let config = dir.path().join("sizes.toml");
     private_file(
         &config,
-        "[serverCode]\nwriteRuntimes = 2\nsharedThreads = 1\nruntimeMemoryMb = 64\nsharedCallMemoryMb = 16\nsharedThreadMemoryMb = 64\n",
+        "[serverCode]\nwriteRuntimes = 2\nsharedThreads = 1\nruntimeMemoryMb = 64\nsharedCallMemoryMb = 16\nsharedThreadMemoryMb = 80\n",
     );
     let output = std::process::Command::new(ferrobase_bin())
         .args(["config", "show", "--json", "--public-url", "http://a.example.test", "--data"])
