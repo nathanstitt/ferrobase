@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
 
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
-use crate::engine::{Engine, Fired};
+use crate::engine::{Engine, Fired, Next};
 use crate::error::{Text, Thrown, cut, escape_control, with_cause};
 use crate::package_config::PackageConfig;
 use crate::routes::MAX_ROUTE_PATH_BYTES;
@@ -231,6 +231,9 @@ pub(crate) enum Message {
     Answer { call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>, charge: Duration },
     /// Ends a call.
     Cut { call: u64 },
+    /// Asks the thread to try the start of a waiting call again: a hold of the writer by one of its calls ended while the
+    /// thread can be parked (G107).
+    Wake,
     /// Evaluates a script and replies with its value as text, or the text of its error.
     #[cfg(feature = "test-support")]
     Eval { script: String, limit: Duration, reply: std::sync::mpsc::Sender<Result<String, String>> },
@@ -436,6 +439,13 @@ struct ControlState {
     /// when the call had none left. The caller takes it when it serves the request (`take_permit`); each end of the call
     /// drops what is left (`drop_permits`).
     taken: HashMap<(u64, u64), Taken>,
+    /// The calls of this shared thread that hold an open transaction (the writer), as the pool task set them, each with
+    /// the serial of its hold: while one of them is a started call of the thread, the thread starts no new call (G107).
+    /// More than one, because a writer scope can outlive its transaction for a short time (fact 10g). The serial tells
+    /// two holds of one call apart (transactions back to back), so that one start comes between them (ruling R16).
+    writer_holds: BTreeMap<u64, u64>,
+    /// The serial of the last hold of the writer.
+    hold_serial: u64,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
     gates: HashMap<String, Receiver<()>>,
@@ -448,8 +458,9 @@ impl ControlState {
     /// Drops the permits of the call `call`: its semaphore and the permits of the requests that the caller did not take.
     fn drop_permits(&mut self, call: u64) {
         self.call_permits.remove(&call);
-        // Each end of a call comes here: its own limit of bytes goes with it.
+        // Each end of a call comes here: its own limit of bytes goes with it, and so does its hold of the writer.
         self.answer_limits.remove(&call);
+        self.writer_holds.remove(&call);
         self.taken.retain(|(of, _), _| *of != call);
     }
 }
@@ -623,11 +634,30 @@ impl Control {
         }
     }
 
-    /// Drops the channel and the permits of the call `call` with no end.
+    /// Drops the channel, the permits and the hold of the writer of the call `call` with no end.
     pub(crate) fn forget(&self, call: u64) {
         let mut state = self.state();
         state.senders.remove(&call);
         state.drop_permits(call);
+    }
+
+    /// Notes that the call `call` holds the writer (G107), with a new serial.
+    fn hold_writer(&self, call: u64) {
+        let mut state = self.state();
+        state.hold_serial = state.hold_serial.wrapping_add(1);
+        let serial = state.hold_serial;
+        state.writer_holds.insert(call, serial);
+    }
+
+    /// Ends the hold of the writer of the call `call`; true when the call held it.
+    fn release_writer(&self, call: u64) -> bool {
+        self.state().writer_holds.remove(&call).is_some()
+    }
+
+    /// The serial of the hold of the smallest call that holds the writer and for which `started` is true (a started call
+    /// of the thread). The hold of any other call is ignored.
+    pub(crate) fn writer_hold(&self, started: impl Fn(u64) -> bool) -> Option<u64> {
+        self.state().writer_holds.iter().find(|(call, _)| started(**call)).map(|(_, serial)| *serial)
     }
 
     /// Drops the channel of each call.
@@ -636,6 +666,7 @@ impl Control {
         let senders = std::mem::take(&mut state.senders);
         state.call_permits.clear();
         state.answer_limits.clear();
+        state.writer_holds.clear();
         let taken = std::mem::take(&mut state.taken);
         drop(state);
         drop(senders);
@@ -967,8 +998,23 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, cpu, events, trace, clock, permits, turn_limit, memory_bytes } =
-            call;
+        let CallStart {
+            id,
+            parent,
+            target,
+            input,
+            origin: _,
+            deadline,
+            run_limit,
+            cpu,
+            events,
+            trace,
+            clock,
+            permits,
+            turn_limit,
+            memory_bytes,
+            ahead,
+        } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
         state.senders.insert(id, events);
@@ -980,7 +1026,7 @@ impl RuntimeThread {
             state.answer_limits.insert(id, memory);
         }
         drop(state);
-        let begun = Begun { id, parent, target, input, deadline, cpu, trace, clock, turn_limit, memory_bytes };
+        let begun = Begun { id, parent, target, input, deadline, run_limit, cpu, trace, clock, turn_limit, memory_bytes, ahead };
         let sent = self.message(Message::Begin(begun));
         if sent.is_err() {
             self.control.forget(id);
@@ -1079,6 +1125,21 @@ impl RuntimeThread {
         self.message(Message::Cut { call })
     }
 
+    /// Notes that the call `call` of this shared thread holds the writer: the thread starts no new call until the hold
+    /// ends (G107). The pool task sets it before it sends the answer "begun" of the transaction.
+    pub(crate) fn hold_writer(&self, call: u64) {
+        self.control.hold_writer(call);
+    }
+
+    /// Ends the hold of the writer of the call `call`. With `wake`, a thread that can be parked tries a start again
+    /// (`Message::Wake`); without it, a message that follows (the answer of the commit or of the rollback) does that.
+    pub(crate) fn release_writer(&self, call: u64, wake: bool) {
+        // A thread that ended gets no wake, and needs none.
+        if self.control.release_writer(call) && wake {
+            let _ = self.message(Message::Wake);
+        }
+    }
+
     /// The call and the end of the turn that runs now; `None` when the thread runs no JS. For the watchdog.
     #[must_use]
     pub fn running(&self) -> Option<(u64, Instant)> {
@@ -1094,6 +1155,13 @@ impl RuntimeThread {
     #[cfg(feature = "test-support")]
     pub(crate) fn control(&self) -> Arc<Control> {
         self.control.clone()
+    }
+
+    /// The loads of the bundle on the thread so far.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn loads_for_tests(&self) -> u64 {
+        self.control.loads.load(Ordering::SeqCst)
     }
 
     /// How many times the thread made its runtime again (a write thread only; a shared thread gives 0).
@@ -1292,27 +1360,71 @@ fn serve(
             return;
         }
     };
-    loop {
-        // The owner always sends `Stop` before it drops the mailbox.
-        let message = inbox.recv().unwrap_or(Message::Stop);
-        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.handle(message))));
-        control.pending.send_modify(|count| *count = count.saturating_sub(1));
+    // The thread serves the messages in its mailbox before each start of a waiting call (G105), so that the answers of
+    // the started calls do not wait behind the loads of the calls that begin after them. Two rules:
+    // 1. `pending` goes down only when the thread has nothing to do, just before the blocking `recv`: it reads 0 only
+    //    while the thread is parked (a serial pool reads 0 as a stall, `RuntimeThread::parked`). `taken` counts the
+    //    messages taken since then.
+    // 2. A drain takes at most the messages that were in the mailbox when it began (`budget`), then one start runs:
+    //    a steady stream of answers cannot keep each waiting call from its start.
+    let mut taken = 0usize;
+    let mut budget = 0usize;
+    let panicked = loop {
+        let (message, refill) = if budget > 0 {
+            budget -= 1;
+            match inbox.try_recv() {
+                Ok(message) => (message, false),
+                // A closed mailbox is a `Stop` that never came: `taken` does not count it.
+                Err(TryRecvError::Disconnected) => break false,
+                Err(TryRecvError::Empty) => {
+                    budget = 0;
+                    continue;
+                }
+            }
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.start_next()))) {
+                Ok(Next::Started) => {
+                    budget = control.pending.borrow().saturating_sub(taken);
+                    continue;
+                }
+                Ok(Next::Stop) => break false,
+                Ok(Next::Idle) => {
+                    control.pending.send_modify(|count| *count = count.saturating_sub(taken));
+                    taken = 0;
+                    // The owner always sends `Stop` before it drops the mailbox; a closed mailbox ends the thread as
+                    // that `Stop` would, and `taken` does not count it.
+                    match inbox.recv() {
+                        Ok(message) => (message, true),
+                        Err(_) => break false,
+                    }
+                }
+                Err(_) => break true,
+            }
+        };
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.take(message))));
+        taken = taken.saturating_add(1);
         match served {
             Ok(true) => {}
-            Ok(false) => break,
-            Err(_) => {
-                // The Rust state of the thread is not trusted after a panic: each started call ends, and the thread
-                // ends with its runtimes, which it forgets (a drop after a panic can abort).
-                engine.after_panic();
-                drop(inbox);
-                control.disconnect_all();
-                std::mem::forget(engine);
-                // A lease that ended before the panic (at its wall end) left a free slot that waits for this thread to
-                // settle. The take of the slot then finds the thread gone, and the slot becomes dead.
-                control.settle(Settle::LoadFailed);
-                return;
-            }
+            Ok(false) => break false,
+            Err(_) => break true,
         }
+        // After a wait for the mailbox: the messages that came with this one are the next drain.
+        if refill {
+            budget = control.pending.borrow().saturating_sub(taken);
+        }
+    };
+    control.pending.send_modify(|count| *count = count.saturating_sub(taken));
+    if panicked {
+        // The Rust state of the thread is not trusted after a panic: each started call ends, and the thread ends with its
+        // runtimes, which it forgets (a drop after a panic can abort).
+        engine.after_panic();
+        drop(inbox);
+        control.disconnect_all();
+        std::mem::forget(engine);
+        // A lease that ended before the panic (at its wall end) left a free slot that waits for this thread to settle.
+        // The take of the slot then finds the thread gone, and the slot becomes dead.
+        control.settle(Settle::LoadFailed);
+        return;
     }
     tokio.block_on(engine.stop());
     drop(inbox);
@@ -2426,6 +2538,25 @@ pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), 
         })));
     }
     Ok((runtime, deadline, interrupted))
+}
+
+#[cfg(test)]
+mod writer_hold_tests {
+    use super::{Control, EngineCounts};
+
+    /// G107, ruling R16: two holds of one call back to back (two transactions) are two holds, so that the thread lets one
+    /// call start between them; the hold of a call that is not started is ignored.
+    #[test]
+    fn two_holds_of_one_call_have_two_serials() {
+        let control = Control::new(0, EngineCounts::new());
+        control.hold_writer(7);
+        let first = control.writer_hold(|call| call == 7);
+        assert!(control.release_writer(7));
+        control.hold_writer(7);
+        let second = control.writer_hold(|call| call == 7);
+        assert!(first.is_some() && second.is_some() && first != second, "{first:?} {second:?}");
+        assert_eq!(control.writer_hold(|call| call != 7), None, "the hold of a call that is not started is ignored");
+    }
 }
 
 #[cfg(test)]

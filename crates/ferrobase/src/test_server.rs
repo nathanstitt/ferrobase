@@ -324,6 +324,9 @@ pub struct TestServerArgs {
     /// gives comes from the layers, as for `serve`. Each JS listener that no `--listen` names is bound on 127.0.0.1 with a
     /// free port (ruling 5).
     pub listeners: crate::listener_settings::ListenerFlags,
+    /// `--always-reuse-runtimes`: each shared thread keeps every runtime of a call that ended clean
+    /// (`PoolSettings::always_reuse_runtimes`). No key of the layers gives it.
+    pub always_reuse_runtimes: bool,
     /// Each `--set <key>=<value>` (ruling 6): any key except those that test-server owns (`OWNED_KEYS`). In the value of
     /// a link template (`ORIGIN_KEYS`) a leading `{origin}` is the origin of the test server (ruling 6a).
     pub set: Vec<(String, String)>,
@@ -459,6 +462,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let mut server_code = args.server_code;
     let filled = server_code.fill_from(&layers, &registry)?;
     let mut server_code = server_code.settings_with_sources(&filled)?;
+    server_code.always_reuse_runtimes = args.always_reuse_runtimes;
     server_code.listeners = crate::listener_settings::ListenerSettings::resolve(&layers, &registry, server_code.places())?;
     // `@ferrobase/client/testing` gives each listener of the ready line the host 127.0.0.1 (the line has the ports only),
     // so a bind on another address is refused here, with its key.

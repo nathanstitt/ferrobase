@@ -18,6 +18,7 @@ use serde::Deserialize;
 use crate::{
     build_key::MAX_SEAL_MB,
     keys::{KEYS, refused},
+    org_files,
 };
 
 /// The name of the settings file in the root directory.
@@ -26,9 +27,12 @@ pub const SETTINGS_FILE: &str = "router.toml";
 /// The default of `idleMinutes` of a plan: the minutes with no activity before the router closes (parks) an org.
 pub const DEFAULT_IDLE_MINUTES: u64 = 30;
 
-/// The default of `shards.cap`: the most orgs of one shared shard. It fits the default `shard.memoryMb` of the core
-/// (8192 MiB holds 56 orgs of 144 MiB) and 90% of an 8 GiB `shards.memoryMb` (51 orgs).
-pub const DEFAULT_SHARD_CAP: usize = 50;
+/// The largest `shard.maxOrgs` of the core (`ferrobase_shard_protocol::MAX_ORGS`, the one value that the shard reads): a derived
+/// `shards.cap` is never above it. With no `shards.cap` in the file, the cap is the largest that fits: the orgs that
+/// `shard.memoryMb` holds (`ShardsSettings::most_orgs`; 51 orgs of 160 MiB in the default 8192 MiB, 46 in 90% of an
+/// 8 GiB `shards.memoryMb`; the numbers follow the default sizes and idle runtimes), the orgs that `shards.pids` holds,
+/// and this bound.
+const CORE_MOST_ORGS: u64 = ferrobase_shard_protocol::MAX_ORGS;
 
 /// The default of `shards.max`: the most shard processes at one time.
 pub const DEFAULT_MAX_SHARDS: usize = 16;
@@ -75,14 +79,14 @@ pub const COPY_MAX_MB_FACTOR: u64 = 4;
 /// The default of `shard.memoryMb` of the core, when `shards.memoryMb` and `shards.set` do not give it.
 pub const CORE_SHARD_MEMORY_MB: u64 = 8192;
 
-/// The defaults of `shard.org.writeRuntimes`, `shard.org.runtimeMemoryMb`, `shard.org.sharedThreads` and
-/// `shard.org.sharedCallMemoryMb` of the core: an org counts 2 × 64 + 1 × 16 = 144 MiB.
-const CORE_ORG_SIZES: [(&str, u64); 4] = [
-    ("shard.org.writeRuntimes", 2),
-    ("shard.org.runtimeMemoryMb", 64),
-    ("shard.org.sharedThreads", 1),
-    ("shard.org.sharedCallMemoryMb", 16),
-];
+/// The key of the idle runtimes that an org keeps on each shared thread; a plan can set it.
+const IDLE_RUNTIMES_KEY: &str = "serverCode.sharedIdleRuntimes";
+
+/// The default of the core of `shard.org.writeRuntimes`.
+const CORE_WRITE_RUNTIMES: u64 = 2;
+
+/// The default of the core of `shard.org.runtimeMemoryMb`.
+const CORE_RUNTIME_MEMORY_MB: u64 = 64;
 
 /// The pids of a shard that do not depend on its orgs, and the pids of each org (ruling 17, prep D14).
 const BASE_PIDS: u64 = 64;
@@ -153,8 +157,11 @@ pub struct PlanSettings {
 /// The settings of the shard processes (rulings 16, 17 and 26).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardsSettings {
-    /// `shards.cap`: the most orgs of one shared shard; also `shard.maxOrgs` of each shard.
+    /// `shards.cap`: the most orgs of one shared shard; also `shard.maxOrgs` of each shard. With no value in the file,
+    /// the largest cap that fits (`cap_derived`).
     pub cap: usize,
+    /// True when the file gives no `shards.cap`, so `cap` is the largest that fits the memory and the pids of a shard.
+    pub cap_derived: bool,
     /// `shards.max`: the most shard processes at one time.
     pub max: usize,
     /// `shards.memoryMb`: `memory.max` of the cgroup of a shard, in MiB.
@@ -191,12 +198,36 @@ impl ShardsSettings {
         }
     }
 
-    /// The memory that one org counts in a shard, in MiB, with the `shard.org.*` sizes in force:
-    /// `writeRuntimes × runtimeMemoryMb + sharedThreads × sharedCallMemoryMb` (144 with the defaults of the core).
+    /// The memory that one org counts in a shard, in MiB, with the `shard.org.*` sizes in force, by the rule of the
+    /// core's `need_mb` (`crates/ferrobase/src/shard/mod.rs`): `writeRuntimes × runtimeMemoryMb + sharedThreads × kept ×
+    /// sharedCallMemoryMb`, where `kept` is the idle runtimes of the router's pin (`CORE_IDLE_RUNTIMES`, the core's
+    /// default), at least 1 and at most the places of a thread (`sharedThreadMemoryMb / sharedCallMemoryMb`). With the
+    /// defaults: 2 × 64 + 1 × 2 × 16 = 160 MiB. The count follows the idle default through `CORE_IDLE_RUNTIMES`.
     #[must_use]
     pub fn org_memory_mb(&self) -> u64 {
-        let [write, runtime, shared, call] = CORE_ORG_SIZES.map(|(key, default)| self.set_number(key).unwrap_or(default));
-        write.saturating_mul(runtime).saturating_add(shared.saturating_mul(call))
+        self.org_memory_mb_with(org_files::CORE_IDLE_RUNTIMES)
+    }
+
+    /// The memory that an org of `plan` counts in a shard, in MiB: as [`ShardsSettings::org_memory_mb`], with the
+    /// `serverCode.sharedIdleRuntimes` of the plan when it gives one. The plan's value is the one in the org's `set`
+    /// (`OrgFiles::set_of` puts it over the pin), so the router counts what the shard counts at the open. A value that
+    /// is not a number counts as the pin, as the shard reads it. The value parses as the core parses it (`core_number`).
+    #[must_use]
+    pub fn plan_org_memory_mb(&self, plan: &PlanSettings) -> u64 {
+        let idle = plan.set.get(IDLE_RUNTIMES_KEY).and_then(|value| core_number(value)).unwrap_or(org_files::CORE_IDLE_RUNTIMES);
+        self.org_memory_mb_with(idle)
+    }
+
+    /// The memory of one org with `idle` idle runtimes on each shared thread.
+    fn org_memory_mb_with(&self, idle: u64) -> u64 {
+        let size = |key: &str, default: u64| self.set_number(key).unwrap_or(default);
+        let write = size("shard.org.writeRuntimes", CORE_WRITE_RUNTIMES);
+        let runtime = size("shard.org.runtimeMemoryMb", CORE_RUNTIME_MEMORY_MB);
+        let threads = size("shard.org.sharedThreads", org_files::CORE_SHARED_THREADS);
+        let call = size("shard.org.sharedCallMemoryMb", org_files::CORE_SHARED_CALL_MEMORY_MB);
+        let places = size("shard.org.sharedThreadMemoryMb", org_files::CORE_SHARED_THREAD_MEMORY_MB).checked_div(call).unwrap_or(0);
+        let kept = idle.min(places).max(1);
+        write.saturating_mul(runtime).saturating_add(threads.saturating_mul(kept).saturating_mul(call))
     }
 
     /// The most orgs that `shard.memoryMb` holds: `floor(shard.memoryMb / org memory)`.
@@ -205,10 +236,16 @@ impl ShardsSettings {
         self.shard_memory_mb().checked_div(self.org_memory_mb()).unwrap_or(0)
     }
 
-    /// The value of `key` of `set` as a number, when it is there and is one.
+    /// The value of `key` of `set` as a number, when it is there and is one (`core_number`).
     fn set_number(&self, key: &str) -> Option<u64> {
-        self.set.get(key).and_then(|value| value.parse().ok())
+        self.set.get(key).and_then(|value| core_number(value))
     }
+}
+
+/// A whole number as the core parses a setting (`whole` of `crates/ferrobase/src/serve_settings.rs`, and the idle
+/// runtimes of the shard's memory check): the text with no space at its ends.
+fn core_number(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
 }
 
 /// The settings of the builds and the package jobs (rulings 10, 49 and 55).
@@ -322,13 +359,35 @@ pub enum SettingsError {
     },
     /// `shards.cap` is above the orgs that `shard.memoryMb` holds (ruling 17).
     #[error(
-        "shards.cap {cap} is above {most}, the most orgs that shard.memoryMb {shard_memory_mb} MiB holds at {org_memory_mb} MiB for each org"
+        "shards.cap {cap} does not fit: shard.memoryMb {shard_memory_mb} MiB at {org_memory_mb} MiB for each org holds at most {most} orgs, so the largest cap that fits is {most}"
     )]
     CapAboveMemory {
         /// `shards.cap`.
         cap: usize,
         /// The most orgs.
         most: u64,
+        /// The `shard.memoryMb` in force.
+        shard_memory_mb: u64,
+        /// The memory of one org.
+        org_memory_mb: u64,
+    },
+    /// An org of a plan needs more memory than `shard.memoryMb`: no shard could ever open it.
+    #[error(
+        "plans.{plan}: an org of the plan counts {org_memory_mb} MiB, above shard.memoryMb {shard_memory_mb} MiB, so no shard can open it"
+    )]
+    PlanAboveShardMemory {
+        /// The plan.
+        plan: String,
+        /// The memory of one org of the plan.
+        org_memory_mb: u64,
+        /// The `shard.memoryMb` in force.
+        shard_memory_mb: u64,
+    },
+    /// No `shards.cap` is given, and not one org fits a shard: its memory or its pids are too small.
+    #[error(
+        "shards.cap is not set, and no org fits a shard: shard.memoryMb {shard_memory_mb} MiB at {org_memory_mb} MiB for each org, or shards.pids below 64 + 12 for one org"
+    )]
+    NoOrgFits {
         /// The `shard.memoryMb` in force.
         shard_memory_mb: u64,
         /// The memory of one org.
@@ -446,6 +505,15 @@ impl RouterSettings {
             })
             .collect::<Result<BTreeMap<_, _>, SettingsError>>()?;
         let shards = shards_settings(file.shards)?;
+        // An org of a plan that needs more than `shard.memoryMb` could never open: a start error, not a refusal at each
+        // open.
+        let shard_memory_mb = shards.shard_memory_mb();
+        for (name, plan) in &plans {
+            let org_memory_mb = shards.plan_org_memory_mb(plan);
+            if org_memory_mb > shard_memory_mb {
+                return Err(SettingsError::PlanAboveShardMemory { plan: name.clone(), org_memory_mb, shard_memory_mb });
+            }
+        }
         let builds = builds_settings(file.builds, &shards)?;
         let http_max_connections =
             positive("router.http.maxConnections", router.http.max_connections.unwrap_or(DEFAULT_HTTP_MAX_CONNECTIONS))?;
@@ -714,14 +782,16 @@ fn shards_settings(file: FileShards) -> Result<ShardsSettings, SettingsError> {
                 return Err(SettingsError::ShardKey { key, reason: "the router sets it to 90% of shards.memoryMb" });
             }
             let value = check_value(&format!("shards.set.{key}"), value.into_text())?;
-            if key.starts_with("shard.") && value.parse::<u64>().is_err() {
+            if key.starts_with("shard.") && core_number(&value).is_none() {
                 return Err(SettingsError::BadValue { key: format!("shards.set.{key}"), reason: "it is not a whole number".to_string() });
             }
             Ok((key, value))
         })
         .collect::<Result<BTreeMap<_, _>, SettingsError>>()?;
-    let shards = ShardsSettings {
-        cap: positive("shards.cap", file.cap.unwrap_or(DEFAULT_SHARD_CAP))?,
+    let mut shards = ShardsSettings {
+        // Set below when the file gives no value: the largest cap that fits.
+        cap: file.cap.map(|cap| positive("shards.cap", cap)).transpose()?.unwrap_or(1),
+        cap_derived: file.cap.is_none(),
         max: positive("shards.max", file.max.unwrap_or(DEFAULT_MAX_SHARDS))?,
         memory_mb: file.memory_mb.map(|value| positive("shards.memoryMb", value)).transpose()?,
         pids: file.pids.map(|value| positive("shards.pids", value)).transpose()?,
@@ -747,6 +817,14 @@ fn shards_settings(file: FileShards) -> Result<ShardsSettings, SettingsError> {
         }
     }
     let most = shards.most_orgs();
+    if shards.cap_derived {
+        let by_pids = shards.pids.map_or(u64::MAX, |pids| pids.saturating_sub(BASE_PIDS) / PIDS_PER_ORG);
+        let fits = most.min(by_pids).min(CORE_MOST_ORGS);
+        if fits == 0 {
+            return Err(SettingsError::NoOrgFits { shard_memory_mb: shards.shard_memory_mb(), org_memory_mb: shards.org_memory_mb() });
+        }
+        shards.cap = usize::try_from(fits).unwrap_or(usize::MAX);
+    }
     if u64::try_from(shards.cap).unwrap_or(u64::MAX) > most {
         return Err(SettingsError::CapAboveMemory {
             cap: shards.cap,

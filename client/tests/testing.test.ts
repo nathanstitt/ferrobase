@@ -278,6 +278,88 @@ it('the option binary wins over FERROBASE_BIN', async () => {
     await server.stop()
 })
 
+/** A stub of the binary that writes the two server-code variables and its arguments to `out`, then acts as `readyStub`. */
+function recordingStub(name: string, out: string): string {
+    const stub = join(root, name)
+    const record = `echo "$FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES $FERROBASE_SERVER_CODE_AFTER_HOOK_CONCURRENCY $*" > '${out}'`
+    writeFileSync(stub, `#!/bin/sh\n${record}\necho '{"event":"ready","url":"http://127.0.0.1:1"}'\ncat > /dev/null\n`)
+    chmodSync(stub, 0o755)
+    return stub
+}
+
+// G105: `sharedIdleRuntimes` and `afterHookConcurrency` reach the child as the env of `serve`'s keys, which test-server
+// reads; `alwaysReuseRuntimes` adds the flag of test-server.
+it('the server-code options reach the child as its env and its flag', async () => {
+    const out = join(root, 'server-code-options.txt')
+    const binary = recordingStub('server-code-server.sh', out)
+    const server = await startServer({ app, binary, sharedIdleRuntimes: 3, afterHookConcurrency: 5, alwaysReuseRuntimes: true })
+    await server.stop()
+    expect(readFileSync(out, 'utf8').trim()).toBe(`3 5 test-server --app ${app} --always-reuse-runtimes`)
+})
+
+// G105 fix round 1: an inherited FERROBASE_SERVER_CODE_* value reaches the child, and an option of startServer wins over
+// it. The variable is set on this process for the test only.
+it('an option of startServer wins over an inherited server-code variable', async () => {
+    const name = 'FERROBASE_SERVER_CODE_SHARED_IDLE_RUNTIMES'
+    const before = process.env[name]
+    process.env[name] = '7'
+    try {
+        const inherited = join(root, 'inherited-option.txt')
+        const plain = await startServer({ app, binary: recordingStub('inherited-server.sh', inherited) })
+        await plain.stop()
+        expect(readFileSync(inherited, 'utf8').trim()).toBe(`7  test-server --app ${app}`)
+        const given = join(root, 'given-option.txt')
+        const server = await startServer({ app, binary: recordingStub('given-server.sh', given), sharedIdleRuntimes: 3 })
+        await server.stop()
+        expect(readFileSync(given, 'utf8').trim()).toBe(`3  test-server --app ${app}`)
+    } finally {
+        if (before === undefined) delete process.env[name]
+        else process.env[name] = before
+    }
+})
+
+// Review Focus 4 of g105: a bad number is refused before the spawn (the stub writes nothing). The twin: the good values
+// above start the child.
+it('a bad server-code option is refused before the spawn', async () => {
+    const cases = [
+        { name: 'sharedIdleRuntimes', given: { sharedIdleRuntimes: -1 } },
+        { name: 'sharedIdleRuntimes', given: { sharedIdleRuntimes: 1.5 } },
+        { name: 'sharedIdleRuntimes', given: { sharedIdleRuntimes: Number.NaN } },
+        { name: 'afterHookConcurrency', given: { afterHookConcurrency: 0 } },
+        { name: 'afterHookConcurrency', given: { afterHookConcurrency: 1.5 } },
+        { name: 'afterHookConcurrency', given: { afterHookConcurrency: Number.POSITIVE_INFINITY } },
+    ]
+    for (const [index, { name, given }] of cases.entries()) {
+        const out = join(root, `refused-option-${index}.txt`)
+        const binary = recordingStub(`refused-option-${index}.sh`, out)
+        await expect(startServer({ app, binary, ...given }), JSON.stringify(given)).rejects.toThrow(new RegExp(`startServer: ${name} must be`))
+        expect(readdirSync(root), JSON.stringify(given)).not.toContain(`refused-option-${index}.txt`)
+    }
+})
+
+// Review Minor 5 of g105: a number above the bound of the binary (`MAX_IDLE_RUNTIMES` 1024, `MAX_AFTER_HOOK_CONCURRENCY`
+// 1,000,000 in `crates/ferrobase/src/server_code_settings.rs`) is refused before the spawn too. The error names the
+// option, the value and the bounds. The twin: the largest values start the child.
+it('a server-code option above its bound is refused before the spawn', async () => {
+    const cases = [
+        { given: { sharedIdleRuntimes: 1025 }, error: 'startServer: sharedIdleRuntimes must be a whole number from 0 to 1024, not 1025' },
+        {
+            given: { afterHookConcurrency: 1_000_001 },
+            error: 'startServer: afterHookConcurrency must be a whole number from 1 to 1000000, not 1000001',
+        },
+    ]
+    for (const [index, { given, error }] of cases.entries()) {
+        const out = join(root, `above-bound-${index}.txt`)
+        const binary = recordingStub(`above-bound-${index}.sh`, out)
+        await expect(startServer({ app, binary, ...given }), JSON.stringify(given)).rejects.toThrow(error)
+        expect(readdirSync(root), JSON.stringify(given)).not.toContain(`above-bound-${index}.txt`)
+    }
+    const out = join(root, 'at-bound.txt')
+    const server = await startServer({ app, binary: recordingStub('at-bound.sh', out), sharedIdleRuntimes: 1024, afterHookConcurrency: 1_000_000 })
+    await server.stop()
+    expect(readFileSync(out, 'utf8').trim()).toBe(`1024 1000000 test-server --app ${app}`)
+})
+
 it('signIn gives a fetch that reaches a private route as that user', async () => {
     const server = await start()
     expect((await server.fetch('/api/notes/whoami')).status).toBe(401)

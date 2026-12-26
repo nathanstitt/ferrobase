@@ -71,7 +71,7 @@ fn server_js_has_utc_local_time(zone: &str) {
     let started = now_ms();
     let mut seed =
         ferrobase(&["seed", "--data", data.path().to_str().unwrap(), "--app", app.path().to_str().unwrap(), "--env", "test", "--json"]);
-    seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("TZ", zone);
+    seed.arg("--test-held-limits").env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("TZ", zone);
     let output = guarded_output(&mut seed);
     assert!(output.status.success(), "the seed failed: {}", String::from_utf8_lossy(&output.stderr));
     let db = db_of(data.path());
