@@ -589,7 +589,7 @@ jobs:
               if: matrix.part == 'session'
               run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture 'dev_numbers::'
     # The resident memory of a server on Linux, of a generated stand-in app (not TinyCld): one large package `core`, and
-    # `core` with one small package. The numbers go to the summary of the job and into the README; the job fails on an
+    # `core` with one typical package. The numbers go to the summary of the job and into the README; the job fails on an
     # error, never on a number.
     memory-standin:
         needs: release

@@ -1750,8 +1750,8 @@ impl State {
 
     /// The check of the limits of the call from a native (G137). QuickJS polls its interrupt handler only once for each
     /// 10,000 polls, and a native polls rarely or never, so a native that grows with its input, and the `JSON` wrappers
-    /// (`native.budget`), check here. A limit that fired stays fired: each later check throws at once, and the next
-    /// poll of the handler throws the error that JS cannot catch.
+    /// (`native.budget`), check here. A limit that fired stays fired: each later check throws at once. The throw
+    /// ends the call, because QuickJS-ng marks each `InternalError` as uncatchable.
     ///
     /// # Errors
     ///

@@ -1,5 +1,5 @@
 // Writes the stand-in app of the CI job `memory-standin`: an app of generated packages, shaped as a TinyCld app (a
-// large package `core` and, with `--packages 2`, a small package `extra`), each with collections, routes and much
+// large package `core` and, with `--packages 2`, a typical package `extra`), each with collections, routes and much
 // server code. The sizes are those of a fixture, not of TinyCld.
 //
 //     node generate.mjs <app directory> --packages <1 | 2>
