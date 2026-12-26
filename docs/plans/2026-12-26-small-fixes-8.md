@@ -177,6 +177,32 @@ The documented bounds (README + spec 7.4): after a budget passes, (1) a stringif
 - README (the memory section; grep "memory" near "TinyCld" or "Linux"): the numbers, stated as numbers of a fixture app, not of TinyCld, with the date and the CI job name. The numbers come from the first green run of the job on the PR; put them in a later commit on the same branch.
 - No fixed ports, no real network. Commit `ci: Linux memory sizes of a stand-in app`.
 
+### Task 8: G147 — no id of a deleted user stays in browser storage (client privacy)
+
+Binding text (controller, 2026-12-26): after `auth.deleteAccount`, localStorage keeps `ferrobase.signedOut.<hash>` with the DELETED user's id as its value (client/src/auth/index.ts:717 `(await user) ?? '1'`; `unmark` at :698 compares with it). Rule: after an account delete, no id of that user stays in browser storage. Other tabs must still get `user_changed`.
+
+- [ ] Step 0: read every writer and reader of the signed-out mark (index.ts :493, :633, :698, :717, and grep `signedOut` in client/src). Write the list in the report.
+- [ ] Step 1, red: a vitest test (client/tests, beside the existing auth/sign-out tests) `deleteAccount leaves no id of the user in storage`: sign in user `u1`, `deleteAccount`; assert no localStorage (and sessionStorage, IndexedDB keys if the client uses them) key or value contains `u1`. Twin `a delete still tells other tabs`: a second auth instance on the same storage gets `user_changed` (signed out) after the delete. A test that `unmark` (a later sign-in of another user, or of a new user) still works after the change. Show red.
+- [ ] Step 2: fix at the root: the delete writes a value that carries no id (for example `'1'`) once the stores are written, and each reader works with it. Keep the sign-out mark semantics for a normal sign-out (decide whether it also needs the id; if not, the id goes from both).
+- [ ] Step 3: green; `pnpm exec tsc --noEmit -p client` and biome via pnpm exec if the client has them. README/client README text if it describes the mark. Commit `client: an account delete leaves no id of the user in storage (G147)`.
+
+### Task 9: G148 — the load limit is its own setting
+
+Binding text: README:7268 says "The load must also fit in the call memory", so the server code of ALL packages together must load in 16 MiB (`--shared-call-memory-mb`); TinyCld core alone is about 8 MiB, with nine more packages to come. Make the load limit its own setting: a `serverCode` key and a flag for the most loaded size of one runtime (the sum of all packages), with a `shard.org.*` twin. Pick a default that fits TinyCld core plus nine packages; state the number and the place size it gives. Keep the start refusal, and make it name the new key. Update the README place math and the sizes table.
+
+- [ ] Step 0: find where the load is checked against the call memory (grep `loaded` / the start refusal text / `call memory` in crates/ferrobase-js/src/call.rs, pool.rs, engine.rs, crates/ferrobase-config), the place math (G125 rule: limit of a call = loaded + call memory; place = loaded + growth cap (call memory/4) + call memory), and how `serverCode.*` keys, flags and `shard.org.*` twins are declared (follow an existing key such as `serverCode.callLimitMs` end to end: config, flag, shard twin, docs table, tests).
+- [ ] Step 1, red: a test that a load above the call memory but below the new limit starts (today refused); a test that a load above the new limit is refused at start with an error that names the new key; config tests for the key, the flag and the shard twin (default, parse, range refusal).
+- [ ] Step 2: implement. Default: state it with its reason (for example: TinyCld core ≈ 8 MiB + 9 packages; pick a round number that covers that with margin, and give the place size that results with the default 16 MiB call memory). Check that the thread memory math (`--shared-thread-memory-mb`, places per thread) still holds with the default; if a default place no longer fits a default thread, change the place math or the default and say so.
+- [ ] Step 3: green; README: the key/flag rows, the place math, the sizes table. Commit `js: the most loaded size of a runtime is its own setting (G148)`.
+
+### Task 10: G149 — one full GC before out of memory
+
+Binding text: TinyCld saw a call end out of memory while it held garbage (19,616 KiB peak for work that needs 12,608 KiB). Check whether the G125 allocator (crates/ferrobase-js/src/heap.rs) runs one full GC when an allocation would pass the limit, before it sets the OOM flag. If not, add it: one GC, then try the allocation again, then OOM. The one approved `unsafe impl` must not grow past its owner conditions: if this needs new `unsafe` code, STOP and report (no commit). Opus review.
+
+- [ ] Step 0: read heap.rs (the allocator, the refused flag, the approved `unsafe impl` and its comment of owner conditions), how QuickJS triggers GC (rquickjs-sys quickjs.c `js_trigger_gc`, `malloc_gc_threshold`, `JS_SetGCThreshold`), and whether a GC can run safely at the point of a refused allocation (inside the allocator a re-entry of `JS_RunGC` is not safe; a GC at the next safe point — the interrupt handler, or a retry around the call — may be). Write the finding and the chosen design in the report before code. Options to weigh: (a) a GC threshold set so that QuickJS's own trigger runs a full GC before the limit (e.g. `set_gc_threshold` relative to the limit, re-set after each GC); (b) on a refusal, the engine runs `run_gc` at a safe point and reruns nothing but lets the allocation that QuickJS retries pass — only if QuickJS retries; (c) other. A design that re-runs JS of the call is not allowed (side effects).
+- [ ] Step 1, red: a test in crates/ferrobase-js/tests (beside out_of_memory tests): a call that builds and drops garbage (cyclic objects that only a full GC frees, so reference counts do not free them) until its live set + garbage passes the call memory, while its live set stays well below it; today it ends `out_of_memory`; after the fix it finishes. Twin: a call whose live set passes the limit still ends `out_of_memory`.
+- [ ] Step 2: implement the chosen design with no new `unsafe`. Step 3: green, plus the out_of_memory and heap neighbours. Commit `js: a full GC before a call ends out of memory (G149)`.
+
 ### Task 7: the full suite and the PR
 
 - [ ] `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; one `cargo nextest run --workspace` (env of Global Constraints). Fix each failure at its root (global rule).
