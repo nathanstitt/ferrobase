@@ -1392,29 +1392,43 @@ describe('an account delete and the browser storage (G147)', () => {
         expect([...session.values()]).toEqual([])
     })
 
-    it('a tab that gets user_changed drops the kept writes of the user it had, and no other', async () => {
+    // A plain switch of the account: the writes go out when that user signs in again in this tab.
+    it('a tab that gets user_changed keeps the kept writes of the user it had', async () => {
         const { server, tab } = browser()
         server.next = answer('u1', 's1', Date.now() + 1000)
-        const [one, two] = [tab(), tab()]
+        const one = tab()
         await one.signIn('a', 'pw')
-        await two.signIn('a', 'pw')
         server.next = answer('u2', 's2')
+        await tab().signIn('b', 'pw')
         const session = stubSession()
-        session.set(INFLIGHT_WRITES_KEY, inflight('other'))
-        await expect(one.fetch('/api/x')).rejects.toSatisfy(userChanged)
-        expect([...session.values()]).toEqual([inflight('other')])
         session.set(INFLIGHT_WRITES_KEY, inflight('u1'))
-        await expect(two.fetch('/api/x')).rejects.toSatisfy(userChanged)
-        expect([...session.values()]).toEqual([])
+        await expect(one.fetch('/api/x')).rejects.toSatisfy(userChanged)
+        expect([...session.values()]).toEqual([inflight('u1')])
     })
 
-    it('a sign-out that finds the cookie of another user takes back a 1 that stayed', async () => {
+    // A sign-out that knows no user writes `1`: it is not a delete, and drops nothing.
+    it('a 1 mark, of a sign-out with no known user, keeps the kept writes', async () => {
+        const { server, tab, plainStorage } = browser()
+        server.next = answer('u1', 's1', Date.now() + 1000)
+        const live = tab()
+        await live.signIn('a', 'pw')
+        await plainStorage.set(webSessionKeys(URL).signedOut, '1')
+        const session = stubSession()
+        session.set(INFLIGHT_WRITES_KEY, inflight('u1'))
+        expect(await live.accessToken()).toBeNull()
+        expect([...session.values()]).toEqual([inflight('u1')])
+        await plainStorage.set(webSessionKeys(URL).user, null)
+        await tab().start()
+        expect([...session.values()]).toEqual([inflight('u1')])
+    })
+
+    it.each(['1', ':deleted'])('a sign-out that finds the cookie of another user takes back a %s that stayed', async (mark) => {
         const { server, tab, plainStorage } = browser()
         const auth = tab()
         await auth.signIn('a', 'pw')
         const key = webSessionKeys(URL).signedOut
-        // A delete in another tab left it, and the cookie is of another user now.
-        await plainStorage.set(key, '1')
+        // Another tab left it, and the cookie is of another user now.
+        await plainStorage.set(key, mark)
         server.next = answer('u2', 's2')
         const result = await auth.signOut()
         expect((await result.server).error?.code).toBe('user_changed')
@@ -1441,7 +1455,7 @@ describe('an account delete and the browser storage (G147)', () => {
         const set = plainStorage.set.bind(plainStorage)
         plainStorage.set = async (key, value) => {
             // The whole sign-in of u2 in another tab lands after the delete read the user, before its `1`.
-            if (key === keys.signedOut && value === '1') {
+            if (key === keys.signedOut && value === ':deleted') {
                 await set(keys.user, 'u2')
                 await set(keys.signedOut, null)
             }
@@ -1451,6 +1465,39 @@ describe('an account delete and the browser storage (G147)', () => {
         await written()
         expect(await plainStorage.get(keys.signedOut)).toBeNull()
         expect(await plainStorage.get(keys.user)).toBe('u2')
+    })
+
+    it('the second read of the delete mark leaves the mark of a sign-out of another user', async () => {
+        const { tab, plainStorage } = browser()
+        const keys = webSessionKeys(URL)
+        const auth = tab()
+        await auth.signIn('a', 'pw')
+        const set = plainStorage.set.bind(plainStorage)
+        plainStorage.set = async (key, value) => {
+            await set(key, value)
+            // u2 signed in, and its sign-out wrote its mark, before the delete read the user again.
+            if (key === keys.signedOut && value === ':deleted') {
+                await set(keys.user, 'u2')
+                await set(keys.signedOut, 'u2')
+            }
+        }
+        await auth.deleteAccount()
+        await written()
+        expect(await plainStorage.get(keys.signedOut)).toBe('u2')
+    })
+
+    it('a queue database with a server that is no URL is reported, and the others are deleted', async () => {
+        const report = vi.fn()
+        vi.stubGlobal('reportError', report)
+        const bad = 'ferrobase-queue-v1:http://[:u1'
+        const databases = stubDatabases([bad, `ferrobase-queue-v1:${WS_URL}:u1`])
+        const { tab } = browser()
+        const auth = tab()
+        await auth.signIn('a', 'pw')
+        await auth.deleteAccount()
+        await written()
+        expect(databases).toEqual(new Set([bad]))
+        expect(report).toHaveBeenCalledTimes(1)
     })
 
     it('deleteAccount removes the writes of the user that the page kept in sessionStorage, and no other', async () => {

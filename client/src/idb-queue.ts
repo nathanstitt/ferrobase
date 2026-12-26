@@ -685,7 +685,16 @@ export async function deleteQueuesOf(user: string, base: string): Promise<void> 
         if (name === undefined) continue
         const parsed = parseName(name)
         // The server of a queue is the sync URL (`ws:` or `wss:`), which a page can give relative to its own.
-        if (parsed !== null && parsed.user === user && new URL(parsed.server, base).host === host) deletes.push(deleteDatabase(name))
+        if (parsed === null || parsed.user !== user) continue
+        let server: URL
+        try {
+            server = new URL(parsed.server, base)
+        } catch (error) {
+            // A name that no client of this module made: the other databases still go.
+            globalThis.reportError?.(error)
+            continue
+        }
+        if (server.host === host) deletes.push(deleteDatabase(name))
     }
     await Promise.all(deletes)
 }

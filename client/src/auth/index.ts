@@ -340,6 +340,12 @@ function isNetworkFailure(error: unknown): boolean {
 /** The answers of R3 that end the local session: the server holds no live session for the token. */
 const ENDED_CODES: ReadonlySet<string> = new Set(['invalid_refresh', 'user_disabled', 'session_ended'])
 
+/** The value of the sign-out mark after an account delete (G147). A user id has no `:`, so it is no user's. */
+const DELETED_MARK = ':deleted'
+
+/** True for a mark that stops each user: `1` (a sign-out that knew no user), or the mark of an account delete. */
+const stopsEachUser = (mark: string) => mark === '1' || mark === DELETED_MARK
+
 export function createAuth(options: CreateAuthOptions): Auth {
     const base = options.url.replace(/\/+$/, '')
     const fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
@@ -459,9 +465,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     const forgetKeptWrites = (user: string | null) => forgetInflightWritesOf(user, (cause) => globalThis.reportError?.(cause))
 
-    // A `1` mark is what a delete in another tab leaves: the writes that this tab kept for `user` go (G147).
+    // After an account delete in another tab, the writes that this tab kept for `user` go (G147). Only that mark: a `1`
+    // is of a sign-out, and the writes go out when their user signs in again.
     async function dropKeptWritesAfterDelete(user: string | null): Promise<void> {
-        if ((await plainStorage.get(signedOutKey).catch(() => null)) === '1') forgetKeptWrites(user)
+        if ((await plainStorage.get(signedOutKey).catch(() => null)) === DELETED_MARK) forgetKeptWrites(user)
     }
 
     // The user that a refresh which starts now is for, or null when none is known. At a cold start the id comes from the
@@ -489,9 +496,6 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 globalThis.reportError?.(error)
             }
         }
-        // The user can be gone (a delete in another tab, then a sign-in): their id does not stay in this tab (G147).
-        const had = queueUserNow()
-        if (had !== null) forgetKeptWrites(had)
         await ended()
     }
 
@@ -505,7 +509,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const user = await refreshUser()
             // The mark names the user who signed out: it does not stop the tab of another user.
             const mark = markedSignedOut ? null : await plainStorage.get(signedOutKey)
-            if (markedSignedOut || (mark !== null && (mark === '1' || user === null || mark === user))) {
+            if (markedSignedOut || (mark !== null && (stopsEachUser(mark) || user === null || mark === user))) {
                 if (began === generation && store.fields.state !== 'signedOut') await ended()
                 return null
             }
@@ -648,7 +652,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         const known = await refreshUser()
         if (known !== null) return known
         const named = await mark
-        return named === '1' ? null : named
+        return named !== null && stopsEachUser(named) ? null : named
     }
 
     // A sign-out (review of Task 17). The first step sets `signingOut`: from then no token is given and a new `connect`
@@ -705,7 +709,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // `1` goes too, which `markSignOut` kept: it would stop the next refresh of that user.
     async function unmark(user: Promise<string | null>): Promise<void> {
         const mark = await plainStorage.get(signedOutKey)
-        if (mark !== null && (mark === '1' || mark === (await user))) await plainStorage.set(signedOutKey, null)
+        if (mark !== null && (stopsEachUser(mark) || mark === (await user))) await plainStorage.set(signedOutKey, null)
     }
 
     // A sign-out after `loseUser`: the local part only. No request goes with the cookie of the other user, and the shared
@@ -717,16 +721,17 @@ export function createAuth(options: CreateAuthOptions): Auth {
         )
     }
 
-    // The mark of a sign-out names its user, so that it does not stop the tab of another user. A `1` that is there stays:
-    // it stops each user, and after an account delete an id must not come back.
+    // The mark of a sign-out names its user, so that it does not stop the tab of another user. A mark that stops each
+    // user stays: after an account delete an id must not come back.
     async function markSignOut(user: Promise<string | null>): Promise<void> {
         const own = await user
-        if ((await plainStorage.get(signedOutKey).catch(() => null)) === '1') return
+        const mark = await plainStorage.get(signedOutKey).catch(() => null)
+        if (mark !== null && stopsEachUser(mark)) return
         await plainStorage.set(signedOutKey, own ?? '1')
     }
 
     // The mark of an account delete carries no id (G147). When another user signed in since, the shared stores are theirs:
-    // no `1`, which would stop their refresh, and only a mark of the deleted user goes.
+    // no mark of the delete, which would stop their refresh, and only a mark of the deleted user goes.
     async function markDelete(user: Promise<string | null>): Promise<void> {
         const own = await user
         const otherSignedIn = async () => {
@@ -737,10 +742,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if ((await plainStorage.get(signedOutKey)) === own) await plainStorage.set(signedOutKey, null)
             return
         }
-        await plainStorage.set(signedOutKey, '1')
-        // A sign-in in another tab can land between the read and the `1`. It names its user before it takes the mark
-        // back (`signedInWith`), so a second read finds it.
-        if (await otherSignedIn()) await plainStorage.set(signedOutKey, null)
+        await plainStorage.set(signedOutKey, DELETED_MARK)
+        // A sign-in in another tab can land between the read and the mark. It names its user before it takes the mark
+        // back (`signedInWith`), so a second read finds it. A mark that their sign-out wrote since stays.
+        if ((await otherSignedIn()) && (await plainStorage.get(signedOutKey)) === DELETED_MARK) await plainStorage.set(signedOutKey, null)
     }
 
     // The writes of a sign-out to the stores. Each step runs also when one before it failed; the first failure is the
