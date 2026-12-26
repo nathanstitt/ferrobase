@@ -1760,7 +1760,7 @@ impl State {
         if self.interrupt.poll(true) {
             return Err(rquickjs::Exception::throw_internal(ctx, "interrupted"));
         }
-        // A native is a safe point of the GC (G149): QuickJS runs its own GC at each new object, also inside a native,
+        // A native is a safe point of the GC (G149): QuickJS can run its own GC at each new object, also inside a native,
         // and each JS value that Rust holds keeps its count.
         if self.heap.gc_due() {
             ctx.run_gc();

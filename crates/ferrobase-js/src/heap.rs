@@ -20,6 +20,9 @@ const AFTER_REFUSAL_BYTES: usize = 64 * 1024;
 
 /// The least growth between two GCs of the engine (G149). Below it the bytes up to the limit are live data, not
 /// garbage, and a GC at each safe point would only take time.
+///
+/// Cost: at most one GC for each 1 MiB that the count grows above its value after the last GC. Each GC walks the whole
+/// heap. The CPU budget of the call counts that time, so it bounds the total.
 const MIN_GC_STEP: usize = 1024 * 1024;
 
 /// The count, the limit and the refusal of one heap. The allocator of the runtime writes them; the engine reads them.
