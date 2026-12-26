@@ -13,13 +13,14 @@ use ferrobase_auth::basic::VerifiedUser;
 use crate::state::DavState;
 use calcard::icalendar::{ICalendar, ICalendarProperty};
 
-use crate::caldav::home::{CalendarRef, data_of};
+use crate::caldav::home::CalendarRef;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::allowed;
 use crate::hooks::{HookEvent, HookTarget, KIND_CALENDARS, call_hook_on};
 use crate::methods::proppatch::{Outcome, all_good, answer, dead_outcome, display_text, name_of, need_privileges, protected, refusal_of};
 use crate::methods::{Target, lock};
+use crate::parent::data_of;
 use crate::privileges::Privileges;
 use crate::resolve::{blocking, read_error, text_of};
 use crate::xml::names::{NS_APPLE, NS_CALDAV, NS_CALSERVER, NS_DAV, PropName};

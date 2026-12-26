@@ -333,8 +333,17 @@ fn a_rolled_back_batch_leaves_no_row() {
 fn a_dry_run_writes_no_row() {
     let fx = open();
     fx.db.set_after_hooks(create_hooks(), 1);
-    let records =
-        fx.db.write_dry_run(&alice(), Origin::client("d1".into(), alice()), vec![insert_note("n1", "one")], None, None, None).unwrap();
+    let records = fx
+        .db
+        .write_dry_run(
+            &alice(),
+            Origin::client("d1".into(), alice()),
+            vec![insert_note("n1", "one")],
+            None,
+            None,
+            ferrobase_data::Decided::default(),
+        )
+        .unwrap();
     assert_eq!(records.len(), 1);
     assert!(rows(&fx).is_empty());
     // The twin: the real write.

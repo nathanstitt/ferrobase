@@ -326,7 +326,7 @@ fn a_peer_reaches_a_rust_package() {
     let logged = start(app.path(), data.path(), &[], &[]);
     assert_eq!(get(&logged.server, "/api/crm/peer"), (200, "0".to_string()));
     let log = logged.stop();
-    // The example's own `calendar` and `drive` need the Rust package `dav`, which gives the other line.
+    // The example's own `calendar`, `contacts` and `drive` need the Rust package `dav`, which gives the other line.
     let added: Vec<&str> = log.lines().filter(|line| line.contains("rust_package_added_as_peer")).collect();
     assert_eq!(added.len(), 2, "{log}");
     let fbtest: Vec<&&str> = added.iter().filter(|line| line.contains("the package fbtest is installed")).collect();
@@ -357,15 +357,15 @@ fn a_peer_reaches_a_rust_package() {
     assert_eq!(get(&logged.server, "/api/solo2/peer"), (200, r#"{"error":"collection_not_a_peer"}"#.to_string()));
     assert_eq!(get(&logged.server, "/api/crm/peer"), (200, "0".to_string()));
     let log = logged.stop();
-    // `dav` is not named, so the example's `calendar` and `drive` still add it.
+    // `dav` is not named, so the example's `calendar`, `contacts` and `drive` still add it.
     let added: Vec<&str> = log.lines().filter(|line| line.contains("rust_package_added_as_peer")).collect();
     assert!(!added.iter().any(|line| line.contains("fbtest")), "a named package is not added as a peer: {log}");
     assert_eq!(added.len(), 1, "{log}");
     assert!(dav_added_for_the_example(added[0]), "{log}");
 }
 
-/// True when `line` says that `dav` is installed because `calendar` needs it. `drive` needs `dav` too; the line names the
-/// first of the two, and the install reads the packages in the order of their names.
+/// True when `line` says that `dav` is installed because `calendar` needs it. `contacts` and `drive` need `dav` too; the
+/// line names the first of the three, and the install reads the packages in the order of their names.
 fn dav_added_for_the_example(line: &str) -> bool {
     line.contains("the package dav is installed because the package calendar needs it")
 }

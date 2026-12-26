@@ -1,0 +1,10 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:put-8a@example.test
+FN:First
+END:VCARD
+BEGIN:VCARD
+VERSION:4.0
+UID:put-8b@example.test
+FN:Second
+END:VCARD

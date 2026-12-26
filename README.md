@@ -1662,7 +1662,7 @@ The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "re
 | 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function`, `package_not_installed` (`GET operator/packages/<name>/grants`) |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
-| 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
+| 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused`, `write_conflict` (a row that a guard read changed in each attempt; nothing was written, so send the write again) |
 | 413 | `too_large` (for `POST files` with `limit`, the most bytes), `write_too_large` (a write or a call over `writes.maxChangeBytes`) |
 | 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow`, `too_many_grants` (`POST operator/grants`) |
 | 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
@@ -2545,6 +2545,27 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 - Cause no effect outside the transaction (a mail, a request, a file): a dry run and a failed delete roll it back.
 - `OffboardError::Refused { code, message }` refuses the delete (`offboard_refused`). `OffboardError::Failed` and each refused read or write fail it (`offboard_failed`; the cause goes to the log only). Core checks the counts as for a JS hook (at most 32 keys). A Rust step has no time limit: it is trusted code.
 
+**Write guards.** A Rust package can refuse a user's write of a collection, as a JS `hooks.guard` does. It implements `RustPackage::guard(&self, cx) -> Option<Arc<dyn RustGuard>>` (module `ferrobase_packages::package_guard`); the default gives none. The binary calls it one time after a successful `start`, and takes the guard away before the package stops.
+
+- `RustGuard::covers(collection, operation)` names the writes that the guard checks. It runs for each op of each user's write, so it must be cheap and must not read rows. The core calls the guard only for these collections: the package's own collections, the collections that a data registry value of the current pool maps to the package (see "What a package can address"), and the collections of its Rust peers (`peer_versions` names only Rust packages). It never calls the guard for a core collection such as `users`. When no pool runs (for example, when the server stops), the registry values cannot be read. For the package's own collections and the collections of its peers, the core still knows that the package may address them, so the guard runs as at other times. For any other collection, only a registry value could map it to the package, and the core cannot decide. A write of such a collection that the guard's own `covers` names is then covered, and the core fails it with `server_error` without a call of `check` (fail closed).
+- `RustGuard::check(data, input)` gets the input of a JS guard: the user, the collection, the operation, the new values and `old` as a JS guard gets it (see "The exports of `ferrobase:server`": the row as the earlier ops of the same batch on that id left them, with the values that they sent; for the first op on an id, the stored row as the user reads it; `None` for an insert, for no row and for a row that the user cannot read). Tell a new row by `input.operation` (`Operation::Create`), not by `old` being `None`. `old` is the full row, with the fields that a field read rule hides: field read rules govern clients, not package code. `data` is a handle of the writing user with no write: a read sees only what the rules let the user see, and a write is refused with `insufficient_scope`.
+- `GuardRefusal::Rejected { reason, message, field }` refuses the write as a JS `reject` does (`rejected`, with the same caps). `GuardRefusal::Failed`, and a panic of the guard (in `covers` or in `check`), fail the write with `server_error` (the cause goes to the log only). The panic does not stop the writer: the next write runs.
+- A Rust guard has no time limit, and its time does not count in the hook limits (`--hook-limit-ms`, the limits of a transaction): it is trusted code of the binary. Keep its reads bounded.
+- The guards run where the JS guards run, after them: before the transaction of a client batch, of a write of a user handle of a Rust package, of a `db.as(user)` write of server code and of the write of a function's caller; and in the transaction for `tx.as(user)` and a hook's `db.as(user)`. They run in package-name order. Like a JS guard, a guard runs only for a user's write: a system write (a seed, a data step, a write with full authority) runs none.
+- A guard can run on the writer thread (inside a transaction). Read only through `data` (a reader); do not wait for a write or for a lock that a write holds.
+- Before the transaction, a guard (JS or Rust) checks the op against the last commit plus the earlier ops of its batch, not against the state that the writer will see. So the server records the version (`_version`) of each row that an op acts on when a guard covers that op. The writer compares these versions with the rows in its transaction before the first op. When a row changed, the writer runs nothing and refuses the write with `write_conflict`. The server then runs the guards again on the new state and sends the write again, at most 3 attempts in all. After the third conflict the caller gets `write_conflict`, which is not stored with the write key, so the same write can go again. Example: one write sets the text of a card to a group text with a bad member, and at the same time another write sets its `kind` to `group`. Each passes its guard on the last commit; the second to reach the writer gets `write_conflict`, its guards run again on the row that the first write left, and the member check refuses it.
+- Each attempt runs the guards again, so their log lines can come one time for each attempt. A guard cannot use KV or enqueue a job, so a retry repeats no other effect.
+- After the third conflict, each surface gives `write_conflict` as a temporary answer. The server did not run the write, so the caller can send it again:
+  - The sync connection: `write_conflict` is a transient code of the client. The offline queue keeps the write and sends it again with the same key after 1, 2, 5, 10, 30, then every 60 s. An optimistic change stays on the screen, and the app gets no error. A write with no queue goes again up to 5 times, as after `server_busy`.
+  - The HTTP data API: 409 with the code `write_conflict`. The code tells it from `conflict`, which is final.
+  - A route or a function: see the next item.
+  - DAV: 503 with `Retry-After: 1`. A DAV client sends a 503 again, but it takes a 409 of a PUT as a final error.
+- Server code gets the same retries in the server: a write of `ctx.db` in a route, a write of `db.as(user)` in a job or in an `after` hook, and the write of a function's caller. After the third conflict the call throws `write_conflict`, and the code can catch it. If the code does not catch it:
+  - A route answers 409 with the code `write_conflict`. A function call gives `write_conflict` to the client.
+  - In a job, the throw is a failed run. The job runs again by its retry rule (`--job-attempts`, `--job-retry-base-ms`). The write key of the run does not hold the conflict, so the next run sends the write again.
+  - A write inside a transaction (`tx.as(user)`, and the `db.as(user)` of a `before` or `beforeCommit` hook) runs its guards in the writer. It never gets `write_conflict`.
+- The check covers only the rows that the ops write. A guard that reads other rows (for example, "at most one pinned note for each user", where two writes pin two notes) can still pass two writes that together break the rule. Put a rule that needs consistency across rows in a `beforeCommit` hook or in a transaction (`tx.as(user)`): there the writer runs one write at a time.
+
 **Changes.** `changes()` gives the handle for sync tokens.
 
 - `watch(watches)` replaces the live watches of the package. Each watch is a collection, a scope column (a `relation` or `text` field) and a retention of 1 to 365 days. The call is all or nothing. The errors are `collection_not_addressable`, `unknown_collection`, `watch_column`, `watch_retention`, `watch_duplicate`, `watch_taken`, `server_busy` and `storage`. A collection that the package cannot address is `collection_not_addressable`, also when it does not exist. A (collection, column) that a live watch of another package holds is `watch_taken`. A stopped writer is `server_busy`. The watches are stored, so they work at each start before the package calls `watch`.
@@ -2607,7 +2628,7 @@ A data directory made before this version has a `_jobs` table with no package: d
 
 ## DAV
 
-The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way. In this version `dav` serves files (`dav.files`) and calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below). CardDAV and scheduling come in later versions.
+The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way, and a contacts client (Apple Contacts, Thunderbird, DAVx5) reads and writes cards. In this version `dav` serves files (`dav.files`), calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below) and address books (CardDAV, RFC 6352, `dav.addressbooks`; see "CardDAV" below). Scheduling comes in a later version.
 
 **Install.** A JS package that gives an entry to a `dav.*` registry names `dav` in `peerVersions`. The server then installs `dav` at start (see "Rust packages"). `dav` has no required key, so it is active when it is installed. With no entry, each home is empty. The example package `drive` (`example/packages/drive`) is the model:
 
@@ -2627,6 +2648,9 @@ peerVersions: { ferrobase: '>=0.0.1 <1', dav: '>=0.0.1 <1' },
 | `/dav/cal/<user id>/` | The calendar home: each calendar that the user owns or is a member of, and `inbox/` and `outbox/` (empty in this version) |
 | `/dav/cal/<user id>/<entry>/<calendar>/` | One calendar. `<calendar>` is the row id, or the segment that the client gave at MKCALENDAR |
 | `/dav/cal/<user id>/<entry>/<calendar>/<name>` | One event or task. A row that the web app made has the name `<row id>.ics` |
+| `/dav/card/<user id>/` | The address book home: each address book that the user owns or is a member of |
+| `/dav/card/<user id>/<entry>/<book>/` | One address book. `<book>` is the row id, or the segment that the client gave at MKCOL |
+| `/dav/card/<user id>/<entry>/<book>/<name>` | One card. A row that the web app made has the name `<row id>.vcf` |
 | `/dav/files/<user id>/` | The file home: one folder for each `dav.files` entry |
 | `/dav/files/<user id>/<entry>/<name>/<name>/…` | A folder or a file, by names |
 
@@ -2675,9 +2699,9 @@ registries.provide('dav.files', {
 
 | `event` | When | Result |
 |---|---|---|
-| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped calendar property | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
+| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped property of a calendar or an address book | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
 | `beforeDelete` | Before a DELETE | `{ ok: true }` or a refusal |
-| `read` | Before `dav` answers a calendar text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
+| `read` | Before `dav` answers a calendar or card text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
 
 - The input has `event`, `kind`, `entry`, `user` and `resource` (the parent id for a new row, else the row id). `kind` is the registry of the entry with no `dav.`: `calendars`, `addressbooks` or `files`.
 - For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes, no raw text). For an event or a task, `index` holds the index values of the text.
@@ -2698,17 +2722,17 @@ registries.provide('dav.hooks', async (input) => {
 })
 ```
 
-**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry and on each calendar. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
+**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry, on each calendar and on each address book. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; address books have the extended `MKCOL` and the reports `addressbook-query` and `addressbook-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
 
 - A PROPFIND with `Depth: infinity`, or with no `Depth` header, is 403 `DAV:propfind-finite-depth`.
 - The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
 - A dead property is private to the user who set it. A resource has at most 64, each value at most 4 KiB, each name at most 1 KiB. Above it: 507. A daily trim removes the properties of rows that are gone (the first trim 1 hour after the start).
 - A lock lives in memory: a restart loses each lock. A lock binds DAV clients only. The web app and server code do not see it. A write to a locked row with no token in its `If` header is 423.
 - A sync token is `urn:ferrobase:dav:sync:<database id>:<entry>:<folder id>:<seq>`. A token below the horizon, or of another database, entry or folder, is 403 `DAV:valid-sync-token`, and the client syncs again from the start. The horizon rises after a trim, and after a change with no sequence number (a migration, an uninstall). A restore of a backup makes each token invalid.
-- The `getctag` of a folder is `<database id>-<seq>`: the largest of the newest number of its rows and departures, the number of the folder row, and the horizon. A rise of the horizon thus changes the ctag, and the client syncs.
+- The `getctag` of a folder is `<database id>-<seq>`, computed as the user: the largest of the newest number of a change that the user sees, the number of the folder row, and the horizon. The user sees a change of a row that the user reads, and each change and departure of a row that the user got from a sync or a listing (a PROPFIND with `Depth: 1`, a query, a multiget). A change of a row that the user cannot read and never got does not move it. A rise of the horizon changes the ctag, and the client syncs. The `sync-token` property is the token of the same number, and a sync answer that is not cut has that token too. Only the changes that the user sees count to the `nresults` of a sync, and a cut answer has the number of the last change that the user sees. A listing writes only the names that `dav` does not keep yet; when it cannot write them (a busy writer, the read-only mode), the answer is given and the server logs a warning. A delete of a member that the user got only from a listing moves the ctag after `dav` writes the name of the listing; when that write is dropped, the delete moves the ctag after the next listing writes the name. One request checks at most 50 rows that a `read` hook refuses. Past that bound, a sync answer is cut at the end of the last commit that it checked whole (207, the 507 of the request URI and the token of that commit), and the client asks again and gets further. The first commit of a page is always checked whole, and a first sync checks whole each row at or below the horizon. A listing keeps the name of a card or an event with no stored text only when its `read` hook passes it. Only when that commit has more than `maxTreeItems` changes and passes the bound is the answer 503 with `Retry-After: 30`. Past that bound, the ctag counts only the checked rows.
 - A MOVE or COPY to another entry is 502 `dav_cross_entry`, and to another host 502 `dav_cross_host`.
 
-**CalDAV.** The paragraphs from here to "Settings" are about calendars.
+**CalDAV.** The paragraphs from here to "CardDAV" are about calendars and principals.
 
 **The entry `dav.calendars`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `calendar` (`example/packages/calendar`) is the model:
 
@@ -2797,13 +2821,80 @@ registries.provide('dav.calendars', {
 
 **The byte bound of a page.** `dav` reads rows of events with the core read `PackageData::find_within`: at most 50 rows and 64 MiB of stored bytes for one page, measured before the copy. A row whose stored bytes alone are above 64 MiB is left out of each list, with one `warn` line `dav_row_too_large` (the entry and the row id); a GET of its path is 507 `dav_row_too_large`. Only the web app can write such a row: a DAV PUT stops at `maxObjectBytes`.
 
-**Sync and the ctag of a calendar.** `REPORT sync-collection` works on each calendar, with the token form of a folder. One answer has at most 1000 changes. A first sync of a calendar with more than `maxTreeItems` events is 507 `dav_sync_too_large`, with no token. The `getetag` and `calendar-data` of a changed event are those of its GET. An event that the user can no longer read, or that left the calendar, is a 404 with the name that the user got before. When the answer body passes `maxAnswerBytes`, the answer ends at the end of the last whole commit, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. When no whole commit fits, the commit is answered whole, and each event past the bound has only its href, its `getetag` and a 404 `calendar-data`; the token covers the whole commit, and the client gets the texts with `calendar-multiget`. So a sync never gets 507 for its size, and each answer makes progress. The `getctag` of a calendar is `<database id>-<seq>`: the largest of the newest number of its events and departures, the number of the calendar row, and the horizon.
+**Sync and the ctag of a calendar.** `REPORT sync-collection` works on each calendar, with the token form of a folder. One answer has at most 1000 changes. A first sync of a calendar with more than `maxTreeItems` events is 507 `dav_sync_too_large`, with no token. The `getetag` and `calendar-data` of a changed event are those of its GET. An event that the user can no longer read, or that left the calendar, is a 404 with the name that the user got before. When the answer body passes `maxAnswerBytes`, the answer ends at the end of the last whole commit, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. When no whole commit fits, the commit is answered whole, and each event past the bound has only its href, its `getetag` and a 404 `calendar-data`; the token covers the whole commit, and the client gets the texts with `calendar-multiget`. So a sync never gets 507 for its size, and each answer makes progress. The `getctag` and the `sync-token` property of a calendar and of an address book are computed as the user, as those of a folder: the largest of the newest number of a change that the user sees, the number of the calendar or book row, and the horizon. An event or a card that a `read` hook refuses is a row that the user cannot read.
 
 **The reports of a principal.** They work on `/dav/principals/` and on the principal of the signed-in user. Each principal has `principal-collection-set`.
 
 - `expand-property` (RFC 3253 3.8) gives the requested properties of the principal, and the inner properties of each href value, as the user resolves them. An href that the user cannot resolve is a `response` with 404. At most 2 levels and 100 hrefs; more is 507 `DAV:number-of-matches-within-limits`.
 - `principal-property-search` (RFC 3744 9.4) reads the `users` rows that the user can read, through the rules, at most `maxTreeItems` rows. The searchable properties are `displayname`, `CS:first-name` and `CS:last-name` (the name), and `C:calendar-user-address-set` and `CS:email-address-set` (the email). The match types are `contains` (the default), `equals`, `starts-with` and `ends-with`, with `i;unicode-casemap`. `CS:first-name` and `CS:last-name` match each word of the name. A property whose column a field read rule hides from the user is not searchable: under `allof` a search on it is 403 `dav_search_not_supported`, and under `anyof` that clause matches no row. An unknown property matches no row. A `match` is at most 1 KiB (above: 403 `dav_search_too_large`). At most 100 results; past them the answer ends with a `response` 507 for the request URI. The href of a found user stays 404 for PROPFIND.
 - `principal-search-property-set` (RFC 3744 9.5) lists the searchable properties that the user can read.
+
+**CardDAV.** The paragraphs from here to "Settings" are about address books.
+
+**The entry `dav.addressbooks`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `contacts` (`example/packages/contacts`) is the model:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.addressbooks', {
+    name: 'contacts',
+    aliases: ['/contacts'],
+    versions: ['4.0', '3.0'],
+    parent: {
+        collection: 'contacts/books',
+        owner: 'owner',
+        members: { collection: 'contacts/members', parent: 'book', user: 'user' },
+        name: 'name', description: 'description', deletedAt: 'deleted_at',
+    },
+    objects: {
+        collection: 'contacts/cards',
+        parent: 'book',
+        raw: 'vcf',
+        mark: 'vcf_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at',
+        modified: 'updated',
+        index: {
+            uid: 'uid', fullName: 'full_name', givenName: 'given_name', familyName: 'family_name',
+            email: 'email', phone: 'phone', org: 'org', title: 'title', note: 'note', kind: 'kind',
+        },
+    },
+})
+```
+
+- `parent` and `objects` have the form of `dav.calendars`. The index keys are `uid` (required), `fullName`, `givenName`, `familyName`, `email`, `phone`, `org`, `title`, `note` and `kind` (`individual` or `group`).
+- `versions` is `['3.0', '4.0']`, or one of them. A card that `dav` builds has the first value (default `4.0`). A PUT of another version is refused.
+- The home lists each address book that the user owns or that a member row names for the user, when the user can read the row and it is not soft-deleted. A book is read-only for a user when the create rule refuses a probe card.
+- **MKCOL.** An extended MKCOL (RFC 5689) with `resourcetype` `collection` and `addressbook` at `/dav/card/<user id>/<entry>/<segment>/` makes a book row as the user, as MKCALENDAR does for a calendar. A plain MKCOL there is 403 `dav_mkcol_needs_addressbook`. A user who owns 1000 live books or more gets 403 `dav_book_limit`.
+- The properties of a book: `displayname`, `addressbook-description`, `supported-address-data`, `max-resource-size`, `getctag` and `sync-token`. A PROPPATCH of `displayname` or `addressbook-description` writes the book row as the user. A DELETE of a book deletes (or, with `parent.deletedAt`, marks) the book row. `LOCK`, `UNLOCK`, `COPY` and `MOVE` work as for calendars and events.
+- The example `contacts` has no audit entry and no offboard entry, the same as `calendar`.
+
+**Cards.**
+
+- **PUT** stores the bytes of the client unchanged in `raw`, the name in `href`, the index columns and the mark, as for an event. The preconditions:
+
+| Precondition | Status | When |
+|---|---|---|
+| `supported-address-data` | 415 | The `Content-Type` is not `text/vcard`, or the version is not in `versions` |
+| `valid-address-data` | 400 | The text is not one card: a bad structure, two cards, more than 10,000 properties. Also a card with no UID (`dav_missing_uid`) and a 3.0 card with no FN (`dav_missing_fn`) |
+| `no-uid-conflict` | 409 | Another card of the book that the user can read has the UID. The body names its href |
+| `max-resource-size` | 413 | A body above `maxObjectBytes` |
+
+- **The index.** `fullName` is the first FN. `familyName` and `givenName` are the first and the second part of N. `email` is the EMAIL with `PREF=1` or `TYPE=pref`, else the first, in lower case. `phone` is the TEL that the same rule selects. `org` is the first part of ORG. `note` is cut at 4,000 characters. An absent or empty value is null. So the web app shows the preferred email, not always the first one.
+- **A web edit.** The mark works as for events. The merge sets only the properties of the columns that changed: FN, the two parts of N, the preferred EMAIL and TEL (a new line when there is none; the line goes when the value is empty), the first part of ORG, TITLE, NOTE and the kind line. Each other line stays byte for byte, so the other emails, the photo and the `X-` lines stay.
+- **A built card** (a row with an empty `raw`) has a fixed form with `PRODID:-//Ferrobase//DAV 1//EN` and `REV` from `objects.modified`, so its ETag stays the same. GET has `Content-Type: text/vcard; charset=utf-8`.
+- **Versions.** GET and `address-data` give the stored version, or the version that the request asks for (`address-data` `version`, else `Accept: text/vcard; version=3.0` or `4.0`). The conversion maps `KIND` and `MEMBER` to the Apple `X-ADDRESSBOOKSERVER-` names of 3.0 and back, and `PREF=1` to `TYPE=pref` and back. Another property keeps its name, so a conversion can lose a meaning. A converted answer has the ETag of the stored version, so `If-Match` works with the two versions. This is not a strong validator of RFC 9110 8.8.1.
+- **Groups.** A group is a card with a kind line of a group. Its members are lines of its text; they are not indexed. See "The members of a contact group" below.
+
+**The reports of an address book.**
+
+- **`addressbook-query`** has the full filter of RFC 6352 10.5: `prop-filter`, `param-filter`, `is-not-defined`, `text-match` with `negate-condition`, the match types `equals`, `contains`, `starts-with` and `ends-with`, `test` `anyof` or `allof`, and the collations `i;unicode-casemap` (the default), `i;ascii-casemap` and `i;octet`. It reads each live card of the book and tests the text that GET gives. No index column narrows the read, so a query never misses a card, and its cost grows with the size of the book. The limits of a filter are those of `calendar-query`. `Depth: 0`, or no `Depth`, gives an empty 207.
+- A `limit` with `nresults` gives the first matches; when more cards match, the answer ends with a `response` 507 for the request URI.
+- **`addressbook-multiget`** works as `calendar-multiget`, with the same limit `maxMultigetHrefs`.
+- `address-data` can select properties. `BEGIN`, `VERSION`, `UID`, `FN` and `END` are always there.
+- **Sync** works as the sync of a calendar, with the same limits and the same `getctag` rule (see "Sync and the ctag of a calendar").
+
+**The members of a contact group.** A card is a group by a kind line of its text (`KIND:group` or `X-ADDRESSBOOKSERVER-KIND:group`) or by its `kind` index column (`group`). Each UID of its `MEMBER` lines (at most 1000) must name a live card of the same address book that the writer can read. Else the write is refused, with one answer for a hidden card, a card of another book and a UID of no card. A DAV PUT, COPY or MOVE checks it and answers 403 `need-privileges` with the code `dav_group_member_invalid`. Each other write path checks it too, through the write guard of `dav` (see "Rust packages", "Write guards") on the card collection of each `dav.addressbooks` entry: a sync or web write, a write of a Rust package's user handle and a `db.as(user)` write of server code get `rejected` with the reason `dav_group_member_invalid`. The guard checks a create, and an update that sets the text, the `kind` column, the book or the soft delete, on the row after the earlier ops of the same batch. An update of one of them with no row that the user reads is refused. A card text that does not parse is refused with the reason `dav_vcard_invalid` (the code of the DAV answer 400 `valid-address-data`) when the write sets the text or the card is a group by its `kind` column. The members are read from the last commit: a batch or a transaction that makes the members and their group together is refused; write the members first. A system write is not checked. The guard exists only while `dav` is active: when `dav` is inactive or not started (for example, its settings are missing), nothing checks the web writes of its card collections.
 
 **Settings.** Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`). A change applies at a restart.
 
@@ -2816,8 +2907,8 @@ registries.provide('dav.calendars', {
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query expands (CalDAV) |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series (CalDAV) |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget (CalDAV, CardDAV) |
-| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, the `sync-collection` of a calendar, the reports of a principal). A query or a multiget above it is 507; a calendar sync ends at a whole commit, with a token |
-| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder or a calendar) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
+| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, `addressbook-query`, `addressbook-multiget`, the `sync-collection` of a calendar or an address book, the reports of a principal). A query or a multiget above it is 507; a sync of a calendar or a book ends at a whole commit, with a token |
+| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder, a calendar or an address book) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
 | `syncRetention` | duration | `"30d"` | How long the departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout. A longer or `Infinite` timeout gets this value |
 | `maxLocks` | int | `10000` | The most locks at one time |
@@ -2842,7 +2933,11 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 | `dav_list_cut` | `warn` line | A folder list cut at `maxTreeItems` |
 | `dav_calendar_limit` | 403 | A MKCALENDAR of a user who owns 1000 calendars |
 | `dav_mkcalendar_entry` | 403 | A MKCALENDAR whose entry segment is not the first entry that the user may create in |
-| `dav_lock_no_object` | 409 | A LOCK of a name with no event |
+| `dav_lock_no_object` | 409 | A LOCK of a name with no event or card |
+| `dav_book_limit` | 403 | A MKCOL of a user who owns 1000 address books |
+| `dav_mkcol_book_entry` | 403 | A MKCOL whose entry segment is not the first entry that the user may create in |
+| `dav_mkcol_needs_addressbook` | 403 | A MKCOL in a card home that does not make an address book |
+| `dav_group_member_invalid` | 403 | A group with a member that is not a card of the same book that the writer can read |
 | `dav_row_too_large` | 507, `warn` line | An event row whose stored bytes alone are above 64 MiB (only the web app can write one) |
 | `dav_tz_unmatched` | `warn` line | A VTIMEZONE that no IANA zone matches: it has a fixed offset |
 | `dav_series_walk_cut` | `warn` line | The walk of a series stopped at `maxSeriesInstances` |
@@ -4408,7 +4503,7 @@ await queue.whenIdle()
 ```
 
 - `status().entries` counts a write from its creation, before it is stored on the device. A reload or a closed tab before the store step ends loses that write. An app that shows "saved" waits for the write's `stored` (for a collection write, its transaction settles then), as the example's `queue-saving` count does.
-- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `server_busy`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
+- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `server_busy`, `write_conflict`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
 - `status().durable` is false when the browser can delete the store under storage pressure, and null when it is not known.
 - `answered` rejects with `not_queued` for an object that the queue does not know: a transaction of another connection, a transaction that is not committed, or one whose own mutation function returned `connection.write(...)`. After a restart no transaction object exists: `refused()` is the record.
 - `onRefusedDropped(listener)` tells each refused write that the list deleted because it held more than 100 (the oldest goes).
@@ -4438,6 +4533,8 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 - A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
 - With `connect({ auth })` (`@ferrobase/client/auth`), `auth.signOut()` calls `connection.signOut()` of each connection of that `auth`, and closes a connection with no queue. A sign-in of another user stops each connection of the user before (`other_user`); connect again for the new user.
 - `auth.signOut()` always signs out on this device, and does not throw. Its result has `server`, a promise of `{ serverEnded, error }` that tells whether the server ended the session (R4), and `storage`, a promise of the result of the writes of the stores. When `serverEnded` is false (no network), the session can stay live on the server, and on web the refresh cookie with it, until a later sign-out succeeds or the session ends. The client keeps a local sign-out mark: the next `auth.start()` does not use the cookie until a new sign-in.
+- A native app or a script reads its refresh token from `storage` for the request of a sign-out, and deletes the token only after that read ends. When the read fails, nothing is sent: `server.error.code` is `storage`, and the session stays on the server until it ends.
+- **The order of the calls of `storage`:** the client runs the calls of one key in order, so a `set` of a key waits for a `get` of it that runs. This is true for each `storage`, so a store of your own does not have to order its calls. Each call has the time limit `storageTimeoutMs` (default 10 s), from the time it starts. After that time the call fails with `storage`, and the next call of the key starts. No call fails only because it waited: behind `n` calls that hang, a call starts after at most `n` times `storageTimeoutMs`. The order is for one `createAuth` object: make one and use it for the app.
 
 ### The answers of the server
 
@@ -4445,7 +4542,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 |---|---|---|
 | `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
 | `rule_denied`, `invalid_row`, `rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `write_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
-| `storage`, `hook_timeout`, `server_busy` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
+| `storage`, `hook_timeout`, `server_busy`, `write_conflict` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
 | `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
 | A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
 | No answer (the socket closed) | Stays; sent again after the next `ready`, with the same key | The change stays |
@@ -6126,6 +6223,8 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
 })
 ```
 
+A guard gets `values` (the row of a create, the fields of an update, null for a delete) and `old`. A create guard gets no `old`. For an update or a delete, `old` is the row as the earlier ops of the same batch on that id left it: an earlier create gives the values that it sent, an earlier update adds the fields that it sent, and an earlier delete gives null. These are the sent values, before defaults, normalization, the `before` hooks and the read rule. The first op on an id gets the stored row as the user reads it, or null when there is no row or the user cannot read it. So two ops of one batch cannot each pass a guard with half of a state that the guard refuses, when the sent values make that state. A state that a default or a `before` hook makes is not in `old`. `old` that is not null does not mean a stored row. A guard tells a new row by its operation, the second argument of `hooks.guard` (`'create'`), not by `old === null`. A guard (JS or Rust) sees the full row in `old`, with the fields that a field read rule hides: field read rules govern clients, not package code. A guard reads the last commit, so the writer checks that each row that a guarded op acts on did not change before the write. When one changed, the server runs the guards again on the new state, at most 3 attempts in all, and then gives `write_conflict` (see the write guards of Rust packages for the rule and its limit).
+
 Each hook context has `user`, `authority` and `origin`. `user` is the user who caused the write, or null when no user did (a job, a seed, the writes of an `after` hook, the CLI). Only a write of an admin route (R40-R47, `/api/auth/admin/users/...`) has the signed-in user: the manager or the superuser who called the route. `auth.admin.remove` and a self-delete (R57) publish with `user` null. `authority` is `user` when the rules of a user ran for the write, and `full` when no rule ran. `origin` is `client` for a client batch, `server` for a write of server code (also each write of an `after` hook, which is a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write. A `beforeCommit` and an `after` hook get the `authority` and the `origin` of the transaction, so their `origin` is never `hook`.
 
 `db` reads and writes records with full authority: `db.get`, `db.find`, `db.create`, `db.update`, `db.delete`, `db.batch`, `db.transaction` and `db.sql`. Build a filter with the functions of `@ferrobase/client/filter` and the field references of `ferrobase types`.
@@ -6419,7 +6518,7 @@ hooks.after('notes/notes', 'update', async ({ record }) => {
 | `beforeCommit` | In the transaction, once for the changes of one collection, after the `before` hooks | Refuse the write, write other records |
 | `after` | After the commit, outside the transaction, from a run that the commit stored | Do slow work, write, enqueue jobs. A run that fails runs again (see "`after` hooks are durable"). Its errors do not change the write |
 
-The order is fixed: the guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
+The order is fixed: the guards (the JS guards, then the write guards of Rust packages; see "Rust packages", "Write guards"), then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
 
 #### The rows of a hook
 

@@ -1,8 +1,8 @@
 //! Ruling R19 of G118: a job write key replayed with `records: false` gives no rows, whatever the key stores. `records`
 //! is not in the hash of the key, so a run again can ask other than the first run did.
 use ferrobase_data::{
-    Authority, CollectionName, Database, JobWriteKey, Op, Options, Origin, PackageName, Row, RowId, Schema, Value, WriteClaim, WriteError,
-    test_id,
+    Authority, CollectionName, Database, Decided, JobWriteKey, Op, Options, Origin, PackageName, Row, RowId, Schema, Value, WriteClaim,
+    WriteError, test_id,
 };
 
 use crate::support;
@@ -45,7 +45,7 @@ fn a_replay_of_a_job_key_with_no_records_gives_no_rows() {
     let update = || vec![Op::Update { collection: notes(), id: RowId::from(id.as_str()), set: title("b") }];
     let write = |records: bool| {
         let origin = Origin::new("job-write-records".to_string(), None);
-        db.write_job_unless_gone(&Authority::Full, origin, &key, update(), None, records, WriteClaim::new()).unwrap()
+        db.write_job_unless_gone(&Authority::Full, origin, &key, update(), None, records, (WriteClaim::new(), Decided::default())).unwrap()
     };
 
     let first = write(true);
@@ -77,7 +77,7 @@ fn a_stored_job_key_with_a_token_key_is_refused() {
     };
     let write = || {
         let origin = Origin::new("job-write-records".to_string(), None);
-        db.write_job_unless_gone(&Authority::Full, origin, &key, insert(), None, true, WriteClaim::new())
+        db.write_job_unless_gone(&Authority::Full, origin, &key, insert(), None, true, (WriteClaim::new(), Decided::default()))
     };
     write().unwrap();
     for marker in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {

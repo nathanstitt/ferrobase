@@ -1,0 +1,12 @@
+{
+  "uid": "web-1@example.test",
+  "fullName": "Ann; Example",
+  "givenName": "Ann",
+  "familyName": "Example",
+  "email": "ann@example.test",
+  "phone": "+1 555 0100",
+  "org": "Example, Inc.",
+  "title": "Lead",
+  "note": "Line 1\nLine 2",
+  "kind": "individual"
+}

@@ -137,6 +137,90 @@ fn ctag(client: &DavClient, path: &str) -> String {
     prop_text(&answer.xml(), "CS", "getctag").unwrap_or_else(|| panic!("no getctag: {}", answer.xml()))
 }
 
+/// The `getctag` and the `sync-token` property of the folder `path`, read by PROPFIND `Depth: 0`.
+fn values(client: &DavClient, path: &str) -> (String, String) {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/"><D:prop><CS:getctag/><D:sync-token/></D:prop></D:propfind>"#;
+    let answer = client.send("PROPFIND", path, &[("Depth", "0"), ("Content-Type", "application/xml")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let xml = answer.xml();
+    let tag = prop_text(&xml, "CS", "getctag").unwrap_or_else(|| panic!("no getctag: {xml}"));
+    (tag, prop_text(&xml, "D", "sync-token").unwrap_or_else(|| panic!("no sync-token: {xml}")))
+}
+
+/// One step of the as-user values (Task 4b): the `getctag` and the `sync-token` property of `path` for `client` before and
+/// after `change`. Both move when `moves`, else both stay. Then a sync from the property token before the change gives
+/// its members, and its token is the property token after it (a client that compares them is done).
+fn as_user_step(client: &DavClient, path: &str, what: &str, moves: bool, change: impl FnOnce()) -> BTreeMap<String, u16> {
+    let before = values(client, path);
+    change();
+    let after = values(client, path);
+    if moves {
+        assert!(after.0 != before.0 && after.1 != before.1, "{what}: the ctag and the token move: {before:?} {after:?}");
+    } else {
+        assert_eq!(after, before, "{what}: the ctag and the token stay");
+        // A page counts only the changes that the user sees (Task 4b fix round 1, I1): no cut page names a hidden change.
+        let answer = report(client, path, Some(&before.1), "1", Some(1));
+        assert_eq!(answer.status, 207, "{}", shown(&answer));
+        assert_eq!(token_of(&answer.xml()), after.1, "{what}: the token of a sync with nresults 1");
+    }
+    let (members, token) = sync(client, path, Some(&before.1));
+    assert_eq!(token, values(client, path).1, "{what}: the token of the sync is the sync-token property");
+    members
+}
+
+/// Y9 (Task 4b; spec 17.3; S1): Bob's `getctag` and `sync-token` of Ann's `Shared/` are computed as Bob. They stay after
+/// an add, a change, a move out and a delete of a file that he cannot read ([`hide_by_name`]; Ann, the owner, reads it),
+/// and a sync from the token gives no member (the red of a sync that reads with full authority is the change step). They
+/// move after a change of a file that he reads, after a file that he saw becomes hidden and readable again, and after a
+/// delete and a move out of a file that he saw; a sync from the token of the property before each change gives that
+/// change.
+#[test]
+fn the_ctag_and_the_token_of_a_folder_are_the_users() {
+    let dav = DavApp::start_edited(hide_by_name, &[]);
+    let (ann, bob) = (dav.client(ANN), dav.client(BOB));
+    let (ann_base, bob_base) = (ann_shared(&dav), bob_shared(&dav));
+    let ann_id = dav.seeded.ann.clone();
+    let shared = dav.seeded.shared_folder.clone();
+    let (members, _) = sync(&bob, &bob_base, None);
+    assert_eq!(members, expect(&bob_base, &[("a.txt", 200), ("b.txt", 200), ("c.pdf", 200)]));
+    let seen = || {
+        let answer = ann.send("PUT", &format!("{ann_base}seen.txt"), &[], b"seen");
+        assert_eq!(answer.status, 201, "{}", shown(&answer));
+    };
+    assert_eq!(as_user_step(&bob, &bob_base, "a new file", true, seen), expect(&bob_base, &[("seen.txt", 200)]));
+
+    let hidden = |key: &str| {
+        let row = json!({ "id": test_id(key), "name": "hidden.txt", "is_folder": false, "owner": ann_id, "parent": shared });
+        json!({ "op": "insert", "collection": "drive/items", "row": row })
+    };
+    let add = || write(&dav, &ann_id, json!([hidden("y9-a")]));
+    assert_eq!(as_user_step(&bob, &bob_base, "an add of a hidden file", false, add), BTreeMap::new());
+    let change = || update(&dav, &ann_id, &test_id("y9-a"), json!({ "updated": 1 }));
+    assert_eq!(as_user_step(&bob, &bob_base, "a change of a hidden file", false, change), BTreeMap::new());
+    let move_out = || update(&dav, &ann_id, &test_id("y9-a"), json!({ "parent": dav.seeded.ann_root }));
+    assert_eq!(as_user_step(&bob, &bob_base, "a move out of a hidden file", false, move_out), BTreeMap::new());
+    let delete = || {
+        write(&dav, &ann_id, json!([hidden("y9-b")]));
+        write(&dav, &ann_id, json!([{ "op": "delete", "collection": "drive/items", "id": test_id("y9-b") }]));
+    };
+    assert_eq!(as_user_step(&bob, &bob_base, "an add and a delete of a hidden file", false, delete), BTreeMap::new());
+
+    // The file that changes, becomes hidden or leaves is never the newest change that Bob sees before the step (the
+    // newest one would move the values also with no name for it).
+    let file_a = dav.seeded.file_a.clone();
+    let change = || update(&dav, &ann_id, &file_a, json!({ "updated": 2 }));
+    assert_eq!(as_user_step(&bob, &bob_base, "a change", true, change), expect(&bob_base, &[("a.txt", 200)]));
+    let seen_id = ann_row_named(&dav, "seen.txt");
+    let hide = || update(&dav, &ann_id, &seen_id, json!({ "name": "hidden.txt" }));
+    assert_eq!(as_user_step(&bob, &bob_base, "a seen file becomes hidden", true, hide), expect(&bob_base, &[("seen.txt", 404)]));
+    let show = || update(&dav, &ann_id, &seen_id, json!({ "name": "seen.txt" }));
+    assert_eq!(as_user_step(&bob, &bob_base, "the file becomes readable", true, show), expect(&bob_base, &[("seen.txt", 200)]));
+    let delete = || write(&dav, &ann_id, json!([{ "op": "delete", "collection": "drive/items", "id": seeded_row("c.pdf") }]));
+    assert_eq!(as_user_step(&bob, &bob_base, "a delete of a seen file", true, delete), expect(&bob_base, &[("c.pdf", 404)]));
+    let move_out = || update(&dav, &ann_id, &seeded_row("b.txt"), json!({ "parent": null }));
+    assert_eq!(as_user_step(&bob, &bob_base, "a move out of a seen file", true, move_out), expect(&bob_base, &[("b.txt", 404)]));
+}
+
 /// The status and the precondition of a refused REPORT.
 fn assert_refused(answer: &DavAnswer, status: u16, precondition: &str, what: &str) {
     assert_eq!(answer.status, status, "{what}: {}", shown(answer));
@@ -384,12 +468,17 @@ fn an_sql_only_migration_refuses_old_tokens_and_lists_raw_rows() {
 }
 
 /// Y6 (spec 17.3): the `getctag` of `Shared/` changes after an update of a child, after a departure and after a change of
-/// the folder row itself, and not after a change in another folder.
+/// the folder row itself, and not after a change in another folder. Ann lists the folder first (`PROPFIND` with
+/// `Depth: 1`): a departure moves the ctag of a user who got the row from a listing (Task 4b fix round 1, I3).
 #[test]
 fn ctag_moves_with_each_change() {
-    let dav = DavApp::start();
+    let (dav, log) = DavApp::start_names_logged(|_| {});
     let ann = dav.client(ANN);
     let base = ann_shared(&dav);
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#;
+    let listing = ann.send("PROPFIND", &base, &[("Depth", "1"), ("Content-Type", "application/xml")], body.as_bytes());
+    assert!(listing.status == 207 && listing.xml().contains(&format!("{base}b.txt")), "{}", shown(&listing));
+    assert_eq!(log.names_done()["fields"]["written"], json!(3), "the listing keeps its names");
     let first = ctag(&ann, &base);
     let (database, _) = first.split_once('-').unwrap_or_else(|| panic!("not a ctag: {first}"));
     assert_eq!(database.parse::<u64>().unwrap(), database_id(&dav), "{first}");

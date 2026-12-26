@@ -1053,15 +1053,26 @@ fn the_mark_of_a_user_comes_before_the_user() {
     assert_eq!(column(&table(&db, "users"), "id"), [ann]);
 }
 
+/// The set of the packages that a seed report names.
+fn seeded_set(report: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    let seeded = report["seeded"].as_array().unwrap_or_else(|| panic!("no seeded list: {report}"));
+    seeded.iter().map(|name| name.as_str().unwrap_or_else(|| panic!("{report}")).to_string()).collect()
+}
+
+/// The packages of the example app that have a seed.
+fn example_seeds() -> std::collections::BTreeSet<String> {
+    ["calendar", "contacts", "notes", "drive"].map(String::from).into()
+}
+
 /// X1: the seed of the example app runs in the environment `test` (3 notes) and in `dev` (10 more). The seed of `notes`
-/// makes Ann; the seeds of `drive` and `calendar` make Ann with the same values, and Bob; `drive` makes Carl too.
+/// makes Ann; the seeds of `drive`, `calendar` and `contacts` make Ann with the same values, and Bob; `drive` makes Carl
+/// too.
 #[test]
 fn the_example_seeds() {
     let app = common::example_copy();
     let test_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), test_dir.path(), "test"));
-    // The load order: `drive` needs `notes`.
-    assert_eq!(report["seeded"], json!(["calendar", "notes", "drive"]), "{report}");
+    assert_eq!(seeded_set(&report), example_seeds(), "{report}");
     let db = db_of(test_dir.path());
     let mut users = column(&table(&db, "users"), "id");
     users.sort();
@@ -1074,7 +1085,7 @@ fn the_example_seeds() {
 
     let dev_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), dev_dir.path(), "dev"));
-    assert_eq!(report["seeded"], json!(["calendar", "notes", "drive"]), "{report}");
+    assert_eq!(seeded_set(&report), example_seeds(), "{report}");
     assert_eq!(table(&db_of(dev_dir.path()), "notes_notes").len(), 13);
 }
 

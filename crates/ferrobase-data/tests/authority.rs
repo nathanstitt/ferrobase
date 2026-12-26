@@ -542,6 +542,17 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("server_read::Database::aggregate_records", Bound::Authority),
     ("server_read::Database::expand_records", Bound::Authority),
     ("server_read::Database::stored_rows", Bound::User),
+    // The `old` records and the versions of the guards of a user's write (plan dav-4, Tasks 3c and 3d): read as the user.
+    ("write_guard::Database::guard_read", Bound::User),
+    ("write_guard::Database::write_guards", Bound::NoRows),
+    ("write_guard::Database::guards_passed", Bound::NoRows),
+    ("write_guard::Database::hold_after_guards_for_tests", Bound::NoRows),
+    (
+        "database::step",
+        Bound::Unruled(
+            "`WriteAlso::step`: it wraps the `also` step of a record write and runs nothing; the write that runs it takes an authority",
+        ),
+    ),
     (
         "departures::Database::watch",
         Bound::Unruled("writes `_horizons` only (the watches of a package, checked by the package's address check), a table of the server"),

@@ -1,8 +1,8 @@
 //! The checked mapping of one pool generation (plan rulings 4, 9 and 11; spec 9.6). The first request of a generation
-//! reads the three data registries, checks each `dav.files` and `dav.calendars` entry against the schema, leaves out each
-//! entry that fails (one `error` line `dav_mapping_invalid` for each, for the generation), and watches the scope column of
-//! each valid entry: the folders of a file entry and the objects of a calendar entry, in one call (plan dav-3 D6). The
-//! address books keep their raw value until dav-4 adds their check.
+//! reads the three data registries, checks each `dav.files`, `dav.calendars` and `dav.addressbooks` entry against the
+//! schema, leaves out each entry that fails (one `error` line `dav_mapping_invalid` for each, for the generation), and
+//! watches the scope column of each valid entry: the folders of a file entry and the objects of a calendar entry and of
+//! an address-book entry, in one call (plan dav-3 D6).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,7 +17,8 @@ use ferrobase_packages::rust_package::{PackageContext, PackagePool, PoolKey};
 use serde_json::Value;
 
 use crate::auth::server_error;
-use crate::caldav::entry::{CalendarEntryTyped, check_calendar_entry};
+use crate::caldav::entry::{CalendarEntryTyped, ParentMap, ParentMembers, check_calendar_entry};
+use crate::carddav::entry::{BookEntryTyped, check_book_entry};
 use crate::error::DavError;
 use crate::registries::{ADDRESSBOOKS, CALENDARS, FILES};
 use crate::state::DavState;
@@ -32,8 +33,8 @@ pub struct Mapping {
     pub files: Vec<FileEntry>,
     /// The valid `dav.calendars` entries, in registry order.
     pub calendars: Vec<Arc<CalendarEntryTyped>>,
-    /// The `dav.addressbooks` entries (the check of their schema comes in dav-4).
-    pub books: Vec<BookEntry>,
+    /// The valid `dav.addressbooks` entries, in registry order.
+    pub books: Vec<Arc<BookEntryTyped>>,
     /// The aliases of the entries above, each one time (spec 10.3).
     pub aliases: Vec<String>,
 }
@@ -49,6 +50,12 @@ impl Mapping {
     #[must_use]
     pub fn calendar(&self, name: &str) -> Option<&Arc<CalendarEntryTyped>> {
         self.calendars.iter().find(|entry| entry.name == name)
+    }
+
+    /// The address-book entry `name`.
+    #[must_use]
+    pub fn book(&self, name: &str) -> Option<&Arc<BookEntryTyped>> {
+        self.books.iter().find(|entry| entry.name == name)
     }
 
     /// The roots of the DAV tree: `/dav` and each alias.
@@ -123,7 +130,7 @@ pub struct CalendarEntry {
     pub raw: Value,
 }
 
-/// One `dav.addressbooks` entry; dav-4 fills its typed form.
+/// One `dav.addressbooks` entry as the package gave it; [`BookEntryTyped`] is its checked form.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BookEntry {
     /// The name of the entry.
@@ -271,6 +278,74 @@ pub(crate) fn target(def: &Collection, column: &str) -> Option<String> {
         Some(FieldType::Relation { target, .. }) => Some(target.to_string()),
         _ => None,
     }
+}
+
+/// The want of the key `key` of an object entry (a calendar or an address-book entry).
+pub(crate) const fn want(key: &'static str, kinds: &'static [FieldKind], required: bool) -> FieldWant {
+    FieldWant { key, kinds, required }
+}
+
+/// A relation column.
+pub(crate) const RELATION: &[FieldKind] = &[FieldKind::Relation];
+/// A text column.
+pub(crate) const TEXT: &[FieldKind] = &[FieldKind::Text];
+/// A date column.
+pub(crate) const DATE: &[FieldKind] = &[FieldKind::Date];
+/// The column of an order: an integer or a text.
+const ORDER: &[FieldKind] = &[FieldKind::Int, FieldKind::Text];
+
+/// The first fault of the parent collection `def` of an object entry whose parent is `parent`: the kind of each column,
+/// and `owner` a relation to `users`. A column that the entry does not map (an address book has no color, zone or
+/// order) is not checked.
+pub(crate) fn parent_fault(def: &Collection, parent: &ParentMap) -> Option<(&'static str, String)> {
+    // The first item is the scope of `first_fault`; the parent collection has no scope column, so the owner (a relation
+    // that the home reads by user) is the first item, and it leads an index.
+    let wants = [
+        (want("parent.owner", RELATION, true), Some(parent.owner.as_str())),
+        (want("parent.name", TEXT, false), parent.name.as_deref()),
+        (want("parent.description", TEXT, false), parent.description.as_deref()),
+        (want("parent.color", TEXT, false), parent.color.as_deref()),
+        (want("parent.timezone", TEXT, false), parent.timezone.as_deref()),
+        (want("parent.order", ORDER, false), parent.order.as_deref()),
+        (want("parent.deletedAt", DATE, false), parent.deleted_at.as_deref()),
+    ];
+    if let Some(fault) = first_fault(def, &wants) {
+        return Some(fault);
+    }
+    if target(def, &parent.owner).as_deref() != Some(USERS) {
+        return Some(("parent.owner", format!("names the field {}, which is not a relation to {USERS}", parent.owner)));
+    }
+    None
+}
+
+/// The first fault of the members collection `def` of an object entry: `user` a relation to `users` that leads an index
+/// (the home reads the members of one user), `parent` a relation to the parent collection `parent`, `color` a text.
+pub(crate) fn parent_members_fault(def: &Collection, parent: &str, members: &ParentMembers) -> Option<(&'static str, String)> {
+    let wants = [
+        (want("members.user", RELATION, true), Some(members.user.as_str())),
+        (want("members.parent", RELATION, true), Some(members.parent.as_str())),
+        (want("members.color", TEXT, false), members.color.as_deref()),
+    ];
+    if let Some(fault) = first_fault(def, &wants) {
+        return Some(fault);
+    }
+    if target(def, &members.parent).as_deref() != Some(parent) {
+        return Some(("members.parent", format!("names the field {}, which is not a relation to {parent}", members.parent)));
+    }
+    if target(def, &members.user).as_deref() != Some(USERS) {
+        return Some(("members.user", format!("names the field {}, which is not a relation to {USERS}", members.user)));
+    }
+    None
+}
+
+/// True when `def` has an index whose fields are `fields` in their order, or (with `unique`) a unique index of these
+/// fields in any order.
+pub(crate) fn has_index(def: &Collection, fields: [&str; 2], unique: bool) -> bool {
+    def.indexes.iter().any(|index| {
+        let leads = index.fields.len() >= 2 && index.fields[0] == fields[0] && index.fields[1] == fields[1];
+        let same = index.fields.len() == 2 && fields.iter().all(|field| index.fields.iter().any(|own| own == field));
+        if unique { index.unique && same } else { leads }
+    })
 }
 
 impl Reader<'_> {
@@ -446,8 +521,8 @@ struct Watched {
     column: String,
 }
 
-/// Watches the scope column of each item of `items` (the folders of the file entries and the objects of the calendar
-/// entries) in one call: the call replaces each watch of the package, all or nothing, so a second call for one registry
+/// Watches the scope column of each item of `items` (the folders of the file entries and the objects of the calendar and
+/// address-book entries) in one call: the call replaces each watch of the package, all or nothing, so a second call for one registry
 /// would remove the watches of the other. When the call is refused, a call for each item finds the refused ones, and a
 /// last call watches the others. Gives the (registry, entry) of each refused item, with a fault for each.
 fn watch(changes: &PackageChanges, items: &[Watched], retention: Duration, faults: &mut Vec<Fault>) -> BTreeSet<(&'static str, String)> {
@@ -477,6 +552,12 @@ fn watch(changes: &PackageChanges, items: &[Watched], retention: Duration, fault
     refused
 }
 
+/// The fault of the entry `entry` of `registry` from the fault text `<key>: <reason>` of its check.
+fn entry_fault(registry: &'static str, entry: String, fault: &str) -> Fault {
+    let (field, reason) = fault.split_once(": ").map_or((fault, ""), |(field, reason)| (field, reason));
+    Fault { registry, entry, field: field.to_string(), reason: reason.to_string() }
+}
+
 /// The mapping of the generation of `pool` and the faults of the entries that it leaves out. It blocks.
 fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges>, retention: Duration) -> (Mapping, Vec<Fault>) {
     let mut faults = Vec::new();
@@ -494,10 +575,15 @@ fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges
         let raw = CalendarEntry { name: name.clone(), package: value.package, raw: value.value };
         match check_calendar_entry(&raw, &reader) {
             Ok(entry) => calendars.push(Arc::new(entry)),
-            Err(fault) => {
-                let (field, reason) = fault.split_once(": ").map_or((fault.as_str(), ""), |(field, reason)| (field, reason));
-                faults.push(Fault { registry: CALENDARS.name, entry: name, field: field.to_string(), reason: reason.to_string() });
-            }
+            Err(fault) => faults.push(entry_fault(CALENDARS.name, name, &fault)),
+        }
+    }
+    let mut books = Vec::new();
+    for (name, value) in named_values(pool, ADDRESSBOOKS.name, &mut faults) {
+        let raw = BookEntry { name: name.clone(), package: value.package, raw: value.value };
+        match check_book_entry(&raw, &reader) {
+            Ok(entry) => books.push(Arc::new(entry)),
+            Err(fault) => faults.push(entry_fault(ADDRESSBOOKS.name, name, &fault)),
         }
     }
     if let Some(changes) = changes {
@@ -515,19 +601,23 @@ fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges
             collection: entry.objects.collection.clone(),
             column: entry.objects.parent.clone(),
         });
-        let items: Vec<Watched> = files.chain(objects).collect();
+        let cards = books.iter().map(|entry| Watched {
+            registry: ADDRESSBOOKS.name,
+            entry: entry.name.clone(),
+            field: "objects.parent",
+            collection: entry.objects.collection.clone(),
+            column: entry.objects.parent.clone(),
+        });
+        let items: Vec<Watched> = files.chain(objects).chain(cards).collect();
         let refused = watch(changes, &items, retention, &mut faults);
         valid.retain(|(entry, _)| !refused.contains(&(FILES.name, entry.name.clone())));
         calendars.retain(|entry| !refused.contains(&(CALENDARS.name, entry.name.clone())));
+        books.retain(|entry| !refused.contains(&(ADDRESSBOOKS.name, entry.name.clone())));
     }
     let mut aliases: Vec<String> = valid.iter().flat_map(|(_, aliases)| aliases.iter().cloned()).collect();
     let files: Vec<FileEntry> = valid.into_iter().map(|(entry, _)| entry).collect();
-    let books: Vec<BookEntry> = named_values(pool, ADDRESSBOOKS.name, &mut faults)
-        .into_iter()
-        .map(|(name, value)| BookEntry { name, package: value.package, raw: value.value })
-        .collect();
     aliases.extend(calendars.iter().flat_map(|entry| entry.aliases.iter().cloned()));
-    aliases.extend(books.iter().flat_map(|entry| aliases_of(&entry.raw)));
+    aliases.extend(books.iter().flat_map(|entry| entry.aliases.iter().cloned()));
     let mut seen = BTreeSet::new();
     aliases.retain(|alias| seen.insert(alias.clone()));
     (Mapping { files, calendars, books, aliases }, faults)
@@ -579,6 +669,52 @@ impl MappingCache {
         }
         let (cx, cached, retention) = (state.cx.clone(), self.cached.clone(), state.settings.sync_retention);
         gated(&self.gate, move || build_behind_gate(&cx, &cached, retention)).await.map_err(|_| server_error())?
+    }
+}
+
+/// The `dav.addressbooks` entries of one pool generation, for the write guard of cards (plan dav-4, Task 3c;
+/// [`crate::carddav::guard`]).
+type CachedBooks = Option<(PoolKey, u64, Arc<Vec<Arc<BookEntryTyped>>>)>;
+
+/// The checked `dav.addressbooks` entries of the current pool generation for the write guard of cards (plan dav-4, Task
+/// 3c). The guard runs inside a write, also on the writer thread, so it cannot wait at the gate of [`MappingCache`]: a
+/// build there holds the gate while its `watch` waits for the writer. This cache builds the entries with no watch (a
+/// build that reads only the registries and the schema) and logs no fault: the build of [`MappingCache`] logs them. An
+/// entry that the watch of that build refuses is still here, so the guard checks more writes, not fewer.
+#[derive(Default)]
+pub struct GuardBooks {
+    cached: Mutex<CachedBooks>,
+}
+
+impl GuardBooks {
+    /// The entries of the current generation of `cx`; `None` when no pool runs or the context has no data parts. No lock
+    /// is held during the build: two builds of one generation give the same entries.
+    pub(crate) fn current(&self, cx: &PackageContext) -> Option<Arc<Vec<Arc<BookEntryTyped>>>> {
+        let pool = cx.pool()?;
+        let (key, generation) = (pool.pool_key(), pool.generation());
+        {
+            let held = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((held_key, held_generation, books)) = held.as_ref()
+                && serves(held_key, *held_generation, &key, generation, PoolKey::same)
+            {
+                return Some(books.clone());
+            }
+        }
+        let data = cx.system()?;
+        let (mapping, _faults) = build(&pool, &data, None, Duration::ZERO);
+        let books = Arc::new(mapping.books);
+        let mut held = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        if replaces(held.as_ref().map(|(other, other_generation, _)| (other, *other_generation)), &key, generation, PoolKey::same) {
+            *held = Some((key, generation, books.clone()));
+        }
+        Some(books)
+    }
+
+    /// The entries of the current generation, else the entries of the last build (no pool runs: the package stops).
+    /// The guard asks it for the collections that it covers, so that a write of a card collection is still covered while
+    /// the pool is gone, and its check then fails closed. `None` only before the first build.
+    pub(crate) fn current_or_last(&self, cx: &PackageContext) -> Option<Arc<Vec<Arc<BookEntryTyped>>>> {
+        self.current(cx).or_else(|| self.cached.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(_, _, books)| books.clone()))
     }
 }
 

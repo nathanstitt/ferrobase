@@ -1,6 +1,7 @@
 //! `GET` and `HEAD` (spec 13.2, 16.4; plan ruling 16). A file: its bytes streamed from the files service, or one range of
 //! them, with `ETag`, `Content-Length`, `Content-Type`, `Last-Modified` and `Accept-Ranges`. A calendar object: its text
-//! ([`crate::object::get`]: raw, built or merged) with its `ETag`, as `text/calendar; charset=utf-8`. A collection: a
+//! ([`crate::object::get`]: raw, built or merged) with its `ETag`, as `text/calendar; charset=utf-8`. A card: the same,
+//! as `text/vcard; charset=utf-8`, in the vCard version that `Accept` asks for (dav-4 ruling 5). A collection: a
 //! short HTML list of its members for a browser (RFC 4918 section 9.4 leaves a GET of a collection to the server).
 //!
 //! The bytes of a file and of an object are a user's: a browser that opens them on the origin of the app must not run
@@ -14,14 +15,15 @@ use axum::response::Response;
 use ferrobase_data::files::{ByteRange, FileRecord};
 
 use crate::auth::server_error;
+use crate::carddav::convert::{asked_version, in_version};
 use crate::error::DavError;
 use crate::files::etag_of;
 use crate::methods::Target;
 use crate::object::ObjectEntry;
-use crate::object::get::{ObjectText, calendar_text};
+use crate::object::get::{ObjectText, book_text, calendar_text};
 use crate::path::{DavPath, Href};
 use crate::props::last_modified;
-use crate::resolve::{Resource, members};
+use crate::resolve::{Resource, blocking, members};
 use crate::xml::text::esc;
 
 /// The policy of each answer: no script, no plugin, no form, no load of another resource.
@@ -96,6 +98,16 @@ pub async fn get(target: &Target<'_>, headers: &HeaderMap, head: bool) -> Result
         Resource::CalObject(calendar, row) => {
             let text = calendar_text(target, calendar, row).await?;
             Ok(object(ObjectEntry::of_calendar(&calendar.entry).codec.content_type(), text, head))
+        }
+        Resource::Card(book, row) => {
+            let mut text = book_text(target, book, row).await?;
+            // Ruling 5 and O1: a client can ask for another version; the ETag stays the ETag of the text of GET in the
+            // stored version, so a later If-Match compares against the stored text.
+            if let Some(version) = asked_version(headers, None) {
+                let bytes = std::mem::take(&mut text.bytes);
+                text.bytes = blocking(move || Ok(in_version(bytes, version))).await?;
+            }
+            Ok(object(ObjectEntry::of_book(&book.entry).codec.content_type(), text, head))
         }
         resource if resource.is_collection() => listing(target, head).await,
         _ => Err(crate::resolve::not_found()),

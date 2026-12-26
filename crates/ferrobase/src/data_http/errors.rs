@@ -154,7 +154,9 @@ pub fn write_status(code: &str) -> u16 {
         "rule_denied" | "field_denied" | "forbidden" | "not_a_peer" | "sql_not_a_peer" | "package_scope" => 403,
         "invalid_row" | "rejected" => 422,
         "not_found" | "unknown_collection" => 404,
-        "conflict" | "taken" | "stale" | "referenced" | "key_reused" => 409,
+        // `write_conflict` (plan dav-4, Task 3e): a row that a guard read changed in each attempt of the server. Nothing
+        // was written and nothing is stored with the key, so the client can send the write again.
+        "conflict" | "taken" | "stale" | "referenced" | "key_reused" | "write_conflict" => 409,
         "write_too_large" => 413,
         "server_busy" | "hook_timeout" | "read_only" => 503,
         // storage, server_error, and a code that a client write never gives.
@@ -237,6 +239,7 @@ mod tests {
             ("rejected", 422),
             ("invalid_row", 422),
             ("conflict", 409),
+            ("write_conflict", 409),
             ("too_large", 413),
             ("rate_limited", 429),
             ("server_error", 500),
@@ -341,6 +344,9 @@ mod tests {
             // A stored refusal has the status of its stored code.
             WriteError::Stored { code, .. } => (write_status(code), code, (write_status(code) == 503).then_some(1)),
             WriteError::ReadOnly => (503, "read_only", Some(1)),
+            // Plan dav-4, Task 3e: a row that a guard read changed in each attempt of the server. The code tells it from
+            // `conflict`, and nothing was written, so the client can send it again.
+            WriteError::WriteConflict { .. } => (409, "write_conflict", None),
             WriteError::TooLarge { .. } => (413, "write_too_large", None),
             // `WriteError` is `#[non_exhaustive]`, so this crate needs a wildcard: a value with no row above fails the
             // test on its status 0.
@@ -366,6 +372,7 @@ mod tests {
             WriteError::NotFound { collection: items.clone(), id: id.clone() },
             WriteError::Referenced { collection: items.clone(), id: id.clone() },
             WriteError::Stale { collection: items.clone(), id: id.clone() },
+            WriteError::WriteConflict { collection: items.clone(), id: id.clone() },
             WriteError::Conflict { collection: items.clone(), id },
             WriteError::Taken { collection: items, fields: vec!["title".into()] },
             WriteError::NotAPeer("no".into()),

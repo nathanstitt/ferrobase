@@ -82,7 +82,7 @@ struct Request<'a> {
 }
 
 async fn run(target: &Target<'_>, headers: &HeaderMap, method: Method) -> Result<Response, DavError> {
-    if let Resource::CalObject(..) = target.resource {
+    if let Resource::CalObject(..) | Resource::Card(..) = target.resource {
         let overwrite = overwrite(headers)?;
         let path = destination_path(headers, &target.mapping.roots())?;
         let moved = method == Method::Move;

@@ -1344,6 +1344,199 @@ jobs.define('out', async ({ payload }) => {
     assert_eq!(server.run("tx", &payload), Ok("\"rejected 1\"".to_string()));
 }
 
+/// The write guard of a Rust package in the tests (plan dav-4, Task 3c): it refuses a create of a note with the title
+/// `rust-no`.
+struct TitleGuard;
+
+/// A test guard on `notes/notes`: it refuses a create or an update with the title `rust-no`, and a delete of a note whose
+/// title is `rust-keep`.
+impl ferrobase_data::WriteGuard for TitleGuard {
+    fn covers(&self, collection: &CollectionName, _operation: ferrobase_data::Operation) -> bool {
+        *collection == notes()
+    }
+
+    fn check(&self, op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        let title = |row: Option<&Row>| match row.and_then(|row| row.get("title")) {
+            Some(Value::Text(title)) => title.clone(),
+            _ => String::new(),
+        };
+        if op.operation == ferrobase_data::Operation::Delete && title(op.old) == "rust-keep" {
+            return Err(WriteError::Rejected { reason: "rust_keep".into(), message: "kept".into(), field: None });
+        }
+        if title(op.values) == "rust-no" {
+            return Err(WriteError::Rejected { reason: "rust_no".into(), message: "no".into(), field: Some("title".into()) });
+        }
+        Ok(())
+    }
+}
+
+/// A test guard whose `covers` panics for `notes/notes` (fix round 1, item 4).
+struct PanicGuard;
+
+impl ferrobase_data::WriteGuard for PanicGuard {
+    fn covers(&self, collection: &CollectionName, _operation: ferrobase_data::Operation) -> bool {
+        assert!(*collection != notes(), "the test guard panics in covers");
+        false
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        Ok(())
+    }
+}
+
+/// The jobs of the guard tests: a write of `db.as(user)` (`out`), of `tx.as(user)` (`tx`, `txupdate`, `txdelete`) and
+/// with full authority (`system`). Each gives `ran`, or the code and the reason of its error.
+const GUARD_JOBS: &str = "jobs.define('out', async ({ payload }) => {
+    try { await db.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('tx', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: payload.title })); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('txupdate', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).update('notes/notes', payload.id, { title: payload.title })); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('txdelete', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).delete('notes/notes', payload.id)); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+jobs.define('system', async ({ payload }) => {
+    try { await db.create('notes/notes', { owner: payload.user.id, private: false, title: payload.title }); return 'ran' } catch (e) { return e.code + ' ' + e.reason }
+})
+";
+
+/// Plan dav-4, Task 3c: the guard of a Rust package runs for a write of `db.as(user)` (before the transaction) and of
+/// `tx.as(user)` (inside it), also in a bundle with no hook (no session). Its refusal is the refusal of the write, and
+/// no row is stored. The twins: another title passes, and a system write (`db` with full authority) runs no guard.
+#[test]
+fn a_rust_guard_runs_for_db_as_user_and_tx_as_user() {
+    let server = server(GUARD_JOBS);
+    server.db.write_guards().add(&PackageName::parse("guarded").unwrap(), Arc::new(TitleGuard));
+    let run = |job: &str, title: &str| server.run(job, &format!("{{\"user\":{},\"title\":\"{title}\"}}", user_json(&alice())));
+    let count = || server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len();
+    assert_eq!(run("out", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(run("tx", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(count(), 0, "a refused write stored a row");
+    assert_eq!(run("out", "ok"), Ok("\"ran\"".to_string()), "the twin of db.as(user)");
+    assert_eq!(run("tx", "ok"), Ok("\"ran\"".to_string()), "the twin of tx.as(user)");
+    assert_eq!(run("system", "rust-no"), Ok("\"ran\"".to_string()), "no guard runs for a system write");
+    assert_eq!(count(), 3);
+}
+
+/// A test guard that covers the updates of `notes/notes` and counts its checks.
+struct CountingUpdates(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ferrobase_data::WriteGuard for CountingUpdates {
+    fn covers(&self, collection: &CollectionName, operation: ferrobase_data::Operation) -> bool {
+        *collection == notes() && operation == ferrobase_data::Operation::Update
+    }
+
+    fn check(&self, _op: &ferrobase_data::GuardedOp<'_>) -> Result<(), WriteError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Plan dav-4, Task 3d, fix round 1 (Important 1): a `db.as(user)` write of server code carries one claim over all its
+/// attempts. The guarded note changes after the guards of attempt 1 read it, so the writer refuses attempt 1 with
+/// `write_conflict` and puts the claim back; attempt 2 runs the guard again and commits with the same claim.
+#[test]
+fn a_db_as_user_write_runs_again_after_a_conflict_with_the_same_claim() {
+    let server = server(
+        "jobs.define('up', async ({ payload }) => {
+    try { await db.as(payload.user).update('notes/notes', payload.id, { title: 'mine' }); return 'ran' } catch (e) { return e.code }
+})
+",
+    );
+    server.seed(vec![insert(note("nu", "alice", false, "first"))]);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    server.db.write_guards().add(&PackageName::parse("counting").unwrap(), Arc::new(CountingUpdates(checks.clone())));
+    let hold = server.db.hold_after_guards_for_tests(1);
+    let payload = format!("{{\"user\":{},\"id\":\"{}\"}}", user_json(&alice()), test_id("nu"));
+    let ran = std::thread::scope(|scope| {
+        let job = ferrobase_log::spawn_scoped(scope, || server.run("up", &payload));
+        hold.reached.recv_timeout(support::HANG_GUARD).expect("the write reaches the hold after its guards");
+        let set: Row = [("title".to_string(), text("between"))].into_iter().collect();
+        server.db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: RowId::from(test_id("nu")), set }]).unwrap();
+        hold.release.send(()).unwrap();
+        job.join().unwrap()
+    });
+    assert_eq!(ran, Ok("\"ran\"".to_string()), "attempt 2 commits with the same claim");
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2, "the guard ran again on the new note");
+    assert_eq!(server.title("nu"), Some(text("mine")));
+}
+
+/// Plan dav-4, Task 3d, fix round 3 (Minor A): the call of a `db.as(user)` write ends while the writer holds its begun
+/// attempt 1 (the end gives the claim up and waits). Attempt 1 gets `write_conflict`, the writer gives it back, and the
+/// claim is gone: the retry stops before its guards. So the guard runs one time, after the end it runs no more (a
+/// keyed refusal cannot be stored after the end), and the row keeps the value of the other write.
+#[test]
+fn the_retry_of_a_db_as_user_write_after_the_end_of_its_call_runs_no_guard() {
+    let server = server(
+        "jobs.define('up', async ({ payload }) => {
+    await db.as(payload.user).update('notes/notes', payload.id, { title: 'mine' }); return 'ran'
+})
+",
+    );
+    server.seed(vec![insert(note("nu", "alice", false, "first"))]);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    server.db.write_guards().add(&PackageName::parse("counting").unwrap(), Arc::new(CountingUpdates(checks.clone())));
+    let hold = server.db.hold_after_guards_for_tests(1);
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "up", &format!("{{\"user\":{},\"id\":\"{}\"}}", user_json(&alice()), test_id("nu")));
+    hold.reached.recv_timeout(support::HANG_GUARD).expect("the write reaches the hold after its guards");
+    let set: Row = [("title".to_string(), text("between"))].into_iter().collect();
+    server.db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: RowId::from(test_id("nu")), set }]).unwrap();
+    let (begun, go_on) = server.db.hold_next_write_for_tests("write_begun");
+    hold.release.send(()).unwrap();
+    let begun = runtime.block_on(async { tokio::time::timeout(support::HANG_GUARD, begun).await });
+    begun.expect("the writer holds the begun write").expect("the hold");
+    server.pool.end_limits_for_tests();
+    seen(&server.pool, "call_end:waits_for_write");
+    go_on.send(()).unwrap();
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1, "a guard ran after the end of the call");
+    assert_eq!(server.title("nu"), Some(text("between")));
+}
+
+/// Fix round 1, item 7: the guard of a Rust package runs for an update and a delete of `tx.as(user)` (the update and
+/// delete branches of the write inside the transaction). The update with the title `rust-no` and the delete of the note
+/// `rust-keep` are refused and change nothing; the twins (another title, the delete of another note) pass.
+#[test]
+fn a_rust_guard_runs_for_an_update_and_a_delete_of_tx_as_user() {
+    let server = server(GUARD_JOBS);
+    server.seed(vec![insert(note("rk", "alice", false, "rust-keep")), insert(note("ru", "alice", false, "u"))]);
+    server.db.write_guards().add(&PackageName::parse("guarded").unwrap(), Arc::new(TitleGuard));
+    let run = |job: &str, id: &str, title: &str| {
+        let payload = format!("{{\"user\":{},\"id\":\"{}\",\"title\":\"{title}\"}}", user_json(&alice()), test_id(id));
+        server.run(job, &payload)
+    };
+    assert_eq!(run("txupdate", "ru", "rust-no"), Ok("\"rejected rust_no\"".to_string()));
+    assert_eq!(server.title("ru"), Some(text("u")), "the refused update changed nothing");
+    assert_eq!(run("txdelete", "rk", ""), Ok("\"rejected rust_keep\"".to_string()));
+    assert_eq!(server.title("rk"), Some(text("rust-keep")), "the refused delete changed nothing");
+    assert_eq!(run("txupdate", "ru", "fine"), Ok("\"ran\"".to_string()), "the twin of the update");
+    assert_eq!(run("txdelete", "ru", ""), Ok("\"ran\"".to_string()), "the twin of the delete");
+    assert_eq!(server.title("ru"), None, "the twin deleted the note");
+}
+
+/// Fix round 1, item 4: a guard whose `covers` panics fails the write closed (`server_error`), on the path before the
+/// transaction (`db.as(user)`) and on the writer thread (`tx.as(user)`), and stores no row. The writer is not stopped:
+/// it takes the next write (a system write, which runs no guard), and a user's write after the guard is gone.
+#[test]
+fn a_guard_whose_covers_panics_fails_the_write_and_the_writer_runs_on() {
+    let server = server(GUARD_JOBS);
+    let name = PackageName::parse("panics").unwrap();
+    server.db.write_guards().add(&name, Arc::new(PanicGuard));
+    let run = |job: &str, title: &str| server.run(job, &format!("{{\"user\":{},\"title\":\"{title}\"}}", user_json(&alice())));
+    let count = || server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len();
+    assert_eq!(run("out", "a"), Ok("\"server_error undefined\"".to_string()));
+    assert_eq!(run("tx", "b"), Ok("\"server_error undefined\"".to_string()));
+    assert_eq!(count(), 0, "a failed write stored a row");
+    assert_eq!(run("system", "c"), Ok("\"ran\"".to_string()), "the writer takes the next write");
+    server.db.write_guards().remove(&name);
+    assert_eq!(run("tx", "d"), Ok("\"ran\"".to_string()), "a user's write runs when the guard is gone");
+    assert_eq!(count(), 2);
+}
+
 /// F2: a record write of a job whose call ended (its limit) while the write waited for the writer is not stored, and
 /// its server session is given back. Spec 8.9: the job runs again, so a late commit would store the write twice.
 #[test]
