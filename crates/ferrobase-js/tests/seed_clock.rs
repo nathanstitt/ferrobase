@@ -51,7 +51,12 @@ fn seeded(seed_body: &str) -> Seeded {
     let source = Arc::new(SeedSource::new(SEED_EPOCH_MS, "test"));
     let settings = PoolSettings { seed: Some(source.clone()), ..shared_settings(1, 4) };
     let schema = Schema::from_compiled(&name("demo"), SCHEMA).unwrap();
-    let code = format!("import {{ __registerSeed }} from 'ferrobase:server'\n{seed_body}");
+    // The seed of a test is in the entry: its loader gives it at once.
+    let code = format!(
+        "import {{ __registerSeed as registerLoader }} from 'ferrobase:server'
+const __registerSeed = (run) => registerLoader(async () => ({{ default: run }}))
+{seed_body}"
+    );
     let bundle = Bundle {
         modules: vec![BundleModule { name: "server/demo.js".to_string(), code, map: None }],
         packages: vec![BundlePackage { package: name("demo"), entry: "server/demo.js".to_string() }],

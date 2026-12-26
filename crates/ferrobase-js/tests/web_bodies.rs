@@ -198,7 +198,7 @@ fn a_readable_stream_reads_its_chunks_in_order_and_ends() {
             "early": 1,
             "earlyLocked": false,
             "released": { "name": "TypeError", "message": got["ok"]["released"]["message"] },
-            "tag": ["[object ReadableStream]", "undefined"],
+            "tag": ["[object ReadableStream]", "function"],
         }))
     );
 }
@@ -498,23 +498,407 @@ fn an_incoming_that_is_never_read_is_released_at_call_end() {
     assert!(server.pool.incoming_released_for_tests(), "the receiver was not dropped at the end of the call");
 }
 
-/// A stream that is not a sink of Rust cannot take `pipeTo`: `WritableStream` is not in this server.
+/// A JS `WritableStream` and a sink of Rust both take `pipeTo`; any other value is a `TypeError`.
 #[test]
-fn pipe_to_takes_only_a_sink_of_rust() {
-    let got = run(
+fn pipe_to_takes_a_writable_stream_or_a_sink_of_rust() {
+    let server = server(
         "jobs.define('sink', () => attempt(async () => {
-    const stream = new ReadableStream({ start(c) { c.close() } })
-    return [await failure(async () => stream.pipeTo({})), typeof WritableStream, typeof TransformStream, await failure(async () => stream.pipeThrough({}))]
+    const source = () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); c.enqueue(new Uint8Array([2])); c.close() } })
+    const out = { chunks: [], closed: false }
+    const writable = new WritableStream({ write(chunk) { out.chunks.push(chunk[0]) }, close() { out.closed = true } })
+    await source().pipeTo(writable)
+    out.locked = writable.locked
+    await source().pipeTo(await __test.outgoing())
+    out.other = (await failure(() => source().pipeTo({}))).name
+    out.pipeThrough = (await failure(async () => source().pipeThrough({}))).name
+    return out
 }))
 ",
-        "sink",
     );
-    let sink = &got["ok"][0];
-    assert_eq!(sink["name"], "TypeError", "{got}");
-    assert_eq!(sink["message"], "WritableStream is not in this server", "{got}");
-    assert_eq!(got["ok"][1], "undefined", "{got}");
-    assert_eq!(got["ok"][2], "undefined", "{got}");
-    assert_eq!(got["ok"][3]["name"], "TypeError", "{got}");
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "sink");
+    let expected =
+        serde_json::json!({ "chunks": [1, 2], "closed": true, "locked": false, "other": "TypeError", "pipeThrough": "TypeError" });
+    // The Outgoing is there when the job writes into it.
+    server.pool.wait_for_requests_containing_for_tests(r#""op":"body.write""#, 1);
+    for chunk in [1, 2] {
+        assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Chunk(vec![chunk]));
+    }
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Complete);
+    assert_eq!(result(&job, "sink"), ok(expected));
+}
+
+/// Waits until each microtask that can run has run: the streams of a test use no timer and no request.
+const SETTLE: &str = "const settle = async () => { for (let i = 0; i < 500; i++) await null }
+";
+
+/// A `TransformStream` maps each chunk, and `flush` adds a last one; the default transformer is the identity.
+#[test]
+fn a_transform_stream_maps_chunks_and_runs_flush() {
+    let got = run(
+        "jobs.define('upper', () => attempt(async () => {
+    const source = () => new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue('b'); c.close() } })
+    const upper = new TransformStream({
+        transform(chunk, controller) { controller.enqueue(chunk.toUpperCase()) },
+        flush(controller) { controller.enqueue('end') },
+    })
+    const out = { upper: await drain(source().pipeThrough(upper)) }
+    out.identity = await drain(source().pipeThrough(new TransformStream()))
+    const direct = new TransformStream()
+    const writer = direct.writable.getWriter()
+    const written = writer.write('w')
+    const closed = writer.close()
+    out.direct = await drain(direct.readable)
+    await written
+    await closed
+    out.tags = [upper, upper.writable, writer].map((value) => Object.prototype.toString.call(value))
+    return out
+}))
+",
+        "upper",
+    );
+    assert_eq!(
+        got,
+        ok(serde_json::json!({
+            "upper": ["A", "B", "end"],
+            "identity": ["a", "b"],
+            "direct": ["w"],
+            "tags": ["[object TransformStream]", "[object WritableStream]", "[object WritableStreamDefaultWriter]"],
+        }))
+    );
+}
+
+/// Back-pressure: with two transforms after a source of high-water mark 0, one read takes at most one chunk for each
+/// stage from the source.
+#[test]
+fn pipe_through_stops_the_source_while_the_reader_waits() {
+    let got = run(
+        &format!(
+            "{SETTLE}jobs.define('slow', () => attempt(async () => {{
+    let pulls = 0
+    const source = new ReadableStream({{ pull(c) {{ pulls += 1; c.enqueue(pulls) }} }}, {{ highWaterMark: 0 }})
+    const reader = source.pipeThrough(new TransformStream()).pipeThrough(new TransformStream()).getReader()
+    await settle()
+    const unread = pulls
+    const first = (await reader.read()).value
+    await settle()
+    const read = pulls
+    await settle()
+    return {{ unread, first, read, later: pulls }}
+}}))
+"
+        ),
+        "slow",
+    );
+    assert_eq!(got["ok"]["first"], 1, "{got}");
+    let unread = got["ok"]["unread"].as_u64().unwrap();
+    let read = got["ok"]["read"].as_u64().unwrap();
+    assert!(unread <= 2, "{got}");
+    assert!(read <= 3, "{got}");
+    assert_eq!(got["ok"]["later"], got["ok"]["read"], "{got}");
+}
+
+/// `writer.ready` stays pending while the sink holds a write.
+#[test]
+fn a_writable_stream_write_waits_for_ready() {
+    let got = run(
+        &format!(
+            "{SETTLE}jobs.define('ready', () => attempt(async () => {{
+    let release
+    const stream = new WritableStream({{ write: () => new Promise((resolve) => {{ release = resolve }}) }})
+    const writer = stream.getWriter()
+    const out = {{ before: writer.desiredSize }}
+    let written = false
+    const write = writer.write(1).then(() => {{ written = true }})
+    let ready = false
+    const waits = writer.ready.then(() => {{ ready = true }})
+    await settle()
+    out.held = [writer.desiredSize, ready, written]
+    release()
+    await write
+    await waits
+    out.after = [writer.desiredSize, ready, written]
+    await writer.close()
+    await writer.closed
+    out.closed = writer.desiredSize
+    return out
+}}))
+"
+        ),
+        "ready",
+    );
+    assert_eq!(got, ok(serde_json::json!({ "before": 1, "held": [0, false, false], "after": [1, true, true], "closed": 0 })));
+}
+
+/// A transform that throws errors the readable side, and the pipe cancels the source with the same reason.
+#[test]
+fn an_error_in_the_transform_errors_the_readable_and_cancels_the_source() {
+    let got = run(
+        "jobs.define('broken', () => attempt(async () => {
+    let cancelled
+    const reason = new Promise((resolve) => { cancelled = resolve })
+    const boom = new Error('boom')
+    const source = new ReadableStream({ start(c) { c.enqueue(1) }, cancel(why) { cancelled(why) } })
+    const reader = source.pipeThrough(new TransformStream({ transform() { throw boom } })).getReader()
+    const read = await failure(() => reader.read())
+    return { read: read.message, same: (await reason) === boom }
+}))
+",
+        "broken",
+    );
+    assert_eq!(got, ok(serde_json::json!({ "read": "boom", "same": true })));
+}
+
+/// The errors, the close and an abort signal go from one end of `pipeTo` to the other, and each `prevent` option stops
+/// one of them.
+#[test]
+fn pipe_to_propagates_errors_and_an_abort_signal() {
+    let got = run(
+        &format!(
+            "{SETTLE}jobs.define('ends', () => attempt(async () => {{
+    const out = {{}}
+    const log = []
+    const source = (start) => new ReadableStream({{ start, cancel(why) {{ log.push('cancel ' + why) }} }})
+    const sink = (write) => new WritableStream({{ write, close() {{ log.push('close') }}, abort(why) {{ log.push('abort ' + (why.message || why)) }} }})
+    const take = () => {{ const taken = log.splice(0); return taken }}
+
+    out.sourceError = (await failure(() => source((c) => c.error(new Error('bad source'))).pipeTo(sink()))).message
+    out.sourceErrorLog = take()
+    await failure(() => source((c) => c.error(new Error('kept'))).pipeTo(sink(), {{ preventAbort: true }}))
+    out.preventAbort = take()
+    out.sinkError = await source((c) => c.enqueue(1)).pipeTo(sink(() => {{ throw 'full' }})).catch((why) => why)
+    out.sinkErrorLog = take()
+    const controller = new AbortController()
+    const pending = source((c) => c.enqueue(1)).pipeTo(sink(), {{ signal: controller.signal }})
+    await settle()
+    controller.abort('stop')
+    out.aborted = await pending.catch((why) => why)
+    out.abortedLog = take().sort()
+    await source((c) => c.close()).pipeTo(sink(), {{ preventClose: true }})
+    out.preventClose = take()
+    out.badSignal = (await failure(() => source().pipeTo(sink(), {{ signal: {{}} }}))).name
+    const locked = sink()
+    locked.getWriter()
+    out.locked = (await failure(() => source().pipeTo(locked))).name
+    out.sizes = [
+        (await failure(async () => new WritableStream({{}}, {{ size: () => 1 }}))).name,
+        (await failure(async () => new ReadableStream({{}}, {{ size: () => 1 }}))).name,
+        (await failure(async () => new TransformStream({{}}, {{ size: () => 1 }}))).name,
+        (await failure(async () => new TransformStream({{}}, undefined, {{ size: () => 1 }}))).name,
+    ]
+    return out
+}}))
+"
+        ),
+        "ends",
+    );
+    assert_eq!(
+        got,
+        ok(serde_json::json!({
+            "sourceError": "bad source",
+            "sourceErrorLog": ["abort bad source"],
+            "preventAbort": [],
+            "sinkError": "full",
+            "sinkErrorLog": ["cancel full"],
+            "aborted": "stop",
+            "abortedLog": ["abort stop", "cancel stop"],
+            "preventClose": [],
+            "badSignal": "TypeError",
+            "locked": "TypeError",
+            "sizes": ["TypeError", "TypeError", "TypeError", "TypeError"],
+        }))
+    );
+}
+
+/// A pipe into a destination that a writer holds changes nothing: the source has no reader after the refusal.
+#[test]
+fn a_refused_pipe_into_a_locked_destination_leaves_the_source_unlocked() {
+    let got = run(
+        "jobs.define('locked', () => attempt(async () => {
+    const source = new ReadableStream({ start(c) { c.enqueue(1); c.close() } })
+    const transform = new TransformStream()
+    transform.writable.getWriter()
+    const piped = await failure(() => source.pipeTo(transform.writable))
+    const afterPipeTo = source.locked
+    const through = await failure(async () => source.pipeThrough(transform))
+    return { piped: piped.name, afterPipeTo, through: through.name, afterPipeThrough: source.locked, chunks: await drain(source) }
+}))
+",
+        "locked",
+    );
+    assert_eq!(
+        got,
+        ok(
+            serde_json::json!({ "piped": "TypeError", "afterPipeTo": false, "through": "TypeError", "afterPipeThrough": false, "chunks": [1] })
+        )
+    );
+}
+
+/// The end of a source with no chunk left needs no room in the destination: a destination with a high-water mark of 0,
+/// which is never ready, closes, when the source is closed already and when it closes later.
+#[test]
+fn an_empty_closed_source_closes_a_destination_that_is_never_ready() {
+    let got = run(
+        &format!(
+            "{SETTLE}jobs.define('empty', () => attempt(async () => {{
+    let closed = 0
+    const sink = () => new WritableStream({{ close() {{ closed += 1 }} }}, {{ highWaterMark: 0 }})
+    await new ReadableStream({{ start(c) {{ c.close() }} }}, {{ highWaterMark: 0 }}).pipeTo(sink())
+    const atOnce = closed
+    let controller
+    const later = new ReadableStream({{ start(c) {{ controller = c }} }}, {{ highWaterMark: 0 }}).pipeTo(sink())
+    await settle()
+    const before = closed
+    controller.close()
+    await later
+    return [atOnce, before, closed]
+}}))
+"
+        ),
+        "empty",
+    );
+    assert_eq!(got, ok(serde_json::json!([1, 1, 2])));
+}
+
+/// The functions of the tests of `CompressionStream`: `compressed(format, chunks)` gives the base64 of the output.
+const COMPRESS: &str = "const compressed = async (format, chunks) => {
+    const source = new ReadableStream({ start(c) { for (const chunk of chunks) c.enqueue(chunk); c.close() } })
+    const parts = await drain(source.pipeThrough(new CompressionStream(format)))
+    let binary = ''
+    for (const part of parts) for (const byte of part) binary += String.fromCharCode(byte)
+    return btoa(binary)
+}
+const line = new TextEncoder().encode('the quick brown fox jumps over the lazy dog. '.repeat(228).slice(0, 10240))
+";
+
+/// The bytes of the base64 text of a result, decompressed by `decoder`.
+fn inflated(text: &serde_json::Value, decoder: impl for<'a> FnOnce(&'a [u8]) -> Box<dyn std::io::Read + 'a>) -> (usize, Vec<u8>) {
+    let compressed = data_encoding::BASE64.decode(text.as_str().unwrap_or_else(|| panic!("not a text: {text}")).as_bytes()).unwrap();
+    let mut all = Vec::new();
+    std::io::Read::read_to_end(&mut decoder(&compressed), &mut all).unwrap();
+    (compressed.len(), all)
+}
+
+/// The line of `COMPRESS`, `times` times.
+fn lines(times: usize) -> Vec<u8> {
+    "the quick brown fox jumps over the lazy dog. ".repeat(228).as_bytes()[..10240].repeat(times)
+}
+
+#[test]
+fn compression_stream_deflate_raw_round_trips() {
+    let got = run(&format!("{COMPRESS}jobs.define('raw', () => attempt(() => compressed('deflate-raw', Array(20).fill(line))))\n"), "raw");
+    let (length, all) = inflated(&got["ok"], |bytes| Box::new(flate2::read::DeflateDecoder::new(bytes)));
+    assert!(all == lines(20), "the inflated bytes are the input");
+    assert!(length < all.len() * 3 / 10, "{length} bytes of {}", all.len());
+}
+
+#[test]
+fn deflate_and_gzip_have_their_headers() {
+    let got = run(
+        &format!(
+            "{COMPRESS}jobs.define('both', () => attempt(async () => [await compressed('deflate', [line]), await compressed('gzip', [line])]))\n"
+        ),
+        "both",
+    );
+    let head = |text: &serde_json::Value| data_encoding::BASE64.decode(text.as_str().unwrap().as_bytes()).unwrap()[..2].to_vec();
+    assert_eq!(head(&got["ok"][0])[0], 0x78, "{got}");
+    assert_eq!(head(&got["ok"][1]), [0x1f, 0x8b], "{got}");
+    assert!(inflated(&got["ok"][0], |bytes| Box::new(flate2::read::ZlibDecoder::new(bytes))).1 == lines(1));
+    assert!(inflated(&got["ok"][1], |bytes| Box::new(flate2::read::GzDecoder::new(bytes))).1 == lines(1));
+}
+
+#[test]
+fn an_unknown_format_is_a_type_error() {
+    let got = run(
+        "jobs.define('format', () => attempt(async () => {
+    return [await failure(async () => new CompressionStream('br')), await failure(async () => new CompressionStream()),
+        Object.prototype.toString.call(new CompressionStream('gzip')), typeof DecompressionStream]
+}))
+",
+        "format",
+    );
+    assert_eq!(got["ok"][0]["name"], "TypeError", "{got}");
+    assert_eq!(got["ok"][1]["name"], "TypeError", "{got}");
+    assert_eq!(got["ok"][2], "[object CompressionStream]", "{got}");
+    assert_eq!(got["ok"][3], "undefined", "{got}");
+}
+
+#[test]
+fn a_chunk_over_64_kib_is_compressed_in_pieces() {
+    let server = server(&format!(
+        "{COMPRESS}jobs.define('large', () => attempt(async () => {{
+    const large = new Uint8Array(1024 * 1024)
+    for (let i = 0; i < large.length; i++) large[i] = i % 251
+    return compressed('gzip', [large])
+}}))
+"
+    ));
+    let runtime = tokio_runtime();
+    let got = result(&server.job(&runtime, "large"), "large");
+    let (_, all) = inflated(&got["ok"], |bytes| Box::new(flate2::read::GzDecoder::new(bytes)));
+    let expected: Vec<u8> = (0..=250u8).cycle().take(1024 * 1024).collect();
+    assert!(all == expected, "the inflated bytes are the input");
+    let (_, pieces) = server.pool.compressors_for_tests();
+    assert!(pieces >= 16, "{pieces} pieces");
+}
+
+#[test]
+fn the_seventeenth_compressor_is_limit_exceeded() {
+    let got = run(
+        "jobs.define('many', () => attempt(async () => {
+    const open = []
+    for (let i = 0; i < 16; i++) open.push(new CompressionStream('gzip'))
+    const refused = await failure(async () => new CompressionStream('gzip'))
+    await open[0].writable.abort()
+    new CompressionStream('gzip')
+    return refused
+}))
+",
+        "many",
+    );
+    assert_eq!(got["ok"]["code"], "limit_exceeded", "{got}");
+}
+
+/// A cancel, an abort and a chunk that is no bytes free a compressor at once; the end of the call frees the rest.
+#[test]
+fn the_compressors_of_a_call_are_freed_at_its_end() {
+    let server = server(
+        "jobs.define('held', () => attempt(async () => {
+    const kept = new CompressionStream('gzip')
+    await new CompressionStream('gzip').writable.abort('no')
+    await new CompressionStream('deflate').readable.cancel('no')
+    const text = new ReadableStream({ start(c) { c.enqueue('text'); c.close() } })
+    const refused = await failure(() => drain(text.pipeThrough(new CompressionStream('deflate-raw'))))
+    await __test.wait('held')
+    return refused.name
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "held");
+    server.pool.wait_for_request_for_tests("wait:held");
+    assert_eq!(server.pool.compressors_for_tests().0, 1, "only the kept one is open");
+    server.pool.open_for_tests("held");
+    assert_eq!(result(&job, "held"), ok(serde_json::json!("TypeError")));
+    assert_eq!(server.pool.compressors_for_tests().0, 0);
+}
+
+/// The output of a compressor is memory of the call. Noise does not compress, so 512 chunks of 64 KiB that the job
+/// keeps are more than `CALL_MEMORY`.
+#[test]
+fn kept_compression_output_counts_in_the_memory_of_the_call() {
+    let server = server(
+        "jobs.define('keep', async () => {
+    const noise = crypto.getRandomValues(new Uint8Array(65536))
+    let left = 512
+    const source = new ReadableStream({ pull(c) { if (left-- > 0) c.enqueue(noise); else c.close() } })
+    const kept = await drain(source.pipeThrough(new CompressionStream('deflate-raw')))
+    return kept.length
+})
+",
+    );
+    let runtime = tokio_runtime();
+    assert_eq!(within_guard(&server.job(&runtime, "keep"), "keep"), Err(CallError::OutOfMemory));
 }
 
 /// B5: `Headers` is case insensitive, joins repeated values with a comma and a space, keeps `set-cookie` apart, iterates

@@ -63,6 +63,8 @@ pub(crate) struct OperationsParts {
     pub(crate) mail: Weak<MailService>,
     pub(crate) push: Weak<PushService>,
     pub(crate) convert: Weak<ferrobase_convert::service::Convert>,
+    /// The one thumbnail work of the instance: step 4 gives it to the pool of the new set.
+    pub(crate) thumbs: Arc<crate::thumbs_http::ThumbWork>,
     pub(crate) jobs: Weak<Jobs>,
     /// The after runner: the drain of an old pool waits for its runs on that pool.
     pub(crate) after: Weak<Jobs>,
@@ -111,6 +113,7 @@ struct Context {
     mail: Arc<MailService>,
     push: Arc<PushService>,
     convert: Arc<ferrobase_convert::service::Convert>,
+    thumbs: Arc<crate::thumbs_http::ThumbWork>,
     jobs: Arc<Jobs>,
     after: Arc<Jobs>,
     cron: Option<Arc<Cron>>,
@@ -639,6 +642,7 @@ impl Operations {
             mail: parts.mail.upgrade()?,
             push: parts.push.upgrade()?,
             convert: parts.convert.upgrade()?,
+            thumbs: parts.thumbs.clone(),
             jobs: parts.jobs.upgrade()?,
             after: parts.after.upgrade()?,
             cron: match &parts.cron {
@@ -1141,6 +1145,7 @@ impl Operations {
                 push: context.push.clone(),
                 channels: context.channels.clone(),
                 convert: context.convert.clone(),
+                thumbs: context.thumbs.clone(),
             };
             // The commits store the `after` runs of the served pool until the swap (ruling 4 of g88): the new pool
             // publishes its hooks only in the swap.
@@ -1341,6 +1346,15 @@ impl Operations {
         #[cfg(feature = "test-support")]
         if fault::is(OpFault::PanicAfterCommit) {
             std::panic::panic_any("the task of the operation panicked after the commit (test fault)");
+        }
+
+        // The build hooks of the new build (G67), after the swap: a request of the new build can come before they end. A
+        // failed hook does not change the result of the operation. A stop drops the run: that cuts the call, its
+        // transaction rolls back, there is no mark, and the next start runs the hook again.
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            () = pool.run_build_hooks() => {}
+            _ = stop.wait_for(|stopped| *stopped) => {}
         }
 
         // Step 7: the end of the release (the hold made it), then the drain of the old pool (ruling 30). A stop cuts the

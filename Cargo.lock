@@ -2317,12 +2317,14 @@ dependencies = [
  "ferrobase-log",
  "ferrobase-migrate",
  "ferrobase-testlog",
+ "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "hmac 0.13.0",
  "ipnet",
  "oxc_sourcemap",
  "peak_alloc",
+ "psl",
  "reqwest",
  "rquickjs",
  "rusqlite",
@@ -6729,6 +6731,21 @@ dependencies = [
  "tempfile",
  "unarray",
 ]
+
+[[package]]
+name = "psl"
+version = "2.1.284"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1efa97a61df3b3d545f834703de3e5557f9f3669f7795e66c7bbac012a89afe"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "psm"

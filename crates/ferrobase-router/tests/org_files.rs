@@ -179,8 +179,8 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     }
 
     // The default scheme and port, and other shard sizes.
-    // An org of two shared threads counts 2 × 64 + 2 × 2 × 16 = 192 MiB: 8192 MiB fits 42, below the default cap.
-    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 42\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
+    // An org of two shared threads counts (2 × 64 + 2 × 2 × 16) × 5/4 = 240 MiB: 8192 MiB fits 34, below the default cap.
+    let (_parent, root, settings) = world("", "[plans.basic]\n\n[shards]\ncap = 34\nset = { \"shard.org.sharedThreads\" = \"2\" }\n");
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
     let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
@@ -191,14 +191,14 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["serverCode.jobConcurrency"], "8");
     assert_eq!(set["serverCode.afterHookConcurrency"], "4");
 
-    // Two shared threads of 128 places: the route calls are half of the places, the `after` runs two for each thread
+    // Two shared threads of 102 places: the route calls are half of the places, the `after` runs two for each thread
     // (the core's rule of g105, `AFTER_RUNS_PER_THREAD`).
-    let sizes = "[plans.basic]\n\n[shards]\ncap = 42\nset = { \"shard.org.sharedThreads\" = \"2\", \"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
+    let sizes = "[plans.basic]\n\n[shards]\ncap = 34\nset = { \"shard.org.sharedThreads\" = \"2\",\"shard.org.sharedThreadMemoryMb\" = \"2048\" }\n";
     let (_parent, root, settings) = world("", sizes);
     private_file(&root.join("operator.env"), "");
     let plan = settings.plans["basic"].clone();
     let set = OrgFiles::set_of(&acme, &plan, &settings, &BTreeMap::new());
-    assert_eq!(set["routes.calls"], "128", "half of the 256 places of two shared threads");
+    assert_eq!(set["routes.calls"], "102", "half of the 204 places of two shared threads");
     assert_eq!(set["serverCode.afterHookConcurrency"], "4", "two for each shared thread");
     assert_eq!(set["serverCode.sharedIdleRuntimes"], "2");
 }
@@ -239,9 +239,11 @@ fn shown_value(shown: &Value, key: &str) -> Option<String> {
 }
 
 /// The plans of O2c and O2d: `slow` raises the limits and gives no backstop; `given` gives the backstops too.
-const BACKSTOP_PLANS: &str = "[plans.slow]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.transactionHookLimitMs\" = \"8000\" }\n\n\
+const BACKSTOP_PLANS: &str = "[plans.slow]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.transactionHookLimitMs\" = \"8000\", \
+                              \"serverCode.transactionLimitMs\" = \"5000\" }\n\n\
                               [plans.given]\nset = { \"serverCode.callLimitMs\" = \"60000\", \"serverCode.callWallLimitMs\" = \"70000\", \
-                              \"serverCode.transactionHookLimitMs\" = \"8000\", \"serverCode.hookWallLimitMs\" = \"9000\" }\n";
+                              \"serverCode.transactionHookLimitMs\" = \"8000\", \"serverCode.hookWallLimitMs\" = \"9000\", \
+                              \"serverCode.transactionLimitMs\" = \"5000\", \"serverCode.transactionWallLimitMs\" = \"6000\" }\n";
 
 /// The set of the org `acme` on the plan `plan` of [`BACKSTOP_PLANS`].
 fn backstop_set(plan: &str) -> BTreeMap<String, String> {
@@ -285,6 +287,24 @@ fn o2d_the_wall_limit_for_hooks_follows_the_transaction_limit_of_the_plan() {
     assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
 }
 
+/// O2e (G112): a `serverCode.transactionWallLimitMs` that the plan does not give follows the effective
+/// `serverCode.transactionLimitMs` (the core's own default rule), and the core takes the pair. A backstop that the plan
+/// gives wins. Mutation: a fixed ceiling of 3000 → 3000, and the core refuses the start.
+#[test]
+fn o2e_the_wall_limit_of_a_transaction_follows_the_transaction_limit_of_the_plan() {
+    let key = "serverCode.transactionWallLimitMs";
+    let set = backstop_set("slow");
+    assert_eq!(set.get(key).map(String::as_str), Some("5000"), "the plan's transaction limit");
+    let (started, shown) = core_show_of(&set);
+    assert!(started, "the core refuses the set: {set:?}");
+    assert_eq!(shown_value(&shown, key).as_deref(), Some("5000"), "{shown}");
+
+    // The twin: the plan's own backstop wins.
+    let set = backstop_set("given");
+    assert_eq!(set.get(key).map(String::as_str), Some("6000"));
+    assert!(core_show_of(&set).0, "the core refuses the set: {set:?}");
+}
+
 /// O2b (R-11-3): each S3 group gets its prefix when the plan or the env sources select S3 for it or give a key of it,
 /// and only then: the store value `s3`, a key of the group in the plan, a name of the group in the env. A store value
 /// `local` gives no prefix. The env case goes through the written files too.
@@ -325,7 +345,7 @@ fn o2_the_ceiling_defaults_are_those_of_the_core() {
     let config = dir.path().join("sizes.toml");
     private_file(
         &config,
-        "[serverCode]\nwriteRuntimes = 2\nsharedThreads = 1\nruntimeMemoryMb = 64\nsharedCallMemoryMb = 16\nsharedThreadMemoryMb = 64\n",
+        "[serverCode]\nwriteRuntimes = 2\nsharedThreads = 1\nruntimeMemoryMb = 64\nsharedCallMemoryMb = 16\nsharedThreadMemoryMb = 80\n",
     );
     let output = std::process::Command::new(ferrobase_bin())
         .args(["config", "show", "--json", "--public-url", "http://a.example.test", "--data"])

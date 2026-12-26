@@ -12,12 +12,14 @@ use crate::server_code;
 
 use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue};
 use bytes::Bytes;
-use ferrobase::page_frames::{FRAME_CALL_PERMITS, frame_policy};
+use ferrobase::page_frames::{FRAME_CALL_PERMITS, FRAME_QUEUE_LEN, FRAME_QUEUE_WAIT, FrameCalls, frame_policy};
 use ferrobase::routes_http::{AuthRouteCaller, RouteCaller, RouteService, RouteSettings, router};
 use ferrobase_auth::http::address::limit_key;
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
@@ -27,9 +29,10 @@ use ferrobase_data::{CollectionName, FrozenTimer, Op, PackageName, Row, Schema, 
 use ferrobase_js::FrameAncestors;
 use ferrobase_js::{Pool, PoolSettings};
 use ferrobase_sync::test_support::{CORE_SCHEMA, HANG_GUARD, test_id};
+use ferrobase_testlog::Capturing;
+use futures_util::FutureExt;
 use reqwest::header::{AUTHORIZATION, COOKIE, RETRY_AFTER};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
 /// Waits for `future`; a future that does not end in `HANG_GUARD` fails the test.
@@ -776,7 +779,7 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// The frame policy of `path` for the headers `headers` from `peer`, with a cap of its own that is free.
 async fn framed(scene: &Scene, path: &str, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<FrameAncestors> {
-    let calls = Semaphore::new(FRAME_CALL_PERMITS);
+    let calls = FrameCalls::default();
     guard("a frame policy", frame_policy(&scene.service, &calls, path, headers, peer)).await
 }
 
@@ -828,20 +831,70 @@ async fn a_page_with_no_peer_gives_none() {
     assert_eq!(framed(&scene, "/p/forms/x", &HeaderMap::new(), None).await, Some(FrameAncestors::None));
 }
 
-/// Ruling C1: at most `FRAME_CALL_PERMITS` frame calls run at one time. A page load that gets no permit at once gives
-/// `'none'` and calls no function (the function of `/p/counted/:token` writes one note for each run).
+/// The number of permits of `permits`, as `try_acquire_many` takes it.
+fn all(permits: usize) -> u32 {
+    u32::try_from(permits).unwrap()
+}
+
+/// Ruling C1 and G136: at most `FRAME_CALL_PERMITS` frame calls run at one time. A page load that gets no permit in
+/// `FRAME_QUEUE_WAIT` gives `'none'`, calls no function (the function of `/p/counted/:token` writes one note for each
+/// run) and logs `frame_calls_busy`. The clock of Tokio is paused while the test holds the permits.
 #[tokio::test]
-async fn a_frame_call_past_the_cap_gives_none_and_calls_no_function() {
+async fn a_page_load_past_the_queue_wait_gets_none_and_a_log() {
     let scene = Scene::start().await;
-    let calls = Semaphore::new(FRAME_CALL_PERMITS);
+    let calls = FrameCalls::default();
     let headers = HeaderMap::new();
-    let policy = || guard("a frame policy", frame_policy(&scene.service, &calls, "/p/counted/x", &headers, Some(LOOPBACK)));
-    assert_eq!(policy().await, Some(FrameAncestors::Any), "the positive control: a free permit runs the function");
+    let policy = || frame_policy(&scene.service, &calls, "/p/counted/x", &headers, Some(LOOPBACK));
+    assert_eq!(guard("a frame policy", policy()).await, Some(FrameAncestors::Any), "the positive control: a free permit");
     assert_eq!(scene.count("demo_notes"), 1, "the positive control: the function ran once");
-    let held = calls.try_acquire_many(u32::try_from(FRAME_CALL_PERMITS).unwrap()).unwrap();
-    assert_eq!(policy().await, Some(FrameAncestors::None), "no permit: no origin can frame the page");
+    let held = calls.places.try_acquire_many(all(FRAME_CALL_PERMITS)).unwrap();
+    let log = Capturing::start();
+    tokio::time::pause();
+    let mut load = pin!(policy());
+    assert_eq!(futures_util::poll!(load.as_mut()), Poll::Pending, "no permit: the page load waits for one");
+    tokio::time::advance(FRAME_QUEUE_WAIT - Duration::from_millis(1)).await;
+    assert_eq!(futures_util::poll!(load.as_mut()), Poll::Pending, "1 ms before the end of the wait");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert_eq!(load.as_mut().now_or_never(), Some(Some(FrameAncestors::None)), "the wait ended: no origin can frame the page");
+    tokio::time::resume();
+    let lines = log.named("frame_ancestors_failed");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].message.contains("frame_calls_busy"), "{lines:?}");
     assert_eq!(scene.count("demo_notes"), 1, "no permit: the function did not run");
+    assert_eq!(calls.queue.available_permits(), FRAME_QUEUE_LEN, "the load left the queue");
     drop(held);
-    assert_eq!(policy().await, Some(FrameAncestors::Any), "a free permit again runs the function");
+    assert_eq!(guard("a frame policy", policy()).await, Some(FrameAncestors::Any), "a free permit again runs the function");
     assert_eq!(scene.count("demo_notes"), 2);
+}
+
+/// G136: at most `FRAME_QUEUE_LEN` page loads wait. A load that finds the queue full gives `'none'` at its first poll.
+/// The log has at most one `frame_calls_busy` line each second, with the number of lines that it left out.
+#[tokio::test]
+async fn a_page_load_when_the_queue_is_full_gets_none_at_once() {
+    let scene = Scene::start().await;
+    let calls = FrameCalls::default();
+    let headers = HeaderMap::new();
+    let policy = || frame_policy(&scene.service, &calls, "/p/counted/x", &headers, Some(LOOPBACK));
+    let held = calls.places.try_acquire_many(all(FRAME_CALL_PERMITS)).unwrap();
+    let log = Capturing::start();
+    tokio::time::pause();
+    let mut waiting: Vec<_> = (0..FRAME_QUEUE_LEN).map(|_| Box::pin(policy())).collect();
+    for load in &mut waiting {
+        assert_eq!(futures_util::poll!(load.as_mut()), Poll::Pending, "a place of the queue");
+    }
+    for _ in 0..3 {
+        assert_eq!(policy().now_or_never(), Some(Some(FrameAncestors::None)), "the queue is full");
+    }
+    assert_eq!(log.named("frame_ancestors_failed").len(), 1, "one line in one second");
+    drop(waiting);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let queued = calls.queue.try_acquire_many(all(FRAME_QUEUE_LEN)).unwrap();
+    assert_eq!(policy().now_or_never(), Some(Some(FrameAncestors::None)), "the queue is full");
+    let lines = log.named("frame_ancestors_failed");
+    assert_eq!(lines.len(), 2, "a new second has a new line: {lines:?}");
+    assert_eq!(lines[1].field("skipped"), Some("2"), "{lines:?}");
+    assert_eq!(scene.count("demo_notes"), 0, "no load ran the function");
+    tokio::time::resume();
+    drop((held, queued));
+    assert_eq!(guard("a frame policy", policy()).await, Some(FrameAncestors::Any), "a free permit runs the function");
 }

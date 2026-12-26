@@ -107,10 +107,11 @@ fn attempt(
         // An insert has no `old` record; an update or a delete gets the row after the earlier ops of the batch on it
         // (`None` for a row that the user cannot read, or that an earlier op deleted).
         let read = database.guard_read(user, &ops, session.as_deref()).map_err(read_failure)?;
-        let checked = match session.as_mut() {
+        // A value above its `maxBytes` is refused first, before a guard gets a copy of it.
+        let checked = database.check_max_bytes(&ops).and_then(|()| match session.as_mut() {
             Some(held) => code.guard(held.as_mut(), user, origin, &ops, &read.olds),
             None => Ok(()),
-        };
+        });
         if let Err(refusal) = checked.and_then(|()| read.check_guards(user, origin, &ops)) {
             drop(session);
             return refused(database, (user, key), &ops, refusal);

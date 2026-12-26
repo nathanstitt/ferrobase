@@ -1,6 +1,6 @@
 //! The push devices (part 1e-7, Task 6): the private table `_push_devices` and the functions of `Auth` that use it.
 //! Time moves on the `TestClock` only. The ids are random by design: a test checks their form and that two differ.
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, io::Write as _, os::unix::fs::OpenOptionsExt as _, time::Duration};
 
 use ferrobase_auth::{
     AuthError,
@@ -64,7 +64,7 @@ async fn register_list_and_remove() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let a = auth.make_user("member").await;
     let now = auth.clock().now_ms();
-    let made = auth.auth().push_device_register(&a.id, ios(&t1(), "sandbox"), None).expect("register");
+    let made = auth.register_device(&a.id, ios(&t1(), "sandbox"), None).expect("register");
     assert_eq!(made.id.len(), 26);
     assert_eq!((made.platform.as_str(), made.environment.as_str()), ("ios", "sandbox"));
     assert_eq!((made.created_at, made.last_seen_at), (now, now));
@@ -84,9 +84,9 @@ async fn register_list_and_remove() {
 async fn the_same_token_keeps_its_row() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let a = auth.make_user("member").await;
-    let first = auth.auth().push_device_register(&a.id, ios(&t1(), "sandbox"), None).expect("register");
+    let first = auth.register_device(&a.id, ios(&t1(), "sandbox"), None).expect("register");
     auth.clock().advance(SECOND);
-    let second = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("again");
+    let second = auth.register_device(&a.id, ios(&t1(), "production"), None).expect("again");
     assert_eq!(second.id, first.id);
     assert_eq!(second.created_at, first.created_at);
     assert_eq!(second.last_seen_at, first.last_seen_at + 1000);
@@ -99,8 +99,8 @@ async fn the_same_token_keeps_its_row() {
 async fn a_token_moves_with_a_new_id() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (a, b) = (auth.make_user("member").await, auth.make_user("member").await);
-    let old = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("A");
-    let new = auth.auth().push_device_register(&b.id, ios(&t1(), "production"), None).expect("B");
+    let old = auth.register_device(&a.id, ios(&t1(), "production"), None).expect("A");
+    let new = auth.register_device(&b.id, ios(&t1(), "production"), None).expect("B");
     assert_ne!(new.id, old.id);
     assert!(auth.auth().push_devices(&a.id).expect("list").is_empty());
     assert!(!auth.auth().push_device_remove(Some(&a.id), &old.id).expect("A removes the old id"));
@@ -118,22 +118,22 @@ async fn the_21st_device_pushes_out_the_oldest() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (a, b) = (auth.make_user("member").await, auth.make_user("member").await);
     // The rows of B are older than each row of A: a global "oldest" would take one of them.
-    auth.auth().push_device_register(&b.id, android("other-0"), None).expect("B one");
-    auth.auth().push_device_register(&b.id, android("other-1"), None).expect("B two");
+    auth.register_device(&b.id, android("other-0"), None).expect("B one");
+    auth.register_device(&b.id, android("other-1"), None).expect("B two");
     auth.clock().advance(SECOND);
     for n in 0..20 {
-        auth.auth().push_device_register(&a.id, android(&format!("tok-{n}")), None).expect("register");
+        auth.register_device(&a.id, android(&format!("tok-{n}")), None).expect("register");
         auth.clock().advance(SECOND);
     }
     assert_eq!(rows_of(&auth, &a.id), 20);
-    auth.auth().push_device_register(&a.id, android("tok-20"), None).expect("the 21st");
+    auth.register_device(&a.id, android("tok-20"), None).expect("the 21st");
     assert_eq!(rows_of(&auth, &a.id), 20);
     assert_eq!(tokens(&auth, &b.id), BTreeSet::from(["other-0".to_string(), "other-1".to_string()]), "the rows of another user stay");
     let kept = tokens(&auth, &a.id);
     assert!(!kept.contains("tok-0"), "the oldest is gone");
     assert!(kept.contains("tok-1") && kept.contains("tok-20"));
     // The twin: a re-registration at the cap adds nothing and pushes nothing out.
-    auth.auth().push_device_register(&a.id, android("tok-1"), None).expect("again");
+    auth.register_device(&a.id, android("tok-1"), None).expect("again");
     assert_eq!(tokens(&auth, &a.id), kept);
 }
 
@@ -142,7 +142,7 @@ async fn the_21st_device_pushes_out_the_oldest() {
 async fn the_checks() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let a = auth.make_user("member").await;
-    let register = |device: NewPushDevice, topic: Option<&str>| auth.auth().push_device_register(&a.id, device, topic);
+    let register = |device: NewPushDevice, topic: Option<&str>| auth.register_device(&a.id, device, topic);
     let with = |platform: &str, token: &str, bundle: &str, environment: &str| NewPushDevice {
         platform: platform.into(),
         token: token.into(),
@@ -192,18 +192,18 @@ async fn an_upper_case_ios_token_is_stored_in_lower_case() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (a, b) = (auth.make_user("member").await, auth.make_user("member").await);
     let upper = "AB".repeat(32);
-    let first = auth.auth().push_device_register(&a.id, ios(&upper, "production"), None).expect("upper");
+    let first = auth.register_device(&a.id, ios(&upper, "production"), None).expect("upper");
     assert_eq!(tokens(&auth, &a.id), BTreeSet::from([t1()]));
-    let second = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("lower");
+    let second = auth.register_device(&a.id, ios(&t1(), "production"), None).expect("lower");
     assert_eq!(second.id, first.id, "the two cases are one device");
     assert_eq!(rows(&auth), 1);
-    let moved = auth.auth().push_device_register(&b.id, ios(&upper, "production"), None).expect("moved by the other case");
+    let moved = auth.register_device(&b.id, ios(&upper, "production"), None).expect("moved by the other case");
     assert_ne!(moved.id, first.id);
     assert!(tokens(&auth, &a.id).is_empty());
     assert_eq!(tokens(&auth, &b.id), BTreeSet::from([t1()]));
     // An Android token keeps its case: the two are two devices.
-    auth.auth().push_device_register(&a.id, android("Tok"), None).expect("android");
-    auth.auth().push_device_register(&a.id, android("tok"), None).expect("android");
+    auth.register_device(&a.id, android("Tok"), None).expect("android");
+    auth.register_device(&a.id, android("tok"), None).expect("android");
     assert_eq!(rows_of(&auth, &a.id), 2);
 }
 
@@ -212,8 +212,8 @@ async fn an_upper_case_ios_token_is_stored_in_lower_case() {
 async fn targets_skip_disabled_devices_and_users() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let a = auth.make_user("member").await;
-    let first = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("one");
-    let second = auth.auth().push_device_register(&a.id, android("tok-1"), None).expect("two");
+    let first = auth.register_device(&a.id, ios(&t1(), "production"), None).expect("one");
+    let second = auth.register_device(&a.id, android("tok-1"), None).expect("two");
     let users = [a.id.clone()];
     assert_eq!(auth.auth().push_targets(PushTargets::Users(&users), 10).expect("targets").len(), 2);
     assert_eq!(auth.auth().push_targets(PushTargets::Users(&users), 1).expect("limit").len(), 1);
@@ -222,7 +222,7 @@ async fn targets_skip_disabled_devices_and_users() {
     auth.clock().advance(SECOND);
     let now = auth.clock().now_ms();
     let one = Disable { id: first.id.clone(), token: Zeroizing::new(t1()), reason: "bad_token" };
-    assert_eq!(auth.auth().push_disable(now, &[one]).expect("disable"), 1);
+    assert_eq!(auth.auth().push_disable(now, &[one]).expect("disable").len(), 1);
     let live = auth.auth().push_targets(PushTargets::Users(&users), 10).expect("targets");
     assert_eq!(live.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), vec![second.id.as_str()]);
     assert!(auth.auth().push_targets(PushTargets::Devices(std::slice::from_ref(&first.id)), 10).expect("by id").is_empty());
@@ -248,21 +248,21 @@ async fn targets_skip_disabled_devices_and_users() {
 async fn a_disable_does_not_undo_a_new_registration() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let a = auth.make_user("member").await;
-    let device = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("register");
+    let device = auth.register_device(&a.id, ios(&t1(), "production"), None).expect("register");
     let started = auth.clock().now_ms();
     auth.clock().advance(SECOND);
-    auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("again");
+    auth.register_device(&a.id, ios(&t1(), "production"), None).expect("again");
     let disable = |token: &str| Disable { id: device.id.clone(), token: Zeroizing::new(token.to_string()), reason: "unregistered" };
-    assert_eq!(auth.auth().push_disable(started, &[disable(&t1())]).expect("disable"), 0);
+    assert_eq!(auth.auth().push_disable(started, &[disable(&t1())]).expect("disable").len(), 0);
     assert_eq!(view(&auth, &a.id, &device.id).disabled_at, None, "the row is live");
     // The twin: with no registration after the start, it is disabled; another token disables nothing.
     auth.clock().advance(SECOND);
     let later = auth.clock().now_ms();
-    assert_eq!(auth.auth().push_disable(later, &[disable(&"cd".repeat(32))]).expect("another token"), 0);
-    assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("disable"), 1);
+    assert_eq!(auth.auth().push_disable(later, &[disable(&"cd".repeat(32))]).expect("another token").len(), 0);
+    assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("disable").len(), 1);
     let after = view(&auth, &a.id, &device.id);
     assert_eq!((after.disabled_at, after.disabled_reason.as_deref()), (Some(later), Some("unregistered")));
-    assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("twice"), 0, "a disabled row is not disabled again");
+    assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("twice").len(), 0, "a disabled row is not disabled again");
 }
 
 /// D7b: a registration in the same millisecond as the start of the send is not undone; the twin: one millisecond before
@@ -271,13 +271,13 @@ async fn a_disable_does_not_undo_a_new_registration() {
 async fn a_disable_does_not_undo_a_registration_of_the_same_millisecond() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let a = auth.make_user("member").await;
-    let device = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("register");
+    let device = auth.register_device(&a.id, ios(&t1(), "production"), None).expect("register");
     let started = auth.clock().now_ms();
-    auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("again");
+    auth.register_device(&a.id, ios(&t1(), "production"), None).expect("again");
     let disable = Disable { id: device.id.clone(), token: Zeroizing::new(t1()), reason: "unregistered" };
-    assert_eq!(auth.auth().push_disable(started, std::slice::from_ref(&disable)).expect("disable"), 0);
+    assert_eq!(auth.auth().push_disable(started, std::slice::from_ref(&disable)).expect("disable").len(), 0);
     assert_eq!(view(&auth, &a.id, &device.id).disabled_at, None, "the row is live");
-    assert_eq!(auth.auth().push_disable(started + 1, &[disable]).expect("twin"), 1);
+    assert_eq!(auth.auth().push_disable(started + 1, &[disable]).expect("twin").len(), 1);
 }
 
 /// D8: a registration clears a disable.
@@ -285,13 +285,13 @@ async fn a_disable_does_not_undo_a_registration_of_the_same_millisecond() {
 async fn a_registration_clears_a_disable() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let a = auth.make_user("member").await;
-    let device = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("register");
+    let device = auth.register_device(&a.id, ios(&t1(), "production"), None).expect("register");
     auth.clock().advance(SECOND);
     let now = auth.clock().now_ms();
     let disable = Disable { id: device.id.clone(), token: Zeroizing::new(t1()), reason: "bad_token" };
-    assert_eq!(auth.auth().push_disable(now, &[disable]).expect("disable"), 1);
+    assert_eq!(auth.auth().push_disable(now, &[disable]).expect("disable").len(), 1);
     assert!(view(&auth, &a.id, &device.id).disabled_at.is_some());
-    auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("again");
+    auth.register_device(&a.id, ios(&t1(), "production"), None).expect("again");
     let after = view(&auth, &a.id, &device.id);
     assert_eq!((after.disabled_at, after.disabled_reason), (None, None));
     assert_eq!(auth.auth().push_targets(PushTargets::Users(std::slice::from_ref(&a.id)), 10).expect("targets").len(), 1);
@@ -303,9 +303,9 @@ async fn a_registration_clears_a_disable() {
 async fn a_deleted_user_loses_the_devices() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (a, b) = (auth.make_user("member").await, auth.make_user("member").await);
-    auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("A one");
-    auth.auth().push_device_register(&a.id, android("tok-1"), None).expect("A two");
-    auth.auth().push_device_register(&b.id, android("tok-2"), None).expect("B");
+    auth.register_device(&a.id, ios(&t1(), "production"), None).expect("A one");
+    auth.register_device(&a.id, android("tok-1"), None).expect("A two");
+    auth.register_device(&b.id, android("tok-2"), None).expect("B");
     assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id)), (2, 1));
     let cli = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
     ferrobase_auth::ops::user_delete(auth.auth(), &cli, &a.id).expect("delete the user");
@@ -321,8 +321,8 @@ async fn signing_out_everywhere_deletes_the_devices() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (a, b, c) = (auth.make_user("member").await, auth.make_user("member").await, auth.make_user("member").await);
     for (number, user) in [&a, &b, &c].into_iter().enumerate() {
-        auth.auth().push_device_register(&user.id, android(&format!("tok-{number}")), None).expect("a device");
-        auth.auth().push_device_register(&user.id, ios(&format!("{number:064x}"), "production"), None).expect("a device");
+        auth.register_device(&user.id, android(&format!("tok-{number}")), None).expect("a device");
+        auth.register_device(&user.id, ios(&format!("{number:064x}"), "production"), None).expect("a device");
     }
     assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (2, 2, 2));
 
@@ -343,13 +343,33 @@ async fn account_recovery_by_an_operator_deletes_the_devices() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (a, b, c) = (auth.make_user("member").await, auth.make_user("member").await, auth.make_user("member").await);
     for (number, user) in [&a, &b, &c].into_iter().enumerate() {
-        auth.auth().push_device_register(&user.id, android(&format!("tok-{number}")), None).expect("a device");
+        auth.register_device(&user.id, android(&format!("tok-{number}")), None).expect("a device");
     }
     let cli = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
     ferrobase_auth::ops::user_set_password(auth.auth(), &cli, &a.id, "a new long password of the user").await.expect("a password");
     assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (0, 1, 1));
     ferrobase_auth::ops::user_reset_mfa(auth.auth(), &cli, &b.id).expect("an MFA reset");
     assert_eq!((rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (0, 1));
+}
+
+/// The secrets reset of a stopped server ends each session: each device goes with them.
+#[tokio::test]
+async fn a_secrets_reset_removes_the_devices() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let a = auth.make_user("member").await;
+    auth.register_device(&a.id, android("tok-1"), None).expect("a device");
+    assert_eq!(rows(&auth), 1);
+    let stopped = auth.stop().await;
+    let key = stopped.data_dir().join("secret.key");
+    std::fs::remove_file(&key).expect("the old key file goes");
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&key).expect("the key file");
+        file.write_all(&[3_u8; 32]).expect("another key: the key is lost");
+    }
+    let (db, clock) = stopped.open_database();
+    ferrobase_auth::ops::reset_secrets(stopped.data_dir(), &db, &clock, &[]).expect("the reset");
+    let left: i64 = db.auth_read(|conn| conn.query_row("SELECT count(*) FROM _push_devices", [], |r| r.get(0))).expect("the count");
+    assert_eq!(left, 0);
 }
 
 /// The hand-written `Debug` of the input and the rows holds no token.
@@ -360,7 +380,7 @@ async fn debug_texts_hold_no_token() {
     let device = ios(&t1(), "production");
     let shown = format!("{device:?}");
     assert!(shown.contains("NewPushDevice") && !shown.contains("abab"), "{shown}");
-    let registered = auth.auth().push_device_register(&a.id, device, None).expect("register");
+    let registered = auth.register_device(&a.id, device, None).expect("register");
     let rows = auth.auth().push_targets(PushTargets::Users(std::slice::from_ref(&a.id)), 10).expect("targets");
     assert_eq!(rows.len(), 1);
     let shown = format!("{:?}", rows[0]);
@@ -375,7 +395,7 @@ async fn debug_texts_hold_no_token() {
 async fn the_operator_removes_any_row() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let (a, b) = (auth.make_user("member").await, auth.make_user("member").await);
-    let device = auth.auth().push_device_register(&a.id, android("tok-1"), None).expect("register");
+    let device = auth.register_device(&a.id, android("tok-1"), None).expect("register");
     assert!(!auth.auth().push_device_remove(Some(&b.id), &device.id).expect("another user"));
     assert_eq!(rows(&auth), 1);
     assert!(auth.auth().push_device_remove(None, &device.id).expect("operator"));

@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 use crate::capture::{HookedChange, hooked_changes};
 use crate::database::{CommitTools, Feed, WriteError, write_storage};
-use crate::hook_input::{Part, context_text};
+use crate::hook_input::{Part, RowTexts, context_text, row_texts};
 use crate::jobs::{AfterRow, insert_after_on, new_after_id};
 use crate::names::{CollectionName, PackageName};
 use crate::session::{HookAuthority, Operation, Origin, RecordChange, WriteSource};
@@ -68,12 +68,14 @@ pub(crate) fn authority_text(authority: HookAuthority) -> &'static str {
 }
 
 /// The `origin` text of the context of an `after` run: the same text as `lease::source_text` of the JS runtime
-/// (`client`, `server` or `hook`). The runner checks the text again and fails closed on a text that it does not know.
+/// (`client`, `server`, `hook` or `offboard`). The runner checks the text again and fails closed on a text that it does
+/// not know.
 pub(crate) fn source_text(source: WriteSource) -> &'static str {
     match source {
         WriteSource::Client => "client",
         WriteSource::Server => "server",
         WriteSource::Hook => "hook",
+        WriteSource::Offboard => "offboard",
     }
 }
 
@@ -89,25 +91,20 @@ fn user_value(user: &crate::scalar::User) -> Json {
     })
 }
 
-/// The payload of the run of `hook` for one change: `record`, `old` (for an update only), `user`, `authority`, `origin`,
-/// `seq`, `chain`, `depth`, `request_id`, `hook`, and `texts` when a row has a `json` value. Each `json` value keeps its
-/// stored text, and no value of it is built (`hook_input`). `chain` and `depth` are those of the commit: the writes of
-/// the run are one level deeper, with the collection of the change added to the chain.
-fn payload_text(
-    change: &RecordChange,
-    origin: &Origin,
-    authority: HookAuthority,
-    seq: u64,
-    hook: &HookRef,
-) -> Result<String, serde_json::Error> {
+/// The row values of one change as JSON texts (`hook_input::row_texts`): `record`, `old` for an update only, and the
+/// `texts` of their `json` values.
+fn change_values(change: &RecordChange) -> Result<RowTexts, serde_json::Error> {
     // The record of a delete is its last row, as the listener of the JS runtime gives it.
     let record = change.record.as_ref().or(change.old.as_ref());
-    let mut parts = vec![("record", Part::Row(record))];
-    if change.operation == Operation::Update {
-        parts.push(("old", Part::Row(change.old.as_ref())));
-    }
+    row_texts(record, (change.operation == Operation::Update).then_some(change.old.as_ref()))
+}
+
+/// The payload of the run of `hook` for one change, without its row values: `user`, `authority`, `origin`, `seq`,
+/// `chain`, `depth`, `request_id` and `hook`. `chain` and `depth` are those of the commit: the writes of the run are one
+/// level deeper, with the collection of the change added to the chain.
+fn payload_text(origin: &Origin, authority: HookAuthority, seq: u64, hook: &HookRef) -> Result<String, serde_json::Error> {
     let chain = origin.chain.iter().map(|name| Json::String(name.to_string())).collect();
-    parts.extend([
+    context_text(&[
         ("user", Part::Value(origin.caller.as_ref().map_or(Json::Null, user_value))),
         ("authority", Part::Value(Json::String(authority_text(authority).to_string()))),
         ("origin", Part::Value(Json::String(source_text(origin.source).to_string()))),
@@ -116,8 +113,7 @@ fn payload_text(
         ("depth", Part::Value(json!(origin.depth))),
         ("request_id", Part::Value(Json::String(origin.request_id.clone()))),
         ("hook", Part::Value(json!({ "ordinal": hook.ordinal, "fingerprint": hook.fingerprint }))),
-    ]);
-    context_text(&parts)
+    ])
 }
 
 /// The chain of the runs of a commit for the log: the chain of the commit and the collection of the first run.
@@ -137,10 +133,11 @@ fn log_skipped(collection: &CollectionName, operation: Operation, origin: &Origi
     );
 }
 
-/// One run before its row: the collection of its change, the change, and its hook.
+/// One run before its row: the collection and the operation of its change, the values of its change, and its hook.
 struct Run<'a> {
     collection: &'a CollectionName,
-    change: &'a RecordChange,
+    operation: Operation,
+    values: &'a RowTexts,
     hook: &'a HookRef,
 }
 
@@ -173,7 +170,15 @@ pub(crate) fn write_rows(
     let mut changes = Vec::new();
     for hooked in hooked_changes(feed, commit.schema, |collection| feed.after.has_collection(collection)) {
         match hooked {
-            HookedChange::Read { collection, change } => changes.push((collection, change)),
+            HookedChange::Read { collection, change } => {
+                if feed.after.hooks_of(&collection, change.operation).is_empty() {
+                    continue;
+                }
+                match change_values(&change) {
+                    Ok(values) => changes.push((collection, change.operation, values)),
+                    Err(_) => log_skipped(&collection, change.operation, origin, seq),
+                }
+            }
             HookedChange::Unreadable { collection, operation } => {
                 if !feed.after.hooks_of(&collection, operation).is_empty() {
                     log_skipped(&collection, operation, origin, seq);
@@ -183,15 +188,15 @@ pub(crate) fn write_rows(
     }
     let runs: Vec<Run<'_>> = changes
         .iter()
-        .flat_map(|(collection, change)| {
-            feed.after.hooks_of(collection, change.operation).iter().map(move |hook| Run { collection, change, hook })
+        .flat_map(|(collection, operation, values)| {
+            feed.after.hooks_of(collection, *operation).iter().map(move |hook| Run { collection, operation: *operation, values, hook })
         })
         .collect();
     let Some(first) = runs.first() else { return Ok(0) };
     if origin.depth >= commit.depth_limit {
         tracing::error!(
             collection = %first.collection,
-            operation = first.change.operation.as_str(),
+            operation = first.operation.as_str(),
             seq,
             request_id = %origin.request_id,
             depth = origin.depth,
@@ -204,15 +209,19 @@ pub(crate) fn write_rows(
     }
     for (index, run) in runs.iter().enumerate() {
         let index = u32::try_from(index).map_err(|e| write_storage(format!("the commit {seq} has too many after runs: {e}")))?;
-        let payload = payload_text(run.change, origin, authority, number, run.hook)
+        let payload = payload_text(origin, authority, number, run.hook)
             .map_err(|e| write_storage(format!("the context of an after run does not convert to JSON: {e}")))?;
         let row = AfterRow {
-            package: run.hook.package.as_str().to_string(),
-            name: format!("{}:{}:{}", run.collection, run.change.operation.as_str(), run.hook.ordinal),
-            payload,
+            package: run.hook.package.as_str(),
+            name: &format!("{}:{}:{}", run.collection, run.operation.as_str(), run.hook.ordinal),
+            payload: &payload,
+            record: &run.values.record,
+            old: run.values.old.as_deref(),
+            texts: run.values.texts.as_deref(),
         };
         let id = new_after_id(number, index, commit.seed, commit.next_id);
-        insert_after_on(tx, &row, origin, at, &id).map_err(|error| WriteError::Storage(error.message))?;
+        insert_after_on(tx, &row, origin, at, &id)
+            .map_err(|error| WriteError::Storage(format!("an after run could not be stored: {error}")))?;
     }
     Ok(runs.len())
 }
@@ -231,6 +240,7 @@ mod tests {
         assert_eq!(source_text(WriteSource::Client), "client");
         assert_eq!(source_text(WriteSource::Server), "server");
         assert_eq!(source_text(WriteSource::Hook), "hook");
+        assert_eq!(source_text(WriteSource::Offboard), "offboard");
     }
 
     /// The stored user has the values of `lease::user_value` of the JS runtime (merge item M1), which the runner checks

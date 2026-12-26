@@ -63,7 +63,7 @@ fn f2_each_option_is_checked() {
         (file(r#""public": false, "maxBytes": null, "types": [], "thumbs": ["1x1", "2x2", "3x3", "4x4", "5x5"]"#), "at most 4"),
         (file(&format!(r#"{NONE}, "default": "01J00000000000000000000000""#)), "cannot have a default"),
         (r#"{"type": "text", "required": false, "public": true}"#.to_string(), "only for a field of type file"),
-        (r#"{"type": "int", "required": false, "maxBytes": null}"#.to_string(), "only for a field of type text or file"),
+        (r#"{"type": "int", "required": false, "maxBytes": null}"#.to_string(), "only for a field of type text, json or file"),
         (r#"{"type": "text", "required": false, "types": []}"#.to_string(), "only for a field of type file"),
         (r#"{"type": "text", "required": false, "thumbs": []}"#.to_string(), "only for a field of type file"),
     ];

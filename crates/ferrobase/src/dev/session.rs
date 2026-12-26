@@ -58,8 +58,8 @@ use super::site::DevSite;
 use super::symbolicate::NativeMaps;
 use super::watcher::{WatchControl, WatchRoots, companion_roots};
 use crate::backend::{
-    AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_control,
-    start_backend_with,
+    AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, SharedWork, StartFailure, Stop, StopError, schema_pending,
+    start_backend_control, start_backend_with,
 };
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
@@ -814,6 +814,8 @@ struct Shared {
     /// The files service of the backend that runs, for the file routes; `None` while no backend runs (no file is found).
     /// It changes with the pool, at the same places.
     files: Arc<RwLock<Option<Arc<Files>>>>,
+    /// The one thumbnail work of the session: the file routes of each listener and each backend share it.
+    thumbs: Arc<crate::thumbs_http::ThumbWork>,
     /// What the v1 data API of the backend that runs works on; `None` while no backend runs (the answer is 503). It
     /// changes with the pool, at the same places.
     data: Arc<RwLock<Option<crate::data_http::ApiBackend>>>,
@@ -1044,8 +1046,8 @@ pub struct DevSession {
     last_version: String,
     /// The settings of each start of a backend, and the inputs of its auth service (part 1c).
     settings: Settings,
-    /// The one convert service of the session: each backend start shares it.
-    convert: Arc<ferrobase_convert::service::Convert>,
+    /// The one convert service and thumbnail work of the session: each backend start shares them.
+    work: SharedWork,
     auth: Arc<AuthInputs>,
     /// The layers of the start (the flags, the env, the file): each backend start resolves the settings of the packages
     /// from them again, so a package or a setting key that the session adds gets its value and its checks.
@@ -1305,6 +1307,43 @@ fn read_site(site: &RwLock<DevSite>) -> std::sync::RwLockReadGuard<'_, DevSite> 
     site.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What the layer of the dev router needs to answer a request of another site with a file of `public/` (G117).
+struct OpenFiles {
+    site: Arc<RwLock<DevSite>>,
+    secret: Arc<SessionSecret>,
+    top_level: TopLevel,
+}
+
+impl OpenFiles {
+    /// The answer for a request that [`guard::check`] refused: a file of `public/` from the site, as `serve` answers
+    /// it, when the request is a GET or a HEAD, passes [`guard::check_open`] and has no path of a package (`serve` gives
+    /// a package path to the package first, and a package path keeps both checks). `None`: the refusal stands. The
+    /// router never runs, so no route gets the request. An answer of the site with no mark of a file of `public/` is
+    /// 403 (fail closed; the one read lock makes it a case that does not occur).
+    ///
+    /// A path of a route of the dev router or of a native engine (`/api/<package>/x`, `/message`, a bundle) gets the
+    /// file here, where a request of the dev page gets the route. This difference is accepted: no route runs for another
+    /// site, and the bytes are public. A check of each route here would be a second list of the routes.
+    fn public_file(&self, request: &Request, lists: &Lists, peer: std::net::IpAddr) -> Option<Response> {
+        let (method, uri, headers) = (request.method(), request.uri(), request.headers());
+        if method != Method::GET && method != Method::HEAD {
+            return None;
+        }
+        if guard::check_open(headers, lists, peer).is_err() || self.top_level.owns(method, headers, uri.path()) {
+            return None;
+        }
+        let site = read_site(&self.site);
+        if !site.is_public_file(uri.path()) {
+            return None;
+        }
+        let response = site.respond(method, uri, headers, &self.secret);
+        if response.extensions().get::<guard::PublicFile>().is_none() {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        }
+        Some(response)
+    }
+}
+
 /// What `--seed` seeds (plan 4d, ruling 21): the environment from `--env`, else `seed.env`, else `dev`. An app that no
 /// package seeds gets one `warn` line and no seeding.
 fn seed_on_start(
@@ -1349,14 +1388,14 @@ fn spawn_start(
     data: &Path,
     auth: &Arc<AuthInputs>,
     settings: &Settings,
-    convert: &Arc<ferrobase_convert::service::Convert>,
+    work: &SharedWork,
     threads: &BackendThreads,
     lock: &Arc<DataDirLock>,
     counts: &Arc<ferrobase_js::EngineCounts>,
 ) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
     #[cfg(feature = "test-support")]
     let hook = threads.next_start();
-    let (data, auth, settings, convert, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), convert.clone(), counts.clone());
+    let (data, auth, settings, work, counts) = (data.to_path_buf(), auth.clone(), settings.clone(), work.clone(), counts.clone());
     let starting = threads.starting.clone();
     let started = ferrobase_log::spawn_blocking(move || {
         // The same `info` event of the settings of server code as the start of `serve` and `test-server`, at each backend
@@ -1368,7 +1407,7 @@ fn spawn_start(
             Ok(()) => None,
             Err(hook) => hook.run()?,
         };
-        start_backend_with(&inputs, &data, &auth, &settings, &counts, &convert, |database| {
+        start_backend_with(&inputs, &data, &auth, &settings, &counts, &work, |database| {
             let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
             starting.retain(|known| known.strong_count() > 0);
             starting.push(Arc::downgrade(database));
@@ -1559,6 +1598,8 @@ impl DevSession {
         let layers = crate::serve_settings::layers(&data, Some(&app), None, &settings.auth)?;
         let package_layers = layers.clone();
         let mut auth_inputs = crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?;
+        settings.server_code.public_url = Some(auth_inputs.settings.public_url.clone());
+        settings.server_code.development = true;
         let rust = crate::rust_packages_of(&settings)?;
         // The operator packages of the data directory are in the set (ruling 36 of plan 4c). The npm ones load from the tree
         // of the lock: an operation with no server that died can leave another tree, which is made again here (the session
@@ -1633,7 +1674,8 @@ impl DevSession {
         // One convert service for the whole session: a reload of the backend keeps its places. `dev` reads no `convert.*`
         // key (`dev_registry` ignores them), so it has the settings of `Settings`, the defaults.
         let convert = Arc::new(crate::convert_settings::service_of(settings.convert)?);
-        let mut backend = spawn_start(inputs.clone(), &data, &auth, &settings, &convert, &threads, &lock, &counts)
+        let work = SharedWork { convert, thumbs: Arc::new(crate::thumbs_http::ThumbWork::new()) };
+        let mut backend = spawn_start(inputs.clone(), &data, &auth, &settings, &work, &threads, &lock, &counts)
             .await
             .map_err(StartFailure::into_error)?;
         // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
@@ -1729,6 +1771,7 @@ impl DevSession {
             hub: Arc::new(HubSlot::new(HubState::Running(backend.hub.clone()), stop_limit.clone())),
             pool,
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
+            thumbs: work.thumbs.clone(),
             data: Arc::new(RwLock::new(Some(api_backend_of(&backend)))),
             rust,
             help_values: Arc::new(RwLock::new(help_values)),
@@ -1773,7 +1816,7 @@ impl DevSession {
             roots_pending: false,
             inputs,
             settings,
-            convert,
+            work,
             auth,
             package_layers,
             listeners: kept_listeners,
@@ -1850,6 +1893,13 @@ impl DevSession {
     #[must_use]
     pub fn stock_sockets(&self) -> Arc<StockSockets> {
         self.shared.native.stock.clone()
+    }
+
+    /// The thumbnail work of the file routes: a test reads its counters to see that server code shares it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn thumb_work_for_tests(&self) -> Arc<crate::thumbs_http::ThumbWork> {
+        self.shared.thumbs.clone()
     }
 
     /// The turns of the loop, in order. A test hook.
@@ -1985,6 +2035,7 @@ impl DevSession {
                 &self.settings.files,
                 Arc::new(ferrobase_data::SystemClock),
             )
+            .with_thumbs(shared.thumbs.clone())
             .with_plain_http(shared.plain_http.clone()),
         );
         let file_routes = files_http::router(file_service.clone());
@@ -2024,6 +2075,7 @@ impl DevSession {
             .with_operator(Arc::new(crate::operator_http::OperatorService::new(operator_auth))),
         ));
         let lists = Arc::new(lists);
+        let open = Arc::new(OpenFiles { site: shared.site.clone(), secret: shared.secret.clone(), top_level: top_level.clone() });
         let router = Router::new()
             .merge(routes)
             .merge(file_routes)
@@ -2156,19 +2208,33 @@ impl DevSession {
             })
             .layer(middleware::from_fn(move |request: Request, next: Next| {
                 let lists = lists.clone();
+                let open = open.clone();
                 async move {
                     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(peer)| peer.ip());
+                    // A file download answers as `serve` does (G117): another site may load it.
+                    let file_route = guard::is_file_route(request.method(), request.uri().path());
+                    let check = if file_route { guard::check_open } else { guard::check };
                     let mut response = match peer {
-                        Some(peer) => match guard::check(request.headers(), &lists, peer) {
+                        Some(peer) => match check(request.headers(), &lists, peer) {
                             Ok(()) => next.run(request).await,
-                            Err(status) => status.into_response(),
+                            // The router never gets a request of another site that is not a file route: a file of
+                            // `public/` answers it from the site, or it is refused.
+                            Err(status) => open.public_file(&request, &lists, peer).unwrap_or_else(|| status.into_response()),
                         },
                         None => {
                             tracing::error!("a request of the dev server has no peer address: it is refused");
                             StatusCode::INTERNAL_SERVER_ERROR.into_response()
                         }
                     };
-                    guard::protect(response.headers_mut());
+                    // A package or a native answer keeps the resource policy; only the site marks a file of `public/`.
+                    // A file download keeps its own policy: only a file of `public/` gets the frame headers.
+                    if response.extensions().get::<guard::PublicFile>().is_some() {
+                        guard::protect_public(response.headers_mut());
+                    } else if file_route {
+                        guard::protect_open(response.headers_mut());
+                    } else {
+                        guard::protect(response.headers_mut());
+                    }
                     response
                 }
             }));
@@ -3001,7 +3067,7 @@ impl DevSession {
     /// the text of the panic.
     fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
         // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
-        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.convert, &self.threads, &self.lock, &self.counts)
+        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.work, &self.threads, &self.lock, &self.counts)
     }
 
     /// Puts `backend` (started with `inputs`) into the slot of the router, with its `/api/` routes and its control socket

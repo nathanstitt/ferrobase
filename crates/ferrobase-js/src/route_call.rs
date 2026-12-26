@@ -537,7 +537,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
     };
     let app = |status: u16| error_response(status, code, message.clone(), field.clone(), reason.clone());
     match code.as_str() {
-        "rejected" | "invalid_row" | "invalid_code" => app(400),
+        "rejected" | "invalid_row" | "invalid_code" | "row_too_large" | "answer_too_large" => app(400),
         "invalid_token" | "token_expired" | "session_ended" => app(401),
         "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
         // The refusals of `ctx.auth.users.ensure` and `ctx.auth.sessions.start` keep the status of the auth service.
@@ -551,7 +551,9 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "conflict" | "write_conflict" => app(409),
         "too_large" | "write_too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
-        "server_busy" | "hook_timeout" => with_retry_after(503, app(503)),
+        "server_busy" => with_retry_after(503, app(503)),
+        // No `Retry-After`: the hook limits count CPU time, so the same request passes the same limit again.
+        "hook_timeout" => app(503),
         "read_only" => with_wait(503, app(503), READ_ONLY_RETRY_AFTER_SECONDS),
         _ => server_error(),
     }
@@ -809,11 +811,12 @@ mod tests {
         }
     }
 
-    /// Minor 6 and ruling 13: a 503 and a 429 carry `retryAfter`; the other answers do not.
+    /// Minor 6 and ruling 13: a 503 and a 429 carry `retryAfter`; the other answers do not. A 503 of `hook_timeout` does
+    /// not either: a repeat passes the same CPU limit again.
     #[test]
     fn a_503_and_a_429_have_retry_after_and_the_others_have_none() {
         assert_eq!(answer(&thrown("server_busy")), (503, "server_busy".to_string(), Some(1)));
-        assert_eq!(answer(&thrown("hook_timeout")), (503, "hook_timeout".to_string(), Some(1)));
+        assert_eq!(answer(&thrown("hook_timeout")), (503, "hook_timeout".to_string(), None));
         assert_eq!(answer(&thrown("rate_limited")), (429, "rate_limited".to_string(), Some(1)));
         assert_eq!(answer(&thrown("not_found")), (404, "not_found".to_string(), None));
         assert_eq!(answer(&CallError::OutOfMemory), (500, "server_error".to_string(), None));

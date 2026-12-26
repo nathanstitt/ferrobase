@@ -53,6 +53,7 @@ async fn send(State(cx): State<Arc<PackageContext>>, Json(body): Json<SendBody>)
         badge: None,
         sound: None,
         collapse_key: body.collapse_key,
+        tag: None,
         ttl_seconds: None,
     };
     match push.send(request).await {

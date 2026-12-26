@@ -170,17 +170,9 @@ pub fn call_runtime_end(code: &str) -> (Vec<ferrobase_js::RawRegistration>, Call
 /// The input of a call: an empty context object.
 pub const NO_INPUT: &str = "{}";
 
-/// JS that makes QuickJS drop a promise job at the memory limit, every time, when `resolve` is true: `gate` has one
-/// reaction, the heap is then filled to less free memory than the job entry of that reaction needs (about 120 bytes),
-/// and `resolve()` queues it. `JS_EnqueueJob` fails there and leaves the out-of-memory error in the context, but
-/// `resolve` returns as if it queued the job. The code then frees the fill and awaits `after`, which never settles.
-/// With `resolve` false nothing is dropped and `after` stays pending: the control case.
-///
-/// Each allocation of the fill is small (an object and its property array, then a short string), so each one that
-/// fails leaves less free memory than an error object needs, and QuickJS throws `null`, which `catch` catches. A large
-/// allocation that fails can leave room for the error object, and that `InternalError` is uncatchable. Each level ends
-/// at its first failed allocation, with less free memory than that allocation: nodes, then short strings in slots
-/// that exist before the fill (no container grows), so the free memory is less than about 60 bytes.
+/// JS that fills the heap inside `try`, then queues a promise job when `resolve` is true, frees the fill and awaits a
+/// promise that never settles. Before G125 QuickJS threw `null` at the limit, which `catch` took, and dropped the job
+/// that did not fit. Now the first refusal ends the script.
 pub fn dropped_job(resolve: bool) -> String {
     let resolve = if resolve { "resolve()\n" } else { "" };
     format!(
@@ -886,11 +878,17 @@ pub fn shared_settings(threads: usize, places: usize) -> PoolSettings {
         server_sessions: 1,
         shared_threads: threads,
         shared_call_memory_bytes: CALL_MEMORY,
-        shared_thread_memory_bytes: places * CALL_MEMORY,
+        shared_thread_memory_bytes: thread_memory(places),
         turn_limit: Duration::from_secs(3600),
         after_calls: 1000,
         ..PoolSettings::default()
     }
+}
+
+/// The memory of a shared thread with room for `places` runtimes of `CALL_MEMORY` that have a loaded size of at most
+/// 2 MiB (G125). Up to 9 places, the settings give the same count of places.
+pub fn thread_memory(places: usize) -> usize {
+    places * ferrobase_js::place_bytes(0, CALL_MEMORY) + (places * 2 * 1024 * 1024).min(CALL_MEMORY)
 }
 
 /// The tokio runtime of a test of the shared threads: the calls run on it, and the test thread waits on their results.

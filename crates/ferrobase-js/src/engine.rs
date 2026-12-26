@@ -16,11 +16,11 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{HookTimer, PackageName, SystemTimer};
+use ferrobase_data::{HookKind, HookTimer, PackageName, SystemTimer};
 use rquickjs::object::Property;
 use rquickjs::{
     Array, ArrayBuffer, AsyncContext, AsyncRuntime, Ctx, Function, Module, Object, Persistent, Promise, Value, promise::PromiseState,
@@ -29,6 +29,8 @@ use rquickjs::{
 use crate::bundle::{RUNTIME_MODULE, instance_of};
 use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf, end_after};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
+use crate::heap::{CountingAllocator, Heap};
+use crate::resolver::ImportTable;
 use crate::runtime::{
     Budget, Control, JS_STACK_BYTES, Message, Open, Settle, Start, State, load_error, note_kept, rejection_tracker, set_natives,
     set_package_natives,
@@ -80,7 +82,8 @@ pub(crate) enum Fired {
     Load,
     /// The owner cut the call.
     Cut,
-    /// The answers of the call that wait in the mailbox went over its memory limit (the M5 ruling).
+    /// The answers of the call that wait in the mailbox went over its memory limit (the M5 ruling), or the heap of the
+    /// runtime refused an allocation (G125).
     Memory,
     /// The owner is dropped.
     Stop,
@@ -221,18 +224,23 @@ impl Ends {
     }
 }
 
-/// The interrupt handler of one runtime: true (stop) when the stop flag is set, when the owner cut the call that runs,
-/// or when one end of the runtime is past. It reads only the ends of its own runtime, and the CPU clock of its own
-/// thread, only through the cheap check of [`CpuEnd`].
-fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bool {
+/// The interrupt handler of one runtime: true (stop) when its heap refused an allocation (G125), when the stop flag is
+/// set, when the owner cut the call that runs, or when one end of the runtime is past. It reads only the heap and the
+/// ends of its own runtime, and the CPU clock of its own thread, only through the cheap check of [`CpuEnd`].
+fn interrupt(ends: &Mutex<Ends>, heap: &Heap, control: &Control, timer: &dyn HookTimer) -> bool {
     #[cfg(feature = "test-support")]
     control.note_interrupt_poll();
     let mut ends = ends.lock().unwrap_or_else(PoisonError::into_inner);
     if ends.fired.is_some() {
         return true;
     }
+    // The halt comes first: a stop of the thread wins over a refusal of the same turn.
     if let Some(halt) = control.halt() {
         ends.fired = Some(halt);
+        return true;
+    }
+    if heap.refused() {
+        ends.fired = Some(Fired::Memory);
         return true;
     }
     if ends.earliest().is_none() && ends.cpu.is_none() {
@@ -334,8 +342,21 @@ pub(crate) struct Unit {
     /// True when a job of this runtime failed: `rquickjs` then holds the exception, and the exception holds the
     /// context, so the object count of the runtime cannot tell a leftover (facts file, section 13.1, J10).
     job_failed: Cell<bool>,
-    /// The memory limit, in bytes.
+    /// The call memory, in bytes: the memory limit is this much above the size of the runtime after its load, or after
+    /// its last call. During the load the limit is this value itself.
     memory: usize,
+    /// The count, the limit and the refusal of the heap of the runtime.
+    heap: Arc<Heap>,
+    /// The size that does not count against the growth cap: the size after the load, or after the last call that loaded
+    /// a chunk.
+    loaded: Cell<usize>,
+    /// The size after the load. `loaded` never counts as more than one call memory above it.
+    first_loaded: Cell<usize>,
+    /// The chunks that the loader of this runtime declared, and that count at `loaded`.
+    chunks: Arc<AtomicUsize>,
+    chunks_at_loaded: Cell<usize>,
+    /// True when the runtime can serve a second call. Only then the GC runs after its load.
+    reusable: bool,
     /// The places of a shared thread that the runtime holds (`call::places_of` of `memory`); 1 for a write runtime.
     places: usize,
 }
@@ -346,13 +367,27 @@ impl Unit {
     /// `places` places of a shared thread.
     async fn create(memory: usize, places: usize, control: &Arc<Control>, start: &Start) -> Result<Unit, LoadError> {
         let timer = &start.timer;
-        let runtime = AsyncRuntime::new()?;
-        runtime.set_memory_limit(memory).await;
+        // The limit is in the allocator, not in QuickJS (`heap.rs`). It comes after the runtime itself: QuickJS does not
+        // take a refusal while it makes one.
+        let heap = Heap::new();
+        let runtime = AsyncRuntime::new_with_alloc(CountingAllocator(heap.clone()))?;
+        heap.set_limit(memory);
         runtime.set_max_stack_size(JS_STACK_BYTES).await;
         let ends = Arc::new(Mutex::new(Ends::default()));
-        let (handler_ends, handler_control, handler_timer) = (ends.clone(), control.clone(), timer.clone());
-        runtime.set_interrupt_handler(Some(Box::new(move || interrupt(&handler_ends, &handler_control, handler_timer.as_ref())))).await;
-        let state = Rc::new(State::new(control.clone(), start.package_config.clone(), start.seed.clone(), start.schema_names.clone()));
+        let (handler_ends, handler_heap, handler_control, handler_timer) = (ends.clone(), heap.clone(), control.clone(), timer.clone());
+        runtime
+            .set_interrupt_handler(Some(Box::new(move || {
+                interrupt(&handler_ends, &handler_heap, &handler_control, handler_timer.as_ref())
+            })))
+            .await;
+        let state = Rc::new(State::new(
+            control.clone(),
+            start.package_config.clone(),
+            start.seed.clone(),
+            start.schema_names.clone(),
+            start.public_url.clone(),
+            heap.clone(),
+        ));
         runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
         let context = AsyncContext::full(&runtime).await?;
         Ok(Unit {
@@ -362,8 +397,70 @@ impl Unit {
             ends,
             job_failed: Cell::new(false),
             memory,
+            heap,
+            loaded: Cell::new(0),
+            first_loaded: Cell::new(0),
+            chunks: Arc::new(AtomicUsize::new(0)),
+            chunks_at_loaded: Cell::new(0),
+            reusable: match start.kind {
+                RuntimeKind::Write => true,
+                RuntimeKind::Shared { idle_runtimes, .. } => idle_runtimes > 0,
+            },
             places,
         })
+    }
+
+    /// Takes the size of the runtime now as its loaded size, and gives the next call its call memory above it (G125).
+    /// With `collect`, the GC runs first.
+    async fn measure_loaded(&self, collect: bool) {
+        if collect {
+            self.runtime.run_gc().await;
+        }
+        let used = self.heap.used();
+        self.loaded.set(used);
+        self.first_loaded.set(used);
+        self.chunks_at_loaded.set(self.chunks.load(Ordering::SeqCst));
+        self.heap.set_limit(used.saturating_add(self.memory));
+    }
+
+    /// At the end of a call, for a runtime that would serve another one (G125): true when the next call can have it. Its
+    /// call memory is then above what the runtime holds now. False when the runtime keeps more than the growth cap (a
+    /// quarter of the call memory) above its loaded size. The GC runs only above half of that cap, or after a call that
+    /// loaded a chunk. A chunk is code, which the runtime keeps for good, so it moves the loaded size. The loaded size
+    /// takes the data of that call with it, so it also retires the runtime when it is more than one call memory above the
+    /// size after the load.
+    async fn keep_after_call(&self) -> bool {
+        if self.heap.refused() {
+            return false;
+        }
+        let cap = self.memory / 4;
+        let chunks = self.chunks.load(Ordering::SeqCst);
+        let chunk_loaded = chunks != self.chunks_at_loaded.get();
+        if chunk_loaded || self.heap.used() > self.loaded.get().saturating_add(cap / 2) {
+            self.runtime.run_gc().await;
+            // A refusal in the GC: the runtime is not used again.
+            if self.heap.refused() {
+                return false;
+            }
+        }
+        let used = self.heap.used();
+        if chunk_loaded {
+            self.chunks_at_loaded.set(chunks);
+            self.loaded.set(used);
+        }
+        let loaded = self.loaded.get();
+        if used > loaded.saturating_add(cap) || loaded > self.first_loaded.get().saturating_add(self.memory) {
+            tracing::warn!(
+                used,
+                loaded,
+                cap,
+                first_loaded = self.first_loaded.get(),
+                "runtime_retired_memory: a runtime kept too much memory above its load and is not used again"
+            );
+            return false;
+        }
+        self.heap.set_limit(used.saturating_add(self.memory));
+        true
     }
 
     fn ends(&self) -> MutexGuard<'_, Ends> {
@@ -410,6 +507,7 @@ impl Unit {
     async fn load(
         &self,
         bundle: &Bundle,
+        imports: &Arc<ImportTable>,
         limit: Duration,
         timer: &dyn HookTimer,
         deadline: Option<Instant>,
@@ -422,7 +520,7 @@ impl Unit {
         let result = async {
             // The resolver and the loader come before the first module: QuickJS asks the resolver at each declare.
             self.state.refusals.clear();
-            let (resolver, loader) = crate::resolver::for_bundle(bundle, self.state.refusals.clone());
+            let (resolver, loader) = crate::resolver::for_table(imports, self.state.refusals.clone(), self.chunks.clone());
             self.runtime.set_loader(resolver, loader).await;
             let (loading, stage) = self.start_runtime(&bundle.build.to_json()).await?;
             let mut stage = Some(stage);
@@ -453,6 +551,10 @@ impl Unit {
         }
         .await;
         self.state.open.set(false);
+        // Before each other end: a load that caught its refusal and went on is out of memory too (G125).
+        if self.heap.refused() {
+            return Err(LoadError::MemoryLimit { bytes: self.memory });
+        }
         if self.fired() || matches!(result, Err(LoadError::Timeout(_))) {
             return Err(LoadError::Timeout(limit));
         }
@@ -472,6 +574,7 @@ impl Unit {
         *self.state.call_package.borrow_mut() = None;
         let raw = self.state.raw.take();
         *self.state.packages.borrow_mut() = raw.iter().map(|registration| registration.package.clone()).collect();
+        self.measure_loaded(self.reusable).await;
         Ok(raw)
     }
 
@@ -590,6 +693,41 @@ impl Unit {
             .await
     }
 
+    /// Parses the context of a `beforeCommit` hook that `action` starts, and keeps the value for its first turn: its
+    /// changes can be many, and their parse is no work of the hook (G115b). The wall end of the call and the memory
+    /// limit of the runtime still hold it. Gives the end of the call when the parse fails.
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))]
+    async fn parse_changes(
+        &self,
+        call: u64,
+        action: &Action,
+        (control, deadline): (&Control, Instant),
+        timer: &dyn HookTimer,
+    ) -> Option<CallEnd> {
+        let Action::Enter { target: CallTarget::Hook { kind: HookKind::BeforeCommit, .. }, input } = action else {
+            return None;
+        };
+        // A call past its wall end parses nothing: the check of its ends, which follows, ends it.
+        if timer.now() >= deadline {
+            return None;
+        }
+        // The watchdog sees the parse as work of the call.
+        control.set_running(Some((call, deadline)));
+        let failed = self
+            .context
+            .with(|ctx| match ctx.json_parse(input.as_str()) {
+                Ok(value) => {
+                    self.state.set_parsed(call, Persistent::save(&ctx, value));
+                    None
+                }
+                Err(error) => Some(call_end_of_error(&ctx, error)),
+            })
+            .await;
+        #[cfg(feature = "test-support")]
+        timer.input_parsed();
+        failed
+    }
+
     /// Runs `action`, then the job queue until it is empty or the interrupt fired. `idle()` returns at the first job
     /// that throws and leaves the later jobs (facts file, section 13.1, J9), so it is called again; the first job
     /// error is kept. After an interrupt no more JS runs: a job of the queue could run thousands of steps before its
@@ -603,7 +741,12 @@ impl Unit {
                         return Some(CallEnd::LoadFailed("the runtime has no entry function".to_string()));
                     };
                     let (kind, index) = target.parts();
-                    let called = entry.restore(&ctx).and_then(|entry| entry.call::<_, Promise>((kind, index, input)));
+                    // A context that was parsed before the turn goes in place of its text.
+                    let parsed = self.state.take_parsed(call);
+                    let called = entry.restore(&ctx).and_then(|entry| match parsed {
+                        Some(value) => entry.call::<_, Promise>((kind, index, value.restore(&ctx)?)),
+                        None => entry.call::<_, Promise>((kind, index, input)),
+                    });
                     match called {
                         Ok(promise) => {
                             self.state.set_promise(call, Persistent::save(&ctx, promise));
@@ -626,12 +769,14 @@ impl Unit {
             })
             .await;
         let mut job_error = None;
-        while !self.fired() {
+        // `idle()` runs the jobs of the queue: none after a refusal, so no rejection handler takes it. A refusal inside
+        // `idle()` ends its script with an error that no handler takes, or the interrupt handler stops the script.
+        while !self.fired() && !self.heap.refused() {
             let Err(job) = self.runtime.idle().await else {
                 break;
             };
             self.job_failed.set(true);
-            if job_error.is_none() && !self.fired() {
+            if job_error.is_none() && !self.fired() && !self.heap.refused() {
                 let end =
                     self.context.with(|ctx| job.into_value(&ctx).map_or_else(|error| call_end_of_error(&ctx, error), call_end_of)).await;
                 job_error = Some(end);
@@ -764,7 +909,7 @@ impl Unit {
 /// of a call (`Action` and `Ran` hold none). A value that is left beside a pending or a failed job is not seen, and the
 /// drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
-    let Unit { runtime, context, state, ends: _, job_failed, memory: _, places } = unit;
+    let Unit { runtime, context, state, job_failed, places, .. } = unit;
     state.clear_values();
     drop(state);
     drop(ManuallyDrop::into_inner(context));
@@ -821,6 +966,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Route => "route",
         RegistrationKind::MigrationStep => "migrationStep",
         RegistrationKind::Seed => "seed",
+        RegistrationKind::Build => "build",
         RegistrationKind::Registry => "registry",
         RegistrationKind::Rpc => "rpc",
         RegistrationKind::Channel => "channel",
@@ -1029,7 +1175,7 @@ impl Engine {
         // The host waits for this load until its wall backstop on the real clock plus the grace
         // (`RuntimeThread::start`), not through `running()`.
         let armed = |meter: &LoadMeter| control.arm_first_load(meter.ends_backstop());
-        let loaded = unit.load(&start.bundle, start.settings.load_limit, start.timer.as_ref(), None, armed).await;
+        let loaded = unit.load(&start.bundle, &start.imports, start.settings.load_limit, start.timer.as_ref(), None, armed).await;
         let raw = match loaded {
             Ok(raw) => raw,
             Err(error) => {
@@ -1037,6 +1183,16 @@ impl Engine {
                 return Err(error);
             }
         };
+        // The line of the log gives the size after the GC, also when this load did not run it.
+        if !unit.reusable {
+            unit.measure_loaded(true).await;
+        }
+        control.note_loaded(unit.loaded.get());
+        tracing::info!(
+            bytes = unit.loaded.get(),
+            packages = start.bundle.packages.len(),
+            "runtime_memory_loaded: the size of a runtime after the load of the server code; the memory of a call is above it"
+        );
         let mut engine = Engine {
             start: start.clone(),
             control,
@@ -1320,9 +1476,9 @@ impl Engine {
         unit.state.budget.set(budget);
         // `running()` names the call from the start of its limits, with the earlier of the wall backstop of the load and
         // the deadline of the call.
-        let (control, timer) = (&self.control, self.start.timer.as_ref());
+        let (control, start, timer) = (&self.control, &self.start, self.start.timer.as_ref());
         let armed = |meter: &LoadMeter| control.set_running(Some((id, running_end(deadline, meter.backstop_end(), timer.now()))));
-        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline), armed).await;
+        let loaded = unit.load(&start.bundle, &start.imports, start.settings.load_limit, timer, Some(deadline), armed).await;
         self.control.set_running(None);
         unit.state.call.set(None);
         if let Some(call) = self.calls.get_mut(&id) {
@@ -1379,7 +1535,8 @@ impl Engine {
             #[cfg(feature = "test-support")]
             control.reload_starts.note();
         };
-        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), None, armed).await;
+        let (start, timer) = (&self.start, self.start.timer.as_ref());
+        let loaded = unit.load(&start.bundle, &start.imports, start.settings.load_limit, timer, None, armed).await;
         self.control.set_running(None);
         unit.take_fired();
         let failed = match loaded {
@@ -1454,7 +1611,18 @@ impl Engine {
     /// is open: a call that ended in the turn dropped its requests, so the request of a promise that it did not await
     /// is never served, and nothing of it is written (spec 7.3).
     async fn turn(&mut self, id: u64, action: Action) -> Flow {
+        // A turn of the call that holds an explicit transaction counts in the CPU limit of that transaction (G112).
+        // It is added before the requests of the turn go out, so the writer sees it at a commit of this turn.
+        let holder = self.control.writer_meter(id).map(|meter| (meter, self.start.timer.thread_cpu(), self.start.timer.now()));
         let flow = self.run_turn(id, action).await;
+        if let Some((meter, cpu, wall)) = holder {
+            // With no CPU clock the wall time of the turn counts (fail closed).
+            let used = match (cpu, self.start.timer.thread_cpu()) {
+                (Some(from), Some(now)) => now.saturating_sub(from),
+                _ => self.start.timer.now().saturating_duration_since(wall),
+            };
+            meter.fetch_add(u64::try_from(used.as_nanos()).unwrap_or(u64::MAX), Ordering::SeqCst);
+        }
         // The turn has ended on each path of `run_turn`: `running()` names no call when a request reaches its caller.
         self.control.set_running(None);
         // On a shared thread the CPU time of the call stops at the end of its turn (ruling 14 of g88).
@@ -1506,6 +1674,12 @@ impl Engine {
         // ends too.
         let counted = !shared || self.calls.get(&top).is_some_and(|call| call.begun.cpu.is_some());
         let timer = self.start.timer.clone();
+        // Before the clocks of the turn are read: the parse is no CPU time of the call. Its wall time counts.
+        if let Some(unit) = self.unit_of(id)
+            && let Some(end) = unit.parse_changes(id, &action, (&self.control, deadline), &*timer).await
+        {
+            return self.finish(id, end).await;
+        }
         let (turn_wall, turn_cpu) = (timer.now(), timer.thread_cpu());
         // The turn limit of a shared thread counts the CPU time of the turn, with a wall backstop of three turn limits
         // from the start of the turn (ruling 17 of g88).
@@ -1547,7 +1721,8 @@ impl Engine {
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
         self.control.set_running(Some((id, running_end(deadline, turn_end, timer.now()))));
         let ran = unit.run(id, action).await;
-        let stopped = unit.fired();
+        // A call of a refused heap is judged by its refusal alone: no more JS of it runs.
+        let stopped = unit.fired() || unit.heap.refused();
         if let Some(call) = self.calls.get_mut(&id)
             && call.job_error.is_none()
         {
@@ -1573,8 +1748,14 @@ impl Engine {
         *unit.state.call_package.borrow_mut() = None;
         let budget = unit.state.budget.get();
         let fired = unit.take_fired();
+        let refused = unit.heap.refused();
         if let Some(call) = self.calls.get_mut(&top) {
             call.budget = budget;
+        }
+        // A heap that refused an allocation ends the call `out_of_memory`, whatever its JS returned or caught (G125),
+        // also past a time limit of the call.
+        if refused && fired != Some(Fired::Stop) {
+            return self.finish(id, CallEnd::OutOfMemory).await;
         }
         if counted {
             // The end of the turn, before its requests go out: a call that used its CPU budget in a turn that did not
@@ -1690,14 +1871,13 @@ impl Engine {
         match self.start.kind {
             RuntimeKind::Shared { idle_runtimes, .. } => {
                 if let Some(unit) = call.unit.take() {
-                    // A runtime goes to the idle list only with at most half of its memory limit in use, so that the
-                    // next call does not start near the limit (a call that caught the `null` form of the limit ends
-                    // with its heap full).
+                    // A runtime goes to the idle list only within its growth cap (`keep_after_call`). The GC there can
+                    // queue a job of a `FinalizationRegistry`, so the test for a pending job comes after it.
                     let clean = matches!(end, CallEnd::Done { .. })
                         && !unit.job_failed.get()
                         && self.idle.len() < idle_runtimes
-                        && !unit.runtime.is_job_pending().await
-                        && usize::try_from(unit.runtime.memory_usage().await.malloc_size).is_ok_and(|used| used <= unit.memory / 2);
+                        && unit.keep_after_call().await
+                        && !unit.runtime.is_job_pending().await;
                     if clean {
                         self.idle.push(unit);
                     } else {
@@ -1710,10 +1890,14 @@ impl Engine {
                     let (first, calls) = self.dirty.unwrap_or((reason, 0));
                     self.dirty = Some((first, calls + 1));
                 }
-                if self.calls.is_empty()
-                    && let Some((reason, calls)) = self.dirty.take()
-                {
-                    self.recreate(reason, calls).await;
+                if self.calls.is_empty() {
+                    if let Some((reason, calls)) = self.dirty.take() {
+                        self.recreate(reason, calls).await;
+                    } else if let Some(unit) = &self.write
+                        && !unit.keep_after_call().await
+                    {
+                        self.recreate("memory", 1).await;
+                    }
                 }
                 // A runtime that stays loaded settles before the end goes out: the next session finds its slot ready.
                 if self.calls.is_empty() && self.write.is_some() {
@@ -1906,6 +2090,7 @@ mod table_key_tests {
             spec: None,
             payload: None,
             attempts: None,
+            concurrency: None,
             method: Some("GET".to_string()),
             path: Some("/a".to_string()),
             public: Some(1.0),
@@ -1938,6 +2123,32 @@ mod table_key_tests {
         assert_eq!(canonical(&base), canonical(&route()));
         let nan = RawRegistration { public: Some(f64::NAN), ..route() };
         assert_eq!(canonical(&nan), canonical(&nan.clone()));
+    }
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use std::sync::{Arc, Mutex};
+
+    use rquickjs::allocator::Allocator;
+
+    use super::{Ends, Fired, interrupt};
+    use crate::heap::{CountingAllocator, Heap};
+    use crate::runtime::{Control, EngineCounts};
+
+    /// A stop of the thread and a refusal of the heap in one turn: the stop wins, so the call does not end as an
+    /// out-of-memory call and the thread ends.
+    #[test]
+    fn a_stop_wins_over_a_refusal() {
+        let heap = Heap::new();
+        heap.set_limit(0);
+        assert!(CountingAllocator(heap.clone()).alloc(1).is_null());
+        assert!(heap.refused());
+        let control: Arc<Control> = Arc::new(Control::new(1, EngineCounts::new()));
+        control.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ends = Mutex::new(Ends::default());
+        assert!(interrupt(&ends, &heap, &control, &ferrobase_data::SystemTimer));
+        assert_eq!(ends.into_inner().unwrap().fired, Some(Fired::Stop));
     }
 }
 

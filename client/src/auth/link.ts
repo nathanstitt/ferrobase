@@ -14,6 +14,11 @@ export interface AuthLink {
     /** The server ended the session (close 4003, or a second 4002): `signedOut`, with no listener and `lastUserId` kept. */
     sessionEnded(): Promise<void>
     /**
+     * Calls `listener`, before the state is `signedOut`, when a refresh gave the session of another user (G131). The
+     * connection then stops: its pending requests end with `user_changed`. The result ends the listening.
+     */
+    onUserChanged(listener: () => void): () => void
+    /**
      * The user of an offline queue: the signed-in user, else `lastUserId`. While the read of `lastUserId` from the plain
      * storage has not ended, a promise of the value after it (an offline cold start: the app may call `connect` at once).
      */

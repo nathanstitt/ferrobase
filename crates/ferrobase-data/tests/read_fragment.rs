@@ -139,7 +139,8 @@ fn sql_value(value: &Value) -> SqlValue {
         Value::Null => SqlValue::Null,
         Value::Int(int) => SqlValue::Int(*int),
         Value::Text(text) => SqlValue::Text(text.clone()),
-        other => panic!("a ledger cell holds only text, int or null: {other:?}"),
+        Value::Real(real) => SqlValue::Real(*real),
+        other => panic!("a test cell holds only text, int, real or null: {other:?}"),
     }
 }
 
@@ -147,9 +148,10 @@ fn opt_text(value: Option<String>) -> Value {
     value.map_or(Value::Null, Value::Text)
 }
 
-/// The field names of a collection of the ledger.
+/// The field names of a collection of the ledger, or of `cells` of the tuple test.
 fn fields(collection: &CollectionName) -> Vec<String> {
-    ledger(false).collections[collection].fields.keys().cloned().collect()
+    let found = ledger(false).collections.get(collection).cloned();
+    found.unwrap_or_else(|| tuple_schema(false).collections[collection].clone()).fields.keys().cloned().collect()
 }
 
 /// The rows of the rule path, each with every field (a hidden field null), as JSON texts.
@@ -627,16 +629,20 @@ fn a_read_of_the_audit_collection_follows_its_rule() {
 /// - `notes`: the column form with more than 64 grant values (`json_each`);
 /// - `routes`: the column form of an `exists` through a join step;
 /// - `labels`: a pure rule that reads the row;
-/// - `docs`: the correlated form (two row pairs);
-/// - `pages`: the correlated form in an `_or` with the admin rule (a member keeps the `exists`, an admin folds to true);
-/// - `memos`: the correlated form under `_not`;
-/// - `trips`: the correlated form through a join step.
+/// - `docs`: the tuple form (two row pairs);
+/// - `pages`: the tuple form in an `_or` with the admin rule (a member keeps the `exists`, an admin folds to true);
+/// - `memos`: the tuple form under `_not`;
+/// - `trips`: the tuple form through a join step;
+/// - `reals`: the correlated form (two row pairs, one of them `real`).
 ///
-/// `grants`, `wide`, `teams` and `blocks` have no rule; `extras` has a rule that is true for a member.
-const HIDDEN: [&str; 8] = ["cards", "notes", "routes", "labels", "docs", "pages", "memos", "trips"];
+/// `grants`, `wide`, `teams`, `blocks` and `scores` have no rule; `extras` has a rule that is true for a member.
+const HIDDEN: [&str; 9] = ["cards", "notes", "routes", "labels", "docs", "pages", "memos", "trips", "reals"];
 
 /// The collections of `HIDDEN` whose fragment has the barrier: the rule keeps a correlated `exists` after the fold.
-const CORRELATED: [&str; 4] = ["docs", "pages", "memos", "trips"];
+const CORRELATED: [&str; 1] = ["reals"];
+
+/// The collections of `HIDDEN` whose rule has two row fields of the text class.
+const TUPLES: [&str; 4] = ["docs", "pages", "memos", "trips"];
 
 fn hidden_schema() -> String {
     let grant_owner = r#"{"_exists":{"_collection":"grants","_on":{"owner":{"_field":"owner"},"member":{"_user":"id"}}}}"#;
@@ -649,6 +655,8 @@ fn hidden_schema() -> String {
     let not_blocked = r#"{"_not":{"_exists":{"_collection":"blocks","_on":{"owner":{"_field":"owner"},"team":{"_field":"team"}}}}}"#;
     let owner_through = r#"{"_exists":{"_collection":"teams","_on":{"id":{"_field":"team"},"owner":{"_field":"owner"}},
         "_through":{"_collection":"grants","_on":{"team":{"_other":"id"},"member":{"_user":"id"}}}}}"#;
+    let grant_score = r#"{"_exists":{"_collection":"scores",
+        "_on":{"owner":{"_field":"owner"},"score":{"_field":"score"},"member":{"_user":"id"}}}}"#;
     let t = text(false);
     let row = |rule: &str| {
         format!(
@@ -661,6 +669,10 @@ fn hidden_schema() -> String {
         "formatVersion": 6,
         "collections": {{
             "cards": {}, "notes": {}, "routes": {}, "labels": {}, "docs": {}, "pages": {}, "memos": {}, "trips": {},
+            "reals": {{ "fields": {{ "owner": {t}, "team": {t}, "title": {t}, "score": {{ "type": "real", "required": false }} }},
+                "indexes": [{{ "fields": ["title"], "unique": false }}], "rules": {{ "read": {grant_score} }} }},
+            "scores": {{ "fields": {{ "owner": {t}, "score": {{ "type": "real", "required": false }}, "member": {t} }},
+                "indexes": [], "rules": {{}} }},
             "grants": {{ "fields": {{ "owner": {t}, "team": {t}, "member": {t} }}, "indexes": [], "rules": {{}} }},
             "wide": {{ "fields": {{ "owner": {t}, "member": {t} }}, "indexes": [], "rules": {{}} }},
             "teams": {{ "fields": {{ "owner": {t} }}, "indexes": [], "rules": {{}} }},
@@ -690,9 +702,12 @@ fn hidden_rows_db(dir: &Path, hidden: bool) -> Database {
     let ddl = support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let cell = |value: &str| Value::Text(value.into());
-    let row = |collection: &'static str, id: String, owner: &str, team: &str, title: &str| Insert {
-        collection,
-        cells: vec![("id", Value::Text(id)), ("owner", cell(owner)), ("team", cell(team)), ("title", cell(title))],
+    let row = |collection: &'static str, id: String, owner: &str, team: &str, title: &str| {
+        let mut cells = vec![("id", Value::Text(id)), ("owner", cell(owner)), ("team", cell(team)), ("title", cell(title))];
+        if collection == "reals" {
+            cells.push(("score", Value::Real(1.5)));
+        }
+        Insert { collection, cells }
     };
     let mut rows = vec![
         Insert {
@@ -707,6 +722,15 @@ fn hidden_rows_db(dir: &Path, hidden: bool) -> Database {
         Insert { collection: "teams", cells: vec![("id", cell("t")), ("owner", cell("o1"))] },
         Insert { collection: "blocks", cells: vec![("id", Value::Text(test_id("b0"))), ("owner", cell("o2")), ("team", cell("t"))] },
         Insert { collection: "extras", cells: vec![("id", Value::Text(test_id("x0"))), ("x", Value::Int(1))] },
+        Insert {
+            collection: "scores",
+            cells: vec![
+                ("id", Value::Text(test_id("r0"))),
+                ("owner", cell("o1")),
+                ("score", Value::Real(1.5)),
+                ("member", Value::Text(user_id(1))),
+            ],
+        },
     ];
     for n in 0..=MAX_LISTED {
         let owner = if n == 0 { "o1".to_string() } else { format!("w{n}") };
@@ -802,24 +826,109 @@ fn a_hidden_row_never_reaches_an_outer_expression() {
         let (sql, _) = db.fragment_for_tests(&member(1, "member"), &name(collection)).unwrap();
         assert!(sql.contains("(EXISTS (") && sql.ends_with(" LIMIT -1)"), "{sql}");
     }
+    for collection in TUPLES {
+        let (sql, _) = db.fragment_for_tests(&member(1, "member"), &name(collection)).unwrap();
+        assert!(!sql.contains("(EXISTS ("), "{sql}");
+    }
 }
 
-/// The documented limit: a fragment of the column form (a parameter list or `json_each`, also through a join step) or
-/// of a pure rule has no barrier, so that an outer term on an index keeps the index (`read_plans`). When the outer
-/// query reads the table through an index on a column that the rule does not read, SQLite codes the terms that the
-/// index covers first, so an outer expression can run on a hidden row. Its error then tells that the row exists. It never
-/// gives a value of a hidden row as a row: each answer is the answer with no hidden row, or that error.
-#[test]
-fn an_outer_error_can_tell_a_hidden_row_of_a_fragment_with_no_barrier() {
-    for collection in HIDDEN.into_iter().filter(|collection| !CORRELATED.contains(collection)) {
-        let mut errors = 0;
-        for (pieces, found, expected) in hidden_answers(collection) {
-            if found != expected {
-                assert!(matches!(&found, Err(error) if error.contains("integer overflow")), "{collection}: {pieces:?}: {found:?}");
-                errors += 1;
-            }
+/// The schema of the tuple test: `cells` has the text fields `h` and `k` with `COLLATE NOCASE`, and its read rule is an
+/// `_exists` of `grants` on both fields and the user, or its `_not`.
+fn tuple_schema(negated: bool) -> Schema {
+    let exists = r#"{"_exists":{"_collection":"grants","_on":{"h":{"_field":"h"},"k":{"_field":"k"},"user":{"_user":"id"}}}}"#;
+    let rule = if negated { format!(r#"{{"_not":{exists}}}"#) } else { exists.to_string() };
+    let t = text(false);
+    let json = format!(
+        r#"{{ "formatVersion": 6, "collections": {{
+            "cells": {{ "fields": {{ "h": {t}, "k": {t} }}, "indexes": [], "rules": {{ "read": {rule} }} }},
+            "grants": {{ "fields": {{ "h": {t}, "k": {t}, "user": {t} }}, "indexes": [], "rules": {{}} }}
+        }} }}"#
+    );
+    Schema::from_compiled(&PackageName::parse("books").unwrap(), &json).unwrap()
+}
+
+const CELLS: [Option<&str>; 6] = [None, Some("o1"), Some("t"), Some("ABC"), Some("abc"), Some("Abc")];
+
+/// The tuples of user 1 that hold a null or a text that differs only in case from another cell.
+const GRANTS: [(Option<&str>, Option<&str>); 5] =
+    [(Some("o1"), Some("t")), (Some("o1"), None), (None, Some("t")), (None, None), (Some("Abc"), Some("t"))];
+
+/// A database of `tuple_schema` with a row of `cells` for each pair of `CELLS`, and the grants `tuples` of user 1.
+fn tuple_db(dir: &Path, negated: bool, tuples: &[(Option<String>, Option<String>)]) -> Database {
+    let schema = tuple_schema(negated);
+    let db = Database::open(&dir.join("data"), schema.clone(), Options::default()).unwrap();
+    let mut ddl = support::ddl(&schema);
+    for column in ["\"h\" TEXT", "\"k\" TEXT"] {
+        assert!(ddl.contains(column), "{ddl}");
+        ddl = ddl.replace(column, &format!("{column} COLLATE NOCASE"));
+    }
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let mut rows = Vec::new();
+    for (i, h) in CELLS.iter().enumerate() {
+        for (j, k) in CELLS.iter().enumerate() {
+            rows.push(Insert {
+                collection: "cells",
+                cells: vec![
+                    ("id", Value::Text(test_id(&format!("r{i}x{j}")))),
+                    ("h", opt_text(h.map(str::to_string))),
+                    ("k", opt_text(k.map(str::to_string))),
+                ],
+            });
         }
-        assert!(errors > 0, "{collection}: no outer term reaches a hidden row; the limit in the docs is gone");
+    }
+    for (n, (h, k)) in tuples.iter().enumerate() {
+        rows.push(Insert {
+            collection: "grants",
+            cells: vec![
+                ("id", Value::Text(test_id(&format!("g{n}")))),
+                ("h", opt_text(h.clone())),
+                ("k", opt_text(k.clone())),
+                ("user", Value::Text(user_id(1))),
+            ],
+        });
+    }
+    insert_all(&db, rows);
+    db
+}
+
+/// The tuple form of an `_exists` with two row fields gives the rows of the rule path: for one tuple, a list of
+/// parameters and `json_each`, with nulls in the tuples and the rows, under `_not`, and on a `NOCASE` column.
+#[test]
+fn a_two_field_grant_gives_the_rows_of_the_rule_path() {
+    let user = member(1, "member");
+    let owned = |(h, k): (Option<&str>, Option<&str>)| (h.map(str::to_string), k.map(str::to_string));
+    let mut cases: Vec<Vec<(Option<String>, Option<String>)>> = GRANTS.iter().map(|tuple| vec![owned(*tuple)]).collect();
+    for count in [MAX_LISTED, MAX_LISTED + 1] {
+        let mut tuples: Vec<_> = GRANTS.iter().map(|tuple| owned(*tuple)).collect();
+        tuples.extend((GRANTS.len()..count).map(|n| (Some(format!("w{n}")), Some(format!("w{n}")))));
+        cases.push(tuples);
+    }
+    for tuples in cases {
+        for negated in [false, true] {
+            let dir = ferrobase_testlog::private_tempdir();
+            let db = tuple_db(dir.path(), negated, &tuples);
+            let (sql, _) = db.fragment_for_tests(&user, &name("cells")).unwrap();
+            assert!(!sql.contains("EXISTS") && !sql.contains("LIMIT"), "{sql}");
+            assert_eq!(sql.contains("json_each"), tuples.len() > MAX_LISTED, "{sql}");
+            assert_same_rows(&db, &user, &name("cells"));
+        }
+    }
+    // Only `(Abc, t)`: neither `ABC` nor `abc` is read.
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = tuple_db(dir.path(), false, &[owned((Some("Abc"), Some("t")))]);
+    let found = fragment_rows(&db, &user, &name("cells"));
+    assert!(found.len() == 1 && found.iter().all(|row| row.contains(r#""h":"Abc","#)), "{found:?}");
+}
+
+/// A statement that can raise has a barrier on each fragment with a rule, so no outer term runs on a hidden row: each
+/// answer is the answer with no hidden row. The fragment of a statement that cannot raise keeps its form without
+/// `LIMIT`, so an outer term on an index keeps the index (`read_plans`).
+#[test]
+fn no_outer_error_tells_a_hidden_row() {
+    for collection in HIDDEN {
+        for (pieces, found, expected) in hidden_answers(collection) {
+            assert_eq!(found, expected, "{collection}: {pieces:?}");
+        }
     }
     let dir = ferrobase_testlog::private_tempdir();
     let db = hidden_rows_db(dir.path(), true);
@@ -832,16 +941,16 @@ fn an_outer_error_can_tell_a_hidden_row_of_a_fragment_with_no_barrier() {
     }
 }
 
-/// A fragment whose folded rule is true has no barrier: an admin reads `pages` (`_or` of the admin rule and a
-/// correlated `exists`) as the plain table, and a member reads `extras` (a rule of the user only) as the plain table.
+/// A fragment whose folded rule is true has no barrier: an admin reads `pages` (`_or` of the admin rule and an
+/// `exists`) as the plain table, and a member reads `extras` (a rule of the user only) as the plain table.
 #[test]
 fn a_fragment_with_a_true_rule_has_no_barrier() {
     let dir = ferrobase_testlog::private_tempdir();
     let db = hidden_rows_db(dir.path(), true);
     let (pages, _) = db.fragment_for_tests(&member(1, "admin"), &name("pages")).unwrap();
     assert!(pages.ends_with(" WHERE (1))") && !pages.contains("EXISTS"), "{pages}");
-    let (member_pages, _) = db.fragment_for_tests(&member(1, "member"), &name("pages")).unwrap();
-    assert!(member_pages.ends_with(" LIMIT -1)"), "{member_pages}");
+    let (reals, _) = db.fragment_for_tests(&member(1, "member"), &name("reals")).unwrap();
+    assert!(reals.ends_with(" LIMIT -1)"), "{reals}");
     let (extras, _) = db.fragment_for_tests(&member(1, "member"), &name("extras")).unwrap();
     assert!(extras.ends_with(" WHERE (1))"), "{extras}");
     let read = [Piece::Text("SELECT count(*) AS n FROM ".into()), Piece::Table(name("pages")), Piece::Text(" AS t".into())];

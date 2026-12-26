@@ -1594,18 +1594,34 @@ fn offboard_does_not_change_the_field() {
 }
 
 #[test]
-fn a_text_field_takes_max_bytes_and_another_type_does_not() {
-    let text = |max: &str| format!(r#""body":{{"type":"text","required":false,"maxBytes":{max}}}"#);
-    for max in ["10", "null", "9007199254740991"] {
-        let result = Schema::from_compiled(&package("notes"), &one(&text(max), "", "null"));
-        assert!(result.is_ok(), "maxBytes {max}: {result:?}");
+fn a_text_or_json_field_takes_max_bytes_up_to_the_row_limit_and_another_type_does_not() {
+    for kind in ["text", "json"] {
+        let limited = |max: &str| format!(r#""body":{{"type":"{kind}","required":false,"maxBytes":{max}}}"#);
+        for max in ["1", "null", "16777216"] {
+            let result = Schema::from_compiled(&package("notes"), &one(&limited(max), "", "null"));
+            assert!(result.is_ok(), "{kind}, maxBytes {max}: {result:?}");
+        }
+        // 16 MiB and one byte: a value of that size is in no row of the store.
+        for max in ["0", "-1", "1.5", "\"10\"", "16777217", "9007199254740991"] {
+            refused_field(
+                &limited(max),
+                "body",
+                "\"maxBytes\" must be null or an integer from 1 to 16777216, the most bytes that a row of the store holds",
+            );
+        }
     }
-    for max in ["0", "-1", "1.5", "\"10\"", "9007199254740992"] {
-        refused_field(&text(max), "body", "\"maxBytes\" must be null or an integer from 1 to 9007199254740991");
-    }
-    let only = "\"maxBytes\" is only for a field of type text or file";
+    let only = "\"maxBytes\" is only for a field of type text, json or file";
     refused_field(r#""size":{"type":"int","required":false,"maxBytes":10}"#, "size", only);
-    refused_field(r#""data":{"type":"json","required":false,"maxBytes":null}"#, "data", only);
+    refused_field(r#""flag":{"type":"bool","required":false,"maxBytes":null}"#, "flag", only);
+}
+
+#[test]
+fn a_json_default_longer_than_max_bytes_is_refused() {
+    // The JSON text of the default is `["éé"]`: 8 bytes.
+    let data = |max: u32| format!(r#""data":{{"type":"json","required":false,"maxBytes":{max},"default":["éé"]}}"#);
+    let at_the_limit = Schema::from_compiled(&package("notes"), &one(&data(8), "", "null"));
+    assert!(at_the_limit.is_ok(), "{at_the_limit:?}");
+    refused_field(&data(7), "data", "the default is 8 bytes of JSON text; the most is 7");
 }
 
 #[test]
@@ -1624,10 +1640,11 @@ fn a_field_built_in_code_with_a_bad_max_bytes_is_refused_by_validate() {
     };
     assert_eq!(validated("body", 1), Ok(()));
     for (field, max_bytes, what) in [
-        ("size", 10, "\"maxBytes\" is only for a field of type text"),
+        ("size", 10, "\"maxBytes\" is only for a field of type text or json"),
         // The limit of a file is in its options, so a limit here would bind nothing.
-        ("cover", 10, "\"maxBytes\" is only for a field of type text"),
-        ("body", 0, "\"maxBytes\" must be null or an integer from 1 to 9007199254740991"),
+        ("cover", 10, "\"maxBytes\" is only for a field of type text or json"),
+        ("body", 0, "\"maxBytes\" must be null or an integer from 1 to 16777216"),
+        ("body", 16_777_217, "\"maxBytes\" must be null or an integer from 1 to 16777216"),
     ] {
         let error = validated(field, max_bytes).expect_err(field);
         assert!(error.contains("notes/things") && error.contains(&format!("\"{field}\"")) && error.contains(what), "{error}");

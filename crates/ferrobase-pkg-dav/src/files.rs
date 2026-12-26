@@ -116,6 +116,7 @@ pub(crate) fn write_refusal(error: &DataError) -> DavError {
         DataError::Rule | DataError::Hook { .. } => need_privileges(),
         DataError::Conflict | DataError::Stale => refusal(409, "conflict"),
         DataError::Validation { .. } => refusal(400, "invalid_row"),
+        DataError::RowTooLarge { .. } => refusal(413, "row_too_large"),
         DataError::NotFound => refusal(404, "not_found"),
         // A row that a guard read changed in each attempt of the server (`write_conflict`, plan dav-4, Task 3e): nothing
         // was written. 503 with `Retry-After`, because a DAV client sends a 503 again and takes a 409 of a PUT as final.

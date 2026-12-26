@@ -488,6 +488,7 @@ const OTA_CODES: &[&str] = &[
     "patch_conflict",
     "workspace_invalid",
     "patch_outside_app",
+    "patch_unreadable",
     "ota_fingerprint_mismatch",
     "worklets_reload_crash",
     "ios_group_not_linked",
@@ -580,7 +581,7 @@ fn server_code_part() -> String {
 /// The 30 flags of the server code settings (spec section 13, task 6, the data step of a migration, the wall limit for
 /// hooks, the hold of a read as a user, the largest memory of a call, and the wall backstop of the call limit of plan
 /// g88), the 8 flags of routes and of `fetch` (ruling 33 of plan 3b), the flag of the log, and the flag of the WAL.
-const SERVER_CODE_FLAGS: [&str; 40] = [
+const SERVER_CODE_FLAGS: [&str; 41] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -600,6 +601,7 @@ const SERVER_CODE_FLAGS: [&str; 40] = [
     "--call-limit-ms",
     "--call-wall-limit-ms",
     "--transaction-limit-ms",
+    "--transaction-wall-limit-ms",
     "--migration-step-limit-ms",
     "--read-hold-max-ms",
     "--hook-depth",

@@ -43,6 +43,8 @@ futures-util.workspace = true
 oxc_sourcemap.workspace = true
 # `URL` and `URLSearchParams` of server code: the parse, the setters and the form text (`web_natives.rs`).
 url.workspace = true
+# The registrable domain of a host, by the Public Suffix List that the crate holds (`pages.rs`, the rule of a frame origin).
+psl.workspace = true
 # `crypto.subtle` (`web_crypto.rs`): the digests, HMAC, AES-GCM and Ed25519 of ruling 16. The lines are the workspace's.
 sha1.workspace = true
 sha2.workspace = true
@@ -52,6 +54,8 @@ aes-gcm.workspace = true
 zeroize.workspace = true
 # The base64url text of a signed token and its MAC (`tokens.rs`). The compare of a MAC is `ferrobase_data::mac_eq`.
 data-encoding.workspace = true
+# `CompressionStream` (`compress.rs`): raw deflate, zlib and gzip.
+flate2.workspace = true
 # `fetch` (`fetch.rs`, `egress.rs`): the HTTP client (no proxy, no redirects of its own) and the ranges of the egress limits.
 reqwest.workspace = true
 ferrobase-client-tls = { path = "../ferrobase-client-tls" }
@@ -107,10 +111,11 @@ path = "examples/user_read_e2e.rs"
 required-features = ["test-support"]
 
 # A copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint), with one change: `unsafe_code` is
-# `deny`, not `forbid`, so that the one function `js_bytes_to_vec` (src/bytes.rs) can `#[allow(unsafe_code)]`. The
-# project owner approved it on 2026-12-12 (ruling 38 of the plan of part 3b, fact F48). The only other unsafe of the
-# workspace is `close_inherited` of ferrobase-convert (approved 2026-12-19), and any other unsafe needs a new owner
-# approval. Keep the other lints equal to the workspace's (tools/check-lint-table.sh checks it).
+# `deny`, not `forbid`, so that two items can `#[allow(unsafe_code)]`: the function `js_bytes_to_vec` (src/bytes.rs),
+# which the project owner approved on 2026-12-12 (ruling 38 of the plan of part 3b, fact F48), and the `Allocator` of a
+# runtime (src/heap.rs), approved on 2026-12-25 (G125). The only other unsafe of the workspace is `close_inherited` of
+# ferrobase-convert (approved 2026-12-19), and any other unsafe needs a new owner approval. Keep the other lints equal
+# to the workspace's (tools/check-lint-table.sh checks it).
 [lints.rust]
 unsafe_code = "deny"
 unexpected_cfgs = "warn"

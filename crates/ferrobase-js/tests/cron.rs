@@ -453,6 +453,26 @@ fn a_bundle_with_a_bad_spec_an_unknown_job_or_a_name_twice_is_refused_with_the_p
     assert!(pool_of(&at_limit).is_ok());
 }
 
+/// G115: `cron.schedule` reads its payload in one pass, so a getter runs once. A cycle with two paths back to itself stops
+/// the load at once, with the message of a payload that is not JSON.
+#[test]
+fn a_schedule_reads_its_payload_once() {
+    let code = "let reads = 0\njobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick', { payload: { get a() { reads += 1; return reads } } })\n";
+    let pool = match pool_of(code) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let registrations = pool.registrations();
+    let entry = registrations.cron_of(&PackageName::parse("notes").unwrap(), "a").unwrap();
+    assert_eq!(entry.payload.as_str(), r#"{"a":1}"#);
+    let wide = "const wide = {}\nwide.x = wide\nwide.y = wide\njobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick', { payload: wide })\n";
+    match pool_of(wide) {
+        Err(PoolError::Load(error)) => assert!(error.to_string().contains("cron.schedule: the payload must be JSON"), "{error}"),
+        Err(other) => panic!("expected a load error, got {other}"),
+        Ok(_) => panic!("the pool started with a cyclic payload"),
+    }
+}
+
 /// K7b.
 #[test]
 fn two_loads_with_another_schedule_name_differ() {

@@ -13,14 +13,15 @@ use rusqlite::Connection;
 use ferrobase_data::files::Files;
 use ferrobase_data::{
     Authority, Busy, Database, DbError, FindQuery, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
-    HookSession, HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer,
-    TxReply, TxRequest, TxServer, User, WriteError, write_error,
+    HookSession, HookTable, HookTimer, Limit, Op, OpKind, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode,
+    SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
 };
 
 use crate::auth_events::AppAuthEvents;
 use crate::channels::AppChannels;
 use crate::convert::AppConvert;
 use crate::egress::{Egress, EgressSettings};
+use crate::files::AppThumbs;
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
 use crate::package_config::{PackageConfig, PackageSecrets};
@@ -28,6 +29,7 @@ use crate::package_sessions::AppSessions;
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::registries::Catalogue;
+use crate::resolver::ImportTable;
 use crate::runtime::PoolShares;
 use crate::seed::{SeedRunInfo, SeedServices};
 #[cfg(feature = "test-support")]
@@ -61,17 +63,15 @@ pub const DEFAULT_IDLE_RUNTIMES: usize = 2;
 /// for the binary (`serverCode.afterHookConcurrency`). Each run that starts loads a runtime when no idle one is there,
 /// and a load holds its thread, so few runs at one time leave the thread to routes.
 ///
-/// The measurement of g105 (example `after_burst`, brokkr, 24 cores, 1-min load 17-30): 1,000 creates with two `after`
-/// hooks each (2,000 runs), a bundle of 582 KB with zod, 3 shared threads, a call limit of 3 s. With 2 idle runtimes,
-/// each of 1, 2, 4, 8 runs per thread and 192 (the old default) ended all 2,000 runs (0 failed, lost, dropped,
-/// abandoned) with only 200s, route probe p50 1.0-2.1 ms and max under 121 ms, settled in 0.5-1.1 s, 2 s of CPU.
-/// Settle of 2 per thread: 511 and 512 ms (load 22-23; 794 and 1,054 ms at load 30), 1 per thread 579 and 594, 4 per
-/// thread 550 and 523, 8 per thread 500 and 517: 2, 4 and 8 are within 10 % of each other, so the smallest of them
-/// stays. With no idle runtime every value of 1 to 8 per thread also ended all runs but took 41-53 s and 124-159 s of
-/// CPU (probe p50 54-106 ms), and 192 failed 474 and 470 runs. With each hook adding 1 to a KV counter in a
-/// transaction, 2 per thread with 2 idle runtimes counted 2,000 runs that ended well in each of 3 rounds (load 19-27),
-/// 0 failed, lost, dropped, abandoned, only 200s, probe p50 1.2-1.6 ms and max under 107 ms; the write of each run made
-/// the settle 12-16 s.
+/// The measurement at commit 9e512b8d2 (example `after_burst`, brokkr, 24 cores, 1-min load 14-19): 1,000 creates with
+/// two `after` hooks each (2,000 runs), a bundle of 582 KB with zod, 3 shared threads, 2 idle runtimes, 2 runs per
+/// thread, a call limit of 3 s. Empty hooks settle in 1.3 s. With each hook adding 1 to a KV counter in a transaction,
+/// all 2,000 runs end well and settle in 3.4-8.8 s. The difference is mostly the time that each transaction holds the
+/// single writer while the writer waits for the next request from JS.
+///
+/// The value 2 comes from the comparison of g105, made with the `after` dispatcher in memory that the durable rows
+/// replaced: with 2 idle runtimes, 2, 4 and 8 runs per thread settled within 10 % of each other, so the smallest of
+/// them stays; with no idle runtime, 192 runs at one time (the old default) failed runs.
 pub const AFTER_RUNS_PER_THREAD: usize = 2;
 
 /// The `after` runs at one time by default for `shared_threads` shared threads of `places` places each:
@@ -90,7 +90,7 @@ pub struct PoolSettings {
     pub shared_threads: usize,
     /// The limits of a write runtime (128 MiB), and the load limit of each runtime, also of a call runtime (5 s).
     pub runtime: RuntimeSettings,
-    /// The memory limit of the runtime of one call on a shared thread: 16 MiB.
+    /// The memory of one call on a shared thread, above the loaded size of its runtime: 16 MiB.
     pub shared_call_memory_bytes: usize,
     /// The total of the call runtimes of one shared thread: 2 GiB.
     pub shared_thread_memory_bytes: usize,
@@ -167,6 +167,11 @@ pub struct PoolSettings {
     /// abandoned and the runtimes that it kept aside. Each pool of one start gets the same value. A new value by
     /// default.
     pub counts: Arc<EngineCounts>,
+    /// The public URL of the server (`http.publicUrl`): `publicUrl()` of server code, and the site that a listed frame
+    /// origin must not have. `None` by default: each listed origin is then refused.
+    pub public_url: Option<url::Url>,
+    /// True for the pools of `dev` and `test-server`: a refused frame origin is an `error` line, not a `warn` line.
+    pub development: bool,
 }
 
 /// The inner clock of [`PoolSettings::seed_timers`].
@@ -215,6 +220,8 @@ impl Default for PoolSettings {
             seed_turn_limit: None,
             seed_timers: None,
             counts: EngineCounts::new(),
+            public_url: None,
+            development: false,
         };
         settings.after_calls = default_after_calls(settings.shared_threads, settings.places_of_a_thread());
         settings.route_calls = settings.half_of_the_places();
@@ -244,11 +251,11 @@ impl PoolSettings {
         (self.shared_threads.saturating_mul(self.places_of_a_thread()) / 2).max(1)
     }
 
-    /// The calls at one time on one shared thread: `shared_thread_memory_bytes / shared_call_memory_bytes`
-    /// (128 with the defaults). 0 when the total is below the memory of one call: `Pool::start` refuses that.
+    /// The places of one shared thread (`places_in`; 102 with the defaults). A thread gives fewer places at one time
+    /// when the loaded size of its runtimes does not leave room for them.
     #[must_use]
     pub fn places_of_a_thread(&self) -> usize {
-        self.shared_thread_memory_bytes.checked_div(self.shared_call_memory_bytes).unwrap_or(0)
+        places_in(self.shared_thread_memory_bytes, self.shared_call_memory_bytes)
     }
 
     /// The idle runtimes that each shared thread keeps: every place with `always_reuse_runtimes`, else `idle_runtimes`.
@@ -377,7 +384,9 @@ pub(crate) struct Generation {
     /// 0 at the start of the pool; one more at each swap.
     pub(crate) number: u64,
     /// The bundle, for the start of a new thread in a dead slot of this generation.
-    pub(crate) bundle: Bundle,
+    pub(crate) bundle: Arc<Bundle>,
+    /// The import table of `bundle`.
+    pub(crate) imports: Arc<ImportTable>,
     /// The raw table of the first load: each new thread of the generation must give the same.
     pub(crate) table: Vec<RawRegistration>,
     /// The source map of the bundle, read one time; `None` for a bundle with no map.
@@ -515,10 +524,13 @@ pub(crate) struct Shared {
     /// The schema names of the pool (ruling 1 of plan user-sql-read): each runtime that restarts gets them. The schema
     /// and the peers of a pool do not change in its life.
     pub(crate) schema_names: Arc<SchemaNames>,
+    /// The public URL of the server: each runtime that restarts gets it.
+    public_url: Option<Arc<url::Url>>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
-    /// The longest hold of the writer by a call of a shared thread, from its start on the pool's timer: the transaction
-    /// limit of the pool (`PoolSettings::guard_limits`, `db_transaction`; G107, ruling R18).
+    /// The longest hold of the writer by a call of a shared thread, from its start on the pool's timer: the wall
+    /// backstop of a transaction of the pool (`PoolSettings::guard_limits`, `HookLimits::transaction_wall`; G107,
+    /// ruling R18, and G112).
     pub(crate) writer_hold: Duration,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
     pub(crate) stalled: tokio::sync::watch::Sender<bool>,
@@ -611,12 +623,11 @@ impl Shared {
     fn restart(&self, generation: &Generation) -> Result<RuntimeThread, LoadError> {
         let (thread, raw) = tracing::dispatcher::with_default(&self.dispatch, || {
             RuntimeThread::start_mapped(
-                &generation.bundle,
                 &self.runtime,
                 RuntimeKind::Write,
                 self.timer.clone(),
                 generation.stacks.clone(),
-                self.shares(),
+                self.shares(generation),
             )
         })?;
         if !same_table(&raw, &generation.table) {
@@ -627,12 +638,15 @@ impl Shared {
     }
 
     /// What each thread of the pool gets at its start: a restarted thread gets the same as the first one.
-    pub(crate) fn shares(&self) -> PoolShares {
+    pub(crate) fn shares(&self, generation: &Generation) -> PoolShares {
         PoolShares {
+            bundle: generation.bundle.clone(),
+            imports: generation.imports.clone(),
             package_config: self.package_config.clone(),
             seed: self.seed.clone(),
             counts: self.counts.clone(),
             schema_names: self.schema_names.clone(),
+            public_url: self.public_url.clone(),
         }
     }
 }
@@ -642,6 +656,23 @@ struct Loaded {
     write: Vec<RuntimeThread>,
     shared: Vec<RuntimeThread>,
     generation: Arc<Generation>,
+}
+
+/// The memory that one runtime of a call can hold: its loaded size, the call memory, and the growth cap (a quarter of
+/// the call memory; G125).
+#[must_use]
+pub fn place_bytes(loaded: usize, call_memory: usize) -> usize {
+    loaded.saturating_add(call_memory).saturating_add(call_memory / 4)
+}
+
+/// The places of a shared thread of `thread_memory` bytes before the loaded size is known: one for each
+/// `place_bytes(0, call_memory)`, and at least 1 when the thread holds the memory of one call. 0 when it does not.
+#[must_use]
+pub fn places_in(thread_memory: usize, call_memory: usize) -> usize {
+    if call_memory == 0 || thread_memory < call_memory {
+        return 0;
+    }
+    (thread_memory / place_bytes(0, call_memory)).max(1)
 }
 
 /// The first load of a shared thread runs under the limit of a call.
@@ -700,6 +731,9 @@ fn load(
     // nothing.
     let stacks = tracing::dispatcher::with_default(dispatch, || StackMap::of_bundle(&bundle))?.map(Arc::new);
     let shared_start = shared_start(settings);
+    let bundle = Arc::new(bundle);
+    let imports = Arc::new(ImportTable::of(&bundle));
+    let public_url = settings.public_url.clone().map(Arc::new);
     let kinds: Vec<(RuntimeSettings, RuntimeKind)> = std::iter::repeat_n((settings.runtime, RuntimeKind::Write), settings.write_runtimes)
         .chain(std::iter::repeat_n((shared_start.settings, shared_start.kind), settings.shared_threads))
         .collect();
@@ -707,17 +741,18 @@ fn load(
         let loads: Vec<_> = kinds
             .iter()
             .map(|(runtime, kind)| {
-                let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
+                let (timer, kind, stacks) = (timer.clone(), *kind, stacks.clone());
                 let shares = PoolShares {
+                    bundle: bundle.clone(),
+                    imports: imports.clone(),
                     package_config: settings.package_config.clone(),
                     seed: settings.seed.clone(),
                     counts: settings.counts.clone(),
                     schema_names: names.clone(),
+                    public_url: public_url.clone(),
                 };
                 ferrobase_log::spawn_scoped(scope, move || {
-                    tracing::dispatcher::with_default(dispatch, || {
-                        RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks, shares)
-                    })
+                    tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_mapped(runtime, kind, timer, stacks, shares))
                 })
             })
             .collect();
@@ -753,7 +788,8 @@ fn load(
     let shared = threads.split_off(settings.write_runtimes);
     let access = Arc::new(bundle.access.clone());
     let grants = Arc::new(bundle.grants.clone());
-    let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, access, grants, holds: AtomicUsize::new(0) });
+    let generation =
+        Arc::new(Generation { number, bundle, imports, table, stacks, registrations, access, grants, holds: AtomicUsize::new(0) });
     Ok(Loaded { write: threads, shared, generation })
 }
 
@@ -833,6 +869,8 @@ pub struct Pool {
     token_key: Mutex<Option<Arc<dyn TokenKey>>>,
     /// The files service of `files` (`attach_files`).
     files: Mutex<Option<Arc<Files>>>,
+    /// The thumbnail service of `files.get` (`attach_thumbs`).
+    thumbs: Mutex<Option<Arc<dyn AppThumbs>>>,
     /// The mail service of `mail` (`attach_mail`).
     mail: Mutex<Option<Arc<dyn AppMail>>>,
     /// The channel service of `channels.publish` (`attach_channels`).
@@ -917,7 +955,7 @@ impl Pool {
             threads: Threads::new(
                 shared_threads,
                 &generation,
-                settings.places_of_a_thread(),
+                (settings.places_of_a_thread(), settings.shared_thread_memory_bytes),
                 (
                     settings.after_calls,
                     settings.route_calls,
@@ -935,8 +973,9 @@ impl Pool {
             seed: settings.seed.clone(),
             counts: settings.counts.clone(),
             schema_names: names,
+            public_url: settings.public_url.clone().map(Arc::new),
             seed_turn_limit: settings.seed_turn_limit,
-            writer_hold: settings.guard_limits.db_transaction,
+            writer_hold: settings.guard_limits.transaction_wall(),
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,
             queue_limit: settings.queue_limit,
@@ -963,6 +1002,7 @@ impl Pool {
             after_hooks: AtomicBool::new(true),
             token_key: Mutex::new(None),
             files: Mutex::new(None),
+            thumbs: Mutex::new(None),
             mail: Mutex::new(None),
             channels: Mutex::new(None),
             push: Mutex::new(None),
@@ -1132,7 +1172,7 @@ impl Pool {
     /// can leave the pool newer than the inputs of its owner, so the owner reads the code from the pool.
     #[must_use]
     pub fn current_bundle(&self) -> Bundle {
-        self.shared.current().bundle.clone()
+        Bundle::clone(&self.shared.current().bundle)
     }
 
     /// The build identity of the current generation.
@@ -1293,6 +1333,13 @@ impl Pool {
             Ok(Some(Err(_))) => OutgoingEvent::Cut,
             Ok(None) => OutgoingEvent::Complete,
         }
+    }
+
+    /// The compressors of `CompressionStream` of the runtimes of this pool's start: (open now, pieces compressed).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn compressors_for_tests(&self) -> (usize, usize) {
+        self.settings.counts.compressors.read()
     }
 
     /// The text of each request of the shared calls so far.
@@ -1622,6 +1669,17 @@ impl Pool {
     /// `unavailable_here`.
     pub fn attach_files(&self, files: Arc<Files>) {
         *self.files.lock().unwrap_or_else(PoisonError::into_inner) = Some(files);
+    }
+
+    /// Gives the pool the thumbnail service of `files.get` with `thumb`. With none attached, such a call throws
+    /// `unavailable_here`.
+    pub fn attach_thumbs(&self, thumbs: Arc<dyn AppThumbs>) {
+        *self.thumbs.lock().unwrap_or_else(PoisonError::into_inner) = Some(thumbs);
+    }
+
+    /// The attached thumbnail service.
+    pub(crate) fn thumbs(&self) -> Option<Arc<dyn AppThumbs>> {
+        self.thumbs.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Gives the pool the mail service of `mail` (plan 1e-3). With none attached, `mail.send` throws `unavailable_here`.
@@ -1956,6 +2014,21 @@ impl Pool {
         memory: Option<usize>,
     ) -> shared::PlaceWait {
         shared::place_of_memory(&self.shared, class, generation, memory).await
+    }
+
+    /// The memory limit of an `after` run whose context has `input` bytes of JSON text; `None` (the memory of a place)
+    /// for a small one. The run holds the text and the values that it parses from it, each at most 2 bytes for one byte
+    /// of the text, so it gets 4 bytes for each above the memory of a call, at most [`route_memory_ceiling`].
+    pub(crate) fn after_memory_of(&self, input: usize) -> Option<usize> {
+        let call = self.settings.shared_call_memory_bytes;
+        (input > call / 8).then(|| input.saturating_mul(4).saturating_add(call).min(route_memory_ceiling(&self.settings)))
+    }
+
+    /// The most memory of an `after` run ([`route_memory_ceiling`]) when a run with the memory `memory` (`None`: the
+    /// memory of a place) had less; else `None`.
+    pub(crate) fn after_memory_above(&self, memory: Option<usize>) -> Option<usize> {
+        let ceiling = route_memory_ceiling(&self.settings);
+        (memory.unwrap_or(self.settings.shared_call_memory_bytes) < ceiling).then_some(ceiling)
     }
 
     /// The memory limit of a route call or an `rpc.define` call of the registration `index` in the generation
@@ -2527,7 +2600,7 @@ impl Pool {
                 let used_up = if cpu.is_zero() { Some(cpu_limit) } else { (now >= wall).then_some(wall_limit) };
                 if let Some(limit) = used_up {
                     tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "the time of the guards was used up before a guard; the batch fails");
-                    return Err(WriteError::HookTimeout { limit });
+                    return Err(WriteError::HookTimeout { limit, op: OpKind::Write });
                 }
                 let call = HookCall {
                     kind: HookKind::Guard,
@@ -2556,7 +2629,7 @@ impl Pool {
                         let thrown = error.thrown();
                         let error = write_error(error, (cpu_limit, wall_limit), collection);
                         match (&error, thrown) {
-                            (WriteError::HookTimeout { limit }, _) => {
+                            (WriteError::HookTimeout { limit, .. }, _) => {
                                 tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "a guard did not end in time; the batch fails");
                             }
                             (WriteError::ServerError(_), Some((message, stack))) => {
@@ -2673,6 +2746,7 @@ mod tests {
             spec: None,
             payload: None,
             attempts: None,
+            concurrency: None,
             method: Some("GET".to_string()),
             path: Some("/a".to_string()),
             public: Some(1.0),

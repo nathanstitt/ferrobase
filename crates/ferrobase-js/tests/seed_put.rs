@@ -35,7 +35,9 @@ const SCHEMA: &str = r#"{
 
 /// The jobs of the tests: a job that sends the request of the seed as the test names it, inside `db.transaction`, and a job
 /// that reads `_seeded` with raw SQL.
-const PRELUDE: &str = "import { jobs, hooks, db, kv, __registerSeed } from 'ferrobase:server'
+const PRELUDE: &str = "import { jobs, hooks, db, kv, __registerSeed as registerLoader } from 'ferrobase:server'
+// The seed of a test is in the entry: its loader gives it at once.
+const __registerSeed = (run) => registerLoader(async () => ({ default: run }))
 // A hook of the table runs for a put: it changes the title `hook-me`.
 hooks.before('demo/notes', 'create', ({ record }) => { if (record.title === 'hook-me') record.title = 'hooked' })
 jobs.define('seed_in_tx', async ({ payload }) => {

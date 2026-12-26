@@ -369,7 +369,7 @@ test.describe('a sync problem after the first load', () => {
             })
         socket.addEventListener('message', (event) => frames.push(JSON.parse(String(event.data))))
         await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }))
-        socket.send(JSON.stringify({ t: 'hello', protocol: 8, token: tokenFor(binary, join(work, 'data'), 'bob') }))
+        socket.send(JSON.stringify({ t: 'hello', protocol: 9, token: tokenFor(binary, join(work, 'data'), 'bob') }))
         await next((frame) => frame.t === 'ready')
         const ops = Array.from({ length: count }, (_, index) => ({
             op: 'insert',

@@ -150,7 +150,8 @@ pub(crate) fn last_owner() -> AuthError {
 /// 6a become `user_deleted` (409) and `user_delete_refused` (403). The offboard of a user delete (plan offboard, D3, C3):
 /// a refusal of a package is `offboard_refused` (409) with the detail `{package, reason, message}`, a failure is
 /// `offboard_failed` (500) with the detail `{package}` and no cause, and a unique clash of the reassign is `conflict` with
-/// the detail `{field, index, package}`.
+/// the detail `{field, index, package}`. A delete of a `users` row that a relation of `onDelete` restrict blocks is
+/// `user_referenced` (409) with the detail `{id}`.
 pub(crate) fn map_guard(error: WriteError) -> AuthError {
     // First: the app's message of a seat refusal is free text, which the text matches below must not read.
     if let Some(seat) = seat_error(&error) {
@@ -173,6 +174,13 @@ pub(crate) fn map_guard(error: WriteError) -> AuthError {
                 "index": index,
                 "package": package,
             })),
+        // SQLite does not name the table or the field of the restrict relation, so the message cannot name them.
+        WriteError::Referenced { collection, id } if users().is_ok_and(|users| *collection == users) => AuthError::new(
+            "user_referenced",
+            409,
+            "the user cannot be removed: a row of another collection points to it with a relation of onDelete restrict; delete or change that row first",
+        )
+        .with_detail(json!({"id": id})),
         WriteError::NotFound { .. } => not_found(),
         WriteError::Conflict { .. } => conflict("a user with this id exists"),
         // A user delete cascades, and its offboard moves rows.
@@ -1704,7 +1712,7 @@ fn not_deleted() -> AuthError {
 ///
 /// # Errors
 ///
-/// `not_found`, `not_deleted`, `storage`.
+/// `not_found`, `not_deleted`, `user_referenced` (a relation of `onDelete` restrict points to the row), `storage`.
 pub fn user_purge(auth: &Auth, id: &str) -> AuthResult<()> {
     let refusal = Refusal::default();
     let first = {
@@ -2150,6 +2158,8 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock, packages: &[
         // This end does not go through `end_one_in`, so it ends the step-up grants itself (plan G16 PR 2, ruling 9).
         crate::operator_grants::end_grants_in(tx, "secrets_reset", now)?;
         tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
+        // The devices of the ended sessions go. A device of an API token stays: the reset does not revoke the token.
+        tx.execute("DELETE FROM _push_devices WHERE session IN (SELECT id FROM _sessions WHERE ended_at IS NOT NULL)", [])?;
         tx.execute("DELETE FROM _meta WHERE key = 'auth_key_check'", [])?;
         sealed_by.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
         note(tx, "secrets.reset", None, &actor, now, json!({"kid": kid, "sessionsEnded": ended, "secretsDeleted": keys}))?;
@@ -2272,5 +2282,20 @@ mod tests {
         assert_eq!((refused.code, refused.status, refused.message.as_str()), ("seat_refused", 402, message));
         let failed = map_guard(WriteError::SeatCheckFailed);
         assert_eq!((failed.code, failed.status), ("seat_check_failed", 503));
+    }
+
+    /// A restrict relation that blocks the delete of a `users` row is `user_referenced` (409) with the detail `{id}`; a
+    /// blocked delete of another collection stays `storage`.
+    #[test]
+    fn map_guard_names_a_restrict_relation_on_a_user() {
+        let referenced = |collection: &str| WriteError::Referenced {
+            collection: ferrobase_data::CollectionName::parse(collection).expect("a name"),
+            id: "u1".into(),
+        };
+        let user = map_guard(referenced("users"));
+        assert_eq!((user.code, user.status), ("user_referenced", 409));
+        assert_eq!(user.detail.as_deref(), Some(&serde_json::json!({"id": "u1"})));
+        let note = map_guard(referenced("notes"));
+        assert_eq!((note.code, note.status), ("storage", 500));
     }
 }

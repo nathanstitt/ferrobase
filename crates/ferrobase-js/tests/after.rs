@@ -29,6 +29,7 @@ const SCHEMA: &str = r#"{
         "notes": {
             "fields": {
                 "title": { "type": "text", "required": false },
+                "meta": { "type": "json", "required": false },
                 "owner": { "type": "text", "required": true }
             },
             "indexes": [],
@@ -1303,7 +1304,8 @@ hooks.after('notes/notes', 'create', async ({ record, run }) => {
 /// Mutation: the runner reads `OutOfMemory` as a cut of the thread → the run of `one` has a failed attempt too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_after_run_that_fills_its_memory_fails_alone() {
-    let pool_settings = PoolSettings { shared_call_memory_bytes: 16 * 1024 * 1024, ..settings() };
+    // The second run at the ceiling takes two places: the run of `one` holds one of the eight.
+    let pool_settings = PoolSettings { shared_call_memory_bytes: 16 * 1024 * 1024, call_memory_max_bytes: 32 * 1024 * 1024, ..settings() };
     let server = server_with(
         SCHEMA,
         "import { hooks, db } from 'ferrobase:server'
@@ -1325,6 +1327,9 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     let again = server.events("after_hook_attempt_failed");
     assert_eq!(again.len(), 1, "{again:?}");
     assert_eq!((field(&again[0], "seq"), field(&again[0], "outcome")), (two.to_string(), "out_of_memory".to_string()));
+    // The run at the ceiling failed too: its reason names the size of the context and the flag of the ceiling.
+    let detail = field(&again[0], "detail");
+    assert!(detail.contains("bytes") && detail.contains("--call-memory-max-mb"), "{detail}");
     assert_eq!(server.pool.counts().shared_recreations, 0);
     server.pool.open_for_tests("hold");
     server.settle().await;
@@ -1445,4 +1450,74 @@ hooks.before('notes/authors', 'create', async ({ record }) => {
     server.pool.open_for_tests("author");
     server.settle().await;
     assert_eq!(server.names(), ["one:hooked"]);
+}
+
+/// The bytes of one MiB.
+const MIB: usize = 1024 * 1024;
+
+/// A value of many small objects needs far more memory than 4 bytes for each byte of its text. Its context is below one
+/// eighth of the memory of a call, so the first run has that memory and ends `out_of_memory`; it runs again at once
+/// with the most memory, in the same attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_after_run_out_of_memory_runs_again_with_the_most_memory() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record }) => {
+    await db.create('notes/authors', { name: `${record.meta.length}` })
+})
+",
+    );
+    let objects = 19 * MIB / 10 / 3;
+    let meta = Value::Json(serde_json::Value::Array(vec![serde_json::json!({}); objects]));
+    let row = [("id", text(&test_id("n1"))), ("meta", meta), ("owner", text(&test_id("alice")))];
+    let row: Row = row.into_iter().map(|(field, value)| (field.to_string(), value)).collect();
+    server.write(&alice(), vec![Op::Insert { collection: notes(), row }]).unwrap();
+    server.settle().await;
+    let states: Vec<(String, i64)> = server.after_rows().into_iter().map(|(_, _, state, tries)| (state, tries)).collect();
+    assert_eq!(server.names(), [format!("{objects}")], "{states:?}");
+    assert!(states.is_empty(), "a done run deletes its row");
+    assert!(server.events("after_hook_attempt_failed").is_empty());
+}
+
+/// The durable run keeps `old` and `record` apart, so each may be near the store limit of one row: the write of a row
+/// with an `after` hook is not refused, and the hook gets both values whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_of_a_12_mib_row_gives_the_after_hook_the_whole_old_and_record() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'update', async ({ record, old }) => {
+    const whole = (row, letter) => `${row.title.length}:${row.title.indexOf(letter)}:${row.title.endsWith(letter)}`
+    await db.create('notes/authors', { name: `${whole(old, 'a')} ${whole(record, 'b')}` })
+})
+",
+    );
+    let size = 12 * MIB;
+    server.write(&alice(), vec![insert_note("n1", &"a".repeat(size), "alice")]).unwrap();
+    let set = [("title".to_string(), text(&"b".repeat(size)))].into();
+    server.write(&alice(), vec![Op::Update { collection: notes(), id: RowId::from(test_id("n1")), set }]).unwrap();
+    server.settle().await;
+    let states: Vec<(String, i64)> = server.after_rows().into_iter().map(|(_, _, state, tries)| (state, tries)).collect();
+    assert_eq!(server.names(), [format!("{size}:0:true {size}:0:true")], "{states:?}");
+    assert!(states.is_empty(), "a done run deletes its row");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_a_15_mib_row_gives_the_after_hook_the_whole_record() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'delete', async ({ record }) => {
+    await db.create('notes/authors', { name: `${record.title.length}:${record.title.endsWith('a')}` })
+})
+",
+    );
+    let size = 15 * MIB;
+    server.write(&alice(), vec![insert_note("n1", &"a".repeat(size), "alice")]).unwrap();
+    server.write(&alice(), vec![Op::Delete { collection: notes(), id: RowId::from(test_id("n1")) }]).unwrap();
+    server.settle().await;
+    let states: Vec<(String, i64)> = server.after_rows().into_iter().map(|(_, _, state, tries)| (state, tries)).collect();
+    assert_eq!(server.names(), [format!("{size}:true")], "{states:?}");
+    assert!(states.is_empty(), "a done run deletes its row");
 }

@@ -494,7 +494,7 @@ async fn an_older_client_gets_unsupported_protocol() {
     client.send(json!({"t": "hello", "protocol": 5, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
-    assert_eq!(error["supported"], json!({"min": 8, "max": 8}), "{error}");
+    assert_eq!(error["supported"], json!({"min": 9, "max": 9}), "{error}");
 }
 
 #[tokio::test]
@@ -504,6 +504,45 @@ async fn invalid_row_names_its_field() {
     let row = json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "title": 5, "owner": test_id("alice")}}]);
     let result = alice.write("w1", row).await;
     assert_eq!((result["error"]["code"].clone(), result["error"]["field"].clone()), (json!("invalid_row"), json!("title")), "{result}");
+}
+
+/// `maxBytes` of a `json` field through a client frame: `invalid_row` with the field, and no guard or `before` hook
+/// runs for the refused write. The write at the limit (10 bytes of JSON text) proves that they run.
+#[tokio::test]
+async fn a_json_value_above_max_bytes_is_invalid_row_and_runs_no_hook() {
+    let schema = r#"{
+        "formatVersion": 6,
+        "collections": {
+            "docs": {
+                "fields": {
+                    "title": { "type": "text", "required": true },
+                    "body": { "type": "text", "required": false, "maxBytes": 10 },
+                    "data": { "type": "json", "required": false, "maxBytes": 10 }
+                },
+                "indexes": [],
+                "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+            }
+        }
+    }"#;
+    let bundle = "
+import { hooks, log } from 'ferrobase:server'
+hooks.guard('notes/docs', 'create', ({ values }) => { log.info('ran', `guard ${values.title}`) })
+hooks.before('notes/docs', 'create', ({ record }) => { log.info('ran', `before ${record.title}`) })
+";
+    let (server, _pool) = start_with_pool(schema, bundle, PoolSettings::default()).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let doc = |id: &str, title: &str, data: &str| json!([{"op": "insert", "collection": "notes/docs", "row": {"id": test_id(id), "title": title, "data": [data]}}]);
+
+    let refused = alice.write("w1", doc("d1", "max-bytes-long", "1234567")).await;
+    assert_eq!((refused["error"]["code"].clone(), refused["error"]["field"].clone()), (json!("invalid_row"), json!("data")), "{refused}");
+    assert_eq!((ran("guard max-bytes-long"), ran("before max-bytes-long")), (0, 0));
+    let text = json!([{"op": "insert", "collection": "notes/docs", "row": {"id": test_id("d3"), "title": "max-bytes-text", "body": "12345678901"}}]);
+    let refused = alice.write("w3", text).await;
+    assert_eq!((refused["error"]["code"].clone(), refused["error"]["field"].clone()), (json!("invalid_row"), json!("body")), "{refused}");
+    assert_eq!((ran("guard max-bytes-text"), ran("before max-bytes-text")), (0, 0));
+
+    assert_eq!(alice.write("w2", doc("d2", "max-bytes-fits", "123456")).await["ok"], true);
+    assert_eq!((ran("guard max-bytes-fits"), ran("before max-bytes-fits")), (1, 1));
 }
 
 /// The names of the thin slice's hook path, made at run time so that this file does not hold them.

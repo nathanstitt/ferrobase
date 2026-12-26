@@ -3,12 +3,20 @@
 //! changes no schema.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input.
+use crate::scripted::Scripted;
 use crate::support;
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use ferrobase_data::{
-    Analyzer, AuthGuard, Database, Options, PackageAccess, PackageName, Peers, QueryError, Schema, SearchIndex, WriteClaim, WriteError,
+    Analyzer, AuthGuard, Busy, CollectionName, Database, HookSession, HookTable, Op, Options, Origin, PackageAccess, PackageName, Peers,
+    QueryError, Row, Schema, SearchIndex, ServerCode, User, UserId, Value, WriteClaim, WriteError,
     package_scope::{PackageDb, PackageScope},
 };
 use rusqlite::Connection;
@@ -63,6 +71,7 @@ fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).expect("core");
     let mut own = Schema::from_compiled(&name("demo"), &demo).expect("demo");
     let items = own.collections.iter_mut().find(|(collection, _)| collection.table() == "demo_items").expect("items").1;
+    items.fields.get_mut("title").expect("title").max_bytes = Some(100);
     items.search = Some(SearchIndex { fields: vec!["title".into()], analyzer: Analyzer::Words, prefix_index: true });
     schema.merge(own).expect("merge demo");
     schema.merge(Schema::from_compiled(&name("other"), &other).expect("other")).expect("merge other");
@@ -410,7 +419,7 @@ fn a_package_write_of_an_ended_call_does_not_run() {
 /// The caller write has the same rule: a claim that is gone gives `server_error` before any guard or session.
 #[test]
 fn a_caller_write_of_an_ended_call_does_not_run() {
-    use ferrobase_data::{NoServerCode, Op, Origin, User, UserId};
+    use ferrobase_data::NoServerCode;
     let fx = open();
     let db = fx.demo();
     let user = User::server(UserId::from("u1"), "user".into());
@@ -426,6 +435,20 @@ fn a_caller_write_of_an_ended_call_does_not_run() {
     assert_eq!(fx.count("demo_items"), 0);
 }
 
+/// Server code with a session, whose guard counts its calls.
+struct CountedGuard(AtomicUsize);
+
+impl ServerCode for CountedGuard {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(Some(Scripted::boxed(HookTable::default(), Vec::new()).0))
+    }
+
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 /// A write guard that covers the updates of `demo/items` and counts its checks.
 struct CountingUpdates(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -438,6 +461,27 @@ impl ferrobase_data::WriteGuard for CountingUpdates {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// A caller write above `maxBytes` (`title` of `demo/items`: 100 bytes) is refused before the guard gets the value. The
+/// write at the limit proves that the guard runs.
+#[test]
+fn a_caller_write_above_max_bytes_runs_no_guard() {
+    let fx = open();
+    let db = fx.demo();
+    let user = User::server(UserId::from("u1"), "user".into());
+    let code = CountedGuard(AtomicUsize::new(0));
+    let write = |id: &str, bytes: usize| {
+        let row = [("id", ferrobase_data::test_id(id)), ("title", "x".repeat(bytes))];
+        let row = row.map(|(field, value)| (field.to_string(), Value::Text(value))).into();
+        let ops = vec![Op::Insert { collection: CollectionName::parse("demo/items").expect("collection"), row }];
+        db.write_for_user(&user, (Origin::new("r1".into(), Some(user.clone())), None), ops, (&code, WriteClaim::new())).map(|_| ())
+    };
+
+    let refused = write("a", 101).expect_err("above the limit");
+    assert_eq!((refused.code(), code.0.load(Ordering::Relaxed)), ("invalid_row", 0), "{refused}");
+    assert_eq!(write("b", 100).map_err(|error| error.to_string()), Ok(()));
+    assert_eq!(code.0.load(Ordering::Relaxed), 1);
 }
 
 /// Plan dav-4, Task 3d, fix round 1 (Important 1): the write of a function's caller carries one claim over all its

@@ -31,6 +31,30 @@ pub fn context_text(parts: &[(&str, Part<'_>)]) -> Result<String, serde_json::Er
     serde_json::to_string(&Context(parts))
 }
 
+/// The rows of one change as separate JSON texts with one `texts` list, so that an `after` run can store each apart: a
+/// context with `record`, `old` and `texts` set to these values is the context that [`context_text`] gives for the rows.
+pub(crate) struct RowTexts {
+    pub(crate) record: String,
+    /// `None` when the context has no `old`.
+    pub(crate) old: Option<String>,
+    /// `None` when no row has a `json` value.
+    pub(crate) texts: Option<String>,
+}
+
+/// The texts of `record`, of `old` (`None`: the context has no `old`) and of their `json` values.
+///
+/// # Errors
+///
+/// A value does not convert to JSON.
+pub(crate) fn row_texts(record: Option<&Row>, old: Option<Option<&Row>>) -> Result<RowTexts, serde_json::Error> {
+    let texts = Texts::default();
+    let record = serde_json::to_string(&WrittenRow { row: record, texts: &texts })?;
+    let old = old.map(|row| serde_json::to_string(&WrittenRow { row, texts: &texts })).transpose()?;
+    let texts = texts.into_list();
+    let texts = (!texts.is_empty()).then(|| serde_json::to_string(&texts)).transpose()?;
+    Ok(RowTexts { record, old, texts })
+}
+
 /// The texts of one context, each with its index. Equal texts are sent once: the `old` and the `record` of an update
 /// hold the same text for each field that the write does not change.
 #[derive(Default)]
@@ -41,6 +65,13 @@ impl<'a> Texts<'a> {
         let mut texts = self.0.borrow_mut();
         let next = texts.len();
         *texts.entry(text).or_insert(next)
+    }
+
+    /// The texts in the order of their indexes.
+    fn into_list(self) -> Vec<Cow<'a, str>> {
+        let mut list: Vec<(Cow<'a, str>, usize)> = self.0.into_inner().into_iter().collect();
+        list.sort_unstable_by_key(|(_, index)| *index);
+        list.into_iter().map(|(text, _)| text).collect()
     }
 }
 
@@ -57,10 +88,8 @@ impl Serialize for Context<'_, '_> {
                 Part::Changes(changes) => map.serialize_entry(key, &WrittenChanges { changes, texts: &texts })?,
             }
         }
-        let mut list: Vec<(Cow<'_, str>, usize)> = texts.0.into_inner().into_iter().collect();
+        let list = texts.into_list();
         if !list.is_empty() {
-            list.sort_unstable_by_key(|(_, index)| *index);
-            let list: Vec<Cow<'_, str>> = list.into_iter().map(|(text, _)| text).collect();
             map.serialize_entry("texts", &list)?;
         }
         map.end()

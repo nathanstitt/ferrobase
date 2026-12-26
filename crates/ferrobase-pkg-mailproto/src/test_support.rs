@@ -21,7 +21,7 @@ use ferrobase_data::{
     Authority, Busy, CollectionName, Database, DbError, NoServerCode, OffboardPlan, OffboardSource, Op, PackageAccess, PackageName, Peers,
     Row, ServerCode, User, UserId, Value,
 };
-use ferrobase_js::push::{AppPush, AppPushCounts, AppPushFuture, AppPushTarget};
+use ferrobase_js::push::{AppPush, AppPushCounts, AppPushFuture, AppPushRemoveFuture, AppPushTarget};
 use ferrobase_js::seed::{
     SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
 };
@@ -199,7 +199,17 @@ impl AppPush for PushHandle {
         };
         self.0.sent.send_modify(|requests| requests.push(request));
         let sent = u32::try_from(sent).unwrap_or(u32::MAX);
-        Box::pin(std::future::ready(Ok(AppPushCounts { sent, failed: 0, disabled: 0 })))
+        // The package reads the counts only, so the fake gives no entry for each device.
+        Box::pin(std::future::ready(Ok(AppPushCounts { sent, failed: 0, disabled: 0, devices: Vec::new() })))
+    }
+
+    fn remove(&self, target: AppPushTarget) -> AppPushRemoveFuture {
+        let mut devices = self.0.devices.lock().unwrap_or_else(PoisonError::into_inner);
+        let named = match target {
+            AppPushTarget::Users(users) | AppPushTarget::Devices(users) => users,
+        };
+        let removed = named.iter().filter(|id| devices.remove(*id)).count();
+        Box::pin(std::future::ready(Ok(u64::try_from(removed).unwrap_or(u64::MAX))))
     }
 }
 

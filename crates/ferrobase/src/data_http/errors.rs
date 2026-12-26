@@ -152,7 +152,7 @@ pub fn of_query(error: &QueryError) -> ApiError {
 pub fn write_status(code: &str) -> u16 {
     match code {
         "rule_denied" | "field_denied" | "forbidden" | "not_a_peer" | "sql_not_a_peer" | "package_scope" => 403,
-        "invalid_row" | "rejected" => 422,
+        "invalid_row" | "rejected" | "row_too_large" | "answer_too_large" => 422,
         "not_found" | "unknown_collection" => 404,
         // `write_conflict` (plan dav-4, Task 3e): a row that a guard read changed in each attempt of the server. Nothing
         // was written and nothing is stored with the key, so the client can send the write again.
@@ -165,8 +165,9 @@ pub fn write_status(code: &str) -> u16 {
 }
 
 /// The answer of a refused or failed write: the body of `write_failure_body` (the socket's body, so a `storage` or
-/// `server_error` failure has a fixed message and its detail goes to the log) with the status of its code. Each 503
-/// (`server_busy`, `hook_timeout`, `read_only`) has `Retry-After: 1`, as a 503 of a read has.
+/// `server_error` failure has a fixed message and its detail goes to the log) with the status of its code. A 503 of
+/// `server_busy` or `read_only` has `Retry-After: 1`, as a 503 of a read has. A 503 of `hook_timeout` has none: the hook
+/// limits count CPU time, so the same request passes the same limit again.
 #[must_use]
 pub fn of_write(error: &WriteError, request_id: &str) -> ApiError {
     if let WriteError::UnknownCollection(name) = error {
@@ -177,10 +178,14 @@ pub fn of_write(error: &WriteError, request_id: &str) -> ApiError {
     let mut answer = ApiError::new(status, &body.code, &body.message);
     answer.field = body.field;
     answer.reason = body.reason;
-    if status == 503 {
-        answer.retry_after = Some(1);
-    }
+    answer.retry_after = retry_after_of(status, &answer.code);
     answer
+}
+
+/// The `Retry-After` of a failed write or call: 1 s for a 503 and a 429, except for `hook_timeout`, which a repeat
+/// does not cure (see [`of_write`]).
+fn retry_after_of(status: u16, code: &str) -> Option<u64> {
+    ((status == 503 || status == 429) && code != "hook_timeout").then_some(1)
 }
 
 /// The status of the code of a failed call (Task 15, ruling 30). A call ends with the code of a write that it made, or
@@ -200,16 +205,15 @@ pub fn call_status(code: &str) -> u16 {
     }
 }
 
-/// The answer of a failed call: its error body with the status of its code. A 503 and a 429 have `Retry-After: 1`.
+/// The answer of a failed call: its error body with the status of its code. A 503 and a 429 have `Retry-After: 1`,
+/// except a 503 of `hook_timeout` (see [`of_write`]).
 #[must_use]
 pub fn of_call(body: &ErrorBody) -> ApiError {
     let status = call_status(&body.code);
     let mut answer = ApiError::new(status, &body.code, &body.message);
     answer.field.clone_from(&body.field);
     answer.reason.clone_from(&body.reason);
-    if status == 503 || status == 429 {
-        answer.retry_after = Some(1);
-    }
+    answer.retry_after = retry_after_of(status, &body.code);
     answer
 }
 
@@ -220,7 +224,7 @@ mod tests {
     use super::*;
 
     /// The status of each code of a failed call: the codes of the call itself, the codes of a caller that is gone, the
-    /// codes that a function throws, and a code of a write. A 503 and a 429 have `Retry-After: 1`.
+    /// codes that a function throws, and a code of a write. A 503 and a 429 have `Retry-After: 1`, except `hook_timeout`.
     #[test]
     fn the_status_of_each_call_code() {
         let cases = [
@@ -257,6 +261,7 @@ mod tests {
             (422, Some("title"), Some("guard_no"), None)
         );
         assert_eq!(of_call(&ErrorBody::new("server_busy", "busy".into())).retry_after, Some(1));
+        assert_eq!(of_call(&ErrorBody::new("hook_timeout", "late".into())).retry_after, None);
         assert_eq!(of_call(&ErrorBody::new("rate_limited", "slow".into())).retry_after, Some(1));
         assert_eq!(of_call(&ErrorBody::new("timeout", "late".into())).retry_after, None);
     }
@@ -322,15 +327,17 @@ mod tests {
     /// The status, the code and the wait of one `WriteError`: each variant of `database.rs` at this time has a row, so
     /// the status of each is a decision, not the default 500 (review of Task 14, M6). A new variant needs a row here and
     /// a value in [`each_write_error_variant_has_its_status`]. Each 503 has `Retry-After: 1`, as a 503 of a read has
-    /// (M1).
+    /// (M1), except `hook_timeout`: a repeat passes the same CPU limit again.
     fn expected(error: &WriteError) -> (u16, &'static str, Option<u64>) {
         match error {
             WriteError::UnknownCollection(_) => (404, "unknown_collection", None),
             WriteError::RuleDenied { .. } | WriteError::FieldDenied { .. } | WriteError::Forbidden => (403, "rule_denied", None),
             WriteError::InvalidRow { .. } => (422, "invalid_row", None),
+            WriteError::RowTooLarge { .. } => (422, "row_too_large", None),
+            WriteError::AnswerTooLarge => (422, "answer_too_large", None),
             WriteError::Rejected { .. } => (422, "rejected", None),
             WriteError::ServerError(_) => (500, "server_error", None),
-            WriteError::HookTimeout { .. } => (503, "hook_timeout", Some(1)),
+            WriteError::HookTimeout { .. } => (503, "hook_timeout", None),
             WriteError::Busy => (503, "server_busy", Some(1)),
             WriteError::NotFound { .. } => (404, "not_found", None),
             WriteError::Referenced { .. } | WriteError::Taken { .. } | WriteError::Conflict { .. } => (409, "conflict", None),
@@ -364,10 +371,12 @@ mod tests {
             WriteError::RuleDenied { collection: items.clone(), op: "create" },
             WriteError::FieldDenied { collection: items.clone(), field: "secret".into() },
             WriteError::InvalidRow { collection: items.clone(), message: "bad".into(), field: None },
+            WriteError::RowTooLarge { collection: items.clone(), field: None },
+            WriteError::AnswerTooLarge,
             WriteError::Rejected { reason: "no".into(), message: "no".into(), field: None },
             WriteError::Forbidden,
             WriteError::ServerError("x".into()),
-            WriteError::HookTimeout { limit: ferrobase_data::Limit::Guard },
+            WriteError::HookTimeout { limit: ferrobase_data::Limit::Guard, op: ferrobase_data::OpKind::Write },
             WriteError::Busy,
             WriteError::NotFound { collection: items.clone(), id: id.clone() },
             WriteError::Referenced { collection: items.clone(), id: id.clone() },
@@ -435,6 +444,11 @@ mod tests {
         let rejected =
             of_write(&WriteError::Rejected { reason: "guard_no".into(), message: "no".into(), field: Some("title".into()) }, "api-1");
         assert_eq!((rejected.field.as_deref(), rejected.reason.as_deref()), (Some("title"), Some("guard_no")));
+        let late = of_write(&WriteError::HookTimeout { limit: ferrobase_data::Limit::Commit, op: ferrobase_data::OpKind::Write }, "api-1");
+        assert_eq!(
+            (late.status, late.code.as_str(), late.reason.as_deref(), late.retry_after),
+            (503, "hook_timeout", Some("commit"), None)
+        );
         assert!(!of_write(&WriteError::Storage("/secret/path".into()), "api-1").message.contains("secret"), "a fixed message");
         assert_eq!(of_write(&WriteError::Busy, "api-1").retry_after, Some(1));
     }

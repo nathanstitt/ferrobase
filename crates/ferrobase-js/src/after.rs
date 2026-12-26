@@ -51,7 +51,7 @@ fn known_authority(text: &str) -> bool {
 
 /// True for a text of the source that the runtime gives a hook (`lease::source_text`).
 fn known_source(text: &str) -> bool {
-    [WriteSource::Client, WriteSource::Server, WriteSource::Hook]
+    [WriteSource::Client, WriteSource::Server, WriteSource::Hook, WriteSource::Offboard]
         .into_iter()
         .filter_map(|source| crate::lease::source_text(source).ok())
         .any(|known| known == text)
@@ -274,6 +274,7 @@ mod tests {
         assert_eq!(crate::lease::source_text(WriteSource::Client).unwrap(), "client");
         assert_eq!(crate::lease::source_text(WriteSource::Server).unwrap(), "server");
         assert_eq!(crate::lease::source_text(WriteSource::Hook).unwrap(), "hook");
+        assert_eq!(crate::lease::source_text(WriteSource::Offboard).unwrap(), "offboard");
         for text in ["user", "full"] {
             assert!(super::known_authority(text), "{text}");
         }

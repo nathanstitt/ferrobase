@@ -143,6 +143,7 @@ fn fill(conn: &Connection) -> rusqlite::Result<()> {
     for package in ["extra", "extras", "demo"] {
         conn.execute("INSERT INTO _kv (package, key, value, updated_at) VALUES (?1, 'k', 'v', 0)", params![package])?;
         conn.execute("INSERT INTO _kv_limits (package, key, count, window_end) VALUES (?1, 'k', 1, 0)", params![package])?;
+        conn.execute("INSERT INTO _package_builds(package, build_id, done_at) VALUES (?1, 'b', 0)", params![package])?;
         conn.execute(
             "INSERT INTO _cron (package, name, spec, job, payload, next_at, updated_at) VALUES (?1, 'c', '* * * * *', 'j', '{}', 0, 0)",
             params![package],
@@ -211,6 +212,7 @@ fn file_fields() -> Vec<(CollectionName, String)> {
 fn demo_dump(conn: &Connection) -> Vec<String> {
     const QUERIES: &[&str] = &[
         "SELECT * FROM _kv WHERE package = 'demo' ORDER BY key",
+        "SELECT * FROM _package_builds WHERE package = 'demo'",
         "SELECT * FROM _cron WHERE package = 'demo' ORDER BY name",
         "SELECT * FROM _route_codes WHERE package = 'demo' ORDER BY id",
         "SELECT * FROM _jobs WHERE package = 'demo' ORDER BY id",
@@ -299,7 +301,20 @@ fn owned_lists_each_object_and_count() {
     let mut expected = names.triggers.to_vec();
     expected.sort();
     assert_eq!(triggers, expected, "the FTS triggers");
-    for table in ["_kv", "_kv_limits", "_cron", "_route_codes", "_jobs", "_tombstones", "_seeded", "_secrets", "_packages", "_file_refs"] {
+    let tables = [
+        "_kv",
+        "_kv_limits",
+        "_cron",
+        "_route_codes",
+        "_jobs",
+        "_package_builds",
+        "_tombstones",
+        "_seeded",
+        "_secrets",
+        "_packages",
+        "_file_refs",
+    ];
+    for table in tables {
         assert!(owned.core_rows.get(table).is_some_and(|rows| *rows > 0), "{table}: {:?}", owned.core_rows);
     }
     assert_eq!(owned.core_rows["_jobs"], 5, "a job in each state, and an after row");
@@ -336,6 +351,7 @@ fn uninstall_removes_only_the_core_rows_of_the_package() {
                 "SELECT count(*) FROM _cron WHERE package = 'extra'",
                 "SELECT count(*) FROM _route_codes WHERE package = 'extra'",
                 "SELECT count(*) FROM _jobs WHERE package = 'extra'",
+                "SELECT count(*) FROM _package_builds WHERE package = 'extra'",
                 "SELECT count(*) FROM _tombstones WHERE collection = 'extra/items'",
                 "SELECT count(*) FROM _seeded WHERE package = 'extra' OR collection = 'extra/items'",
                 "SELECT count(*) FROM _secrets WHERE key = 'pkg.extra.apiKey'",
@@ -598,6 +614,38 @@ fn the_writer_forgets_the_watches_of_an_uninstall() {
     assert!(fx.db.watches().unwrap().is_empty());
     fx.db.write_as(&Authority::Full, vec![retitle("extra/items", "i1", "eins")]).unwrap();
     assert_eq!(departures_of(&fx.db, "extra/items"), 0, "no departure of a removed watch");
+}
+
+/// An operation uninstalls in the migration transaction, with foreign keys off: no cascade runs, so the uninstall
+/// deletes the values of the package's after rows itself.
+#[test]
+fn an_uninstall_with_foreign_keys_off_removes_the_after_values_of_the_package() {
+    let fx = full();
+    let (extra, collections, fields) = (name("extra"), collections(), file_fields());
+    fx.db
+        .with_writer(move |conn| {
+            for job in ["extra-after", "extras-after", "demo-after"] {
+                for part in ["record", "old"] {
+                    conn.execute("INSERT INTO _jobs_after_values (job, part, piece, text) VALUES (?1, ?2, 0, '{}')", params![job, part])
+                        .unwrap();
+                }
+            }
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            let tx = conn.transaction().unwrap();
+            uninstall_on(&tx, &extra, &collections, &fields, NOW).unwrap();
+            tx.commit().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+            let left: Vec<String> = conn
+                .prepare("SELECT job FROM _jobs_after_values ORDER BY job, part")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(left, ["demo-after", "demo-after", "extras-after", "extras-after"]);
+            assert_eq!(count(conn, "SELECT count(*) FROM pragma_foreign_key_check('_jobs_after_values')"), 0);
+        })
+        .unwrap();
 }
 
 /// The uninstall ends each live watch of the package on a collection of another package; the watch keeps its stored

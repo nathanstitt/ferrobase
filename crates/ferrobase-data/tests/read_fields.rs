@@ -856,7 +856,19 @@ fn an_expand_node_above_an_eighth_of_the_call_memory_is_result_too_large() {
 #[test]
 fn an_expand_node_above_max_expanded_bytes_is_result_too_large() {
     let dir = ferrobase_testlog::private_tempdir();
-    let db = open_expand_with_big_author(dir.path(), MAX_EXPANDED_BYTES + 1);
+    // One row cannot pass the bound, which is also the store limit of a row: two related rows together pass it.
+    let half = MAX_EXPANDED_BYTES / 2;
+    let db = open_expand_with_big_author(dir.path(), half);
+    let author = [("id", text(&test_id("big2"))), ("name", text(&"y".repeat(half))), ("owner", text("o"))].map(|(f, v)| (f.to_string(), v));
+    let note = [("id", text(&test_id("nb2"))), ("title", text("tb2")), ("author", text(&test_id("big2")))].map(|(f, v)| (f.to_string(), v));
+    db.write_as(
+        &Authority::Full,
+        vec![
+            Op::Insert { collection: in_demo("authors"), row: author.into_iter().collect() },
+            Op::Insert { collection: in_demo("notes"), row: note.into_iter().collect() },
+        ],
+    )
+    .unwrap();
     let bound = ExpandBound::Bytes(MAX_EXPANDED_BYTES);
     for memory_bytes in [None, Some(256 << 20)] {
         let found = find_notes_expanded(&db, &["author"], memory_bytes).map(|rows| rows.len());
@@ -864,5 +876,5 @@ fn an_expand_node_above_max_expanded_bytes_is_result_too_large() {
     }
     // A path whose node fits is read in full: the error is about the path that passed the bound.
     let found = find_notes_expanded(&db, &["comments_via_note"], None).map(|rows| rows.len());
-    assert_eq!(found, Ok(3));
+    assert_eq!(found, Ok(4));
 }

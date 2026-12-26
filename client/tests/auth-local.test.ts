@@ -130,7 +130,7 @@ describe('a sign-out and a refresh in flight', () => {
         // The sign-out waits for the refresh lock (Node has `navigator.locks`), which the refresh holds until it answers.
         const signingOut = auth.signOut()
         held.resolve(json(answer('A', 's1')))
-        await signingOut
+        await (await signingOut).storage
         expect(await token).toBeNull()
         expect(auth.state).toBe('signedOut')
         expect(auth.user).toBeNull()
@@ -273,7 +273,8 @@ describe('a sign-out that never waits for the network (review of Task 17)', () =
         const [refresh, r4] = [deferred<Response>(), deferred<Response>()]
         const fake = fakeFetch({
             '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1000)),
-            '/api/auth/refresh': () => refresh.promise,
+            // Two requests wait for it: the refresh of `accessToken()`, and the one that asks whose the cookie is.
+            '/api/auth/refresh': () => refresh.promise.then((response) => response.clone()),
             '/api/auth/sign-out': () => r4.promise,
         })
         const storage = memoryStorage()
@@ -287,10 +288,13 @@ describe('a sign-out that never waits for the network (review of Task 17)', () =
         // The stores are written after the local sign-out, also while R4 and the refresh hang (review of Task 18).
         expect(await result.storage).toEqual({ stored: true, error: null, markInMemoryOnly: false })
         expect([...storage.values.values()]).toEqual([])
-        // The answers come later: R4's goes to `result.server`; the refresh's is dropped.
+        // The answers come later: R4 goes after the refresh tells that the cookie is still of A, and its answer goes to
+        // `result.server`; the token of the other refresh is dropped.
+        expect(fake.count('/api/auth/sign-out')).toBe(0)
         r4.resolve(json({}))
-        expect(await result.server).toEqual({ serverEnded: true, error: null })
         refresh.resolve(json(answer('A', 's1')))
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(fake.count('/api/auth/sign-out')).toBe(1)
         expect(await token).toBeNull()
         expect(auth.state).toBe('signedOut')
         expect(auth.user).toBeNull()
@@ -389,10 +393,10 @@ describe('a change of the user and the calls of the user before (review of Task 
     })
 })
 
-// G45: the refresh cookie of a browser is shared by its tabs. When another tab signs in as B, the next refresh of this
-// tab gives B's session: a call that began as A must not go out with B's token.
+// G45, G131: the refresh cookie of a browser is shared by its tabs. When another tab signs in as B, the next refresh of
+// this tab gives B's session: a call that began as A must not go out with B's token.
 describe('a refresh that gives another user (G45)', () => {
-    const otherUser = (error: unknown) => error instanceof FerrobaseError && error.code === 'other_user'
+    const changed = (error: unknown) => error instanceof FerrobaseError && error.code === 'user_changed'
     const API = '/api/x'
 
     /** An Auth signed in as A, whose refresh answers with `refreshed()`; `/api/x` answers `token_expired` to `expired`. */
@@ -415,38 +419,38 @@ describe('a refresh that gives another user (G45)', () => {
         return { auth, bearersOf }
     }
 
-    it('a fetch that waits for a refresh which gives B ends with other_user and sends nothing', async () => {
+    it('a fetch that waits for a refresh which gives B ends with user_changed and sends nothing', async () => {
         const held = deferred<Response>()
         const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: true, refreshed: () => held.promise })
         const call = auth.fetch(API, { method: 'POST', body: 'the body of A' })
         held.resolve(json(answer('B', 'sB')))
-        await expect(call).rejects.toSatisfy(otherUser)
+        await expect(call).rejects.toSatisfy(changed)
         expect(bearersOf(API)).toEqual([])
-        expect(auth.user?.id).toBe('B')
+        expect(auth.user).toBeNull()
     })
 
-    it('a fetch whose 401 renewal gives B ends with other_user: the body never goes out with the token of B', async () => {
+    it('a fetch whose 401 renewal gives B ends with user_changed: the body never goes out with the token of B', async () => {
         const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: false, refreshed: () => json(answer('B', 'sB')), expired: jwt('A', 'sA') })
-        await expect(auth.fetch(API, { method: 'POST', body: 'the body of A' })).rejects.toSatisfy(otherUser)
+        await expect(auth.fetch(API, { method: 'POST', body: 'the body of A' })).rejects.toSatisfy(changed)
         expect(bearersOf(API)).toEqual([`Bearer ${jwt('A', 'sA')}`])
     })
 
-    it('a bearer route whose 401 renewal gives B ends with other_user', async () => {
+    it('a bearer route whose 401 renewal gives B ends with user_changed', async () => {
         const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: false, refreshed: () => json(answer('B', 'sB')), expired: jwt('A', 'sA') })
-        await expect(auth.listSessions()).rejects.toSatisfy(otherUser)
+        await expect(auth.listSessions()).rejects.toSatisfy(changed)
         expect(bearersOf('/api/auth/sessions')).toEqual([`Bearer ${jwt('A', 'sA')}`])
     })
 
-    it('a call that waits for a refresh which gives B at an offline cold start of A ends with other_user', async () => {
+    it('a call that waits for a refresh which gives B at an offline cold start of A ends with user_changed', async () => {
         const plainStorage = memoryStorage()
         await plainStorage.set(keysOf(URL).user, 'A')
         const fake = fakeFetch({ '/api/auth/refresh': () => json(answer('B', 'sB')) })
         const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
-        await expect(auth.fetch(API, { method: 'POST', body: 'the body of A' })).rejects.toSatisfy(otherUser)
+        await expect(auth.fetch(API, { method: 'POST', body: 'the body of A' })).rejects.toSatisfy(changed)
         expect(fake.count(API)).toBe(0)
     })
 
-    it('a fetch whose first send is on the network while another call switches to B: its 401 retry ends with other_user', async () => {
+    it('a fetch whose first send is on the network while another call switches to B: its 401 retry ends with user_changed', async () => {
         const firstAnswer = deferred<Response>()
         const fake = fakeFetch({
             '/api/auth/sign-in': () => json(answer('A', 'sA')),
@@ -461,10 +465,10 @@ describe('a refresh that gives another user (G45)', () => {
         await auth.signIn('a', 'pw')
         const first = auth.fetch(API, { method: 'POST', body: 'first' })
         // The second call's 401 renewal gives B while the first request waits for its answer.
-        await expect(auth.fetch(API, { method: 'POST', body: 'second' })).rejects.toSatisfy(otherUser)
-        expect(auth.user?.id).toBe('B')
+        await expect(auth.fetch(API, { method: 'POST', body: 'second' })).rejects.toSatisfy(changed)
+        expect(auth.user).toBeNull()
         firstAnswer.resolve(json({ error: { code: 'token_expired', message: 'expired' } }, 401))
-        await expect(first).rejects.toSatisfy(otherUser)
+        await expect(first).rejects.toSatisfy(changed)
         const bearers = fake.seen.filter((request) => new globalThis.URL(request.url).pathname === API).map((request) => request.bearer)
         expect(bearers).toEqual([`Bearer ${jwt('A', 'sA')}`, `Bearer ${jwt('A', 'sA')}`])
     })
@@ -481,12 +485,12 @@ describe('a refresh that gives another user (G45)', () => {
         await auth.signIn('a', 'pw')
         await auth.impersonate('X')
         expect(auth.impersonating?.id).toBe('X')
-        await expect(auth.fetch(API)).rejects.toSatisfy(otherUser)
-        expect(auth.user?.id).toBe('B')
+        await expect(auth.fetch(API)).rejects.toSatisfy(changed)
+        expect(auth.user).toBeNull()
         expect(auth.impersonating).toBeNull()
         const link = authLinkOf(auth)
         if (link === undefined) throw new Error('the auth has no link')
-        expect(await link.tokenFor('connect')).toBe(jwt('B', 'sB'))
+        expect(await link.tokenFor('connect')).toBeNull()
     })
 
     it('a fetch whose 401 renewal finds the session ended rejects with signed_out, not with the old 401 answer', async () => {
@@ -537,6 +541,252 @@ describe('a refresh that gives another user (G45)', () => {
     })
 })
 
+// G131: a refresh that returns another user is never used for a request of the user before.
+describe('a refresh that returns another user (G131)', () => {
+    const userChanged = (error: unknown) => error instanceof FerrobaseError && error.code === 'user_changed'
+    const API = '/api/x'
+
+    function ofBRefresh(expiresAt: number) {
+        return fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA', expiresAt)),
+            '/api/auth/refresh': () => json(answer('B', 'sB')),
+        })
+    }
+
+    it('a_sign_out_after_a_refresh_that_returns_another_user_sends_no_sign_out', async () => {
+        // `signOutAll` with a token near its end: its own refresh is the one that finds B.
+        const first = ofBRefresh(Date.now() + 1000)
+        const everywhere = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: first.fetcher })
+        await everywhere.signIn('a', 'pw')
+        const all = await everywhere.signOutAll()
+        const server = await all.server
+        expect(server.serverEnded).toBe(false)
+        expect(server.error?.code).toBe('user_changed')
+        expect(first.count('/api/auth/sign-out-all')).toBe(0)
+        // A second sign-out asks the server nothing: the cookie is of B.
+        expect((await (await everywhere.signOutAll()).server).error?.code).toBe('user_changed')
+        expect(first.count('/api/auth/refresh')).toBe(1)
+        expect(first.count('/api/auth/sign-out-all')).toBe(0)
+
+        // Another call's refresh found B: a later sign-out sends no request, and leaves the shared stores to B.
+        const second = ofBRefresh(Date.now() + 1000)
+        const plainStorage = memoryStorage()
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: second.fetcher })
+        await auth.signIn('a', 'pw')
+        let listened = 0
+        auth.onSignOut(() => {
+            listened += 1
+        })
+        await expect(auth.fetch(API)).rejects.toSatisfy(userChanged)
+        expect(auth.state).toBe('signedOut')
+        const before = second.seen.length
+        for (const signOut of [() => auth.signOut(), () => auth.signOutAll()]) {
+            const result = await signOut()
+            const ended = await result.server
+            expect(ended.serverEnded).toBe(false)
+            expect(ended.error?.code).toBe('user_changed')
+            await result.storage
+        }
+        expect(second.seen.length).toBe(before)
+        expect(listened).toBe(2)
+        expect(auth.lastUserId).toBeNull()
+        expect(await plainStorage.get(keysOf(URL).user)).toBe('A')
+        expect([...plainStorage.values.keys()]).toEqual([keysOf(URL).user])
+    })
+
+    it('a_pending_write_after_a_refresh_to_another_user_fails_with_user_changed', async () => {
+        const held = deferred<Response>()
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA', Date.now() + 1000)),
+            '/api/auth/refresh': () => held.promise,
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const { connection, fake: made } = opened(auth, { queue: memoryQueue() })
+        const queue = connection.queue
+        if (queue === undefined) throw new Error('a connection with a queue has a queue')
+        const write = connection.write(insert('n1', 'A'))
+        write.catch(() => {})
+        await untilEntries(queue, 1)
+        const post = auth.fetch(API, { method: 'POST', body: 'the body of A' })
+        const read = auth.listSessions()
+        held.resolve(json(answer('B', 'sB')))
+        await expect(post).rejects.toSatisfy(userChanged)
+        await expect(read).rejects.toSatisfy(userChanged)
+        await expect(write).rejects.toSatisfy(userChanged)
+        expect(fake.count(API)).toBe(0)
+        expect(fake.count('/api/auth/sessions')).toBe(0)
+        expect(made.made.flatMap((socket) => socket.sent)).toEqual([])
+        expect(connection.status()).toBe('closed')
+        expect(new Set(reported)).toEqual(new Set(['user_changed']))
+        expect(auth.state).toBe('signedOut')
+        expect(auth.user).toBeNull()
+        // The unsent write of A stays in its store.
+        expect(queue.status().entries).toBe(1)
+    })
+
+    /** A signed in with a live token; then another tab signs in as B: the cookie and the shared `lastUserId` are B's. */
+    async function cookieOfB() {
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA')),
+            '/api/auth/refresh': () => json(answer('B', 'sB')),
+        })
+        const plainStorage = memoryStorage()
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        await plainStorage.set(keysOf(URL).user, 'B')
+        return { fake, plainStorage, auth }
+    }
+
+    it('a_sign_out_when_the_cookie_is_of_another_user_sends_no_sign_out', async () => {
+        const { fake, auth } = await cookieOfB()
+        const result = await auth.signOut()
+        const ended = await result.server
+        expect(ended.error?.code).toBe('user_changed')
+        expect(ended.serverEnded).toBe(false)
+        expect(fake.count('/api/auth/sign-out')).toBe(0)
+        expect(auth.state).toBe('signedOut')
+    })
+
+    /** Routes that answer the refresh with `refreshed`, and keep the bearer and `credentials` of R4 and R5. */
+    function recorded(refreshed: () => Response | Promise<Response>, expiresAt = Date.now() + HOUR) {
+        const sent: { path: string; bearer: string | null; credentials: string | undefined }[] = []
+        const record: Route = (path, init) => {
+            sent.push({ path, bearer: new Headers(init?.headers).get('authorization'), credentials: init?.credentials })
+            return json({})
+        }
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA', expiresAt)),
+            '/api/auth/refresh': refreshed,
+            '/api/auth/sign-out': record,
+            '/api/auth/sign-out-all': record,
+        })
+        return { fake, sent }
+    }
+
+    async function signedInWith(fetcher: typeof fetch, plainStorage = memoryStorage()) {
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fetcher })
+        await auth.signIn('a', 'pw')
+        return auth
+    }
+
+    it('a_sign_out_everywhere_with_a_live_token_and_the_cookie_of_another_user_ends_the_sessions_of_the_user', async () => {
+        const { fake, sent } = recorded(() => json(answer('B', 'sB')))
+        const auth = await signedInWith(fake.fetcher)
+        const result = await auth.signOutAll()
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(sent).toEqual([{ path: '/api/auth/sign-out-all', bearer: `Bearer ${jwt('A', 'sA')}`, credentials: 'omit' }])
+    })
+
+    it('a_sign_out_everywhere_with_no_live_bearer_and_the_cookie_of_another_user_sends_nothing', async () => {
+        const { fake, sent } = recorded(() => json(answer('B', 'sB')), Date.now() + 1000)
+        const auth = await signedInWith(fake.fetcher)
+        const ended = await (await auth.signOutAll()).server
+        expect(ended.serverEnded).toBe(false)
+        expect(ended.error?.code).toBe('user_changed')
+        expect(ended.error?.message).toContain("no credential of that user's session")
+        expect(sent).toEqual([])
+    })
+
+    it('the_sign_out_after_a_check_of_the_same_user_goes_with_the_new_bearer_and_no_cookie', async () => {
+        for (const [signOut, path] of [
+            [(auth: Auth) => auth.signOut(), '/api/auth/sign-out'],
+            [(auth: Auth) => auth.signOutAll(), '/api/auth/sign-out-all'],
+        ] as const) {
+            const { fake, sent } = recorded(() => json(answer('A', 'sA2')))
+            const auth = await signedInWith(fake.fetcher)
+            await (await signOut(auth)).server
+            expect(sent).toEqual([{ path, bearer: `Bearer ${jwt('A', 'sA2')}`, credentials: 'omit' }])
+        }
+    })
+
+    it('a_check_that_fails_sends_the_bearer_with_no_cookie_and_nothing_with_no_bearer', async () => {
+        const down = () => {
+            throw new TypeError('network down')
+        }
+        const { fake, sent } = recorded(down)
+        const auth = await signedInWith(fake.fetcher)
+        await (await auth.signOut()).server
+        expect(sent).toEqual([{ path: '/api/auth/sign-out', bearer: `Bearer ${jwt('A', 'sA')}`, credentials: 'omit' }])
+
+        const bare = recorded(down)
+        const plainStorage = memoryStorage()
+        await plainStorage.set(keysOf(URL).user, 'A')
+        const cold = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: bare.fake.fetcher })
+        const ended = await (await cold.signOut()).server
+        expect(ended.serverEnded).toBe(false)
+        expect(bare.sent).toEqual([])
+    })
+
+    it('a_check_that_finds_the_session_ended_with_no_bearer_reports_that_the_server_ended_nothing', async () => {
+        const { fake, sent } = recorded(() => json({ error: { code: 'invalid_refresh', message: 'gone' } }, 401))
+        const plainStorage = memoryStorage()
+        await plainStorage.set(keysOf(URL).user, 'A')
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        const ended = await (await auth.signOut()).server
+        expect([ended.serverEnded, ended.error?.code]).toEqual([false, 'invalid_refresh'])
+        expect(sent).toEqual([])
+    })
+
+    it('a_sign_out_keeps_the_last_user_of_another_tab_while_it_checks_the_cookie', async () => {
+        const held = deferred<Response>()
+        const { fake } = recorded(() => held.promise)
+        const plainStorage = memoryStorage()
+        const auth = await signedInWith(fake.fetcher, plainStorage)
+        await plainStorage.set(keysOf(URL).user, 'B')
+        const result = await auth.signOut()
+        await result.storage
+        expect(await plainStorage.get(keysOf(URL).user)).toBe('B')
+        held.resolve(json(answer('B', 'sB')))
+        await result.server
+        expect([...plainStorage.values]).toEqual([[keysOf(URL).user, 'B']])
+    })
+
+    it('a_sign_out_everywhere_with_no_known_user_and_no_live_bearer_sends_nothing', async () => {
+        const { fake, sent } = recorded(() => json(answer('B', 'sB')))
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        const ended = await (await auth.signOutAll()).server
+        expect([ended.serverEnded, ended.error?.code]).toEqual([false, 'signed_out'])
+        expect(ended.error?.message).toContain('nothing was sent, and no session was ended')
+        expect(sent).toEqual([])
+        expect(fake.seen).toEqual([])
+    })
+
+    it('a_sign_out_everywhere_with_no_known_user_goes_through_the_stored_refresh_token', async () => {
+        // A native app or a script: the token in `storage` is of this client only.
+        const { fake, sent } = recorded(() => json(answer('A', 'sA2')))
+        const storage = memoryStorage()
+        await storage.set(keysOf(URL).refresh, 'fb_rt_sA')
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        const result = await auth.signOutAll()
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        expect(sent).toEqual([{ path: '/api/auth/sign-out-all', bearer: `Bearer ${jwt('A', 'sA2')}`, credentials: 'omit' }])
+    })
+
+    it('a_cold_start_with_the_cookie_of_another_user_gives_signed_out', async () => {
+        const { fake } = recorded(() => json(answer('B', 'sB')))
+        const plainStorage = memoryStorage()
+        await plainStorage.set(keysOf(URL).user, 'A')
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        await auth.start()
+        expect([auth.state, auth.user, auth.lastUserId]).toEqual(['signedOut', null, 'A'])
+    })
+
+    it('a_sign_out_that_finds_another_user_leaves_no_signed_out_mark', async () => {
+        for (const signOut of [(auth: Auth) => auth.signOut(), (auth: Auth) => auth.signOutAll()]) {
+            const { fake, plainStorage, auth } = await cookieOfB()
+            const result = await signOut(auth)
+            await result.server
+            await result.storage
+            expect([...plainStorage.values]).toEqual([[keysOf(URL).user, 'B']])
+            // The tab of B starts and refreshes as before.
+            const tabOfB = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+            await tabOfB.start()
+            expect(tabOfB.user?.id).toBe('B')
+        }
+    })
+})
+
 describe('the start with nothing to refresh', () => {
     it('makes no request when there is no stored token and no last user: the state is signedOut', async () => {
         // A first visit of a browser: R3 would answer 401, which the browser reports as a console error.
@@ -578,17 +828,18 @@ describe('the local sign-out mark', () => {
         const result = await first.signOut()
         expect((await result.server).serverEnded).toBe(false)
         expect((await result.storage).stored).toBe(true)
-        // A reload: a new Auth on the same plain storage.
+        // A reload: a new Auth on the same plain storage. The one refresh before it is of the sign-out.
+        expect(fake.count('/api/auth/refresh')).toBe(1)
         const reloaded = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
         await reloaded.start()
         expect(reloaded.state).toBe('signedOut')
-        expect(fake.count('/api/auth/refresh')).toBe(0)
+        expect(fake.count('/api/auth/refresh')).toBe(1)
         // Positive control: after a new sign-in the next start refreshes.
         await reloaded.signIn('a', 'pw')
         const again = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
         await again.start()
         expect(again.state).toBe('signedIn')
-        expect(fake.count('/api/auth/refresh')).toBe(1)
+        expect(fake.count('/api/auth/refresh')).toBe(2)
     })
 })
 
@@ -659,10 +910,13 @@ describe('the sign-out and the key store (review of Task 18)', () => {
         expect([auth.state, auth.user, auth.lastUserId]).toEqual(['signedOut', null, null])
         const local = await result.storage
         expect([local.stored, local.error?.code, local.markInMemoryOnly]).toEqual([false, 'storage', true])
-        // The mark in memory keeps a later refresh from signing in again with the token that the store still holds.
+        // The mark in memory keeps a later refresh from signing in again with the token that the store still holds. The one
+        // refresh before it is of the sign-out.
+        await result.server
+        expect(fake.count('/api/auth/refresh')).toBe(1)
         await auth.start()
         expect(auth.state).toBe('signedOut')
-        expect(fake.count('/api/auth/refresh')).toBe(0)
+        expect(fake.count('/api/auth/refresh')).toBe(1)
     })
 
     it('N2: a refresh whose key store write is held when the sign-out comes does not sign the user in again, and takes back its write', async () => {
@@ -713,6 +967,65 @@ describe('the sign-out and the key store (review of Task 18)', () => {
         })
         await fresh.signIn('a', 'pw')
         expect(fresh.state).toBe('signedIn')
+    })
+})
+
+/** A store like the Android key store: a held read fails when a write of its key came while it ran. */
+function heldReadStorage() {
+    const inner = memoryStorage()
+    const control = { hold: null as ReturnType<typeof deferred<void>> | null }
+    return {
+        control,
+        async get(key: string) {
+            const before = await inner.get(key)
+            if (control.hold !== null) await control.hold.promise
+            if ((await inner.get(key)) !== before) throw new Error('Empty key extracted!')
+            return before
+        },
+        set: inner.set,
+    }
+}
+
+describe('a sign-in during the read of a sign-out (G141)', () => {
+    const signOuts = [
+        [(auth: Auth) => auth.signOut(), '/api/auth/sign-out'],
+        [(auth: Auth) => auth.signOutAll(), '/api/auth/sign-out-all'],
+    ] as const
+
+    it('a store that does not order its calls: a sign-in during the read of a sign-out writes after the read', async () => {
+        for (const [signOut, path] of signOuts) {
+            let sessions = 0
+            const refreshBodies: unknown[] = []
+            const fake = fakeFetch({
+                '/api/auth/sign-in': () => {
+                    sessions += 1
+                    return json(answer('A', `s${sessions}`))
+                },
+                '/api/auth/refresh': (_path, init) => {
+                    refreshBodies.push(JSON.parse(String(init?.body)))
+                    return json(answer('A', 's1'))
+                },
+            })
+            const storage = heldReadStorage()
+            const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+            await auth.signIn('a', 'pw')
+            // A held listener: the sign-in comes while the sign-out runs, and after its read started.
+            const listening = deferred<void>()
+            auth.onSignOut(() => listening.promise)
+            const hold = deferred<void>()
+            storage.control.hold = hold
+            const signingOut = signOut(auth)
+            const signIn = auth.signIn('a', 'pw').catch(() => null)
+            // The sign-in gets to its write of the new refresh token.
+            for (let turn = 0; turn < 5; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+            hold.resolve()
+            await signIn
+            listening.resolve()
+            const result = await signingOut
+            expect(await result.server).toEqual({ serverEnded: true, error: null })
+            expect(refreshBodies).toEqual([{ refreshToken: 'fb_rt_s1' }])
+            expect(fake.count(path)).toBe(1)
+        }
     })
 })
 
@@ -1010,9 +1323,11 @@ describe('a sign-out and the read of its refresh token (G141)', () => {
         ['/api/auth/refresh', { refreshToken: 'fb_rt_s1' }],
         ['/api/auth/sign-out-all', { apiTokens: false }],
     ]
+    // With a known user, a sign-out first asks with a refresh whose session the stored token is.
+    const checked: [string, unknown][] = [['/api/auth/refresh', { refreshToken: 'fb_rt_s1' }], ...one]
     const cases: [string, number | null, typeof signOut, [string, unknown][]][] = [
-        ['signOut with a live token', HOUR, signOut, one],
-        ['signOut with an expired token', 1_000, signOut, one],
+        ['signOut with a live token', HOUR, signOut, checked],
+        ['signOut with an expired token', 1_000, signOut, checked],
         ['signOut of an entry that is not current', null, signOut, one],
         ['signOutAll with no token', null, signOutAll, all],
         ['signOutAll with an expired token', 1_000, signOutAll, all],

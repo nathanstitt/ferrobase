@@ -657,6 +657,8 @@ pub(crate) fn revoke_in(tx: &Transaction<'_>, user: &str, one: Option<&str>, act
     let mut revoked = Vec::new();
     for (id, name, scopes) in tokens {
         tx.execute("UPDATE _api_tokens SET revoked_at = ?1 WHERE id = ?2", params![now, id])?;
+        // A device that the token registered ends with it.
+        tx.execute("DELETE FROM _push_devices WHERE session = ?1", [&id])?;
         let fields = EventFields {
             at: now,
             user: Some(user),

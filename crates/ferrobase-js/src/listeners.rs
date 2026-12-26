@@ -230,6 +230,7 @@ mod tests {
             spec: None,
             payload: payload.map(ToString::to_string),
             attempts: None,
+            concurrency: None,
             method: None,
             path: None,
             public: None,

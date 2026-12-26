@@ -186,7 +186,15 @@
           }
         }
       },
-      "indexes": [],
+      "indexes": [
+        {
+          "fields": [
+            "role",
+            "id"
+          ],
+          "unique": false
+        }
+      ],
       "rules": {
         "read": {},
         "create": null,

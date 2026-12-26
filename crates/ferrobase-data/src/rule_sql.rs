@@ -353,7 +353,7 @@ pub(crate) struct ExistsParts {
     pub(crate) alias: String,
     /// `<prefix>"<table>" AS o<N>`, with ` JOIN <prefix>"<join table>" AS o<N+1> ON <pairs with _other>` for a join step.
     pub(crate) from: Sql,
-    /// The pairs of `_on` (without the pair `skip`) and the other pairs of the step, joined by ` AND `.
+    /// The pairs of `_on` (without the pairs `skip`) and the other pairs of the step, joined by ` AND `.
     pub(crate) condition: Sql,
 }
 
@@ -361,14 +361,14 @@ pub(crate) struct ExistsParts {
 /// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> JOIN "<join table>" AS o<N+1> ON <pairs with _other> WHERE <pairs of _on>
 /// AND <other pairs of the step>))`. `next` is the number of the next alias.
 pub(crate) fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
-    let parts = exists_parts(exists, context, next, None);
+    let parts = exists_parts(exists, context, next, &[]);
     let text = format!("(EXISTS (SELECT 1 FROM {} WHERE {}))", parts.from.text, parts.condition.text);
     Sql::new(text, [parts.from.params, parts.condition.params].concat())
 }
 
-/// The parts of [`exists_sql`]; the pair of `_on` at the index `skip` is left out of the condition (the column form of
-/// `read_fragment` reads that pair's column instead).
-pub(crate) fn exists_parts(exists: &Exists, context: &Context<'_>, next: &mut usize, skip: Option<usize>) -> ExistsParts {
+/// The parts of [`exists_sql`]; the pairs of `_on` at the indexes `skip` are left out of the condition (the tuple form
+/// of `read_fragment` reads those pairs' columns instead).
+pub(crate) fn exists_parts(exists: &Exists, context: &Context<'_>, next: &mut usize, skip: &[usize]) -> ExistsParts {
     let alias = format!("o{next}");
     *next += 1;
     let other = Columns::Alias(&alias);
@@ -376,7 +376,7 @@ pub(crate) fn exists_parts(exists: &Exists, context: &Context<'_>, next: &mut us
         .pairs
         .iter()
         .enumerate()
-        .filter(|(index, _)| Some(*index) != skip)
+        .filter(|(index, _)| !skip.contains(index))
         .map(|(_, (name, operand))| pair_sql(&other.field(name), class_of(context.schema, &exists.collection, name), operand, context))
         .collect();
     if let Some(id) = context.exclude.filter(|_| exists.collection == *context.own_name) {

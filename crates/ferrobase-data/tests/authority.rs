@@ -379,6 +379,8 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::store_refusal_for",
         Bound::Unruled("writes `_writes` only (a refusal under the user's own write key), a table of the server"),
     ),
+    // Compares the values of the ops with the limits of the schema, before a guard runs.
+    ("database::Database::check_max_bytes", Bound::NoRows),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_unless_gone", Bound::Authority),
     ("database::Database::write_unless_gone_marked", Bound::Authority),
@@ -389,6 +391,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled(
             "reads `_writes` only (the stored answers of the job keys of one job, for the ids of their records), a table of the server",
         ),
+    ),
+    (
+        "database::Database::stored_job_ids",
+        Bound::Unruled("reads `_writes` only (the ids that a replaced job key stores for a run again), a table of the server"),
     ),
     (
         "database::Database::stored_job_answer",
@@ -598,7 +604,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::end_job", Bound::NoRows),
     ("database::Database::recover_jobs", Bound::NoRows),
     ("database::Database::next_job_at", Bound::NoRows),
+    ("database::Database::next_job_at_free", Bound::NoRows),
     ("database::Database::failed_jobs", Bound::NoRows),
+    ("database::Database::queued_jobs", Bound::NoRows),
+    ("database::Database::refuse_job_ends_for_tests", Bound::NoRows),
     ("database::Database::clock", Bound::NoRows),
     ("database::Database::row_limits", Bound::NoRows),
     // It sets the owner role of the writer's SQL function (plan mail-1b, ruling R19); it reads no row.
@@ -721,6 +730,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::stale_seeded", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::seeded_owners", Bound::Unruled("reads the record of seeded rows only: no row of a collection")),
     ("database::Database::mark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
+    ("database::Database::build_done", Bound::Unruled("reads the done-mark of a build hook only: no row of a collection")),
     ("database::Database::unmark_seeded", Bound::Unruled("writes the record of seeded rows only: no row of a collection")),
     (
         "database::Database::seed_put",
@@ -763,8 +773,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::begin_user_read", Bound::User),
     ("database::Database::fragment_for_tests", Bound::User),
     ("database::Database::fragments_for_tests", Bound::User),
+    ("database::Database::barred_fragment_for_tests", Bound::User),
     ("database::Database::fragment_rows_for_tests", Bound::User),
     ("database::Database::read_once_for_tests", Bound::User),
+    ("database::Database::read_capped_for_tests", Bound::User),
     ("database::Database::explain_once_for_tests", Bound::User),
     (
         "database::Database::prepare_statement_for_tests",
@@ -780,6 +792,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("connection::open_with_flags", Bound::Unruled("opens a raw connection (read only for the shape checks); not for serving clients")),
     ("connection::open_in_memory", Bound::Unruled("opens a scratch connection that holds no row of the app")),
+    ("connection::limit_stored_values", Bound::Unruled("sets the store limit of one value on a connection; reads no row")),
     (
         "connection::open_unchanged",
         Bound::Unruled(

@@ -266,8 +266,10 @@ impl PackageUsers {
 
 /// One send of a package: the same value as one send of server code.
 pub type PushRequest = AppPushRequest;
-/// The counts of one send: the same value as for server code.
+/// The answer of one send: the same value as for server code.
 pub type PushCount = AppPushCounts;
+/// The entries of `PushCount::devices` and their result.
+pub use ferrobase_js::push::{AppPushDevice, PushResult};
 
 /// The push handle of a package (plan mail-1b, ruling 10): it holds the one push service of the backend, so a send of a
 /// package is in the same window of `push.sendsPerMinute` as a send of server code. A busy package can spend the budget of

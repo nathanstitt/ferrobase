@@ -17,6 +17,35 @@ routes.post(
     { public: true }
 )
 
+// A job that throws at its first attempt, so it waits for its retry.
+jobs.define<{ name: string }>('flaky', async ({ payload, job }) => {
+    if (job.attempt === 1) throw new Error('the first attempt fails')
+    await kv.set(`mark:${payload.name}`, 'done')
+})
+
+routes.post(
+    '/flaky/:name',
+    async (_request, ctx) => {
+        await jobs.enqueue('flaky', { name: ctx.params.name }, { key: `flaky:${ctx.params.name}` })
+        return Response.json({ queued: true })
+    },
+    { public: true }
+)
+
+// A job that enqueues itself again for ever.
+jobs.define('again', async () => {
+    await jobs.enqueue('again', {}, { delay: 1000 })
+})
+
+routes.post(
+    '/again',
+    async () => {
+        await jobs.enqueue('again', {})
+        return Response.json({ queued: true })
+    },
+    { public: true }
+)
+
 // The mark of a job or a hook: `null` when it has not run.
 routes.get('/mark/:name', async (_request, ctx) => Response.json({ value: await kv.get(`mark:${ctx.params.name}`) }), { public: true })
 

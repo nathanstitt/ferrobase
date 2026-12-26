@@ -130,7 +130,7 @@ fn settings() -> PoolSettings {
         server_sessions: 1,
         shared_threads: 1,
         shared_call_memory_bytes: support::CALL_MEMORY,
-        shared_thread_memory_bytes: 4 * support::CALL_MEMORY,
+        shared_thread_memory_bytes: support::thread_memory(4),
         after_calls: 4,
         ..PoolSettings::default()
     }
@@ -907,6 +907,21 @@ fn a_value_that_cannot_be_stored_is_invalid_row_with_its_field() {
     }
 }
 
+/// A row above the store limit that a hook writes, and whose refusal it does not catch, is the refusal of the write.
+#[test]
+fn an_uncaught_row_too_large_of_a_hook_reaches_the_client() {
+    let au = test_id("au");
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ db }}) => {{
+    await db.create('notes/authors', {{ id: '{au}', name: 'x'.repeat(16 * 1024 * 1024) }})
+}})
+"
+    ));
+    let error = server.write(&alice(), vec![insert(note("n1", "alice", false, "t"))]).unwrap_err();
+    assert_eq!((error.code(), error.field()), ("row_too_large", Some("name")), "{error}");
+    assert!(server.get(&notes(), "n1").is_none());
+}
+
 #[test]
 fn a_hook_that_catches_a_database_error_goes_on() {
     let (aq, au) = (test_id("aq"), test_id("au"));
@@ -1008,10 +1023,18 @@ const HOLD_BOUND: Duration = Duration::from_secs(1);
 /// The server of `body` for a test where a call starts while another call holds a transaction open: the pool's bound
 /// of a hold is `HOLD_BOUND`, and the limits of the database are one hour.
 fn hold_server(body: &str) -> Server {
-    let settings = PoolSettings { guard_limits: HookLimits { db_transaction: HOLD_BOUND, ..HookLimits::default() }, ..settings() };
+    let guard_limits = HookLimits { db_transaction: HOLD_BOUND, db_transaction_wall: HOLD_BOUND, ..HookLimits::default() };
+    let settings = PoolSettings { guard_limits, ..settings() };
     let hour = support::HOUR;
-    let hook_limits =
-        HookLimits { record: hour, commit: hour, transaction: hour, wall: hour, db_transaction: hour, ..HookLimits::default() };
+    let hook_limits = HookLimits {
+        record: hour,
+        commit: hour,
+        transaction: hour,
+        wall: hour,
+        db_transaction: hour,
+        db_transaction_wall: hour,
+        ..HookLimits::default()
+    };
     let options = Options { hook_limits, ..options() };
     server_with(body, settings, options)
 }
@@ -1766,7 +1789,7 @@ fn an_endless_promise_chain_in_a_hook_ends_at_the_record_limit() {
     server.pool.open_for_tests("w");
     assert_eq!(
         within_guard(&write, "the end of the write").map(|written| written.seq),
-        Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record })
+        Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record, op: ferrobase_data::OpKind::Write })
     );
 }
 
@@ -1956,6 +1979,42 @@ hooks.before('notes/notes', 'create', async ({ record }) => {
     let written = server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
     assert_eq!(written.records[0]["title"], text("invalid_row,invalid_row,invalid_row,invalid_row,invalid_row"));
     assert!(server.job_rows().is_empty());
+}
+
+/// G115: `jobs.enqueue` reads its payload in one pass, so a getter runs once. A cycle with two paths back to itself is
+/// refused at once, with the code and the message of a payload that is not JSON.
+#[test]
+fn enqueue_reads_the_payload_once() {
+    let server = server(
+        "jobs.define('j', () => {})
+jobs.define('add', async () => { let reads = 0; const payload = { get a() { reads += 1; return 1 } }; await jobs.enqueue('j', payload); return reads })
+jobs.define('cycle', async () => {
+    const wide = {}; wide.x = wide; wide.y = wide
+    try { await jobs.enqueue('j', wide); return 'ok' } catch (error) { return `${error.code} ${error.message}` }
+})
+",
+    );
+    assert_eq!(server.run("add", "null"), Ok("1".to_string()));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, r#"{"a":1}"#);
+    assert_eq!(server.run("cycle", "null"), Ok(r#""invalid_row the payload of a job must be JSON""#.to_string()));
+    assert_eq!(server.job_rows().len(), 1, "the cycle wrote no row");
+}
+
+/// G115: the cycle check of the one pass looks only at the ancestors: an object that two keys share, with no cycle,
+/// still passes.
+#[test]
+fn enqueue_keeps_a_shared_object_with_no_cycle() {
+    let server = server(
+        "jobs.define('j', () => {})
+jobs.define('add', async () => { const s = { n: 1 }; await jobs.enqueue('j', { a: s, b: [s, s] }); return 'ok' })
+",
+    );
+    assert_eq!(server.run("add", "null"), Ok(r#""ok""#.to_string()));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, r#"{"a":{"n":1},"b":[{"n":1},{"n":1}]}"#);
 }
 
 /// E7 (Review Focus 5): a `delay` that is negative, `NaN`, not finite, above 30 days or not a number is a `TypeError` that

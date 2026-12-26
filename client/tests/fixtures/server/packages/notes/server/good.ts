@@ -64,6 +64,8 @@ import {
     routes,
     rpc,
     newId,
+    type PushSent,
+    push,
     reject,
 } from 'ferrobase:server'
 import type { RpcMap } from '@ferrobase/client/rpc'
@@ -295,9 +297,19 @@ hooks.after('notes/notes', 'create', async ({ record, seq, run, db }: AfterCreat
     const attempt: number = run.attempt
     log.info('notes.after', 'made', { seq, key, attempt })
 })
-hooks.after('notes/notes', 'update', ({ record, old, run }: AfterUpdateContext<'notes/notes'>) => {
+hooks.after('notes/notes', 'update', ({ record, old, origin, run }: AfterUpdateContext<'notes/notes'>) => {
+    // A user delete reassigns rows: no message for each of them.
+    if (origin === 'offboard') return
     log.info('notes.after', 'changed', { from: old.title, to: record.title, run: run.id })
 })
+// Only an `after` hook sees `offboard`, the commit of a user delete: a guard, a `before` and a `beforeCommit` hook never do.
+export const afterOrigin: AfterCreateContext<'notes/notes'>['origin'] = 'offboard'
+// @ts-expect-error a guard never sees `offboard`
+export const guardOrigin: GuardCreateContext<'notes/notes'>['origin'] = 'offboard'
+// @ts-expect-error a `before` hook never sees `offboard`
+export const beforeOrigin: BeforeUpdateContext<'notes/notes'>['origin'] = 'offboard'
+// @ts-expect-error a user delete runs no `beforeCommit` hook
+export const commitOrigin: BeforeCommitContext<'notes/notes'>['origin'] = 'offboard'
 hooks.after('notes/notes', 'delete', ({ record, user, authority, run }: AfterDeleteContext<'notes/notes'>) => {
     log.info('notes.after', 'attempt', { attempt: run.attempt })
     const caller: UserDb | null = user === null ? null : db.as(user)
@@ -500,6 +512,12 @@ routes.post('/leave', async () => {
     const left: DeleteAnswer = await auth.removeSelf({ options: { why: 'done' } })
     const removed = await auth.admin.remove('u2', { transferTo: 'u1', dryRun: true })
     return Response.json({ left: left.dryRun, moved: removed.reassigned['notes/notes.owner'] ?? 0, counts: removed.packages })
+})
+
+// A push with a tag: a later push with the same tag replaces the shown one.
+routes.post('/ping', async () => {
+    const sent: PushSent = await push.send({ users: ['u1'], title: 'New note', collapseKey: 'notes', tag: 'note-1' })
+    return Response.json({ sent: sent.sent, failed: sent.failed, disabled: sent.disabled })
 })
 
 // `mail.send` with each address form, each `autoSubmitted` value, one app header and attachments of each bytes form;

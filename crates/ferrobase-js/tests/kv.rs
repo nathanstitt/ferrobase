@@ -686,6 +686,69 @@ async fn kv_limit_input_out_of_range_is_a_type_error_before_any_request() {
     assert_eq!(server.limit_rows().len(), 3);
 }
 
+/// G106: a `cost` counts more than one hit, a refused hit counts nothing, and a cost that is not a whole number of 0 to
+/// 1,000,000 is a `TypeError` before a request goes to Rust; each bound itself passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_limit_counts_its_cost_and_a_bad_cost_is_a_type_error() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        const hit = () => kv.limit({ key: 'c', max: 3, windowMs: 1000, cost: 2 })
+        jobs.define('two', async () => [await hit(), await hit()])
+        jobs.define('bad', async () => {
+            const out = []
+            for (const cost of [-1, 1.5, '2', 1_000_001, NaN, null]) {
+                try {
+                    await kv.limit({ key: 'b', max: 1, windowMs: 1000, cost })
+                    out.push(`${cost}: passed`)
+                } catch (e) {
+                    out.push(e instanceof TypeError && /kv\.limit/.test(e.message) ? 'TypeError' : `${cost}: ${e.name}: ${e.message}`)
+                }
+            }
+            return out
+        })
+        jobs.define('bounds', async () => [
+            (await kv.limit({ key: 'zero', max: 1, windowMs: 1000, cost: 0 })).remaining,
+            (await kv.limit({ key: 'most', max: 1_000_000, windowMs: 1000, cost: 1_000_000 })).remaining,
+        ])
+        ",
+    );
+    let two: serde_json::Value = serde_json::from_str(&server.run("two", "{}").await).unwrap();
+    assert_eq!(
+        two,
+        serde_json::json!([
+            { "allowed": true, "remaining": 1, "retryAfterMs": 0 },
+            { "allowed": false, "remaining": 1, "retryAfterMs": 1000 },
+        ])
+    );
+    assert_eq!(server.limit_rows(), vec![counter("c", 2)], "the refused hit counted nothing");
+    let bad: Vec<String> = serde_json::from_str(&server.run("bad", "{}").await).unwrap();
+    assert_eq!(bad, vec!["TypeError"; 6]);
+    assert_eq!(server.limit_rows(), vec![counter("c", 2)], "no bad cost made a counter");
+    assert_eq!(server.run("bounds", "{}").await, "[1,0]");
+}
+
+/// G106: `cost` is an own option only. A `cost` on `Object.prototype` does not change the default of 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_limit_reads_no_cost_from_the_prototype() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        jobs.define('j', async () => {
+            Object.prototype.cost = 0
+            try {
+                const hit = () => kv.limit({ key: 'p', max: 1, windowMs: 1000 })
+                return [(await hit()).allowed, (await hit()).allowed]
+            } finally {
+                delete Object.prototype.cost
+            }
+        })
+        ",
+    );
+    assert_eq!(server.run("j", "{}").await, "[true,false]");
+    assert_eq!(server.limit_rows(), vec![counter("p", 1)]);
+}
+
 /// G19: `kv.limit` in a guard is `unavailable_here`, as each KV operation is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kv_limit_in_a_guard_is_unavailable_here() {

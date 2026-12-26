@@ -91,8 +91,9 @@ fn the_need_of_a_pool() {
     };
     // The library default keeps 2 idle runtimes on each shared thread (`DEFAULT_IDLE_RUNTIMES`), and each holds one place.
     assert_eq!(settings.idle_runtimes, 2);
-    assert_eq!(pool_need_bytes(&settings), 6 * 134_217_728 + 2 * 2 * 16_777_216);
-    assert_eq!(pool_need_bytes(&settings), 6 * 128 * MIB + 2 * 2 * 16 * MIB);
+    // Each runtime also counts the growth cap, a quarter of its call memory (G125). No runtime loaded yet.
+    assert_eq!(pool_need_bytes(&settings), 6 * 167_772_160 + 2 * 2 * 20_971_520);
+    assert_eq!(pool_need_bytes(&settings), 6 * 160 * MIB + 2 * 2 * 20 * MIB);
 }
 
 /// G105 fix round 1: each shared thread keeps its idle runtimes (`PoolSettings::kept_runtimes`), and each holds one call
@@ -106,17 +107,17 @@ fn the_need_of_a_pool_counts_the_kept_runtimes_of_each_thread() {
         runtime: RuntimeSettings { memory_bytes: 128 * 1024 * 1024, ..RuntimeSettings::default() },
         shared_call_memory_bytes: 16 * 1024 * 1024,
         // 3 places on each thread.
-        shared_thread_memory_bytes: 48 * 1024 * 1024,
+        shared_thread_memory_bytes: 60 * 1024 * 1024,
         ..PoolSettings::default()
     };
-    let writes = 6 * 128 * MIB;
+    let writes = 6 * 160 * MIB;
     let need =
         |idle: usize, always: bool| pool_need_bytes(&PoolSettings { idle_runtimes: idle, always_reuse_runtimes: always, ..base.clone() });
-    assert_eq!(need(2, false), writes + 2 * 2 * 16 * MIB, "the default: 2 kept runtimes on each thread");
-    assert_eq!(need(0, false), writes + 2 * 16 * MIB, "no kept runtime: still one call place on each thread");
-    assert_eq!(need(1, false), writes + 2 * 16 * MIB, "one kept runtime is the place of one call");
-    assert_eq!(need(9, false), writes + 2 * 3 * 16 * MIB, "no more than the 3 places of a thread");
-    assert_eq!(need(0, true), writes + 2 * 3 * 16 * MIB, "--always-reuse-runtimes keeps every place");
+    assert_eq!(need(2, false), writes + 2 * 2 * 20 * MIB, "the default: 2 kept runtimes on each thread");
+    assert_eq!(need(0, false), writes + 2 * 20 * MIB, "no kept runtime: still one call place on each thread");
+    assert_eq!(need(1, false), writes + 2 * 20 * MIB, "one kept runtime is the place of one call");
+    assert_eq!(need(9, false), writes + 2 * 3 * 20 * MIB, "no more than the 3 places of a thread");
+    assert_eq!(need(0, true), writes + 2 * 3 * 20 * MIB, "--always-reuse-runtimes keeps every place");
 }
 
 #[test]

@@ -66,13 +66,27 @@ async function putFile(P, body, options) {
     return filesAnswer(JSONParse(pair[0])).file
 }
 
-function filesGet(P, id) {
-    checkTimers('files.get')
-    return getFile(P, id)
+/** Whether `text` is the form of a thumbnail size: 1 to 4 digits, `x`, 1 to 4 digits. */
+function isThumbSize(text) {
+    let x = -1
+    for (let i = 0; i < text.length && i < 10; i++) {
+        const c = text[i]
+        if (c === 'x' && x === -1) x = i
+        else if (!(c >= '0' && c <= '9')) return false
+    }
+    return text.length <= 9 && x >= 1 && x <= 4 && text.length - x >= 2 && text.length - x <= 5
 }
 
-async function getFile(P, id) {
-    const answer = await filesCall(P, 'files.get', { id: fileId('files.get', id) })
+function filesGet(P, id, options) {
+    checkTimers('files.get')
+    return getFile(P, id, options)
+}
+
+async function getFile(P, id, options) {
+    fileId('files.get', id)
+    const thumb = fileTextOption('files.get', fileOptions('files.get', options), 'thumb')
+    if (thumb !== null && !isThumbSize(thumb)) throw typeError('files.get', "thumb must be a size such as '200x200'")
+    const answer = await filesCall(P, 'files.get', { id, thumb })
     return { file: answer.file, body: incomingStream(answer.stream) }
 }
 

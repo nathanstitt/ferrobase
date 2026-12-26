@@ -185,6 +185,8 @@ aead-stream = { version = "=0.6.0", features = ["alloc"] }
 # and the URL templates.
 ipnet = "2.12"
 url = "2.5"
+# The Public Suffix List, compiled into the binary: the site of a frame origin and of the public URL (`ferrobase-js`).
+psl = "2.1"
 # The configuration file of a deployment (part 1e-1, spec section 5.3): TOML 1.0, parse only.
 toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 # NFKC of the sign-in names and the passwords of the auth crate (part 1c, spec sections 5.3 and 13).

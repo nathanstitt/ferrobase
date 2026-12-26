@@ -312,7 +312,7 @@ fn settings_that_cannot_work_refuse_the_start() {
         Ok(_) => panic!("the pool started with no place on its shared threads"),
     }
     let defaults = PoolSettings::default();
-    assert_eq!(defaults.places_of_a_thread(), 128);
+    assert_eq!(defaults.places_of_a_thread(), 102);
     assert!(defaults.write_runtimes >= 2 && defaults.shared_threads >= 1 && defaults.server_sessions >= 1);
 }
 
@@ -399,8 +399,9 @@ fn a_route_memory_above_the_maximum_is_cut_with_one_error() {
     assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(256 * MIB)));
 }
 
-/// A thread memory that is not a whole number of places (72 MiB: 4 places of 16 MiB and 8 MiB more): the pool cuts a
-/// route memory to the whole places of a thread (64 MiB), so a route call of the most memory fits one thread.
+/// A thread memory that is not a whole number of places (72 MiB: 3 places of 20 MiB, the call memory and the growth cap,
+/// and 12 MiB more): the pool cuts a route memory to the call memory of the whole places (48 MiB), so a route call of
+/// the most memory fits one thread.
 #[test]
 fn a_route_memory_is_cut_to_the_whole_places_of_a_thread() {
     const MIB: usize = 1024 * 1024;
@@ -411,6 +412,6 @@ fn a_route_memory_is_cut_to_the_whole_places_of_a_thread() {
     let log = ferrobase_testlog::Capturing::start();
     let pool = Pool::start_with_timer(raised, Arc::new(pool_schema()), settings, support::TestTimer::held())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
-    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(64 * MIB)));
+    assert_eq!(pool.current_bundle().route_memory.get(&notes), Some(&(48 * MIB)));
     assert_eq!(log.named("route_memory_cut").len(), 1, "{:?}", log.all());
 }

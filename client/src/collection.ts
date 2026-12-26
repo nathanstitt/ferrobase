@@ -702,6 +702,13 @@ function schemaProblem(address: string, definition: CompiledCollection, values: 
                 return invalid(name, `is ${bytes} bytes of text; the most is ${field.maxBytes}`)
             }
         }
+        if (field.type === 'json' && field.maxBytes !== undefined) {
+            // The server counts the JSON text that it stores: that of `JSON.stringify`.
+            const bytes = utf8Bytes(JSON.stringify(value) ?? '')
+            if (bytes > field.maxBytes) {
+                return invalid(name, `is ${bytes} bytes of JSON text; the most is ${field.maxBytes}`)
+            }
+        }
         if (field.type === 'enum' && (typeof value !== 'string' || !field.values.includes(value))) {
             return invalid(name, `must be one of ${field.values.join(', ')}`)
         }

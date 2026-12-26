@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use sha2::{Digest, Sha256};
 
-const CORE: [(&str, &str); 9] = [
+const CORE: [(&str, &str); 10] = [
     ("0001_users.sql", "7278373422e0b100ece70c13a1c8a6c2da50f2f9d249f9699b5f5b38b160b1d3"),
     ("0002_role.sql", "85a0b6612393a73413088a60c6ad216cd6a155d655933d97a1f64bb3279d9727"),
     ("0003_seq.sql", "902da430241e81e650cb5fa294eb1d3e174a9be67d5b69435dd52dc3c4e86a2f"),
@@ -25,6 +25,8 @@ const CORE: [(&str, &str); 9] = [
     ("0008_audit.sql", "f793b59eebfca4b874ff3be73d54d2656be382266112d61621776304b455298b"),
     // package-sessions: the column users.demo_package (the demo marker, R10).
     ("0009_users_demo_package.sql", "4c3225ecf414a263add0b392c483fb69f3ffdc0e8f1b749a51d949fb6b6ff54e"),
+    // small-fixes-7: the index users(role, id), for a read of one role in pages.
+    ("0010_users_role_id.sql", "bf4f80f99e0129c978344183ba5482121159b058aa0c008c4f5dd8bc46e36b95"),
 ];
 
 const EXAMPLE: [(&str, &str); 5] = [

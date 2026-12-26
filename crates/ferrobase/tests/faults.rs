@@ -266,7 +266,11 @@ fn f1_a_hook_that_never_ends() {
         let built = start(settings()).await;
         let mut alice = connect(&built, "alice").await;
         let looped = write_that_loops(&built, &mut alice, "w1", "k1k1k1k1k1k1k1k1", one("n1", "loop"), "mark:loop", 1).await;
-        assert_eq!(looped["error"], json!({"code": "hook_timeout", "message": "the server could not do this write in time"}), "{looped}");
+        assert_eq!(
+            looped["error"],
+            json!({"code": "hook_timeout", "message": "the server could not do this write in time", "reason": "record"}),
+            "{looped}"
+        );
         let next = alice.write("w2", one("n2", "fine")).await;
         assert_eq!(next["ok"], true, "the writer serves the next write: {next}");
         assert_eq!(note_ids(&built), [test_id("n2")], "the transaction of the first write was rolled back");
@@ -633,7 +637,8 @@ struct ThreePlaces {
 }
 
 async fn three_places(log: Arc<Capturing>, then: &str) -> ThreePlaces {
-    let pool = PoolSettings { shared_call_memory_bytes: 16 * MIB, shared_thread_memory_bytes: 48 * MIB, ..settings() };
+    // Three places of 16 MiB, each with its growth cap and a loaded size of at most 3 MiB (G125).
+    let pool = PoolSettings { shared_call_memory_bytes: 16 * MIB, shared_thread_memory_bytes: 70 * MIB, ..settings() };
     let jobs = JobSettings { concurrency: 3, ..JobSettings::for_pool(&pool) };
     let built = start_with_jobs(pool, jobs).await;
     let ids = BTreeMap::from([
@@ -767,8 +772,10 @@ fn f12_the_end_of_a_thread_while_a_job_has_a_transaction_open() {
         let written = result_of(&mut alice, "w1").await;
         assert_eq!(written["ok"], true, "{written}");
         assert_eq!(note_ids(&built), [test_id("n2")], "the transaction of A was rolled back");
-        let timeouts: Vec<Event> =
-            events(&log, "hook_timeout").into_iter().filter(|event| event.field("limit") == Some("db_transaction")).collect();
+        let timeouts: Vec<Event> = events(&log, "hook_timeout")
+            .into_iter()
+            .filter(|event| matches!(event.field("limit"), Some("db_transaction" | "db_transaction_wall")))
+            .collect();
         assert!(timeouts.is_empty(), "{timeouts:?}");
         // The two runs that the thread took with it must have ended, so that each retry waits on the clock: a clock that
         // moves before a retry is waiting does not wake it, and `idle()` then reads the rows before A ran again.

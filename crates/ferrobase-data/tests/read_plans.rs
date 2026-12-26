@@ -2,11 +2,14 @@
 //! ledger of the bench (20,000 lines, most of them in one company), the plan of a trial balance, a detail read and a
 //! statement of 20 blocks has no `SCAN` and no `AUTOMATIC` index that the no-rule form lacks, before and after
 //! `ANALYZE`. The unary `+` of the column form is what keeps it: without it, statistics turn an index search into a scan.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-use ferrobase_data::{Database, SqlValue, User, Value};
+use ferrobase_data::{Database, Expr, Options, PackageAccess, PackageName, Piece, Schema, SqlScope, SqlValue, User, Value};
 
-use crate::read_fragment::{Insert, insert_all, name, open_ledger};
+use crate::{
+    read_fragment::{Insert, insert_all, ledger_json, name, open_ledger},
+    support,
+};
 
 const COMPANIES: usize = 20;
 const BIG_LINES: usize = 18_024;
@@ -218,7 +221,9 @@ fn plan_flags(db: &Database, s: &Stmt) -> BTreeMap<String, usize> {
         })
         .unwrap();
     let mut flags = BTreeMap::new();
-    for detail in details.into_iter().filter(|detail| detail.starts_with("SCAN") || detail.contains("AUTOMATIC")) {
+    // A scan of `json_each` reads a list that the fragment binds (more than 64 grants), not a table.
+    let table_scan = |detail: &String| detail.starts_with("SCAN") && !detail.starts_with("SCAN json_each ");
+    for detail in details.into_iter().filter(|detail| table_scan(detail) || detail.contains("AUTOMATIC")) {
         *flags.entry(detail).or_insert(0) += 1;
     }
     flags
@@ -236,6 +241,176 @@ fn assert_same_plan(db: &Database, user: &User, when: &str) {
                 without.get(detail).is_some_and(|other| other >= count),
                 "{when}, {name}: the rule adds \"{detail}\"; with the rule {with_rule:?}, without {without:?}"
             );
+        }
+    }
+}
+
+/// The plan of the statement of `pieces` as `db.read` makes it, with its scan and its barrier.
+fn read_plan(db: &Database, user: &User, pieces: &[Piece]) -> (String, Vec<String>) {
+    let books = PackageName::parse("books").unwrap();
+    let scope = SqlScope { package: books.clone(), access: Arc::new(PackageAccess::single(books)) };
+    let rows = db.explain_once_for_tests(user, &scope, pieces, &[]).unwrap_or_else(|error| panic!("{pieces:?}: {}", error.message));
+    let lines: Vec<String> = rows.iter().map(|row| serde_json::to_string(row).unwrap()).collect();
+    let details = rows
+        .iter()
+        .map(|row| serde_json::to_value(row).unwrap()["detail"].as_str().unwrap_or_else(|| panic!("no detail: {lines:?}")).to_string())
+        .collect();
+    (lines.join("\n"), details)
+}
+
+fn filter(json: serde_json::Value) -> Expr {
+    serde_json::from_value(json).unwrap()
+}
+
+/// A statement that can raise has a barrier, and a filter given to `read.table` still uses the index of the table: no
+/// scan of `lines`. A joined table with no filter of its own is read whole, one time.
+#[test]
+fn a_statement_with_a_barrier_keeps_the_index_of_a_seek() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_ledger(dir.path(), true);
+    fill(&db);
+    let reader = ferrobase_data::test_user("u000".to_string(), "member");
+    // One month: with statistics a range of almost all rows of the big company is a scan, rightly.
+    let seek = serde_json::json!({ "_and": [
+        { "company": { "_eq": "c00" } }, { "date": { "_gte": "2025-06-01" } }, { "date": { "_lte": "2025-06-30" } }
+    ] });
+    let balance = [
+        Piece::Text("SELECT l.account AS account, sum(l.amount) AS total, count(*) AS n FROM ".into()),
+        Piece::TableWhere(name("lines"), filter(seek)),
+        Piece::Text("AS l GROUP BY l.account".into()),
+    ];
+    let mut statement = Vec::new();
+    for i in 0..3 {
+        let union = if i > 0 { "UNION ALL " } else { "" };
+        let seek = serde_json::json!({ "_and": [
+            { "company": { "_eq": "c00" } }, { "account": { "_eq": account(0, i) } },
+            { "date": { "_gte": "2016-01-01" } }, { "date": { "_lt": "2026-01-01" } }
+        ] });
+        statement.extend([
+            Piece::Text(format!("{union}SELECT a.code AS code, sum(l.amount) AS total FROM")),
+            Piece::TableWhere(name("lines"), filter(seek)),
+            Piece::Text("AS l JOIN".into()),
+            Piece::Table(name("accounts")),
+            Piece::Text("AS a ON a.id = l.account GROUP BY a.code".into()),
+        ]);
+    }
+    for analyzed in [false, true] {
+        if analyzed {
+            db.with_writer(|conn| conn.execute_batch("ANALYZE")).unwrap().unwrap();
+        }
+        for (read, pieces) in [("trial balance", &balance[..]), ("statement", &statement[..])] {
+            let (plan, details) = read_plan(&db, &reader, pieces);
+            let lines: Vec<&String> = details.iter().filter(|line| line.starts_with("SEARCH r ") || line.starts_with("SCAN r")).collect();
+            assert!(lines.iter().any(|line| line.starts_with("SEARCH r USING INDEX")), "{read}, analyzed {analyzed}: {plan}");
+            // The statement also reads `accounts`, with no filter of its own; the trial balance reads only `lines`.
+            if read == "trial balance" {
+                assert!(lines.iter().all(|line| line.starts_with("SEARCH r USING INDEX")), "analyzed {analyzed}: {plan}");
+            }
+            assert!(details.iter().any(|line| line.starts_with("CO-ROUTINE") || line.starts_with("MATERIALIZE")), "{plan}");
+            if read == "statement" {
+                assert!(details.iter().any(|line| line == "MATERIALIZE a"), "analyzed {analyzed}: {plan}");
+                assert!(details.iter().any(|line| line.contains("AUTOMATIC COVERING INDEX")), "analyzed {analyzed}: {plan}");
+            }
+        }
+    }
+}
+
+/// A statement that cannot raise has no barrier: each fragment is read as the table itself.
+#[test]
+fn a_statement_that_cannot_raise_has_no_barrier() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_ledger(dir.path(), true);
+    fill(&db);
+    let reader = ferrobase_data::test_user("u000".to_string(), "member");
+    let pieces = [
+        Piece::Text("SELECT a.code AS code, l.date AS date, l.amount AS amount FROM".into()),
+        Piece::Table(name("lines")),
+        Piece::Text("AS l JOIN".into()),
+        Piece::Table(name("accounts")),
+        Piece::Text("AS a ON a.id = l.account WHERE l.company = 'c00' ORDER BY a.code, l.date".into()),
+    ];
+    let (plan, details) = read_plan(&db, &reader, &pieces);
+    assert!(!details.iter().any(|line| line.starts_with("CO-ROUTINE") || line.starts_with("MATERIALIZE")), "{plan}");
+}
+
+/// `ledger_json` with a `branch` on `members`, `lines`, `accounts` and `entries`, and `lines` read by a member of its
+/// company and its branch.
+fn two_field_ledger() -> Schema {
+    let mut json: serde_json::Value = serde_json::from_str(&ledger_json(true)).unwrap();
+    let collections = &mut json["collections"];
+    for short in ["members", "lines", "accounts", "entries"] {
+        collections[short]["fields"]["branch"] = serde_json::json!({ "type": "text", "required": false });
+    }
+    collections["lines"]["rules"]["read"] = serde_json::json!({ "_exists": {
+        "_collection": "members",
+        "_on": { "company": { "_field": "company" }, "branch": { "_field": "branch" }, "user": { "_user": "id" } }
+    } });
+    Schema::from_compiled(&PackageName::parse("books").unwrap(), &json.to_string()).unwrap()
+}
+
+/// The plan lines of `s` that read the table of a fragment (alias `r`), and each line that has a correlated subquery.
+fn fragment_lines(db: &Database, s: &Stmt) -> (Vec<String>, Vec<String>) {
+    let details: Vec<String> = db
+        .read_for_tests(|conn| {
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", s.text))?;
+            let rows = statement.query_map(rusqlite::params_from_iter(s.values.iter()), |row| row.get::<_, String>(3))?;
+            rows.collect()
+        })
+        .unwrap();
+    let correlated = details.iter().filter(|line| line.contains("CORRELATED")).cloned().collect();
+    let table = details.into_iter().filter(|line| line.starts_with("SEARCH r ") || line.starts_with("SCAN r")).collect();
+    (table, correlated)
+}
+
+/// The tuple form keeps the plan of the statement with no rule, for no grant tuple, for a list of parameters and for
+/// `json_each`: the fragment of `lines` is read by an index search and no subquery is correlated.
+#[test]
+fn the_rule_keeps_the_plan_of_no_rule_with_two_row_fields() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let schema = two_field_ledger();
+    let db = Database::open(&dir.path().join("data"), schema.clone(), Options::default()).unwrap();
+    let ddl = support::ddl(&schema);
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    fill(&db);
+    let reader = ferrobase_data::test_user("u000".to_string(), "member");
+    for count in [0, 1, 64, 65] {
+        db.with_writer(|conn| conn.execute(r#"DELETE FROM "books_members" WHERE "user" = 'u000'"#, [])).unwrap().unwrap();
+        let grants = (0..count)
+            .map(|n| Insert {
+                collection: "members",
+                cells: vec![
+                    ("id", text(format!("t{n:06}"))),
+                    ("company", text(company(n % COMPANIES))),
+                    ("branch", text(format!("b{n}"))),
+                    ("user", text("u000")),
+                ],
+            })
+            .collect();
+        insert_all(&db, grants);
+        for analyzed in [false, true] {
+            if analyzed {
+                db.with_writer(|conn| conn.execute_batch("ANALYZE")).unwrap().unwrap();
+            }
+            let when = format!("{count} tuples, analyzed {analyzed}");
+            assert_same_plan(&db, &reader, &when);
+            let rule = rule_form(&db, &reader);
+            for s in [trial_balance(&rule), statement(&rule, 20)] {
+                let (table, correlated) = fragment_lines(&db, &s);
+                assert!(correlated.is_empty(), "{when}: {correlated:?}");
+                assert!(!table.is_empty() && table.iter().all(|line| line.starts_with("SEARCH r USING INDEX")), "{when}: {table:?}");
+            }
+        }
+        db.with_writer(|conn| conn.execute_batch("DELETE FROM sqlite_stat1; ANALYZE sqlite_schema")).unwrap().unwrap();
+        let lines = rule_form(&db, &reader).lines;
+        match count {
+            0 => assert!(lines.ends_with(" WHERE (0))"), "{lines}"),
+            65 => assert!(
+                lines.contains(
+                    r#"(+r."branch" COLLATE BINARY, +r."company" COLLATE BINARY) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?"#
+                ),
+                "{lines}"
+            ),
+            _ => assert!(lines.contains(r#"+r."branch" COLLATE BINARY IS ?"#) && !lines.contains("json_each"), "{lines}"),
         }
     }
 }

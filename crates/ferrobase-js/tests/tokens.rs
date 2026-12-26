@@ -971,6 +971,29 @@ fn a_to_json_of_the_app_cannot_rewrite_a_request() {
     assert_eq!(out, json!({ "subject": "user-1", "data": { "list": [1, 2] }, "redeemed": "user-2" }));
 }
 
+/// G115: `tokens.sign` reads its `data` in one pass, so a getter runs once. A cycle with two paths back to itself is
+/// refused at once, with the error of data that is not JSON.
+#[test]
+fn sign_reads_its_data_once() {
+    let server = server(
+        r"
+        jobs.define('reads', async () => {
+            let reads = 0
+            const data = { get a() { reads += 1; return reads } }
+            const token = await tokens.sign({ purpose: 'login', subject: 'u', data, ttl: 60000 })
+            return { reads, data: (await tokens.verify(token, { purpose: 'login' })).data }
+        })
+        jobs.define('cycle', async () => {
+            const wide = {}; wide.x = wide; wide.y = wide
+            try { await tokens.sign({ purpose: 'login', subject: 'u', data: wide, ttl: 60000 }); return 'ok' } catch (error) {
+                return `${error.name} ${error.message}`
+            }
+        })",
+    );
+    assert_eq!(server.run("reads", &json!({})), json!({ "reads": 1, "data": { "a": 1 } }));
+    assert_eq!(server.run("cycle", &json!({})), json!("TypeError tokens.sign: the data must be JSON"));
+}
+
 /// A sessions service of a test: each check passes (the normal form is the lower case), each code mail is recorded with
 /// its code in place, and the calls are counted.
 #[derive(Default)]

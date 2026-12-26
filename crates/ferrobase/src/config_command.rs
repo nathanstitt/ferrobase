@@ -642,6 +642,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         // It follows `serverCode.callLimitMs` (ruling 16 of g88).
         "serverCode.callWallLimitMs" => derived(millis(code.call_wall_limit)),
         "serverCode.transactionLimitMs" => plain(millis(code.transaction_limit)),
+        // It follows `serverCode.transactionLimitMs` above 3 s.
+        "serverCode.transactionWallLimitMs" => derived(millis(code.transaction_wall_limit)),
         "serverCode.migrationStepLimitMs" => plain(millis(code.migration_step_limit)),
         "serverCode.readHoldMaxMs" => plain(millis(code.read_hold_max)),
         "routes.calls" => derived(json!(code.route_calls)),

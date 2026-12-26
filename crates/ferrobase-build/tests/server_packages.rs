@@ -405,6 +405,52 @@ async fn a_lazy_import_of_a_package_file_that_uses_the_instance_builds() {
     assert!(!code_of(&bundle, "server/crm.js").contains("ferrobase:server/notes"));
 }
 
+/// An entry file with no `export` that shares a module with a lazy `import()`: the shared module goes into a chunk of
+/// the package, and no module imports an entry.
+#[tokio::test]
+async fn a_lazy_import_from_an_entry_with_no_export_builds() {
+    let index = "import { hooks } from 'ferrobase:server'\nimport { both } from './both.ts'\nhooks.use(both())\nhooks.use(() => import('./lazy.ts'))\n";
+    let lazy = "import { hooks } from 'ferrobase:server'\nimport { both } from './both.ts'\nhooks.use('lazy-code-of-notes' + both())\n";
+    let dir = app(&[
+        ("packages/notes/server/index.ts", index),
+        ("packages/notes/server/lazy.ts", lazy),
+        ("packages/notes/server/both.ts", "export const both = (): string => 'code-of-both'\n"),
+        ("packages/crm/server/index.ts", CRM_INDEX),
+    ]);
+    for names in [&["notes", "crm"][..], &["notes"]] {
+        let bundle = built(dir.path(), names).await;
+        for module in &bundle.modules {
+            assert!(!module.code.contains("\"./notes.js\"") && !module.code.contains("\"./crm.js\""), "{}:\n{}", module.file, module.code);
+        }
+        let shared = files_with(&bundle, "code-of-both");
+        assert_eq!(shared.len(), 1, "{names:?}: {shared:?}");
+        assert!(shared[0].starts_with("server/notes_") && shared[0] != "server/notes.js", "{names:?}: {shared:?}");
+        let lazy_modules = files_with(&bundle, "lazy-code-of-notes");
+        assert_eq!(lazy_modules.len(), 1, "{names:?}: {lazy_modules:?}");
+        assert!(lazy_modules[0].starts_with("server/notes_"), "{lazy_modules:?}");
+        assert!(code_of(&bundle, lazy_modules[0]).contains("from \"ferrobase:server/notes\""), "it imports the instance of its package");
+    }
+}
+
+/// A lazy `import()` of the package's own entry file builds, with and without an `export` in it: the file is one module
+/// of the bundle, and no module imports the entry module.
+#[tokio::test]
+async fn a_lazy_import_of_the_own_entry_file_builds() {
+    let plain = "import { hooks } from 'ferrobase:server'\nhooks.use('code-of-index')\nhooks.use(() => import('./index.ts'))\n";
+    let exporting = format!("{plain}export const later = 1\n");
+    for index in [plain, exporting.as_str()] {
+        let dir = app(&[("packages/notes/server/index.ts", index), ("packages/crm/server/index.ts", CRM_INDEX)]);
+        for names in [&["notes", "crm"][..], &["notes"]] {
+            let bundle = built(dir.path(), names).await;
+            for module in &bundle.modules {
+                assert!(!module.code.contains("\"./notes.js\""), "{}:\n{}", module.file, module.code);
+            }
+            let holding = files_with(&bundle, "code-of-index");
+            assert_eq!(holding.len(), 1, "{names:?}: {holding:?}");
+        }
+    }
+}
+
 /// The one rule that chooses the packages with server code, and their entry file: the `server` of the manifest, else
 /// `server/index.ts` when it exists; a package with a data step and no entry file still has server code.
 #[test]
@@ -696,7 +742,11 @@ async fn a_seed_imports_a_pure_entry() {
     let seed = "import { norm } from '@t/a/lib/norm'\nexport default async (ctx) => { ctx.log.info('s', norm('x')) }\n";
     let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/seed.ts", seed)]);
     let bundle = built_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
-    assert!(code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
+    // The seed is a lazy chunk of the entry, so what it imports is there.
+    assert!(!code_of(&bundle, "server/b.js").contains("MARKER_NORM"), "{}", code_of(&bundle, "server/b.js"));
+    let marked: Vec<&str> =
+        bundle.modules.iter().filter(|module| module.code.contains("MARKER_NORM")).map(|module| module.file.as_str()).collect();
+    assert!(marked.len() == 1 && marked[0].starts_with("server/b_"), "{marked:?}");
 }
 
 /// A package of the map whose directory holds the app (the link of a Rust companion that leads to the app) owns no file:

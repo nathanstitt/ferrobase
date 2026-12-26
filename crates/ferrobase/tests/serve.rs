@@ -173,7 +173,8 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .collect::<Result<_, _>>()
         .unwrap();
     // The tables of the database itself (the open makes `_jobs`, `_kv`, `_kv_limits`, `_cron`, `_route_codes`, `_packages`, `_departures`, `_horizons`,
-    // `_operator_runs`, the record of seeding and the tables of files too), and none of a migration.
+    // `_operator_runs`, the record of seeding, the marks of the build hooks and the tables of files too), and none of a
+    // migration.
     assert_eq!(
         tables,
         [
@@ -186,10 +187,12 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
             "_files",
             "_horizons",
             "_jobs",
+            "_jobs_after_values",
             "_kv",
             "_kv_limits",
             "_meta",
             "_operator_runs",
+            "_package_builds",
             "_package_lock",
             "_package_ops",
             "_packages",
@@ -403,7 +406,8 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
             "0006_app_passwords.sql",
             "0007_users_deleted.sql",
             "0008_audit.sql",
-            "0009_users_demo_package.sql"
+            "0009_users_demo_package.sql",
+            "0010_users_role_id.sql"
         ]
     );
 }
@@ -489,7 +493,8 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
             "0006_app_passwords.sql",
             "0007_users_deleted.sql",
             "0008_audit.sql",
-            "0009_users_demo_package.sql"
+            "0009_users_demo_package.sql",
+            "0010_users_role_id.sql"
         ]
     );
     assert_eq!(applied("notes"), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql", "0005_author_note_count.sql"]);

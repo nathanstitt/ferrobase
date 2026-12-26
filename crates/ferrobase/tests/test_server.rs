@@ -18,8 +18,8 @@ use std::{
 use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, seed::fixture_app, start_app_with, wait_guarded};
 use ferrobase::test_server::{
-    BrowserSession, CLAIM_LIFE_MS, CLAIM_PATH, CONTROL_HEADER, Control, ControlToken, NewUser, RESET_PATH, RecordRequest, Settled, Slot,
-    UserRefusal, control_paths, control_router,
+    BrowserSession, CLAIM_LIFE_MS, CLAIM_PATH, CONTROL_HEADER, Control, ControlToken, Drained, NewUser, RESET_PATH, RecordRequest, Settled,
+    Slot, UserRefusal, control_paths, control_router,
 };
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -358,6 +358,82 @@ fn the_clock_route_moves_a_delayed_job_to_its_run() {
     assert_eq!(server.get("/api/notes/mark/j1")["value"], "done", "the run of the job wrote its row");
 }
 
+/// The queued jobs of `/_test/jobs-list`.
+fn queued(server: &TestServer) -> Vec<Value> {
+    let answer = server.control("/_test/jobs-list", &json!({}));
+    assert_eq!(answer["more"], false, "{answer}");
+    answer["jobs"].as_array().unwrap_or_else(|| panic!("no jobs: {answer}")).clone()
+}
+
+fn server_now(server: &TestServer) -> i64 {
+    server.control("/_test/clock", &json!({"advanceMs": 0}))["now"].as_i64().unwrap()
+}
+
+/// `jobs-idle` leaves a delayed job and a retry waiting; `jobs-drain` moves the clock to both and runs them.
+#[test]
+fn jobs_drain_runs_a_retry_and_a_delayed_job_within_the_bound() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let start = server_now(&server);
+    assert_eq!(server.post("/api/notes/later/a1")["queued"], true);
+    assert_eq!(server.post("/api/notes/flaky/b1")["queued"], true);
+    assert_eq!(server.control("/_test/jobs-idle", &json!({})), json!({}));
+    let jobs = queued(&server);
+    let seen: Vec<Value> = jobs.iter().map(|job| json!([job["name"], job["package"], job["attempt"], job["key"]])).collect();
+    assert_eq!(seen, [json!(["flaky", "notes", 2, "flaky:b1"]), json!(["mark", "notes", 1, null])]);
+    assert!(jobs.iter().all(|job| job["id"].as_str().is_some_and(|id| !id.is_empty())), "{jobs:?}");
+    assert!(jobs.iter().all(|job| job["nextRunAt"].as_i64().is_some_and(|at| at > start)), "{jobs:?}");
+
+    let answer = server.control("/_test/jobs-drain", &json!({"withinMs": 120_000}));
+    assert!(answer["rounds"].as_u64().is_some_and(|rounds| rounds >= 2), "{answer}");
+    assert!(answer["now"].as_i64().is_some_and(|now| now >= start + 60_000), "{answer}");
+    assert_eq!(server.get("/api/notes/mark/a1")["value"], "done");
+    assert_eq!(server.get("/api/notes/mark/b1")["value"], "done");
+    assert_eq!(queued(&server), Vec::<Value>::new());
+}
+
+/// A job past the bound stays queued, and the drain does not move the clock to it.
+#[test]
+fn jobs_drain_stops_at_the_bound() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    assert_eq!(server.post("/api/notes/later/a1")["queued"], true);
+    let answer = server.control("/_test/jobs-drain", &json!({"withinMs": 1_000}));
+    assert_eq!(answer["rounds"], 0, "{answer}");
+    let jobs = queued(&server);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    let due = jobs[0]["nextRunAt"].as_i64().unwrap();
+    assert!(answer["now"].as_i64().is_some_and(|now| now < due), "{answer} {jobs:?}");
+    assert_eq!(server.get("/api/notes/mark/a1")["value"], Value::Null);
+}
+
+/// A chain of jobs that never ends stops at the round limit; a bound that is no whole number of 0 to 30 days is refused.
+#[test]
+fn jobs_drain_refuses_a_bad_bound_and_a_chain_past_the_round_limit() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    for body in [r#"{"withinMs":-1}"#, r#"{"withinMs":2592000001}"#, r#"{"withinMs":1.5}"#, "{}"] {
+        let (status, answer) = control_of(&server, "/_test/jobs-drain", body);
+        assert_eq!((status, answer["error"]["code"].as_str()), (400, Some("bad_request")), "{body}: {answer}");
+    }
+    assert_eq!(server.post("/api/notes/again")["queued"], true);
+    let (status, answer) = control_of(&server, "/_test/jobs-drain", r#"{"withinMs":2592000000}"#);
+    assert_eq!((status, answer["error"]["code"].as_str()), (409, Some("drain_limit")), "{answer}");
+}
+
+/// The bound is fixed at the call: a chain that adds a job 1 s ahead at each run ends at it, not at the round limit.
+#[test]
+fn jobs_drain_keeps_the_bound_of_its_call() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    assert_eq!(server.post("/api/notes/again")["queued"], true);
+    let (status, answer) = control_of(&server, "/_test/jobs-drain", r#"{"withinMs":5000}"#);
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer["rounds"].as_u64().is_some_and(|rounds| (1..=5).contains(&rounds)), "{answer}");
+    let names: Vec<Value> = queued(&server).into_iter().map(|job| job["name"].clone()).collect();
+    assert_eq!(names, [json!("again")]);
+}
+
 /// `Date.now()` and `new Date()` of server code read the clock that `/_test/clock` moves (the ruling of the review of
 /// Task 16); the difference of two reads is the advance, plus the real time between the reads (below one minute).
 #[test]
@@ -520,8 +596,8 @@ fn the_live_idle_runtimes_are_the_effective_count() {
         server.end_stdin();
         let line = std::fs::read_to_string(&log).unwrap();
         let line = line.lines().find(|line| line.contains("server_code_settings")).unwrap_or_else(|| panic!("no settings event: {line}"));
-        let places = field_of(line, "shared_thread_memory_mb").parse::<u64>().unwrap()
-            / field_of(line, "shared_call_memory_mb").parse::<u64>().unwrap();
+        let bytes = |field: &str| field_of(line, field).parse::<usize>().unwrap() * 1024 * 1024;
+        let places = ferrobase_js::places_in(bytes("shared_thread_memory_mb"), bytes("shared_call_memory_mb"));
         let expected = match case {
             "default" => 2,
             "given" => 3,
@@ -764,6 +840,8 @@ struct Stub {
     settled_mails: Arc<std::sync::atomic::AtomicBool>,
     /// The time of `now_ms`, the clock of the claim codes; a test moves it.
     now: std::sync::atomic::AtomicI64,
+    /// `jobs_idle` is refused, as after a refused end of a run.
+    unended: bool,
 }
 
 impl Control for Stub {
@@ -772,8 +850,22 @@ impl Control for Stub {
         Box::pin(async move { (!gone).then_some(Settled { after_failed: 1, after_attempts_failed: 2 }) })
     }
 
-    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async {})
+    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>> {
+        let answer = if self.unended {
+            let status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+            Err(UserRefusal { status, code: "job_end_failed".to_string(), message: "an end was not stored".to_string() })
+        } else {
+            Ok(())
+        };
+        Box::pin(async { answer })
+    }
+
+    fn jobs_drain(&self, _within_ms: i64) -> Pin<Box<dyn Future<Output = Result<Drained, UserRefusal>> + Send>> {
+        Box::pin(async { Ok(Drained { now: 1_000, rounds: 0 }) })
+    }
+
+    fn jobs_list(&self) -> Pin<Box<dyn Future<Output = Result<Value, UserRefusal>> + Send>> {
+        Box::pin(async { Ok(json!({"jobs": [], "more": false})) })
     }
 
     fn advance(&self, by_ms: i64) -> Option<i64> {
@@ -832,11 +924,34 @@ impl Control for Stub {
     }
 }
 
+#[tokio::test]
+async fn jobs_idle_answers_job_end_failed_after_a_refused_end() {
+    let token = ControlToken::generate().unwrap();
+    let router = control_router(Arc::new(Stub { unended: true, ..Stub::default() }), GUARD_PORT, token.clone());
+    let (status, body) = through(&router, "127.0.0.1:1", "/_test/jobs-idle", "{}", &right_headers(token.text())).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("\"code\":\"job_end_failed\""), "{body}");
+}
+
+/// The real instance behind the route: a test build of the server refuses each end of a job run.
+#[test]
+fn a_refused_end_fails_jobs_idle_of_a_test_server() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server_with_env(&harness().app, &harness().web, tmp.path(), &[("FERROBASE_TEST_REFUSE_JOB_ENDS", "1")]);
+    assert_eq!(server.post("/api/notes/later/j1")["queued"], true);
+    server.control("/_test/clock", &json!({"advanceMs": 60_000}));
+    let (status, body) = control_of(&server, "/_test/jobs-idle", "{}");
+    assert_eq!((status, body["error"]["code"].as_str()), (500, Some("job_end_failed")), "{body}");
+    assert!(body["error"]["message"].as_str().is_some_and(|message| message.contains("notes/mark")), "{body}");
+}
+
 /// Each route of `control_router` with a body that it takes. `RESET_PATH` is on the outer router of test-server.
 /// `CLAIM_PATH` is not here: it has its own guard (no control token), which the guard test checks after these.
-const CONTROL_ROUTES: [(&str, &str); 11] = [
+const CONTROL_ROUTES: [(&str, &str); 13] = [
     ("/_test/settled", "{}"),
     ("/_test/jobs-idle", "{}"),
+    ("/_test/jobs-drain", "{\"withinMs\":5}"),
+    ("/_test/jobs-list", "{}"),
     ("/_test/clock", "{\"advanceMs\":5}"),
     ("/_test/user", "{\"role\":\"member\"}"),
     ("/_test/session", "{\"email\":\"ann@example.test\"}"),

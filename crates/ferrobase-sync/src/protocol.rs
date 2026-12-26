@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// Version 8: `call`, `callResult` (2d-1); `chsub`, … (2d-2). `ready.limits` has `callLimitMs` and `maxCallsInFlight`,
 /// and the error of a `callResult` can have `seq`.
-pub const PROTOCOL_VERSION: u32 = 8;
+///
+/// Version 9, change signals: the frames `watch`, `unwatch`, `watching` and `changed`.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
@@ -33,8 +35,11 @@ pub const PROTOCOL_VERSION: u32 = 8;
 /// values for null. Version 5 has no search, no `field` or `reason` in the error of a write, and a client of
 /// version 5 cannot read `ready.time`, which its write queue needs. Version 6 sends no `build` and no `platform`,
 /// so the server could not tell it that its build is stale. Version 7 has no `call` and cannot read the call keys of
-/// `ready.limits`.
-pub const MIN_PROTOCOL_VERSION: u32 = 8;
+/// `ready.limits`. Version 8 has no `watch`.
+pub const MIN_PROTOCOL_VERSION: u32 = 9;
+
+/// The most collection names of one `watch`. A name given twice counts once.
+pub const MAX_WATCH_NAMES: usize = 64;
 
 /// The platform of a client, as its `hello` names it. The server uses it to choose how it checks the `build`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -226,6 +231,19 @@ pub enum ClientMessage {
         id: String,
         /// The message: any JSON value, also null. The key is required.
         data: serde_json::Value,
+    },
+    /// Asks for a signal when a commit changes one of the collections. The server answers with `watching`, or an
+    /// `error` with the id. A watch id shares the id space of `sub`, `agg` and `chsub`.
+    Watch {
+        /// The client's id for the watch.
+        id: String,
+        /// The collections, as `package/name`: 1 to `MAX_WATCH_NAMES`.
+        collections: Vec<String>,
+    },
+    /// Ends a watch. It has no answer and is free of the message rate, as `unsub`.
+    Unwatch {
+        /// The watch's id.
+        id: String,
     },
 }
 
@@ -646,7 +664,8 @@ impl ErrorBody {
     }
 
     /// The error that a client sees for a failed write: its code, its message (the fixed text of `server_error`,
-    /// `hook_timeout` and `server_busy`; the app's message for `rejected`), and its field and reason when it has them.
+    /// `hook_timeout` and `server_busy`; the app's message for `rejected`), and its field and reason when it has them
+    /// (the reason of `hook_timeout` is the name of the limit).
     #[must_use]
     pub fn of(error: &WriteError) -> ErrorBody {
         ErrorBody {
@@ -902,6 +921,20 @@ pub enum ServerMessage {
         /// A text for a developer.
         message: String,
     },
+    /// The answer to `watch`: the watch is live for each name that `refused` does not have.
+    Watching {
+        /// The id of the watch.
+        id: String,
+        /// The names that are not watched.
+        refused: Vec<RefusedName>,
+    },
+    /// A commit in the last window changed these collections of a watch. It says nothing of the rows.
+    Changed {
+        /// The id of the watch.
+        id: String,
+        /// The watched names with a commit, sorted.
+        collections: Vec<String>,
+    },
     /// A message that failed, other than a `write`.
     Error {
         /// One of the error codes of the spec.
@@ -980,6 +1013,17 @@ pub struct WireLimits {
     pub max_channels: usize,
     /// The largest message that a client can publish to a channel, in bytes.
     pub max_channel_bytes: usize,
+}
+
+/// A name of a `watch` that the server does not watch, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedName {
+    /// The name, as the client sent it.
+    pub collection: String,
+    /// `unknown_collection` or `not_allowed`.
+    pub code: &'static str,
+    /// A text for a developer.
+    pub message: &'static str,
 }
 
 /// The range of protocol versions that a server serves, in an `unsupported_protocol` error.

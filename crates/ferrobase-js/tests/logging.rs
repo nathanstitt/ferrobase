@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, NewJob, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, TestClock,
-    User, Value, WriteError, Written, test_id,
+    Authority, CollectionName, Database, Durability, HookDeadline, HookError, HookSession, HookTimer, NewJob, Op, Options, Origin,
+    PackageName, Row, RowId, Schema, ServerCode, TestClock, TimeoutKind, User, Value, WriteError, Written, test_id,
 };
 use ferrobase_js::{JobSettings, Jobs, Pool, PoolSettings};
 use ferrobase_testlog::{Captured, Capturing, Event, Span};
@@ -205,6 +205,41 @@ fn assert_common(span: &Span, kind: &str, level: tracing::Level) {
     assert_eq!(field(span, "build_id"), "engine-test", "{span:?}");
     assert!(field(span, "duration_us").parse::<u64>().is_ok(), "{span:?}");
     assert!(span.fields.contains_key("depth"), "{span:?}");
+}
+
+/// G115c: each hook span has the CPU time that the writer counts for the call. A call that the engine did not run has no
+/// CPU time of its own: the span has its wall time, and says so with `cpu_measured`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_hook_span_has_cpu_us() {
+    let server = server(
+        "import { hooks } from 'ferrobase:server'
+hooks.guard('notes/notes', 'create', () => {})
+hooks.before('notes/notes', 'create', async () => { await __test.wait('g') })
+hooks.beforeCommit('notes/notes', () => {})
+",
+    );
+    server.pool.gate_hooks_for_tests("g");
+    let written = server.write_on_thread("c1", vec![insert_note("n1", "title")]);
+    seen(&server.pool, "wait:g");
+    // The `before` hook uses 7 ms of CPU time and 27 ms of wall time; the other hooks use none.
+    server.timer.advance(Duration::from_millis(7));
+    server.timer.advance_wall(Duration::from_millis(20));
+    server.pool.open_for_tests("g");
+    within_guard(&written, "the write").unwrap();
+    // A zero CPU budget refuses the call before it starts.
+    let mut lease = server.pool.lease().unwrap_or_else(|_| panic!("the pool gave no lease"));
+    let refused = HookDeadline { cpu: Some(Duration::ZERO), wall: server.timer.now() + Duration::from_secs(3600) };
+    let outcome = lease.call(support::before_create(support::note("n2", "x")), &mut support::MemoryTx::default(), refused);
+    assert_eq!(outcome.reply, Err(HookError::Timeout(TimeoutKind::Cpu)));
+    drop(lease);
+    let logs = server.logs.captured();
+    for (name, cpu_us) in [("ferrobase.guard", "0"), ("ferrobase.before", "7000"), ("ferrobase.before_commit", "0")] {
+        let span = only(&logs, name, "request_id", "c1");
+        assert_eq!(field(span, "cpu_us"), cpu_us, "{span:?}");
+        assert!(!span.fields.contains_key("cpu_measured"), "{span:?}");
+    }
+    let span = only(&logs, "ferrobase.before", "request_id", "pool-test");
+    assert_eq!((field(span, "cpu_us"), field(span, "cpu_measured")), ("0", "false"), "{span:?}");
 }
 
 /// G1. Each kind of call has its span, at its level, with its fields and its outcome.

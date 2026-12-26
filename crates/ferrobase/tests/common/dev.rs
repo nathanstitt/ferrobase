@@ -104,6 +104,8 @@ pub struct Harness {
     pub kept: KeptCounts,
     /// The kept sockets of the listeners of the Rust packages (a test hook of the session).
     pub listeners: Arc<std::sync::Mutex<ferrobase::listener_settings::KeptListeners>>,
+    /// The thumbnail work of the file routes of the session.
+    pub thumbs: Arc<ferrobase::thumbs_http::ThumbWork>,
     /// `event` skips the `backend` events (the tests of the web steps; a config file is a Server path too).
     pub web_only: bool,
     /// The router of the session, for a request with no listener ([`Harness::request`]).
@@ -595,6 +597,7 @@ impl Harness {
         let stock = session.stock_sockets();
         let kept = session.kept();
         let listeners = session.listener_hook();
+        let thumbs = session.thumb_work_for_tests();
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
         let api = session.api_router_for_tests().await.expect("a backend runs after the start");
@@ -634,6 +637,7 @@ impl Harness {
             hooks,
             kept,
             listeners,
+            thumbs,
             web_only: false,
             router,
             api,

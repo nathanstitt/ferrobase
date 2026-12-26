@@ -316,6 +316,34 @@ fn a_seed_rerun_without_demo_clears_its_own_marker() {
     assert_eq!(demo_cleared_events(&db).len(), 1, "a rerun with no marker writes no event");
 }
 
+/// The pool of a fresh run and the pool of an in-place run each have a public URL (the fixed one of this command): a
+/// `before` hook of the seeded notes writes `publicUrl()` into the title.
+#[test]
+fn a_seed_pool_has_the_public_url() {
+    let app = fixture_app();
+    let server = std::fs::read_to_string(app.path().join(DEMO_SERVER)).unwrap();
+    let changed = server
+        .replace("record.stamp = Date.now()", "record.stamp = Date.now()\n    record.title = `url:${publicUrl()}`")
+        .replace("files, hooks, jobs, newId, routes", "files, hooks, jobs, newId, publicUrl, routes");
+    assert_eq!(changed.matches("publicUrl").count(), 2, "{changed}");
+    std::fs::write(app.path().join(DEMO_SERVER), changed).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    let want = "url:http://127.0.0.1:1/";
+
+    report_of(&fresh(app.path(), dir.path(), "test"));
+    let titles = column(&table(&db_of(dir.path()), "demo_notes"), "title");
+    assert_eq!(titles, [want; 3], "the fresh run");
+
+    // A new note, so that the in-place run creates a row.
+    let seed = std::fs::read_to_string(app.path().join(EXTRA_SEED)).unwrap();
+    let put = "    await ctx.put('demo/notes', { id: ctx.id('e1'), title: 'extra', owner: ann.id })\n";
+    assert!(seed.contains(put));
+    std::fs::write(app.path().join(EXTRA_SEED), seed.replace(put, &format!("{put}{}", put.replace("'e1'", "'e2'")))).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let added = row(&db_of(dir.path()), "demo_notes", &seed_row_id("extra", "test", "e2").unwrap()).unwrap();
+    assert_eq!(added["title"], json!(want), "the in-place run");
+}
+
 /// An in-place run of `app` on the database of `dir`.
 fn in_place(app: &Path, dir: &Path, env: &str) -> std::process::Output {
     run(&mut seed_command(app, dir, env, &["--in-place"]))
@@ -996,6 +1024,126 @@ fn a_seed_user_delete_runs_the_offboard_in_keep_mode() {
     assert_eq!(table(&db, "crew_log").len(), 2, "the refused delete logs nothing");
 }
 
+/// The package `pin` of the restrict test: `holds.owner` is a relation to `users` with `onDelete: 'restrict'`.
+fn add_pin_package(app: &Path) {
+    let pin = app.join("packages/pin");
+    std::fs::create_dir_all(pin.join("migrations")).unwrap();
+    let manifest = "import { defineManifest } from '@ferrobase/client/manifest'\n\n\
+        export default defineManifest({ name: 'pin', version: '1.0.0', description: 'A restrict relation to users', peerVersions: { ferrobase: '*' } })\n";
+    let schema = "import { and, collection, defineSchema, relation } from '@ferrobase/client/schema'\n\n\
+        export default defineSchema({\n\
+            holds: collection({\n\
+                fields: { owner: relation('users', { onDelete: 'restrict' }) },\n\
+                rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n\
+            }),\n\
+        })\n";
+    let migration = "-- ferrobase migration, format 1\n-- up\n\
+        CREATE TABLE \"pin_holds\" (\n\
+        \x20   \"id\" TEXT PRIMARY KEY NOT NULL,\n\
+        \x20   \"owner\" TEXT REFERENCES \"users\"(\"id\") ON DELETE RESTRICT,\n\
+        \x20   \"_version\" INTEGER NOT NULL DEFAULT 1,\n\
+        \x20   \"_seq\" INTEGER NOT NULL DEFAULT 0\n\
+        ) STRICT;\n\
+        CREATE INDEX \"ix_pin_holds:_seq\" ON \"pin_holds\" (\"_seq\");\n\
+        -- down\n-- This step loses the data of: pin_holds\nDROP TABLE \"pin_holds\";\n";
+    std::fs::write(pin.join("manifest.ts"), manifest).unwrap();
+    std::fs::write(pin.join("schema.ts"), schema).unwrap();
+    std::fs::write(pin.join("migrations/0001_init.sql"), migration).unwrap();
+}
+
+/// A row of `pin/holds` that points to `user`. It is a static write while no backend runs: the restrict row is the
+/// state under test, and a write through a server gives the same row.
+fn hold(db: &Path, id: &str, user: &str) {
+    let conn = ferrobase_data::connection::open(db).unwrap();
+    assert_eq!(conn.execute("INSERT INTO pin_holds (id, owner) VALUES (?1, ?2)", [id, user]).unwrap(), 1);
+}
+
+/// A seed that deletes `email` with no catch: a refusal fails the seed step.
+fn bare_delete_seed(email: &str) -> String {
+    format!(
+        "import {{ defineSeed }} from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {{\n\
+            await ctx.users.delete('{email}')\n\
+        }})\n"
+    )
+}
+
+/// Small-fixes-7, Task 5: a row with a relation of `onDelete: 'restrict'` to the user fails `ctx.users.delete` with
+/// `user_referenced`, and the seed step fails; the user stays in the state "deleted". A user that this package seeded keeps
+/// its mark, and a later run that deletes the row first purges it (`true`). A user that no seed made is `false` at that
+/// run and stays deleted. At the clean-up, a restrict row keeps the user deleted and marked, the run ends done and logs
+/// `seed_clean_kept`; the next clean-up after the row goes purges the user.
+#[test]
+fn a_restrict_row_fails_a_seed_user_delete_with_user_referenced() {
+    let app = fixture_app();
+    add_pin_package(app.path());
+    let creating = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.users.create({ email: 'zoe@example.test', role: 'member', name: 'Zoe', password: 'seed-password' })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), creating).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    report_of(&fresh(app.path(), dir.path(), "test"));
+    let db = db_of(dir.path());
+    let zoe = seed_user_id("zoe@example.test");
+    let bob = person(dir.path(), "bob@example.test", "member", false);
+    hold(&db, "h1", &zoe);
+    hold(&db, "h2", &bob);
+    for (email, id) in [("zoe@example.test", &zoe), ("bob@example.test", &bob)] {
+        std::fs::write(app.path().join(DEMO_SEED), bare_delete_seed(email)).unwrap();
+        let output = in_place(app.path(), dir.path(), "test");
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{email}: the refusal fails the seed step");
+        assert!(stderr.contains("user_referenced") && !stderr.contains("sessions cannot"), "{email}: {stderr}");
+        assert_eq!(row(&db, "users", id).unwrap()["deleted"], 1, "{email} stays deleted");
+    }
+    let marks: Vec<String> = column(&table(&db, "_seeded"), "id");
+    assert!(marks.contains(&zoe), "zoe keeps the mark of demo: {marks:?}");
+    {
+        let conn = ferrobase_data::connection::open(&db).unwrap();
+        assert_eq!(conn.execute("DELETE FROM pin_holds", []).unwrap(), 2);
+    }
+    let deleting = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            const out: string[] = []\n\
+            out.push('zoe:' + (await ctx.users.delete('zoe@example.test')))\n\
+            out.push('bob:' + (await ctx.users.delete('bob@example.test')))\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: out.join('\\n') })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), deleting).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report_lines(&db), ["zoe:true", "bob:false"]);
+    assert!(row(&db, "users", &zoe).is_none(), "the row of zoe is purged");
+    assert_eq!(row(&db, "users", &bob).unwrap()["deleted"], 1, "no seed purges bob");
+    // The clean-up: a restrict row keeps a user that demo no longer seeds; the run ends done and logs `seed_clean_kept`.
+    // The next clean-up after the row goes purges the user.
+    let sam = seed_user_id("sam@example.test");
+    let creating_sam = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.users.create({ email: 'sam@example.test', role: 'member', name: 'Sam', password: 'seed-password' })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), creating_sam).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    hold(&db, "h3", &sam);
+    std::fs::write(
+        app.path().join(DEMO_SEED),
+        "import { defineSeed } from '@ferrobase/client/seed'\n\nexport default defineSeed(async () => {})\n",
+    )
+    .unwrap();
+    let kept = in_place(app.path(), dir.path(), "test");
+    let stderr = stderr_of(&kept);
+    assert!(kept.status.success(), "the clean-up does not fail the run: {stderr}");
+    assert!(stderr.contains("seed_clean_kept") && stderr.contains("onDelete restrict"), "{stderr}");
+    assert_eq!(row(&db, "users", &sam).unwrap()["deleted"], 1, "sam stays deleted");
+    assert!(column(&table(&db, "_seeded"), "id").contains(&sam), "sam keeps the mark of demo");
+    {
+        let conn = ferrobase_data::connection::open(&db).unwrap();
+        assert_eq!(conn.execute("DELETE FROM pin_holds", []).unwrap(), 1);
+    }
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert!(row(&db, "users", &sam).is_none(), "the next clean-up purges sam");
+}
+
 /// Ruling 9 (fix round): the check of the jobs is in each drain, so the seeds after the failed job do not run, and the error
 /// names each failed job.
 #[test]
@@ -1014,6 +1162,22 @@ fn a_failed_job_stops_the_run_before_the_next_seed() {
     assert!(seed_ran(&stderr).iter().all(|line| !line.contains("package=extra")), "{stderr}");
     let ids = column(&table(&db_of(dir.path()), "demo_notes"), "id");
     assert!(!ids.contains(&seed_row_id("extra", "test", "e1").unwrap()), "the seed of extra did not run");
+}
+
+/// A job whose end the writer refuses fails the run: its row stays `running`, so it is no failed job.
+#[test]
+fn a_refused_end_of_a_job_fails_the_run() {
+    let app = fixture_app();
+    let server = "import { hooks, jobs } from 'ferrobase:server'\n\
+        hooks.after('demo/notes', 'create', async ({ record }) => { await jobs.enqueue('log', { title: record.title }) })\n\
+        jobs.define('log', async () => {})\n";
+    std::fs::write(app.path().join(DEMO_SERVER), server).unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
+    let output = run(seed_command(app.path(), dir.path(), "test", &[]).env("FERROBASE_TEST_REFUSE_JOB_ENDS", "1"));
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{stderr}");
+    let error = &stderr[stderr.find("seed_job_failed").unwrap_or_else(|| panic!("no seed_job_failed: {stderr}"))..];
+    assert!(error.contains("demo/log (the end of its run was not stored"), "{error}");
 }
 
 /// Fix round: the server-code settings of the operator reach the seed pool (here a runtime memory of 1 MiB, which no seed

@@ -73,7 +73,7 @@ async fn a_message_before_hello_gets_not_ready() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
-    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 }
 
@@ -198,7 +198,7 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
     client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"nope": {"_eq": 1}}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
-    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token("alice")})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
     assert_eq!(subscribe(&mut client, "s4", Value::Null).await["t"], "snapshot");
 }
@@ -238,10 +238,10 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
 async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice"), "other": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token("alice"), "other": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
-    client.send(json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
@@ -284,7 +284,12 @@ hooks.before('notes/notes', 'create', ({ record }) => { if (record.title === 'lo
     let (server, _pool) = start_with_pool(SCHEMA, BUNDLE, settings).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let stuck = alice.write("w1", insert(&test_id("n1"), "loop", &test_id("alice"), false)).await;
-    assert_eq!((stuck["ok"].clone(), stuck["error"]["code"].clone()), (json!(false), json!("hook_timeout")), "{stuck}");
+    // The reason is the name of the limit that ended the hook: here the CPU limit of one record.
+    assert_eq!(
+        (stuck["ok"].clone(), stuck["error"]["code"].clone(), stuck["error"]["reason"].clone()),
+        (json!(false), json!("hook_timeout"), json!("record")),
+        "{stuck}"
+    );
     let fine = alice.write("w2", insert(&test_id("n2"), "fine", &test_id("alice"), false)).await;
     assert_eq!(fine["ok"], true, "{fine}");
 }
@@ -888,7 +893,7 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 
 /// Sends `hello` with `token` and returns the first answer.
 async fn hello_error(client: &mut Client, token: &str) -> Value {
-    client.send(json!({"t": "hello", "protocol": 8, "token": token})).await;
+    client.send(json!({"t": "hello", "protocol": 9, "token": token})).await;
     client.next().await
 }
 
@@ -1415,22 +1420,23 @@ async fn a_number_that_is_not_finite_in_a_where_fails_the_whole_frame() {
 }
 
 #[tokio::test]
-async fn a_hello_with_protocol_1_to_7_gets_unsupported_protocol() {
+async fn a_hello_with_protocol_1_to_8_gets_unsupported_protocol() {
     let server = serve().await;
     // Version 4 read a comparison with null as false; version 5 reads it as unknown. Version 6 adds `search` to `sub`,
     // `ready.time`, and the `field` and `reason` of the error of a write. Version 7 adds `build` and `platform` to
-    // `hello` and the close 4005. Version 8 adds `call` and `callResult`. No server serves two of them.
-    for protocol in [1, 2, 3, 4, 5, 6, 7] {
+    // `hello` and the close 4005. Version 8 adds `call` and `callResult`. Version 9 adds `watch`. No server serves two of
+    // them.
+    for protocol in [1, 2, 3, 4, 5, 6, 7, 8] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(json!({"t": "hello", "protocol": protocol, "token": token("alice")})).await;
         let error = client.next().await;
         assert_eq!(error["code"], "unsupported_protocol", "{error}");
-        assert_eq!(error["supported"], json!({"min": 8, "max": 8}), "{error}");
+        assert_eq!(error["supported"], json!({"min": 9, "max": 9}), "{error}");
         // The README quotes this text.
-        assert_eq!(error["message"], format!("this server speaks protocol 8 to 8; the client sent protocol {protocol}"), "{error}");
+        assert_eq!(error["message"], format!("this server speaks protocol 9 to 9; the client sent protocol {protocol}"), "{error}");
     }
-    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 8).await;
-    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(8)), "{ready}");
+    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 9).await;
+    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(9)), "{ready}");
 }
 
 #[tokio::test]

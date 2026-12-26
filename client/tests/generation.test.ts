@@ -84,13 +84,13 @@ describe('protocol 7: generation', () => {
         const { socket } = await openedSocket()
         expect(socket(0).frames()[0]).toEqual({
             t: 'hello',
-            protocol: 8,
+            protocol: 9,
             token: fakeToken('alice'),
             schemaVersion: SCHEMA,
             build: 'build-1',
             platform: 'web',
         })
-        expect(PROTOCOL_VERSION).toBe(8)
+        expect(PROTOCOL_VERSION).toBe(9)
     })
 
     it('G3c no_define_sends_null', async () => {

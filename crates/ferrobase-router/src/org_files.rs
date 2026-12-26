@@ -118,6 +118,9 @@ pub enum Ceiling {
     /// `serverCode.hookWallLimitMs`: the core's default for the effective `serverCode.transactionHookLimitMs` of the set
     /// ([`ferrobase_data::hook_wall_default`], ruling 5 of lane hook-limit-cpu).
     HookWall,
+    /// `serverCode.transactionWallLimitMs`: the core's default for the effective `serverCode.transactionLimitMs` of the
+    /// set ([`ferrobase_data::transaction_wall_default`], G112).
+    TransactionWall,
 }
 
 /// The core's rule of the default of a wall backstop for the effective value of its limit.
@@ -130,6 +133,7 @@ impl Ceiling {
         match self {
             Ceiling::CallWall => Some(("serverCode.callLimitMs", ferrobase_data::call_backstop)),
             Ceiling::HookWall => Some(("serverCode.transactionHookLimitMs", ferrobase_data::hook_wall_default)),
+            Ceiling::TransactionWall => Some(("serverCode.transactionLimitMs", ferrobase_data::transaction_wall_default)),
             Ceiling::Fixed(_) | Ceiling::RouteCalls | Ceiling::AfterHookConcurrency | Ceiling::JobConcurrency | Ceiling::IdleRuntimes => {
                 None
             }
@@ -199,6 +203,7 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("serverCode.sharedTurnLimitMs", Ceiling::Fixed("1000")),
     ("serverCode.transactionHookLimitMs", Ceiling::Fixed("5000")),
     ("serverCode.transactionLimitMs", Ceiling::Fixed("1000")),
+    ("serverCode.transactionWallLimitMs", Ceiling::TransactionWall),
     ("sync.maxClosingSockets", Ceiling::Fixed("1024")),
     ("sync.maxConnections", Ceiling::Fixed("10000")),
     ("sync.maxConnectionsPerUser", Ceiling::Fixed("32")),
@@ -213,7 +218,7 @@ pub(crate) const CORE_SHARED_THREADS: u64 = 1;
 pub(crate) const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
 
 /// The default of the core of `shard.org.sharedThreadMemoryMb`.
-pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 64;
+pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 80;
 
 /// The bound of the core of `routes.calls` and `serverCode.afterHookConcurrency`.
 const MOST_CALLS: u64 = 1_000_000;
@@ -541,13 +546,23 @@ pub fn org_env_source(root: &Path, slug: &str) -> PathBuf {
     root.join("control").join("orgs").join(format!("{slug}.env"))
 }
 
+/// The places of a shared thread of `thread` MiB for calls of `call` MiB, by the rule of the core's
+/// `ferrobase_js::places_in`: a place holds the call memory and the growth cap (a quarter of it), and a thread that
+/// holds the memory of one call has at least 1 place.
+pub(crate) fn places_of_a_thread(thread: u64, call: u64) -> u64 {
+    if call == 0 || thread < call {
+        return 0;
+    }
+    (thread.saturating_mul(4) / call.saturating_mul(5)).max(1)
+}
+
 /// The value of each ceiling for the shard sizes of `shards`, before the plan's values.
 #[must_use]
 pub fn ceiling_defaults(shards: &ShardsSettings) -> BTreeMap<&'static str, String> {
     let size = |key: &str, default: u64| shards.set.get(key).and_then(|value| value.parse::<u64>().ok()).unwrap_or(default);
     let threads = size("shard.org.sharedThreads", CORE_SHARED_THREADS);
     let call = size("shard.org.sharedCallMemoryMb", CORE_SHARED_CALL_MEMORY_MB).max(1);
-    let places = size("shard.org.sharedThreadMemoryMb", CORE_SHARED_THREAD_MEMORY_MB) / call;
+    let places = places_of_a_thread(size("shard.org.sharedThreadMemoryMb", CORE_SHARED_THREAD_MEMORY_MB), call);
     let half_of_the_places = threads.saturating_mul(places) / 2;
     let calls = half_of_the_places.clamp(1, MOST_CALLS);
     let after = CORE_AFTER_RUNS_PER_THREAD.saturating_mul(threads).min(half_of_the_places).clamp(1, MOST_CALLS);
@@ -562,7 +577,7 @@ pub fn ceiling_defaults(shards: &ShardsSettings) -> BTreeMap<&'static str, Strin
                 Ceiling::JobConcurrency => jobs.to_string(),
                 Ceiling::IdleRuntimes => CORE_IDLE_RUNTIMES.to_string(),
                 // A backstop follows the default of its limit, below.
-                Ceiling::CallWall | Ceiling::HookWall => return None,
+                Ceiling::CallWall | Ceiling::HookWall | Ceiling::TransactionWall => return None,
             };
             Some((*key, value))
         })

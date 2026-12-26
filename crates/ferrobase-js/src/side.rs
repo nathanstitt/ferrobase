@@ -46,6 +46,8 @@ pub(crate) enum SideKind {
     MailLimits,
     /// `push.send`: one push message to the push service (plan 1e-7).
     PushSend,
+    /// `push.removeDevices`: a delete of push devices through the push service.
+    PushRemove,
     /// `convert.file`: one file to another format, through the convert service (plan 2d-4).
     ConvertFile,
     /// `convert.read`: the model of a file.
@@ -127,6 +129,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "mail.send" => Some(SideKind::MailSend),
         "mail.limits" => Some(SideKind::MailLimits),
         "push.send" => Some(SideKind::PushSend),
+        "push.removeDevices" => Some(SideKind::PushRemove),
         "convert.file" => Some(SideKind::ConvertFile),
         "convert.read" => Some(SideKind::ConvertRead),
         "convert.write" => Some(SideKind::ConvertWrite),
@@ -174,6 +177,7 @@ impl SideKind {
             SideKind::MailSend => "mail.send",
             SideKind::MailLimits => "mail.limits",
             SideKind::PushSend => "push.send",
+            SideKind::PushRemove => "push.removeDevices",
             SideKind::ConvertFile => "convert.file",
             SideKind::ConvertRead => "convert.read",
             SideKind::ConvertWrite => "convert.write",
@@ -215,6 +219,7 @@ impl SideKind {
                 | SideKind::MailSend
                 | SideKind::MailLimits
                 | SideKind::PushSend
+                | SideKind::PushRemove
                 | SideKind::ConvertFile
                 | SideKind::ConvertRead
                 | SideKind::ConvertWrite
@@ -250,6 +255,7 @@ impl SideKind {
                 | SideKind::AuthSessionsStart
                 | SideKind::AuthDelete
                 | SideKind::PushSend
+                | SideKind::PushRemove
                 | SideKind::FilesPut
                 | SideKind::FilesGet
                 | SideKind::ConvertFile
@@ -273,6 +279,7 @@ impl SideKind {
             | SideKind::FilesDelete
             | SideKind::MailSend
             | SideKind::PushSend
+            | SideKind::PushRemove
             | SideKind::SeedUserCreate
             | SideKind::SeedUserGet
             | SideKind::SeedUserList
@@ -584,6 +591,8 @@ pub(crate) struct SideContext {
     pub(crate) mail: Option<Arc<dyn crate::mail::AppMail>>,
     /// The push service that `push.send` uses; `None` when none is attached to the pool.
     pub(crate) push: Option<Arc<dyn crate::push::AppPush>>,
+    /// The thumbnail service that `files.get` with `thumb` uses; `None` when none is attached to the pool.
+    pub(crate) thumbs: Option<Arc<dyn crate::AppThumbs>>,
     /// The convert service that `convert.*` use; `None` when none is attached to the pool.
     pub(crate) convert: Option<Arc<dyn crate::convert::AppConvert>>,
     /// The grant `fetch` of the package of the call (plan 4f, ruling 6).
@@ -753,6 +762,10 @@ impl Side {
                 Err(answer) => self.answer_now(request, answer),
             },
             Some(SideKind::PushSend) => match crate::push::prepare(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::PushRemove) => match crate::push::prepare_remove(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
@@ -1037,6 +1050,7 @@ mod tests {
             head: crate::route_call::HeadSlot::default(),
             seed: None,
             files: None,
+            thumbs: None,
             mail: None,
             push: None,
             convert: None,

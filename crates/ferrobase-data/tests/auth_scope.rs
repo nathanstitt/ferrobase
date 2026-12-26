@@ -361,7 +361,7 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
     assert_eq!(commit.origin.mark, Some(mark.clone()), "an after run takes the mark from the origin of the commit");
     db.enqueue_job(&origin(None), job("system"), None).expect("the system job");
     let mut claimed = Vec::new();
-    while let Some(job) = db.claim_job(ferrobase_data::JobKind::Job).expect("a claim") {
+    while let Some(job) = db.claim_job(ferrobase_data::JobKind::Job, "[]").expect("a claim") {
         claimed.push(job);
     }
     claimed.sort_by(|a, b| a.name.cmp(&b.name));

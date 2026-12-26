@@ -29,10 +29,12 @@ pub mod audit;
 mod audit_log;
 pub mod auth_delete;
 pub mod auth_events;
+mod build_hook;
 mod bundle;
 mod bytes;
 mod call;
 pub mod channels;
+mod compress;
 pub mod convert;
 mod cron;
 mod egress;
@@ -40,6 +42,7 @@ mod engine;
 mod error;
 mod fetch;
 mod files;
+mod heap;
 mod jobs;
 mod lease;
 pub mod listener_call;
@@ -83,7 +86,8 @@ pub use engine::load_backstop;
 pub use error::{LoadError, RegistryRefusal};
 // The schedule is in `ferrobase-config`, so that the router of plan 9-2 has it with no JS engine (prep R-6).
 pub use ferrobase_config::{CronError, CronSpec};
-pub use jobs::{JobSettings, Jobs, JobsPoolSource, RunnerKind};
+pub use files::{AppThumb, AppThumbFuture, AppThumbRefusal, AppThumbs};
+pub use jobs::{JobSettings, Jobs, JobsPoolSource, RunnerKind, UnendedRun};
 pub use lease::Lease;
 pub use listener_call::{
     ConnIdentity, ListenerAnswer, ListenerAuth, ListenerAuthError, ListenerCallFailure, ListenerCallInput, ListenerOutput, ListenerSlot,
@@ -97,7 +101,7 @@ pub use pages::FrameAncestors;
 pub use pool::OutgoingEvent;
 pub use pool::{
     AFTER_RUNS_PER_THREAD, DEFAULT_IDLE_RUNTIMES, Pool, PoolCounts, PoolError, PoolId, PoolKey, PoolSettings, RouteHold, SeedTimers,
-    SessionFor, WAIT_GUARD, default_after_calls, default_server_sessions,
+    SessionFor, WAIT_GUARD, default_after_calls, default_server_sessions, place_bytes, places_in,
 };
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;

@@ -12,6 +12,7 @@ pub mod audit_read;
 mod authority;
 pub mod authorizer;
 mod build_identity;
+mod build_runs;
 mod call_seq;
 mod capture;
 pub mod connection;
@@ -24,6 +25,7 @@ pub mod files;
 pub mod grants;
 pub mod guard;
 pub mod hook_input;
+mod job_tx;
 mod jobs;
 pub mod keys;
 mod kv;
@@ -77,6 +79,7 @@ pub use audit_read::{AuditCursor, AuditLogError, AuditOp, AuditPage, AuditQuery,
 pub use authority::{Authority, CheckOperation};
 pub use build_identity::{AppBuild, BuildIdentity, PackageBuild, ServerBuild};
 pub use call_seq::CallSeq;
+pub use connection::MAX_STORED_VALUE_BYTES;
 pub use cron::CronRow;
 pub use database::{
     AuditInstall, BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_MAX_CHANGE_BYTES,
@@ -97,7 +100,7 @@ pub use expand::{
 pub use expr::{Expr, ExprError, SessionField};
 pub use grants::{Capability, Grants, PackageGrants, is_listener_name};
 pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
-pub use jobs::{ClaimedJob, JobEnd, JobKind, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob};
+pub use jobs::{ClaimedJob, JobEnd, JobKind, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob, QueuedJob};
 pub use keys::{KeyError, KeyField};
 pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIMIT_MAX, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
 #[cfg(any(test, feature = "test-support"))]
@@ -117,8 +120,8 @@ pub use order::{
 pub use package_lock::LockRow;
 pub use packages::{PackageAccess, PackageRow};
 pub use raw_sql::{
-    ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlScope, SqlValue, TriggerMap,
-    run_unstamped,
+    ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlScope, SqlValue, TOTAL_SQL_FUNCTIONS,
+    TriggerMap, run_unstamped,
 };
 pub use read_only::{READ_ONLY_MESSAGE, READ_ONLY_RETRY_AFTER_SECONDS, ReadOnly};
 pub use route_codes::{MAX_CODE_TRIES, Redeemed, mac_eq};
@@ -140,8 +143,8 @@ pub use seat::{SeatHook, SeatScript};
 pub use server_read::{ByteStop, FindQuery, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
     Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
-    HookTable, JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer,
-    WriteSource, Written, call_backstop, hook_wall_default, write_error,
+    HookTable, JobChecked, JobCommit, Limit, NoServerCode, OpKind, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply,
+    TxRequest, TxServer, WriteSource, Written, call_backstop, hook_wall_default, transaction_wall_default, write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};
@@ -155,4 +158,4 @@ pub use wire::{Json, condition_from_str, read_condition, write_condition};
 #[cfg(any(test, feature = "test-support"))]
 pub use write_guard::GuardHold;
 pub use write_guard::{Decided, GUARD_ATTEMPTS, GuardRead, GuardedOp, GuardedVersion, WriteGuard, WriteGuards, with_guard_retries};
-pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
+pub use write_key::{Cut, JobWriteKey, WriteKey, WriteKeyError};

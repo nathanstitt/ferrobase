@@ -264,8 +264,8 @@ impl Server {
 ///
 /// # Panics
 ///
-/// A step of the set-up fails, a write fails, or the after runs do not settle in `HANG_GUARD` (with the counts of the
-/// pool).
+/// A step of the set-up fails, a write fails, or no `after` run ends in `HANG_GUARD` before they are all done (with the
+/// counts of the pool).
 pub fn run_burst(burst: &Burst) -> BurstOutcome {
     let Server { settings, pool, db, _dir } = Server::start(&burst.flags, burst.bundle.clone());
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -307,9 +307,16 @@ pub fn run_burst(burst: &Burst) -> BurstOutcome {
             });
         }
     });
+    // A guard on progress, not on the whole time: a large burst with no idle runtime takes longer than one guard.
     runtime.block_on(async {
-        if tokio::time::timeout(HANG_GUARD, after.idle()).await.is_err() {
-            panic!("the after runs did not settle in {HANG_GUARD:?}; counts {:?}", pool.counts());
+        let mut idle = std::pin::pin!(after.idle());
+        let mut ended = after.ended();
+        while tokio::time::timeout(HANG_GUARD, &mut idle).await.is_err() {
+            let now = after.ended();
+            if now == ended {
+                panic!("no after run ended in {HANG_GUARD:?}; counts {:?}", pool.counts());
+            }
+            ended = now;
         }
     });
     let settle_ms = began.elapsed().as_millis();

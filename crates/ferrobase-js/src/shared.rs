@@ -154,6 +154,15 @@ pub enum TopTarget {
         /// The environment and the run number.
         run: crate::seed::SeedRunInfo,
     },
+    /// The build hook of a package (`hooks.build`): each attempt finds it in the table of its own place's generation, or
+    /// fails with `CallError::UnknownJob("build <package>")`. `build.done` takes the package and the build id from here,
+    /// never from the JS text.
+    Build {
+        /// The package whose hook runs.
+        package: PackageName,
+        /// The build whose hook runs.
+        build_id: String,
+    },
 }
 
 /// One top-level call for a shared thread.
@@ -350,6 +359,7 @@ impl SharedThread {
 struct AttachedServices {
     clock: Option<Arc<dyn ferrobase_data::Clock>>,
     files: Option<Arc<ferrobase_data::files::Files>>,
+    thumbs: Option<Arc<dyn crate::AppThumbs>>,
     mail: Option<Arc<dyn crate::mail::AppMail>>,
     push: Option<Arc<dyn crate::push::AppPush>>,
     convert: Option<Arc<dyn crate::convert::AppConvert>>,
@@ -613,8 +623,10 @@ pub(crate) struct Threads {
     /// Wakes the limits of the calls that the test holds (feature `test-support`).
     #[cfg(feature = "test-support")]
     limits: tokio::sync::Notify,
-    /// The places of one thread.
+    /// The places of one thread, before the loaded size of its runtimes (`Threads::capacity`).
     places: usize,
+    /// The memory of the call runtimes of one thread.
+    thread_memory: usize,
     /// The memory of one place: the memory limit of a call runtime of the thread (`RuntimeKind::Shared`).
     call_memory: usize,
     /// The places that `after` runs take at most.
@@ -647,7 +659,7 @@ impl Threads {
     pub(crate) fn new(
         threads: Vec<RuntimeThread>,
         generation: &Arc<Generation>,
-        places: usize,
+        (places, thread_memory): (usize, usize),
         (after_calls, route_calls, stream_calls, registry_calls, listener_calls): (usize, usize, usize, usize, usize),
         serial: bool,
         start: ThreadStart,
@@ -686,6 +698,7 @@ impl Threads {
             #[cfg(feature = "test-support")]
             limits: tokio::sync::Notify::new(),
             places,
+            thread_memory,
             call_memory,
             after_calls,
             route_calls,
@@ -803,6 +816,12 @@ impl Threads {
         crate::call::places_of(memory.unwrap_or(self.call_memory), self.call_memory)
     }
 
+    /// The places that a thread whose runtimes have `loaded` bytes gives at one time: each place holds the loaded size,
+    /// the growth cap and the call memory (`pool::place_bytes`, G125). At least 1, and at most `places`.
+    fn capacity(&self, loaded: usize) -> usize {
+        (self.thread_memory / crate::pool::place_bytes(loaded, self.call_memory).max(1)).clamp(1, self.places.max(1))
+    }
+
     /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the
     /// generation `only` (old or not), or with `None` a slot of the current generation. Each cap counts places.
     fn choose(&self, state: &State, class: Class, only: Option<u64>, weight: usize) -> Option<usize> {
@@ -845,7 +864,9 @@ impl Threads {
             // The kept places of a thread only grow: a kept runtime is never dropped, so its places come free only with
             // a new thread in the slot, and each path that ends or adds a thread wakes the waiters.
             let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept_places);
-            if slot.places.saturating_add(kept).saturating_add(weight) > self.places {
+            // A call that needs more places than the thread has takes them all, so that it does not wait for ever.
+            let capacity = thread.runtime().as_ref().map_or(0, |runtime| self.capacity(runtime.loaded_bytes()));
+            if slot.places.saturating_add(kept).saturating_add(weight.min(capacity)) > capacity {
                 continue;
             }
             if best.is_none_or(|(_, places)| slot.places < places) {
@@ -894,6 +915,16 @@ impl Place {
     /// The number of the generation of the place.
     pub(crate) fn generation(&self) -> &Arc<Generation> {
         &self.generation
+    }
+
+    /// The pool of the place; `None` after the drop of the pool began.
+    pub(crate) fn pool(&self) -> Option<Arc<crate::Pool>> {
+        self.shared.pool.get().and_then(Weak::upgrade)
+    }
+
+    /// The memory limit that the place was given for (`None`: the one of the thread).
+    pub(crate) fn memory(&self) -> Option<usize> {
+        self.memory
     }
 }
 
@@ -1080,7 +1111,8 @@ impl Drop for ReleaseOnDrop {
 
 /// Ends at the bound of a hold of the writer that ends at `end` on the clock of the pool's timer. In a test that holds
 /// the limits (or on a held timer), it ends at a wake of the test (`wake_limits`) when the timer is past `end`. Unlike
-/// `call_limit`, it does not count in `started_limits`.
+/// `call_limit`, it does not count in `started_limits`. Such a held hold notes `writer_hold:waits` at each check before
+/// its end and `writer_hold:ends` at its end, so that a test knows the answer of the check of a wake.
 async fn hold_end(shared: Arc<Shared>, end: Instant) {
     #[cfg(feature = "test-support")]
     {
@@ -1092,8 +1124,10 @@ async fn hold_end(shared: Arc<Shared>, end: Instant) {
                 let mut notified = std::pin::pin!(notified);
                 notified.as_mut().enable();
                 if shared.timer.now() >= end {
+                    threads.note_for_tests("writer_hold:ends", &shared.changes);
                     return;
                 }
+                threads.note_for_tests("writer_hold:waits", &shared.changes);
                 notified.await;
             }
         }
@@ -1465,12 +1499,11 @@ fn still_open(shared: &Shared, mut state: MutexGuard<'_, State>, slot: usize) ->
 /// Starts one shared thread of `generation`; its table must be the table of the generation.
 pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<RuntimeThread, LoadError> {
     let (thread, raw): (RuntimeThread, Vec<RawRegistration>) = RuntimeThread::start_mapped(
-        &generation.bundle,
         &shared.threads.start.settings,
         shared.threads.start.kind,
         shared.timer.clone(),
         generation.stacks.clone(),
-        shared.shares(),
+        shared.shares(generation),
     )?;
     if !same_table(&raw, &generation.table) {
         return Err(LoadError::RegistrationDiffers);
@@ -1773,6 +1806,11 @@ impl Place {
                 Some(index) => CallTarget::Seed { index: *index },
                 None => return Attempt::Ended(Err(CallError::UnknownJob(format!("seed {package}")))),
             },
+            // The build hook of the package in the table of this place's generation.
+            TopTarget::Build { package, .. } => match self.generation.registrations.builds.get(package) {
+                Some(index) => CallTarget::Build { index: *index },
+                None => return Attempt::Ended(Err(CallError::UnknownJob(format!("build {package}")))),
+            },
         };
         // The package of the call is the package of the registration of its target: a request of a global (the shared
         // natives) has no package of its own, and Rust serves it for this one.
@@ -1933,7 +1971,7 @@ impl Place {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Some(CallEvent::Request { request, text, package, .. }) if is_database(&text) => {
+                Some(CallEvent::Request { request, text, bytes: payload, package }) if is_database(&text) => {
                     let package = package.unwrap_or_else(|| call_package.clone());
                     // The limit of the call also ends a request that waits (for a write runtime, the writer or a
                     // read). A record write that the writer has begun is the exception: no write commits after the
@@ -1948,7 +1986,7 @@ impl Place {
                             (&mut scope, &mut reads),
                             call,
                             deadline,
-                            &text,
+                            (&text, payload.as_deref()),
                             (claim.clone(), job.clone(), proof.clone()),
                             package,
                         );
@@ -1997,14 +2035,14 @@ impl Place {
                     if let Some(runtime) = self.thread.runtime().as_ref() {
                         // The hold changes before the answer goes: the thread sees a new hold when it takes the answer
                         // "begun" (ruling R15).
-                        match (&hold, matches!(scope, CallScope::InTransaction { .. })) {
-                            (Hold::Free, true) => {
-                                runtime.hold_writer(id);
+                        match (&hold, &scope) {
+                            (Hold::Free, CallScope::InTransaction { tx, .. }) => {
+                                runtime.hold_writer(id, tx.cpu_meter());
                                 let end = end_after(shared.timer.now(), shared.writer_hold);
                                 hold = Hold::Held(Box::pin(hold_end(shared.clone(), end)));
                             }
                             // The commit or the rollback: its answer follows and makes the thread try a start.
-                            (Hold::Held(_) | Hold::Spent, false) => {
+                            (Hold::Held(_) | Hold::Spent, scope) if !matches!(scope, CallScope::InTransaction { .. }) => {
                                 runtime.release_writer(id, false);
                                 hold = Hold::Free;
                             }
@@ -2146,6 +2184,7 @@ impl Place {
             auth_delete: services.auth_delete,
             clock: services.clock,
             files: services.files,
+            thumbs: services.thumbs,
             mail: services.mail,
             push: services.push,
             convert: services.convert,
@@ -2170,6 +2209,7 @@ impl Place {
         let services = AttachedServices {
             clock: pool.call_clock(),
             files: pool.files(),
+            thumbs: pool.thumbs(),
             mail: pool.mail(),
             push: pool.push(),
             convert: pool.convert(),
@@ -2210,7 +2250,7 @@ impl Place {
         (scope, reads): (&mut CallScope, &mut crate::user_reads::UserReads),
         call: &TopCall,
         ends: Instant,
-        text: &str,
+        request: (&str, Option<&[u8]>),
         (claim, job, proof): (Arc<WriteClaim>, Option<JobRun>, Arc<crate::package_sessions::ProofSlot>),
         package: PackageName,
     ) -> String {
@@ -2234,6 +2274,10 @@ impl Place {
             TopTarget::Seed { run, .. } => Some(run.clone()),
             _ => None,
         };
+        let build = match &call.target {
+            TopTarget::Build { package, build_id } => Some((package.clone(), build_id.clone())),
+            _ => None,
+        };
         let seq = call.seq.clone();
         // The memory for which the place was given: the one of the runtime of the call.
         let memory_bytes = self.memory.unwrap_or_else(|| pool.call_memory_bytes());
@@ -2250,10 +2294,11 @@ impl Place {
             grants,
             registrations,
             seed,
+            build,
             seq,
             memory_bytes,
         };
-        let answer = serve_outside((scope, reads), &outside, text).await;
+        let answer = serve_outside((scope, reads), &outside, request).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
         let Outside { pool, .. } = outside;

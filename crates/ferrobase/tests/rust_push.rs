@@ -128,7 +128,10 @@ fn the_package_shares_the_budget() {
     let (user, token) = user_with_device(&server, data.path(), "push-p2");
     // The budget counts devices and the user has one, so each of the first two sends fits: the twin of the refusal.
     let (status, answer) = post(&server, "/api/notes/push", Some(&token), &json!({}));
-    assert_eq!((status, &answer), (200, &json!({ "sent": 1, "failed": 0, "disabled": 0 })), "server code passes");
+    // Server code also gets one entry for each device; the package gets the counts only.
+    let counts = (&answer["sent"], &answer["failed"], &answer["disabled"]);
+    assert_eq!((status, counts), (200, (&json!(1), &json!(0), &json!(0))), "server code passes");
+    assert_eq!(answer["devices"].as_array().map(Vec::len), Some(1));
     let (status, answer) = package_send(&server, &user);
     assert_eq!((status, &answer), (200, &json!({ "sent": 1, "failed": 0, "disabled": 0 })), "the package passes");
 

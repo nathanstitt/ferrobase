@@ -290,10 +290,9 @@ fn a_late_answer_on_a_write_runtime_keeps_no_runtime_aside() {
     assert_eq!(driver.run(2), done("\"fresh\""), "the next call runs on the new runtime");
 }
 
-/// The memory limit of a call runtime ends only its call. A call that does not catch the error ends `OutOfMemory`,
-/// for the two forms of the thrown value. A call that catches it can end with its own result, when QuickJS threw the
-/// catchable `null` form (facts file, section 13.5; the owner, 2026-12-09): the test does not assert that result; it
-/// asserts that the runtime of the call is dropped at its end (not kept, and its place is free again).
+/// The memory limit of a call runtime ends only its call. A call ends `OutOfMemory` for the two forms of the thrown
+/// value, also when it catches the error (G125), and its runtime is dropped at its end (not kept, and its place is free
+/// again).
 #[test]
 fn the_memory_limit_ends_only_its_call() {
     let body = code(
@@ -315,9 +314,7 @@ fn the_memory_limit_ends_only_its_call() {
     driver.begin(&thread, 2, job(1));
     assert_eq!(driver.run(2), CallEnd::OutOfMemory);
     driver.begin(&thread, 3, job(2));
-    let caught = driver.run(3);
-    assert!(matches!(caught, CallEnd::OutOfMemory) || caught == done("\"caught\""), "{caught:?}");
-    println!("the call that catches the limit ended with {caught:?}");
+    assert_eq!(driver.run(3), CallEnd::OutOfMemory);
     assert_eq!(thread.kept(), 0, "the runtime of the call that caught the limit was kept");
     driver.begin(&thread, 4, job(3));
     assert_eq!(driver.run(4), CallEnd::OutOfMemory);

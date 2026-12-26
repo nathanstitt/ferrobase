@@ -17,6 +17,7 @@ fn alert_parts() -> MessageParts {
         badge: Some(3),
         sound: Some("ping.caf".into()),
         collapse_key: Some("c1".into()),
+        tag: None,
         ttl_seconds: Some(60),
     }
 }
@@ -212,9 +213,16 @@ fn m8_the_debug_of_the_parts_shows_counts_and_presence_only() {
         ..MessageParts::default()
     };
     let shown = format!("{parts:?}");
-    for expected in
-        ["title: true", "body: true", "data_pairs: 2", "badge: true", "sound: false", "collapse_key: false", "ttl_seconds: false"]
-    {
+    for expected in [
+        "title: true",
+        "body: true",
+        "data_pairs: 2",
+        "badge: true",
+        "sound: false",
+        "collapse_key: false",
+        "tag: false",
+        "ttl_seconds: false",
+    ] {
         assert!(shown.contains(expected), "{expected} in {shown}");
     }
     assert!(!shown.contains("mk-m8") && !shown.contains("k1") && !shown.contains('7'), "{shown}");
@@ -234,6 +242,7 @@ fn m6_no_value_in_a_debug_or_an_error() {
         data: data(&[("k", "mk-m6-data")]),
         sound: Some("mk-m6-sound".into()),
         collapse_key: Some("mk-m6-collapse".into()),
+        tag: Some("mk-m6-tag".into()),
         ..MessageParts::default()
     };
     assert!(!format!("{parts:?}").contains("mk-m6"));
@@ -253,10 +262,59 @@ fn m6_no_value_in_a_debug_or_an_error() {
         MessageParts { body: Some(format!("mk-m6\"{}", "\"".repeat(2040))), ..MessageParts::default() },
         MessageParts { sound: Some("mk-m6/x".into()), body: Some("mk-m6-body".into()), ..MessageParts::default() },
         MessageParts { collapse_key: Some("mk-m6\u{e9}".into()), body: Some("mk-m6-body".into()), ..MessageParts::default() },
+        MessageParts { tag: Some("mk-m6\u{e9}".into()), body: Some("mk-m6-body".into()), ..MessageParts::default() },
+        MessageParts { tag: Some("mk-m6-tag".into()), data: data(&[("k", "mk-m6-data")]), ..MessageParts::default() },
     ];
     for parts in refused {
         let error = PushMessage::new(parts).expect_err("each is refused");
         assert!(!error.to_string().contains("mk-m6"), "{error}");
         assert!(!format!("{error:?}").contains("mk-m6"), "{error:?}");
     }
+}
+
+#[test]
+fn a_tag_goes_to_the_fcm_notification_and_the_apns_collapse_id() {
+    let parts = MessageParts { title: Some("Hi".into()), tag: Some("chat-1".into()), ..MessageParts::default() };
+    let message = PushMessage::new(parts).expect("a tag with a title passes");
+    assert_eq!(message.fcm_body("tok")["message"]["android"]["notification"]["tag"], "chat-1");
+    assert_eq!(message.apns_headers(0).collapse_id, Some("chat-1".into()));
+    let alert = PushMessage::new(MessageParts { tag: Some("chat-1".into()), ..alert_parts() }).expect("an alert with a tag passes");
+    assert_eq!(
+        alert.fcm_message_without_token().to_string(),
+        r#"{"notification":{"title":"Hi","body":"There"},"data":{"room":"r1"},"android":{"priority":"HIGH","ttl":"60s","collapse_key":"c1","notification":{"sound":"ping.caf","notification_count":3,"tag":"chat-1"}}}"#
+    );
+}
+
+#[test]
+fn the_tag_wins_the_apns_header_over_the_collapse_key() {
+    let message = PushMessage::new(MessageParts { tag: Some("chat-1".into()), ..alert_parts() }).expect("both pass");
+    assert_eq!(message.apns_headers(0).collapse_id, Some("chat-1".into()));
+    let android = &message.fcm_body("tok")["message"]["android"];
+    assert_eq!((&android["collapse_key"], &android["notification"]["tag"]), (&"c1".into(), &"chat-1".into()));
+}
+
+#[test]
+fn a_bad_tag_is_refused() {
+    for tag in [String::new(), "t".repeat(65), "a\u{7}b".into(), "a\nb".into(), "\u{7f}".into(), "é".into()] {
+        let parts = with_body(MessageParts { tag: Some(tag), ..MessageParts::default() });
+        assert_eq!(PushMessage::new(parts).expect_err("the tag rule refuses it"), MessageError::Tag);
+    }
+    for tag in ["t".repeat(64), " ~".into(), "a".into()] {
+        PushMessage::new(with_body(MessageParts { tag: Some(tag), ..MessageParts::default() })).expect("the limit value passes");
+    }
+}
+
+#[test]
+fn a_tag_with_no_title_and_no_body_is_refused() {
+    let refused = [
+        MessageParts { tag: Some("chat-1".into()), ..data_only("k", "v") },
+        MessageParts { tag: Some("chat-1".into()), badge: Some(1), sound: Some("ping.caf".into()), ..MessageParts::default() },
+    ];
+    for parts in refused {
+        let error = PushMessage::new(parts).expect_err("a tag with no title and no body is refused");
+        assert_eq!(error, MessageError::TagNeedsAlert);
+        assert_eq!(error.to_string(), "tag needs a title or a body");
+    }
+    PushMessage::new(MessageParts { body: Some("b".into()), tag: Some("chat-1".into()), ..MessageParts::default() })
+        .expect("a body is enough");
 }

@@ -40,6 +40,7 @@ use rusqlite::{
 use crate::{
     authorizer,
     capture::{Capture, RawMark, check_new_rows, has_net_change},
+    connection::MAX_STORED_VALUE_BYTES,
     database::{
         Begun, Deadline, Feed, HookTimer, QueryError, Tools, WriteClaim, WriteError, begin_batch, finish_batch, transaction_gone,
         write_storage,
@@ -50,7 +51,7 @@ use crate::{
     scalar::MAX_INT,
     schema::Schema,
     server_read::MAX_FIND_ROWS,
-    session::{DbError, Limit, Origin},
+    session::{DbError, Limit, OpKind, Origin},
 };
 
 /// The package of a raw statement and what it can address (spec 7.2, ruling 11 of plan 4a-2). A statement of server code
@@ -97,9 +98,68 @@ pub type SqlRow = serde_json::Map<String, serde_json::Value>;
 /// The most bytes of the result of one raw statement: the column names and the values, as a JSON text counts them
 /// about. A larger result is `too_many_rows`: the caller narrows it as it narrows too many rows.
 pub const MAX_SQL_RESULT_BYTES: usize = 16 * 1_048_576;
+// It is also the length limit of a raw write (`raw_limits`): raw SQL must not store a value above the store limit,
+// which a read could not load.
+const _: () = assert!(MAX_SQL_RESULT_BYTES == MAX_STORED_VALUE_BYTES);
 
 /// The most bytes of the text of one raw statement: 256 KiB, the size that spec section 13 gives a job payload.
 pub const MAX_SQL_TEXT_BYTES: usize = 256 * 1024;
+
+/// The functions that give no error for any value, under the limits of a read. A read statement that calls another
+/// function has a barrier on its fragments (`read_scan`, `read_fragment`): else the error of a call on a hidden row
+/// would tell that the row exists. A function is here only with a reason, and `each_total_function_never_raises` calls
+/// each one. Not here, for example: `abs` and `sum` (integer overflow), `like`, `glob` and the json functions (a bad
+/// argument), `concat`, `replace`, `printf` and their kin (a result above the length limit), `upper`, `lower` and
+/// `trim` (their own buffers pass the length limit).
+pub const TOTAL_SQL_FUNCTIONS: &[&str] = &[
+    // No argument: a flag of the connection.
+    "ferrobase_auth_scope",
+    // No argument: one setting.
+    "ferrobase_owner_role",
+    "avg",               // Sums integers as a float on overflow: no error.
+    "changes",           // No argument: a counter of the connection.
+    "coalesce",          // Gives one of its arguments.
+    "count",             // Counts rows.
+    "cume_dist",         // A position in the window: no value of a row.
+    "current_date",      // No argument: the clock.
+    "current_time",      // No argument: the clock.
+    "current_timestamp", // No argument: the clock.
+    // With `localtime`, the date functions raise only when the C `localtime_r` fails. SQLite gives it a time from 1970
+    // to 2038 also for a value of another year (`toLocaltime`), so no value of a row makes it fail.
+    "date",              // A bad time value gives NULL; the result is short.
+    "datetime",          // As `date`.
+    "dense_rank",        // A position in the window.
+    "first_value",       // Gives a value of a row of the window.
+    "if",                // Gives one of its arguments.
+    "ifnull",            // Gives one of its arguments.
+    "iif",               // Gives one of its arguments.
+    "instr",             // Gives a position: it makes no text.
+    "julianday",         // As `date`; the result is a number.
+    "last_insert_rowid", // No argument: a counter of the connection.
+    "last_value",        // Gives a value of a row of the window.
+    "length",            // Gives a number.
+    "likelihood",        // Gives its argument; a bad second argument fails the prepare, before any row.
+    "likely",            // Gives its argument.
+    "max",               // Gives one of its arguments.
+    "min",               // Gives one of its arguments.
+    "nullif",            // Gives its first argument or NULL.
+    "octet_length",      // Gives a number.
+    "percent_rank",      // A position in the window.
+    "random",            // No argument: a number.
+    "rank",              // A position in the window.
+    "round",             // Clamps its digit count, and its text is short.
+    "row_number",        // A position in the window.
+    "sign",              // Gives -1, 0, 1 or NULL.
+    "substr",            // The result is never longer than the argument.
+    "substring",         // The same function as `substr`.
+    "time",              // As `date`.
+    "total",             // Sums as a float: no error.
+    "total_changes",     // No argument: a counter of the connection.
+    "typeof",            // Gives a short name.
+    "unicode",           // Gives a number.
+    "unixepoch",         // As `date`; the result is a number.
+    "unlikely",          // Gives its argument.
+];
 
 /// The functions that a raw statement may call: SQLite's built-in functions that read only their arguments, the
 /// database and the clock. The lists cover each function of the bundled SQLite (`pragma_function_list`); a test
@@ -815,7 +875,7 @@ fn prepare_error(error: &rusqlite::Error, limit: Limit, max_text: usize, detail:
                 limit = limit.as_str(),
                 "a raw statement did not end its prepare in time; it is stopped"
             );
-            RawFailure::Fatal(WriteError::HookTimeout { limit })
+            RawFailure::Fatal(WriteError::HookTimeout { limit, op: OpKind::Write })
         }
         Some(ErrorCode::TooBig) => forbidden(format!("the text is longer than {max_text} bytes")),
         _ => refused("storage", format!("the statement cannot be prepared: {}", detail(error)), None),
@@ -898,10 +958,11 @@ pub(crate) fn prepare_raw<'c>(
     })?;
     let seen = Arc::new(Mutex::new(Seen::default()));
     let fence = Fence::install(conn, (end, timer), raw_layer(&seen, auth_triggers, peers), &raw_limits(), ends)?;
-    // On the stack of the writer an earlier end below can be the end of the statement: its stop names that limit.
-    let limit = fence.limit(end.limit);
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
+    // On the stack of the writer an earlier end below, or the CPU limit of the transaction, can end the statement: its
+    // stop names that limit. Read after the first prepare, which the stop can end.
+    let limit = fence.limit(end.limit);
     let (actions, denied, not_a_peer, writes_users) = {
         let seen = Seen::lock(&seen);
         (seen.actions, seen.denied.clone(), seen.not_a_peer.clone(), seen.writes_users)
@@ -1032,7 +1093,7 @@ pub(crate) fn step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
     match (failure.code, failure.extended_code) {
         (ErrorCode::OperationInterrupted, _) => {
             tracing::error!(event = "hook_timeout", limit = limit.as_str(), "a raw statement did not end in time; it is stopped");
-            RawFailure::Fatal(WriteError::HookTimeout { limit })
+            RawFailure::Fatal(WriteError::HookTimeout { limit, op: OpKind::Write })
         }
         // SQLite's length limit, which the fence sets to the result bound: the statement stopped and changed nothing
         // (its savepoint and the transaction check of the caller still run).
@@ -1074,6 +1135,7 @@ impl Prepared<'_> {
         }
         let _mark: Option<RawMark> = capture.map(Capture::raw_mark);
         let limit = self.limit;
+        let writes = !self.statement.readonly();
         let mut rows = self.statement.raw_query();
         let mut out = Vec::new();
         let mut bytes = 0_usize;
@@ -1081,7 +1143,17 @@ impl Prepared<'_> {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
-                Err(error) => return Err(stopped_read(self.stopped.as_ref(), &error).unwrap_or_else(|| step_error(error, limit))),
+                // For a write, what is too large is a row that it stores (or a value on the way to one). No field
+                // is known.
+                Err(error) if writes && error.sqlite_error_code() == Some(ErrorCode::TooBig) => {
+                    let message = format!("a row or a value of the statement is larger than {MAX_STORED_VALUE_BYTES} bytes");
+                    return Err(refused("row_too_large", message, None));
+                }
+                Err(error) => {
+                    // The stop of this step can be by the CPU limit of the transaction, which names its own limit.
+                    let limit = self._fence.limit(limit);
+                    return Err(stopped_read(self.stopped.as_ref(), &error).unwrap_or_else(|| step_error(error, limit)));
+                }
             };
             if out.len() == MAX_FIND_ROWS {
                 return Err(refused("too_many_rows", format!("the result has more than {MAX_FIND_ROWS} rows"), None));
@@ -1169,12 +1241,15 @@ pub(crate) fn raw_on_writer(
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
     ends: &Ends,
-) -> Result<Vec<SqlRow>, RawFailure> {
+) -> Result<(Vec<SqlRow>, bool), RawFailure> {
     let start = feed.capture.recorded();
+    let mut writes = false;
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
     let triggers = scope.map(|scope| (scope, feed.triggers));
-    let result = prepare_raw(conn, text, params, end, timer, (None, Some(ends)), feed.auth_triggers, triggers)
-        .and_then(|prepared| prepared.run(Some(feed.capture)));
+    let result = prepare_raw(conn, text, params, end, timer, (None, Some(ends)), feed.auth_triggers, triggers).and_then(|prepared| {
+        writes = !prepared.readonly();
+        prepared.run(Some(feed.capture))
+    });
     // Over the cap the capture keeps no more rows, so this comes before each read of them.
     feed.capture.check().map_err(RawFailure::Fatal)?;
     let result = result
@@ -1191,7 +1266,7 @@ pub(crate) fn raw_on_writer(
     match result {
         Ok(rows) => {
             conn.execute_batch(&format!("RELEASE {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-            Ok(rows)
+            Ok((rows, writes))
         }
         Err(error) => {
             conn.execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))
@@ -1241,7 +1316,7 @@ pub(crate) fn run_sql_command(
     };
     let end = Deadline::after(tools.timer.as_ref(), tools.limits.db_transaction, Limit::DbTransaction);
     let statement = (command.text.as_str(), command.params.as_slice(), command.scope.as_ref());
-    let rows = raw_on_writer(&tx, schema, feed, statement, end, tools.timer, &Ends::default()).map_err(RawFailure::into_db_error)?;
+    let (rows, _) = raw_on_writer(&tx, schema, feed, statement, end, tools.timer, &Ends::default()).map_err(RawFailure::into_db_error)?;
     if !has_net_change(feed) {
         // "No change, no commit", also when the statement left each row as it was: the transaction rolls back when it
         // is dropped.
@@ -1260,7 +1335,7 @@ pub(crate) fn run_sql_command(
         at,
         None,
         crate::database::StoredAnswer::default(),
-        Some((end, tools.timer.as_ref())),
+        Some((end, tools.timer.as_ref(), None)),
         command.claim.as_deref(),
         tools.audit(schema, &actor),
         &command.origin,
@@ -1274,6 +1349,8 @@ pub(crate) fn run_sql_command(
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use rusqlite::types::Value;
 
     use super::*;
     use crate::database::SystemTimer;
@@ -1484,6 +1561,97 @@ mod tests {
         assert_eq!(earlier.limit(), Some(Limit::Guard), "an earlier end keeps its own limit");
     }
 
+    /// A statement that calls only functions of `TOTAL_SQL_FUNCTIONS` gets no barrier: no call of one of them may give
+    /// an error, for any value and under the limits of a read.
+    #[test]
+    fn each_total_function_never_raises() {
+        const CAP: usize = 64 * 1024;
+        let conn = crate::connection::open_in_memory().unwrap();
+        crate::guard::register_scope_function(&conn, crate::guard::ScopeFlag::default()).unwrap();
+        crate::guard::register_owner_role_function(&conn, crate::guard::OwnerRole::default()).unwrap();
+        let _limits = crate::user_read::ReadLimits::install(&conn, CAP).unwrap();
+        let values: Vec<Value> = [
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Integer(-1),
+            Value::Integer(0),
+            Value::Real(1e308),
+            Value::Text("x{".into()),
+            Value::Text(r#"{"a":1}"#.into()),
+            Value::Blob(vec![0x00, 0xFF]),
+            Value::Text("x".repeat(CAP - 16)),
+            Value::Text("x".repeat(CAP)),
+            Value::Text("now".into()),
+            Value::Text("localtime".into()),
+            Value::Text("unixepoch".into()),
+        ]
+        .into();
+        assert!(!TOTAL_SQL_FUNCTIONS.is_empty());
+        let window_only = ["cume_dist", "dense_rank", "first_value", "last_value", "percent_rank", "rank", "row_number"];
+        for name in TOTAL_SQL_FUNCTIONS {
+            let mut list = conn.prepare("SELECT DISTINCT narg FROM pragma_function_list WHERE name = ?1").unwrap();
+            let listed: Vec<i64> = list.query_map([name], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+            // The `current_*` words are keywords: they take no parentheses.
+            let keyword = name.starts_with("current_");
+            assert!(!listed.is_empty(), "{name} is no function");
+            let over = if window_only.contains(name) { " OVER ()" } else { "" };
+            let mut called = 0;
+            for arity in 0..=3_u32 {
+                if !listed.iter().any(|narg| *narg < 0 || *narg == i64::from(arity)) {
+                    continue;
+                }
+                let marks: Vec<String> = (1..=arity).map(|at| format!("?{at}")).collect();
+                let call = if keyword { (*name).to_string() } else { format!("\"{name}\"({})", marks.join(", ")) };
+                // A test text: the name is a constant of this file, and each value is bound.
+                let call = if keyword { call } else { call.replacen(&format!("\"{name}\""), name, 1) };
+                let mut statement = match conn.prepare(&format!("SELECT {call}{over}")) {
+                    Ok(statement) => statement,
+                    Err(error) => {
+                        // `likelihood` refuses a second argument that is no constant, before it reads a row.
+                        let text = error.to_string();
+                        let refused = text.contains("wrong number of arguments") || text.contains("second argument to likelihood()");
+                        assert!(refused, "{call}: {error}");
+                        continue;
+                    }
+                };
+                for tuple in 0..values.len().pow(arity) {
+                    let bound: Vec<&Value> = (0..arity).map(|at| &values[tuple / values.len().pow(at) % values.len()]).collect();
+                    // A window keeps its rows in records, and the record of a value of the whole limit is above the
+                    // limit, for any window function. Only a row that passed `WHERE` is in a window.
+                    if !over.is_empty() && bound.iter().any(|value| matches!(value, Value::Text(text) if text.len() == CAP)) {
+                        continue;
+                    }
+                    let outcome = statement.query(rusqlite::params_from_iter(bound)).and_then(|mut rows| rows.next().map(drop));
+                    assert!(outcome.is_ok(), "{call} with the tuple {tuple}: {outcome:?}");
+                    called += 1;
+                }
+            }
+            assert!(called > 0 || *name == "likelihood", "{name} was never called");
+        }
+    }
+
+    /// Each function of `TOTAL_SQL_FUNCTIONS` is one that a statement may call.
+    #[test]
+    fn every_total_function_is_allowed() {
+        let unknown: Vec<&&str> = TOTAL_SQL_FUNCTIONS.iter().filter(|name| !ALLOWED_SQL_FUNCTIONS.contains(name)).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    /// Why `upper` and `trim` are not total: their own buffers can pass the length limit of a read.
+    #[test]
+    fn upper_and_trim_raise_at_the_length_limit() {
+        // The length limit of a read is the store limit also for a small call.
+        const LIMIT: usize = crate::connection::MAX_STORED_VALUE_BYTES;
+        let conn = crate::connection::open_in_memory().unwrap();
+        let _limits = crate::user_read::ReadLimits::install(&conn, 64 * 1024).unwrap();
+        let long = "x".repeat(LIMIT);
+        for text in ["SELECT length(upper(?1))", "SELECT length(lower(?1))", "SELECT length(trim('x', ?1))"] {
+            let outcome: rusqlite::Result<i64> = conn.query_row(text, [&long], |row| row.get(0));
+            assert!(outcome.is_err(), "{text}: {outcome:?}");
+        }
+    }
+
     /// The fence sets each limit of `raw_limits` while it lives, and puts the old value back after a refusal, a
     /// success and a panic; a statement of the server after it is not limited.
     #[test]
@@ -1522,7 +1690,7 @@ mod tests {
         let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
         assert_eq!(
             prepare_error(&failure(rusqlite::ffi::SQLITE_INTERRUPT), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
-            RawFailure::Fatal(WriteError::HookTimeout { limit: Limit::Record })
+            RawFailure::Fatal(WriteError::HookTimeout { limit: Limit::Record, op: OpKind::Write })
         );
         assert!(matches!(
             prepare_error(&failure(rusqlite::ffi::SQLITE_TOOBIG), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),

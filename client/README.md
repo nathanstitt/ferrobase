@@ -64,7 +64,7 @@ export default extendUsers({
 A failed write, and a failed subscription, give a `FerrobaseError`:
 
 - `code`: the error code. The codes that server code can cause are `rejected` (a hook refused the write with `reject`), `server_error` (a hook threw, ran out of memory, or the server could not do the write; the message has no detail), `hook_timeout` and `server_busy`. Server code also throws `limit_exceeded` (a call has too many timers, fetches or body streams open); a route turns it into a 500, and it never reaches a client of the sync connection.
-- `reason`: the code of the app. For `rejected` it is the first argument of `reject(code, message, { field })`.
+- `reason`: the code of the app. For `rejected` it is the first argument of `reject(code, message, { field })`. For `hook_timeout` it is the name of the limit that the hook passed (`record`, `commit`, `transaction`, `guard`, `hook_wall`, ...).
 - `field`: the name of the field at fault, when one field is. A form can put the error on that field. `invalid_row` and a unique index (`conflict`) also set it when one field is at fault.
 
 ```ts
@@ -77,7 +77,7 @@ try {
 }
 ```
 
-The client sends a write again, with its key, after `server_busy`, after `hook_timeout` and after `write_conflict` (a row that a guard read changed in each attempt of the server, so the server did not run the write): up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. A queued write goes again with no such limit, and its optimistic change stays on the screen with no error (main README, "Offline writes"). It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
+A write with no queue is sent again, with its key, after `server_busy` and after `write_conflict` (a row that a guard read changed in each attempt of the server, so the server did not run the write): 5 times in a row at most, after 1, 2, 4, 8 and 16 s. After that the app gets the error. After `rate_limited` it is sent again every 1 s, and after `read_only` after 2 s or at the next `ready`, until its wait limit (60 s). A write of the offline queue has its own waits: the part "The answers of the server" of the main README has the full table. It does not send a write again after `server_error`, `hook_timeout` or `rejected`: the same write would give the same answer. The hook limits count CPU time, so a write that passed a limit passes it again.
 
 ## The token storage of `createAuth`
 
@@ -139,6 +139,27 @@ cursors.close()
   - `invalid_message`: `data` is not JSON (a `BigInt`, a cycle).
 - **`onPublishError`.** The server refuses a publish with an `error` frame that has the id of the subscription and no tie to one `publish` call. These codes go to `onPublishError`, and the subscription stays live: `rate_limited` (the publish rate of the subscription, or the message rate of the connection), `message_too_large` (a channel with a smaller `maxBytes`), `not_allowed` (the `publish` rule refused) and `insufficient_scope` (an API token with no `write` scope). Any other code with that id ends the subscription (`onClose`).
 - **`close()`** sends `chunsub` and ends the handle. No handler runs after it, and a publish that still waits in the send queue rejects with `not_subscribed`.
+
+## Change signals: `watch()`
+
+`connection.watch(collections, handlers)` tells the app that a commit changed one of the collections. A signal has no row data. Use it to run a query again, such as a report. It returns a function that ends the watch. The main README has the server side ("Change signals").
+
+```ts
+const stop = connection.watch(['reports/reports', 'crm/contacts'], {
+    onChange: (collections) => runReport(),
+    onRefused: (refused) => {},
+    onError: (error) => {},
+})
+stop()
+```
+
+- **The names.** A name is `<package>/<collection>`. A watch has 1 to 64 names, and takes one place of the 100 subscriptions of a connection.
+- **`onChange`** gets the watched names that had a commit in the last window of the server (250 ms). It also runs for a write to a row that the user cannot read. It also gets every accepted name one time after a reconnect, and at the first answer of a watch that was made while the socket was down or that the message rate refused. A commit in such a gap gives no signal, and the server does not replay signals.
+- **`onRefused`** gets the names that the server does not watch: `unknown_collection`, `not_allowed` (the collection has no read rule) or `forbidden` (the read rule reads no row field and refuses the user). The other names stay watched. It runs again after each reconnect.
+- **`onError`** runs one time, and then the watch is ended: `too_many_subscriptions`, `insufficient_scope` (an API token with no `read` scope) or `invalid_message` (0 or more than 64 names). A `close()` of the connection gives `closed`. A `watch()` on a connection that is closed gives `offline`.
+- **The end.** The returned function sends `unwatch`, which takes no token of the rate. No handler runs after it.
+
+This client speaks protocol 9. A server of protocol 8 refuses it, and a server of protocol 9 refuses a client of protocol 8.
 
 ## A stale client: `onStale`
 
@@ -277,11 +298,11 @@ routes.post('/embeds', async (request, ctx) => {
 
 - `fn({ params, path }, ctx)` runs at each load of a matched page, with no user. `ctx` is `{ params, admin: { db } }` (frozen). `ctx.admin.db` has full authority; the imported `db` throws `unavailable_here`. The answer is `'any'`, `'none'` or a list of at most 32 origins (`https://host[:port]`, or `http://` for local development). Use `https` origins in production.
 - Each failure (a throw, a timeout, a bad answer, one bad origin, the server busy) gives `'none'`, and the page still loads. The server replaces only the `frame-ancestors` part of the policy, and removes `X-Frame-Options` only when an origin can frame the page.
-- Each load of a matched page counts in class R, by the client address. At most 4 frame calls run at one time; a load past it gets `'none'`.
+- Each load of a matched page counts in class R, by the client address. At most 4 frame calls run at one time. At most 64 more loads wait, each at most 1 s. A load that finds the queue full, or whose wait ends, gets `'none'`.
 - The page runs signed out in the frame: the browser does not send the session cookie to a frame of another site. Give the page a public route for its data, and limit that route with `ctx.limit`.
 - The policy holds only for the document that the server sent. A page that allows a frame must not link into the rest of the app and must not offer sign-in.
 - Show only the framable screen at each path that the pattern matches: do not put other client screens of the same shape under its prefix. A literal segment matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`).
-- An origin of the same site (another subdomain of the same registrable domain) gets the session cookie, so list only origins of other sites.
+- A listed origin of the same site as `http.publicUrl`, and an `http` origin on an `https` server, give `'none'`. `isAllowedFrameOrigin(origin)` of `ferrobase:server` checks an origin with the same rule.
 - Post a message to the host only at its origin: `location.ancestorOrigins[0]`, else the origin of `document.referrer`, never `'*'` (see `example/app/p/forms/[token].tsx`). In Firefox, a host page that sends no referrer gets no messages.
 - In the example, the client picks the token, and the first user that sets it owns it. A real app keeps the owner on its form row, and the server issues the token.
 - `ferrobase dev` refuses a frame of another site (403). Test the frame with `ferrobase serve` or `ferrobase test-server`.
@@ -299,9 +320,9 @@ The full rules are in the main README (`../README.md`), "A page in a frame of an
 
 ### Web globals
 
-Server code has this part of the WinterTC minimum common API: `fetch`, `Request`, `Response`, `Headers`, `ReadableStream` (default readers, async iteration, `tee`, and `pipeTo` to a sink of the server), `Blob` (in memory), `URL`, `URLSearchParams`, `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`), `Event`, `EventTarget`, `DOMException`, `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`, `queueMicrotask`, `structuredClone`, `atob`, `btoa` and `crypto`. `crypto.subtle` has `digest` (SHA-1, SHA-256, SHA-384, SHA-512), HMAC, AES-GCM and Ed25519. Each other algorithm rejects with a `NotSupportedError`.
+Server code has this part of the WinterTC minimum common API: `fetch`, `Request`, `Response`, `Headers`, `ReadableStream` (default readers, async iteration, `tee`, `pipeTo` and `pipeThrough`), `WritableStream` and `TransformStream` (a queue counts chunks; a `size()` in a queuing strategy throws a `TypeError`), `CompressionStream` (`deflate-raw`, `deflate`, `gzip`; a call has at most 16 open; each open one counts about 300 KiB in the memory of the call; `new CompressionStream` while the entry module loads throws `unavailable_here`), `Blob` (in memory), `URL`, `URLSearchParams`, `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`), `Event`, `EventTarget`, `DOMException`, `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`, `queueMicrotask`, `structuredClone`, `atob`, `btoa` and `crypto`. `crypto.subtle` has `digest` (SHA-1, SHA-256, SHA-384, SHA-512), HMAC, AES-GCM and Ed25519. Each other algorithm rejects with a `NotSupportedError`.
 
-These classes are not there: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`. The TypeScript library of the app is the DOM library, so code that uses them compiles. At run time it throws. Do not use them.
+These classes are not there: byte streams, `DecompressionStream` (it needs a limit on the size of its output), `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`. The TypeScript library of the app is the DOM library, so code that uses them compiles. At run time it throws. Do not use them.
 
 The timers run on the clock of the server. A timer that is still waiting when its call ends is cancelled, with no log event.
 
@@ -484,11 +505,17 @@ import { startServer } from '@ferrobase/client/testing'
 
 const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
 await server.clock.advance(60_000) // moves the clock of jobs, cron, timers and auth
-await server.jobs.idle() // no schedule is due and no job runs
+await server.jobs.idle() // nothing is due NOW and no job runs; rejects with `job_end_failed` when the end of a run was not stored
+await server.jobs.drain({ withinMs: 120_000 }) // also runs each delayed job and retry that is due within 120 s
+const { jobs, more } = await server.jobs.list() // the queued jobs, at most 1,000
 const { afterFailed, afterAttemptsFailed } = await server.hooks.settled() // no `after` run is running or due
 const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
+
+`server.jobs.drain` takes `withinMs` (default 0, at most 2,592,000,000, which is 30 days) and rejects with `drain_limit` after 1,000 moves of the clock.
+
+The `key` of a job of `server.jobs.list()` is the key as the server stores it. For a job that another package enqueued, it is `<caller>\0<key>`: the name of the package that called, a NUL character, then the key.
 
 `server.hooks.settled()` resolves when no `after` run is running or due now. A run that waits for a later retry does not hold it: to reach a retry, move the clock with `server.clock.advance`. It gives `{ afterFailed, afterAttemptsFailed }` (type `HooksSettled`): the `after` runs that ended `failed`, and the failed attempts, since the start or the last reset. A run whose end the server could not store (a storage error) counts as failed too. A test can check that both are 0. When the after runner has stopped, the server answers 503 (`server_stopping`), and `settled()` throws.
 

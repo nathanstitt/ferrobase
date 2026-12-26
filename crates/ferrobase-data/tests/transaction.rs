@@ -18,9 +18,9 @@ use std::{
 };
 
 use ferrobase_data::{
-    AggregateFn, AggregateQuery, Authority, CheckOperation, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError,
-    HookKind, HookLimits, HookReply, HookSession, HookTable, Measure, Op, Operation, Options, Origin, PackageName, RequestFault, Row,
-    Schema, TxHandle, TxReply, TxRequest, TxServer, User, Value, WriteError, test_id,
+    AggregateFn, AggregateQuery, AuditEvent, Authority, CheckOperation, CollectionName, Commit, Database, DbError, HookCall, HookDeadline,
+    HookError, HookKind, HookLimits, HookReply, HookSession, HookTable, KvOp, Measure, NewJob, Op, OpKind, Operation, Options, Origin,
+    PackageName, RequestFault, Row, Schema, TxHandle, TxReply, TxRequest, TxServer, User, Value, WriteError, test_id,
 };
 use scripted::{Script, Scripted, keeps, never_ends, record_of, spends};
 use timer::TestTimer;
@@ -455,12 +455,16 @@ fn a_failed_commit_reports_an_error_and_publishes_nothing() {
     assert_closed_by_its_end("failed-commit");
 }
 
-/// This test keeps a real limit of 20 ms: the writer waits for the next request with `recv_timeout` on the real
-/// clock, and only a real limit can end that wait. The result does not depend on the speed of the machine: no
+/// This test keeps a real wall backstop of 20 ms: the writer waits for the next request with `recv_timeout` on the
+/// real clock, and only a real limit can end that wait. The result does not depend on the speed of the machine: no
 /// request goes to the transaction, and the test waits for the event "the next write got its answer".
 #[test]
 fn the_limit_of_db_transaction_ends_an_idle_transaction() {
-    let fx = open_with(HookLimits { db_transaction: Duration::from_millis(20), ..HookLimits::default() });
+    let fx = open_with(HookLimits {
+        db_transaction: Duration::from_millis(20),
+        db_transaction_wall: Duration::from_millis(20),
+        ..HookLimits::default()
+    });
     let before = state(&fx);
     // No request goes to the transaction before its limit: a request could come after the limit on a slow machine.
     let tx = begin(&fx, "tx-idle");
@@ -472,18 +476,19 @@ fn the_limit_of_db_transaction_ends_an_idle_transaction() {
     assert_eq!(seq, before.seq + 1);
     let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(closed.code, "transaction_closed");
-    assert_eq!(closed.reason.as_deref(), Some("db_transaction"), "the reason names the limit that ended it");
+    assert_eq!(closed.reason.as_deref(), Some("db_transaction_wall"), "the reason names the limit that ended it");
     assert_eq!(fx.db.seq().unwrap(), before.seq + 1, "the transaction made no commit");
     let logged: Vec<_> =
         events::with_field("request_id", "tx-idle").into_iter().filter(|event| event.level == tracing::Level::ERROR).collect();
     assert_eq!(logged.len(), 1, "{logged:?}");
-    assert_eq!(logged[0].fields.get("limit").map(String::as_str), Some("db_transaction"));
+    assert_eq!(logged[0].fields.get("limit").map(String::as_str), Some("db_transaction_wall"));
     assert_writer_serves(&fx, "next");
     assert_closed_by_its_end("tx-idle");
 }
 
-/// The hook timer, not the real clock, chooses the limit. The test moves it to one minute before the end of
-/// `db.transaction`, so that limit (1 minute left) ends before the record limit and the transaction limit for hooks
+/// The hook timer, not the real clock, chooses the limit. The test moves it to one minute before the wall backstop of
+/// `db.transaction` (here the CPU limit of 1 hour, which is above the default backstop), so that end (1 minute left)
+/// comes before the record limit and the transaction limit for hooks
 /// (2 hours each), however slow the machine is.
 #[test]
 fn a_hook_in_a_transaction_gets_the_earliest_of_the_three_limits() {
@@ -500,7 +505,7 @@ fn a_hook_in_a_transaction_gets_the_earliest_of_the_three_limits() {
     timer.advance(Duration::from_secs(3540));
     let error = failed(tx.request(full_write(vec![note("a", "one")])));
     assert_eq!(error.code, "hook_timeout");
-    assert_eq!(error.reason.as_deref(), Some("db_transaction"), "the limit of db.transaction ended first");
+    assert_eq!(error.reason.as_deref(), Some("db_transaction_wall"), "the limit of db.transaction ended first");
     assert_eq!(seen.count(), 1);
     let (_, deadline, called) = seen.calls()[0].clone();
     // The session waits on the real clock: it gets the real end of db.transaction (1 hour from "begun"), not a hook
@@ -525,7 +530,7 @@ fn a_request_past_the_end_of_db_transaction_stops_before_its_next_op() {
     fx.db.write_as(&Authority::Full, vec![author("taken")]).unwrap();
     let before = state(&fx);
     let passes_the_end = script(move |call, _, _, _| {
-        timer.advance(Duration::from_secs(3601));
+        timer.advance_writer(Duration::from_secs(3601));
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
     let (session, seen) = Scripted::boxed(notes_table(&[], &[0]), vec![passes_the_end]);
@@ -549,14 +554,102 @@ fn a_read_past_the_end_of_db_transaction_does_not_run() {
     let before = state(&fx);
     let tx = begin(&fx, "past-end-read");
     written(tx.request(full_write(vec![note("a", "one")])));
-    timer.advance(Duration::from_secs(3601));
+    timer.advance_writer(Duration::from_secs(3601));
     let late = failed(tx.request(all_notes()));
     assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    assert_eq!(late.message, "the server could not do this read in time");
     let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
     assert_closed_by_its_end("past-end-read");
+}
+
+fn kv_get() -> KvOp {
+    KvOp::Get { package: "demo".into(), key: "k".into() }
+}
+
+fn kv_set() -> KvOp {
+    KvOp::Set { package: "demo".into(), key: "k".into(), value: "1".into(), ttl_ms: None, if_absent: false }
+}
+
+/// The message of `request` when it comes after the end of `db.transaction`.
+fn late_message(request_id: &str, request: TxRequest) -> String {
+    let (fx, timer) = open_timed(long_limits());
+    let tx = begin(&fx, request_id);
+    timer.advance_writer(Duration::from_secs(3601));
+    let late = failed(tx.request(request));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    late.message
+}
+
+#[test]
+fn a_kv_get_past_the_end_of_db_transaction_is_the_timeout_of_a_read() {
+    assert_eq!(late_message("late-kv-get", TxRequest::Kv(kv_get())), "the server could not do this read in time");
+}
+
+#[test]
+fn a_kv_set_past_the_end_of_db_transaction_is_the_timeout_of_a_write() {
+    assert_eq!(late_message("late-kv-set", TxRequest::Kv(kv_set())), "the server could not do this write in time");
+}
+
+#[test]
+fn each_request_of_a_transaction_is_a_read_or_a_write() {
+    let package = PackageName::parse("demo").unwrap();
+    let id = || ferrobase_data::RowId::from(test_id("a"));
+    let sum = AggregateQuery {
+        group_by: Vec::new(),
+        measures: vec![Measure { function: AggregateFn::Sum, field: Some("count".into()), name: "total".into() }],
+    };
+    let job = NewJob { package: "demo".into(), name: "send".into(), payload: "{}".into(), key: None, delay_ms: 0 };
+    let event = AuditEvent::new(&package, "note.read", None, None, serde_json::json!({})).unwrap();
+    let table = [
+        (
+            TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: id(), fields: None, memory_bytes: None },
+            OpKind::Read,
+        ),
+        (all_notes(), OpKind::Read),
+        (TxRequest::Aggregate { authority: Authority::Full, collection: name("notes"), filter: None, query: sum }, OpKind::Read),
+        (
+            TxRequest::Check { user: bob(), operation: CheckOperation::Create, collection: name("notes"), record: row(&[]), set: None },
+            OpKind::Read,
+        ),
+        (TxRequest::SeedOwned { package: package.clone(), env: "dev".into(), collection: name("notes"), id: id() }, OpKind::Read),
+        (TxRequest::Kv(kv_get()), OpKind::Read),
+        (TxRequest::Kv(KvOp::List { package: "demo".into(), prefix: String::new(), after: None, limit: 1 }), OpKind::Read),
+        (TxRequest::Kv(kv_set()), OpKind::Write),
+        (TxRequest::Kv(KvOp::Delete { package: "demo".into(), key: "k".into() }), OpKind::Write),
+        (TxRequest::Kv(KvOp::Limit { package: "demo".into(), key: "k".into(), max: 1, window_ms: 1, cost: 1 }), OpKind::Write),
+        (full_write(Vec::new()), OpKind::Write),
+        (TxRequest::Sql { text: "SELECT 1".into(), params: Vec::new(), scope: None }, OpKind::Write),
+        (TxRequest::Enqueue(job), OpKind::Write),
+        (TxRequest::SeedMark { package: package.clone(), env: "dev".into(), collection: name("notes"), id: id(), run: 1 }, OpKind::Write),
+        (TxRequest::BuildDone { package, build_id: "b1".into() }, OpKind::Write),
+        (TxRequest::AuditEvent(event), OpKind::Write),
+        (TxRequest::Commit { key: None }, OpKind::Write),
+        (TxRequest::Rollback, OpKind::Write),
+    ];
+    for (request, kind) in table {
+        assert_eq!(request.op_kind(), kind, "{request:?}");
+    }
+}
+
+/// A read of a hook is part of a write: past the end, its timeout says `write`, as the write does.
+#[test]
+fn a_read_of_a_hook_past_the_end_of_db_transaction_is_the_timeout_of_its_write() {
+    let (fx, timer) = open_timed(long_limits());
+    let found = Arc::new(Mutex::new(None));
+    let slot = found.clone();
+    let late_read = script(move |call, tx, session, _| {
+        timer.advance_writer(Duration::from_secs(3601));
+        *slot.lock().unwrap() = Some(tx.serve(all_notes(), session));
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, _) = Scripted::boxed(notes_table(&[], &[0]), vec![late_read]);
+    let tx = crate::scripted::full_transaction(&fx.db, origin("hook-read"), session).unwrap();
+    failed(tx.request(full_write(vec![note("a", "one")])));
+    let read = failed(found.lock().unwrap().take().unwrap());
+    assert_eq!((read.code, read.message.as_str()), ("hook_timeout", "the server could not do this write in time"));
 }
 
 /// A commit that comes after the end of `db.transaction` is refused as any request after it (spec section 8.7: the
@@ -568,7 +661,7 @@ fn a_commit_after_the_end_of_db_transaction_is_refused_and_a_rollback_is_done() 
     let before = state(&fx);
     let tx = begin(&fx, "late-commit");
     written(tx.request(full_write(vec![note("a", "one")])));
-    timer.advance(Duration::from_secs(3601));
+    timer.advance_writer(Duration::from_secs(3601));
     let late = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
     let closed = failed(tx.request(TxRequest::Commit { key: None }));
@@ -579,9 +672,139 @@ fn a_commit_after_the_end_of_db_transaction_is_refused_and_a_rollback_is_done() 
     let before = state(&fx);
     let tx = begin(&fx, "late-rollback");
     written(tx.request(full_write(vec![note("b", "two")])));
-    timer.advance(Duration::from_secs(3601));
+    timer.advance_writer(Duration::from_secs(3601));
     assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
     assert_eq!(state(&fx), before);
+}
+
+/// The name of the writer thread, whose CPU clock the test timer moves.
+const WRITER: &str = "ferrobase-writer";
+
+/// G112: the limit of `db.transaction` counts CPU time. A transaction that waits (2 s of wall time, past its limit of
+/// 1 s) but uses little CPU commits, while the wall backstop (3 s) is not past.
+#[test]
+fn a_transaction_that_waits_on_the_clock_but_uses_little_cpu_commits() {
+    let (fx, timer) = open_timed(HookLimits::default());
+    let before = state(&fx);
+    let tx = begin(&fx, "waits");
+    written(tx.request(full_write(vec![note("a", "one")])));
+    timer.advance_wall(Duration::from_secs(2));
+    timer.advance_cpu_of(WRITER, Duration::from_millis(10));
+    assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), before.seq + 1);
+}
+
+/// G112: past its CPU limit (1.1 s of writer CPU with a limit of 1 s, and no wall time) the next request fails with the
+/// name that apps know.
+#[test]
+fn a_transaction_past_its_cpu_limit_fails_at_the_next_request() {
+    let (fx, timer) = open_timed(HookLimits::default());
+    let before = state(&fx);
+    let tx = begin(&fx, "past-cpu");
+    written(tx.request(full_write(vec![note("a", "one")])));
+    timer.advance_cpu_of(WRITER, Duration::from_millis(1100));
+    let late = failed(tx.request(all_notes()));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    let closed = failed(tx.request(TxRequest::Commit { key: None }));
+    assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
+    assert_eq!(state(&fx), before);
+    assert_writer_serves(&fx, "next");
+}
+
+/// G112: the wall backstop (3 s) ends a transaction that waits and uses no CPU, and the write that is queued behind it
+/// runs.
+#[test]
+fn the_wall_backstop_ends_a_transaction_that_waits() {
+    let (fx, timer) = open_timed(HookLimits::default());
+    let before = state(&fx);
+    let tx = begin(&fx, "past-wall");
+    written(tx.request(full_write(vec![note("a", "one")])));
+    let queued = write_on_a_thread(&fx, vec![note("queued", "queued")]);
+    timer.advance_wall(Duration::from_secs(3));
+    let late = failed(tx.request(TxRequest::Commit { key: None }));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction_wall")));
+    let seq = queued.recv_timeout(HANG_GUARD).expect("the writer serves the queued write").unwrap();
+    assert_eq!(seq, before.seq + 1, "only the queued write committed");
+}
+
+/// G112: the CPU time of the JS turns of the holding call, which the runtime adds to the meter of the handle, counts in
+/// the limit: 1.1 s of it refuses the commit.
+#[test]
+fn the_js_cpu_of_the_holding_call_counts() {
+    let (fx, _timer) = open_timed(HookLimits::default());
+    let before = state(&fx);
+    let tx = begin(&fx, "js-cpu");
+    written(tx.request(full_write(vec![note("a", "one")])));
+    tx.cpu_meter().store(1_100_000_000, Ordering::SeqCst);
+    let late = failed(tx.request(TxRequest::Commit { key: None }));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    assert_eq!(state(&fx), before);
+    assert_writer_serves(&fx, "next");
+}
+
+/// A fixture whose request fault moves only the CPU clock of the writer past the limit of `db.transaction`, for the
+/// next request that `moves` chooses once the flag is set: the progress handler then stops its statement.
+fn open_cpu_moved(moves: fn(&TxRequest) -> bool) -> (Fx, Arc<AtomicBool>) {
+    let timer = Arc::new(TestTimer::default());
+    let mover = timer.clone();
+    let armed = Arc::new(AtomicBool::new(false));
+    let trigger = armed.clone();
+    let fault: RequestFault = Box::new(move |_conn: &rusqlite::Connection, request: &TxRequest| {
+        if moves(request) && trigger.swap(false, Ordering::SeqCst) {
+            mover.advance_cpu_of(WRITER, Duration::from_secs(2));
+        }
+        None
+    });
+    let options = Options { hook_limits: HookLimits::default(), hook_timer: timer, request_fault: Some(fault), ..Options::default() };
+    (open_options(options), armed)
+}
+
+/// G112: the CPU limit stops a statement that runs, a find and a raw statement.
+#[test]
+fn the_cpu_limit_stops_a_statement_that_runs() {
+    let (fx, armed) = open_cpu_moved(|request| matches!(request, TxRequest::Find { .. }));
+    many_notes(&fx);
+    let before = state(&fx);
+    let tx = begin(&fx, "cpu-find");
+    written(tx.request(full_write(vec![author("a")])));
+    armed.store(true, Ordering::SeqCst);
+    let reply = tx.request(all_notes());
+    assert_stopped_at_the_end(&fx, &tx, reply, &before, "cpu-find");
+
+    let (fx, armed) = open_cpu_moved(|request| matches!(request, TxRequest::Sql { .. }));
+    many_notes(&fx);
+    let before = state(&fx);
+    let tx = begin(&fx, "cpu-sql");
+    written(tx.request(full_write(vec![author("a")])));
+    armed.store(true, Ordering::SeqCst);
+    let text = "SELECT count(*) AS n FROM \"demo_notes\" AS a, \"demo_notes\" AS b".into();
+    let reply = tx.request(TxRequest::Sql { text, params: Vec::new(), scope: None });
+    assert_stopped_at_the_end(&fx, &tx, reply, &before, "cpu-sql");
+}
+
+/// A timer with no thread CPU clock, over the wall clock of a test timer.
+struct NoCpuClock(Arc<TestTimer>);
+
+impl ferrobase_data::HookTimer for NoCpuClock {
+    fn now(&self) -> std::time::Instant {
+        self.0.now()
+    }
+
+    fn thread_cpu(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// G112, fail closed: with no CPU clock the wall time counts, so the limit of 1 s ends at 1 s of wall time.
+#[test]
+fn a_transaction_with_no_cpu_clock_counts_wall_time() {
+    let timer = Arc::new(TestTimer::default());
+    let options = Options { hook_limits: HookLimits::default(), hook_timer: Arc::new(NoCpuClock(timer.clone())), ..Options::default() };
+    let fx = open_options(options);
+    let tx = begin(&fx, "no-cpu-clock");
+    written(tx.request(full_write(vec![note("a", "one")])));
+    timer.advance_wall(Duration::from_millis(1100));
+    let late = failed(tx.request(TxRequest::Commit { key: None }));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
 }
 
 /// The order that `a_read_past_the_end_of_db_transaction_does_not_run` leaves to the threads, made fixed: the timer moves on the writer thread, inside a
@@ -596,7 +819,7 @@ fn a_request_after_the_timer_moved_before_the_writer_waits_gets_hook_timeout() {
     let trigger = armed.clone();
     let fault: RequestFault = Box::new(move |_conn: &rusqlite::Connection, request: &TxRequest| {
         if matches!(request, TxRequest::Find { .. }) && trigger.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            mover.advance(Duration::from_secs(3601));
+            mover.advance_writer(Duration::from_secs(3601));
         }
         None
     });
@@ -855,7 +1078,7 @@ fn moves_past_the_end(timer: &Arc<TestTimer>, moves: fn(&TxRequest) -> bool) -> 
     let trigger = armed.clone();
     let fault: RequestFault = Box::new(move |_conn: &rusqlite::Connection, request: &TxRequest| {
         if moves(request) && trigger.swap(false, Ordering::SeqCst) {
-            mover.advance(Duration::from_secs(3601));
+            mover.advance_writer(Duration::from_secs(3601));
         }
         None
     });
@@ -878,7 +1101,8 @@ fn many_notes(fx: &Fx) {
 
 /// `reply` is the stop of a statement at the end of `db.transaction`: the fatal `hook_timeout`. The next request gets
 /// `transaction_closed` with the reason `hook_timeout`, the state is as `before`, and the writer serves the next write.
-fn assert_stopped_at_the_end(fx: &Fx, tx: &TxHandle, reply: TxReply, before: &State, request_id: &str) {
+/// Gives the message of the stop.
+fn assert_stopped_at_the_end(fx: &Fx, tx: &TxHandle, reply: TxReply, before: &State, request_id: &str) -> String {
     let stopped = failed(reply);
     assert_eq!((stopped.code, stopped.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "{stopped:?}");
     let closed = failed(tx.request(TxRequest::Commit { key: None }));
@@ -886,6 +1110,7 @@ fn assert_stopped_at_the_end(fx: &Fx, tx: &TxHandle, reply: TxReply, before: &St
     assert_eq!(&state(fx), before);
     assert_writer_serves(fx, "next");
     assert_closed_by_its_end(request_id);
+    stopped.message
 }
 
 /// The end of `db.transaction` stops a find that runs (G93), not only the next request: the timer passes the end after
@@ -899,7 +1124,8 @@ fn the_end_of_db_transaction_stops_a_find_that_runs() {
     written(tx.request(full_write(vec![author("a")])));
     armed.store(true, Ordering::SeqCst);
     let reply = tx.request(all_notes());
-    assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-find");
+    let message = assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-find");
+    assert_eq!(message, "the server could not do this read in time");
 }
 
 /// As `the_end_of_db_transaction_stops_a_find_that_runs`, for an aggregate: a sum reads each row.
@@ -921,7 +1147,8 @@ fn the_end_of_db_transaction_stops_an_aggregate_that_runs() {
         },
     };
     let reply = tx.request(sum);
-    assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-sum");
+    let message = assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-sum");
+    assert_eq!(message, "the server could not do this read in time");
 }
 
 /// One project with 2,000 docs: the delete of the project cascades to each doc in one statement, which runs many more
@@ -960,14 +1187,15 @@ fn the_end_of_db_transaction_stops_the_sql_of_a_record_write_that_runs() {
     project_with_many_docs(&fx);
     let before = state(&fx);
     let passes_the_end = script(move |_, _, _, _| {
-        timer.advance(Duration::from_secs(3601));
+        timer.advance_writer(Duration::from_secs(3601));
         Ok(HookReply::Done)
     });
     let (session, seen, delete) = delete_project_with(passes_the_end);
     let tx = crate::scripted::full_transaction(&fx.db, origin("stopped-delete"), session).unwrap();
     let reply = tx.request(delete);
     assert_eq!(seen.count(), 1);
-    assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-delete");
+    let message = assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-delete");
+    assert_eq!(message, "the server could not do this write in time");
     assert_eq!(projects_and_docs(&fx), (1, 2000), "nothing of the op committed");
 }
 
@@ -984,7 +1212,7 @@ fn the_end_still_stops_a_record_write_after_a_raw_statement_of_its_hook() {
     let raw_then_late = script(move |_, tx, session, _| {
         let reply = tx.serve(TxRequest::Sql { text: "SELECT 1 AS one".into(), params: Vec::new(), scope: None }, session);
         *slot.lock().unwrap() = Some(reply);
-        timer.advance(Duration::from_secs(3601));
+        timer.advance_writer(Duration::from_secs(3601));
         Ok(HookReply::Done)
     });
     let (session, seen, delete) = delete_project_with(raw_then_late);
@@ -1049,7 +1277,7 @@ fn move_at_the_expand(event: rusqlite::trace::TraceEvent<'_>) {
         mover.started.lock().unwrap().push(sql.to_string());
         if sql.contains("authors") {
             mover.armed.store(false, Ordering::SeqCst);
-            mover.timer.advance(Duration::from_secs(3601));
+            mover.timer.advance_writer(Duration::from_secs(3601));
         }
     });
 }

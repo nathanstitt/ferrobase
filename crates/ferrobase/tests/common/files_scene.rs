@@ -270,6 +270,11 @@ impl Scene {
         *state = (state.0 + 1, secret.map(str::to_string));
     }
 
+    /// The thumbnail service of server code, on the work of the scene's router.
+    pub fn app_thumbs(&self) -> Arc<dyn ferrobase_js::AppThumbs> {
+        self.service.app_thumbs()
+    }
+
     /// A second router over the same files and clock, with another caller source and rule of plain HTTP.
     pub fn router_with(&self, caller: Arc<dyn RouteCaller>, plain_http: PlainHttpPeers) -> Router {
         let current = self.files.clone();

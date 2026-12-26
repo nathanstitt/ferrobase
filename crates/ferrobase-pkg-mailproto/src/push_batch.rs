@@ -335,6 +335,7 @@ fn request_of(decided: &Decided) -> Option<PushRequest> {
         badge: None,
         sound: None,
         collapse_key: Some(COLLAPSE_KEY.to_string()),
+        tag: None,
         ttl_seconds: None,
     })
 }

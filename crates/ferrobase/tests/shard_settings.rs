@@ -193,7 +193,7 @@ fn each_key_has_a_level() {
 const MEASURED_MAX_ORGS: usize = 550;
 
 /// X1 (Task 11): the default of `shard.maxOrgs` is the measured cap, in the settings of a shard with no `--set` value.
-/// The memory check binds before it with the default sizes and `shard.memoryMb`: 8192 MiB lets 51 orgs of 160 MiB open.
+/// The memory check binds before it with the default sizes and `shard.memoryMb`: 8192 MiB lets 40 orgs of 200 MiB open.
 #[test]
 fn the_default_cap_is_the_measured_one() {
     let registry = ferrobase::serve_settings::registry().unwrap();
@@ -575,7 +575,7 @@ async fn default_org_sizes_open_an_app_with_jobs() {
         shared_threads: 1,
         runtime_memory_mb: 64,
         shared_call_memory_mb: 16,
-        shared_thread_memory_mb: 64,
+        shared_thread_memory_mb: 80,
         readers: 2,
     };
     let org = Org::built(example_copy_with_no_js_listener());

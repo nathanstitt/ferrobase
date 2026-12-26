@@ -48,6 +48,9 @@ const FORMS: &str = r#"pages.frameAncestors('/p/forms/:token', async (request, c
     if (token === 'any') return 'any'
     if (token === 'none') return 'none'
     if (token === 'list') return ['HTTPS://A.example']
+    if (token === 'same') return ['https://partner.test', 'https://www.app.example']
+    if (token === 'plain') return ['http://partner.test']
+    if (token === 'partner') return ['https://partner.test']
     if (token === 'throw') throw new Error('the secret reason')
     if (token === 'shape') return { origins: [] }
     if (token === 'undefined') return undefined
@@ -99,8 +102,15 @@ struct Server {
     events: support::Events,
 }
 
+const PUBLIC_URL: &str = "https://app.example/";
+
+/// The settings of a pool of a server at `PUBLIC_URL`.
+fn served_settings() -> PoolSettings {
+    PoolSettings { public_url: Some(url::Url::parse(PUBLIC_URL).unwrap()), ..shared_settings(1, 8) }
+}
+
 fn server(code: &str) -> Server {
-    server_with(code, shared_settings(1, 8))
+    server_with(code, served_settings())
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
@@ -235,6 +245,100 @@ fn a_throw_a_bad_shape_and_a_bad_origin_give_none_and_a_warn() {
         assert_eq!(last.level, tracing::Level::WARN, "{last:?}");
         assert!(names_the_pattern(last), "the line names the pattern: {last:?}");
     }
+}
+
+/// The one line `frame_ancestors_failed` of the frame call of `token`, which gives no origin.
+fn refused(server: &Server, token: &str) -> ferrobase_testlog::Event {
+    assert_eq!(server.policy(&format!("/p/forms/{token}")), FrameAncestors::None, "{token}");
+    let mut failures = server.failures();
+    assert_eq!(failures.len(), 1, "one line for {token}: {:?}", server.events.all());
+    failures.remove(0)
+}
+
+#[test]
+fn a_same_site_origin_in_the_answer_gives_none() {
+    let server = server(FORMS);
+    let line = refused(&server, "same");
+    assert_eq!(line.level, tracing::Level::WARN, "{line:?}");
+    assert!(line.message.contains("frame_origin_same_site"), "{line:?}");
+    assert!(names_the_pattern(&line), "{line:?}");
+}
+
+#[test]
+fn an_http_origin_gives_none_on_an_https_server() {
+    let server = server(FORMS);
+    let line = refused(&server, "plain");
+    assert!(line.message.contains("frame_origin_insecure"), "{line:?}");
+}
+
+#[test]
+fn a_pool_with_no_public_url_refuses_a_listed_origin() {
+    let server = server_with(FORMS, shared_settings(1, 8));
+    let line = refused(&server, "partner");
+    assert!(line.message.contains("frame_origin_no_public_url"), "{line:?}");
+}
+
+#[test]
+fn another_site_still_frames_the_page() {
+    let server = server(FORMS);
+    assert_eq!(server.policy("/p/forms/partner"), origins(&["https://partner.test"]));
+    assert_eq!(server.policy("/p/forms/any"), FrameAncestors::Any);
+    assert!(server.failures().is_empty(), "{:?}", server.events.all());
+}
+
+#[test]
+fn the_refusal_is_an_error_line_on_a_development_pool() {
+    let server = server_with(FORMS, PoolSettings { development: true, ..served_settings() });
+    let line = refused(&server, "same");
+    assert_eq!(line.level, tracing::Level::ERROR, "{line:?}");
+}
+
+/// A job that gives what the three frame functions of the module answer, at load and in the call.
+const NATIVES: &str = r#"import { jobs, isSameSite, isAllowedFrameOrigin, publicUrl } from 'ferrobase:server'
+const atLoad = [publicUrl(), isSameSite('https://app.example'), isAllowedFrameOrigin('https://partner.test')]
+const thrown = (work) => { try { work(); return 'no throw' } catch (error) { return error.name } }
+jobs.define('natives', () => [
+    isSameSite('https://x.app.example'),
+    isSameSite('https://partner.test'),
+    isAllowedFrameOrigin('http://partner.test'),
+    isAllowedFrameOrigin('https://partner.test'),
+    isSameSite('not an origin'),
+    publicUrl(),
+    atLoad,
+    thrown(() => isSameSite(1)),
+    thrown(() => isAllowedFrameOrigin()),
+])
+"#;
+
+fn natives(settings: PoolSettings) -> serde_json::Value {
+    let server = server_with(NATIVES, settings);
+    let (pool, runtime) = (server.pool.clone(), &server.runtime);
+    let answer = runtime.block_on(async move {
+        match tokio::time::timeout(HANG_GUARD, pool.run_for_tests("natives", "null")).await {
+            Ok(answer) => answer,
+            Err(_) => panic!("the job did not answer in {HANG_GUARD:?}"),
+        }
+    });
+    match answer {
+        Ok(text) => serde_json::from_str(&text).unwrap(),
+        Err(error) => panic!("the job failed: {error:?}"),
+    }
+}
+
+#[test]
+fn server_code_reads_the_public_url_and_the_frame_rule() {
+    assert_eq!(
+        natives(served_settings()),
+        serde_json::json!([true, false, false, true, false, PUBLIC_URL, [PUBLIC_URL, true, true], "TypeError", "TypeError"])
+    );
+}
+
+#[test]
+fn with_no_public_url_each_origin_is_refused_to_server_code() {
+    assert_eq!(
+        natives(shared_settings(1, 8)),
+        serde_json::json!([false, false, false, false, false, null, [null, false, false], "TypeError", "TypeError"])
+    );
 }
 
 #[test]

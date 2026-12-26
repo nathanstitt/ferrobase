@@ -322,17 +322,16 @@ fn memory_growth_at_load_gives_the_memory_error() {
     }
 }
 
-/// A promise job that QuickJS drops at the memory limit leaves the top-level await of the entry module pending with no
-/// job left. The load reached the memory limit, so it fails with the memory error, not as a module that never loads.
-/// The control case fills the memory the same way and resolves nothing: it never loads, so the memory error comes
-/// from the dropped job.
+/// The script that made QuickJS drop a promise job at the memory limit, at the top level of the entry module, with and
+/// without the `resolve()` that queues the job. Its `catch` cannot keep the load going (G125): the load fails with the
+/// memory error in both cases, not as a module that never loads.
 #[test]
 fn a_promise_job_dropped_at_the_memory_limit_fails_the_load_with_the_memory_error() {
     let settings = RuntimeSettings { memory_bytes: 16 * 1024 * 1024, ..untimed() };
-    let pending = load_error_with(&crate::support::dropped_job(false), &settings);
-    assert!(matches!(&pending, LoadError::Bundle(message) if message.contains("nothing resolves")), "{pending:?}");
-    let error = load_error_with(&crate::support::dropped_job(true), &settings);
-    assert!(matches!(error, LoadError::MemoryLimit { bytes } if bytes == 16 * 1024 * 1024), "{error:?}");
+    for resolve in [false, true] {
+        let error = load_error_with(&crate::support::dropped_job(resolve), &settings);
+        assert!(matches!(error, LoadError::MemoryLimit { bytes } if bytes == 16 * 1024 * 1024), "{resolve}: {error:?}");
+    }
 }
 
 /// Runs `name` of this test binary in a child process with `FERROBASE_CHILD` set, and returns its output.
@@ -616,6 +615,7 @@ const GLOBALS: &[&str] = &[
     "BigUint64Array",
     "Blob",
     "Boolean",
+    "CompressionStream",
     "CryptoKey",
     "DOMException",
     "DataView",
@@ -663,6 +663,8 @@ const GLOBALS: &[&str] = &[
     "SyntaxError",
     "TextDecoder",
     "TextEncoder",
+    "TransformStream",
+    "TransformStreamDefaultController",
     "TypeError",
     "URIError",
     "URL",
@@ -674,6 +676,9 @@ const GLOBALS: &[&str] = &[
     "WeakMap",
     "WeakRef",
     "WeakSet",
+    "WritableStream",
+    "WritableStreamDefaultController",
+    "WritableStreamDefaultWriter",
     "__test",
     "atob",
     "btoa",

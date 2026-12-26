@@ -325,8 +325,12 @@ declare module 'ferrobase:server' {
     export interface Read {
         /** A fragment: the text parts are SQL text; a `${fragment}` is joined; each other `${value}` is a bound value. */
         sql(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): Fragment
-        /** The rows of the collection that the read rule of the user allows; a field that a field rule hides is null. */
-        table(collection: Address): Fragment
+        /**
+         * The rows of the collection that the read rule of the user allows; a field that a field rule hides is null.
+         * `where` filters them by fields of the collection that have no field read rule. It can use the index of the
+         * table, also in a statement that can raise an error.
+         */
+        table<A extends Address>(collection: A, where?: Where<NoInfer<A>>): Fragment
         /** The quoted column of a field of the collection, or of its `id`. */
         field<A extends Address>(collection: A, field: (keyof Specs<A> & string) | 'id'): Fragment
         /** A quoted alias: `[A-Za-z_][A-Za-z0-9_]{0,63}`, not the name of a table, and not with `_`, `sqlite_` or `pragma_` first. */
@@ -532,11 +536,15 @@ declare module 'ferrobase:server' {
      * data API with its dry run, which a remote CLI `record write` uses), `server` for a write of server code (a route, an
      * RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and for
      * each write of an `after` hook (a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit`
-     * hook makes inside the transaction of another write, whatever that write was. `client` is set only for a real client
-     * batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from clients, use
-     * `fieldRules`; `origin` is for a hook that must act differently for a client write.
+     * hook makes inside the transaction of another write, whatever that write was. `offboard` is for the commit of a user
+     * delete, as its `after` hooks see it, for each row of that commit: the users row, each reassigned row, each write of
+     * `hooks.offboard.before` and `hooks.offboard` and of the `before` hooks of those writes, and each removed row of
+     * `group_members`. Only an
+     * `after` hook gets `offboard`; a test of `origin === 'server'` does not match it. `client` is set only for a real
+     * client batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from
+     * clients, use `fieldRules`; `origin` is for a hook that must act differently for a client write.
      */
-    export type HookOrigin = 'client' | 'server' | 'hook'
+    export type HookOrigin = 'client' | 'server' | 'hook' | 'offboard'
 
     /**
      * A guard of a `create`: `values` is the record as sent. A guard runs only for a user's op: `authority` is `user`.
@@ -545,7 +553,7 @@ declare module 'ferrobase:server' {
     export interface GuardCreateContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly values: Readonly<New<A>>
         readonly db: ReadDb
     }
@@ -559,7 +567,7 @@ declare module 'ferrobase:server' {
     export interface GuardUpdateContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly values: Readonly<Partial<New<A>>>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
@@ -571,7 +579,7 @@ declare module 'ferrobase:server' {
     export interface GuardDeleteContext<A extends Address> {
         readonly user: Caller
         readonly authority: 'user'
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
@@ -585,7 +593,7 @@ declare module 'ferrobase:server' {
         readonly record: Rec<A>
         readonly user: Caller | null
         readonly authority: HookAuthority
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly db: Tx
     }
     /** A `before` hook of an `update`: it changes `record` in place. */
@@ -594,7 +602,7 @@ declare module 'ferrobase:server' {
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly db: Tx
     }
     /** A `before` hook of a `delete`: it can only reject. */
@@ -602,7 +610,7 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly authority: HookAuthority
-        readonly origin: HookOrigin
+        readonly origin: Exclude<HookOrigin, 'offboard'>
         readonly db: Tx
     }
     /** One record that a transaction changed: `record` is null for a delete, `old` is null for a create. */
@@ -618,12 +626,13 @@ declare module 'ferrobase:server' {
      * transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is
      * `full`, also when its writes use `tx.as(user)`. `origin` is that of the depth-0 write too, one value for the
      * transaction, so it is never `hook`: a record that a `before` hook wrote in a client transaction still shows `client`.
+     * It is never `offboard`: a user delete runs no `beforeCommit` hook.
      */
     export interface BeforeCommitContext<A extends Address> {
         readonly changes: Change<A>[]
         readonly user: Caller | null
         readonly authority: HookAuthority
-        readonly origin: Exclude<HookOrigin, 'hook'>
+        readonly origin: Exclude<HookOrigin, 'hook' | 'offboard'>
         readonly db: Tx
     }
     /**
@@ -638,9 +647,9 @@ declare module 'ferrobase:server' {
     /**
      * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
      * `authority` is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook
-     * wrote with full authority in a client transaction still shows `user` and `client`. The writes of the hook's own `db`
-     * are a new transaction: their hooks see `server`. `record` is the row at the commit: read the current row with
-     * `db.get`.
+     * wrote with full authority in a client transaction still shows `user` and `client`. The commit of a user delete shows
+     * `offboard`. The writes of the hook's own `db` are a new transaction: their hooks see `server`. `record` is the row at
+     * the commit: read the current row with `db.get`.
      */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
@@ -802,10 +811,31 @@ declare module 'ferrobase:server' {
         readonly dryRun: boolean
     }
 
+    /** The context of a build hook (`hooks.build`). */
+    export interface BuildContext {
+        /** The transaction of the hook, with full authority and no user. */
+        readonly db: Tx
+        /** The `buildId` of the build that runs, as `build.json` holds it (`dev` for `ferrobase dev`). */
+        readonly buildId: string
+        /** The `buildId` at which the hook of this package last ran to its end; `null` when it never did. */
+        readonly previousBuildId: string | null
+        /** The name of the package of the hook. */
+        readonly package: string
+    }
+
     type Run<C> = (context: C) => void | Promise<void>
 
     /** The registration of hooks. It works only while the entry module loads. The collection alone gives `A`. */
     export const hooks: {
+        /**
+         * The build hook of the package: it runs one time at the first start of a new build (`buildId`), and after a
+         * `SIGHUP` reload or a package operation that gives a new build. It runs in one transaction with full authority:
+         * its writes and its done-mark commit together. A hook that fails (a throw, a limit) leaves nothing, does not stop
+         * the server, and runs again at the next start. A package has at most one (a second is the load error
+         * `build_twice`). The limits are `--call-limit-ms`, `--transaction-limit-ms` and `--transaction-wall-limit-ms`, and
+         * the calls that wait on a peer (`fetch`, `mail`) throw: enqueue a job for slow work.
+         */
+        build(run: Run<BuildContext>): void
         guard<A extends Address>(collection: A, operation: 'create', run: Run<GuardCreateContext<NoInfer<A>>>): void
         guard<A extends Address>(collection: A, operation: 'update', run: Run<GuardUpdateContext<NoInfer<A>>>): void
         guard<A extends Address>(collection: A, operation: 'delete', run: Run<GuardDeleteContext<NoInfer<A>>>): void
@@ -857,8 +887,29 @@ declare module 'ferrobase:server' {
 
     /** Jobs: `define` works only while the entry module loads; `enqueue` returns the id of the job. */
     export const jobs: {
-        define<P = unknown>(name: string, run: Run<JobContext<P>>, options?: { readonly attempts?: number }): void
-        enqueue(name: string, payload: unknown, options?: { readonly delay?: number; readonly key?: string }): Promise<string>
+        define<P = unknown>(name: string, run: Run<JobContext<P>>, options?: { readonly attempts?: number; readonly concurrency?: number }): void
+        enqueue(
+            name: string,
+            payload: unknown,
+            options?: {
+                readonly delay?: number
+                /** A key is 1 to 255 bytes, with no NUL. */
+                readonly key?: string
+                /**
+                 * `package` is the name of another installed package (the first part of its collection addresses). The job
+                 * runs as a job of that package: its code, its grants and its attempts. No declaration is needed. An
+                 * unknown package or job gives `unknown_job`. A text that is not a package name gives
+                 * `invalid_request`. The server logs `job_enqueued_cross`.
+                 *
+                 * With `package` for another package, the `key` is also a key of the sender: it removes a duplicate only
+                 * of an enqueue of the same sender. A sender cannot take a key that the owner of the job uses.
+                 *
+                 * Any installed package can enqueue any job of your package with any payload. A job must check its
+                 * payload as it checks the input of a route.
+                 */
+                readonly package?: string
+            }
+        ): Promise<string>
     }
 
     /**
@@ -1057,7 +1108,8 @@ declare module 'ferrobase:server' {
     /**
      * The `frame-ancestors` sources of a page: `'any'` (each origin), `'none'`, or a list of 0 to 32 origins
      * (`https://host[:port]` or `http://host[:port]`; no `*`, no user, no path, query or fragment). An empty list is
-     * `'none'`.
+     * `'none'`. A listed origin of the same site as `publicUrl()` (here the scheme does not count), and an `http` origin
+     * when the public URL is `https`, give `'none'` for the page (`isAllowedFrameOrigin`).
      */
     export type FrameAncestorsAnswer = 'any' | 'none' | readonly string[]
     /**
@@ -1350,19 +1402,29 @@ declare module 'ferrobase:server' {
         }): Promise<{ key: string; value: T }[] & { readonly more: boolean; readonly cursor: string | null }>
         /**
          * One hit on the fixed-window counter `key` of the package. `key` is 1 to 512 bytes of UTF-8, `max` a whole number
-         * from 1 to 1,000,000, `windowMs` a whole number of milliseconds from 1 to 30 days; a value out of its range is a
-         * `TypeError`. The first hit starts a window of `windowMs`; a hit counts only when the window has fewer than `max`
-         * hits, and a refused hit does not count. When the window ends, the next hit starts a new one. Parallel hits never
-         * count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it
-         * back: for an abuse limit, call it outside `db.transaction`. Also `ctx.limit` of a route and of an RPC function.
+         * from 1 to 1,000,000, `windowMs` a whole number of milliseconds from 1 to 30 days, `cost` a whole number from 0 to
+         * 1,000,000 (default 1); a value out of its range is a `TypeError`. The first counted hit starts a window of
+         * `windowMs`. A hit counts `cost` hits, and it counts only when the count of the window plus `cost` is at most
+         * `max`. A refused hit counts nothing. A `cost` of 0 is a probe: it writes nothing and starts no window. A probe
+         * gives `allowed: false` only when the count is above `max` (after a lower `max`); `remaining: 0` shows a full
+         * window, so test `remaining` and not `allowed`. When the window ends, the next counted hit starts a new one.
+         * Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of
+         * the transaction, and a rollback takes it back: for an abuse limit, call it outside `db.transaction`. Also
+         * `ctx.limit` of a route and of an RPC function.
          */
-        limit(options: { readonly key: string; readonly max: number; readonly windowMs: number }): Promise<LimitAnswer>
+        limit(options: {
+            readonly key: string
+            readonly max: number
+            readonly windowMs: number
+            readonly cost?: number
+        }): Promise<LimitAnswer>
     }
 
     /**
      * The answer of `kv.limit`. `allowed` is true when the hit counted. `remaining` is the hits that the window still
-     * allows (0 for a refusal). `retryAfterMs` is, for a refusal, the milliseconds until the window ends; 0 when the hit
-     * counted.
+     * allows (for a refusal, the hits that the live window still allows, or `max` when no window is live). `retryAfterMs`
+     * is, for a refusal, the milliseconds until the window ends; 0 when the hit counted, and 0 when `cost` is more than
+     * `max`, because no window allows that hit.
      */
     export interface LimitAnswer {
         readonly allowed: boolean
@@ -1396,8 +1458,14 @@ declare module 'ferrobase:server' {
          * `limit_exceeded`.
          */
         put(body: BodyInit, options?: { readonly name?: string; readonly type?: string }): Promise<StoredFile>
-        /** The row and the bytes of a file; `not_found` for no file. Read `body` to its end or cancel it. */
-        get(id: string): Promise<{ file: StoredFile; body: ReadableStream<Uint8Array> }>
+        /**
+         * The row and the bytes of a file; `not_found` for no file. Read `body` to its end or cancel it.
+         *
+         * With `thumb` (`'200x200'`), `body` is the thumbnail of that size, and `file.type` (`image/webp`) and `file.size`
+         * are those of the thumbnail. The sizes and errors are those of the thumbnail route, with no access check:
+         * `not_found`, `thumb_unsupported`, `server_busy`, `read_only`, `server_error`.
+         */
+        get(id: string, options?: { readonly thumb?: string }): Promise<{ file: StoredFile; body: ReadableStream<Uint8Array> }>
         /**
          * A URL of the file, which works with no bearer: a signed URL for `minutes` (1 to 10,080, which is 7 days; the default
          * is `files.urlMinutes`, which the server holds to 1 to 10,080 at its start), or, for a file that a `public` field holds, the URL with no end. `not_found` for no file.
@@ -1572,10 +1640,15 @@ declare module 'ferrobase:server' {
         badge?: number
         sound?: string
         collapseKey?: string
+        /**
+         * 1 to 64 bytes of printable ASCII: a later push with the same tag replaces the shown one (Android
+         * `notification.tag`, iOS `apns-collapse-id`). It needs a `title` or a `body`. With `collapseKey` also, iOS gets the tag.
+         */
+        tag?: string
         ttlSeconds?: number
     }
 
-    /** The answer of `push.send`: `sent + failed + disabled` is the number of devices. */
+    /** The answer of `push.send`: `devices.length` is the number of devices that the call tried. */
     export interface PushSent {
         /** The devices that the push service took the message for. */
         readonly sent: number
@@ -1583,6 +1656,23 @@ declare module 'ferrobase:server' {
         readonly failed: number
         /** The devices that the push service called invalid and that the call disabled. */
         readonly disabled: number
+        /** Each device that the call tried, in the order in which the server read the devices. No entry holds a token. */
+        readonly devices: ReadonlyArray<PushSentDevice>
+    }
+
+    /** One device of `PushSent`. */
+    export interface PushSentDevice {
+        /** The id of the device. */
+        readonly id: string
+        /** The id of its user. */
+        readonly user: string
+        readonly platform: 'ios' | 'android' | 'unknown'
+        /** `gone`: the push service calls the token invalid. */
+        readonly result: 'sent' | 'failed' | 'gone'
+        /** `null` for `sent`; `unregistered` or `bad_token` for `gone`; the code of the failure for `failed`. */
+        readonly reason: string | null
+        /** True when this call disabled the device. */
+        readonly disabled: boolean
     }
 
     /**
@@ -1593,6 +1683,11 @@ declare module 'ferrobase:server' {
     export const push: {
         /** Sends one message to the devices of `users` or to the `devices` (exactly one of the two). */
         send(options: PushSendOptions): Promise<PushSent>
+        /**
+         * Removes every device of `users` (1 to 100 ids), or the `devices` (1 to 500 ids): exactly one of the two.
+         * `removed` is the number of devices that went. It is refused where `send` is.
+         */
+        removeDevices(options: { users: string[] } | { devices: string[] }): Promise<{ readonly removed: number }>
     }
 
     /** One part of a document that the output of a conversion does not keep. */
@@ -1825,6 +1920,26 @@ declare module 'ferrobase:server' {
      * build.json holds"). Frozen; it works at load too.
      */
     export const build: BuildIdentity
+
+    /**
+     * `http.publicUrl` with its trailing `/`, for example for a link in a mail of a job or a hook. `null` in a check of the
+     * server code and in a command with no server, so do not rely on it at load; read it in a call.
+     */
+    export function publicUrl(): string | null
+
+    /**
+     * True when the web origin `origin` is of the same site as `publicUrl()`: the same scheme and the same registrable
+     * domain by the Public Suffix List (an IP address or `localhost` is its own site; the port does not count). False for
+     * a text that is not a web origin and with no public URL. It works at load too.
+     */
+    export function isSameSite(origin: string): boolean
+
+    /**
+     * True when `pages.frameAncestors` accepts `origin` in its list: a web origin, not of the same site as the public URL
+     * (here the scheme does not count), and not `http` when the public URL is `https`. False with no public URL. It works
+     * at load too.
+     */
+    export function isAllowedFrameOrigin(origin: string): boolean
 
     // Only the declarations above with `export` are the module's exports.
     export {}

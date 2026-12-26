@@ -596,6 +596,8 @@ impl Auth {
         if changed == 0 {
             return Ok(false);
         }
+        // A push device ends with the session that registered it: a lost phone gets no more pushes.
+        tx.execute("DELETE FROM _push_devices WHERE session = ?1", [id])?;
         // The step-up grants of the session end with it, at the same time (plan G16 PR 2, ruling 9).
         crate::operator_grants::end_session_grants_in(tx, id, reason, now)?;
         let actor: Option<(Option<String>, Option<String>)> = tx

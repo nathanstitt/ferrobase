@@ -8,15 +8,15 @@
 //! request may do from the scope of the call that it serves. A view name can only narrow it (a request of the global
 //! `db` is refused in a hook).
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use ferrobase_data::{
-    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, Decided, ExpandPlan, FindQuery,
-    GUARD_ATTEMPTS, HookSession, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess,
-    PackageGrants, PackageName, Piece, QueryError, ReadOptionError, ReadOptions, ReadShape, Row, RowId, Schema, SqlScope, SqlValue,
-    TxHandle, TxReply, TxRequest, User, UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
+    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Cut, Database, DbError, Decided, ExpandPlan,
+    FindQuery, GUARD_ATTEMPTS, HookSession, JobChecked, JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin,
+    PackageAccess, PackageGrants, PackageName, Piece, QueryError, ReadOptionError, ReadOptions, ReadShape, Row, RowId, Schema, SqlScope,
+    SqlValue, TxHandle, TxReply, TxRequest, User, UserRead, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -55,6 +55,10 @@ pub(crate) enum CallScope {
         tx: Arc<TxHandle>,
         /// The key of the transaction of a job run, which its commit sends (plan 2, Task 2B).
         key: Option<JobWriteKey>,
+        /// A run again at an order number: a create of an id of the run whose row an earlier run made updates it.
+        again: bool,
+        /// The ids of the creates of the transaction of a job run.
+        ids: RunIds,
         /// The caller of a route, when `ctx.db.transaction` began the transaction: each request of it acts for the
         /// caller (the text names the caller, and Rust uses this user). `None` for each other transaction.
         bound: Option<User>,
@@ -63,6 +67,60 @@ pub(crate) enum CallScope {
         /// 2d-2).
         published: Vec<(String, Option<String>, Value)>,
     },
+}
+
+/// The ids of the creates of one write of a job run, or of its `db.transaction`, whose id the server made (spec 11.4).
+#[derive(Debug, Default)]
+pub(crate) struct RunIds {
+    /// The ids of the diverged run that replaced the key at the place, not yet taken, in order; `None` for each other
+    /// place.
+    stored: Option<Vec<(String, String)>>,
+    /// The `(collection, id)` of each such create, in order: a key that replaces stores them.
+    made: Vec<(String, String)>,
+}
+
+impl RunIds {
+    /// The ids at the place of `key`, read on a reader connection; none for an own key and for no key.
+    async fn at(database: &Arc<Database>, run: Option<&JobRun>, key: Option<&JobWriteKey>) -> Result<RunIds, DbError> {
+        let (database, run, key) = (database.clone(), run.cloned(), key.cloned());
+        blocking(move || RunIds::read(&database, run.as_ref(), key.as_ref())).await
+    }
+
+    /// As [`RunIds::at`], on a blocking thread. It comes before each write at a place, so it also marks the start of the
+    /// run (`JobRun::mark_start`) and notes a replaced key.
+    fn read(database: &Database, run: Option<&JobRun>, key: Option<&JobWriteKey>) -> Result<RunIds, DbError> {
+        let (Some(run), Some(key)) = (run, key.filter(|key| key.number().is_some())) else { return Ok(RunIds::default()) };
+        run.mark_start(database)?;
+        let stored = database.stored_job_ids(key).map_err(|cause| DbError::from(&cause))?;
+        if stored.is_some() {
+            run.met_replaced.store(true, Ordering::SeqCst);
+        }
+        Ok(RunIds { stored, made: Vec::new() })
+    }
+
+    /// Gives each create of `ops` at a place of `generated` the next stored id of its collection. Past the stored ids a
+    /// create is new work, so it gets a random id (the ruling of 2026-12-10).
+    fn take(&mut self, database: &Database, ops: &mut [Op], generated: &[usize]) -> Result<(), DbError> {
+        for &place in generated {
+            let Some(Op::Insert { collection, row }) = ops.get_mut(place) else { continue };
+            let collection = collection.to_string();
+            if let Some(stored) = &mut self.stored {
+                let id = match stored.iter().position(|(of, _)| *of == collection) {
+                    Some(next) => stored.remove(next).1,
+                    None => {
+                        let mut random = [0_u8; 10];
+                        getrandom::fill(&mut random).map_err(|cause| error("server_error", format!("no random bytes: {cause}")))?;
+                        ferrobase_data::new_ulid(u64::try_from(database.clock().now_ms()).unwrap_or(0), random)
+                    }
+                };
+                row.insert("id".to_string(), RowValue::Text(id));
+            }
+            if let Some(RowValue::Text(id)) = row.get("id") {
+                self.made.push((collection, id.clone()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The job run of a call (plan 2, Task 2B): the job id, the order number of the next write of the attempt, and whether
@@ -75,42 +133,70 @@ pub(crate) struct JobRun {
     /// key of its own takes one, in the order in which their requests come.
     next: Arc<AtomicU32>,
     /// True after a divergence (spec 11.4): the write at an order number was another write than the stored one. From
-    /// then on a write with no key of its own goes out as a new write, with no key and no number.
-    diverged: Arc<AtomicBool>,
+    /// then on a write with no key of its own goes out as a new write that replaces the key of its number.
+    /// Holds the place of the first divergence.
+    diverged: Arc<OnceLock<u32>>,
+    /// The number of the last commit before the run wrote at a place (`mark_start`).
+    since: Arc<OnceLock<u64>>,
+    /// True when the run read a key that an earlier diverged run replaced.
+    met_replaced: Arc<AtomicBool>,
 }
 
 impl JobRun {
     /// A run of the job `id` whose writes count from 0.
     pub(crate) fn new(id: String) -> JobRun {
-        JobRun { id, next: Arc::new(AtomicU32::new(0)), diverged: Arc::new(AtomicBool::new(false)) }
+        JobRun { id, next: Arc::default(), diverged: Arc::default(), since: Arc::default(), met_replaced: Arc::default() }
     }
 
-    /// The key of the next write: the job's own key, or the next order number (an own key takes no number); no key
-    /// after a divergence.
+    /// The key of the next write: the job's own key, or the next order number (an own key takes no number). After a
+    /// divergence the key of a number replaces what its place holds, so that it matches the last run that committed.
     fn key(&self, own: Option<WriteKey>) -> Option<JobWriteKey> {
-        match own {
-            Some(key) => Some(JobWriteKey::Own { job: self.id.clone(), key }),
-            None if self.diverged.load(Ordering::SeqCst) => None,
-            None => Some(JobWriteKey::Order { job: self.id.clone(), number: self.next.fetch_add(1, Ordering::SeqCst) }),
+        if let Some(key) = own {
+            return Some(JobWriteKey::Own { job: self.id.clone(), key });
         }
+        let key = JobWriteKey::Order { job: self.id.clone(), number: self.next.fetch_add(1, Ordering::SeqCst) };
+        Some(if self.has_diverged() { key.replacing_place() } else { key })
     }
 
     /// True after a divergence of the run.
     pub(crate) fn has_diverged(&self) -> bool {
-        self.diverged.load(Ordering::SeqCst)
+        self.diverged.get().is_some()
+    }
+
+    /// True after a divergence of this run, or when the run read a key that an earlier diverged run replaced: a create
+    /// of a row that the job made updates it then. The stale keys that the earlier run removed had such rows.
+    fn redoes(&self) -> bool {
+        self.has_diverged() || self.met_replaced.load(Ordering::SeqCst)
+    }
+
+    /// Keeps the number of the last commit before the run writes at its first place: the keys up to it are of earlier
+    /// runs. Each look-up of a key calls it, before the write of the key.
+    fn mark_start(&self, database: &Database) -> Result<(), DbError> {
+        if self.since.get().is_none() {
+            let seq = database.seq().map_err(|cause| DbError::from(&cause))?;
+            let _first_wins = self.since.set(seq);
+        }
+        Ok(())
+    }
+
+    /// The key that a write sends: one that replaces also removes the stale keys above the place of the divergence.
+    fn cut(&self, key: JobWriteKey) -> JobWriteKey {
+        let stale = self.diverged.get().zip(self.since.get()).map(|(place, since)| Cut { place: *place, since: *since });
+        key.with_cut(stale)
     }
 
     /// Takes `refusal`, the answer of the write with the key `key`: `key_reused` at an order number is a divergence
     /// (spec 11.4), and gives true: the run stops its replay (the first divergence logs `job_replay_diverged`), and the
-    /// write goes out again as a new write with no key. A job never fails because of a key that does not match.
+    /// write goes out again as a new write that replaces the key at its place (`JobWriteKey::Replace`). A job never
+    /// fails because of a key that does not match.
     fn diverges(&self, key: &JobWriteKey, refusal: &DbError) -> bool {
-        let JobWriteKey::Order { number, .. } = key else {
+        let Some(number) = key.number() else {
             return false;
         };
         if refusal.code != "key_reused" {
             return false;
         }
-        if !self.diverged.swap(true, Ordering::SeqCst) {
+        if self.diverged.set(number).is_ok() {
             tracing::warn!(
                 job_id = %self.id,
                 place = number,
@@ -149,6 +235,9 @@ pub(crate) struct Outside {
     /// The environment and the run of the call when it is a seed (`TopTarget::Seed`); `None` for each other call. The seed
     /// requests of `ctx.put` take them from here, never from the text of the request.
     pub(crate) seed: Option<crate::seed::SeedRunInfo>,
+    /// The package and the build id of the call when it is a build hook (`TopTarget::Build`); `None` for each other call.
+    /// `build.done` takes them from here, never from the text of the request.
+    pub(crate) build: Option<(PackageName, String)>,
     /// The record of the call (`TopCall::seq`): each commit of the call records its sequence here. `None` for a call
     /// that has no record.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
@@ -216,6 +305,8 @@ enum Request {
         /// The id of the row.
         id: RowId,
     },
+    /// `build.done`: the done-mark of a build hook, in its open transaction. Only the call of a build hook is served.
+    BuildDone,
     /// `db.auditLog(query)`: a page of the audit log, on a reader. Full authority reads each row; a user reads as the
     /// reader that the users row of that user gives, read in the read transaction of the page (`crate::audit_log`).
     AuditLog {
@@ -296,7 +387,7 @@ struct Parsed {
     request: Request,
     key: Option<WriteKey>,
     result: Option<String>,
-    /// The places of the create ops of a write whose id the run made (`makeId`).
+    /// The places of the create ops of a write of a job run whose id the server made.
     generated: Vec<usize>,
     /// The user that the text names in `as`.
     named: Option<User>,
@@ -578,9 +669,9 @@ fn read_number(message: &Map<String, Value>, name: &str) -> Result<u64, DbError>
     message.get("read").and_then(Value::as_u64).ok_or_else(|| invalid_read(name, "the request names no read"))
 }
 
-/// One piece of a statement as the JS half sends it: a text, `{ p: index }`, `{ t: collection }`, `{ f: [collection,
-/// field] }` or `{ a: alias }`. A piece is data: a text piece goes through the scan, and a name is checked against the
-/// schema when the statement is made.
+/// One piece of a statement as the JS half sends it: a text, `{ p: index }`, `{ t: collection }`,
+/// `{ tw: [collection, filter] }`, `{ f: [collection, field] }` or `{ a: alias }`. A piece is data: a text piece goes
+/// through the scan, and a name and a filter are checked against the schema when the statement is made.
 fn piece_of(at: usize, value: &Value, name: &str) -> Result<Piece, DbError> {
     let bad = || invalid_read(name, &format!("piece {at} is not a piece of read.sql"));
     let collection = |text: &str| CollectionName::parse(text).map_err(|cause| invalid_read(name, &format!("piece {at}: {cause}")));
@@ -594,6 +685,14 @@ fn piece_of(at: usize, value: &Value, name: &str) -> Result<Piece, DbError> {
             index.as_u64().and_then(|index| usize::try_from(index).ok()).map(Piece::Value).ok_or_else(bad)
         }
         Some((key, Value::String(text))) if key == "t" => collection(text).map(Piece::Table),
+        Some((key, Value::Array(pair))) if key == "tw" => match pair.as_slice() {
+            [Value::String(owner), filter] => {
+                let filter = condition_from_str(&filter.to_string())
+                    .map_err(|cause| invalid_read(name, &format!("the filter of read.table is not valid: {cause}")))?;
+                Ok(Piece::TableWhere(collection(owner)?, filter))
+            }
+            _ => Err(bad()),
+        },
         Some((key, Value::Array(pair))) if key == "f" => match pair.as_slice() {
             [Value::String(owner), Value::String(field)] => Ok(Piece::Field(collection(owner)?, field.clone())),
             _ => Err(bad()),
@@ -658,10 +757,11 @@ pub(crate) fn read_memory(memory_bytes: usize) -> Option<NonZeroU64> {
     NonZeroU64::new(u64::try_from(memory_bytes).unwrap_or(u64::MAX))
 }
 
-/// Parses one request of the package `package`, which can address what `access` says. `memory_bytes` is the memory limit
-/// of the call that sends it: it bounds each `get` and `find` (owner answer O3).
+/// Parses one request of the package `package`, which can address what `access` says. `payload` is the bytes beside the
+/// request: the payload of an `enqueue` (G115a). `memory_bytes` is the memory limit of the call that sends it: it bounds
+/// each `get` and `find` (owner answer O3).
 fn parse(
-    text: &str,
+    (text, payload): (&str, Option<&[u8]>),
     schema: Option<&Schema>,
     (package, access): (&PackageName, &Arc<PackageAccess>),
     memory_bytes: Option<NonZeroU64>,
@@ -692,7 +792,6 @@ fn parse(
         None => Authority::Full,
     };
     let op = text_of(&message, "op", &name)?.to_string();
-    // The places of the create ops of a job run whose id `makeId` made (spec 11.4).
     let mut generated = Vec::new();
     let request = match op.as_str() {
         "begin" => Request::Begin,
@@ -785,10 +884,30 @@ fn parse(
                 Some(_) => return Err(invalid(&name, "a key is text")),
             };
             let delay_ms = message.get("delay").and_then(Value::as_i64).ok_or_else(|| invalid(&name, "a delay is a whole number"))?;
+            // With no `package`, the job is one of the package of the call.
+            let target = match message.get("package") {
+                None | Some(Value::Null) => package.clone(),
+                Some(Value::String(target)) => PackageName::parse(target)
+                    .map_err(|cause| error("invalid_request", format!("{name}: the package is not a name: {cause}")))?,
+                Some(_) => return Err(invalid(&name, "a package is text")),
+            };
+            // The key of an enqueue for another package is one of its sender: the sender cannot take a key that the
+            // owner uses, and so hold back a job of the owner. No package name has a NUL, so two senders never share one,
+            // and no key has a NUL, so no own key has the form of a cross key.
+            if key.as_ref().is_some_and(|key| key.contains('\0')) {
+                return Err(error("invalid_request", format!("{name}: the key must have no NUL")));
+            }
+            let key = key.map(|key| if target == *package { key } else { format!("{}\0{key}", package.as_str()) });
+            if message.contains_key("payload") {
+                return Err(invalid(&name, "the payload goes beside the request, not in it"));
+            }
+            let payload = payload
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .ok_or_else(|| invalid(&name, "the payload of a job is UTF-8 text beside the request"))?;
             Request::Data(TxRequest::Enqueue(NewJob {
-                package: package.as_str().to_string(),
+                package: target.as_str().to_string(),
                 name: text_of(&message, "job", &name)?.to_string(),
-                payload: text_of(&message, "payload", &name)?.to_string(),
+                payload: payload.to_string(),
                 key,
                 delay_ms,
             }))
@@ -813,6 +932,8 @@ fn parse(
             collection: collection_of(&message, &name)?,
             id: RowId::from(text_of(&message, "id", &name)?),
         },
+        // The end of the callback of a build hook: no field but the view.
+        "build.done" => Request::BuildDone,
         // `channels.publish`: the JS half sends the data as JSON text; Rust checks the channel, the key and the size
         // again (`serve_publish`).
         "publish" => Request::Publish {
@@ -1129,7 +1250,7 @@ fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Res
             let whole = |field: &str| {
                 message.get(field).and_then(Value::as_i64).ok_or_else(|| invalid(name, &format!("{field} is a whole number")))
             };
-            Ok(KvOp::Limit { package, key: key()?, max: whole("max")?, window_ms: whole("windowMs")? })
+            Ok(KvOp::Limit { package, key: key()?, max: whole("max")?, window_ms: whole("windowMs")?, cost: whole("cost")? })
         }
         _ => Err(invalid(name, "the request names no known kind of KV operation")),
     }
@@ -1459,7 +1580,9 @@ pub(crate) fn secret_in_lease(
     if !text.contains("\"token.") && !text.contains("\"code.") {
         return None;
     }
-    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None, (who.0, who.1), None).ok()? else { return None };
+    let Parsed { name, request: Request::Secret(secret), .. } = parse((text, None), None, (who.0, who.1), None).ok()? else {
+        return None;
+    };
     let answer = match (scope, &secret) {
         (CallScope::Hook, Secret::Sign { .. } | Secret::Verify { .. }) => token_value(pool, who.0, &name, &secret),
         (CallScope::Hook, _) => Err(unavailable(&name, CODES_NOT_HERE)),
@@ -1479,7 +1602,7 @@ pub(crate) fn secret_in_lease(
 /// the runtime of the call (`RuntimeSettings::memory_bytes`): it bounds each read (owner answer O3).
 pub(crate) fn hook_request(
     scope: &CallScope,
-    request: &str,
+    request: (&str, Option<&[u8]>),
     schema: Option<&Schema>,
     who: (&PackageName, &Arc<PackageAccess>, &PackageGrants),
     memory_bytes: Option<NonZeroU64>,
@@ -1506,6 +1629,7 @@ pub(crate) fn hook_request(
             refuse(unavailable(name, "a guard, a hook or a data step reads no secret: secrets.get works in a route, a job or an after run"))
         }
         (_, _, Request::Seed { .. }) => refuse(unavailable(name, "only the transaction of a seed can send a seed request")),
+        (_, _, Request::BuildDone) => refuse(unavailable(name, ONLY_A_BUILD_HOOK)),
         (_, _, Request::AuditLog { .. }) => refuse(unavailable(
             name,
             "a guard, a hook or a data step does not read the audit log: read it in a route, a job or an after run",
@@ -1572,13 +1696,22 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// The answer is the JSON text for the JS half.
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
-pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserReads), outside: &Outside, request: &str) -> String {
+pub(crate) async fn serve_outside(
+    (scope, reads): (&mut CallScope, &mut UserReads),
+    outside: &Outside,
+    (request, payload): (&str, Option<&[u8]>),
+) -> String {
     #[cfg(feature = "test-support")]
     if let Some(answer) = test_memory(outside, request) {
         return answer;
     }
+    #[cfg(feature = "test-support")]
+    if request.contains(r#""op":"enqueue""#) {
+        outside.pool.note_for_tests(&format!("enqueue_request:{request}"));
+    }
     let schema = outside.database.schema();
-    let ruled = match parse(request, Some(&schema), (&outside.package, &outside.access), read_memory(outside.memory_bytes)) {
+    let who = (&outside.package, &outside.access);
+    let ruled = match parse((request, payload), Some(&schema), who, read_memory(outside.memory_bytes)) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
             Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref())
                 .and_then(|()| refuse_ungranted_sql(&parsed.request, &parsed.name, &outside.package, &outside.grants))
@@ -1645,9 +1778,9 @@ enum Answer {
 
 async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside: &Outside, parsed: Parsed) -> Answer {
     let Parsed { name, view, request, key, result, generated, bound, actor, .. } = parsed;
-    let (in_transaction, transaction_key) = match scope {
-        CallScope::InTransaction { tx, key, .. } => (Some(tx.clone()), key.clone()),
-        CallScope::Outside => (None, None),
+    let (in_transaction, transaction_key, again) = match scope {
+        CallScope::InTransaction { tx, key, again, .. } => (Some(tx.clone()), key.clone(), *again),
+        CallScope::Outside => (None, None, false),
         CallScope::Guard { .. } | CallScope::Hook | CallScope::Seat | CallScope::DataStep => {
             return Answer::Reply(TxReply::Failed(unavailable(&name, "a guard, a hook or a data step is served by its lease")));
         }
@@ -1670,11 +1803,19 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
             return Answer::Reply(serve_seed(outside, &name, view, in_transaction, (mark, collection, id)).await);
         }
         Request::Publish { channel, data } => return Answer::Reply(serve_publish(scope, outside, &name, &channel, data)),
+        Request::BuildDone => return Answer::Reply(serve_build_done(outside, &name, view, in_transaction).await),
         Request::AuditLog { authority, query } => {
             return Answer::Text(serve_audit_log(outside, &name, in_transaction.is_some(), authority, query).await);
         }
         request => request,
     };
+    let mut cross = None;
+    if let Request::Data(TxRequest::Enqueue(job)) = &request {
+        if let Err(refusal) = check_enqueue(&outside.registrations, job) {
+            return Answer::Reply(TxReply::Failed(refusal));
+        }
+        cross = CrossEnqueue::of(&outside.package, job);
+    }
     // The writes of a job run that take a key (plan 2, Task 2B): a record write and an event outside a transaction, and
     // the begin of a transaction. Each takes its order number when its request comes, also when the writer never runs it.
     let keyed = in_transaction.is_none()
@@ -1690,18 +1831,72 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         (_, _, Request::PackageSecret { .. }) => TxReply::Failed(invalid(&name, "a request of a secret was not served first")),
         (_, _, Request::Seed { .. }) => TxReply::Failed(invalid(&name, "a seed request was not served first")),
         (_, _, Request::Publish { .. }) => TxReply::Failed(invalid(&name, "a publish request was not served first")),
+        (_, _, Request::BuildDone) => TxReply::Failed(invalid(&name, "the end of a build hook was not served first")),
         (_, _, Request::AuditLog { .. }) => TxReply::Failed(invalid(&name, "a read of the audit log was not served first")),
         (_, _, Request::Read(_)) => TxReply::Failed(invalid(&name, "a read request was not served first")),
-        (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
+        (Some(tx), View::Transaction, Request::Data(request)) => {
+            let ids = match scope {
+                CallScope::InTransaction { ids, .. } => std::mem::take(ids),
+                _ => RunIds::default(),
+            };
+            match job_write(outside, again, request, generated, ids).await {
+                Ok((request, taken)) => {
+                    if let CallScope::InTransaction { ids, .. } = scope {
+                        *ids = taken;
+                    }
+                    on_handle(tx, request, outside).await
+                }
+                Err(refusal) => TxReply::Failed(refusal),
+            }
+        }
         (Some(tx), View::Transaction, Request::Commit) => {
             // B1: the scope holds the publishes of the transaction; they leave it with the scope, and go out only after
             // the commit is done, so the hub sees the commit before the message. A failed commit drops them, and so does
             // the drop of this future (the call ended).
-            let published = match std::mem::replace(scope, CallScope::Outside) {
-                CallScope::InTransaction { published, .. } => published,
-                _ => Vec::new(),
+            let (published, made) = match std::mem::replace(scope, CallScope::Outside) {
+                CallScope::InTransaction { published, ids, .. } => (published, ids.made),
+                _ => (Vec::new(), Vec::new()),
             };
-            let commit = transaction_key.map(|key| JobCommit { key, result: result.unwrap_or_else(|| "null".to_string()) });
+            // G130: a transaction at an order number compares its hash with its stored key before it commits.
+            let transaction_key = match transaction_key {
+                // A divergence at the begin: the run takes it here, so that the ids of the transaction are those of its
+                // place, which a run again makes too.
+                Some(key @ JobWriteKey::Replace { .. }) => {
+                    diverge(outside, &key);
+                    Some(key)
+                }
+                Some(key @ JobWriteKey::Order { .. }) => {
+                    match on_handle_unclaimed(tx.clone(), TxRequest::JobCheck { key: key.clone() }).await {
+                        TxReply::JobChecked(JobChecked::New) => Some(key),
+                        TxReply::JobChecked(JobChecked::Fresh) => Some(key.replacing_place()),
+                        TxReply::JobChecked(JobChecked::Differs) => {
+                            diverge(outside, &key);
+                            Some(key.replacing_place())
+                        }
+                        TxReply::JobChecked(JobChecked::Same(stored)) => {
+                            // The publishes of this run go with its writes: the first run sent them.
+                            return match on_handle(tx, TxRequest::Rollback, outside).await {
+                                TxReply::Done => Answer::Replayed(stored),
+                                other => Answer::Reply(other),
+                            };
+                        }
+                        TxReply::JobChecked(JobChecked::Refused(refusal)) => {
+                            let _rolled_back = on_handle(tx, TxRequest::Rollback, outside).await;
+                            return Answer::Reply(TxReply::Failed(refusal));
+                        }
+                        other => return Answer::Reply(other),
+                    }
+                }
+                own => own,
+            };
+            let commit = transaction_key.map(|key| {
+                let key = key.with_ids(made);
+                let key = match &outside.job {
+                    Some(run) => run.cut(key),
+                    None => key,
+                };
+                JobCommit { key, result: result.unwrap_or_else(|| "null".to_string()) }
+            });
             let reply = on_handle(tx, TxRequest::Commit { key: commit }, outside).await;
             if matches!(reply, TxReply::Committed(_)) {
                 deliver_published(outside, published);
@@ -1709,6 +1904,9 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
             reply
         }
         (Some(tx), View::Transaction, Request::Rollback) => {
+            if let Some(key @ JobWriteKey::Replace { .. }) = &transaction_key {
+                diverge(outside, key);
+            }
             *scope = CallScope::Outside;
             on_handle(tx, TxRequest::Rollback, outside).await
         }
@@ -1722,25 +1920,35 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
                 Ok(Stored::Begin(job_key)) => job_key,
                 Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
             };
+            // Read before the transaction holds the writer.
+            let ids = match RunIds::at(&outside.database, outside.job.as_ref(), job_key.as_ref()).await {
+                Ok(ids) => ids,
+                Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
+            };
             match begin(outside, actor.as_ref(), bound.is_some()).await {
                 Ok(tx) => {
-                    *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound, published: Vec::new() };
-                    TxReply::Done
+                    let tx = Arc::new(tx);
+                    let marked = match &job_key {
+                        Some(key) if key.number().is_some() => {
+                            on_handle_unclaimed(tx.clone(), TxRequest::JobBegin { key: key.clone() }).await
+                        }
+                        _ => TxReply::Allowed(false),
+                    };
+                    match marked {
+                        TxReply::Allowed(again) => {
+                            *scope = CallScope::InTransaction { tx, key: job_key, again, ids, bound, published: Vec::new() };
+                            TxReply::Done
+                        }
+                        other => other,
+                    }
                 }
                 Err(refusal) => TxReply::Failed(refusal),
             }
         }
         // A record write keeps the sequence of its commit for its answer (`written_text`).
         (None, _, Request::Data(TxRequest::Write { authority, ops, records })) => {
-            let target = Target {
-                authority,
-                origin: write_origin(outside, actor.as_ref()),
-                ops,
-                records,
-                key: job_key,
-                run: outside.job.clone(),
-                generated,
-            };
+            let origin = write_origin(outside, actor.as_ref());
+            let target = Target { authority, origin, ops, records, key: job_key, run: outside.job.clone(), generated };
             return match outside_write(outside, target).await {
                 Ok(written) => Answer::Written(written),
                 Err(refusal) => Answer::Reply(TxReply::Failed(refusal)),
@@ -1748,7 +1956,47 @@ async fn serve_parsed((scope, reads): (&mut CallScope, &mut UserReads), outside:
         }
         (None, _, Request::Data(request)) => outside_request(outside, request, job_key, actor.as_ref()).await,
     };
+    if let Some(cross) = cross {
+        cross.log(&outside.package, &reply, &outside.origin.request_id);
+    }
     Answer::Reply(reply)
+}
+
+/// Refuses an enqueue of a job that its package does not define in this generation: a package that is not installed or has
+/// no server code defines none. The JS half knows only the jobs of the package of the call, and a request can skip it.
+pub(crate) fn check_enqueue(registrations: &crate::Registrations, job: &NewJob) -> Result<(), DbError> {
+    let defined = PackageName::parse(&job.package).is_ok_and(|package| registrations.job_of(&package, &job.name).is_some());
+    if defined {
+        return Ok(());
+    }
+    Err(error("unknown_job", format!("jobs.enqueue: the package {} defines no job named {}", job.package, job.name)))
+}
+
+/// An enqueue for another package than the one of the call, which the log names: that package runs the job with its own
+/// grants.
+pub(crate) struct CrossEnqueue {
+    target: String,
+    job: String,
+}
+
+impl CrossEnqueue {
+    pub(crate) fn of(caller: &PackageName, job: &NewJob) -> Option<CrossEnqueue> {
+        (job.package != caller.as_str()).then(|| CrossEnqueue { target: job.package.clone(), job: job.name.clone() })
+    }
+
+    /// Writes the line when `reply` has the id of the job. In a transaction the job exists only when it commits.
+    pub(crate) fn log(&self, caller: &PackageName, reply: &TxReply, request_id: &str) {
+        if let TxReply::Enqueued(job_id) = reply {
+            tracing::info!(
+                package = caller.as_str(),
+                target = %self.target,
+                job = %self.job,
+                job_id = %job_id,
+                request_id,
+                "job_enqueued_cross: a package enqueued a job of another package"
+            );
+        }
+    }
 }
 
 /// `db.auditLog(query)` outside a transaction, on a reader: full authority reads each row (`AuditReader::All`); a user
@@ -1837,6 +2085,21 @@ async fn serve_read(reads: &mut UserReads, outside: &Outside, name: &str, view: 
     }
 }
 
+/// The refusal of `build.done` from a call that is not the build hook of its package.
+const ONLY_A_BUILD_HOOK: &str = "only a build hook can end a build hook, in its own transaction";
+
+/// `build.done`: the done-mark of a build hook, on its open transaction, for the package and the build of the call. Any
+/// other call, another package, and a request outside the transaction get `unavailable_here`.
+async fn serve_build_done(outside: &Outside, name: &str, view: View, in_transaction: Option<Arc<TxHandle>>) -> TxReply {
+    let (Some((package, build_id)), Some(tx), View::Transaction) = (&outside.build, in_transaction, view) else {
+        return TxReply::Failed(unavailable(name, ONLY_A_BUILD_HOOK));
+    };
+    if *package != outside.package {
+        return TxReply::Failed(unavailable(name, ONLY_A_BUILD_HOOK));
+    }
+    on_handle(tx, TxRequest::BuildDone { package: package.clone(), build_id: build_id.clone() }, outside).await
+}
+
 /// `seed.owned` and `seed.mark` of `ctx.put` (plan 4d, ruling 26): served on the open transaction of a seed call, for the
 /// package of the request and the environment and run of the attempt. Any other call, a seed outside its transaction, and
 /// a request that names another view get `unavailable_here`.
@@ -1911,11 +2174,14 @@ enum Stored {
 }
 
 /// Looks the key of a `db.transaction` of a job run up at its begin, before its callback runs (spec 11.4), on a reader
-/// connection: a stored answer is the answer, and the callback does not run again; a stored refusal is the refusal; a
-/// record write at the order number is a divergence, and the transaction begins with no key.
+/// connection: for an own key a stored answer is the answer, and the callback does not run again; a stored refusal is
+/// the refusal. A record write or an event write at an order number is a divergence, and the commit of the transaction
+/// replaces its key. A stored transaction at an order number runs again, and its hash is compared at its commit (G130).
 async fn stored_transaction(outside: &Outside, key: Option<JobWriteKey>) -> Result<Stored, DbError> {
-    let (Some(key), Some(run)) = (key, outside.job.clone()) else {
-        return Ok(Stored::Begin(None));
+    let key = match key {
+        // After a divergence the key is not read: the commit replaces what it holds.
+        None | Some(JobWriteKey::Replace { .. }) => return Ok(Stored::Begin(key)),
+        Some(key) => key,
     };
     let database = outside.database.clone();
     let looked = key.clone();
@@ -1925,7 +2191,13 @@ async fn stored_transaction(outside: &Outside, key: Option<JobWriteKey>) -> Resu
         Some(Ok(result)) => Ok(Stored::Answer(result)),
         Some(Err(refusal)) => {
             let refusal = DbError::from(&refusal);
-            if run.diverges(&key, &refusal) { Ok(Stored::Begin(None)) } else { Err(refusal) }
+            // Another write is at the place: the transaction replaces its key. The run diverges at the end of the
+            // transaction (`diverge`), not now.
+            if refusal.code == "key_reused" && key.number().is_some() {
+                Ok(Stored::Begin(Some(key.replacing_place())))
+            } else {
+                Err(refusal)
+            }
         }
     }
 }
@@ -1939,6 +2211,12 @@ async fn on_handle(tx: Arc<TxHandle>, request: TxRequest, outside: &Outside) -> 
     let answer = blocking(move || Ok(tx.request_claimed(request, held))).await.unwrap_or_else(TxReply::Failed);
     drop(claim);
     answer
+}
+
+/// A request of a job transaction that changes nothing (`JobBegin`, `JobCheck`), with no claim: the claim of the
+/// request of the call begins one time, and the `Commit` or the `Rollback` after it takes it.
+async fn on_handle_unclaimed(tx: Arc<TxHandle>, request: TxRequest) -> TxReply {
+    blocking(move || Ok(tx.request(request))).await.unwrap_or_else(TxReply::Failed)
 }
 
 /// The refusal of a session that did not come in time.
@@ -2098,27 +2376,19 @@ async fn outside_request(
         TxRequest::Enqueue(job) => {
             // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
             // that ended before the writer reached it is not stored.
-            // The JS half checks the pair (package, job) too; this check holds when a request skips it.
-            if outside.registrations.job_of(&outside.package, &job.name).is_none() {
-                Err(error(
-                    "unknown_job",
-                    format!("jobs.enqueue: the package {} defines no job named {}", outside.package.as_str(), job.name),
-                ))
-            } else {
-                let origin = outside.origin.clone();
-                let claim = AbandonOnDrop(outside.claim.clone());
-                let held = claim.0.clone();
+            let origin = outside.origin.clone();
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            #[cfg(feature = "test-support")]
+            let pool = outside.pool.clone();
+            let enqueued = blocking(move || {
                 #[cfg(feature = "test-support")]
-                let pool = outside.pool.clone();
-                let enqueued = blocking(move || {
-                    #[cfg(feature = "test-support")]
-                    pool.note_for_tests("outside:enqueue");
-                    database.enqueue_job(&origin, job, Some(held)).map(TxReply::Enqueued)
-                })
-                .await;
-                drop(claim);
-                enqueued
-            }
+                pool.note_for_tests("outside:enqueue");
+                database.enqueue_job(&origin, job, Some(held)).map(TxReply::Enqueued)
+            })
+            .await;
+            drop(claim);
+            enqueued
         }
         TxRequest::Kv(op) => {
             // A read is on a reader connection; a write is its own small write transaction, with the claim of the request,
@@ -2140,7 +2410,7 @@ async fn outside_request(
             // A commit of its own, with the claim of the request, as a record write has. In a job run it has the key of
             // its order number, as a record write has (`serve_parsed`): a run again gets the stored number and writes
             // nothing. A run again with another write at that place diverges (spec 11.4): the event goes out again as a
-            // new write with no key. An event in `db.transaction` has the key of the transaction.
+            // new write that replaces that key. An event in `db.transaction` has the key of the transaction.
             let origin = write_origin(outside, actor);
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
@@ -2149,12 +2419,22 @@ async fn outside_request(
             // begins once, so a divergence must be known before the first send.
             let written = blocking(move || {
                 let events = vec![event];
+                // For its marks only: an event has no id.
+                RunIds::read(&database, run.as_ref(), key.as_ref())?;
                 let key = match key {
+                    // After a divergence the key is not read: the write replaces what it holds.
+                    Some(key @ JobWriteKey::Replace { .. }) => Some(key.replacing_events(&events)),
                     Some(key) => match database.stored_job_events(&key, &events).map_err(|cause| DbError::from(&cause))? {
-                        Some(Err(refusal)) if run.as_ref().is_some_and(|run| run.diverges(&key, &DbError::from(&refusal))) => None,
+                        Some(Err(refusal)) if run.as_ref().is_some_and(|run| run.diverges(&key, &DbError::from(&refusal))) => {
+                            Some(key.replacing_events(&events))
+                        }
                         _ => Some(key),
                     },
                     None => None,
+                };
+                let key = match &run {
+                    Some(run) => key.map(|key| run.cut(key)),
+                    None => key,
                 };
                 match key {
                     Some(key) => database.write_job_events(origin, events, &key, held),
@@ -2172,6 +2452,12 @@ async fn outside_request(
         TxRequest::SeedOwned { .. } | TxRequest::SeedMark { .. } => {
             Err(unavailable("db", "the seed requests work only in the transaction of ctx.put"))
         }
+        // As the seed requests: `parse` makes it only as `Request::BuildDone`.
+        TxRequest::BuildDone { .. } => Err(unavailable("db", ONLY_A_BUILD_HOOK)),
+        // As the seed requests: `parse` makes none; `serve_parsed` sends them on the handle of a job's transaction.
+        TxRequest::JobBegin { .. } | TxRequest::JobCheck { .. } | TxRequest::JobWrite { .. } => {
+            Err(unavailable("db", "the requests of a job transaction work only in that transaction"))
+        }
     };
     answer.unwrap_or_else(TxReply::Failed)
 }
@@ -2186,22 +2472,24 @@ struct Target {
     key: Option<JobWriteKey>,
     /// The job run of the call, for a write with a key.
     run: Option<JobRun>,
-    /// The places of the create ops whose id the run made (`makeId`, also through `newId()`).
+    /// The places of the create ops whose id the server made.
     generated: Vec<usize>,
 }
 
-/// After a divergence of the job run `run` (spec 11.4; the ruling of 2026-12-10): each create op at a place of
-/// `generated` (an id that the run made) whose row exists and a stored create of this job in the same collection made
-/// (an earlier run of the job made it) becomes an update of that row with the values of the create, and the `warn` event
-/// `job_create_as_update` says so. The update rule of the authority of the write applies. Each other create keeps its
-/// id and stays a create.
+/// The one create-as-update rule of a job run (spec 11.4; the ruling of 2026-12-10), for a record write after a
+/// divergence and for a write of a transaction of a run again: the places of the create ops whose row exists and a
+/// stored create of this job in the same collection made (an earlier run of the job made it), whoever made the id (the
+/// run or the app). Each becomes an update of that row with the values of the create (`Op::create_as_update`), and the
+/// `warn` event `job_create_as_update` says so. The update rule of the authority of the write applies. Each other
+/// create keeps its id and stays a create.
 ///
 /// # Errors
 ///
 /// The read of a row failed.
-fn creates_as_updates(database: &Database, run: &JobRun, ops: &mut [Op], generated: &[usize]) -> Result<(), DbError> {
-    for &place in generated {
-        let Some(Op::Insert { collection, row }) = ops.get(place) else { continue };
+fn run_rows(database: &Database, run: &JobRun, ops: &[Op]) -> Result<Vec<usize>, DbError> {
+    let mut places = Vec::new();
+    for (place, op) in ops.iter().enumerate() {
+        let Op::Insert { collection, row } = op else { continue };
         let Some(RowValue::Text(id)) = row.get("id") else { continue };
         // Only a row that a run of this job made (a stored create of the job in this collection made its id) is
         // updated: a row with the same id that another writer made is not the run's, and the create fails as a create
@@ -2218,14 +2506,43 @@ fn creates_as_updates(database: &Database, run: &JobRun, ops: &mut [Op], generat
             job_id = %run.id,
             collection = %collection,
             place,
-            "job_create_as_update: a create of a run again has an id of the run whose row an earlier run made; it updates that row"
+            "job_create_as_update: a create of a run again has an id whose row an earlier run made; it updates that row"
         );
-        let mut set = row.clone();
-        set.remove("id");
-        let collection = collection.clone();
-        ops[place] = Op::Update { collection, id, set };
+        places.push(place);
     }
-    Ok(())
+    Ok(places)
+}
+
+/// A request of server code on the open transaction of a job run: its creates take the ids of the place (`ids`), and in
+/// a run again or after a divergence, a write with creates that `run_rows` finds goes as a `JobWrite`. Each other
+/// request goes as it is.
+async fn job_write(
+    outside: &Outside,
+    again: bool,
+    mut request: TxRequest,
+    generated: Vec<usize>,
+    mut ids: RunIds,
+) -> Result<(TxRequest, RunIds), DbError> {
+    let Some(run) = outside.job.clone() else { return Ok((request, ids)) };
+    if !matches!(&request, TxRequest::Write { ops, .. } if ops.iter().any(|op| matches!(op, Op::Insert { .. }))) {
+        return Ok((request, ids));
+    }
+    let database = outside.database.clone();
+    blocking(move || {
+        let TxRequest::Write { ops, .. } = &mut request else { return Ok((request, ids)) };
+        ids.take(&database, ops, &generated)?;
+        let as_updates = if again || run.redoes() { run_rows(&database, &run, ops)? } else { Vec::new() };
+        let request = if as_updates.is_empty() { request } else { TxRequest::JobWrite { write: Box::new(request), as_updates } };
+        Ok((request, ids))
+    })
+    .await
+}
+
+/// The run of the call diverges at the place of `key` (spec 11.4).
+fn diverge(outside: &Outside, key: &JobWriteKey) {
+    if let Some(run) = &outside.job {
+        run.diverges(key, &error("key_reused", "other writes at this place"));
+    }
 }
 
 /// A record write of a call outside a transaction (spec 8.4): the reads before the session, on the blocking pool; a
@@ -2234,7 +2551,7 @@ fn creates_as_updates(database: &Database, run: &JobRun, ops: &mut [Op], generat
 /// before the write, and in the writer's queue; a call that ends while its write waits for a session drops this future,
 /// and its place in the line with it. A write of a job run has a key (plan 2, Task 2B): a key that is stored gives its
 /// stored answer with no session and no guard; a refusal of a guard is stored with the key. A key whose order number
-/// holds another write is a divergence (spec 11.4): the write goes out as a new write with no key.
+/// holds another write is a divergence (spec 11.4): the write goes out as a new write that replaces that key.
 async fn write(
     pool: Arc<Pool>,
     database: Arc<Database>,
@@ -2289,24 +2606,48 @@ fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) 
     if claim.is_gone() {
         return Err(ended());
     }
+    // First the ids of the place, so that the hash is of the ops that a run again sends.
+    let mut ids = RunIds::read(database, run.as_ref(), key.as_ref())?;
+    ids.take(database, &mut ops, &generated)?;
     // A run again: a stored refusal is the answer, and a stored commit goes to the writer with no session and no guard,
     // and the writer gives its stored answer (the records as they were at the commit). Only this run writes the keys of
     // its job, so the writer finds what this read finds.
-    let stored = match &key {
-        Some(key) => database.stored_job_answer(key, &authority, &ops).map_err(|cause| DbError::from(&cause))?,
-        None => None,
+    // After a divergence the key is not read: the write replaces what it holds.
+    let (key, stored) = match key {
+        Some(key @ JobWriteKey::Replace { .. }) => (Some(key.replacing_write(&authority, &ops)), None),
+        Some(key) => {
+            let stored = database.stored_job_answer(&key, &authority, &ops).map_err(|cause| DbError::from(&cause))?;
+            (Some(key), stored)
+        }
+        None => (None, None),
     };
     let (key, replayed) = match (stored, key, &run) {
-        (Some(Err(refusal)), Some(key), Some(run)) if run.diverges(&key, &DbError::from(&refusal)) => (None, false),
+        // The diverged write replaces the key at its place, with the hash of the ops as the code sent them.
+        (Some(Err(refusal)), Some(key), Some(run)) if run.diverges(&key, &DbError::from(&refusal)) => {
+            (Some(key.replacing_write(&authority, &ops)), false)
+        }
         (Some(Err(refusal)), ..) => return Err(DbError::from(&refusal)),
         (Some(Ok(_)), key, _) => (key, true),
         (None, key, _) => (key, false),
     };
-    // After a divergence a create with an id of the run meets the row that an earlier run made with it: it updates that
-    // row, so the run ends with the values of this run and no `conflict` (spec 11.4).
-    if let Some(run) = run.as_ref().filter(|run| run.has_diverged()) {
-        creates_as_updates(database, run, &mut ops, &generated)?;
+    // After a divergence a create meets the row that an earlier run made with its id: it updates that row, so the run
+    // ends with the values of this run and no `conflict` (spec 11.4). A replayed write goes to the writer as sent.
+    let updates = match run.as_ref().filter(|run| !replayed && run.redoes()) {
+        Some(run) => run_rows(database, run, &ops)?,
+        None => Vec::new(),
+    };
+    // The key of a write that changes so stores the hash of the ops as the code sent them, so a run again replays it.
+    let key = if updates.is_empty() { key } else { key.map(|key| key.replacing_write(&authority, &ops)) };
+    for place in updates {
+        if let Some(op) = ops.get_mut(place) {
+            op.create_as_update();
+        }
     }
+    let key = key.map(|key| key.with_ids(ids.made));
+    let key = match &run {
+        Some(run) => key.map(|key| run.cut(key)),
+        None => key,
+    };
     Ok(Ready { authority, origin, ops, records, key, replayed })
 }
 
@@ -2338,10 +2679,11 @@ fn with_session(
             .guard_read(user, &ops, session.as_ref().map(|lease| lease as &dyn HookSession))
             .map_err(|cause| DbError::from(&cause))?;
         let old = &read.olds;
-        let checked = match session.as_mut() {
+        // A value above its `maxBytes` is refused first, before a guard gets a copy of it.
+        let checked = database.check_max_bytes(&ops).and_then(|()| match session.as_mut() {
             Some(lease) => pool.guard_until(lease, user, &origin, &ops, old, ends),
             None => Ok(()),
-        };
+        });
         if let Err(refusal) = checked.and_then(|()| read.check_guards(user, &origin, &ops)) {
             // A decided refusal of a guard is the answer of the key (as for a client key, spec 8.4).
             let answer = match &key {
@@ -2469,6 +2811,8 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
         TxReply::Committed(seq) => Ok(json!({ "committed": seq })),
         TxReply::Enqueued(id) => Ok(json!({ "enqueued": id })),
         TxReply::Kv(answer) => Ok(kv_answer(answer)),
+        // Served by the commit of `serve_parsed`: server code sends no such request.
+        TxReply::JobChecked(_) => Ok(error_value(&error("server_error", "the check of a job transaction was not served"))),
         TxReply::Failed(refusal) => Ok(error_value(refusal)),
     };
     value
@@ -2583,8 +2927,29 @@ mod tests {
         let access = Arc::new(PackageAccess::new(Default::default()));
         let grants = PackageGrants::default();
         let request = json!({ "view": view, "op": "sql", "text": "SELECT 1", "name": "db.sql" }).to_string();
-        let refusal = hook_request(&CallScope::Hook, &request, None, (&package, &access, &grants), None).unwrap_err();
+        let refusal = hook_request(&CallScope::Hook, (&request, None), None, (&package, &access, &grants), None).unwrap_err();
         serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"].as_str().unwrap().to_string()
+    }
+
+    /// G115a: the payload of an enqueue is the bytes beside the request, so a `payload` in its JSON is not a request.
+    #[test]
+    fn an_enqueue_request_with_a_payload_key_is_invalid() {
+        let package = PackageName::parse("crm").unwrap();
+        let access = Arc::new(PackageAccess::new(Default::default()));
+        let grants = PackageGrants::default();
+        let request =
+            json!({ "view": "ctx", "op": "enqueue", "name": "jobs.enqueue", "job": "j", "delay": 0, "payload": "{}" }).to_string();
+        let who = (&package, &access, &grants);
+        let refusal = hook_request(&CallScope::Hook, (&request, Some(b"{}")), None, who, None).map(drop).unwrap_err();
+        assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "server_error", "{refusal}");
+        assert!(refusal.contains("beside the request"), "{refusal}");
+        // With no `payload` in the JSON, the request still needs its bytes, and they are UTF-8.
+        let request = json!({ "view": "ctx", "op": "enqueue", "name": "jobs.enqueue", "job": "j", "delay": 0 }).to_string();
+        for bytes in [None, Some(&b"\xff"[..])] {
+            let refusal = hook_request(&CallScope::Hook, (&request, bytes), None, who, None).map(drop).unwrap_err();
+            assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "server_error", "{bytes:?}: {refusal}");
+            assert!(refusal.contains("UTF-8 text beside the request"), "{bytes:?}: {refusal}");
+        }
     }
 
     /// M5 of the final review: in a hook the view match comes before the grant check, so a request of a view that a hook
@@ -2609,17 +2974,17 @@ mod tests {
                 .to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
         for scope in &[CallScope::Hook, guard, CallScope::DataStep] {
-            let Err(refusal) = hook_request(scope, &publish, None, (&package, &access, &grants), None) else {
+            let Err(refusal) = hook_request(scope, (&publish, None), None, (&package, &access, &grants), None) else {
                 panic!("a publish in a lease must be refused")
             };
             assert_eq!(serde_json::from_str::<Value>(&refusal).unwrap()["error"]["code"], "unavailable_here", "{refusal}");
             assert!(refusal.contains("beforeCommit"), "{refusal}");
         }
         let read = json!({ "view": "ctx", "op": "kv", "name": "kv.get", "as": null, "kind": "get", "key": "a" }).to_string();
-        assert!(hook_request(&CallScope::Hook, &read, None, (&package, &access, &grants), None).is_ok());
+        assert!(hook_request(&CallScope::Hook, (&read, None), None, (&package, &access, &grants), None).is_ok());
         let get = json!({ "view": "ctx", "op": "get", "name": "db.get", "as": null, "collection": "notes/notes", "id": "a" }).to_string();
         let guard = CallScope::Guard { user: User::server(ferrobase_data::UserId::from("u"), "member".to_string()) };
-        assert!(hook_request(&guard, &get, None, (&package, &access, &grants), None).is_ok());
+        assert!(hook_request(&guard, (&get, None), None, (&package, &access, &grants), None).is_ok());
     }
 
     /// R5 of G118: `records` is a required boolean of a `write` message, so that a write with no flag fails closed and is
@@ -2635,7 +3000,7 @@ mod tests {
             if let Some(records) = records {
                 message["records"] = records;
             }
-            hook_request(&CallScope::Hook, &message.to_string(), None, (&package, &access, &grants), None)
+            hook_request(&CallScope::Hook, (&message.to_string(), None), None, (&package, &access, &grants), None)
         };
         for records in [None, Some(Value::Null), Some(json!("false")), Some(json!(0))] {
             let Err(refusal) = write(records.clone()) else { panic!("a write with records {records:?} must be refused") };

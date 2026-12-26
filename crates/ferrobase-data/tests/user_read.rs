@@ -434,6 +434,7 @@ fn the_work_budget_ignores_the_wait_between_batches() {
     assert_eq!(fx.run(read.next(3)).unwrap().unwrap().len(), 3, "6 s of work: 4 s of the budget are left");
     let error = fx.run(read.next(3)).unwrap_err();
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("read_statement")), "{error:?}");
+    assert_eq!(error.message, "the server could not do this read in time");
     assert_eq!(fx.run(read.next(3)).unwrap_err().code, "invalid_request", "the stream closed");
 }
 
@@ -447,6 +448,7 @@ fn read_all_over_its_budget_is_hook_timeout() {
     fx.timer.set_step(Duration::from_secs(10));
     let error = fx.run(read.all(vec![text(FOR_EVER)], vec![], long())).unwrap_err();
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("read_statement")), "{error:?}");
+    assert_eq!(error.message, "the server could not do this read in time");
     let logged = fx.events("hook_timeout");
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!(logged[0].fields.get("limit").map(String::as_str), Some("read_statement"));

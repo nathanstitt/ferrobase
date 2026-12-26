@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, Database, Durability, HookError, HookLimits, HookReply, HookTimer, Limit, Op, Options, ServerCode, SessionKindValue,
+    Authority, Database, Durability, HookError, HookLimits, HookReply, HookTimer, Limit, Op, OpKind, Options, ServerCode, SessionKindValue,
     SessionValues, TimeoutKind, User, Value, WriteError, test_id,
 };
 use ferrobase_js::{Lease, Pool, PoolSettings};
@@ -93,9 +93,9 @@ fn a_hook_that_fills_memory_gives_the_memory_error_and_a_recreated_runtime() {
     assert_eq!(pool.counts().write_recreations, 1);
 }
 
-/// A promise job that QuickJS drops at the memory limit leaves the call waiting with no job and no request. The call
-/// reached the memory limit, so it ends with the memory error, not as a call that never ends. The control case fills
-/// the memory the same way and resolves nothing: it never ends, so the memory error comes from the dropped job.
+/// The script that made QuickJS drop a promise job at the memory limit, with and without the `resolve()` that queues
+/// the job. Its `catch` cannot keep it going (G125): it ends with the memory error in both cases, not as a call that
+/// never ends.
 #[test]
 fn a_promise_job_dropped_at_the_memory_limit_ends_the_call_with_the_memory_error() {
     for resolve in [false, true] {
@@ -106,11 +106,7 @@ fn a_promise_job_dropped_at_the_memory_limit_ends_the_call_with_the_memory_error
         let fill = support::dropped_job(resolve);
         let pool = pool_with(&format!("{QUICK_GUARD}hooks.before('notes/notes', 'create', async () => {{\n{fill}}})\n"), settings);
         let result = lease(&pool).call_until(before_at(1, note("n", "x")), &mut MemoryTx::default(), far());
-        if resolve {
-            assert_eq!(result, Err(HookError::OutOfMemory));
-        } else {
-            assert!(matches!(&result, Err(HookError::Failed(message)) if message.contains("nothing resolves")), "{result:?}");
-        }
+        assert_eq!(result, Err(HookError::OutOfMemory), "resolve: {resolve}");
         let next = lease(&pool).call_until(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
         assert_eq!(next, Ok(HookReply::Done), "resolve: {resolve}");
     }
@@ -221,7 +217,7 @@ hooks.guard('notes/notes', 'create', () => { __test.mark('loop'); for (;;) {} })
     // The second guard loops: the timer moves past the one guard limit of the op.
     seen(&pool, "mark:loop");
     timer.advance(SHORT);
-    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard, op: OpKind::Write }));
 }
 
 /// A database of the pool schema with two notes of bob: one that is not private and one that is.

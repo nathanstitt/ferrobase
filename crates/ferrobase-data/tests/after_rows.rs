@@ -162,6 +162,23 @@ struct AfterRowRead {
     mark: (Option<String>, Option<String>, Option<String>),
 }
 
+/// The stored context of the row `id` of `_jobs` with the `record` and `old` of its rows of `_jobs_after_values`.
+fn with_values(conn: &rusqlite::Connection, id: &str, payload: &str) -> Json {
+    let mut context: Json = serde_json::from_str(payload).unwrap();
+    assert!(context.get("record").is_none() && context.get("old").is_none(), "a row value is in the row of _jobs");
+    let mut statement = conn.prepare("SELECT part, text FROM _jobs_after_values WHERE job = ?1 ORDER BY part, piece").unwrap();
+    let pieces = statement.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+    let mut values = BTreeMap::<String, String>::new();
+    for piece in pieces {
+        let (part, text) = piece.unwrap();
+        values.entry(part).or_default().push_str(&text);
+    }
+    for (part, text) in values {
+        context[part] = serde_json::from_str(&text).unwrap();
+    }
+    context
+}
+
 /// The `after` rows of `_jobs` in id order, read on the writer thread after each command before this one. Each row of
 /// another kind is counted in the second value.
 fn after_rows(fx: &Fx) -> (Vec<AfterRowRead>, i64) {
@@ -176,11 +193,12 @@ fn after_rows(fx: &Fx) -> (Vec<AfterRowRead>, i64) {
             let rows = statement
                 .query_map([], |r| {
                     let payload: String = r.get(3)?;
+                    let id: String = r.get(0)?;
                     Ok(AfterRowRead {
-                        id: r.get(0)?,
+                        payload: with_values(conn, &id, &payload),
+                        id,
                         package: r.get(1)?,
                         name: r.get(2)?,
-                        payload: serde_json::from_str(&payload).unwrap(),
                         key: r.get(4)?,
                         state: r.get(5)?,
                         attempts: r.get(6)?,
@@ -618,6 +636,34 @@ fn the_payload_keeps_the_stored_text_of_a_json_field() {
     assert_eq!(payload["texts"], json!([stored]));
 }
 
+/// The values of a large row are in rows of their own, and each still carries the stored text of its `json` field byte
+/// for byte: `old` and `record` of an update of a 12 MiB field, with text that a parse and a new write would change.
+#[test]
+fn a_claim_gives_old_and_record_the_exact_stored_text_of_a_12_mib_json_field() {
+    let fx = open();
+    fx.db.set_after_hooks(after_set(vec![("tags", Operation::Update, vec![hook(0, "fp")])]), 1);
+    let tag: Row = [("id".to_string(), text(&test_id("t1")))].into();
+    client_write(&fx, "c0", vec![Op::Insert { collection: name("tags"), row: tag }]);
+    let filler = "é".repeat(6 * 1024 * 1024);
+    let old = format!(r#"{{ "n": 1.50, "2": 2, "s": "\u00e9{filler}" }}"#);
+    let stored = old.clone();
+    let set_meta = "UPDATE notes_tags SET meta = ?1";
+    assert_eq!(fx.db.with_writer(move |conn| conn.execute(set_meta, [stored])).unwrap().unwrap(), 1);
+    let meta = Value::Json(serde_json::from_str(&format!(r#"{{"n":2.50,"s":"{filler}"}}"#)).unwrap());
+    let set = [("meta".to_string(), meta)].into();
+    client_write(&fx, "c1", vec![Op::Update { collection: name("tags"), id: id("t1"), set }]);
+    let select = "SELECT meta FROM notes_tags";
+    let new: String = fx.db.with_writer(move |conn| conn.query_row(select, [], |r| r.get(0))).unwrap().unwrap();
+    let context = claimed(&fx);
+    let text_of = |part: &str| {
+        let index = context[part]["meta"]["t"].as_u64().expect("a marker of a text");
+        context["texts"][usize::try_from(index).unwrap()].as_str().expect("a text")
+    };
+    // `assert!`: a failure must not print the values.
+    assert!(text_of("old") == old, "old does not have the stored text");
+    assert!(text_of("record") == new, "record does not have the stored text");
+}
+
 /// The keys of a JSON object.
 fn keys(value: &Json) -> BTreeSet<&str> {
     value.as_object().unwrap().keys().map(String::as_str).collect()
@@ -643,6 +689,45 @@ fn the_payload_has_no_token_of_the_user() {
         assert_eq!(keys(&payload["user"]["session"]), ["kind", "mfa", "package", "reason"].into_iter().collect());
         assert!(!payload.to_string().contains(key.as_str()), "the write key of the client is in the payload");
     }
+}
+
+/// The claimed context of the next due `after` row.
+fn claimed(fx: &Fx) -> Json {
+    let row = fx.db.claim_job(ferrobase_data::JobKind::After, "[]").unwrap().expect("a due after row");
+    serde_json::from_str(&row.payload).unwrap()
+}
+
+/// A value whose JSON text is longer than one row: the claim joins its pieces to the value, also with characters of 2, 3
+/// and 4 bytes and escapes of 6 bytes.
+#[test]
+fn a_claim_joins_each_piece_of_a_long_value() {
+    let fx = open();
+    fx.db.set_after_hooks(after_set(vec![("notes", Operation::Update, vec![hook(0, "fu")])]), 1);
+    // 16 bytes of value and 45 of JSON text: 18 MiB of text for each value, so each has two pieces.
+    let unit = "é€𝄞\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}";
+    let (old, new) = (unit.repeat(400_000), format!("x{}", unit.repeat(400_000)));
+    client_write(&fx, "c0", vec![insert_note("n1", &old)]);
+    client_write(&fx, "c1", vec![update_note("n1", &new)]);
+    let count = "SELECT count(*) FROM _jobs_after_values";
+    let pieces: i64 = fx.db.with_writer(move |conn| conn.query_row(count, [], |r| r.get(0))).unwrap().unwrap();
+    assert_eq!(pieces, 4, "two pieces for each value");
+    let context = claimed(&fx);
+    // `assert!`: a failure must not print the values.
+    assert!(context["record"]["title"].as_str() == Some(new.as_str()), "the record is not the new value");
+    assert!(context["old"]["title"].as_str() == Some(old.as_str()), "old is not the old value");
+}
+
+/// A value whose piece numbers are not 0, 1, 2, ... has lost a piece: the claim gives no value, so the run fails closed.
+#[test]
+fn a_claim_gives_no_value_when_a_piece_number_is_missing() {
+    let fx = open();
+    fx.db.set_after_hooks(after_set(vec![("notes", Operation::Update, vec![hook(0, "fu")])]), 1);
+    client_write(&fx, "c0", vec![insert_note("n1", "one")]);
+    client_write(&fx, "c1", vec![update_note("n1", "two")]);
+    fx.db.with_writer(|conn| conn.execute("UPDATE _jobs_after_values SET piece = 1 WHERE part = 'record'", [])).unwrap().unwrap();
+    let context = claimed(&fx);
+    assert!(context.get("record").is_none() && context.get("old").is_none(), "{context}");
+    assert_eq!(context["hook"]["fingerprint"], "fu", "the context stays");
 }
 
 #[test]

@@ -640,7 +640,7 @@ const USER_TABLES: &[(&str, &str, &str)] = &[
     user_table!("_recovery_codes", "?1, ?2, ?3, ?4"),
     user_table!("_api_tokens", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
     user_table!("_oauth_identities", "?1, ?2, ?3, ?4, ?5"),
-    user_table!("_push_devices", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
+    user_table!("_push_devices", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11"),
     user_table!("_operator_grants", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!(
         "_sessions",
@@ -748,10 +748,10 @@ fn covers_each_private_table_with_a_user_column(trigger: &str) {
 }
 
 /// The private tables that point at a user through a session (a `session` column) and whose rows go with the user's
-/// sessions. The refresh token family is the sealed family key of the session row (the ruling after Task 11). It is
-/// not in rows of another table. A step-up grant names the session that made it. Its rows go by their `user` column
-/// (see [`USER_ROWS_DELETED`]).
-const SESSION_ROWS_DELETED: &[&str] = &["_operator_grants"];
+/// sessions: a push device ends with the session that registered it. The refresh token family is the sealed family key
+/// of the session row (the ruling after Task 11), not rows of another table. A step-up grant names the session that
+/// made it. Its rows go by their `user` column (see [`USER_ROWS_DELETED`]).
+const SESSION_ROWS_DELETED: &[&str] = &["_push_devices", "_operator_grants"];
 
 /// The private tables with a `session` column whose rows stay after the user goes: history.
 const SESSION_ROWS_KEPT: &[&str] = &["_auth_events", "_impersonation_commits"];
@@ -791,6 +791,11 @@ fn covers_each_table_that_points_at_a_session(trigger: &str) {
                  VALUES (?1, ?2, 'user', 'password', 0, 0, 0, ?3, ?4, 1, 1, '', '', x'01', 0, x'02', 0)",
                 rusqlite::params![session, who, format!("{session}-current").into_bytes(), format!("{session}-prev").into_bytes()],
             )?;
+            tx.execute(
+                "INSERT INTO _push_devices (id, user, platform, token, bundle, environment, created_at, last_seen_at, session) \
+                 VALUES (?1, ?2, 'ios', ?1, '', 'production', 0, 0, ?1)",
+                rusqlite::params![session, who],
+            )?;
         }
         Ok::<(), WriteError>(())
     })
@@ -804,6 +809,12 @@ fn covers_each_table_that_points_at_a_session(trigger: &str) {
     };
     assert_eq!(family("session-gone"), 0, "{trigger}: the family key of a session of the gone user");
     assert_eq!(family("session-stays"), 1, "{trigger}: the family key of another user stays");
+    let devices = |session: &'static str| -> i64 {
+        db.auth_read(move |conn| conn.query_row("SELECT count(*) FROM _push_devices WHERE session = ?1", [session], |r| r.get(0)))
+            .expect("count")
+    };
+    assert_eq!(devices("session-gone"), 0, "{trigger}: the push device of a session of the gone user");
+    assert_eq!(devices("session-stays"), 1, "{trigger}: the push device of another user stays");
     let secrets = |session: &'static str| -> (bool, i64) {
         db.auth_read(move |conn| {
             conn.query_row(

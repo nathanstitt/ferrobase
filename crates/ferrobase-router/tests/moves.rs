@@ -560,11 +560,14 @@ async fn v1_a_named_shard() {
 }
 
 /// V1 with the memory count of a shard: a named shard below its cap whose `shard.memoryMb` does not hold the org is
-/// refused before the row and before read-only. An org of the plan `large` counts 256 MiB and one of `shared` 160 MiB,
-/// so a shard of 320 MiB does not hold both. Mutation: `fits` counts no memory → another error, after the check.
+/// refused before the row and before read-only. The shard holds two orgs of the default sizes (the plan `shared`), as
+/// `cap = 2` needs. An org of the plan `large` keeps more idle runtimes, so it counts more, and the shard does not hold
+/// one of each. Mutation: `fits` counts no memory → another error, after the check.
 #[tokio::test]
 async fn v1_a_named_shard_with_no_memory_room() {
-    let world = World::start("cap = 2\n[shards.set]\n\"shard.memoryMb\" = \"320\"\n", "").await;
+    let minimal = "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"/bin/f\"\n[router.http]\nbind = \"127.0.0.1:0\"\n";
+    let room = 2 * RouterSettings::parse(PathBuf::from("/r"), minimal).unwrap().shards.org_memory_mb();
+    let world = World::start(&format!("cap = 2\n[shards.set]\n\"shard.memoryMb\" = \"{room}\"\n"), "").await;
     for (n, (slug, plan)) in [("a", "large"), ("b", "shared")].into_iter().enumerate() {
         world.ready(slug, plan, u8::try_from(n).unwrap() + 1).await;
         world.open(slug).await;

@@ -90,7 +90,8 @@ fn check_owned(
 
 /// The core tables that hold rows by the name of the package: the table, the count and the delete. `_packages` has its
 /// own delete, [`crate::packages::remove_on`].
-const BY_PACKAGE: [(&str, &str, &str); 5] = [
+const BY_PACKAGE: [(&str, &str, &str); 6] = [
+    ("_package_builds", "SELECT count(*) FROM _package_builds WHERE package = ?1", "DELETE FROM _package_builds WHERE package = ?1"),
     ("_kv", "SELECT count(*) FROM _kv WHERE package = ?1", "DELETE FROM _kv WHERE package = ?1"),
     ("_kv_limits", "SELECT count(*) FROM _kv_limits WHERE package = ?1", "DELETE FROM _kv_limits WHERE package = ?1"),
     ("_cron", "SELECT count(*) FROM _cron WHERE package = ?1", "DELETE FROM _cron WHERE package = ?1"),
@@ -264,6 +265,9 @@ pub fn uninstall_on(
     report.deleted.insert("_files".into(), report.files_freed);
 
     let by = package.as_str();
+    // An operation runs this with foreign keys off, so no cascade removes the values of the `after` rows: they go here,
+    // before their rows of `_jobs`, which name them.
+    conn.execute("DELETE FROM _jobs_after_values WHERE job IN (SELECT id FROM _jobs WHERE package = ?1)", params![by])?;
     for (table, _, delete) in BY_PACKAGE {
         report.deleted.insert(table.to_string(), deleted(conn, delete, params![by])?);
     }

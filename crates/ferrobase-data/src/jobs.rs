@@ -6,6 +6,7 @@
 //! `commits` makes it a change of its transaction (plan 2, E10). The statements are constants with bound values.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use crate::connection::MAX_STORED_VALUE_BYTES;
 use crate::database::{Batch, CommitMark, Feed, WriteError, write_storage};
 use crate::session::{DbError, Origin};
 
@@ -37,7 +38,18 @@ pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     CHECK (kind = 'job' OR key IS NULL)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (kind, state, run_at);
-CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (package, name, key) WHERE key IS NOT NULL AND state = 'waiting';";
+CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (package, name, key) WHERE key IS NOT NULL AND state = 'waiting';
+CREATE TABLE IF NOT EXISTS _jobs_after_values (
+    job TEXT NOT NULL REFERENCES _jobs (id) ON DELETE CASCADE,
+    part TEXT NOT NULL CHECK (part IN ('record', 'old', 'texts')),
+    piece INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (job, part, piece)
+) STRICT;";
+
+/// The most bytes of the text of one row of `_jobs_after_values`: the store limit of one row, less the room for the other
+/// columns of the row.
+const AFTER_PIECE_BYTES: usize = MAX_STORED_VALUE_BYTES - 1024;
 
 /// A job to enqueue. `payload` is JSON text.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,26 +136,53 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
 }
 
 /// The row of one run of an `after` hook before its insert (ruling 1 of g88): the package of the hook, the reference
-/// text of the hook (`<collection>:<operation>:<ordinal>`), and the context of the run as JSON text. The context is not
-/// held to [`MAX_JOB_PAYLOAD`]: the row limits of its collection bound the record in it.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct AfterRow {
-    pub(crate) package: String,
-    pub(crate) name: String,
-    pub(crate) payload: String,
+/// text of the hook (`<collection>:<operation>:<ordinal>`), the context of the run without its row values as JSON text,
+/// and `record`, `old` (an update only) and the `texts` of their `json` values (`hook_input::row_texts`) as JSON texts.
+/// The values are not in the row of `_jobs`: each has its own rows of `_jobs_after_values`, so that a write is not
+/// refused because its two values together are above the store limit. They are not held to [`MAX_JOB_PAYLOAD`]: the row
+/// limits of the collection bound them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AfterRow<'a> {
+    pub(crate) package: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) payload: &'a str,
+    pub(crate) record: &'a str,
+    pub(crate) old: Option<&'a str>,
+    pub(crate) texts: Option<&'a str>,
 }
 
 /// The insert of an `after` row, a constant: no key, `waiting`, no attempt, due at once.
 const INSERT_AFTER: &str = "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, \
      updated_at, mark_session, mark_actor, mark_user) VALUES (?1, 'after', ?2, ?3, ?4, NULL, 'waiting', 0, ?5, ?6, ?5, ?5, ?7, ?8, ?9)";
 
+const INSERT_AFTER_VALUE: &str = "INSERT INTO _jobs_after_values (job, part, piece, text) VALUES (?1, ?2, ?3, ?4)";
+
+/// `text` in pieces of at most `bytes` bytes (at least 4, the longest character), each cut at a character boundary.
+/// The JSON text of a value can be longer than the value: an escape takes up to 6 bytes for one.
+fn pieces(text: &str, bytes: usize) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut end = rest.len().min(bytes);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (piece, after) = rest.split_at(end);
+        rest = after;
+        Some(piece)
+    })
+}
+
 /// Inserts the `after` row `row` with the id `id` on `conn` (in the transaction of its commit), due at the commit time
-/// `now_ms`. `_jobs.origin` holds the request id of `origin`, and the mark columns hold its mark.
+/// `now_ms`, and the rows of its values. `_jobs.origin` holds the request id of `origin`, and the mark columns hold its
+/// mark. The delete of the row of `_jobs` deletes the rows of its values.
 ///
 /// # Errors
 ///
-/// `storage` for a failure of SQLite.
-pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow, origin: &Origin, now_ms: i64, id: &str) -> Result<(), DbError> {
+/// A failure of SQLite.
+pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow<'_>, origin: &Origin, now_ms: i64, id: &str) -> rusqlite::Result<()> {
     let mark = origin.mark.as_ref();
     conn.execute(
         INSERT_AFTER,
@@ -158,9 +197,52 @@ pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow, origin: &Origin
             mark.map(|mark| mark.actor.as_str()),
             mark.map(|mark| mark.user.as_str()),
         ],
-    )
-    .map_err(|error| storage(&error))?;
+    )?;
+    // A raw write to a core table, with no validated save: each value is derived from a row that the commit validated.
+    let mut insert = conn.prepare_cached(INSERT_AFTER_VALUE)?;
+    for (part, text) in [("record", Some(row.record)), ("old", row.old), ("texts", row.texts)] {
+        for (piece, text) in (0_i64..).zip(pieces(text.unwrap_or_default(), AFTER_PIECE_BYTES)) {
+            insert.execute(params![id, part, piece, text])?;
+        }
+    }
     Ok(())
+}
+
+/// The read of the values of the `after` row `?1`, in the order of their pieces.
+const AFTER_VALUES: &str = "SELECT part, piece, text FROM _jobs_after_values WHERE job = ?1 ORDER BY part, piece";
+
+/// The context of the claimed `after` row `id`: its stored `payload` (a JSON object) with the fields `record`, `old` and
+/// `texts` from the rows of its values. A value with no row adds no field, and the runner then refuses the run. So it does when
+/// the piece numbers of a value are not 0, 1, 2, ...: a piece is lost, and no value is added.
+fn after_payload(conn: &Connection, id: &str, mut payload: String) -> rusqlite::Result<String> {
+    let mut statement = conn.prepare_cached(AFTER_VALUES)?;
+    let mut rows = statement.query([id])?;
+    if payload.pop() != Some('}') {
+        // Not an object: the runner refuses the text as it is.
+        return Ok(payload);
+    }
+    let context = payload.len();
+    let (mut last, mut next) = (String::new(), 0_i64);
+    while let Some(row) = rows.next()? {
+        let part: String = row.get(0)?;
+        if part != last {
+            // The table allows no other part.
+            payload.push_str(match part.as_str() {
+                "old" => ",\"old\":",
+                "record" => ",\"record\":",
+                _ => ",\"texts\":",
+            });
+            (last, next) = (part, 0);
+        }
+        if row.get::<_, i64>(1)? != next {
+            payload.truncate(context);
+            break;
+        }
+        next += 1;
+        payload.push_str(row.get_ref(2)?.as_str()?);
+    }
+    payload.push('}');
+    Ok(payload)
 }
 
 /// The most bytes of the stored error of a job: 8 KiB (spec 11.1).
@@ -252,8 +334,9 @@ pub enum JobEnd {
 /// A command of the job runner on the writer (`WriterCommand::Jobs`).
 #[derive(Debug)]
 pub(crate) enum JobCommand {
-    /// The claim of the next due row of the kind.
-    Claim(JobKind),
+    /// The claim of the next due row of the kind whose full name is not in `full`, a JSON array of `package NUL name`
+    /// texts.
+    Claim { kind: JobKind, full: String },
     /// The end of the run of the job `id`.
     End { id: String, end: JobEnd },
     /// The recovery after a stop: each `running` row, with true when its attempts are at its limit.
@@ -269,14 +352,18 @@ pub(crate) enum JobAnswer {
     Recovered(usize),
 }
 
-/// The claim of spec 11.3 for the job runner, a constant: the due waiting job with the lowest `run_at`, then id.
+/// The claim of spec 11.3 for the job runner, a constant: the due waiting job with the lowest `run_at`, then id, whose
+/// full name is not in the JSON array `?2`.
 const CLAIM_JOB: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
-     WHERE id = (SELECT id FROM _jobs WHERE kind = 'job' AND state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
+     WHERE id = (SELECT id FROM _jobs WHERE kind = 'job' AND state = 'waiting' AND run_at <= ?1 \
+         AND (package || char(0) || name) NOT IN (SELECT value FROM json_each(?2)) ORDER BY run_at, id LIMIT 1) \
      RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at";
 
-/// The claim of the after runner, a constant: the due waiting `after` row with the lowest `run_at`, then id.
+/// The claim of the after runner, a constant: the due waiting `after` row with the lowest `run_at`, then id. `?2` is as
+/// in [`CLAIM_JOB`]; the after runner has no cap for a name, so it sends `[]`.
 const CLAIM_AFTER: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
-     WHERE id = (SELECT id FROM _jobs WHERE kind = 'after' AND state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
+     WHERE id = (SELECT id FROM _jobs WHERE kind = 'after' AND state = 'waiting' AND run_at <= ?1 \
+         AND (package || char(0) || name) NOT IN (SELECT value FROM json_each(?2)) ORDER BY run_at, id LIMIT 1) \
      RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at";
 
 /// The claim statement of the kind `kind`.
@@ -311,9 +398,9 @@ const STOPPED: &str = "server_stopped: the server stopped during the attempt";
 pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> Result<JobAnswer, WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     let answer = match command {
-        JobCommand::Claim(kind) => {
+        JobCommand::Claim { kind, full } => {
             let claimed = tx
-                .query_row(claim_of(kind), [now_ms], |row| {
+                .query_row(claim_of(kind), params![now_ms, full], |row| {
                     let text: String = row.get(1)?;
                     if JobKind::from_text(&text) != Some(kind) {
                         return Err(other_kind(&text));
@@ -332,6 +419,13 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                 })
                 .optional()
                 .map_err(write_storage)?;
+            let claimed = match claimed {
+                Some(mut job) if kind == JobKind::After => {
+                    job.payload = after_payload(&tx, &job.id, job.payload).map_err(write_storage)?;
+                    Some(job)
+                }
+                claimed => claimed,
+            };
             JobAnswer::Claimed(claimed)
         }
         JobCommand::End { id, end } => {
@@ -459,6 +553,48 @@ pub(crate) fn failed_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, St
     statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
 }
 
+/// A `waiting` job of [`crate::Database::queued_jobs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedJob {
+    /// The id of the job.
+    pub id: String,
+    /// The package of the job.
+    pub package: String,
+    /// The name of the job.
+    pub name: String,
+    /// The runs that started.
+    pub attempts: u32,
+    /// Ms: not before this time.
+    pub run_at: i64,
+    /// The dedupe key.
+    pub key: Option<String>,
+}
+
+/// The read of [`queued_rows`], a constant.
+const QUEUED_JOBS: &str =
+    "SELECT id, package, name, attempts, run_at, key FROM _jobs WHERE kind = 'job' AND state = 'waiting' ORDER BY run_at, id LIMIT ?1";
+
+/// The first `limit` waiting job rows in run order (the order of [`CLAIM_JOB`]), and true when more wait. An `after` row
+/// is no job of the test server's list.
+pub(crate) fn queued_rows(conn: &Connection, limit: usize) -> rusqlite::Result<(Vec<QueuedJob>, bool)> {
+    let mut statement = conn.prepare(QUEUED_JOBS)?;
+    let mut rows = statement
+        .query_map([i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)], |row| {
+            Ok(QueuedJob {
+                id: row.get(0)?,
+                package: row.get(1)?,
+                name: row.get(2)?,
+                attempts: row.get(3)?,
+                run_at: row.get(4)?,
+                key: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    Ok((rows, more))
+}
+
 /// The read of the next due time of the waiting job rows, a constant.
 const NEXT_JOB: &str = "SELECT min(run_at) FROM _jobs WHERE kind = 'job' AND state = 'waiting'";
 
@@ -483,6 +619,16 @@ pub(crate) fn waiting_after(conn: &Connection, at_most: usize) -> rusqlite::Resu
     let bound = i64::try_from(at_most).unwrap_or(i64::MAX);
     let count: i64 = conn.query_row(WAITING_AFTER, [bound], |row| row.get(0))?;
     Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+/// The `run_at` of the next waiting job row whose full name is not in `full_json` (as [`CLAIM_JOB`] skips them).
+pub(crate) fn next_run_at_free(conn: &Connection, full_json: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT min(run_at) FROM _jobs WHERE kind = 'job' AND state = 'waiting' \
+         AND (package || char(0) || name) NOT IN (SELECT value FROM json_each(?1))",
+        [full_json],
+        |row| row.get(0),
+    )
 }
 
 /// Deletes each `failed` or `replaced` row (a final state) whose last change is before `before_ms` (the trim; spec
@@ -565,8 +711,30 @@ pub(crate) fn fallback_random(fallback: &std::sync::atomic::AtomicU64) -> [u8; 1
 mod tests {
     use std::sync::atomic::AtomicU64;
 
-    use super::{fallback_random, new_after_id};
+    use super::{fallback_random, new_after_id, pieces};
     use crate::seed::SeedSource;
+
+    /// A piece ends at a character boundary, also when a character of 2, 3 or 4 bytes is on the cut: it starts the next
+    /// piece. The pieces joined are the text.
+    #[test]
+    fn a_piece_ends_at_a_character_boundary() {
+        for (character, width) in [("é", 2), ("€", 3), ("𝄞", 4)] {
+            assert_eq!(character.len(), width);
+            for before in 1..width {
+                // The cut at 8 bytes is inside the character, after `before` of its bytes.
+                let head = "a".repeat(8 - before);
+                let text = format!("{head}{character}bbbbbbbbbb");
+                let cut: Vec<&str> = pieces(&text, 8).collect();
+                assert_eq!(cut[0], head, "{character} {before}");
+                assert!(cut[1].starts_with(character), "{character} {before}: {cut:?}");
+                assert!(cut.iter().all(|piece| !piece.is_empty() && piece.len() <= 8), "{cut:?}");
+                assert_eq!(cut.concat(), text);
+            }
+        }
+        // A character that ends on the cut stays in its piece.
+        assert_eq!(pieces("aaaaaaébbbb", 8).collect::<Vec<_>>(), ["aaaaaaé", "bbbb"]);
+        assert_eq!(pieces("", 8).count(), 0);
+    }
 
     /// The id of an after row: 16 hex digits of the seq, 8 of the index, 8 random, all lowercase.
     #[test]

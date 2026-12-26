@@ -28,6 +28,8 @@ const MAX_BODY_BYTES: usize = 2048;
 const MAX_SOUND_BYTES: usize = 64;
 /// The most bytes of a collapse key.
 const MAX_COLLAPSE_KEY_BYTES: usize = 64;
+/// The most bytes of a tag.
+const MAX_TAG_BYTES: usize = 64;
 /// The most pairs of `data`.
 const MAX_DATA_PAIRS: usize = 64;
 /// The most bytes of text (keys and values) of `data`.
@@ -63,6 +65,8 @@ pub struct AppPushRequest {
     pub sound: Option<String>,
     /// The key that makes a later message replace an earlier one.
     pub collapse_key: Option<String>,
+    /// The tag that makes a later shown notification replace an earlier one.
+    pub tag: Option<String>,
     /// The seconds that the service keeps the message for a device that is off.
     pub ttl_seconds: Option<u32>,
 }
@@ -81,8 +85,47 @@ impl fmt::Debug for AppPushRequest {
     }
 }
 
-/// The answer of a send.
+/// The end of the send to one device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushResult {
+    /// The service took the message.
+    Sent,
+    /// The message did not reach the service, or the service did not take it.
+    Failed,
+    /// The service calls the token invalid.
+    Gone,
+}
+
+/// One device of a send. It holds no token. `Debug` prints no id.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppPushDevice {
+    /// The id of the device row.
+    pub id: String,
+    /// The id of its user.
+    pub user: String,
+    /// `ios`, `android` or `unknown`.
+    pub platform: &'static str,
+    /// What became of the message.
+    pub result: PushResult,
+    /// The fixed word of the failure, or `unregistered` or `bad_token`; `None` for `Sent`.
+    pub reason: Option<&'static str>,
+    /// True when this call disabled the row.
+    pub disabled: bool,
+}
+
+impl fmt::Debug for AppPushDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppPushDevice")
+            .field("platform", &self.platform)
+            .field("result", &self.result)
+            .field("reason", &self.reason)
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer of a send.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPushCounts {
     /// The devices that the service took the message for.
     pub sent: u32,
@@ -90,6 +133,8 @@ pub struct AppPushCounts {
     pub failed: u32,
     /// The devices that the service disabled in this call.
     pub disabled: u32,
+    /// Each device that the send tried, in the order in which the devices were read.
+    pub devices: Vec<AppPushDevice>,
 }
 
 /// A refusal: a code that server code sees and a message with no value.
@@ -109,7 +154,13 @@ pub type AppPushFuture = Pin<Box<dyn Future<Output = Result<AppPushCounts, AppPu
 pub trait AppPush: Send + Sync {
     /// Sends one message.
     fn send(&self, request: AppPushRequest) -> AppPushFuture;
+
+    /// Removes the devices that `target` names.
+    fn remove(&self, target: AppPushTarget) -> AppPushRemoveFuture;
 }
+
+/// The work of one remove: how many devices went.
+pub type AppPushRemoveFuture = Pin<Box<dyn Future<Output = Result<u64, AppPushRefusal>> + Send + 'static>>;
 
 /// A request that passed the checks that need no service: the work that answers it.
 pub(crate) type Work = Pin<Box<dyn Future<Output = String> + Send>>;
@@ -210,13 +261,32 @@ fn read(text: &str) -> Result<AppPushRequest, String> {
         badge: count(&json, "badge")?,
         sound: optional_text(&json, "sound", MAX_SOUND_BYTES)?,
         collapse_key: optional_text(&json, "collapseKey", MAX_COLLAPSE_KEY_BYTES)?,
+        tag: optional_text(&json, "tag", MAX_TAG_BYTES)?,
         ttl_seconds: count(&json, "ttlSeconds")?,
     })
 }
 
 /// The answer of a send.
 fn counts_answer(counts: &AppPushCounts) -> String {
-    json!({ "sent": counts.sent, "failed": counts.failed, "disabled": counts.disabled }).to_string()
+    let devices: Vec<Value> = counts.devices.iter().map(device_answer).collect();
+    json!({ "sent": counts.sent, "failed": counts.failed, "disabled": counts.disabled, "devices": devices }).to_string()
+}
+
+/// One entry of `devices`.
+fn device_answer(device: &AppPushDevice) -> Value {
+    let result = match device.result {
+        PushResult::Sent => "sent",
+        PushResult::Failed => "failed",
+        PushResult::Gone => "gone",
+    };
+    json!({
+        "id": device.id,
+        "user": device.user,
+        "platform": device.platform,
+        "result": result,
+        "reason": device.reason,
+        "disabled": device.disabled,
+    })
 }
 
 /// Checks the request `text` of `push.send` and gives the work that answers it, or the answer of a refusal.
@@ -233,6 +303,26 @@ pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result
         let _held = permit;
         match push.send(request).await {
             Ok(counts) => counts_answer(&counts),
+            Err(refusal) => error_message(refusal.code, &refusal.message),
+        }
+    }))
+}
+
+/// Checks the request `text` of `push.removeDevices` and gives the work that answers it, or the answer of a refusal. It
+/// takes one of the in-flight permits of the call, as `push.send`.
+pub(crate) fn prepare_remove(text: &str, context: &SideContext, taken: Taken) -> Result<Work, String> {
+    let Some(push) = context.push.clone() else { return Err(unavailable_here("push needs a server".to_string())) };
+    let Some(json) = ferrobase_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+        return Err(invalid("a remove request is a JSON object"));
+    };
+    let target = target(&json)?;
+    let permit = taken.ok_or_else(|| {
+        error_message("limit_exceeded", "a call has too many sends, mails or fetches in flight: wait for one to end before the next remove")
+    })?;
+    Ok(Box::pin(async move {
+        let _held = permit;
+        match push.remove(target).await {
+            Ok(removed) => json!({ "removed": removed }).to_string(),
             Err(refusal) => error_message(refusal.code, &refusal.message),
         }
     }))

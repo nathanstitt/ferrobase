@@ -173,7 +173,10 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
                 .map_err(|source| DdlError::Literal { table: table.to_string(), field: name.to_string(), source })?;
             Some(format!("{column} IN ({})", values.join(", ")))
         }
-        FieldType::Json => Some(format!("json_valid({column})")),
+        FieldType::Json => Some(match field.max_bytes {
+            Some(max) => format!("json_valid({column}) AND octet_length({column}) <= {max}"),
+            None => format!("json_valid({column})"),
+        }),
         FieldType::Int => Some(range_check(&column, MAX_INT)),
         FieldType::Date => Some(range_check(&column, MAX_DATE)),
         // A file id is a ULID of 26 characters; there is no foreign key, as a file is not a row of a collection.

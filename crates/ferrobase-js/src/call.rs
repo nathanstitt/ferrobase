@@ -19,7 +19,7 @@ pub enum RuntimeKind {
     Shared {
         /// The most runtimes of the thread at one time.
         calls: usize,
-        /// The memory limit of the runtime of one call, in bytes.
+        /// The memory of one call, in bytes: the memory limit of its runtime above the loaded size.
         call_memory_bytes: usize,
         /// The longest time that JS of one call runs with no wait.
         turn_limit: Duration,
@@ -83,6 +83,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The build hook of a package.
+    Build {
+        /// The index of the registration.
+        index: usize,
+    },
     /// The handlers of a JS listener (`onConnect` and `onFrame`; the input says which).
     Listener {
         /// The index of the registration.
@@ -108,6 +113,7 @@ impl CallTarget {
             CallTarget::Registry { index } => ("registry", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
             CallTarget::Seed { index } => ("seed", index),
+            CallTarget::Build { index } => ("build", index),
             CallTarget::Listener { index } => ("listener", index),
         }
     }

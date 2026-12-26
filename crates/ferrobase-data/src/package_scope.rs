@@ -321,6 +321,8 @@ impl PackageDb {
         // The JS guards (with a session), then the guards of the Rust packages (plan dav-4, Task 3c).
         let guards = self.database.write_guards();
         if session.is_some() || guards.covers(&ops) {
+            // A value above its `maxBytes` is refused here, before a guard gets a copy of it.
+            self.database.check_max_bytes(&ops)?;
             // An insert has no `old` record; a row that the user cannot read is `None` too.
             let read = self.database.guard_read(user, &ops, session.as_deref()).map_err(|error| match error {
                 QueryError::Stopped => WriteError::Busy,

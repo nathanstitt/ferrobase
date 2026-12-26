@@ -13,8 +13,9 @@ use std::time::Duration;
 use ferrobase_data::departures::WatchError;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
-    Authority, Busy, ByteStop, CollectionName, Database, Durability, HookSession, NoServerCode, Op, Options, PackageAccess, PackageName,
-    Peers, QueryError, Row, RowId, Schema, ServerCode, User, Value, WriteError, test_id, test_user,
+    Authority, Busy, ByteStop, CollectionName, Database, Durability, HookCall, HookDeadline, HookOutcome, HookReply, HookSession,
+    HookTable, NoServerCode, Op, Options, PackageAccess, PackageName, Peers, QueryError, Row, RowId, Schema, ServerCode, TxServer, User,
+    Value, WriteError, test_id, test_user,
 };
 use ferrobase_js::{Cardinality, PackageSecretError, PackageSecrets, RegistryDecl, RegistryForm, RegistryValue, ValueFault};
 use ferrobase_packages::package_data::{
@@ -28,7 +29,7 @@ const CORE: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{},"in
 
 /// `crm/deals`: a user reads, creates, updates and deletes the deals that they own.
 const CRM: &str = r#"{"formatVersion":6,"collections":{"deals":{
-    "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true}},
+    "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true,"maxBytes":2000}},
     "indexes":[{"fields":["owner"],"unique":false}],
     "rules":{
         "read":{"owner":{"_eq":{"_user":"id"}}},
@@ -504,6 +505,55 @@ fn p7_changes_follow_the_address_check() {
     assert_eq!(changes.horizon("other/things", "owner").err(), refused);
     assert!(changes.horizon("crm/deals", "owner").unwrap().is_some());
     assert!(changes.database_id().is_ok());
+}
+
+/// A session with no hooks: its guard is that of `CountedGuard`.
+struct EmptySession(HookTable);
+
+impl HookSession for EmptySession {
+    fn table(&self) -> &HookTable {
+        &self.0
+    }
+
+    fn call(&mut self, _: HookCall, _: &mut dyn TxServer, _: HookDeadline) -> HookOutcome {
+        HookOutcome { reply: Ok(HookReply::Done), cpu: Duration::ZERO }
+    }
+}
+
+/// Server code with a session, whose guard counts its calls.
+struct CountedGuard(Arc<AtomicUsize>);
+
+impl ServerCode for CountedGuard {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(Some(Box::new(EmptySession(HookTable::default()))))
+    }
+
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &ferrobase_data::Origin, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// A write of a Rust package for a user above `maxBytes` (`title` of `crm/deals`: 2,000 bytes) is refused before the guard
+/// gets the value. The write at the limit proves that the guard runs.
+#[test]
+fn a_user_write_above_max_bytes_runs_no_guard() {
+    let fx = open();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let code: CodeSource = Arc::new(move || Some(Arc::new(CountedGuard(counted.clone())) as Arc<dyn ServerCode>));
+    let data = context_with(&fx, "crm", code, no_entries()).as_user(alice()).unwrap();
+    let titled = |name: &str, bytes: usize| {
+        let mut deal = deal(name, &alice());
+        deal.insert("title".into(), text(&"x".repeat(bytes)));
+        deal
+    };
+
+    let refused = data.insert("crm/deals", titled("d-long", 2001));
+    assert!(matches!(refused, Err(DataError::Validation { .. })), "{refused:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(data.insert("crm/deals", titled("d-fits", 2000)).is_ok());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 /// Server code whose session and guards are of the generation `.0` (as `LiveCode` gives `pinned`).

@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema};
-use ferrobase_js::push::{AppPush, AppPushCounts, AppPushFuture, AppPushRequest, AppPushTarget};
+use ferrobase_js::push::{
+    AppPush, AppPushCounts, AppPushDevice, AppPushFuture, AppPushRemoveFuture, AppPushRequest, AppPushTarget, PushResult,
+};
 use ferrobase_js::{Pool, PoolDataSteps, PoolError, PoolSettings};
 use ferrobase_migrate::{DataStep, Direction};
 use serde_json::{Value, json};
@@ -48,11 +50,21 @@ struct RecordingPush {
     arrivals: watch::Sender<usize>,
     /// While false, a send does not end until the test opens the gate.
     gate: watch::Sender<bool>,
+    /// The device list of each answer.
+    devices: Mutex<Vec<AppPushDevice>>,
+    /// The target of each remove.
+    removes: Mutex<Vec<AppPushTarget>>,
 }
 
 impl Default for RecordingPush {
     fn default() -> Self {
-        Self { requests: Mutex::default(), arrivals: watch::channel(0).0, gate: watch::channel(true).0 }
+        Self {
+            requests: Mutex::default(),
+            arrivals: watch::channel(0).0,
+            gate: watch::channel(true).0,
+            devices: Mutex::default(),
+            removes: Mutex::default(),
+        }
     }
 }
 
@@ -64,11 +76,20 @@ impl AppPush for RecordingPush {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner).push(request);
         self.arrivals.send_modify(|count| *count += 1);
         let mut gate = self.gate.subscribe();
+        let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner).clone();
         Box::pin(async move {
             // The sender lives as long as the service, which outlives each call.
             let _ = gate.wait_for(|open| *open).await;
-            Ok(AppPushCounts { sent, failed: 0, disabled: 0 })
+            Ok(AppPushCounts { sent, failed: 0, disabled: 0, devices })
         })
+    }
+
+    fn remove(&self, target: AppPushTarget) -> AppPushRemoveFuture {
+        let removed = match &target {
+            AppPushTarget::Users(ids) | AppPushTarget::Devices(ids) => u64::try_from(ids.len()).unwrap_or(u64::MAX),
+        };
+        self.removes.lock().unwrap_or_else(PoisonError::into_inner).push(target);
+        Box::pin(async move { Ok(removed) })
     }
 }
 
@@ -158,7 +179,7 @@ async fn send_to_users() {
         jobs.define('j', async () => push.send({{ users: ['{U1}', '{U2}'], title: 'Hi', data: {{ room: 'r1' }}, badge: 2, ttlSeconds: 60 }}))
         "
     ));
-    assert_eq!(server.json("j", "{}").await, json!({ "sent": 2, "failed": 0, "disabled": 0 }));
+    assert_eq!(server.json("j", "{}").await, json!({ "sent": 2, "failed": 0, "disabled": 0, "devices": [] }));
     let recorded = server.push.recorded();
     assert_eq!(recorded.len(), 1);
     let expected = AppPushRequest {
@@ -169,9 +190,32 @@ async fn send_to_users() {
         badge: Some(2),
         sound: None,
         collapse_key: None,
+        tag: None,
         ttl_seconds: Some(60),
     };
     assert_eq!(recorded[0], expected);
+}
+
+/// G109: the tag reaches the service; a tag that is not a text, or is too long, is refused before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tag_reaches_the_service() {
+    let server = server(&format!(
+        r"
+        const attempt = async (options) => {{
+            try {{ await push.send({{ users: ['{U1}'], title: 'Hi', ...options }}); return 'sent' }} catch (error) {{ return `${{error.name}}:${{error.code}}` }}
+        }}
+        jobs.define('refused', async () => [
+            await attempt({{ tag: 5 }}),
+            await attempt({{ tag: 'x'.repeat(65) }}),
+        ])
+        jobs.define('tag', async () => [await attempt({{ tag: 'chat-1' }}), await attempt({{ tag: 'x'.repeat(64) }})])
+        "
+    ));
+    assert_eq!(server.json("refused", "{}").await, json!(vec!["FerrobaseError:invalid_request"; 2]));
+    assert!(server.push.recorded().is_empty(), "a refused send reached the service");
+    assert_eq!(server.json("tag", "{}").await, json!(["sent", "sent"]));
+    let tags: Vec<Option<String>> = server.push.recorded().into_iter().map(|request| request.tag).collect();
+    assert_eq!(tags, vec![Some("chat-1".to_string()), Some("x".repeat(64))]);
 }
 
 /// J2, the JS half and the checks of Rust that a JS call can reach.
@@ -278,7 +322,7 @@ async fn no_to_json_rewrites_the_request() {
     ));
     let tampered = server.json("j", &json!({ "tamper": true }).to_string()).await;
     assert!(tampered[0].as_str().unwrap().contains("\"op\":\"push.send\""), "the tamper is in effect: {tampered}");
-    assert_eq!(tampered[1], json!({ "sent": 1, "failed": 0, "disabled": 0 }));
+    assert_eq!(tampered[1], json!({ "sent": 1, "failed": 0, "disabled": 0, "devices": [] }));
     let twin = server.json("j", &json!({ "tamper": false }).to_string()).await;
     assert_eq!(twin[1], tampered[1]);
     let recorded = server.push.recorded();
@@ -397,9 +441,72 @@ async fn no_service() {
     assert_eq!(server.json("j", "{}").await, json!("unavailable_here:push needs a server"));
 }
 
-/// The answer has the three counts, in this order.
+/// `push.removeDevices`: exactly one of `users` and `devices`, the counts of `send`, and refused where `send` is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_answer_is_the_three_counts() {
+async fn remove_devices() {
+    let server = server(&format!(
+        r"
+        const code = async (run) => {{ try {{ return await run() }} catch (error) {{ return error.code ?? String(error) }} }}
+        const id = (i) => '01ARZ3NDEKTSV4RRFFQ6' + String(1000000 + i).slice(1)
+        const ids = (n) => Array.from({{ length: n }}, (_, i) => id(i))
+        const remove = (options) => code(() => push.removeDevices(options))
+        jobs.define('good', async () => [await remove({{ users: ['{U1}', '{U2}'] }}), await remove({{ devices: ids(500) }})])
+        jobs.define('refused', async () => [
+            await remove({{ users: ['{U1}'], devices: ['{U2}'] }}),
+            await remove({{}}),
+            await remove({{ users: [] }}),
+            await remove({{ users: ids(101) }}),
+            await remove({{ devices: ids(501) }}),
+            await remove({{ users: ['x'] }}),
+            await remove({{ users: ['{U1}', '{U1}'] }}),
+            await remove({{ users: ['{U1}'], title: 't' }}),
+            await remove(null),
+        ])
+        jobs.define('tx', async () => code(() => db.transaction(async () => push.removeDevices({{ users: ['{U1}'] }}))))
+        hooks.before('notes/notes', 'create', async () => {{
+            throw reject('seen', await remove({{ users: ['{U1}'] }}))
+        }})
+        jobs.define('hook', async () => {{
+            try {{ await db.create('notes/notes', {{}}); return 'created' }} catch (error) {{ return `${{error.code}}:${{error.reason}}:${{error.message}}` }}
+        }})
+        "
+    ));
+    assert_eq!(server.json("refused", "{}").await, json!(vec!["invalid_request"; 9]));
+    assert_eq!(server.json("tx", "{}").await, json!("unavailable_here"));
+    let hook = server.json("hook", "{}").await;
+    assert!(hook.as_str().unwrap().starts_with("rejected:seen:unavailable_here"), "{hook}");
+    let removes = || server.push.removes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(removes().is_empty(), "a refused remove reached the service");
+
+    assert_eq!(server.json("good", "{}").await, json!([{ "removed": 2 }, { "removed": 500 }]));
+    let removes = removes();
+    assert_eq!(removes.len(), 2);
+    assert_eq!(removes[0], AppPushTarget::Users(vec![U1.to_string(), U2.to_string()]));
+    assert!(server.push.recorded().is_empty(), "a remove is no send");
+
+    let timer = TestTimer::held();
+    let Err(error) = start_pool(&format!("await push.removeDevices({{ users: ['{U1}'] }})\njobs.define('j', () => 1)\n"), &timer) else {
+        panic!("a module that calls push.removeDevices at its load started")
+    };
+    assert!(error.to_string().contains("push.removeDevices does not work here"), "{error}");
+
+    let body = format!(
+        "import {{ __registerMigrationStep, push }} from 'ferrobase:server'
+__registerMigrationStep('notes/0002_a', async () => {{ await push.removeDevices({{ users: ['{U1}'] }}) }})
+"
+    );
+    let (pool, _timer) = support::pool_timed(&body, support::pool_settings(2));
+    pool.attach_push(Arc::new(RecordingPush::default()));
+    let mut steps = PoolDataSteps { pool: pool.clone(), limit: Duration::from_secs(3600) };
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
+    let error = tokio::task::block_in_place(|| steps.run(&conn, &PackageName::parse("notes").unwrap(), "0002_a", Direction::Up));
+    let error = error.unwrap_err();
+    assert!(error.contains("push.removeDevices does not work here"), "{error}");
+}
+
+/// The answer has the three counts and the devices, in this order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_is_the_counts_and_the_devices() {
     let server = server(&format!(
         r"
         jobs.define('j', async () => {{
@@ -408,5 +515,46 @@ async fn the_answer_is_the_three_counts() {
         }})
         "
     ));
-    assert_eq!(server.json("j", "{}").await, json!([["sent", "failed", "disabled"], 1]));
+    assert_eq!(server.json("j", "{}").await, json!([["sent", "failed", "disabled", "devices"], 1]));
+}
+
+/// G110: each device of the service reaches the app as plain values, with the word of each platform and result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_has_the_devices_of_the_service() {
+    let server = server(&format!(
+        r"
+        jobs.define('j', async () => {{
+            const answer = await push.send({{ users: ['{U1}'] }})
+            return [answer.devices, answer.devices.map((device) => Object.keys(device))]
+        }})
+        "
+    ));
+    let device = |id: &str, platform, result, reason, disabled| AppPushDevice {
+        id: id.to_string(),
+        user: U1.to_string(),
+        platform,
+        result,
+        reason,
+        disabled,
+    };
+    *server.push.devices.lock().unwrap_or_else(PoisonError::into_inner) = vec![
+        device(U1, "ios", PushResult::Sent, None, false),
+        device(U2, "android", PushResult::Failed, Some("timeout"), false),
+        device(U1, "unknown", PushResult::Gone, Some("bad_token"), true),
+    ];
+    let entry = |id: &str, platform: &str, result: &str, reason: Value, disabled: bool| json!({ "id": id, "user": U1, "platform": platform, "result": result, "reason": reason, "disabled": disabled });
+    let answer = server.json("j", "{}").await;
+    assert_eq!(
+        answer[0],
+        json!([
+            entry(U1, "ios", "sent", Value::Null, false),
+            entry(U2, "android", "failed", json!("timeout"), false),
+            entry(U1, "unknown", "gone", json!("bad_token"), true),
+        ])
+    );
+    for keys in answer[1].as_array().unwrap() {
+        let mut keys: Vec<&str> = keys.as_array().unwrap().iter().map(|key| key.as_str().unwrap()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["disabled", "id", "platform", "reason", "result", "user"]);
+    }
 }

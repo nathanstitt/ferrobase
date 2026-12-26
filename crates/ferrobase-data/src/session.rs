@@ -95,6 +95,11 @@ pub enum WriteSource {
     /// A write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write, whatever
     /// that write was.
     Hook,
+    /// The commit of a user delete (the offboard write), as its `after` hooks see it, for each row of that commit: the
+    /// users row, each reassigned row, each write of the offboard hooks and of their nested hooks, and each removed group
+    /// membership. Only `Database::offboard_write*` makes it, for the commit event only. The
+    /// writes of such an `after` run are `Server`, as for any run.
+    Offboard,
 }
 
 /// The operation of a record write, as a hook registration names it.
@@ -295,8 +300,11 @@ pub enum Limit {
     Commit,
     /// All `before` and `beforeCommit` hooks of one transaction.
     Transaction,
-    /// The limit of `db.transaction`.
+    /// The limit of `db.transaction`: the CPU time of the transaction, and the wall end of the raw statements and the
+    /// reads that take this limit.
     DbTransaction,
+    /// The wall backstop of `db.transaction`: how long one transaction can hold the single writer.
+    DbTransactionWall,
     /// The guards of one op, together.
     Guard,
     /// The guards of one batch, together.
@@ -312,8 +320,8 @@ pub enum Limit {
 }
 
 impl Limit {
-    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch`,
-    /// `seat`, `hook_wall` or `read_statement`.
+    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `db_transaction_wall`,
+    /// `guard`, `guard_batch`, `seat`, `hook_wall` or `read_statement`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -321,12 +329,31 @@ impl Limit {
             Limit::Commit => "commit",
             Limit::Transaction => "transaction",
             Limit::DbTransaction => "db_transaction",
+            Limit::DbTransactionWall => "db_transaction_wall",
             Limit::Guard => "guard",
             Limit::GuardBatch => "guard_batch",
             Limit::Seat => "seat",
             Limit::HookWall => "hook_wall",
             Limit::ReadStatement => "read_statement",
         }
+    }
+}
+
+/// The kind of operation that a limit ended: the message of `hook_timeout` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    /// A read that is no part of a write: a read as a user, or a read request of an explicit transaction.
+    Read,
+    /// A write, its hooks and guards, and each request that can change data.
+    Write,
+}
+
+impl std::fmt::Display for OpKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OpKind::Read => "read",
+            OpKind::Write => "write",
+        })
     }
 }
 
@@ -380,6 +407,11 @@ pub enum HookError {
         /// The message.
         message: String,
     },
+    /// An uncaught `row_too_large` error of a database call: the write of the hook's row is above the store limit.
+    RowTooLarge {
+        /// The largest field of that row, when one is known.
+        field: Option<String>,
+    },
     /// Any other throw with no stack, or a wrong return value. The text is for the log only.
     Failed(String),
     /// Any other throw of a value with a stack. The texts are for the log only: the log event of the failure has the
@@ -427,6 +459,17 @@ pub fn hook_wall_default(transaction: Duration) -> Duration {
     transaction
 }
 
+/// The smallest default of the wall backstop of `db.transaction`.
+const TRANSACTION_WALL: Duration = Duration::from_secs(3);
+
+/// The default of the wall backstop of `db.transaction` (`serverCode.transactionWallLimitMs`) for the transaction limit
+/// `limit`: 3 s, or the limit when that is longer, so that a raised limit never gets a backstop below it (which the
+/// core refuses). The core and the router read this one rule.
+#[must_use]
+pub fn transaction_wall_default(limit: Duration) -> Duration {
+    TRANSACTION_WALL.max(limit)
+}
+
 /// The time limits of hooks and the hook depth (spec section 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookLimits {
@@ -439,8 +482,12 @@ pub struct HookLimits {
     /// The wall time of all outermost `before` and `beforeCommit` hooks of one transaction (the wall limit for hooks):
     /// the backstop of the limits that count CPU time.
     pub wall: Duration,
-    /// The limit of `db.transaction`, from "begun" to the commit.
+    /// The limit of `db.transaction`: the CPU time of the writer thread from "begun" to the commit, and of the JS turns
+    /// of the call that holds the transaction. Also the wall time of a raw statement and of a read that take it.
     pub db_transaction: Duration,
+    /// The wall backstop of one `db.transaction`, from "begun" to the commit: how long it can hold the single writer.
+    /// Read it with [`HookLimits::transaction_wall`].
+    pub db_transaction_wall: Duration,
     /// The guards of one op, together.
     pub guard: Duration,
     /// The deepest hook chain: a write at a greater depth fails.
@@ -460,11 +507,20 @@ impl Default for HookLimits {
             transaction: Duration::from_secs(5),
             wall: Duration::from_secs(5),
             db_transaction: Duration::from_secs(1),
+            db_transaction_wall: TRANSACTION_WALL,
             guard: Duration::from_millis(100),
             depth: 8,
             read_statement: crate::user_read::MAX_READ_TIMEOUT,
             read_hold_max: Duration::from_secs(600),
         }
+    }
+}
+
+impl HookLimits {
+    /// The wall backstop of `db.transaction` that the writer and the pool use: never below the limit itself.
+    #[must_use]
+    pub fn transaction_wall(&self) -> Duration {
+        self.db_transaction_wall.max(self.db_transaction)
     }
 }
 
@@ -483,13 +539,14 @@ pub struct DbError {
 
 impl From<&WriteError> for DbError {
     /// For `hook_timeout`, `reason` is the limit that ended (`Limit::as_str`), so that server code can tell the
-    /// limit of `db.transaction` from a hook limit. A client does not get it (spec section 14.2).
+    /// limit of `db.transaction` from a hook limit. A client gets the same name in the `reason` of its write error.
     fn from(error: &WriteError) -> DbError {
-        let reason = match error {
-            WriteError::HookTimeout { limit } => Some(limit.as_str().to_string()),
-            _ => error.reason().map(str::to_string),
-        };
-        DbError { code: error.code(), message: error.to_string(), field: error.field().map(str::to_string), reason }
+        DbError {
+            code: error.code(),
+            message: error.to_string(),
+            field: error.field().map(str::to_string),
+            reason: error.reason().map(str::to_string),
+        }
     }
 }
 
@@ -624,6 +681,15 @@ pub enum TxRequest {
         /// The number of the run in `_seed_runs`.
         run: i64,
     },
+    /// The end of a build hook (`hooks.build`): sets the done-mark of `package` at `build_id` in the open transaction, so
+    /// the mark and the work of the hook commit together. The answer is [`TxReply::Done`]. A guard gets
+    /// `unavailable_here`; only the call of a build hook makes it.
+    BuildDone {
+        /// The package of the hook.
+        package: PackageName,
+        /// The build whose hook ran.
+        build_id: String,
+    },
     /// `tx.audit.event` (design `docs/specs/2026-12-22-audit-core-design.md`, section 12): the event joins the commit of
     /// the explicit transaction, and its row is written with that commit, or not at all. The answer is [`TxReply::Done`];
     /// a bad collection and more events than one commit holds get `audit_event`, and the transaction goes on. A hook and a
@@ -641,6 +707,69 @@ pub enum TxRequest {
     },
     /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
     Rollback,
+    /// A record write of the transaction of a job run again, with the creates of an id of the run whose row an earlier
+    /// run made: the hash of the key is of `write` as the code sent it, and then each of those creates updates its row.
+    JobWrite {
+        /// The `Write`.
+        write: Box<TxRequest>,
+        /// The places of those creates in its ops.
+        as_updates: Vec<usize>,
+    },
+    /// The first request of the transaction of a job run at an order number (G130): the writer keeps the hash of each
+    /// write and of the authority of each read for its key. When the key is stored (a run again), a delete that the
+    /// first run made of a row that is gone does nothing. The answer is [`TxReply::Allowed`]: true for a run again, also for a key that the commit replaces.
+    JobBegin {
+        /// The key of the transaction.
+        key: crate::write_key::JobWriteKey,
+    },
+    /// Before the commit of such a transaction: compares its writes with the stored key. The answer is
+    /// [`TxReply::JobChecked`].
+    JobCheck {
+        /// The key of the transaction.
+        key: crate::write_key::JobWriteKey,
+    },
+}
+
+/// What the key of a `db.transaction` of a job run says about the writes of its run again (G130).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobChecked {
+    /// The key is not stored: commit with it.
+    New,
+    /// The stored transaction wrote nothing: commit, and replace its key.
+    Fresh,
+    /// The same hash is stored: roll back. The answer is the stored JSON text of the result of the callback.
+    Same(String),
+    /// The same hash is stored with a refusal: roll back and give it.
+    Refused(DbError),
+    /// Another hash is stored: the run diverged. Commit, and replace the key.
+    Differs,
+}
+
+impl TxRequest {
+    /// The kind of the request. A raw statement can change data, so it counts as a write.
+    #[must_use]
+    pub fn op_kind(&self) -> OpKind {
+        match self {
+            TxRequest::Get { .. }
+            | TxRequest::Find { .. }
+            | TxRequest::Aggregate { .. }
+            | TxRequest::Check { .. }
+            | TxRequest::SeedOwned { .. }
+            | TxRequest::JobBegin { .. }
+            | TxRequest::JobCheck { .. } => OpKind::Read,
+            TxRequest::Kv(op) if !op.writes() => OpKind::Read,
+            TxRequest::Write { .. }
+            | TxRequest::JobWrite { .. }
+            | TxRequest::Sql { .. }
+            | TxRequest::Enqueue(_)
+            | TxRequest::Kv(_)
+            | TxRequest::SeedMark { .. }
+            | TxRequest::BuildDone { .. }
+            | TxRequest::AuditEvent(_)
+            | TxRequest::Commit { .. }
+            | TxRequest::Rollback => OpKind::Write,
+        }
+    }
 }
 
 /// The answer to a [`TxRequest`].
@@ -668,6 +797,8 @@ pub enum TxReply {
     /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
     /// survives a crash of the process; a power loss can lose it (spec section 8.10).
     Committed(u64),
+    /// The answer of `JobCheck`.
+    JobChecked(JobChecked),
     /// The request failed.
     Failed(DbError),
 }
@@ -798,10 +929,14 @@ pub fn write_error(error: HookError, (cpu, wall): (Limit, Limit), collection: &C
             field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
         },
         HookError::Denied => WriteError::Forbidden,
+        HookError::RowTooLarge { field } => WriteError::RowTooLarge {
+            collection: collection.clone(),
+            field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
+        },
         HookError::Failed(text) => WriteError::ServerError(text),
         HookError::Threw { message, stack } => WriteError::ServerError(format!("{message}\n{stack}")),
         HookError::OutOfMemory => WriteError::ServerError("out of memory".into()),
-        HookError::Timeout(TimeoutKind::Cpu) => WriteError::HookTimeout { limit: cpu },
-        HookError::Timeout(TimeoutKind::Wall) => WriteError::HookTimeout { limit: wall },
+        HookError::Timeout(TimeoutKind::Cpu) => WriteError::HookTimeout { limit: cpu, op: OpKind::Write },
+        HookError::Timeout(TimeoutKind::Wall) => WriteError::HookTimeout { limit: wall, op: OpKind::Write },
     }
 }

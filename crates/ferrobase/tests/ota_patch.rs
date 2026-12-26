@@ -254,9 +254,151 @@ fn ota_patch_writes_the_file_and_prints_the_lines() {
     assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode, "a second run wrote the file again");
 
     // A file with other bytes is written again.
-    std::fs::write(&file, "old\n").unwrap();
+    std::fs::write(&file, old_owned_section(ANDROID_LAUNCHER)).unwrap();
     assert_eq!(run(&["ota", "patch", "--app", text(&app)]).status.code(), Some(0));
     assert!(std::fs::read(&file).unwrap() == PATCH.as_bytes());
+}
+
+/// The path of the Android launcher, the first file of the embedded patch.
+const ANDROID_LAUNCHER: &str = "android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt";
+
+/// The section (`diff --git a/<path> b/<path>` to the next one) of `path` in the embedded patch.
+fn embedded_section(path: &str) -> String {
+    let head = format!("diff --git a/{path} b/{path}\n");
+    let start = PATCH.find(&head).unwrap_or_else(|| panic!("the patch has no section for {path}"));
+    let body = start + head.len();
+    let end = PATCH[body..].find("\ndiff --git ").map_or(PATCH.len(), |at| body + at + 1);
+    PATCH[start..end].to_string()
+}
+
+/// The section of `path` as an older ferrobase wrote it: one more added line.
+fn old_owned_section(path: &str) -> String {
+    let section = embedded_section(path);
+    assert!(section.contains("\n+"), "{path}");
+    section.replacen("\n+", "\n+// an older ferrobase\n+", 1)
+}
+
+/// A section of the app for a file of One that the ferrobase patch does not change.
+fn app_section(path: &str) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,2 @@\n export const foo = 1\n+export const bar = 2\n"
+    )
+}
+
+/// The paths of the lines `warning: replaced <path> ...` of stderr.
+fn replaced_paths(output: &Output) -> std::collections::BTreeSet<String> {
+    stderr(output)
+        .lines()
+        .filter_map(|line| line.strip_prefix("warning: replaced "))
+        .map(|rest| rest.split(' ').next().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Task 26: the README part "Do not edit the files of the ferrobase patch" names each file of the embedded patch.
+#[test]
+fn the_readme_lists_each_file_of_the_patch() {
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")).unwrap();
+    let start = readme.find("**Do not edit the files of the ferrobase patch.**").expect("the README has the part");
+    let part = &readme[start..start + readme[start..].find("\n\n").unwrap_or(readme.len() - start)];
+    for line in PATCH.lines().filter_map(|line| line.strip_prefix("diff --git a/")) {
+        let path = line.split(' ').next().unwrap();
+        assert!(part.contains(&format!("`{path}`")), "the README part does not name {path}");
+    }
+}
+
+/// Task 26: `ota patch` keeps the sections of the files that the ferrobase patch does not change, byte for byte and
+/// in path order after the embedded sections, and names each kept path.
+#[test]
+fn ota_patch_keeps_the_apps_own_hunks() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    std::fs::create_dir_all(app.join("patches")).unwrap();
+    let file = app.join(PATCH_FILE);
+    let (esm, cjs) = (app_section("dist/esm/router/foo.mjs"), app_section("dist/cjs/router/foo.cjs"));
+    // The last section of the old file (the one that sorts first) has no final line end: the new file gives it one.
+    let cjs_bare = cjs.strip_suffix('\n').unwrap();
+    std::fs::write(&file, format!("{}{esm}{cjs_bare}", old_owned_section(ANDROID_LAUNCHER))).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&app)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{PATCH}{cjs}{esm}"), "the embedded patch, then the app's sections");
+    for path in ["dist/esm/router/foo.mjs", "dist/cjs/router/foo.cjs"] {
+        let line = format!("kept {path} (not a file of the ferrobase patch)");
+        assert!(stderr(&output).lines().any(|l| l == line), "no line {line:?}: {}", stderr(&output));
+    }
+    assert!(stdout(&output).starts_with("patchedDependencies:\n"), "{}", stdout(&output));
+
+    // A second run keeps them again and writes nothing.
+    let inode = std::fs::metadata(&file).unwrap().ino();
+    let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode, "a second run wrote the file again");
+    assert!(stderr(&output).contains("kept dist/esm/router/foo.mjs"), "{}", stderr(&output));
+    assert!(replaced_paths(&output).is_empty(), "{}", stderr(&output));
+}
+
+/// Task 26 (owner add): nothing is replaced silently. An owned section that differs from the embedded text gives one
+/// line `warning: replaced <path> ...`; an identical section gives none.
+#[test]
+fn ota_patch_warns_for_each_replaced_owned_section() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    std::fs::create_dir_all(app.join("patches")).unwrap();
+    let file = app.join(PATCH_FILE);
+    std::fs::write(&file, format!("{}{}", old_owned_section(ANDROID_LAUNCHER), embedded_section(LAUNCHERS[0]))).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&app)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(replaced_paths(&output), std::collections::BTreeSet::from([ANDROID_LAUNCHER.to_string()]), "{}", stderr(&output));
+    assert!(std::fs::read(&file).unwrap() == PATCH.as_bytes());
+}
+
+/// Task 26: a patch file that cannot be split into file sections is refused (`patch_unreadable`) and is not changed.
+#[test]
+fn ota_patch_refuses_an_unreadable_patch_file() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    std::fs::create_dir_all(app.join("patches")).unwrap();
+    let file = app.join(PATCH_FILE);
+    let router = app_section("dist/esm/router/foo.mjs");
+    let cases: [Vec<u8>; 4] = [
+        [b"\xff\xfe".as_slice(), router.as_bytes()].concat(),
+        format!("old\n{router}").into_bytes(),
+        b"mine".to_vec(),
+        router.replacen("b/dist/esm/router/foo.mjs", "b/dist/esm/router/bar.mjs", 1).into_bytes(),
+    ];
+    for bytes in cases {
+        std::fs::write(&file, &bytes).unwrap();
+        let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+        assert_eq!(error_code(&output), "patch_unreadable", "{:?}", String::from_utf8_lossy(&bytes));
+        assert!(stderr(&output).contains(PATCH_FILE), "{}", stderr(&output));
+        assert!(std::fs::read(&file).unwrap() == bytes, "a refused file was changed");
+        assert_eq!(std::fs::read_dir(app.join("patches")).unwrap().count(), 1, "no temporary file is left");
+    }
+    // A file with CRLF line ends names that cause.
+    let crlf = router.replace('\n', "\r\n").into_bytes();
+    std::fs::write(&file, &crlf).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+    assert_eq!(error_code(&output), "patch_unreadable");
+    assert!(stderr(&output).contains("the file has CRLF line ends"), "{}", stderr(&output));
+    assert!(std::fs::read(&file).unwrap() == crlf, "a refused file was changed");
+}
+
+/// Task 26: the mail header of `git format-patch` before the first section is a header, not an unreadable file.
+#[test]
+fn ota_patch_reads_a_git_mail_header() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    std::fs::create_dir_all(app.join("patches")).unwrap();
+    let file = app.join(PATCH_FILE);
+    let router = app_section("dist/esm/router/foo.mjs");
+    let header = "From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001\nFrom: A Person <a@example.com>\nDate: Thu, 24 Dec 2026 09:00:00 -0600\nSubject: [PATCH] the router\n of the app\n\n---\n dist/esm/router/foo.mjs | 1 +\n 1 file changed, 1 insertion(+)\n\n";
+    std::fs::write(&file, format!("{header}{router}")).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&app)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{PATCH}{router}"));
 }
 
 /// Review of Task 16, item 4: in a pnpm workspace the lines name the patch file relative to the workspace root (the
@@ -494,11 +636,12 @@ fn a_read_only_patch_file_of_other_bytes_is_io_error() {
     stand_in_app(&app, &[("one", "2.24.0")]);
     std::fs::create_dir_all(app.join("patches")).unwrap();
     let file = app.join(PATCH_FILE);
-    std::fs::write(&file, "mine").unwrap();
+    let mine = old_owned_section(ANDROID_LAUNCHER);
+    std::fs::write(&file, &mine).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
     let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
     assert_eq!(error_code(&output), "io_error");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
     assert_eq!(std::fs::read_dir(app.join("patches")).unwrap().count(), 1, "no temporary file is left");
 }
 
@@ -538,6 +681,26 @@ fn a_failed_write_leaves_no_temporary_file() {
         .unwrap();
     assert_eq!(error_code(&output), "io_error");
     assert_eq!(std::fs::read_dir(app.join("patches")).unwrap().count(), 0, "a temporary file is left");
+}
+
+/// Task 26 review, M1: the warning `replaced <path>` comes before the write, so a write that fails (here: a file size
+/// limit of 0 bytes) still gives it.
+#[test]
+fn the_replaced_warning_comes_before_the_write() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    std::fs::create_dir_all(app.join("patches")).unwrap();
+    let old = old_owned_section(ANDROID_LAUNCHER);
+    std::fs::write(app.join(PATCH_FILE), &old).unwrap();
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" ota patch --app \"$1\" --json", env!("CARGO_BIN_EXE_ferrobase"), text(&app)])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(error_code(&output), "io_error");
+    assert_eq!(replaced_paths(&output), std::collections::BTreeSet::from([ANDROID_LAUNCHER.to_string()]), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(app.join(PATCH_FILE)).unwrap(), old, "a failed write changed the file");
 }
 
 #[test]

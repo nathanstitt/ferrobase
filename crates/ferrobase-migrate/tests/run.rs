@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ferrobase_data::{PackageName, Schema, test_id};
+use ferrobase_data::{FieldType, PackageName, Schema, test_id};
 use ferrobase_migrate::{
     Decisions, MigrationFile, PackageMigrations, RunError, Shape, ShapeCheckError, check_shape as check_shape_with, checksum, down,
     generate, read_shape, render, run_statements, status, up,
@@ -734,6 +734,29 @@ fn limit_change(old: u32, bytes: usize, new: u32) -> (Connection, Vec<MigrationF
 fn a_lower_max_bytes_with_a_longer_stored_text_fails_the_migration_and_keeps_the_rows() {
     let (mut conn, files) = limit_change(20, 15, 10);
     let before = content(&conn);
+    let error = up(&mut conn, &[notes(files)]).expect_err("a row above the limit");
+    assert!(chain(&error).contains("ck_notes_notes_body"), "{}", chain(&error));
+    assert_eq!(content(&conn), before);
+}
+
+/// The same for a `json` field: its `CHECK` counts the bytes of the stored JSON text.
+#[test]
+fn a_lower_max_bytes_with_a_longer_stored_json_value_fails_the_migration_and_keeps_the_rows() {
+    let json = |max: u32| {
+        let mut schema = limited(max);
+        let notes = schema.collections.iter_mut().find(|(name, _)| name.table() == "notes_notes").expect("notes").1;
+        notes.fields.get_mut("body").expect("body").field_type = FieldType::Json;
+        schema
+    };
+    let first = generated(&json(20), &notes_package());
+    let mut conn = open();
+    up(&mut conn, &[core(vec![generated(&json(20), &PackageName::builtin())]), notes(vec![first.clone()])]).expect("setup");
+    conn.execute(r#"INSERT INTO notes_notes (id, body) VALUES ('06E31000000000000000000000', '"0123456789abc"')"#, []).expect("row");
+    let change = generate(&read_shape(&conn).expect("shape"), &json(10), &notes_package(), &Decisions::default())
+        .expect("generate")
+        .expect("a migration");
+    let before = content(&conn);
+    let files = vec![first, MigrationFile::new("0002_limit.sql", render(&change))];
     let error = up(&mut conn, &[notes(files)]).expect_err("a row above the limit");
     assert!(chain(&error).contains("ck_notes_notes_body"), "{}", chain(&error));
     assert_eq!(content(&conn), before);

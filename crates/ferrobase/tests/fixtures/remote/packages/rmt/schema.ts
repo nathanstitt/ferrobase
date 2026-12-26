@@ -1,6 +1,6 @@
 // The collections of the remote tests: items of one owner with a hidden field, boards that each user lists with a
 // field that only the owner reads, and drops that no user reads.
-import { and, collection, defineSchema, eq, int, or, relation, text, user } from '@ferrobase/client/schema'
+import { and, collection, defineSchema, eq, int, json, or, relation, text, user } from '@ferrobase/client/schema'
 
 export default defineSchema({
     items: collection({
@@ -45,6 +45,7 @@ export default defineSchema({
             title: text({ required: true }),
             owner: relation('users', { required: true, onDelete: 'cascade' }),
             note: text({ maxBytes: 10 }),
+            data: json({ maxBytes: 16 }),
         },
         rules: {
             // A user creates a drop and never reads one.

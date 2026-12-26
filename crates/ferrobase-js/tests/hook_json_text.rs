@@ -267,6 +267,28 @@ hooks.after('notes/notes', 'update', async ({ record, old }) => {
     assert_eq!(mark_titles(&server), [text(&format!("{0}:{0}", stored.len()))]);
 }
 
+/// The same for a 12 MiB field, whose values are not in the row of the run: the hook gets the stored bytes of `old` and
+/// of `record`, and each parses to the whole value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_after_hook_gets_the_stored_text_of_a_12_mib_json_field() {
+    let server = server(
+        "import { jsonBytes } from 'ferrobase:server'
+hooks.after('notes/notes', 'update', async ({ record, old }) => {
+    const bytes = `${jsonBytes(record, 'data')}:${jsonBytes(old, 'data')}`
+    const whole = (row) => row.data.a.length === 12 * 1024 * 1024 && row.data.a === 'x'.repeat(row.data.a.length)
+    await db.create('notes/marks', { title: `${bytes}:${whole(record)}:${whole(old)}` })
+})
+",
+        HookLimits::default(),
+    );
+    let stored = format!(r#"{{ "a" : "{}", "n": 1.50 }}"#, "x".repeat(12 * 1024 * 1024));
+    server.seed("n1", &stored);
+    server.rename("n1", "renamed").unwrap();
+    settle(&server.after_runner()).await;
+    assert!(server.stored_data("n1") == stored, "the stored text changed");
+    assert_eq!(mark_titles(&server), [text(&format!("{0}:{0}:true:true", stored.len()))]);
+}
+
 /// Hooks of `code` for both `before` operations that a hook answers.
 fn before_both(code: &str) -> String {
     format!("hooks.before('notes/notes', 'create', {code})\nhooks.before('notes/notes', 'update', {code})\n")

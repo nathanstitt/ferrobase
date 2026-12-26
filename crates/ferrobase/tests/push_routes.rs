@@ -420,6 +420,33 @@ async fn a_package_session_cannot_use_push_devices() {
     assert_eq!(scene.register(&own, &"cd".repeat(32)).await.status, 200);
 }
 
+/// A device that the route registers is bound to the session, or to the API token, of the request: it goes when that
+/// one ends, and the device of another session stays.
+#[tokio::test]
+async fn a_device_of_the_route_ends_with_its_session_or_token() {
+    let scene = Scene::start(None).await;
+    let a = scene.auth.make_user("member").await;
+    let kept = scene.auth.sign_in(&a).await.access_token;
+    let ended = scene.auth.sign_in(&a).await.access_token;
+    let script = scene.auth.api_token(&a, &["read", "write"]).await;
+    let id_of = |answer: Answer| answer.json["device"]["id"].as_str().unwrap().to_string();
+    let of_kept = id_of(scene.register(&kept, &token()).await);
+    scene.register(&ended, &"cd".repeat(32)).await;
+    let of_script = id_of(scene.register(&script, &"ef".repeat(32)).await);
+
+    let out = scene.auth.http().with_bearer(&ended).post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    let left: std::collections::BTreeSet<String> = scene.ids(&kept).await.into_iter().collect();
+    assert_eq!(left, std::collections::BTreeSet::from([of_kept.clone(), of_script]));
+
+    let listed = scene.auth.http().with_bearer(&kept).get("/api/auth/tokens").await.json();
+    let token_id = listed["tokens"][0]["id"].as_str().expect("the token id");
+    let path = format!("/api/auth/tokens/{token_id}");
+    let revoke = scene.auth.http().with_bearer(&kept).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!(revoke.status, 204, "{revoke:?}");
+    assert_eq!(scene.ids(&kept).await, vec![of_kept]);
+}
+
 /// H6: the scopes of an API token. Register answers the stored row, so it needs `read` and `write`; list needs `read`;
 /// remove needs `write` (fix H ruling R6).
 #[tokio::test]

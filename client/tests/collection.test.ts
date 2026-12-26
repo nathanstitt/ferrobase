@@ -921,7 +921,9 @@ describe('maxBytes of a text field', () => {
         }
     })
 
-    const limited = defineSchema({ things: collection({ fields: { body: text({ maxBytes: 10 }), tiny: text({ maxBytes: 8 }) } }) })
+    const limited = defineSchema({
+        things: collection({ fields: { body: text({ maxBytes: 10 }), tiny: text({ maxBytes: 8 }), data: json({ maxBytes: 10 }) } }),
+    })
 
     function things() {
         const fakes = fakeSockets()
@@ -956,6 +958,21 @@ describe('maxBytes of a text field', () => {
         ])
         expect(outcome).toBeInstanceOf(FerrobaseError)
         expect(outcome).toMatchObject({ code: 'invalid_row', message: `collection "kinds/things": field "body" is ${bytes} bytes of text; the most is 10` })
+        expect(writes(socket)).toEqual([])
+    })
+
+    it('refuses a json value of more bytes of JSON text before a frame is sent', async () => {
+        const { socket, rows } = things()
+        // `["éééé"]`: 8 characters, 12 bytes.
+        const transaction = rows.insert({ id: testId('t1'), data: ['éééé'] })
+        const outcome = await Promise.race([
+            transaction.when('settled').then(
+                () => 'settled',
+                (error: unknown) => error
+            ),
+            socket.sentFrame((frame) => frame.t === 'write').then(() => 'a write frame was sent'),
+        ])
+        expect(outcome).toMatchObject({ code: 'invalid_row', message: 'collection "kinds/things": field "data" is 12 bytes of JSON text; the most is 10' })
         expect(writes(socket)).toEqual([])
     })
 

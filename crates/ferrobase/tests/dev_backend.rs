@@ -1090,6 +1090,39 @@ async fn dev_serves_the_files_routes() {
     h.stop().await;
 }
 
+/// G117: a file download of the type `text/html` from another site passes the layer of the dev router with the headers
+/// of `serve`: its own policy `sandbox; default-src 'none'`, no frame header and no `Cross-Origin-Resource-Policy`.
+#[tokio::test]
+async fn an_html_download_keeps_its_policy_through_the_dev_layer() {
+    let h = start().await;
+    let bearer = format!("Bearer {}", token(&h, "alice").await);
+    let upload = axum::http::Request::post("/api/files")
+        .header("authorization", bearer.as_str())
+        .header("content-type", "text/html")
+        .header("x-file-name", "page.html")
+        .body(axum::body::Body::from("<p>PAGE</p>"))
+        .unwrap();
+    let answer = h.request(upload).await;
+    let status = answer.status().as_u16();
+    let body: Value = serde_json::from_str(&dev::body(answer).await).unwrap_or(Value::Null);
+    assert_eq!((status, body["type"].as_str()), (200, Some("text/html")), "{body}");
+    let id = body["id"].as_str().expect("an id");
+    let download = axum::http::Request::get(format!("/api/files/{id}"))
+        .header("authorization", bearer.as_str())
+        .header("sec-fetch-site", "cross-site")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let answer = h.request(download).await;
+    let headers = answer.headers().clone();
+    assert_eq!(answer.status().as_u16(), 200, "{headers:?}");
+    let policies: Vec<_> = headers.get_all("content-security-policy").iter().collect();
+    assert_eq!(policies, ["sandbox; default-src 'none'"], "{headers:?}");
+    assert!(headers.get("x-frame-options").is_none(), "{headers:?}");
+    assert!(headers.get("cross-origin-resource-policy").is_none(), "{headers:?}");
+    assert_eq!(headers.get("x-content-type-options").map(axum::http::HeaderValue::as_bytes), Some(&b"nosniff"[..]), "{headers:?}");
+    h.stop().await;
+}
+
 /// The rule of plain HTTP of `/api/auth` holds for the push routes in `dev` (as W5 for the file routes): a bearer over
 /// plain HTTP from a peer that the session does not list is 403 `insecure_transport` for each method, before the token is
 /// read. The twin is `dev_serves_the_push_routes`, whose loopback requests pass.

@@ -60,9 +60,9 @@ export type OnDelete = 'restrict' | 'cascade' | 'setNull'
 
 /** A field of the compiled schema. `read` and `write`, its field rules, are in the JSON form (spec section 5). */
 export type CompiledField =
-    // `maxBytes`: the most UTF-8 bytes of the text; absent when the field has no limit.
-    | { type: 'text'; required: boolean; maxBytes?: number; default?: unknown; read?: Condition; write?: Condition }
-    | { type: 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
+    // `maxBytes`: the most UTF-8 bytes of the text, or of the JSON text; absent when the field has no limit.
+    | { type: 'text' | 'json'; required: boolean; maxBytes?: number; default?: unknown; read?: Condition; write?: Condition }
+    | { type: 'int' | 'real' | 'bool' | 'date'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | {
           type: 'relation'
@@ -451,13 +451,22 @@ export function enumOf<const V extends string, O extends FieldOptions<NoInfer<V>
     return spec(withDefault(compiled, options), options?.unique)
 }
 
+export interface JsonOptions<T> extends FieldOptions<T> {
+    /** The most bytes of the JSON text of the value as UTF-8; with no value, no limit. */
+    maxBytes?: number
+}
+
 /** Any JSON value, typed as `T`. */
-export function json<T = unknown>(options: FieldOptions<T> & { required: true; default: T }): FieldSpec<T, true, true, 'json'>
-export function json<T = unknown>(options: FieldOptions<T> & { required: true }): FieldSpec<T, true, false, 'json'>
-export function json<T = unknown>(options: FieldOptions<T> & { default: T }): FieldSpec<T, false, true, 'json'>
-export function json<T = unknown>(options?: FieldOptions<T>): FieldSpec<T, false, false, 'json'>
-export function json(options?: FieldOptions<unknown>): AnySpec {
-    return spec(withDefault({ type: 'json', required: options?.required === true }, options), options?.unique)
+export function json<T = unknown>(options: JsonOptions<T> & { required: true; default: T }): FieldSpec<T, true, true, 'json'>
+export function json<T = unknown>(options: JsonOptions<T> & { required: true }): FieldSpec<T, true, false, 'json'>
+export function json<T = unknown>(options: JsonOptions<T> & { default: T }): FieldSpec<T, false, true, 'json'>
+export function json<T = unknown>(options?: JsonOptions<T>): FieldSpec<T, false, false, 'json'>
+export function json(options?: JsonOptions<unknown>): AnySpec {
+    const compiled: CompiledField = { type: 'json', required: options?.required === true }
+    if (options?.maxBytes !== undefined) {
+        compiled.maxBytes = options.maxBytes
+    }
+    return spec(withDefault(compiled, options), options?.unique)
 }
 
 declare const relationTarget: unique symbol
@@ -992,13 +1001,16 @@ function refuseOffboardOnLocalUsers(compiled: CompiledSchema): void {
     }
 }
 
-/** Refuses, as the server does, a `maxBytes` of a text field that is not an integer from 1 to 2^53 - 1. */
+/** The most bytes that a row of the server's store holds (16 MiB): the largest `maxBytes` of a text or json field. */
+const MAX_VALUE_FIELD_BYTES = 16 * 1_048_576
+
+/** Refuses, as the server does, a `maxBytes` of a text or json field that is not an integer from 1 to 16 MiB. */
 function refuseBadMaxBytes(collectionName: string, fieldName: string, field: CompiledField): void {
-    if (field.type !== 'text' || field.maxBytes === undefined) {
+    if ((field.type !== 'text' && field.type !== 'json') || field.maxBytes === undefined) {
         return
     }
-    if (!Number.isSafeInteger(field.maxBytes) || field.maxBytes < 1) {
-        throw new Error(`collection "${collectionName}", field "${fieldName}": maxBytes must be an integer from 1 to ${Number.MAX_SAFE_INTEGER}`)
+    if (!Number.isInteger(field.maxBytes) || field.maxBytes < 1 || field.maxBytes > MAX_VALUE_FIELD_BYTES) {
+        throw new Error(`collection "${collectionName}", field "${fieldName}": maxBytes must be an integer from 1 to ${MAX_VALUE_FIELD_BYTES}`)
     }
 }
 
@@ -1619,6 +1631,8 @@ export const ferrobaseTables: {
             deleted: bool({ required: true, default: false }),
             demo_package: text(),
         },
+        // A read of one role in pages: the index ends with `id`, so the cursor over `id` stays in it.
+        indexes: [{ fields: ['role', 'id'] }],
         rules: {
             // Each signed-in user: an `and` of no parts is true.
             read: () => and(),

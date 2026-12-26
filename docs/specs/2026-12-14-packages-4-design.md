@@ -492,6 +492,15 @@ An operation can change many packages. A deploy that adds one package and upgrad
 - A crash during step 6 is a crash in a migration transaction: SQLite rolls it back at the next start. The next start sees the operation `running` in `_package_ops` and marks it `interrupted`. A base set change runs again at that start; an operator operation does not.
 - **The time of the hold.** Writes wait while the migrations run. The data step limit of 3b (`--migration-step-limit-ms`) bounds each step. The plan shows the count of rows of each table that a migration changes, so an operator sees a long hold before it happens.
 
+### 13.3a The build hook
+
+A package can register one function with `hooks.build` (G67). It is a registration of the server code, not a manifest key.
+
+- It runs when `_package_builds.build_id` of the package is not the `buildId` of the build: at a start before the socket binds and before jobs and cron, and after the swap of a `SIGHUP` reload or a live operation.
+- It runs in one transaction with full authority. The done-mark commits in that transaction.
+- A failure stops nothing: no mark, the event `build_hook_failed`, and the next start runs it again. No gate holds requests after a swap.
+- An uninstall deletes the row of the package.
+
 ### 13.4 Uninstall
 
 1. The plan refuses when an installed package has the package as a required peer (`package_required_by`, with the names). An optional peer does not stop it.

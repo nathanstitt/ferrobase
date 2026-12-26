@@ -85,6 +85,22 @@ fn job(name: &str, key: Option<&str>, delay_ms: i64) -> NewJob {
     NewJob { package: "app".into(), name: name.into(), payload: "{}".into(), key: key.map(str::to_string), delay_ms }
 }
 
+/// The list of the queued jobs: the waiting rows only, in run order, and `more` only when a row is past the limit.
+#[test]
+fn queued_jobs_are_the_waiting_rows_in_run_order_up_to_the_limit() {
+    let fx = open();
+    for (name, delay_ms) in [("running", 0), ("third", 3_000), ("first", 1_000), ("second", 2_000)] {
+        fx.db.enqueue_job(&origin(name), job(name, None, delay_ms), None).unwrap();
+    }
+    assert_eq!(fx.db.claim_job(JobKind::Job, "[]").unwrap().expect("a due job").name, "running");
+    let listed = |limit| {
+        let (jobs, more) = fx.db.queued_jobs(limit).unwrap();
+        (jobs.into_iter().map(|job| job.name).collect::<Vec<_>>(), more)
+    };
+    assert_eq!(listed(2), (vec!["first".to_string(), "second".to_string()], true));
+    assert_eq!(listed(3), (vec!["first".to_string(), "second".to_string(), "third".to_string()], false));
+}
+
 fn begin(fx: &Fx, request_id: &str) -> TxHandle {
     crate::scripted::full_transaction(&fx.db, origin(request_id), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
 }
@@ -327,6 +343,35 @@ fn a_closure_that_writes_a_job_row_wakes_the_runner_and_a_read_does_not() {
     assert_eq!(*wake.borrow_and_update(), start + 1);
 }
 
+/// The claim skips each full name `package NUL name`: with `app/x` full, the younger `app/y` runs.
+#[test]
+fn the_claim_skips_a_full_name() {
+    let fx = open();
+    let x = fx.db.enqueue_job(&origin("a"), job("x", None, 0), None).unwrap();
+    // Due later than `x` by its id and its time: the claim takes `x` first when nothing is full.
+    let y = fx.db.enqueue_job(&origin("b"), job("y", None, 0), None).unwrap();
+    let older = x.clone();
+    fx.db.with_writer(move |conn| conn.execute("UPDATE _jobs SET run_at = run_at - 1 WHERE id = ?1", [older]).unwrap()).unwrap();
+    let full = r#"["app\u0000x"]"#;
+    assert_eq!(fx.db.claim_job(JobKind::Job, full).unwrap().expect("a free due job").id, y);
+    assert_eq!(fx.db.claim_job(JobKind::Job, full).unwrap(), None, "the other due job has a full name");
+    assert_eq!(fx.db.claim_job(JobKind::Job, "[]").unwrap().expect("no name is full").id, x);
+}
+
+/// An after row is no job of the test server: the list of the queued jobs and the due time without the full names do
+/// not read it.
+#[test]
+fn an_after_row_is_not_a_queued_job() {
+    let fx = open();
+    insert_after(&fx, "after-1", "waiting", 0, 7, 0);
+    assert_eq!(fx.db.queued_jobs(10).unwrap(), (Vec::new(), false));
+    assert_eq!(fx.db.next_job_at_free("[]").unwrap(), None);
+    let id = fx.db.enqueue_job(&origin("a"), job("j", None, 5_000), None).unwrap();
+    let (jobs, more) = fx.db.queued_jobs(10).unwrap();
+    assert_eq!((jobs.into_iter().map(|job| job.id).collect::<Vec<_>>(), more), (vec![id], false));
+    assert_eq!(fx.db.next_job_at_free("[]").unwrap(), Some(NOW + 5_000));
+}
+
 /// Inserts an `after` row `id` with raw SQL (the commit writes these rows in a later task): key NULL, the state, the
 /// attempts, `run_at` and `updated_at` as given.
 fn insert_after(fx: &Fx, id: &str, state: &str, attempts: i64, run_at: i64, updated_at: i64) {
@@ -363,8 +408,8 @@ fn triple(id: &str, kind: &str, state: &str) -> (String, String, String) {
 fn a_job_claim_never_takes_an_after_row() {
     let fx = open();
     insert_after(&fx, "after-1", "waiting", 0, 0, 0);
-    assert_eq!(fx.db.claim_job(JobKind::Job).unwrap(), None, "the job claim took an after row");
-    let claimed = fx.db.claim_job(JobKind::After).unwrap().expect("a due after row");
+    assert_eq!(fx.db.claim_job(JobKind::Job, "[]").unwrap(), None, "the job claim took an after row");
+    let claimed = fx.db.claim_job(JobKind::After, "[]").unwrap().expect("a due after row");
     assert_eq!((claimed.id.as_str(), claimed.kind, claimed.attempts), ("after-1", JobKind::After, 1));
     assert_eq!(kinds(&fx), [triple("after-1", "after", "running")].into());
 }
@@ -374,8 +419,8 @@ fn a_job_claim_never_takes_an_after_row() {
 fn an_after_claim_never_takes_a_job_row() {
     let fx = open();
     let id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
-    assert_eq!(fx.db.claim_job(JobKind::After).unwrap(), None, "the after claim took a job row");
-    let claimed = fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    assert_eq!(fx.db.claim_job(JobKind::After, "[]").unwrap(), None, "the after claim took a job row");
+    let claimed = fx.db.claim_job(JobKind::Job, "[]").unwrap().expect("a due job");
     assert_eq!((claimed.id, claimed.kind), (id.clone(), JobKind::Job));
     assert_eq!(kinds(&fx), [triple(&id, "job", "running")].into());
 }
@@ -399,7 +444,7 @@ fn recover_sets_a_cut_after_row_back_to_waiting_and_at_the_limit_to_failed() {
     insert_after(&fx, "after-cut", "running", 1, 0, 0);
     insert_after(&fx, "after-last", "running", 5, 0, 0);
     let job_id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
-    fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    fx.db.claim_job(JobKind::Job, "[]").unwrap().expect("a due job");
     assert_eq!(fx.db.recover_jobs(JobKind::After, &|_, _| 5).unwrap(), (2, vec!["after-last".to_string()]));
     assert_eq!(
         kinds(&fx),
@@ -413,7 +458,7 @@ fn recover_of_jobs_leaves_a_running_after_row() {
     let fx = open();
     insert_after(&fx, "after-cut", "running", 1, 0, 0);
     let job_id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
-    fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    fx.db.claim_job(JobKind::Job, "[]").unwrap().expect("a due job");
     assert_eq!(fx.db.recover_jobs(JobKind::Job, &|_, _| 5).unwrap(), (1, Vec::new()));
     assert_eq!(kinds(&fx), [triple("after-cut", "after", "running"), triple(&job_id, "job", "waiting")].into());
 }

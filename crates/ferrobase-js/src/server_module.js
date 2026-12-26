@@ -30,6 +30,7 @@
 // - utf8Length(text): the bytes of the UTF-8 of `text`, with no copy in JS (`jsonBytes` and the size checks).
 // - buildJson: not a function; the JSON text of the build identity of the bundle, which this module parses one time.
 // - inCall(): true while the JS of a call runs (false at the load).
+// - compress(target, view, finish): the compressors of `CompressionStream` (`State::compress` of `runtime.rs`).
 // - test: the natives of the object `__test`, only in a build with the feature `test-support`.
 
 // The functions of `ctx.clock` of a seed (plan seed dates, ruling 9). The module `ferrobase:seed-clock` is the file
@@ -95,6 +96,7 @@ const uncurry = (fn) => (self, ...args) => ReflectApply(fn, self, args)
 const getter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).get)
 const setter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).set)
 
+const PromisePrototypeThen = uncurry(Promise.prototype.then)
 const StringSlice = uncurry(String.prototype.slice)
 const StringIndexOf = uncurry(String.prototype.indexOf)
 const StringStartsWith = uncurry(String.prototype.startsWith)
@@ -174,6 +176,7 @@ function packageContext(natives) {
         request: natives.request,
         requestBytes: natives.requestBytes,
         seedRowId: natives.seedRowId,
+        seeded: natives.seeded,
         schemaHas: natives.schemaHas,
         isTableName: natives.isTableName,
         readHoldMaxMs: natives.readHoldMaxMs,
@@ -267,7 +270,7 @@ function putText(record, key, value, limit) {
 }
 
 // `connect` is the `onConnect` of a listener (undefined for each other kind); the table entry keeps it beside `run`.
-function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope, connect) {
+function register(P, kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream, scope, connect, concurrency) {
     const record = {
         __proto__: null,
         kind,
@@ -283,6 +286,7 @@ function register(P, kind, name, collection, operation, job, attempts, run, cron
         stream: isStream === undefined ? null : isStream,
         scope: null,
         attempts,
+        concurrency: concurrency === undefined ? null : concurrency,
         function: typeof run === 'function',
         position: callerPosition(),
         tooLong: null,
@@ -323,13 +327,30 @@ function registerMigrationStep(P, key, up, down) {
 
 /**
  * The hidden registration of the seed of a package (plan 4d, ruling 23): the entry that the build generates calls it with
- * the default export of `seed.ts`. It is not in `server.d.ts`; a call after the load throws `unavailable_here`.
+ * a function that imports `seed.ts`. It is not in `server.d.ts`; a call after the load throws `unavailable_here`.
+ *
+ * Only a runtime of a pool that runs seeds (`P.seeded`) calls `load`, during the load of the package (G125): the top-level
+ * code of the seed runs under the limits of the load and sees no seed value, and another runtime does not hold the seed.
+ * It gives the promise of that load, which the entry awaits: a seed module that does not settle fails the load.
  */
-function registerSeed(P, run) {
-    if (typeof run !== 'function') {
-        throw new TypeErrorConstructor('the default export of a seed is not a function')
+function registerSeed(P, load) {
+    if (typeof load !== 'function') {
+        throw new TypeErrorConstructor('a seed registration needs the function that loads the seed module')
     }
-    register(P, 'seed', 'a seed', null, null, null, null, run)
+    const seed = { __proto__: null, run: null }
+    register(P, 'seed', 'a seed', null, null, null, null, (ctx) => {
+        if (seed.run === null) throw new FerrobaseError('unavailable_here', 'the seed module did not load in this runtime')
+        return seed.run(ctx)
+    })
+    if (!P.seeded) return
+    // A default that is no function, and a module that does not load, reject the entry: the load of the package fails
+    // with their reason.
+    return PromisePrototypeThen(load(), (module) => {
+        if (typeof module.default !== 'function') {
+            throw new TypeErrorConstructor('the default export of a seed is not a function')
+        }
+        seed.run = module.default
+    })
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -339,6 +360,14 @@ function attemptsOf(options) {
     const attempts = options.attempts
     if (attempts === undefined) return null
     return typeof attempts === 'number' ? attempts : NaN
+}
+
+/** The `concurrency` option as Rust reads it, as `attemptsOf`. */
+function concurrencyOf(options) {
+    if (options === null || typeof options !== 'object') return null
+    const concurrency = options.concurrency
+    if (concurrency === undefined) return null
+    return typeof concurrency === 'number' ? concurrency : NaN
 }
 
 /** The text of a log argument. A log call must never change a result, so each failure gives a fixed text. */
@@ -451,6 +480,11 @@ function offboardOf(P) {
 function hooksOf(P) {
     return ObjectFreeze({
         offboard: offboardOf(P),
+        // The build hook of the package: it has no collection and no operation. The server calls it one time at the first
+        // start of a new build, in one transaction with full authority. Rust refuses a second one (`build_twice`).
+        build(run) {
+            register(P, 'build', 'hooks.build', null, null, null, null, run)
+        },
         guard(collection, operation, run) {
             register(P, 'guard', 'hooks.guard', collection, operation, null, null, run)
         },
@@ -477,7 +511,11 @@ function hooksOf(P) {
 function jobsOf(P) {
     return ObjectFreeze({
         define(name, run, options) {
-            register(P, 'job', 'jobs.define', null, null, name, attemptsOf(options), run)
+            register(
+                P, 'job', 'jobs.define', null, null, name, attemptsOf(options), run,
+                null, null, null, null, null, undefined, undefined, null, undefined,
+                concurrencyOf(options)
+            )
         },
         enqueue: inCallOnly('jobs.enqueue', (name, payload, options) => enqueue(P, name, payload, options)),
     })
@@ -495,8 +533,7 @@ function cronPayloadText(options) {
     const payload = options === undefined ? undefined : ownOption('cron.schedule', options, 'payload')
     if (payload === undefined) return 'null'
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-        JSONStringify(payload)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         const text = JSONStringify(plainValue(payload, 'payload'))
         if (typeof text === 'string') return text
     } catch {}
@@ -783,8 +820,7 @@ async function channelsPublish(P, channel, data) {
     if (typeof channel !== 'string') throw typeError(fn, 'the channel must be a string')
     let json
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict copy would recurse or pass.
-        JSONStringify(data)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         json = JSONStringify(plainValue(data, 'data'))
     } catch {
         throw typeError(fn, 'the data must be JSON')
@@ -887,15 +923,20 @@ function utf8Over(text, limit) {
 }
 
 /**
- * `jobs.enqueue(name, payload, { delay, key })`: the id of the job (or of the waiting job with the same name and key).
- * The checks come in this order: the name (a string, else `TypeError`; a defined job, else `unknown_job`), the delay (a
- * finite number of milliseconds from 0 to 30 days, else `TypeError`), the key (a text of 1 to 255 bytes, else
- * `TypeError`), the payload (JSON, else `invalid_row`). In a transaction (a hook, `db.transaction`) the job is part of
- * it; else it is its own small write.
+ * `jobs.enqueue(name, payload, { delay, key, package })`: the id of the job (or of the waiting job with the same
+ * package, name and key). The checks come in this order: the name (a string, else `TypeError`), the package (a string,
+ * else `TypeError`), with no package a defined job (else `unknown_job`), the delay (a finite number of milliseconds from
+ * 0 to 30 days, else `TypeError`), the key (a text of 1 to 255 bytes, else `TypeError`), the payload (JSON, else
+ * `invalid_row`). Only Rust knows the jobs of the other packages, so it checks the job of a `package`. In a transaction
+ * (a hook, `db.transaction`) the job is part of it; else it is its own small write.
  */
 async function enqueue(P, name, payload, options) {
     if (typeof name !== 'string') throw typeError('jobs.enqueue', 'the name must be a string')
-    if (MapGet(P.jobNames, name) !== true) throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    const target = options?.package ?? null
+    if (target !== null && typeof target !== 'string') throw typeError('jobs.enqueue', 'the package must be a string')
+    if (target === null && MapGet(P.jobNames, name) !== true) {
+        throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    }
     if (options !== undefined && (options === null || typeof options !== 'object')) {
         throw typeError('jobs.enqueue', 'the options must be an object')
     }
@@ -904,13 +945,13 @@ async function enqueue(P, name, payload, options) {
         throw typeError('jobs.enqueue', `the delay must be a number of milliseconds from 0 to ${MAX_JOB_DELAY} (30 days)`)
     }
     const key = options === undefined || options.key === undefined ? null : options.key
-    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_JOB_KEY_BYTES))) {
-        throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes`)
+    // A NUL separates the sender from the key of an enqueue for another package.
+    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Over(key, MAX_JOB_KEY_BYTES) || StringIndexOf(key, '\0') !== -1)) {
+        throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes, with no NUL`)
     }
     let json
     try {
-        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-        JSONStringify(payload)
+        // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
         json = JSONStringify(plainValue(payload, 'payload'))
     } catch {
         throw new FerrobaseError('invalid_row', 'the payload of a job must be JSON')
@@ -921,11 +962,12 @@ async function enqueue(P, name, payload, options) {
         view: openTransactions > 0 ? 'tx' : 'ctx',
         as: null,
         job: name,
-        payload: json,
         key,
         delay: delay - (delay % 1),
+        package: target,
     }
-    return (await askIn(P, message)).enqueued
+    // The payload goes beside the request, so it is not escaped in the request JSON and Rust does not unescape it (G115a).
+    return (await askWithBytes(P, message, native.utf8Encode(json))).enqueued
 }
 
 // `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set,
@@ -959,7 +1001,7 @@ function kvOf(P) {
 function filesOf(P) {
     return ObjectFreeze({
         put: (body, options) => filesPut(P, body, options),
-        get: (id) => filesGet(P, id),
+        get: (id, options) => filesGet(P, id, options),
         url: (id, options) => filesUrl(P, id, options),
         delete: (id) => filesDelete(P, id),
     })
@@ -1217,7 +1259,7 @@ function secretsOf(P) {
 // `push` (plan 1e-7, ruling 14): the function is in `web/push.js`. It is a side request of full authority and throws
 // `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
 function pushOf(P) {
-    return ObjectFreeze({ send: (options) => pushSend(P, options) })
+    return ObjectFreeze({ send: (options) => pushSend(P, options), removeDevices: (options) => pushRemoveDevices(P, options) })
 }
 
 // `convert` (plan 2d-4, ruling 14): the functions are in `web/convert.js`. Each is a side request and throws
@@ -1315,13 +1357,17 @@ async function kvList(P, options) {
 }
 
 /**
- * `kv.limit({ key, max, windowMs })`: one hit on the fixed-window counter `key` of the package. The hit counts only when
- * the window has fewer than `max` hits; a refused hit does not count. The answer is `{ allowed, remaining, retryAfterMs }`.
+ * `kv.limit({ key, max, windowMs, cost })`: one hit on the fixed-window counter `key` of the package that counts `cost`
+ * hits (default 1). The hit counts only when the count of the window plus `cost` is at most `max`; a refused hit counts
+ * nothing. The answer is `{ allowed, remaining, retryAfterMs }`.
  * Each option out of its range is a `TypeError` (ruling 5), also a bad key, and no request goes to Rust.
  */
 async function kvLimit(P, options) {
     if (options === null || typeof options !== 'object') throw typeError('kv.limit', 'the options must be an object')
     const { key, max, windowMs } = options
+    // An own option only: a `cost` on `Object.prototype` must not change each limit of the realm.
+    const ownCost = ownOption('kv.limit', options, 'cost')
+    const cost = ownCost === undefined ? 1 : ownCost
     if (!kvTextOk(key) || key.length === 0) throw typeError('kv.limit', `the key must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`)
     if (typeof max !== 'number' || !NumberIsInteger(max) || max < 1 || max > MAX_KV_LIMIT) {
         throw typeError('kv.limit', `max must be a whole number from 1 to ${MAX_KV_LIMIT}`)
@@ -1329,7 +1375,10 @@ async function kvLimit(P, options) {
     if (typeof windowMs !== 'number' || !NumberIsInteger(windowMs) || windowMs < 1 || windowMs > MAX_KV_TTL) {
         throw typeError('kv.limit', `windowMs must be a whole number of milliseconds from 1 to ${MAX_KV_TTL} (30 days)`)
     }
-    const answer = (await askIn(P, kvRequest('kv.limit', 'limit', { key, max, windowMs }))).limit
+    if (typeof cost !== 'number' || !NumberIsInteger(cost) || cost < 0 || cost > MAX_KV_LIMIT) {
+        throw typeError('kv.limit', `cost must be a whole number from 0 to ${MAX_KV_LIMIT}`)
+    }
+    const answer = (await askIn(P, kvRequest('kv.limit', 'limit', { key, max, windowMs, cost }))).limit
     return { allowed: answer.allowed, remaining: answer.remaining, retryAfterMs: answer.retryAfterMs }
 }
 
@@ -1422,8 +1471,7 @@ async function tokenSign(P, options) {
     let data = 'null'
     if (given !== undefined) {
         try {
-            // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
-            JSONStringify(given)
+            // One pass: the strict copy refuses a cycle, a `bigint` and each other value that is not JSON.
             data = JSONStringify(plainValue(given, 'data'))
         } catch {
             throw typeError(name, 'the data must be JSON')
@@ -1609,16 +1657,10 @@ let newIdCount = 0
 let txScope = null
 let txIndex = 0
 
-// The ids that this job run made from its job id (`makeId` with a label), so that a create with such an id says so
-// (`generated`): after a divergence Rust turns the create into an update of the row that an earlier run made with it.
-let runIds = new MapConstructor()
-
 /** A new id: the id of `label` in a job run, else a random ULID that Rust makes. */
 function makeId(label) {
     if (jobRunId === null || label === null) return native.newId()
-    const id = native.jobId(jobRunId, label)
-    MapSet(runIds, id, true)
-    return id
+    return native.jobId(jobRunId, label)
 }
 
 /**
@@ -1634,23 +1676,19 @@ function writeScope(view, key) {
 
 /**
  * Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from
- * its label. In a job run a create whose id the run made (here, or by `newId()`) says so (`generated`): after a
- * divergence Rust turns it into an update of the row that an earlier run made with that id (spec 11.4).
+ * its label. In a job run such a create says so (`generated`): at a place whose key a diverged run replaced, Rust gives
+ * it the id of that run (spec 11.4).
  */
 function assignIds(view, ops, scope) {
     let index = 0
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i]
-        if (op.create === undefined) continue
-        if (op.record.id !== undefined) {
-            if (jobRun && MapGet(runIds, op.record.id) === true) defineValue(op, 'generated', true)
-            continue
-        }
+        if (op.create === undefined || op.record.id !== undefined) continue
         let label = null
         if (view === 'tx') label = txScope === null ? null : `${txScope}:${txIndex++}`
         else if (scope !== null) label = `${scope}:${index++}`
         defineValue(op.record, 'id', makeId(label))
-        if (label !== null && jobRunId !== null) defineValue(op, 'generated', true)
+        if (jobRun) defineValue(op, 'generated', true)
     }
 }
 
@@ -1756,9 +1794,11 @@ function nullList() {
  * writer of `plainValue`: only JSON values, else `invalid_row`); with no field it is the copy of `ask`, which keeps the
  * result of `JSON.stringify` as it was: an `undefined`, a function or a symbol is left out of an object and is `null` in
  * an array, and a value of another kind (a `Date`, a `bigint`) is kept as it is. A value nested deeper than
- * `MAX_VALUE_DEPTH` (also a cycle) is `invalid_row`.
+ * `MAX_VALUE_DEPTH`, or that holds one of its own ancestors (a cycle), is `invalid_row`. `path` holds the ancestors at
+ * the indexes 0 to `depth - 1`: a cycle stops at its first repeat, so a cycle with many paths back cannot make the walk
+ * exponential before the depth bound.
  */
-function safeCopy(value, depth, field) {
+function safeCopy(value, depth, field, path = nullList()) {
     if (value === null) return null
     const type = typeof value
     if (type === 'string' || type === 'boolean') return value
@@ -1775,11 +1815,14 @@ function safeCopy(value, depth, field) {
         if (field !== null) throw invalidRow(field, 'is not a plain object or an array')
         return value
     }
-    if (depth > MAX_VALUE_DEPTH) throw invalidRow(field === null ? 'request' : field, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+    let refused = depth > MAX_VALUE_DEPTH
+    for (let i = 0; i < depth && !refused; i++) refused = path[i] === value
+    if (refused) throw invalidRow(field === null ? 'request' : field, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+    defineValue(path, depth, value)
     if (isArray) {
         const list = nullList()
         for (let i = 0; i < value.length; i++) {
-            const item = safeCopy(value[i], depth + 1, field)
+            const item = safeCopy(value[i], depth + 1, field, path)
             append(list, field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol') ? null : item)
         }
         return list
@@ -1788,7 +1831,7 @@ function safeCopy(value, depth, field) {
     const keys = ReflectOwnKeys(value)
     for (let i = 0; i < keys.length; i++) {
         if (typeof keys[i] !== 'string') continue
-        const item = safeCopy(value[keys[i]], depth + 1, field)
+        const item = safeCopy(value[keys[i]], depth + 1, field, path)
         if (field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol')) continue
         defineValue(object, keys[i], item)
     }
@@ -2152,6 +2195,7 @@ function aggregateOptions(name, collection, options) {
     }
 }
 
+// The op is a new object with these fields only: the item cannot set `generated`, which only `assignIds` sets.
 function opValue(name, item) {
     if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
     if (item.create !== undefined) {
@@ -2170,10 +2214,20 @@ function opValue(name, item) {
  * rows did not fit in the call.
  */
 async function askVia(send, message, parse = JSONParse) {
-    // The request and each value nested in it are copied into objects and arrays with no prototype, so that a `toJSON` that
-    // the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
-    const request = safeCopy(message, 0, null)
-    const answer = parse(await send(JSONStringify(request)))
+    return answerOf(await send(requestText(message)), parse)
+}
+
+/**
+ * The JSON text of one request. The request and each value nested in it are copied into objects and arrays with no
+ * prototype, so that a `toJSON` that the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
+ */
+function requestText(message) {
+    return JSONStringify(safeCopy(message, 0, null))
+}
+
+/** The answer object of the answer text `text`, as `askVia` gives it. */
+function answerOf(text, parse = JSONParse) {
+    const answer = parse(text)
     if (answer.diverged === true) jobRunId = null
     // The message comes from Rust, as the message of the guard of a reply too long to send does.
     if (answer.notSent === true) throw new FerrobaseError('written_not_sent', answer.message, { seq: answer.seq })
@@ -2199,6 +2253,11 @@ function ask(message) {
 /** `askVia` with the native of the package `P`: Rust knows the package of the request, and the JS does not say it. */
 function askIn(P, message, parse) {
     return askVia(P.request, message, parse)
+}
+
+/** `askIn` with the bytes of `buffer` beside the request. Such a request has no bytes in its answer. */
+async function askWithBytes(P, message, buffer) {
+    return answerOf((await P.requestBytes(requestText(message), buffer))[0])
 }
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
@@ -2353,7 +2412,7 @@ function statementOf(parts) {
         else if (part.kind === 'value') {
             append(pieces, { p: values.length })
             append(values, part.value)
-        } else if (part.kind === 'table') append(pieces, { t: part.collection })
+        } else if (part.kind === 'table') append(pieces, part.where === null ? { t: part.collection } : { tw: [part.collection, part.where] })
         else if (part.kind === 'field') append(pieces, { f: [part.collection, part.field] })
         else append(pieces, { a: part.alias })
     }
@@ -2496,10 +2555,11 @@ function newReadSession(P, id, as, send) {
         sql(strings, ...values) {
             return readSql('read.sql', strings, values)
         },
-        table(collection) {
+        table(collection, where) {
             if (typeof collection !== 'string') throw typeError('read.table', "the collection must be a text: read.table('pkg/name')")
             checkReadName(P, 'read.table', collection, null)
-            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'table', collection })])
+            const filter = where === undefined || where === null ? null : whereValue('read.table', collection, where)
+            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'table', collection, where: filter })])
         },
         field(collection, field) {
             if (typeof collection !== 'string' || typeof field !== 'string') {
@@ -2722,9 +2782,11 @@ function inCallOnly(name, run) {
 /**
  * `db.transaction(run)` (spec 6.4 and 8.5): Rust takes the write runtime of the hooks and then opens the transaction;
  * `run(tx)`'s result commits it, a throw rolls it back and is thrown again. In a job run the transaction is one write
- * with a key (`{ key }` in `options`, or its order number; plan 2, Task 2B), which Rust looks up at the begin: when the
- * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
- * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
+ * with a key (`{ key }` in `options`, or its order number; plan 2, Task 2B; spec 11.4). When an own key holds an
+ * answer, `run` does not run again. At an order number `run` runs again, and Rust compares its writes at the commit
+ * (G130): the same writes are rolled back, and other writes commit. In both replays the result is the JSON value of
+ * `run`'s result in the run that committed. So in a job run the result of `run` must be JSON: the commit stores it with
+ * the key.
  */
 function transactionOf(P, view, caller, fullName, actor = null) {
     // The handle of the callback: for `ctx.db` of a route it acts for the caller, and Rust holds each request of it to that
@@ -2760,7 +2822,9 @@ function transactionOf(P, view, caller, fullName, actor = null) {
         }
         openTransactions--
         txScope = null
-        await askIn(P, { op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        const committed = await askIn(P, { op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        // A run again that wrote what the first run wrote was rolled back: the result is that of the first run.
+        if (committed.replayed !== undefined) return JSONParse(committed.replayed)
         return result
     }
 }
@@ -3100,7 +3164,8 @@ async function runCall(kind, index, input) {
     if (typeof entry.run !== 'function') {
         throw new TypeErrorConstructor(`the ${kind} registration ${index} has no function`)
     }
-    const context = JSONParse(input)
+    // Rust parses the context of a `beforeCommit` hook before the call, and passes the value.
+    const context = typeof input === 'string' ? JSONParse(input) : input
     // A seat call can be nested in a `before` hook: it leaves the state of the outer call as it is.
     if (kind === 'seat') return runSeat(entry, context)
     if (kind === 'guard' || kind === 'before' || kind === 'beforeCommit' || kind === 'after') hookRows(context)
@@ -3117,7 +3182,6 @@ async function runCall(kind, index, input) {
         jobRunId = jobRun && typeof context.__afterIds === 'string' ? context.__afterIds : null
         delete context.__afterIds
     }
-    runIds = new MapConstructor()
     callKind = kind
     resetTimers()
     nextOrder = 0
@@ -3134,6 +3198,7 @@ async function runCall(kind, index, input) {
     if (kind === 'listener') return runListener(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
     if (kind === 'offboard') return runOffboard(entry, context)
+    if (kind === 'build') return runBuild(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
@@ -3157,6 +3222,21 @@ function deepFreeze(value) {
     const keys = ReflectOwnKeys(value)
     for (let i = 0; i < keys.length; i++) deepFreeze(value[keys[i]])
     return ObjectFreeze(value)
+}
+
+/**
+ * A build hook (`hooks.build`): `run(ctx)` with `ctx = { db, buildId, previousBuildId, package }`, inside one
+ * `db.transaction` of the global `db` (full authority). `build.done` then writes the done-mark in that transaction, so
+ * the mark and the work of the hook commit together, or neither does.
+ */
+async function runBuild(entry, context) {
+    const P = entry.P
+    await P.db.transaction(async (tx) => {
+        defineValue(context, 'db', tx)
+        await entry.run(ObjectFreeze(context))
+        await askIn(P, { __proto__: null, op: 'build.done', name: 'build.done', view: 'tx', as: null })
+    })
+    return { __proto__: null, result: 'null', record: null }
 }
 
 /**
@@ -3212,6 +3292,20 @@ function logOf(P) {
     })
 }
 
+// A longer text is no web origin (`MAX_ORIGIN_BYTES` of pages.rs), so it is not copied to Rust.
+const MAX_ORIGIN_UNITS = 300
+
+function originRule(name, rule, origin) {
+    if (typeof origin !== 'string') throw typeError(name, 'the origin must be a text')
+    return origin.length <= MAX_ORIGIN_UNITS && rule(StringToWellFormed(origin))
+}
+
+const isSameSite = (origin) => originRule('isSameSite', native.isSameSite, origin)
+
+const isAllowedFrameOrigin = (origin) => originRule('isAllowedFrameOrigin', native.isAllowedFrameOrigin, origin)
+
+const publicUrl = () => native.publicUrl ?? null
+
 // The natives of the package that loads next: a binding of this module, which no global or other module reaches.
 let staged = null
 
@@ -3266,8 +3360,11 @@ export function bind() {
         jsonBytes,
         log: logOf(P),
         build: buildIdentity,
+        isSameSite,
+        isAllowedFrameOrigin,
+        publicUrl,
         __registerMigrationStep: (key, up, down) => registerMigrationStep(P, key, up, down),
-        __registerSeed: (run) => registerSeed(P, run),
+        __registerSeed: (load) => registerSeed(P, load),
     })
 }
 
@@ -3510,10 +3607,12 @@ if (native.test !== undefined) {
         async outgoing() {
             return outgoingSink((await ask(sideRequest('test.outgoing', newSideHandle()))).stream)
         },
-        // request(text): the database request `text`, as it is, with no check of the JS half; a promise of the JSON text of
-        // the answer (a refusal is in the text as `{ error }`, not thrown).
-        request(text) {
-            return test.request(StringConstructor(text))
+        // request(text, payload): the database request `text`, as it is, with no check of the JS half; a promise of the
+        // JSON text of the answer (a refusal is in the text as `{ error }`, not thrown). `payload` is a text that goes as
+        // bytes beside the request, as the payload of an `enqueue` does.
+        request(text, payload) {
+            const raw = StringConstructor(text)
+            return payload === undefined ? test.request(raw) : test.request(raw, StringConstructor(payload))
         },
         // sharedRequest(text) and sharedRequestBytes(text, view): the text through the shared natives that a global uses, so
         // that a test shows that Rust refuses the request of a primitive that comes through them.

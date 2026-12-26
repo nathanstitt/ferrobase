@@ -13,8 +13,8 @@ use std::{
 
 use ferrobase_data::{
     Authority, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookReply,
-    HookSession, HookTable, Limit, OldRow, Op, Operation, Options, Origin, PackageName, RecordChange, RequestFault, Row, RowId, Schema,
-    SqlValue, TimeoutKind, TxReply, TxRequest, TxServer, User, Value, WriteError, WriteKey, Written, test_id,
+    HookSession, HookTable, Limit, OldRow, Op, OpKind, Operation, Options, Origin, PackageName, RecordChange, RequestFault, Row, RowId,
+    Schema, SqlValue, TimeoutKind, TxReply, TxRequest, TxServer, User, Value, WriteError, WriteKey, Written, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends, spends};
 use timer::TestTimer;
@@ -651,7 +651,7 @@ fn the_commit_limit_ends_a_hook_that_never_ends() {
     let start = state(&fx);
     let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![never_ends()]);
     let error = write(&fx, "commit-limit", vec![line("l1", "e1", 1)], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit, op: OpKind::Write });
     assert_eq!(seen.count(), 1);
     let logged = events_named("commit-limit", "hook_timeout");
     assert_eq!(logged.len(), 1, "{logged:?}");
@@ -664,7 +664,7 @@ fn the_commit_limit_ends_a_hook_that_never_ends() {
     table.before.insert((name("entries"), Operation::Update), vec![1]);
     let (session, seen) = Scripted::boxed(table, vec![sets_total_and_pass_the_error(), never_ends()]);
     let error = write(&fx, "commit-limit-nested", vec![line("l1", "e1", 1)], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit, op: OpKind::Write });
     assert_eq!(seen.count(), 2);
     assert_eq!(state(&fx), start);
     assert_writer_serves(&fx, "after-limit");
@@ -698,7 +698,7 @@ fn the_hooks_of_one_collection_share_the_commit_limit_and_each_collection_has_it
         timer.clone(),
     );
     let error = write(&fx, "shared", vec![line("l1", "e1", 1)], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit, op: OpKind::Write });
     assert_eq!(seen.count(), 1, "the second hook of the collection is not called: the limit is used up");
     assert_eq!(state(&fx), start);
 
@@ -739,7 +739,7 @@ fn the_time_of_before_commit_hooks_counts_in_the_transaction_limit_for_hooks() {
     };
     let (session, seen) = Scripted::timed(table, vec![slow_before, done()], timer.clone());
     let error = write(&fx, "used-up", vec![line("l1", "e1", 1)], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction, op: OpKind::Write });
     assert_eq!(seen.count(), 1, "the beforeCommit hook is not called: the transaction limit for hooks is used up");
     assert_eq!(state(&fx), start);
 
@@ -747,7 +747,7 @@ fn the_time_of_before_commit_hooks_counts_in_the_transaction_limit_for_hooks() {
     let table = commit_hooks(&[(0, "lines"), (1, "entries")]);
     let (session, seen) = Scripted::timed(table, vec![takes(&timer, Duration::from_millis(150)), done()], timer.clone());
     let error = write(&fx, "used-up-2", vec![entry("e2", "two"), line("l1", "e2", 1)], session).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction, op: OpKind::Write });
     assert_eq!(seen.count(), 1);
     assert_eq!(state(&fx), start);
 }
@@ -801,7 +801,7 @@ fn the_end_of_db_transaction_limits_a_before_commit_hook() {
     assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
     timer.advance(Duration::from_secs(59 * 60));
     let error = failed(tx.request(TxRequest::Commit { key: None }));
-    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction_wall")));
     assert_eq!(seen.count(), 1);
     assert_eq!(state(&fx), start);
 }

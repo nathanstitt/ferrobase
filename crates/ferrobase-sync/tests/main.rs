@@ -46,6 +46,7 @@ mod search;
 mod search_property;
 mod search_security;
 mod session_rules;
+mod signals;
 mod sub_queries;
 mod time;
 mod write_keys;

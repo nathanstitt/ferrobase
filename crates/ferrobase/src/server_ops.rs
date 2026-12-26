@@ -428,6 +428,7 @@ impl ServerOps {
                     badge: None,
                     sound: None,
                     collapse_key: None,
+                    tag: None,
                     ttl_seconds: None,
                 };
                 let counts = service.send(request).await.map_err(refusal)?;

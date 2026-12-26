@@ -147,6 +147,14 @@ pub enum DataError {
         /// What is wrong.
         message: String,
     },
+    /// The row is above the store limit of one row (`row_too_large`).
+    #[error("too large: {message}")]
+    RowTooLarge {
+        /// The largest field of the row, when one is known.
+        field: Option<String>,
+        /// What is wrong.
+        message: String,
+    },
     /// The row changed after the caller read it.
     #[error("the row changed after it was read")]
     Stale,
@@ -217,6 +225,7 @@ impl DataError {
             DataError::HookFailed { code } => code,
             DataError::Conflict => "conflict",
             DataError::Validation { .. } => "invalid_row",
+            DataError::RowTooLarge { .. } => "row_too_large",
             DataError::Stale => "stale",
             DataError::WriteConflict => "write_conflict",
             DataError::Busy => "server_busy",
@@ -252,6 +261,7 @@ fn write_error(error: WriteError) -> DataError {
         "invalid_row" | "unknown_collection" => {
             DataError::Validation { field: error.field().map(str::to_string), message: error.to_string() }
         }
+        "row_too_large" => DataError::RowTooLarge { field: error.field().map(str::to_string), message: error.to_string() },
         "stale" => DataError::Stale,
         "write_conflict" => DataError::WriteConflict,
         "not_found" => DataError::NotFound,
@@ -769,6 +779,8 @@ impl PackageData {
             // The guards get `old` by the batch rule (`Database::guard_read`): the row as the earlier ops of the batch on
             // that id left it, else the stored row as the user knows it; `None` for no row and for a hidden row (no
             // existence oracle), and `None` for an insert.
+            // A value above its `maxBytes` is refused here, before a guard gets a copy of it.
+            self.database().check_max_bytes(&ops).map_err(write_error)?;
             let read = self.database().guard_read(user, &ops, session.as_deref()).map_err(query_error)?;
             if let Some(held) = session.as_mut() {
                 code.guard(held.as_mut(), user, &origin, &ops, &read.olds).map_err(write_error)?;
