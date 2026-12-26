@@ -1338,6 +1338,66 @@ fn a_head_of_a_file_has_the_length_of_its_get() {
     }
 }
 
+/// The status and the `Content-Length` of a request of `method`, with the header `Authorization: <bearer>` when
+/// `bearer` is not empty.
+fn length_of(method: &str, url: &str, bearer: &str) -> (u16, Option<String>) {
+    let request = ureq::request(method, url);
+    let request = if bearer.is_empty() { request } else { request.set("Authorization", bearer) };
+    let response = match request.call() {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("no answer: {error}"),
+    };
+    (response.status(), response.header("content-length").map(str::to_string))
+}
+
+/// A HEAD that is refused has the `Content-Length` of its GET: the length of the JSON error.
+#[test]
+fn a_refused_head_of_a_file_has_the_length_of_its_get() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let good = format!("Bearer {}", member["token"].as_str().unwrap());
+    let id = ferrobase_sync::test_support::test_id("none");
+    let cases = [
+        (format!("/api/files/{id}"), good.as_str(), 404),
+        (format!("/api/files/{id}"), "Bearer not-a-token", 401),
+        (format!("/api/ferrobase/v1/files/{id}"), good.as_str(), 404),
+        (format!("/api/ferrobase/v1/files/{id}"), "Bearer not-a-token", 401),
+        (format!("/api/files/{id}/thumb/64x64"), good.as_str(), 404),
+        (format!("/api/files/{id}/thumb/64x64"), "Bearer not-a-token", 401),
+    ];
+    for (path, bearer, status) in cases {
+        let url = format!("{}{path}", server.url);
+        let get = length_of("GET", &url, bearer);
+        assert_eq!(get.0, status, "{path}");
+        // The request id of a v1 error body differs in its value, not in its length.
+        assert_eq!(length_of("HEAD", &url, bearer), get, "{path} {bearer}");
+    }
+}
+
+/// Routes whose HEAD answer has no body: the server does not know the length of the GET.
+const HEAD_CODE: &str = "\
+routes.get('/nobody', async (request) => new Response(request.method === 'HEAD' ? null : 'hello'), { public: true })
+routes.get('/drip', async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('hi')); c.close() } })), { public: true })
+";
+
+/// A HEAD whose route gives no body (or a stream) states no `Content-Length`: not the 0 of the empty body. Over a real
+/// socket, in `test-server` and in `serve`, which both pass the answer through an outer router.
+#[test]
+fn a_head_of_a_route_with_no_body_states_no_length() {
+    let harness = harness_with(HEAD_CODE);
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server_on(&harness.app, &harness.web, tmp.path());
+    let data = ferrobase_testlog::private_tempdir();
+    let serve = start_app_with(&harness.app, data.path(), &[]);
+    let got: Vec<_> = [&server.url, &serve.url]
+        .iter()
+        .flat_map(|base| ["/api/notes/nobody", "/api/notes/drip"].map(|path| format!("{base}{path}")))
+        .map(|url| (length_of("HEAD", &url, ""), url))
+        .collect();
+    assert!(got.iter().all(|(answer, _)| *answer == (200, None)), "{got:#?}");
+}
+
 /// `/_test/mail` gives a mail of server code with the fields of its capture line, in camelCase: the bcc only under
 /// `recipients.bcc`, the headers (`Auto-Submitted`, the origin, the app header), the name of the From, and the SHA-256 of
 /// each attachment (never its content).

@@ -1169,10 +1169,7 @@ async fn forward(State(slot): State<Arc<Slot>>, request: Request) -> Response {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
     };
     let handler = ferrobase_log::spawn(async move {
-        let response = match tower::ServiceExt::oneshot(router, request).await {
-            Ok(response) => response,
-            Err(never) => match never {},
-        };
+        let response = crate::outer_route::forward(router, request).await;
         drop(held);
         response
     });

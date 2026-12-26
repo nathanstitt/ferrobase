@@ -34,7 +34,6 @@ use ferrobase_packages::rust::{ListenerTls, PackageDecl, full_key};
 use ferrobase_packages::rust_package::{BoundListener, PackageContext, PackageHandle, PoolSource};
 use ferrobase_tls::service::Tls;
 use serde_json::json;
-use tower::ServiceExt as _;
 
 use crate::app::App;
 use crate::calls_service::RustFunctions;
@@ -242,10 +241,9 @@ impl RustRoutes {
     /// (`crate::outer_route::without_outer_route`); an inactive package answers 503.
     pub async fn answer(route: &RustRoute, package: &str, request: Request) -> Response {
         match route {
-            RustRoute::Active(router) => match router.clone().oneshot(crate::outer_route::without_outer_route(request)).await {
-                Ok(response) => response,
-                Err(never) => match never {},
-            },
+            RustRoute::Active(router) => {
+                crate::outer_route::forward(router.clone(), crate::outer_route::without_outer_route(request)).await
+            }
             RustRoute::Inactive { missing, restart_needed } => inactive_answer(package, missing, *restart_needed),
         }
     }

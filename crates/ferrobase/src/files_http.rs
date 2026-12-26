@@ -309,12 +309,9 @@ pub(crate) async fn v1_download_answer(
     peer: IpAddr,
     id: &str,
 ) -> Response {
+    // The router removes the body of a HEAD answer after it takes its length, so an error keeps the length of its GET.
     let head = parts.method == Method::HEAD;
-    let mut response = serve(service, parts, peer, id, head, (Admit::Bearer(ScopeNeed::Read), Some(request_id))).await;
-    if head {
-        *response.body_mut() = Body::empty();
-    }
-    response
+    serve(service, parts, peer, id, head, (Admit::Bearer(ScopeNeed::Read), Some(request_id))).await
 }
 
 /// `GET /api/files/limits` (G53): the upload limit, so that a client can refuse a large file before it sends it. A file
@@ -751,11 +748,7 @@ async fn download(
     let (parts, _) = request.into_parts();
     let head = parts.method == Method::HEAD;
     // The answer carries the bytes of a file: a bearer needs the scope `read` (fix H).
-    let mut response = serve(&service, &parts, peer.ip(), &id, head, (Admit::Any(ScopeNeed::Read), None)).await;
-    if head {
-        *response.body_mut() = Body::empty();
-    }
-    response
+    serve(&service, &parts, peer.ip(), &id, head, (Admit::Any(ScopeNeed::Read), None)).await
 }
 
 /// The answer of a download whose path takes its caller as `admit` says. `given` is the request id of a v1 path, for a

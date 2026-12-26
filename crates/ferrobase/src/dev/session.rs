@@ -1289,10 +1289,7 @@ fn api_answer(
         Box::pin(async move {
             let current = api.read().await.clone();
             match current {
-                Some(router) => match tower::ServiceExt::oneshot(router, crate::outer_route::without_outer_route(request)).await {
-                    Ok(response) => response,
-                    Err(never) => match never {},
-                },
+                Some(router) => crate::outer_route::forward(router, crate::outer_route::without_outer_route(request)).await,
                 None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
         })

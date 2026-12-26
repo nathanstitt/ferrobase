@@ -8,9 +8,38 @@
 //! extensions. Each place that sends a request from a route with a parameter to another router calls
 //! [`without_outer_route`].
 
-use std::net::SocketAddr;
+use std::{io, net::SocketAddr};
 
-use axum::extract::{ConnectInfo, Request};
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::{ConnectInfo, Request},
+    http::{Method, header::CONTENT_LENGTH},
+    response::Response,
+};
+use http_body_util::StreamBody;
+use hyper::body::Frame;
+use tower::ServiceExt as _;
+
+/// An empty body with no exact size, so that axum adds no `Content-Length: 0` to a HEAD answer.
+pub(crate) fn unknown_length() -> Body {
+    Body::new(StreamBody::new(futures_util::stream::empty::<Result<Frame<Bytes>, io::Error>>()))
+}
+
+/// The answer of `router` to `request`, for a handler of an outer router. The inner router replaces the body of a HEAD
+/// answer with an empty one. Without this function the outer router then states `Content-Length: 0` for an answer whose
+/// length the handler did not tell. Each place that sends a request from one router to another calls it.
+pub(crate) async fn forward(router: Router, request: Request) -> Response {
+    let head = request.method() == Method::HEAD;
+    let mut response = match router.oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    if head && !response.headers().contains_key(CONTENT_LENGTH) {
+        *response.body_mut() = unknown_length();
+    }
+    response
+}
 
 /// `request` with only the extensions that an inner router reads: the peer address, the client address of the server
 /// (a Rust package route reads it), the original URI, the TLS mark and the upgrade of the connection. The parameters and
