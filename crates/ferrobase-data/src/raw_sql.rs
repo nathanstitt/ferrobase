@@ -98,8 +98,9 @@ pub type SqlRow = serde_json::Map<String, serde_json::Value>;
 /// The most bytes of the result of one raw statement: the column names and the values, as a JSON text counts them
 /// about. A larger result is `too_many_rows`: the caller narrows it as it narrows too many rows.
 pub const MAX_SQL_RESULT_BYTES: usize = 16 * 1_048_576;
-// It is also the length limit of a raw write (`raw_limits`): raw SQL must not store a value above the store limit,
-// which a read could not load.
+// It is also the length limit of a raw write (`raw_limits`), so it must be equal to the store limit, not only at most
+// it: below the store limit, raw SQL could not store a value that other writes store; above it, raw SQL could store a
+// value that no read can load.
 const _: () = assert!(MAX_SQL_RESULT_BYTES == MAX_STORED_VALUE_BYTES);
 
 /// The most bytes of the text of one raw statement: 256 KiB, the size that spec section 13 gives a job payload.
