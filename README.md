@@ -7978,19 +7978,19 @@ A rollout does not change `router.toml`: change `ferrobaseBin` yourself at a lat
 
 ### Capacity
 
-The router counts memory limits, not memory use. With the default sizes each org counts 144 MiB (two runtimes of 64 MiB and one shared call of 16 MiB), and each shard gets `shard.memoryMb` = 90% of `shards.memoryMb`. `shards.cap` must fit into it, else the start fails.
+The router counts memory limits, not memory use. With the default sizes each org counts 200 MiB (two runtimes of 80 MiB and two call places of 20 MiB), and each shard gets `shard.memoryMb` = 90% of `shards.memoryMb`. `shards.cap` must fit into it, else the start fails.
 
-| `shard.memoryMb` | Orgs in a shard at 144 MiB (default) | Orgs at 72 MiB (runtime 32, call 8) |
+| `shard.memoryMb` | Orgs in a shard at 200 MiB (default) | Orgs at 100 MiB (runtime 32, call 8) |
 |---:|---:|---:|
-| 4096 | 28 | 56 |
-| 8192 | 56 | 113 |
-| 16384 | 113 | 227 |
+| 4096 | 20 | 40 |
+| 8192 | 40 | 81 |
+| 16384 | 81 | 163 |
 
 A small org added about 53 MiB of resident memory in our measurement. To put more orgs into a shard, lower `shard.org.runtimeMemoryMb` and `shard.org.sharedCallMemoryMb` in `shards.set`. Then the server code of each org must run in less memory.
 
 ### Open, park and crash
 
-**Open.** The first request of an org opens it. A shared plan puts the org in the shard of its key (the app directory and the SHA-256 of the binary) with the fewest orgs below `shards.cap` and with room in `shard.memoryMb` for the org. Each org counts its own MiB: a plan that sets `serverCode.sharedIdleRuntimes` above the default counts its larger memory (with the default sizes, 4 idle runtimes count 192 MiB). When no shard has room, the router starts a new one. An org of a plan that does not share gets a shard of its own. The router writes the org files, gives the org directory to the shard's uid, and sends `POST /shard/open`. Many requests of one org share one open, and the open goes on when the first caller goes away. At most `shards.maxOpens` opens run at one time. At most 100 requests wait for one org and 1000 in all; more get 503 with `Retry-After: 2`. A browser request (an `Accept` with `text/html`) that waits more than 3 s gets a "starting" page (503, `Refresh: 2`). Another request waits up to 30 s, then gets 503 with `Retry-After: 2`. The open goes on.
+**Open.** The first request of an org opens it. A shared plan puts the org in the shard of its key (the app directory and the SHA-256 of the binary) with the fewest orgs below `shards.cap` and with room in `shard.memoryMb` for the org. Each org counts its own MiB: a plan that sets `serverCode.sharedIdleRuntimes` above the default counts its larger memory (with the default sizes, 4 idle runtimes count 240 MiB). When no shard has room, the router starts a new one. An org of a plan that does not share gets a shard of its own. The router writes the org files, gives the org directory to the shard's uid, and sends `POST /shard/open`. Many requests of one org share one open, and the open goes on when the first caller goes away. At most `shards.maxOpens` opens run at one time. At most 100 requests wait for one org and 1000 in all; more get 503 with `Retry-After: 2`. A browser request (an `Accept` with `text/html`) that waits more than 3 s gets a "starting" page (503, `Refresh: 2`). Another request waits up to 30 s, then gets 503 with `Retry-After: 2`. The open goes on.
 
 An open whose inputs changed since the build of the org builds first (see "Builds"); its requests wait as for any open. An org with no build gets 503. After `open_failed` the router does not use that shard for that org again until the shard ends. After 3 failed opens of one org in 10 minutes the org backs off (1 s, doubled to 60 s).
 

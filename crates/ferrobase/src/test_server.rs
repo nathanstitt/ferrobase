@@ -176,7 +176,7 @@ pub trait Control: Send + Sync {
     /// job run since the start was not stored.
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = Result<(), UserRefusal>> + Send>>;
     /// Waits as [`Control::jobs_idle`], then moves the clock to each next waiting job that is due within `within_ms` of the
-    /// time of the call, and waits again. Refused with `drain_limit` past [`DRAIN_ROUNDS`] moves, and as `jobs_idle`.
+    /// time of the call, and waits again. Refused with `drain_limit` past 1,000 moves, and as `jobs_idle`.
     fn jobs_drain(&self, within_ms: i64) -> Pin<Box<dyn Future<Output = Result<Drained, UserRefusal>> + Send>>;
     /// The waiting jobs in run order: the answer of `/_test/jobs-list`.
     fn jobs_list(&self) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>>;

@@ -549,6 +549,9 @@ fn jobs_with_no_server_session_refuse_the_start() {
 
 #[test]
 fn each_flag_sets_its_field() {
+    // The default of the route calls follows the cores and the places, so a fixed number can be it.
+    let route_calls = ServerCodeSettings::default().route_calls + 1;
+    let route_calls_value = route_calls.to_string();
     let values = [
         "47",
         "5",
@@ -582,7 +585,7 @@ fn each_flag_sets_its_field() {
         "41",
         "43",
         "45",
-        "51",
+        &route_calls_value,
         "53",
         "3",
         "55",
@@ -629,7 +632,7 @@ fn each_flag_sets_its_field() {
         job_retry_base: ms(41),
         job_retry_max: ms(43),
         failed_job_retention: 45 * day,
-        route_calls: 51,
+        route_calls,
         route_wait: ms(53),
         route_body_limit_mb: 3,
         route_stream_limit_mb: 55,
