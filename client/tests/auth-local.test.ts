@@ -1637,6 +1637,113 @@ describe('an account delete and the browser storage (G147)', () => {
         }
     })
 
+    it('a delete at a cold start removes the kept writes, though the session ends before the answer', async () => {
+        try {
+            const { server, tab, plainStorage } = browser()
+            await tab().signIn('a', 'pw')
+            const session = stubSession()
+            session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'other'))
+            // No session answer came to this tab yet: the refresh of the delete brings the first one.
+            const auth = tab()
+            server.deleting = async () => {
+                await authLinkOf(auth)?.sessionEnded()
+            }
+            await auth.deleteAccount()
+            await written()
+            expect([...session.values()]).toEqual([inflight('other')])
+            expect(await plainStorage.get(deletedKey)).toBe(JSON.stringify([tagOf('u1')]))
+        } finally {
+            vi.unstubAllGlobals()
+        }
+    })
+
+    it('a sign-in of another user while a delete has no answer keeps the writes, queues and session of that user', async () => {
+        try {
+            const { server, tab, plainStorage, stored } = browser()
+            const auth = tab()
+            await auth.signIn('a', 'pw')
+            const session = stubSession()
+            session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'u2'))
+            const databases = stubDatabases([`ferrobase-queue-v1:${WS_URL}:u1`, `ferrobase-queue-v1:${WS_URL}:u2`])
+            server.deleting = async () => {
+                server.next = answer('u2', 's2')
+                await auth.signIn('b', 'pw')
+            }
+            await auth.deleteAccount()
+            await written()
+            expect([...session.values()]).toEqual([inflight('u2')])
+            expect(databases).toEqual(new Set([`ferrobase-queue-v1:${WS_URL}:u2`]))
+            expect([auth.state, auth.user?.id, auth.lastUserId]).toEqual(['signedIn', 'u2', 'u2'])
+            expect(await plainStorage.get(deletedKey)).toBe(JSON.stringify([tagOf('u1')]))
+            expect(holding(stored(), 'u1')).toEqual([])
+            const later = tab()
+            await later.start()
+            expect(later.user?.id).toBe('u2')
+        } finally {
+            vi.unstubAllGlobals()
+        }
+    })
+
+    it('a delete that answers while the sign-in of another user writes its stores does not drop that sign-in', async () => {
+        try {
+            const { server, tab, plainStorage } = browser()
+            const auth = tab()
+            await auth.signIn('a', 'pw')
+            const session = stubSession()
+            session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'u2'))
+            const set = plainStorage.set
+            let release = () => {}
+            let signing: Promise<unknown> = Promise.resolve()
+            server.deleting = async () => {
+                server.next = answer('u2', 's2')
+                await new Promise<void>((reached) => {
+                    plainStorage.set = async (key, value) => {
+                        if (value === 'u2') {
+                            plainStorage.set = set
+                            await new Promise<void>((resolve) => {
+                                release = resolve
+                                reached()
+                            })
+                        }
+                        return set(key, value)
+                    }
+                    signing = auth.signIn('b', 'pw')
+                    signing.catch(() => undefined)
+                })
+                // The answer of the delete comes first; the write of the sign-in ends after it.
+                setImmediate(() => release())
+            }
+            await auth.deleteAccount()
+            await expect(signing).resolves.toBeDefined()
+            expect([auth.state, auth.user?.id]).toEqual(['signedIn', 'u2'])
+            expect([...session.values()]).toEqual([inflight('u2')])
+        } finally {
+            vi.unstubAllGlobals()
+        }
+    })
+
+    it('a sign-out while a delete has no answer still removes the kept writes of the deleted user', async () => {
+        try {
+            const { server, tab, plainStorage, stored } = browser()
+            const auth = tab()
+            await auth.signIn('a', 'pw')
+            const session = stubSession()
+            session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'other'))
+            server.deleting = async () => {
+                const result = await auth.signOut()
+                await result.storage
+            }
+            await auth.deleteAccount()
+            await written()
+            expect([...session.values()]).toEqual([inflight('other')])
+            expect(await plainStorage.get(deletedKey)).toBe(JSON.stringify([tagOf('u1')]))
+            expect(holding(stored(), 'u1')).toEqual([])
+            expect(auth.state).toBe('signedOut')
+        } finally {
+            vi.unstubAllGlobals()
+        }
+    })
+
     it('deleteAccount removes the writes of the user that the page kept in sessionStorage, and no other', async () => {
         const session = new Map<string, string>()
         vi.stubGlobal('sessionStorage', {

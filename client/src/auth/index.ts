@@ -374,6 +374,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const deletedKey = deletedTagsKeyOf(base)
     // The server's tag of the user of the last session answer: a delete of the account removes kept writes by it (G147).
     let named: { user: string; tag: string } | null = null
+    // The user of a sign-in that has its answer and writes the stores: a delete of another account must not end it.
+    let signingIn: { user: string } | null = null
     const signOutListeners = new Set<() => void | Promise<void>>()
     // The access token of the session, in memory only. `expiresAt` is on the server clock; `offset` is the server time
     // minus the local time when the token came (`clockOffsetOf`), so `liveToken` judges the end on the server clock.
@@ -656,12 +658,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
 
     // A call of a bearer route; after `token_expired`, one more with a new token.
-    async function authed(request: RouteRequest): Promise<unknown> {
+    // `sending` runs once the token is here, before the first request: the session then is the one of the call.
+    async function authed(request: RouteRequest, sending?: () => void): Promise<unknown> {
         const began = generation
         const token = await accessToken()
         if (token === null) {
             throw noToken(began)
         }
+        sending?.()
         try {
             return await route({ ...request, bearer: token })
         } catch (error) {
@@ -908,17 +912,23 @@ export function createAuth(options: CreateAuthOptions): Auth {
         // A refresh or a `token` frame answer of the session before this one is dropped.
         generation += 1
         const mine = generation
-        await inOrder(async () => {
-            if (mine !== generation) return
-            // The user first, then the mark: a delete in another tab reads the user again after its `1` (`markDelete`).
-            lastUserSet = true
-            await plainStorage.set(keys.user, session.user.id)
-            await plainStorage.set(signedOutKey, null)
-        })
-        if (mine !== generation) throw dropped()
-        markedSignedOut = false
-        if (!(await accept(session, mine))) throw dropped()
-        return { session }
+        const coming = { user: session.user.id }
+        signingIn = coming
+        try {
+            await inOrder(async () => {
+                if (mine !== generation) return
+                // The user first, then the mark: a delete in another tab reads the user again after its `1` (`markDelete`).
+                lastUserSet = true
+                await plainStorage.set(keys.user, session.user.id)
+                await plainStorage.set(signedOutKey, null)
+            })
+            if (mine !== generation) throw dropped()
+            markedSignedOut = false
+            if (!(await accept(session, mine))) throw dropped()
+            return { session }
+        } finally {
+            if (signingIn === coming) signingIn = null
+        }
     }
 
     const context = { route, authed, signedInWith, generation: () => generation }
@@ -1074,14 +1084,17 @@ export function createAuth(options: CreateAuthOptions): Auth {
         async deleteAccount(options = {}) {
             const path = options.dryRun === undefined ? '/me' : `/me?dryRun=${String(options.dryRun)}`
             const body = options.options === undefined ? undefined : { options: options.options }
-            // A close of a socket can end the session, which forgets `named`, before the answer comes.
-            const before = named
-            const result = deleteResultOf(await authed({ method: 'DELETE', path, body }))
+            // The account that the request deletes. While it has no answer, the session can end, and another user can sign
+            // in: nothing of the delete reads the session of that later time.
+            const gone: { user: string | null; tag: string | null } = { user: null, tag: null }
+            const answer = await authed({ method: 'DELETE', path, body }, () => {
+                gone.user = queueUserNow()
+                gone.tag = named !== null && named.user === gone.user ? named.tag : null
+            })
+            const result = deleteResultOf(answer)
             // The server ended each session of the user: the local session goes too, with no call to the server.
             if (!result.dryRun) {
-                const deleted = queueUserNow()
-                const held = named ?? before
-                const tag = held !== null && held.user === deleted ? held.tag : null
+                const { user: deleted, tag } = gone
                 if (tag !== null) forgetInflightWritesTagged([tag], reportKept)
                 // The tag goes to the set before the mark: a tab that the mark ends finds it there.
                 const markTagged = async (user: Promise<string | null>) => {
@@ -1091,10 +1104,16 @@ export function createAuth(options: CreateAuthOptions): Auth {
                         await markDelete(user)
                     }
                 }
-                await signedOut(
-                    async () => null,
-                    (user) => inOrder(() => writeSignedOut(user, markTagged))
-                )
+                if ((signingIn?.user ?? queueUserNow()) === deleted) {
+                    await signedOut(
+                        async () => null,
+                        (user) => inOrder(() => writeSignedOut(user, markTagged))
+                    )
+                } else {
+                    // A sign-out came, or another user signed in: the session and the stores are theirs. Only the marks
+                    // of the deleted account change.
+                    await inOrder(() => markTagged(Promise.resolve(deleted))).catch(reportKept)
+                }
                 // The sign-out listeners deleted the queues of the open connections; this takes the others. No wait: a
                 // database that another tab holds must not hold the call.
                 if (deleted !== null) void deleteQueuesOf(deleted, base).catch((error: unknown) => globalThis.reportError?.(error))
