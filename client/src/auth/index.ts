@@ -40,7 +40,7 @@ import { type ProviderHelpers, providerHelpers } from './provider.ts'
 import { type PushHelpers, pushHelpers } from './push.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
-import { inKeyOrder, type KeyOrder, keyOrdered, keptWriteKeysOf, keysOf,localStorageOf, memoryStorage, signedOutKeyOf, STORAGE_TIMEOUT_MS, type TokenStorage } from './storage.ts'
+import { inKeyOrder, type KeyOrder, keyOrdered, keptWriteKeysOf, keysOf, localStorageOf, memoryStorage, signedOutKeyOf, STORAGE_TIMEOUT_MS, type TokenStorage } from './storage.ts'
 import { clockOffsetOf, sessionOfToken } from './token-claims.ts'
 
 export type {

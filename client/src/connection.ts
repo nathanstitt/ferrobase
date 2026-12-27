@@ -812,8 +812,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     let adoptedFor: string | null = null
     const inflightKeys = new Set<string>()
     // By key, for a connection with no queue: the first send of each write. `time` is that of its `ready` (the age of the
-    // key), `user` is the user of that `ready` (the write is kept for that user, and goes out under no other one), and a
-    // write of an impersonation session is not kept.
+    // key), `user` is the user of that `ready` (the write is kept for that user), and a write of an impersonation session
+    // is not kept.
     const sentAs = new Map<string, { time: number; user: string; impersonated: boolean }>()
     // The schema version of the last `ready`: the identity of the server when the page has no build id of its own.
     let readySchema: string | null = null
@@ -824,6 +824,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     const calls = new Map<string, PendingCall>()
     // `ready.limits.callLimitMs` of the current socket: the wait of a call is this and the margin (`callWaitMs`).
     let callLimitMs = 0
+    // The one user of the connection: that of its first `ready`, or of the first after an impersonation started or ended.
+    let connectionUser: string | null = null
     // The user and the session of the last `ready`.
     let readyUser: ReadyUser | null = null
     let readyAuth: ReadyAuth | null = null
@@ -2368,6 +2370,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         stopWaiting?.()
         stopWaiting = null
+        connectionUser = null
         open()
     }
 
@@ -2494,18 +2497,6 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             const keys = new Set(added.map((write) => write.key))
             const others = loadInflightWrites(options.url, user).filter((write) => !keys.has(write.key))
             saveInflightWrites(options.url, user, [...others, ...added], storageFailed, link?.userTag(user) ?? null)
-        }
-    }
-
-    // A token function can name another user at a reconnect. A write that went out under the user before does not go out
-    // under this one: the server would run it as this user.
-    function endWritesOfAnotherUser(userId: string) {
-        for (const [wireId, write] of [...writes]) {
-            const sent = sentAs.get(write.key)
-            if (sent !== undefined && sent.user !== userId && write.seq === null) {
-                writes.delete(wireId)
-                write.reject(new FerrobaseError('unknown_outcome', 'The user of the connection changed before the server answered; the write may or may not be stored'))
-            }
         }
     }
 
@@ -2694,6 +2685,16 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     )
                     break
                 }
+                // One connection has one user: a token function can name another one at a reconnect, and a write that was
+                // made for the user before must not go out as this one. `switchIdentity` starts a new user itself.
+                if (connectionUser !== null && message.user.id !== connectionUser) {
+                    stopEnded(
+                        new FerrobaseError('other_user', 'The server gave the connection another user than before the reconnect; the connection stopped'),
+                        'The token is of another user; the write stays in the queue of its own user'
+                    )
+                    break
+                }
+                connectionUser = message.user.id
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
                 maxFrameBytes = message.limits.maxFrameBytes
@@ -2729,7 +2730,6 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 // caller made them: a repeat before a write that was made while the socket was down.
                 // With a queue, `drain` sends them: only stored entries, after their order check.
                 if (core === null) {
-                    endWritesOfAnotherUser(message.user.id)
                     adoptInflight(message.user.id, message.time, message.limits.writeKeyRetentionSeconds)
                     for (const [wireId, write] of writes) {
                         if (write.seq === null) {

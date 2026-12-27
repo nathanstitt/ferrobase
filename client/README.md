@@ -174,7 +174,7 @@ A write with no queue that was sent and has no answer may have run. The client k
 The kept writes are for one user at one server:
 
 - A write is kept for the user of the `ready` that it went out under. A client sends only the kept writes of its own user, at its first `ready`.
-- When a token function names another user at a reconnect, a sent write of the user before is not sent again. It ends with `unknown_outcome`.
+- One connection has one user. When the `ready` after a reconnect names another user (a token function can do that), the connection stops with `other_user` before it sends a frame. A sent write ends with `unknown_outcome`, a write that was not sent ends with `other_user`, and a kept write stays for its user. Call `connect` again for the new user. An impersonation that starts or ends is not this case.
 - A write of an impersonation session is not kept. It ends with `unknown_outcome`. An impersonation session sends no kept write.
 - A kept write leaves the storage when the server answers or refuses it, or when its key is too old. A `close()`, a sign-in of another user and a stop of the connection keep it. A close 4005, an answer and an old key change only the entry of that user and server.
 - The client sets no limit on the number of users. The limit is the quota of `sessionStorage`.
