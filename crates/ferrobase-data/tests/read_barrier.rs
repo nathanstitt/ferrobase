@@ -418,9 +418,14 @@ fn a_read_builds_no_value_above_the_store_limit() {
         let answer = length(&over);
         assert_eq!(answer, Err(format!("a value of the statement is larger than {limit} bytes")), "{over}");
     }
-    // `printf` keeps one byte of the limit for itself, and gives NULL for a value that does not fit.
+    // `printf` asks for no block above the limit, one byte of it for the end mark, and gives NULL for a value that does
+    // not fit. A value of exactly the limit fits only when the allocator gives a larger block than asked for (the
+    // macOS allocator can), so that value is NULL or the limit: both are in the limit.
+    let null: Answer = Ok([r#"{"n":null}"#.to_string()].into());
     assert_eq!(length(&format!("printf('%.*c', {}, 'x')", limit - 1)), built(limit - 1));
-    assert_eq!(length(&format!("printf('%.*c', {limit}, 'x')")), Ok([r#"{"n":null}"#.to_string()].into()));
+    let at_limit = length(&format!("printf('%.*c', {limit}, 'x')"));
+    assert!(at_limit == null || at_limit == built(limit), "{at_limit:?}");
+    assert_eq!(length(&format!("printf('%.*c', {}, 'x')", limit + 1)), null);
 }
 
 /// The bundled SQLite pushes no outer term into a subquery with a `LIMIT` and does not flatten it: the whole barrier
