@@ -164,13 +164,11 @@ export function keysOf(url: string): { user: string; refresh: string } {
 }
 
 /**
- * The keys of one server in the plain store for the kept writes of a connection with no queue (G147).
- * `ferrobase.tag.<hash>` holds the random tag of the user of `ferrobase.user.<hash>`; a kept write carries it.
- * `ferrobase.deleted.<hash>` holds the tags of the deleted accounts, as a JSON array. A tag is not made from a user id.
+ * The key of the delete marks of one server in the plain store: `ferrobase.deleted.<hash>`. It holds the tags of the
+ * deleted accounts, as a JSON array, until a tab starts (G147).
  */
-export function keptWriteKeysOf(url: string): { tag: string; deleted: string } {
-    const hash = sha256Hex(url).slice(0, 16)
-    return { tag: `ferrobase.tag.${hash}`, deleted: `ferrobase.deleted.${hash}` }
+export function deletedTagsKeyOf(url: string): string {
+    return `ferrobase.deleted.${sha256Hex(url).slice(0, 16)}`
 }
 
 /**

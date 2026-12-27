@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect } from '../src/index.ts'
 import { PROTOCOL_VERSION } from '../src/protocol.ts'
-import { type FakeSocket, fakeSockets, fakeToken, READY_AUTH, READY_TIME, readyFor } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, READY_AUTH, READY_TIME, readyFor, tagOf } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SCHEMA = 's'.repeat(32)
@@ -38,19 +38,19 @@ const insertOps = [{ op: 'insert' as const, collection: 'notes/notes', row: { id
 
 interface StoredEntry {
     url: string
-    user: string
+    tag: string
     writes: { key: string; ops: unknown; sentUnder: number }[]
 }
 
-/** The kept writes of the storage, one entry for each user and server, in the order of the users. */
+/** The kept writes of the storage, one entry for each user and server, in the order of the tags. */
 function storedEntries(storage: ReturnType<typeof memoryStorage>): StoredEntry[] {
     const entries = [JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '[]') as StoredEntry | StoredEntry[]].flat()
-    return entries.sort((a, b) => `${a.user} ${a.url}`.localeCompare(`${b.user} ${b.url}`))
+    return entries.sort((a, b) => `${a.tag} ${a.url}`.localeCompare(`${b.tag} ${b.url}`))
 }
 
 /** The keys of the kept writes of `user`. */
 function storedKeys(storage: ReturnType<typeof memoryStorage>, user = 'alice'): string[] {
-    return storedEntries(storage).flatMap((entry) => (entry.user === user ? entry.writes.map((write) => write.key) : []))
+    return storedEntries(storage).flatMap((entry) => (entry.tag === tagOf(user) ? entry.writes.map((write) => write.key) : []))
 }
 
 describe('protocol 7: generation', () => {
@@ -290,7 +290,7 @@ describe('protocol 7: generation', () => {
         const bob = await reloadedPage({ user: 'bob' })
         expect(bob.writes).toEqual([])
         bob.socket.fireClose(4005)
-        expect(storedEntries(storage)).toEqual([{ url: 'ws://fake/ws', user: 'alice', writes: [{ key: sent.key, ops: sent.ops, sentUnder: READY_TIME }] }])
+        expect(storedEntries(storage)).toEqual([{ url: 'ws://fake/ws', tag: tagOf('alice'), writes: [{ key: sent.key, ops: sent.ops, sentUnder: READY_TIME }] }])
 
         const again = await reloadedPage()
         expect(again.writes.map(({ key, ops }) => ({ key, ops }))).toEqual([{ key: sent.key, ops: sent.ops }])
@@ -309,7 +309,7 @@ describe('protocol 7: generation', () => {
         again.socket.receive({ t: 'writeResult', id: write?.id, ok: true, seq: 1 })
         again.socket.receive({ t: 'commit', seq: 1 })
         await vi.advanceTimersByTimeAsync(0)
-        expect(storedEntries(storage).map((entry) => entry.user)).toEqual(['bob'])
+        expect(storedEntries(storage).map((entry) => entry.tag)).toEqual([tagOf('bob')])
         expect((await reloadedPage({ user: 'bob' })).writes.map((frame) => frame.key)).toEqual([bob.key])
     })
 

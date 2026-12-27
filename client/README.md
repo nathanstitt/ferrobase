@@ -179,11 +179,12 @@ The kept writes are for one user at one server:
 - A kept write leaves the storage when the server answers or refuses it, or when its key is too old. A `close()`, a sign-in of another user and a stop of the connection keep it. A close 4005, an answer and an old key change only the entry of that user and server.
 - The client sets no limit on the number of users. The limit is the quota of `sessionStorage`.
 
-**Account delete.** `createAuth` keeps a random tag for the signed-in user in the plain store. The tag is not made from the user id. Each kept write of that user carries it. `deleteAccount` removes the kept writes of the user in its tab, and adds the tag to a set in the plain store. Each other tab removes the kept writes with a tag of the set when its `Auth` starts, signs in, refreshes or ends its session. No kept write of another user goes.
+**Account delete.** The server gives each user a random tag. The tag is not made from the user id, and it is the same for each sign-in of that user. Each session answer and each `ready` gives it (`userTag`), and each kept write is filed by it, also on a connection with a token function. `deleteAccount` removes the kept writes of the user in its tab, and adds a delete mark with the tag to the plain store. Each other open tab removes the kept writes of that tag at once, at the `storage` event of the mark. No kept write of another user goes.
 
-- The set holds at most 32 tags. A tab cannot know what another tab keeps, so no rule removes a tag sooner. After 32 more deletes in one browser, a tab that did not look in that time keeps the writes of the oldest account.
-- A tag changes when its user signs out and signs in again. A tab gets the new tag at its next sign-in or refresh. A tab that did neither before the delete keeps those writes.
-- A connection with a token function, and no `Auth`, keeps writes with no tag. An `Auth` of that user in the tab tags them at its next sign-in or refresh.
+- A mark lives until the next start (`auth.start()`) of a tab of that origin. That tab removes the kept writes of each mark, and then the marks. Then no store holds the tag.
+- A tab that was not open at the delete, and that the browser restores after the mark is gone, keeps the kept writes of the deleted user in its `sessionStorage` until it closes. They are never sent: no `ready` gives that tag again.
+- A tab with no `Auth` does not read the marks. A `plainStorage` of your own gives no `storage` event: there, a tab removes the writes only when its `Auth` starts, signs in, refreshes or ends its session.
+- The tag identifies the account. Do not log it.
 
 Two rare cases can give `unknown_outcome` for a write that the server has: two connections keep and send one key, or the storage refuses the removal of an answered key. The next send after the key is too old reports it. No write is lost or stored two times.
 

@@ -13,8 +13,6 @@ export interface AuthLink {
     tokenFor(reason: TokenReason): string | null | Promise<string | null>
     /** The server ended the session (close 4003, or a second 4002): `signedOut`, with no listener and `lastUserId` kept. */
     sessionEnded(): Promise<void>
-    /** The random tag of `user` for a kept write (G147), or null when this `Auth` holds none for that user. */
-    userTag(user: string): string | null
     /**
      * Calls `listener`, before the state is `signedOut`, when a refresh gave the session of another user (G131). The
      * connection then stops: its pending requests end with `user_changed`. The result ends the listening.

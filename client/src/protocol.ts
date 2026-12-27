@@ -293,6 +293,8 @@ export type ServerMessage =
           time: number
           /** The user of the connection and the role that `hello` read (1c spec section 9.2). */
           user: ReadyUser
+          /** The server's tag of the user; null for an impersonation session. It identifies the account: do not log it. */
+          userTag?: string | null
           /** The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2). */
           auth: ReadyAuth
           limits: WireLimits
@@ -729,6 +731,7 @@ export function parseServerMessage(text: string): ServerMessage | null {
                       resumed: json.resumed,
                       time: json.time,
                       user,
+                      ...(typeof json.userTag === 'string' ? { userTag: json.userTag } : {}),
                       auth,
                       limits,
                   }

@@ -160,10 +160,16 @@ export function helloUser(socket: FakeSocket): string {
 
 /** A `ready` frame for the user of the `hello` on `socket` (the other arguments as {@link ready}). */
 export function readyFor(socket: FakeSocket, seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS, time = READY_TIME): object {
-    return { ...ready(seq, session, resumed, limits, time), user: { id: helloUser(socket), role: 'member' } }
+    const user = helloUser(socket)
+    return { ...ready(seq, session, resumed, limits, time), user: { id: user, role: 'member' }, userTag: tagOf(user) }
+}
+
+/** The tag of `user` in the frames and answers of the tests. It does not hold the id as text, as a server tag does not. */
+export function tagOf(user: string): string {
+    return `t${Buffer.from(user).toString('hex')}`
 }
 
 /** A `ready` frame of the client's protocol, with the fields that the client reads. */
 export function ready(seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS, time = READY_TIME): object {
-    return { t: 'ready', protocol: PROTOCOL_VERSION, seq, schemaVersion: 'b'.repeat(32), session, resumed, time, user: READY_USER, auth: READY_AUTH, limits }
+    return { t: 'ready', protocol: PROTOCOL_VERSION, seq, schemaVersion: 'b'.repeat(32), session, resumed, time, user: READY_USER, userTag: tagOf(READY_USER.id), auth: READY_AUTH, limits }
 }

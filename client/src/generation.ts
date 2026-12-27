@@ -106,13 +106,12 @@ export interface InflightWrite {
 
 /**
  * The kept writes of one user at one server. The item of `INFLIGHT_WRITES_KEY` is an array of these: a change of one
- * user's entry never touches the entry of another, so a switch of the account loses no write.
+ * user's entry never touches the entry of another, so a switch of the account loses no write. The user is named by the
+ * tag that the server gives in `ready`, never by the id: a delete of the account removes the entry by it, in each tab.
  */
 interface InflightEntry {
     url: string
-    user: string
-    /** The random tag of the user (`createAuth`): a delete of the account removes the entry by it, in each tab. */
-    tag?: string
+    tag: string
     writes: InflightWrite[]
 }
 
@@ -126,8 +125,8 @@ function entriesOf(text: string | null): InflightEntry[] {
     }
     const entries: InflightEntry[] = []
     for (const entry of Array.isArray(parsed) ? (parsed as unknown[]) : []) {
-        const found = entry as { url?: unknown; user?: unknown; tag?: unknown; writes?: unknown } | null
-        if (typeof found?.url !== 'string' || typeof found.user !== 'string' || !Array.isArray(found.writes)) {
+        const found = entry as { url?: unknown; tag?: unknown; writes?: unknown } | null
+        if (typeof found?.url !== 'string' || typeof found.tag !== 'string' || !Array.isArray(found.writes)) {
             continue
         }
         const writes: InflightWrite[] = []
@@ -137,7 +136,7 @@ function entriesOf(text: string | null): InflightEntry[] {
                 writes.push({ key: item.key, ops: item.ops as WriteOp[], sentUnder: item.sentUnder })
             }
         }
-        entries.push({ url: found.url, user: found.user, ...(typeof found.tag === 'string' ? { tag: found.tag } : {}), writes })
+        entries.push({ url: found.url, tag: found.tag, writes })
     }
     return entries
 }
@@ -150,11 +149,11 @@ function storeEntries(storage: SessionStorageLike, entries: InflightEntry[]): vo
     }
 }
 
-/** The kept writes of `user` at the server `url`. */
-export function loadInflightWrites(url: string, user: string): InflightWrite[] {
+/** The kept writes of the user of `tag` at the server `url`. */
+export function loadInflightWrites(url: string, tag: string): InflightWrite[] {
     try {
         const text = sessionStorageOf()?.getItem(INFLIGHT_WRITES_KEY) ?? null
-        return entriesOf(text).find((entry) => entry.url === url && entry.user === user)?.writes ?? []
+        return entriesOf(text).find((entry) => entry.url === url && entry.tag === tag)?.writes ?? []
     } catch {
         return []
     }
@@ -173,40 +172,24 @@ function changeEntries(change: (entries: InflightEntry[]) => InflightEntry[], on
     }
 }
 
-/**
- * Removes the kept writes of `user` from `sessionStorage`, at each server: for the tab that deletes the account, which
- * knows the id (G147).
- */
-export function forgetInflightWritesOf(user: string, onError: (cause: unknown) => void): void {
-    changeEntries((entries) => entries.filter((entry) => entry.user !== user), onError)
-}
-
-/** Removes the kept writes that carry one of `tags`, the tags of deleted accounts (G147). */
+/** Removes the kept writes of the users of `tags`, at each server: the tags of deleted accounts (G147). */
 export function forgetInflightWritesTagged(tags: readonly string[], onError: (cause: unknown) => void): void {
-    changeEntries((entries) => entries.filter((entry) => entry.tag === undefined || !tags.includes(entry.tag)), onError)
-}
-
-/** Gives each kept entry of `user` the tag that the user has now, so that a later delete finds it. */
-export function tagInflightWrites(user: string, tag: string, onError: (cause: unknown) => void): void {
-    changeEntries((entries) => entries.map((entry) => (entry.user === user ? { url: entry.url, user, tag, writes: entry.writes } : entry)), onError)
+    changeEntries((entries) => entries.filter((entry) => !tags.includes(entry.tag)), onError)
 }
 
 /**
- * Makes `writes` the kept writes of `user` at the server `url` (no write: removes that entry). The entry gets `tag`, or
- * keeps its tag when `tag` is null. A full or refusing storage keeps the item as it was (a new write then has no second
- * send): `onError` gets the cause.
+ * Makes `writes` the kept writes of the user of `tag` at the server `url` (no write: removes that entry). A full or
+ * refusing storage keeps the item as it was (a new write then has no second send): `onError` gets the cause.
  */
-export function saveInflightWrites(url: string, user: string, writes: InflightWrite[], onError: (cause: unknown) => void, tag: string | null = null): void {
+export function saveInflightWrites(url: string, tag: string, writes: InflightWrite[], onError: (cause: unknown) => void): void {
     const storage = sessionStorageOf()
     if (storage === null) {
         return
     }
     try {
         const entries = entriesOf(storage.getItem(INFLIGHT_WRITES_KEY))
-        const own = (entry: InflightEntry) => entry.url === url && entry.user === user
-        const others = entries.filter((entry) => !own(entry))
-        const kept = tag ?? entries.find(own)?.tag
-        storeEntries(storage, writes.length === 0 ? others : [...others, { url, user, ...(kept === undefined ? {} : { tag: kept }), writes }])
+        const others = entries.filter((entry) => entry.url !== url || entry.tag !== tag)
+        storeEntries(storage, writes.length === 0 ? others : [...others, { url, tag, writes }])
     } catch (cause) {
         onError(cause)
     }

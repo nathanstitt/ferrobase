@@ -1031,6 +1031,8 @@ declare module 'ferrobase:server' {
                     superuser: boolean
                     emailVerified: boolean
                 }
+                /** The server's tag of the user, for the client that gets this answer. It identifies the account: do not log it. */
+                userTag: string | null
                 session: { id: string; kind: 'package'; mfa: false; provedAt: 0; package: string; reason: string }
             }>
         }
