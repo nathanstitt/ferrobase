@@ -457,6 +457,19 @@ describe('protocol 7: generation', () => {
         expect(storedKeys(storage)).toEqual([])
     })
 
+    it('a connection that goes stale keeps the entry of another connection of its user', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        const first = await openedSocket({ onStale: () => {} })
+        first.socket(0).receive(readyFor(first.socket(0)))
+        const second = await cutWrite(storage)
+        const result = first.connection.write(insertOps).catch(() => {})
+        const sent = await first.socket(0).sentFrame((frame) => frame.t === 'write')
+        first.socket(0).fireClose(4005)
+        await result
+        expect(storedKeys(storage)).toEqual([second.key, sent.key])
+    })
+
     it('the drop of an expired entry keeps the entry of another user', async () => {
         const storage = memoryStorage()
         const alice = await cutWrite(storage)
