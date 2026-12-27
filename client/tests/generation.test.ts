@@ -400,6 +400,63 @@ describe('protocol 7: generation', () => {
         expect(storedEntries(storage)[0]?.writes.map((write) => write.sentUnder)).toEqual([READY_TIME])
     })
 
+    // A stop of the connection by the client is no answer of the server: the kept write stays for the next page.
+    /** A reloaded page of alice whose adopted write is on the wire, with no answer. */
+    async function adoptingPage(token?: () => string) {
+        const storage = memoryStorage()
+        const sent = await cutWrite(storage)
+        const page = await openedSocket({ onStale: () => {}, ...(token === undefined ? {} : { token }) })
+        page.socket(0).receive(readyFor(page.socket(0)))
+        expect((await page.socket(0).sentFrame((frame) => frame.t === 'write')).key).toBe(sent.key)
+        return { ...page, storage, key: sent.key }
+    }
+
+    it('a close() keeps the adopted write of its user', async () => {
+        const page = await adoptingPage()
+        page.connection.close()
+        page.socket(0).fireClose(1000)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedKeys(page.storage)).toEqual([page.key])
+    })
+
+    it('a refusal of the connection keeps the adopted write of its user', async () => {
+        const page = await adoptingPage()
+        page.socket(0).fireClose(4003)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedKeys(page.storage)).toEqual([page.key])
+    })
+
+    it('another user for the token keeps the adopted write of the user before, and does not send it', async () => {
+        let user = 'alice'
+        const page = await adoptingPage(() => fakeToken(user))
+        user = 'bob'
+        page.socket(0).fireClose(1012)
+        await vi.advanceTimersByTimeAsync(30_000)
+        page.socket(1).fireOpen()
+        page.socket(1).receive(readyFor(page.socket(1)))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(page.socket(1).frames().filter((frame) => frame.t === 'write')).toEqual([])
+        expect(storedKeys(page.storage)).toEqual([page.key])
+    })
+
+    it('a refusal of the server ends the kept write', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage)
+        const page = await reloadedPage()
+        page.socket.receive({ t: 'writeResult', id: page.writes[0]?.id, ok: false, error: { code: 'forbidden', message: 'no' } })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedKeys(storage)).toEqual([])
+    })
+
+    it('an error frame for the write ends the kept write', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage)
+        const page = await reloadedPage()
+        page.socket.receive({ t: 'error', id: page.writes[0]?.id, code: 'invalid_message', message: 'no' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedKeys(storage)).toEqual([])
+    })
+
     it('the drop of an expired entry keeps the entry of another user', async () => {
         const storage = memoryStorage()
         const alice = await cutWrite(storage)

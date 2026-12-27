@@ -1159,6 +1159,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 return
             }
             writes.delete(wireId)
+            forgetInflight(write.key)
             write.reject(error)
             return
         }
@@ -2108,6 +2109,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     return
                 }
                 writes.delete(wireId)
+                forgetInflight(pending.write.key)
                 pending.write.reject(new FerrobaseError('frame_too_large', message))
             } else if ('sub' in pending) {
                 if (subByWireId.get(wireId) !== pending.sub) {
@@ -2528,7 +2530,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             kept.push({ key, ops, sentUnder })
             inflightKeys.add(key)
             sentAs.set(key, { time: sentUnder, user: userId, impersonated: false })
-            adopted.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => forgetInflight(key)))
+            // No promise of the app waits. A refusal of the server ends the kept write at its site; a stop by the client
+            // (a close, another user) also rejects the write, and keeps it for the next page.
+            adopted.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => {}))
         }
         if (kept.length !== stored.length) {
             saveInflightWrites(options.url, userId, kept, storageFailed)
@@ -2540,8 +2544,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
     }
 
-    // The write of `key` ended (answered or refused): it leaves the storage. After a close 4005 the writes end because the
-    // connection stopped, and they stay.
+    // The server answered or refused the write of `key` (or the write is too large for it): it leaves the storage. A
+    // stop by the client is no answer and does not come here.
     function forgetInflight(key: string) {
         if (goneStale || adoptedFor === null || !inflightKeys.delete(key)) {
             return
@@ -2895,6 +2899,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     holdBack(write, message.error.code)
                 } else {
                     writes.delete(message.id)
+                    forgetInflight(write.key)
                     const { code, message: text, field, reason } = message.error
                     write.reject(new FerrobaseError(code, text, undefined, { field, reason }))
                 }
@@ -3136,6 +3141,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         if (write && message.id !== undefined) {
             writes.delete(message.id)
             unanswered.delete(message.id)
+            forgetInflight(write.key)
             write.reject(error)
             return
         }

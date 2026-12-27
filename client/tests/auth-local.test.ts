@@ -11,7 +11,7 @@ import { FerrobaseError, memoryQueue } from '../src/index.ts'
 import { INFLIGHT_WRITES_KEY } from '../src/generation.ts'
 import { webSessionKeys } from '../src/testing.ts'
 import { memoryStorage } from './auth-server.ts'
-import { FakeSocket, ready } from './fake-socket.ts'
+import { FakeSocket, READY_TIME, ready } from './fake-socket.ts'
 import { insert, untilEntries, writeFrames } from './queue-kit.ts'
 
 const URL = 'https://srv.test'
@@ -1608,6 +1608,45 @@ function lateReadStorage() {
         set: inner.set,
     }
 }
+
+describe('the kept writes of a connection with no queue', () => {
+    afterEach(() => {
+        vi.unstubAllGlobals()
+    })
+
+    /** A tab whose `sessionStorage` is the map that the test reads. */
+    function tabOf(user: string) {
+        const session = new Map<string, string>()
+        vi.stubGlobal('sessionStorage', {
+            getItem: (key: string) => session.get(key) ?? null,
+            setItem: (key: string, value: string) => session.set(key, value),
+            removeItem: (key: string) => session.delete(key),
+        })
+        const server = { next: answer(user, `s-${user}`) }
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(server.next) })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        return { auth, server, session }
+    }
+
+    const keysIn = (session: Map<string, string>, user: string) =>
+        (JSON.parse(session.get(INFLIGHT_WRITES_KEY) ?? '[]') as { user: string; writes: { key: string }[] }[])
+            .filter((entry) => entry.user === user)
+            .flatMap((entry) => entry.writes.map((write) => write.key))
+
+    it('a sign-in of another user keeps the adopted write that has no answer', async () => {
+        const { auth, server, session } = tabOf('u1')
+        session.set(INFLIGHT_WRITES_KEY, JSON.stringify([{ url: WS_URL, user: 'u1', writes: [{ key: 'k', ops: insert('n'), sentUnder: READY_TIME }] }]))
+        await auth.signIn('a', 'pw')
+        const { connection, fake } = opened(auth)
+        const socket = await fake.until(1)
+        await readyAs(socket, 'u1')
+        await socket.sentFrame((frame) => frame.t === 'write' && frame.key === 'k')
+        server.next = answer('u2', 's2')
+        await auth.signIn('b', 'pw')
+        expect(connection.status()).toBe('closed')
+        expect(keysIn(session, 'u1')).toEqual(['k'])
+    })
+})
 
 describe('a sign-out and the read of its refresh token (G141)', () => {
     // `signedIn`: the life of the access token in memory, or null for an auth object that only has the stored token (an
