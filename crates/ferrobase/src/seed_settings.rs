@@ -26,7 +26,7 @@ pub const DEFAULT_LIMIT_MS: u64 = 600_000;
 /// The most that `seed.limitMs` takes: one day.
 pub const MAX_LIMIT_MS: u64 = 86_400_000;
 
-/// `seed.clock`: `fixed` (the default), `today` or a day `YYYY-MM-DD` (ruling 18).
+/// `seed.clock`: `fixed` (the default), `today`, `now` or a day `YYYY-MM-DD` (ruling 18).
 ///
 /// # Errors
 /// `invalid_config` for another value, including a day that the calendar does not have; the message names the key and its
@@ -36,9 +36,10 @@ pub fn seed_start_of(layers: &Layers, registry: &Registry) -> anyhow::Result<See
     match text.as_str() {
         "fixed" => Ok(SeedStart::Fixed),
         "today" => Ok(SeedStart::Today),
+        "now" => Ok(SeedStart::Now),
         day => day_of_text(day).map(SeedStart::Day).ok_or_else(|| {
             crate::invalid_config(format!(
-                "the setting seed.clock ({}): must be fixed, today or a day YYYY-MM-DD from 1970-01-01 to 9999-12-31",
+                "the setting seed.clock ({}): must be fixed, today, now or a day YYYY-MM-DD from 1970-01-01 to 9999-12-31",
                 source.describe("seed.clock")
             ))
         }),

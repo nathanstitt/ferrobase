@@ -247,6 +247,7 @@ mod tests {
             ("too_large", 413),
             ("rate_limited", 429),
             ("server_error", 500),
+            ("out_of_memory", 500),
             ("storage", 500),
         ];
         for (code, status) in cases {

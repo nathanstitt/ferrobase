@@ -8,6 +8,8 @@
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, String as JsString, Value};
 
 use crate::error::Text;
+use crate::runtime::State;
+use std::rc::Rc;
 use url::Url;
 
 /// The longest text that `urlParse` and `urlSet` take, in bytes: a longer one is not a URL of this server. It keeps one
@@ -240,7 +242,10 @@ pub(crate) fn utf8_decode<'js>(ctx: Ctx<'js>, bytes: &[u8], fatal: bool, ignore_
 /// - `formEncode(list)`: the text of such a flat list.
 /// - `utf8Encode(text)`: an `ArrayBuffer` of the WHATWG UTF-8 of `text` (see [`utf8_encode`]).
 /// - `utf8Length(text)`: the byte length of that UTF-8 (see [`utf8_length`]).
-pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
+///
+/// The four text natives grow with their input, so each one checks the budget of the call before and after
+/// (`State::budgeted`, G137).
+pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>, state: &Rc<State>) -> rquickjs::Result<()> {
     natives.set(
         "urlParse",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, Text(input): Text, base: Value<'js>| -> rquickjs::Result<Value<'js>> {
@@ -262,25 +267,43 @@ pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rqu
             }
         })?,
     )?;
+    let decode = state.clone();
     natives.set(
         "formDecode",
-        Function::new(ctx.clone(), |Text(text): Text| -> Vec<String> {
-            url::form_urlencoded::parse(text.as_bytes()).flat_map(|(name, value)| [name.into_owned(), value.into_owned()]).collect()
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, Text(text): Text| -> rquickjs::Result<Vec<String>> {
+            decode.budgeted(&ctx, || {
+                Ok(url::form_urlencoded::parse(text.as_bytes()).flat_map(|(name, value)| [name.into_owned(), value.into_owned()]).collect())
+            })
         })?,
     )?;
+    let encode = state.clone();
     natives.set(
         "formEncode",
-        Function::new(ctx.clone(), |list: Vec<Text>| -> String {
-            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-            let (pairs, _) = list.as_chunks::<2>();
-            for [Text(name), Text(value)] in pairs {
-                serializer.append_pair(name, value);
-            }
-            serializer.finish()
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, list: Vec<Text>| -> rquickjs::Result<String> {
+            encode.budgeted(&ctx, || {
+                let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                let (pairs, _) = list.as_chunks::<2>();
+                for [Text(name), Text(value)] in pairs {
+                    serializer.append_pair(name, value);
+                }
+                Ok(serializer.finish())
+            })
         })?,
     )?;
-    natives.set("utf8Encode", Function::new(ctx.clone(), utf8_encode)?)?;
-    natives.set("utf8Length", Function::new(ctx.clone(), utf8_length)?)?;
+    let bytes = state.clone();
+    natives.set(
+        "utf8Encode",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: JsString<'js>| -> rquickjs::Result<ArrayBuffer<'js>> {
+            bytes.budgeted(&ctx, || utf8_encode(ctx.clone(), text))
+        })?,
+    )?;
+    let length = state.clone();
+    natives.set(
+        "utf8Length",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: JsString<'js>| -> rquickjs::Result<usize> {
+            length.budgeted(&ctx, || utf8_length(text))
+        })?,
+    )?;
     Ok(())
 }
 

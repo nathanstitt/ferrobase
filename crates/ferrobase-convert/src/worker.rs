@@ -569,7 +569,12 @@ fn convert_bytes(from: &str, to: &str, input: &[u8], sheet_cells: usize) -> Resu
     let to = parse_format(to)?;
     omnidoc::can_convert(from, to).map_err(|error| from_omnidoc(&error))?;
     let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
-    let open = omnidoc::OpenOptions::default().sheet_cell_budget(sheet_cells);
+    let mut open = omnidoc::OpenOptions::default().sheet_cell_budget(sheet_cells);
+    // HTML to PDF is a print: pages (816 x 1056 pt when `@page` gives no size: US Letter, 4/3 too large, omnidoc issue
+    // 218) and `@media print`.
+    if from == omnidoc::Format::Html && to == omnidoc::Format::Pdf {
+        open = open.default_paged().print_media();
+    }
     let options = omnidoc::ConvertOptions { from, to, open, ..Default::default() };
     omnidoc::convert(input, &mut out, &options).map_err(|error| from_omnidoc(&error))?;
     Ok(out.bytes)
@@ -953,6 +958,29 @@ mod tests {
         assert!(matches!(over, Err(WorkerError::Failed { .. })), "result: {over:?}");
         // The twin: a file at the limit passes.
         assert_eq!(within_output(vec![0; 10], 10).expect("the file is at the limit").len(), 10);
+    }
+
+    // G139: HTML to PDF is a print layout on pages. The margin box comes from `@page`, `@media print` applies, and the
+    // header row of a table repeats on each page of the table.
+    #[test]
+    fn html_to_pdf_uses_page_rules_and_print_media() {
+        let rows: String = (0..80).map(|row| format!("<tr><td>row {row}</td></tr>")).collect();
+        let html = format!(
+            "<!DOCTYPE html><html><head><style>@page {{ size: A5; margin: 20mm; @top-center {{ content: \"HEAD\" }} }} \
+             @media print {{ .screen {{ display: none }} }}</style></head><body><p class=\"screen\">SCREEN</p>\
+             <table><thead><tr><th>COLUMN</th></tr></thead><tbody>{rows}</tbody></table>\
+             <h2 style=\"break-before: page\">NEXT</h2></body></html>"
+        );
+        let pdf = convert_bytes("html", "pdf", html.as_bytes(), sheet_cell_budget(1024)).expect("the html converts");
+        let document = omnidoc::Document::open_bytes(pdf.clone(), omnidoc::OpenOptions::default()).expect("the pdf opens");
+        let pages = document.page_count();
+        assert!(pages >= 3, "pages: {pages}");
+        let text = convert_bytes("pdf", "text", &pdf, sheet_cell_budget(1024)).expect("the pdf gives its text");
+        let text = String::from_utf8(text).expect("the text is UTF-8");
+        assert!(!text.contains("SCREEN"), "the screen text is in the print: {text}");
+        assert_eq!(text.matches("HEAD").count(), pages, "the margin box is on each page: {text}");
+        // Each page but the last, which the heading starts, is a page of the table.
+        assert_eq!(text.matches("COLUMN").count(), pages - 1, "the header row is on each table page: {text}");
     }
 
     #[test]

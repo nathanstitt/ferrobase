@@ -328,16 +328,17 @@ fn open_two_orgs_and_list_them() {
         assert_eq!(first[counter], 0, "{counter}: {orgs}");
     }
     assert!(first["lastActivityMs"].as_u64().is_some_and(|ms| ms > 0), "the time of the open: {orgs}");
-    // 2 write runtimes of 64 MiB, and a call place of 16 MiB for each of the 2 idle runtimes of the default (g105),
-    // each with its growth cap of a quarter (G125).
-    assert_eq!(first["memoryMb"], 2 * 80 + 2 * 20, "{orgs}");
+    // 2 write runtimes of 64 MiB, and one call place of 16 MiB (the 80 MiB thread holds one, so it keeps one of the 2
+    // idle runtimes of the default; g105), each with its growth cap of a quarter (G125) and the most loaded size of
+    // 60 MiB (G148).
+    assert_eq!(first["memoryMb"], 2 * 140 + 80, "{orgs}");
     let (status, again) = shard.open(&acme);
     assert_eq!((status, code_of(&again)), (409, "already_open"), "{again}");
     let (status, stats) = shard.request("GET", "/shard/stats", None);
     assert_eq!(status, 200, "{stats}");
     assert_eq!(stats["orgs"], 2, "{stats}");
     assert_eq!(stats["opening"], 0, "{stats}");
-    assert_eq!(stats["memoryMb"], 2 * (2 * 80 + 2 * 20), "{stats}");
+    assert_eq!(stats["memoryMb"], 2 * (2 * 140 + 80), "{stats}");
     assert_eq!(stats["stopping"], false, "{stats}");
     assert_eq!(stats["ceilings"], json!({"maxOrgs": 550, "maxKeptRuntimes": 32, "memoryMb": 8192}), "{stats}");
 }
@@ -449,7 +450,7 @@ fn a_js_listener_is_listener_in_shard() {
     assert_eq!(shard.org_names(), ["acme"]);
 }
 
-/// Ruling 12: an open whose need passes `shard.memoryMb` is `memory_full` (an org of the default sizes counts 200 MiB).
+/// Ruling 12: an open whose need passes `shard.memoryMb` is `memory_full` (an org of the default sizes counts 360 MiB).
 /// The twin: the opens of O1 under the default 8192 MiB.
 #[test]
 fn the_memory_ceiling_is_memory_full() {

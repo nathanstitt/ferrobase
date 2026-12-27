@@ -18,18 +18,33 @@ use rquickjs::allocator::{Allocator, RustAllocator};
 /// a `catch` takes. The error, its message and a new arena for each of their sizes are far below this.
 const AFTER_REFUSAL_BYTES: usize = 64 * 1024;
 
+/// The least growth between two GCs of the engine (G149). Below it the bytes up to the limit are live data, not
+/// garbage, and a GC at each safe point would only take time.
+///
+/// Cost: at most one GC for each 1 MiB that the count grows above its value after the last GC. Each GC walks the whole
+/// heap. The CPU budget of the call counts that time, so it bounds the total.
+const MIN_GC_STEP: usize = 1024 * 1024;
+
 /// The count, the limit and the refusal of one heap. The allocator of the runtime writes them; the engine reads them.
 #[derive(Debug)]
 pub(crate) struct Heap {
     used: AtomicUsize,
     limit: AtomicUsize,
     refused: AtomicBool,
+    /// The count above which the engine runs a full GC at its next safe point (G149): half the way from the count after
+    /// the last GC, or after the last limit, to the limit.
+    gc_line: AtomicUsize,
 }
 
 impl Heap {
     /// A heap with no bytes and no limit.
     pub(crate) fn new() -> Arc<Heap> {
-        Arc::new(Heap { used: AtomicUsize::new(0), limit: AtomicUsize::new(usize::MAX), refused: AtomicBool::new(false) })
+        Arc::new(Heap {
+            used: AtomicUsize::new(0),
+            limit: AtomicUsize::new(usize::MAX),
+            refused: AtomicBool::new(false),
+            gc_line: AtomicUsize::new(usize::MAX),
+        })
     }
 
     /// The bytes that the runtime holds.
@@ -37,9 +52,27 @@ impl Heap {
         self.used.load(Ordering::Relaxed)
     }
 
-    /// Sets the most bytes that the runtime can hold, from the next allocation.
+    /// Sets the most bytes that the runtime can hold, from the next allocation, and the line of the next GC.
     pub(crate) fn set_limit(&self, limit: usize) {
         self.limit.store(limit, Ordering::Relaxed);
+        self.collected();
+    }
+
+    /// True when the engine runs a full GC at this safe point (G149): the count passed the line and no allocation was
+    /// refused. QuickJS runs its own GC only when its count passes 1.5 times its count after its last GC, which can be
+    /// far past the limit of a call; a call that holds garbage then ends out of memory. The allocator cannot run the
+    /// GC: QuickJS is in the middle of its own work there, and it does not try a refused allocation again.
+    pub(crate) fn gc_due(&self) -> bool {
+        !self.refused() && self.used() > self.gc_line.load(Ordering::Relaxed)
+    }
+
+    /// Sets the line of the next GC after a GC: half the way from the count now to the limit, or no line when that
+    /// half is below [`MIN_GC_STEP`].
+    pub(crate) fn collected(&self) {
+        let used = self.used();
+        let step = self.limit.load(Ordering::Relaxed).saturating_sub(used) / 2;
+        let line = if step < MIN_GC_STEP { usize::MAX } else { used.saturating_add(step) };
+        self.gc_line.store(line, Ordering::Relaxed);
     }
 
     /// True when an allocation of the runtime was refused. It stays true, and the runtime is not used again.
@@ -185,6 +218,26 @@ mod tests {
         drop(context);
         drop(runtime);
         assert_eq!(heap.used(), 0);
+    }
+
+    #[test]
+    fn a_gc_is_due_past_half_the_way_to_the_limit_and_not_after_it_ran() {
+        let (heap, runtime, context) = start();
+        // QuickJS runs no GC of its own here, so the garbage stays until the GC of the test.
+        runtime.set_gc_threshold(usize::MAX);
+        heap.set_limit(heap.used() + 8 * 1024 * 1024);
+        assert!(!heap.gc_due());
+        let garbage = "(() => { for (let i = 0; i < 2500; i++) { const o = { t: 'g'.repeat(2048 + (i % 8)) }; o.self = o } })()";
+        context.with(|ctx| ctx.eval::<(), _>(garbage).unwrap());
+        assert!(heap.gc_due());
+        runtime.run_gc();
+        heap.collected();
+        assert!(!heap.gc_due());
+        // Half the way to the limit is below the least step: no line, so no GC at each safe point.
+        heap.set_limit(heap.used() + super::MIN_GC_STEP);
+        context
+            .with(|ctx| ctx.eval::<(), _>("(() => { const o = { t: 'g'.repeat(1 << 19) }; o.self = o; globalThis.kept = o })()").unwrap());
+        assert!(!heap.gc_due());
     }
 
     #[test]

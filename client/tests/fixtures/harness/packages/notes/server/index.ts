@@ -109,8 +109,16 @@ routes.post(
 routes.post('/push', async (_request, ctx) => Response.json(await push.send({ users: [ctx.user.id], title: 'Hi' })))
 
 // A `before` hook: a write of `/_test/record` runs it, so the note of a new card says that it ran.
+// A card with the title `clock:<ms>` gets the time that the hook reads in its note instead.
 hooks.before('kinds/cards', 'create', ({ record }) => {
-    record.note = `before:${record.title}`
+    record.note = record.title.startsWith('clock:') ? String(Date.now()) : `before:${record.title}`
+})
+
+// The time of a guard: it refuses a card `clock:<ms>` when the time that it reads is more than an hour from <ms>.
+hooks.guard('kinds/cards', 'create', ({ values }) => {
+    if (!values.title.startsWith('clock:')) return
+    const skew = Math.abs(new Date().getTime() - Number(values.title.slice('clock:'.length)))
+    if (skew > 3_600_000) throw new Error(`the guard reads a time ${skew} ms away`)
 })
 
 // The client address of the request, as the server computes it (`fetchFrom` of the harness sets it through the trusted

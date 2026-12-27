@@ -2,6 +2,8 @@
 use ferrobase_data::{CollectionName, Group, Json, Measure, NameError, Op, OrderTerm, Row, RowId, Scalar, SearchSpec, UserId, WriteError};
 use serde::{Deserialize, Serialize};
 
+use crate::auth::UserTag;
+
 /// The newest protocol version that this server serves. A new message, a new field or a new meaning of a
 /// field is a new version. A connection is answered in the version of its `hello`: `ready` names it.
 /// Version 3 spells a filter in Hasura's form (`{"owner": {"_eq": "x"}}`). Version 4 adds key
@@ -29,7 +31,7 @@ use serde::{Deserialize, Serialize};
 /// Version 9, change signals: the frames `watch`, `unwatch`, `watching` and `changed`. Yjs documents (2d-3): binary
 /// frames (`crate::yjs_wire`), `hello.share` (a `hello` has exactly one of `token` and `share`), and the `ready.limits`
 /// keys `maxDocuments`, `maxUpdateBytes`, `chunkBytes`, `chunkWindow`, `maxTransferBytes`, `yjsRatePerSecond` and
-/// `yjsRateBurst`.
+/// `yjsRateBurst`. It also has `ready.userTag`: no release speaks 9 yet, so these did not change the number.
 pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
@@ -740,6 +742,8 @@ pub enum ServerMessage {
         /// The user of the connection and the role that `hello` read (1c spec section 9.2); null for a share connection,
         /// which has no user (2d spec section 14.5).
         user: Option<ReadyUser>,
+        /// The tag of the user ([`UserTag`]); null for an impersonation session and for a share connection.
+        user_tag: Option<UserTag>,
         /// The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2).
         auth: ReadyAuth,
         /// The limits of this server that a client can use.

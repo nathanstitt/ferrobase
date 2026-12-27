@@ -105,6 +105,8 @@ pub enum Ceiling {
     Fixed(&'static str),
     /// `routes.calls`: half of the places of the shared threads, at least 1 (`server_code_settings.rs`).
     RouteCalls,
+    /// `routes.streamCalls`: the core's default (16), at most the default of `routes.calls`.
+    StreamCalls,
     /// `serverCode.afterHookConcurrency`: two for each shared thread, at most half of the places of the shared threads,
     /// at least 1.
     AfterHookConcurrency,
@@ -134,9 +136,12 @@ impl Ceiling {
             Ceiling::CallWall => Some(("serverCode.callLimitMs", ferrobase_data::call_backstop)),
             Ceiling::HookWall => Some(("serverCode.transactionHookLimitMs", ferrobase_data::hook_wall_default)),
             Ceiling::TransactionWall => Some(("serverCode.transactionLimitMs", ferrobase_data::transaction_wall_default)),
-            Ceiling::Fixed(_) | Ceiling::RouteCalls | Ceiling::AfterHookConcurrency | Ceiling::JobConcurrency | Ceiling::IdleRuntimes => {
-                None
-            }
+            Ceiling::Fixed(_)
+            | Ceiling::RouteCalls
+            | Ceiling::StreamCalls
+            | Ceiling::AfterHookConcurrency
+            | Ceiling::JobConcurrency
+            | Ceiling::IdleRuntimes => None,
         }
     }
 }
@@ -179,8 +184,13 @@ pub const CEILINGS: &[(&str, Ceiling)] = &[
     ("push.sendsPerMinute", Ceiling::Fixed("600")),
     ("routes.bodyLimitMb", Ceiling::Fixed("1")),
     ("routes.calls", Ceiling::RouteCalls),
+    // A `stream` call holds its place while its body arrives: a file of the org could raise the cap.
+    ("routes.streamCalls", Ceiling::StreamCalls),
+    // A file of the org could lengthen the grace or lower the rate, and let a slow body hold a place longer.
+    ("routes.streamGraceMs", Ceiling::Fixed("30000")),
     ("routes.streamLimitMb", Ceiling::Fixed("1024")),
     ("routes.streamLimitMs", Ceiling::Fixed("600000")),
+    ("routes.streamMinBytesPerSecond", Ceiling::Fixed("16384")),
     ("routes.waitMs", Ceiling::Fixed("5000")),
     ("rpc.maxInFlight", Ceiling::Fixed("16")),
     ("serverCode.afterHookBacklog", Ceiling::Fixed("10000")),
@@ -219,6 +229,10 @@ pub(crate) const CORE_SHARED_CALL_MEMORY_MB: u64 = 16;
 
 /// The default of the core of `shard.org.sharedThreadMemoryMb`.
 pub(crate) const CORE_SHARED_THREAD_MEMORY_MB: u64 = 80;
+
+/// The core's `DEFAULT_STREAM_CALLS` (`crates/ferrobase-js/src/pool.rs`): the default of `routes.streamCalls`, which the
+/// core clamps to `routes.calls`; the test O2 compares it with the core's default.
+const CORE_STREAM_CALLS: u64 = 16;
 
 /// The bound of the core of `routes.calls` and `serverCode.afterHookConcurrency`.
 const MOST_CALLS: u64 = 1_000_000;
@@ -573,6 +587,7 @@ pub fn ceiling_defaults(shards: &ShardsSettings) -> BTreeMap<&'static str, Strin
             let value = match ceiling {
                 Ceiling::Fixed(value) => (*value).to_string(),
                 Ceiling::RouteCalls => calls.to_string(),
+                Ceiling::StreamCalls => CORE_STREAM_CALLS.min(calls).to_string(),
                 Ceiling::AfterHookConcurrency => after.to_string(),
                 Ceiling::JobConcurrency => jobs.to_string(),
                 Ceiling::IdleRuntimes => CORE_IDLE_RUNTIMES.to_string(),

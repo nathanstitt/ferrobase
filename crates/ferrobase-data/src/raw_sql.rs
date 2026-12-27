@@ -98,8 +98,9 @@ pub type SqlRow = serde_json::Map<String, serde_json::Value>;
 /// The most bytes of the result of one raw statement: the column names and the values, as a JSON text counts them
 /// about. A larger result is `too_many_rows`: the caller narrows it as it narrows too many rows.
 pub const MAX_SQL_RESULT_BYTES: usize = 16 * 1_048_576;
-// It is also the length limit of a raw write (`raw_limits`): raw SQL must not store a value above the store limit,
-// which a read could not load.
+// It is also the length limit of a raw write (`raw_limits`), so it must be equal to the store limit, not only at most
+// it: below the store limit, raw SQL could not store a value that other writes store; above it, raw SQL could store a
+// value that no read can load.
 const _: () = assert!(MAX_SQL_RESULT_BYTES == MAX_STORED_VALUE_BYTES);
 
 /// The most bytes of the text of one raw statement: 256 KiB, the size that spec section 13 gives a job payload.
@@ -190,6 +191,9 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     // the setting `auth.firstRole`, which is no secret. The update and delete triggers of `users` call it, so a raw
     // write of a user is judged by them.
     "ferrobase_owner_role",
+    // The tag of a new user (`guard::USER_TAG_FUNCTION`): a random text and no data. The insert trigger of `users` calls
+    // it.
+    "ferrobase_user_tag",
     "first_value",
     // The case fold of `crate::text_keys`: a pure function of its argument.
     "fold",
@@ -1569,6 +1573,7 @@ mod tests {
         let conn = crate::connection::open_in_memory().unwrap();
         crate::guard::register_scope_function(&conn, crate::guard::ScopeFlag::default()).unwrap();
         crate::guard::register_owner_role_function(&conn, crate::guard::OwnerRole::default()).unwrap();
+        crate::guard::register_user_tag_function(&conn).unwrap();
         let _limits = crate::user_read::ReadLimits::install(&conn, CAP).unwrap();
         let values: Vec<Value> = [
             Value::Null,

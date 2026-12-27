@@ -530,6 +530,7 @@ async fn org_sizes_reach_the_pool_and_readers() {
         ("shard.org.runtimeMemoryMb", "48"),
         ("shard.org.sharedCallMemoryMb", "8"),
         ("shard.org.sharedThreadMemoryMb", "40"),
+        ("shard.org.loadedMemoryMaxMb", "30"),
         ("shard.org.readers", "3"),
     ];
     let layers = Layers {
@@ -543,6 +544,7 @@ async fn org_sizes_reach_the_pool_and_readers() {
         runtime_memory_mb: 48,
         shared_call_memory_mb: 8,
         shared_thread_memory_mb: 40,
+        loaded_memory_max_mb: 30,
         readers: 3,
     };
     assert_eq!(shard.org, sizes, "the keys shard.org.*");
@@ -556,6 +558,7 @@ async fn org_sizes_reach_the_pool_and_readers() {
     assert_eq!(pool.runtime.memory_bytes, 48 * mib);
     assert_eq!(pool.shared_call_memory_bytes, 8 * mib);
     assert_eq!(pool.shared_thread_memory_bytes, 40 * mib);
+    assert_eq!(pool.runtime.loaded_memory_max_bytes, 30 * mib);
     assert_eq!(readers, ferrobase_data::Readers { open: 3, max_idle: 3 }, "Options::readers");
     // The reads of the org after its open hold readers at times: the count is taken when no read holds one. The wait
     // blocks, so it leaves this worker of the runtime to the other tasks.
@@ -576,6 +579,7 @@ async fn default_org_sizes_open_an_app_with_jobs() {
         runtime_memory_mb: 64,
         shared_call_memory_mb: 16,
         shared_thread_memory_mb: 80,
+        loaded_memory_max_mb: 60,
         readers: 2,
     };
     let org = Org::built(example_copy_with_no_js_listener());
@@ -587,6 +591,26 @@ async fn default_org_sizes_open_an_app_with_jobs() {
     assert_eq!(pool.runtime.memory_bytes, 64 * 1024 * 1024);
     assert_eq!(readers, ferrobase_data::Readers { open: 2, max_idle: 2 }, "the readers of the defaults");
     close(instance).await;
+}
+
+/// `shard.org.loadedMemoryMaxMb` (G148): 60 by default, the largest size whose place fits the default thread (80 MiB
+/// with calls of 16 MiB); given to each org as `serverCode.loadedMemoryMaxMb`; 0 is refused.
+#[test]
+fn the_loaded_memory_max_of_an_org_is_a_shard_setting() {
+    let registry = ferrobase::serve_settings::registry().unwrap();
+    let resolve = |value: Option<&str>| {
+        let set_flags = value.map(|value| ("shard.org.loadedMemoryMaxMb".to_string(), value.to_string()));
+        ShardSettings::resolve(&Layers { set_flags: set_flags.into_iter().collect(), ..Layers::default() }, &registry)
+    };
+    let given = |value: Option<&str>| resolve(value).unwrap().org.set_entries().remove("serverCode.loadedMemoryMaxMb");
+    assert_eq!(given(None).as_deref(), Some("60"));
+    assert_eq!(given(Some("40")).as_deref(), Some("40"));
+    let error = format!("{:#}", resolve(Some("0")).unwrap_err());
+    assert!(error.contains("shard.org.loadedMemoryMaxMb"), "{error}");
+    // One place (the most loaded size, the call memory of 16 and a quarter of it) must fit the thread of 80.
+    let error = format!("{:#}", resolve(Some("61")).unwrap_err());
+    assert!(error.contains("shard.org.sharedThreadMemoryMb") && error.contains("shard.org.loadedMemoryMaxMb"), "{error}");
+    assert!(resolve(Some("60")).is_ok());
 }
 
 /// S7: an org of a shard prints no setup token (G19): the supervisor makes the first superuser through the control

@@ -32,8 +32,9 @@ pub enum Class {
     Job,
     /// A route call: at most `PoolSettings::route_calls` at one time.
     Route,
-    /// A call of a route with `stream`: a route call that also counts against `PoolSettings::stream_route_calls` (a
-    /// quarter of the route calls, at least 1), so that streams cannot take the places of the normal routes.
+    /// A call of a route with `stream`: a route call that also counts against `PoolSettings::stream_route_calls`
+    /// (`routes.streamCalls`, at most the route cap), so that streams that hold their places while their bodies arrive
+    /// cannot take all places of the routes.
     StreamRoute,
     /// A function entry of a registry (part 3c-1): at most `PoolSettings::registry_calls` at one time, and with route
     /// calls at most `route_calls`.
@@ -509,6 +510,8 @@ struct State {
     /// not free. A later caller of that class waits behind the first of them, so lighter calls cannot take its places
     /// one at a time for ever; an earlier caller does not wait for it.
     held: [BTreeSet<u64>; 6],
+    /// The waiting callers that are not route calls, by arrival number (`Threads::claimed`).
+    claims: BTreeMap<u64, Claim>,
     /// The places whose call has not started (no `Started` event seen yet): their slot and class.
     unstarted: HashMap<u64, (usize, Class)>,
     /// The places that the end of their thread counted at the head of their class (`thread_ended`): the call takes the
@@ -523,6 +526,34 @@ struct State {
     /// The test server of the requests of the calls (feature `test-support`).
     #[cfg(feature = "test-support")]
     tests: TestRequests,
+}
+
+/// What a waiting `after` run, job, registry call or listener call asks for.
+#[derive(Clone, Copy)]
+struct Claim {
+    class: Class,
+    /// As `only` of `Threads::choose`.
+    only: Option<u64>,
+    weight: usize,
+    /// True at the head of its class.
+    head: bool,
+    /// The one slot that a raised caller (`weight` above 1) reserves (`Threads::aim`); `None` while no slot can run it,
+    /// and for a caller of 1 place.
+    target: Option<usize>,
+}
+
+/// Arrival order in a class: a caller waits behind the calls at the head of its class and behind a raised call of its
+/// class that came first and waits for its places (`State::held`). A caller at the head waits for neither.
+fn in_order(state: &State, class: Class, head: bool, arrival: u64) -> bool {
+    head || (state.head[class.index()] == 0 && state.held[class.index()].first().is_none_or(|first| *first >= arrival))
+}
+
+/// True when a caller with `only` (`Threads::choose`) can take a place of `slot`.
+fn wanted(slot: &Slot, only: Option<u64>) -> bool {
+    match only {
+        Some(number) => slot.generation.number == number,
+        None => !slot.old,
+    }
 }
 
 /// A request that the test server holds until the test opens its gate.
@@ -694,6 +725,7 @@ impl Threads {
                 next_place: 0,
                 next_arrival: 0,
                 held: Default::default(),
+                claims: BTreeMap::new(),
                 unstarted: HashMap::new(),
                 reserved: HashSet::new(),
                 closed: false,
@@ -828,54 +860,157 @@ impl Threads {
     /// The places that a thread whose runtimes have `loaded` bytes gives at one time: each place holds the loaded size,
     /// the growth cap and the call memory (`pool::place_bytes`, G125). At least 1, and at most `places`.
     fn capacity(&self, loaded: usize) -> usize {
-        (self.thread_memory / crate::pool::place_bytes(loaded, self.call_memory).max(1)).clamp(1, self.places.max(1))
+        crate::pool::places_at(self.thread_memory, loaded, self.call_memory, self.places)
+    }
+
+    /// The places that route calls, registry calls and listener calls take at most now (`pool::route_cap_of`) of the
+    /// places that the threads of the current generation give at the loaded size of their runtimes. A pool with only 2
+    /// or 3 places (an org of a shard) gives routes 2, so that a held `stream` call leaves a normal route a place; its
+    /// `after` runs and jobs then wait while 2 routes run, and get their turn by `claimed`. A slot whose thread is gone
+    /// (it ended, or a new one loads) gives no places until its new thread is in the slot.
+    fn route_cap(&self, state: &State) -> usize {
+        let places: usize = state
+            .slots
+            .iter()
+            .filter(|(_, slot)| !slot.old)
+            .filter_map(|(_, slot)| slot.thread.as_ref())
+            .map(|thread| thread.runtime().as_ref().map_or(0, |runtime| self.capacity(runtime.loaded_bytes())))
+            .sum();
+        crate::pool::route_cap_of(self.route_calls, places)
+    }
+
+    /// The places that `stream` route calls take at most when the route cap is `route_cap` (`pool::stream_cap_of`).
+    fn stream_cap(&self, route_cap: usize) -> usize {
+        crate::pool::stream_cap_of(self.stream_calls, route_cap)
+    }
+
+    /// True when a `stream` call of `weight` places can never run at the places of now: the route cap is above 1, and
+    /// the weight is above the stream cap (`pool::StreamFit::servable`).
+    fn stream_unservable(&self, state: &State, weight: usize) -> bool {
+        let route_cap = self.route_cap(state);
+        route_cap > 1 && weight > self.stream_cap(route_cap)
+    }
+
+    /// True when the caps admit a call of `class` and `weight` places now, at the route cap `route_cap`.
+    fn under_caps(&self, state: &State, class: Class, weight: usize, route_cap: usize) -> bool {
+        // A cap of `cap` places takes `weight` more places when they fit, or when the class holds none: a call that is
+        // larger than the cap runs alone in it, and never waits for ever.
+        let fits = |taken: usize, cap: usize| taken.saturating_add(weight) <= cap || (taken == 0 && cap > 0);
+        // Route calls, registry calls and listener calls share one half of the places, so `after` runs keep the other
+        // (ruling 5 of 3c-1, ruling 11 of 3c-2), also when the loaded size leaves fewer places than `route_calls` counts.
+        let half_free = fits(state.route + state.registry + state.listener, route_cap);
+        match class {
+            Class::After => fits(state.after, self.after_calls),
+            Class::Job => true,
+            Class::Route => half_free,
+            // A stream call has no exception for a call larger than the cap while the route cap is above 1: such a call
+            // would take the place that the stream cap keeps for normal routes, for all the time that its body arrives.
+            Class::StreamRoute => {
+                let stream_cap = self.stream_cap(route_cap);
+                let stream_fits = if route_cap > 1 {
+                    state.route_stream.saturating_add(weight) <= stream_cap
+                } else {
+                    fits(state.route_stream, stream_cap)
+                };
+                half_free && stream_fits
+            }
+            Class::Registry => half_free && fits(state.registry, self.registry_calls),
+            Class::Listener => half_free && fits(state.listener, self.listener_calls),
+        }
+    }
+
+    /// The kept places of the thread of `slot` and the places that it gives at one time; `None` with no thread.
+    fn room(&self, slot: &Slot) -> Option<(usize, usize)> {
+        let thread = slot.thread.as_ref()?;
+        // The kept places of a thread only grow: a kept runtime is never dropped, so its places come free only with a new
+        // thread in the slot, and each path that ends or adds a thread wakes the waiters.
+        let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept_places);
+        let capacity = thread.runtime().as_ref().map_or(0, |runtime| self.capacity(runtime.loaded_bytes()));
+        Some((kept, capacity))
+    }
+
+    /// True when a caller of `claim` could run on `slot` with no call there: it is of a generation that the caller takes,
+    /// and its kept runtimes leave the places.
+    fn could_run(&self, slot: &Slot, claim: Claim) -> bool {
+        let Some((kept, capacity)) = self.room(slot) else { return false };
+        wanted(slot, claim.only) && kept.saturating_add(claim.weight.min(capacity)) <= capacity
+    }
+
+    /// Gives each raised claim its target: of the slots where it could run, the one with the fewest places taken (the
+    /// lowest number at a tie). A claim gets it at its first poll and keeps it: a target that moved to a thread with fewer
+    /// places could reach one that took later calls while it was not reserved, with no end. It gets another slot only
+    /// when its own can never run it (its generation is not wanted or ended, or kept runtimes leave too few places); a
+    /// slot whose new thread loads stays.
+    fn aim(&self, state: &mut State) {
+        let State { claims, slots, .. } = state;
+        for claim in claims.values_mut().filter(|claim| claim.weight > 1) {
+            let wish = *claim;
+            let keeps = wish
+                .target
+                .and_then(|number| slots.get(number))
+                .is_some_and(|slot| if slot.thread.is_some() { self.could_run(slot, wish) } else { wanted(slot, wish.only) && !slot.old });
+            if !keeps {
+                claim.target = slots
+                    .iter()
+                    .filter(|(_, slot)| self.could_run(slot, wish))
+                    .min_by_key(|(number, slot)| (slot.places, *number))
+                    .map(|(number, _)| number);
+            }
+        }
+    }
+
+    /// True when a caller that is not a route call, and that waits since before `arrival`, is owed the next free places
+    /// of the slot `number`. Without this, route calls that do not stop take each place of a small pool (2 places, route
+    /// cap 2) before an `after` run or a job that waits. A waiter that its class cap or the order in its class stops, or
+    /// that could run on no such slot, is owed nothing: the places would stay empty. A waiter of 1 place is owed each
+    /// slot where it could run. A raised waiter is owed its target only (`aim`), so that the other threads go on. The
+    /// target takes no later call, but it takes the registry entries of its own calls (`slot_of_holder`): its places can
+    /// rise for them, and each entry ends before its caller, so the calls that it had still end it in their limits.
+    fn claimed(&self, state: &State, number: usize, arrival: u64, route_cap: usize) -> bool {
+        state.claims.range(..arrival).any(|(&earlier, &claim)| {
+            if !in_order(state, claim.class, claim.head, earlier) || !self.under_caps(state, claim.class, claim.weight, route_cap) {
+                return false;
+            }
+            (claim.weight == 1 || claim.target == Some(number)) && state.slots.get(number).is_some_and(|slot| self.could_run(slot, claim))
+        })
     }
 
     /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the
-    /// generation `only` (old or not), or with `None` a slot of the current generation. Each cap counts places.
-    fn choose(&self, state: &State, class: Class, only: Option<u64>, weight: usize) -> Option<usize> {
+    /// generation `only` (old or not), or with `None` a slot of the current generation. Each cap counts places. A caller
+    /// of arrival number `arrival` gets no slot that an earlier waiter is owed (`claimed`), so a waiting `after` run or
+    /// job of 1 place starts, at the latest, when the calls that held or waited for places at the start of its wait have
+    /// ended.
+    /// `None` for a caller at the head of its class, which waited before. A caller that a call with a place waits for
+    /// (`slot_of_holder`) waits for no claim on the slot `holder` of that call, and for each claim on the other slots.
+    fn choose(
+        &self,
+        state: &State,
+        class: Class,
+        only: Option<u64>,
+        weight: usize,
+        arrival: Option<u64>,
+        holder: Option<usize>,
+    ) -> Option<usize> {
         // A serial pool (a fresh seed run) runs one call at a time, of any class: the seed gives the same rows only if no
         // two calls draw ids or time in an order that the scheduler picks (ruling 32).
         if self.serial && state.slots.iter().any(|(_, slot)| slot.calls > 0) {
             return None;
         }
-        // A cap of `cap` places takes `weight` more places when they fit, or when the class holds none: a call that is
-        // larger than the cap runs alone in it, and never waits for ever.
-        let fits = |taken: usize, cap: usize| taken.saturating_add(weight) <= cap || (taken == 0 && cap > 0);
-        if class == Class::After && !fits(state.after, self.after_calls) {
-            return None;
-        }
-        // Route calls, registry calls and listener calls share one half of the places, so `after` runs keep the other
-        // (ruling 5 of 3c-1, ruling 11 of 3c-2).
-        let half_free = fits(state.route + state.registry + state.listener, self.route_calls);
-        if class.is_route() && !half_free {
-            return None;
-        }
-        if class == Class::StreamRoute && !fits(state.route_stream, self.stream_calls) {
-            return None;
-        }
-        if class == Class::Registry && (!half_free || !fits(state.registry, self.registry_calls)) {
-            return None;
-        }
-        if class == Class::Listener && (!half_free || !fits(state.listener, self.listener_calls)) {
+        let route_cap = self.route_cap(state);
+        if !self.under_caps(state, class, weight, route_cap) {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
         for (index, slot) in state.slots.iter() {
-            let wanted = match only {
-                Some(number) => slot.generation.number == number,
-                None => !slot.old,
-            };
-            if !wanted {
+            if !wanted(slot, only) {
                 continue;
             }
-            let Some(thread) = &slot.thread else { continue };
-            // The kept places of a thread only grow: a kept runtime is never dropped, so its places come free only with
-            // a new thread in the slot, and each path that ends or adds a thread wakes the waiters.
-            let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept_places);
+            let Some((kept, capacity)) = self.room(slot) else { continue };
             // A call that needs more places than the thread has takes them all, so that it does not wait for ever.
-            let capacity = thread.runtime().as_ref().map_or(0, |runtime| self.capacity(runtime.loaded_bytes()));
             if slot.places.saturating_add(kept).saturating_add(weight.min(capacity)) > capacity {
+                continue;
+            }
+            if holder != Some(index) && arrival.is_some_and(|arrival| self.claimed(state, index, arrival, route_cap)) {
                 continue;
             }
             if best.is_none_or(|(_, places)| slot.places < places) {
@@ -994,6 +1129,8 @@ struct Waiting<'a> {
     head: bool,
     /// The arrival number of a raised call that holds its class (`State::held`); the drop gives it back.
     held: Option<u64>,
+    /// The arrival number of its claim (`State::claims`); the drop takes the claim away.
+    claim: Option<u64>,
 }
 
 impl<'a> Waiting<'a> {
@@ -1004,7 +1141,16 @@ impl<'a> Waiting<'a> {
         } else {
             state.waiting += 1;
         }
-        Waiting { shared, class, head, held: None }
+        Waiting { shared, class, head, held: None, claim: None }
+    }
+
+    /// Records what a caller that is not a route call asks for, at its arrival number. A later poll keeps the record,
+    /// with its target.
+    fn claim(&mut self, state: &mut State, arrival: u64, claim: Claim) {
+        if !claim.class.is_route() {
+            state.claims.entry(arrival).or_insert(claim);
+            self.claim = Some(arrival);
+        }
     }
 
     /// Holds the class for the raised caller of arrival number `arrival`: later callers of the class wait behind it.
@@ -1030,6 +1176,9 @@ impl Drop for Waiting<'_> {
             // lets the later callers of its class go; the notify below wakes them.
             if let Some(arrival) = self.held {
                 state.held[self.class.index()].remove(&arrival);
+            }
+            if let Some(arrival) = self.claim {
+                state.claims.remove(&arrival);
             }
         }
         // A call at the head that took its place lets the others try again.
@@ -1144,6 +1293,19 @@ async fn hold_end(shared: Arc<Shared>, end: Instant) {
     tokio::time::sleep(end.saturating_duration_since(shared.timer.now())).await;
 }
 
+tokio::task_local! {
+    /// The pool (the address of its `Shared`) and the slot of the call that the task runs on a place. A service that the
+    /// call waits for runs in the same task (`side.rs`): a place that it asks for on that slot, for example for a
+    /// registry entry, must not wait for a claim, because the claim can wait for the place of this call. A claim on
+    /// another slot waits for no place of this call, so it applies.
+    static HOLDER: (usize, usize);
+}
+
+/// The slot of the place that the call of this task holds in the pool `shared`; `None` in each other task.
+fn slot_of_holder(shared: &Arc<Shared>) -> Option<usize> {
+    HOLDER.try_with(|&(pool, slot)| (pool == Arc::as_ptr(shared).addr()).then_some(slot)).ok().flatten()
+}
+
 /// How one attempt of a call on a thread ended.
 enum Attempt {
     Ended(Result<String, CallError>),
@@ -1155,7 +1317,7 @@ enum Attempt {
 pub(crate) async fn place(shared: &Arc<Shared>, class: Class) -> Option<Place> {
     match wait_for_place(shared, class, None, None, None).await {
         PlaceWait::Place(place) => Some(place),
-        PlaceWait::Closed | PlaceWait::Gone => None,
+        PlaceWait::Closed | PlaceWait::Gone | PlaceWait::Refused => None,
     }
 }
 
@@ -1168,6 +1330,8 @@ pub(crate) enum PlaceWait {
     /// No thread of the generation that the wait asked for is left, and none starts (an old generation whose threads
     /// ended).
     Gone,
+    /// The call can never get its places now (`Threads::stream_unservable`): only a `stream` route call gets this.
+    Refused,
 }
 
 /// Waits for a place of `class` on a thread of the generation `generation`, old or current: the place of an `after`
@@ -1198,6 +1362,7 @@ async fn wait_for_place<'a>(
     let threads = &shared.threads;
     let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
     let weight = threads.weight(memory);
+    let holder = slot_of_holder(shared);
     let mut arrival: Option<u64> = None;
     loop {
         let notified = threads.changed.notified();
@@ -1216,12 +1381,16 @@ async fn wait_for_place<'a>(
                     *arrival.insert(next)
                 }
             };
-            // Arrival order in a class: a caller waits behind the calls at the head of its class and behind a raised
-            // call of its class that came first and waits for its places (`State::held`).
-            let in_order =
-                head || (state.head[class.index()] == 0 && state.held[class.index()].first().is_none_or(|first| *first >= arrival));
-            if in_order
-                && let Some(slot) = threads.choose(&state, class, only, weight)
+            threads.aim(&mut state);
+            // A stream call that can never run is refused before it waits: a wait would hold the stream class (below) for
+            // all of the wait of the route, and each other stream call would wait behind it.
+            if class == Class::StreamRoute && threads.stream_unservable(&state, weight) {
+                drop(state);
+                drop(waiting);
+                return PlaceWait::Refused;
+            }
+            if in_order(&state, class, head, arrival)
+                && let Some(slot) = threads.choose(&state, class, only, weight, (!head).then_some(arrival), holder)
                 && let Some(thread) = state.slots[slot].thread.clone()
             {
                 state.slots[slot].calls += 1;
@@ -1261,6 +1430,8 @@ async fn wait_for_place<'a>(
             if weight > 1 && !head {
                 waiter.hold(&mut state, arrival);
             }
+            waiter.claim(&mut state, arrival, Claim { class, only, weight, head, target: None });
+            threads.aim(&mut state);
             let empty: Vec<usize> = state
                 .slots
                 .iter()
@@ -1693,7 +1864,8 @@ impl Place {
         let start_by = end_after(first, call.wall_limit);
         let mut limit = CallLimit::new(shared.clone(), call.wall_limit, start_by);
         loop {
-            match self.attempt(&call, start_by, &mut limit).await {
+            let holder = (Arc::as_ptr(&shared).addr(), self.slot);
+            match HOLDER.scope(holder, self.attempt(&call, start_by, &mut limit)).await {
                 Attempt::Ended(result) => return result,
                 Attempt::NotStarted => {
                     let class = self.class;
@@ -1703,7 +1875,7 @@ impl Place {
                     let waiting = {
                         let mut state = shared.threads.state();
                         if state.reserved.remove(&self.id) {
-                            Waiting { shared: &shared, class, head: true, held: None }
+                            Waiting { shared: &shared, class, head: true, held: None, claim: None }
                         } else {
                             Waiting::count(&shared, &mut state, class, true)
                         }
@@ -1723,7 +1895,10 @@ impl Place {
                     tokio::select! {
                         next = next => match next {
                             PlaceWait::Place(next) => self = next,
-                            PlaceWait::Closed | PlaceWait::Gone => return Err(CallError::Recreated("thread_ended")),
+                            // A `stream` call that a new thread with fewer places can never take ends as well.
+                            PlaceWait::Closed | PlaceWait::Gone | PlaceWait::Refused => {
+                                return Err(CallError::Recreated("thread_ended"));
+                            }
                         },
                         () = limit.ended() => return Err(CallError::Timeout(TimeoutOf::Call)),
                     }
@@ -1854,6 +2029,8 @@ impl Place {
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
             clock: services.clock.clone(),
+            // `clock` is the clock of `Date` too.
+            date_clock: None,
             // The permits of the fetches, the sends and the files of the call: the thread takes them as the JS asks.
             permits: Some(Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call()))),
             // Only a seed call has a turn limit of its own (ruling 46).

@@ -283,7 +283,7 @@ impl Authenticator for TestAuthenticator {
             user: user.into(),
         });
         let user = session_user(user.into(), role, kind, mfa, package, reason);
-        Ok(Identity { user, kind, mfa, scopes, binding, expires_at: None, mark })
+        Ok(Identity { user, kind, mfa, scopes, binding, expires_at: None, mark, user_tag: None })
     }
 
     /// The binding of a test token is the token text, so its row is the state of that text.

@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::Method;
 use axum::http::request::Parts;
@@ -340,11 +339,8 @@ pub(crate) async fn thumb(
 ) -> Response {
     let (parts, _) = request.into_parts();
     let head = parts.method == Method::HEAD;
-    let mut response = serve(&service, &parts, peer.ip(), &id, &size, head).await;
-    if head {
-        *response.body_mut() = Body::empty();
-    }
-    response
+    // The router removes the body of a HEAD answer after it takes its length, so an error keeps the length of its GET.
+    serve(&service, &parts, peer.ip(), &id, &size, head).await
 }
 
 /// `415 thumb_unsupported`.

@@ -59,19 +59,34 @@ pub fn free_with_cgroup(meminfo: &str, root: &Path, proc_cgroup: &str) -> Option
 }
 
 /// The need of a loaded idle pool of `settings` (ruling 23): one runtime of each write runtime, and on each shared thread
-/// one call place for each runtime that the thread keeps (`PoolSettings::kept_runtimes`; g105), at least one (a call)
-/// and at most the places of the thread. It is not a cap of the calls.
+/// one call place for each runtime that the thread keeps (`PoolSettings::kept_runtimes`; g105), at least one (a call).
+/// It is not a cap of the calls.
+///
+/// The places of the idle runtimes of a thread count at most the memory of the thread. The count does not stop at
+/// `floor(thread / place)` places: `loaded` can be above the size of the runtimes (the most loaded size of a shard), and
+/// the pool then keeps more runtimes of smaller places. A thread counts at least one place, at most its memory and one
+/// loaded size: the load that is in progress.
 ///
 /// Each runtime counts its call memory, the growth cap and the loaded size (`ferrobase_js::place_bytes`; G125). The
 /// loaded size is the largest one of the runtimes that this start loaded: 0 before the first load, as at the open of an
 /// org of a shard.
 #[must_use]
 pub fn pool_need_bytes(settings: &ferrobase_js::PoolSettings) -> u64 {
+    pool_need_bytes_at(settings, settings.counts.loaded_bytes())
+}
+
+/// [`pool_need_bytes`] with runtimes of a loaded size of `loaded` bytes: a shard counts the most loaded size of a runtime
+/// (G148), so that its count holds for each app that an org can load.
+pub(crate) fn pool_need_bytes_at(settings: &ferrobase_js::PoolSettings, loaded: usize) -> u64 {
     let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
-    let place = |call_memory: usize| wide(ferrobase_js::place_bytes(settings.counts.loaded_bytes(), call_memory));
+    let place = |call_memory: usize| wide(ferrobase_js::place_bytes(loaded, call_memory));
     let runtimes = wide(settings.write_runtimes).saturating_mul(place(settings.runtime.memory_bytes));
-    let places = settings.kept_runtimes().min(settings.places_of_a_thread()).max(1);
-    let calls = wide(settings.shared_threads).saturating_mul(wide(places)).saturating_mul(place(settings.shared_call_memory_bytes));
+    let call_place = place(settings.shared_call_memory_bytes);
+    let thread = wide(settings.shared_thread_memory_bytes);
+    let idle = wide(settings.kept_runtimes()).saturating_mul(call_place).min(thread);
+    let one = call_place.min(thread.saturating_add(wide(loaded)));
+    let of_a_thread = idle.max(one);
+    let calls = wide(settings.shared_threads).saturating_mul(of_a_thread);
     runtimes.saturating_add(calls)
 }
 

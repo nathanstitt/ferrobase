@@ -349,17 +349,22 @@ fn a_failed_make_leaves_nothing() {
     assert!(!data.path().join("db").exists(), "the data directory has no database");
 }
 
-/// The server-code settings of the operator reach the seed pool of a make (here a runtime memory of 1 MiB, which no seed
-/// call fits); a failed make leaves no snapshot. The twin is N1.
+/// The server-code settings of the operator reach the seed pool of a make (here a runtime memory of 1 MiB, which a hook
+/// that makes 4 MiB on a write runtime does not fit); a failed make leaves no snapshot. The twin is N1.
 #[test]
 fn the_server_code_settings_reach_the_make() {
     let app = fixture_app();
+    let path = app.path().join("packages/demo/server/index.ts");
+    let code = std::fs::read_to_string(&path).unwrap();
+    let large = code.replace("record.stamp = Date.now()", "record.stamp = Date.now() + 0 * 'x'.repeat(4 << 20).length");
+    assert_ne!(large, code);
+    std::fs::write(&path, large).unwrap();
     let data = ferrobase_testlog::private_tempdir();
     let output = run(&mut snapshot_command(app.path(), data.path(), "test", &["--test-runtime-memory-mb", "1"]));
     let stderr = stderr_of(&output).to_lowercase();
     assert!(!output.status.success(), "{stderr}");
     assert!(!stderr.contains("unexpected argument"), "{stderr}");
-    assert!(stderr.contains("failed to load"), "{stderr}");
+    assert!(stderr.contains("out_of_memory"), "{stderr}");
     assert_eq!(names(&cache_of(app.path())), ["lock".to_string()]);
 }
 

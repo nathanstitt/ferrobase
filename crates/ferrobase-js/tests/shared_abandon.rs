@@ -162,7 +162,11 @@ impl StuckReload {
         let Some(loop_code) = native_rows::code_of(row) else { panic!("no code for the row {row}") };
         let load_limit = Duration::from_millis(100);
         let settings = PoolSettings {
-            runtime: ferrobase_js::RuntimeSettings { load_limit, memory_bytes: 16 * 1024 * 1024 },
+            runtime: ferrobase_js::RuntimeSettings {
+                load_limit,
+                memory_bytes: 16 * 1024 * 1024,
+                ..ferrobase_js::RuntimeSettings::default()
+            },
             ..support::pool_settings(1)
         };
         let (pool, timer) = pool_timed(

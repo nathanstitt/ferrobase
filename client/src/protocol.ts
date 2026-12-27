@@ -316,6 +316,8 @@ export type ServerMessage =
           /** The user of the connection and the role that `hello` read (1c spec section 9.2); null for a share connection
            * (2d spec section 14.5), and only with `auth.kind` `share`. */
           user: ReadyUser | null
+          /** The server's tag of the user; null for an impersonation session. It identifies the account: do not log it. */
+          userTag?: string | null
           /** The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2). */
           auth: ReadyAuth
           limits: WireLimits
@@ -440,6 +442,8 @@ export type ServerErrorCode =
     | 'answer_too_large'
     | 'rejected'
     | 'server_error'
+    // A function of a `call` (`rpc.define`) passed the memory limit of the call.
+    | 'out_of_memory'
     | 'hook_timeout'
     | 'write_too_large'
     | 'not_found'
@@ -753,6 +757,7 @@ export function parseServerMessage(text: string): ServerMessage | null {
                       resumed: json.resumed,
                       time: json.time,
                       user,
+                      ...(typeof json.userTag === 'string' ? { userTag: json.userTag } : {}),
                       auth,
                       limits,
                   }

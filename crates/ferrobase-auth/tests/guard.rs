@@ -164,9 +164,10 @@ fn ddl_on_users_and_private_tables_is_refused_outside_the_scope() {
         let table = if sql.contains("_sessions") { "_sessions" } else { "_credentials" };
         refused(&db, sql, table);
     }
-    // Each listed trigger is still there, and still holds: the last superuser stays. (Twelve: the two last-owner
-    // triggers of plan mail-1b, ruling R19, and the three triggers of the state "deleted", spec 6a, are on `users` too.)
-    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 12);
+    // Each listed trigger is still there, and still holds: the last superuser stays. (Thirteen: the two last-owner
+    // triggers of plan mail-1b, ruling R19, the three triggers of the state "deleted", spec 6a, and the trigger of the
+    // user tag are on `users` too.)
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 13);
     let error = delete_user(&db, "root").expect_err("the last superuser");
     assert!(error.contains("last_superuser"), "{error}");
     // The positive control: the same DDL on a table of the app passes.
@@ -193,7 +194,7 @@ fn ddl_before_the_guard_passes() {
     raw_batch(&db, "DROP TRIGGER users_auth_columns_insert; CREATE INDEX users_name ON users (name); DROP INDEX users_name")
         .expect("no guard yet");
     install(&db).expect("install");
-    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 12);
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 13);
 }
 
 /// Review item 2 (probes P4, P9): a view cannot take the name of a listed trigger, so its reads never pass as a

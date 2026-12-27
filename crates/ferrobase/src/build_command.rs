@@ -60,6 +60,9 @@ pub struct BuildArgs {
     /// The limit of the check load of the server code in one runtime (`--runtime-load-limit-ms`, as `serve`); none
     /// means the default of `serverCode.runtimeLoadLimitMs`.
     pub runtime_load_limit: Option<Duration>,
+    /// The most loaded size of the check load of the server code, in bytes (`--loaded-memory-max-mb`, as `serve`); none
+    /// means `serverCode.loadedMemoryMaxMb` of the layers with `data`, else its default.
+    pub loaded_memory_max: Option<usize>,
 }
 
 /// The data directory of `ferrobase build --data` and the layers of its org, as the open of the org in a shard gets them
@@ -558,7 +561,9 @@ async fn steps(
     let fields_modules = crate::types_command::fields_modules(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    let server_bundle = check_server_code(&app, &fields_modules, &app_argument, args.runtime_load_limit).await.map_err(&types_note)?;
+    let loaded_memory_max = args.loaded_memory_max.or_else(|| loaded.as_ref().map(|loaded| loaded.loaded_memory_max_bytes));
+    let server_bundle =
+        check_server_code(&app, &fields_modules, &app_argument, args.runtime_load_limit, loaded_memory_max).await.map_err(&types_note)?;
     // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
     // holds no template) does not change (plan 1e-3, ruling 5).
     crate::backend::load_templates(&app).map_err(|e| failure_of(&e, "mail_template_invalid"))?;
@@ -613,6 +618,8 @@ struct DataLoaded {
     public_env: ferrobase_build::BuildEnv,
     /// The data directory, whose npm lock the inputs record.
     data: PathBuf,
+    /// `serverCode.loadedMemoryMaxMb` of the layers of the org, in bytes: the check load has the limit of the open.
+    loaded_memory_max_bytes: usize,
 }
 
 /// The app of `--data`: the app `app_dir` with the operator packages that `_packages` of the data directory names and the
@@ -655,7 +662,9 @@ async fn load_with_data(app_dir: &std::path::Path, out: &std::path::Path, data: 
         .await
         .map_err(|e| failure_of(&e, "app_invalid"))?;
     let public_env = crate::public_env(&layers);
-    Ok((app, DataLoaded { _lock: lock, manager_roles: auth.manager_roles, public_env, data: data.dir.clone() }))
+    let loaded_memory_max_bytes = server_code.pool().runtime.loaded_memory_max_bytes;
+    let loaded = DataLoaded { _lock: lock, manager_roles: auth.manager_roles, public_env, data: data.dir.clone(), loaded_memory_max_bytes };
+    Ok((app, loaded))
 }
 
 /// The failure for an error of the data directory: the code of a [`crate::StartRefusal`] in its chain (such as
@@ -709,6 +718,7 @@ async fn check_server_code(
     fields_modules: &std::collections::BTreeMap<String, String>,
     app_argument: &std::path::Path,
     load_limit: Option<Duration>,
+    loaded_memory_max: Option<usize>,
 ) -> Result<ferrobase_build::ServerBundle, BuildFailure> {
     let app_argument = app_argument.to_string_lossy();
     let server = crate::backend::build_server_bundle(app, fields_modules, &app_argument)
@@ -716,7 +726,7 @@ async fn check_server_code(
         .0
         .map_err(|error| BuildFailure { errors: error.diagnostics(), ..BuildFailure::default() })?;
     let bundle = crate::backend::bundle_of(app, &server, "build-check").map_err(|e| failure_of(&e, "server_code_invalid"))?;
-    crate::backend::check_load(app, bundle, load_limit).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    crate::backend::check_load(app, bundle, load_limit, loaded_memory_max).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
     Ok(server)
 }
 
@@ -849,6 +859,7 @@ mod tests {
                 react_compiler: true,
                 cache: None,
                 runtime_load_limit: None,
+                loaded_memory_max: None,
             };
             // The app does not exist: the build fails by its own error, not by a panic and not by a limit.
             let failure = build(&args).await.unwrap_err();

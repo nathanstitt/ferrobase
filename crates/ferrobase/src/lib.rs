@@ -135,8 +135,9 @@ pub use instance::{Embedding, Instance, InstanceSpec, Opened, ReadOnlyHandle};
 pub use schema::load_schema;
 pub use server_code_settings::{
     FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,
-    MAX_JOB_CONCURRENCY, MAX_ROUTE_BODY_LIMIT_MB, MAX_ROUTE_CALLS, MAX_ROUTE_STREAM_LIMIT_MB, MAX_ROUTE_STREAM_LIMIT_MS, MAX_ROUTE_WAIT_MS,
-    MAX_RUNTIME_QUEUE_LIMIT, MAX_SHARED_THREADS, MAX_WRITE_RUNTIMES, RouteFlags, ServerCodeFlags, ServerCodeSettings,
+    MAX_JOB_CONCURRENCY, MAX_ROUTE_BODY_LIMIT_MB, MAX_ROUTE_CALLS, MAX_ROUTE_STREAM_GRACE_MS, MAX_ROUTE_STREAM_LIMIT_MB,
+    MAX_ROUTE_STREAM_LIMIT_MS, MAX_ROUTE_STREAM_MIN_RATE, MAX_ROUTE_WAIT_MS, MAX_RUNTIME_QUEUE_LIMIT, MAX_SHARED_THREADS,
+    MAX_WRITE_RUNTIMES, RouteFlags, ServerCodeFlags, ServerCodeSettings,
 };
 use sha2::Digest;
 use static_files::StaticSite;
@@ -1730,10 +1731,12 @@ async fn start(
     // a directory with data (an in-place run on the first backend) is never `Some` here.
     let seeded = settings.seed_on_start.as_ref().filter(|_| seed_snapshot::has_seed(&inputs.app));
     // Plan test-e2e, ruling 7: at each open of the test server (its start and each reset) the shifted clock goes to the
-    // start of the seed clock, so that it agrees with the rows of the snapshot; with no seed, to the real time. Nothing of
-    // this open has read the clock yet: the pool, the writer, the files and the jobs start below (F22).
+    // start of the seed clock, so that it agrees with the rows of the snapshot; with no seed, or with `seed.clock = now`,
+    // to the real time. Nothing of this open has read the clock yet: the pool, the writer, the files and the jobs start
+    // below (F22).
     if let Some(harness) = &settings.harness {
-        harness.clock.set(seeded.map_or_else(|| ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock), |on| on.start_ms));
+        let start = seeded.filter(|on| !on.real_time).map(|on| on.start_ms);
+        harness.clock.set(start.unwrap_or_else(|| ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock)));
     }
     let mut seed = None;
     if let Some(on) = seeded {
@@ -2366,6 +2369,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         runtime_memory_mb = settings.runtime_memory_mb,
         shared_call_memory_mb = settings.shared_call_memory_mb,
         shared_thread_memory_mb = settings.shared_thread_memory_mb,
+        loaded_memory_max_mb = settings.loaded_memory_max_mb,
         shared_turn_limit_ms = ms(settings.shared_turn_limit),
         shared_idle_runtimes = settings.shared_idle_runtimes,
         always_reuse_runtimes = settings.always_reuse_runtimes,
@@ -2396,6 +2400,9 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         route_body_limit_mb = settings.route_body_limit_mb,
         route_stream_limit_mb = settings.route_stream_limit_mb,
         route_stream_limit_ms = ms(settings.route_stream_limit),
+        route_stream_calls = settings.route_stream_calls,
+        route_stream_grace_ms = ms(settings.route_stream_grace),
+        route_stream_min_bytes_per_second = settings.route_stream_min_rate,
         fetch_allow_cidr = %settings.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
         fetch_calls = settings.fetch_calls,
         fetch_connections = settings.fetch_connections,

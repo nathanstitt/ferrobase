@@ -1359,6 +1359,23 @@ describe('aggregate on a fake socket', () => {
 })
 
 describe('hello', () => {
+    it('the report of a ready that is not valid holds no user id and no tag', async () => {
+        const fakes = fakeSockets()
+        const reported: FerrobaseError[] = []
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
+        const socket = fakes.sockets[0]
+        if (!socket) throw new Error('no socket')
+        socket.fireOpen()
+        await socket.sentFrame((frame) => frame.t === 'hello')
+        const userTag = 'c'.repeat(32)
+        socket.receive({ ...ready(), user: { id: 'user-secret', role: 'member' }, userTag, limits: null })
+        connection.close()
+        expect(reported.map((error) => error.code)).toEqual(['invalid_message'])
+        expect(reported[0]?.message).toContain('ready')
+        expect(reported[0]?.message).not.toContain('user-secret')
+        expect(reported[0]?.message).not.toContain(userTag.slice(0, 8))
+    })
+
     it('hello_carries_the_build', () => {
         const hellos: Record<string, unknown>[] = []
         for (const build of ['abc', undefined]) {

@@ -84,6 +84,10 @@ fn alice() -> User {
 }
 
 fn server(call_memory: usize, seeded: &[(String, String)]) -> Server {
+    server_of(&code(), call_memory, seeded)
+}
+
+fn server_of(code: &str, call_memory: usize, seeded: &[(String, String)]) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
     let settings = PoolSettings {
@@ -92,7 +96,7 @@ fn server(call_memory: usize, seeded: &[(String, String)]) -> Server {
         runtime: RuntimeSettings { memory_bytes: CALL_MEMORY, ..RuntimeSettings::default() },
         ..shared_settings(1, 4)
     };
-    let pool = Pool::start_with_timer(bundle(&code()), Arc::new(pool_schema()), settings.clone(), timer.clone())
+    let pool = Pool::start_with_timer(bundle(code), Arc::new(pool_schema()), settings.clone(), timer.clone())
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     let dir = ferrobase_testlog::private_tempdir();
     let options = Options { durability: Durability::Off, hook_timer: timer, ..Options::default() };
@@ -197,6 +201,38 @@ async fn oom_in_a_read_result_inside_try_ends_the_call() {
     assert_eq!(server.outcome("pages", end), ("pages".to_string(), "failed out_of_memory".to_string(), 0, false));
 }
 
+/// The garbage of a call that awaits reads (G149): the load holds 12 MiB, so QuickJS runs its own GC only near 18 MiB,
+/// far past the limit of a call memory of 4 MiB. After each read the call makes 256 KiB of cycles, which only the GC
+/// frees. Its JS calls no `JSON` function: the request and the answer of each read are the safe points of the GC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_garbage_of_a_call_that_awaits_reads_is_collected() {
+    let seed = test_id("seed");
+    let code = format!(
+        "import {{ jobs, db }} from 'ferrobase:server'
+const base = 'b'.repeat(12 << 20)
+const shapes = []
+for (let i = 0; i < 1000; i++) shapes.push({{ i }})
+jobs.define(
+    'reads',
+    () =>
+        db.transaction(async (tx) => {{
+            for (let read = 0; read < 64; read++) {{
+                await tx.get('notes/notes', '{seed}')
+                for (let i = 0; i < 128; i++) {{
+                    const cycle = {{ text: 'g'.repeat(2048 + (i % 8)) }}
+                    cycle.self = cycle
+                }}
+            }}
+            return base.length + shapes.length
+        }}),
+    {{ attempts: 1 }}
+)
+"
+    );
+    let server = server_of(&code, 4 * 1024 * 1024, &[(seed, "seed".to_string())]);
+    assert_eq!(server.run_job("reads").await, "done");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oom_in_a_hook_fails_the_write() {
     let server = server(CALL_MEMORY, &[]);
@@ -255,12 +291,12 @@ async fn oom_in_a_route_answers_out_of_memory() {
         let answer = tokio::time::timeout(HANG_GUARD, server.pool.route(request, limits)).await;
         let end = match answer.unwrap_or_else(|_| panic!("the route did not answer in {HANG_GUARD:?}")) {
             RouteResponse::Head { status, .. } => format!("status {status}"),
-            RouteResponse::Error { code, .. } => code,
+            RouteResponse::Error { status, code, message, .. } => format!("{status} {code}: {message}"),
         };
         outcomes.push(server.outcome(form, end));
     }
-    // A client gets no detail of a route that ran out of memory; the log names it.
-    assert_eq!(outcomes, all("server_error"));
+    // A client gets the code of the memory end and a fixed message, with no detail; the log names the route.
+    assert_eq!(outcomes, all("500 out_of_memory: the call ran out of memory"));
     let failed = server.events.named("route_failed");
     let named = failed.iter().filter(|event| format!("{event:?}").contains("ran out of memory")).count();
     assert_eq!(named, FORMS.len(), "{failed:?}");

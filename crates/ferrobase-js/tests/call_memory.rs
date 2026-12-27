@@ -85,8 +85,9 @@ jobs.define('read', () => { const rows = []; for (let i = 0; i < 12; i++) rows.p
 }
 
 /// A place of a thread holds the loaded size of a runtime, the growth cap and the call memory. A thread of 4 times the
-/// call memory and the cap, with a bundle of about 11 MiB, has room for 2 runtimes. A raised call that needs more places
-/// than that runs alone.
+/// call memory and the cap, with a bundle of about 11 MiB, has room for 2 runtimes. Route calls take at most half of
+/// them (Task 11), so a route call and a job fill the thread, and a second job waits. A raised call that needs more
+/// places than the thread has runs alone.
 #[test]
 fn a_place_of_a_thread_holds_the_loaded_size_and_the_growth_cap() {
     let settings =
@@ -94,15 +95,20 @@ fn a_place_of_a_thread_holds_the_loaded_size_and_the_growth_cap() {
     // Each package has the body, so the bundle holds it two times.
     let body = "const big = 'b'.repeat(9 << 19)\n";
     let routes = RoutePool::start_with(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], settings, body);
-    let calls: Vec<_> = ["a", "b", "c"].iter().map(|gate| routes.spawn_route("crm", &format!("/big/{gate}"))).collect();
+    let call = routes.spawn_route("crm", "/big/a");
+    routes.pool.wait_for_counts(|counts| counts.shared_calls == 1);
+    let jobs: Vec<_> = (0..2).map(|_| spawn_job(&routes.runtime, &routes.pool, "hold", HOUR)).collect();
     routes.pool.wait_for_counts(|counts| counts.shared_calls + counts.waiting_calls == 3 && counts.shared_calls >= 2);
     assert_eq!((routes.pool.counts().shared_calls, routes.pool.counts().waiting_calls), (2, 1));
     let raised = routes.spawn_route("notes", "/big/raised");
-    for gate in ["a", "b", "c", "raised"] {
+    for gate in ["a", "job", "raised"] {
         routes.pool.open_for_tests(gate);
     }
-    for call in calls.into_iter().chain([raised]) {
+    for call in [call, raised] {
         assert_eq!(routes.status(call), 200);
+    }
+    for job in &jobs {
+        assert_eq!(job_result(job, "a held job"), Ok("\"held\"".to_string()));
     }
 }
 
@@ -132,6 +138,30 @@ routes.get('/chunk', async () => {{
     let statuses: Vec<u16> = (0..7).map(|_| routes.status(routes.spawn_route("notes", "/chunk"))).collect();
     assert_eq!(statuses, [201, 202, 203, 204, 205, 206, 201]);
     assert_eq!(routes.events.named("runtime_retired_memory").len(), 1);
+}
+
+/// The server code of all packages can be larger than the memory of one call (G148): the load has its own limit.
+#[test]
+fn a_load_above_the_call_memory_starts() {
+    let code = "import { jobs } from 'ferrobase:server'
+const code = 'c'.repeat(24 << 20)
+jobs.define('length', () => code.length)
+";
+    let (pool, runtime, events) = start(packages(&[("notes", code)], &[]), shared_settings(1, 1));
+    assert_eq!(job_result(&spawn_job(&runtime, &pool, "length", HOUR), "length"), Ok((24 * MIB).to_string()));
+    let loaded = events.named("runtime_memory_loaded");
+    let first = loaded.first().unwrap_or_else(|| panic!("no runtime_memory_loaded"));
+    assert!(number(first, "bytes") > CALL_MEMORY, "{first:?}");
+}
+
+#[test]
+fn a_load_above_the_most_loaded_size_is_refused_and_names_the_key() {
+    let code = "const code = 'c'.repeat(72 << 20)\n";
+    let settings = shared_settings(1, 1);
+    let started = Pool::start_with_timer(packages(&[("notes", code)], &[]), Arc::new(pool_schema()), settings, TestTimer::held());
+    let error = started.err().map_or_else(|| panic!("the pool started"), |error| error.to_string());
+    assert!(error.contains("serverCode.loadedMemoryMaxMb") && error.contains("--loaded-memory-max-mb"), "{error}");
+    assert!(error.contains("shard.org.loadedMemoryMaxMb"), "the key of an org of a shard: {error}");
 }
 
 #[test]
@@ -273,4 +303,44 @@ jobs.define('garbage', () => { const a = { text: 'x'.repeat(3 << 20) }; a.self =
         (0..5).map(|_| job_result(&spawn_job(&runtime, &pool, "garbage", HOUR), "garbage")).collect();
     assert_eq!(counts, ["1", "2", "3", "4", "5"].map(|count| Ok(count.to_string())));
     assert!(events.named("runtime_retired_memory").is_empty());
+}
+
+/// A bundle whose load holds 12 MiB, and the settings of a call memory of 4 MiB (G149). QuickJS runs its own GC only
+/// when its count passes 1.5 times its count after its last GC, here about 18 MiB: far past the limit of a call, which
+/// is the loaded size plus 4 MiB. Each job makes 16 MiB of cycles, which only the GC frees, and calls `JSON.stringify`
+/// for each one; `garbage` keeps none of them and `kept` keeps each one.
+fn garbage_pool() -> (Arc<Pool>, tokio::runtime::Runtime, Events) {
+    let code = "import { jobs } from 'ferrobase:server'
+const base = 'b'.repeat(12 << 20)
+const shapes = []
+for (let i = 0; i < 1000; i++) shapes.push({ i })
+const cycles = (keep) => {
+    const kept = []
+    for (let i = 0; i < 8192; i++) {
+        const cycle = { text: 'g'.repeat(2048 + (i % 8)) }
+        cycle.self = cycle
+        if (keep) kept.push(cycle)
+        JSON.stringify(i)
+    }
+    return base.length + shapes.length + kept.length
+}
+jobs.define('garbage', () => cycles(false))
+jobs.define('kept', () => cycles(true))
+";
+    let settings = PoolSettings { shared_call_memory_bytes: 4 * MIB, shared_thread_memory_bytes: 64 * MIB, ..shared_settings(1, 1) };
+    start(packages(&[("notes", code)], &[]), settings)
+}
+
+#[test]
+fn a_call_whose_garbage_passes_the_call_memory_is_collected_and_ends() {
+    let (pool, runtime, _events) = garbage_pool();
+    let garbage = spawn_job(&runtime, &pool, "garbage", HOUR);
+    assert_eq!(job_result(&garbage, "garbage"), Ok((12 * MIB + 1000).to_string()));
+}
+
+#[test]
+fn a_call_whose_live_set_passes_the_call_memory_ends_out_of_memory() {
+    let (pool, runtime, _events) = garbage_pool();
+    let kept = spawn_job(&runtime, &pool, "kept", HOUR);
+    assert_eq!(job_result(&kept, "kept"), Err(ferrobase_js::CallError::OutOfMemory));
 }

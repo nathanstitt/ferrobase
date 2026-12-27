@@ -58,7 +58,7 @@ pub struct AppThumbRefusal {
 pub(crate) type Work = Pin<Box<dyn Future<Output = String> + Send>>;
 
 /// The answer of a `files.*` request when no files service is attached to the pool.
-fn unavailable() -> String {
+pub(crate) fn unavailable() -> String {
     unavailable_here("files need a server with a data directory".to_string())
 }
 
@@ -148,9 +148,7 @@ fn put(files: Arc<Files>, json: &Value, bytes: Option<Bytes>, context: &SideCont
     // Server code is not a user, so the count of one user does not apply; the count of the process does, as for the
     // upload route, and so does the count of the call. Both are held until the put ends or its call does.
     let call = call_permit(taken)?;
-    let slot = files.upload_slot().ok_or_else(|| {
-        error_message("limit_exceeded", "too many uploads are running in this server: try the upload again when one ends")
-    })?;
+    let slot = files.upload_slot().ok_or_else(no_upload_slot)?;
     Ok(Box::pin(async move {
         let _held = (call, slot);
         let put = PutFile { owner: None, name: &name, claimed_type: claimed.as_deref() };
@@ -197,15 +195,37 @@ async fn upload_stream(files: &Files, put: PutFile<'_>, mut body: OutgoingBody) 
     }
 }
 
+fn no_upload_slot() -> String {
+    error_message("limit_exceeded", "too many uploads are running in this server: try the upload again when one ends")
+}
+
+/// The store of the output of `convert.file` with `store`: `bytes` as `files.put` of bytes stores them, with its upload
+/// slot, limits and checks. The slot is taken here, after the conversion: a conversion can take minutes, and an upload
+/// must not wait for it. The call already holds the permit of the conversion. The answer is `{ file, warnings }`.
+pub(crate) async fn store_output(files: &Files, name: Option<&str>, bytes: Bytes, warnings: Value) -> String {
+    let Some(_slot) = files.upload_slot() else { return no_upload_slot() };
+    let put = PutFile { owner: None, name: name.unwrap_or(DEFAULT_NAME), claimed_type: None };
+    match files.put(put, closed_channel(Some(bytes))).await {
+        Ok(record) => json!({ "file": file_json(&record), "warnings": warnings }).to_string(),
+        Err(error) => put_refusal(error),
+    }
+}
+
 fn put_answer(result: Result<FileRecord, PutError>) -> String {
     match result {
         Ok(record) => json!({ "file": file_json(&record) }).to_string(),
-        Err(PutError::TooLarge { limit }) => error_message("too_large", &format!("a file is at most {limit} bytes")),
-        Err(PutError::Cut) => error_message("upload_cut", "the upload was cut: its body did not end"),
-        Err(PutError::Invalid(message)) => invalid(&message),
-        Err(PutError::NoSpace) => error_message("no_space", "the file store has no space left"),
-        Err(PutError::ReadOnly) => error_message("read_only", "the app is read-only now; send the upload again later"),
-        Err(PutError::Storage(message)) => {
+        Err(error) => put_refusal(error),
+    }
+}
+
+fn put_refusal(error: PutError) -> String {
+    match error {
+        PutError::TooLarge { limit } => error_message("too_large", &format!("a file is at most {limit} bytes")),
+        PutError::Cut => error_message("upload_cut", "the upload was cut: its body did not end"),
+        PutError::Invalid(message) => invalid(&message),
+        PutError::NoSpace => error_message("no_space", "the file store has no space left"),
+        PutError::ReadOnly => error_message("read_only", "the app is read-only now; send the upload again later"),
+        PutError::Storage(message) => {
             // The text names a kind of failure only, never a name or a path.
             tracing::warn!(event = "files_put_failed", detail = %message, "an upload of server code failed");
             error_message("storage", &message)

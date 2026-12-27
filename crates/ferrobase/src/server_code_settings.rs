@@ -21,6 +21,9 @@ const MIB: usize = 1024 * 1024;
 
 /// The default of `--call-memory-max-mb` (design section 7 of user-sql-read).
 pub const DEFAULT_CALL_MEMORY_MAX_MB: usize = 256;
+/// The default of `--loaded-memory-max-mb` (G148): the loaded server code of TinyCld core is about 8 MiB, so 64 MiB
+/// holds it with nine packages of about 6 MiB each. It is a limit, not a reserved size.
+pub const DEFAULT_LOADED_MEMORY_MAX_MB: usize = 64;
 /// The largest `--write-runtimes`: each one is an OS thread with a heap of up to its memory.
 pub const MAX_WRITE_RUNTIMES: usize = 1024;
 /// The largest `--shared-threads`.
@@ -45,6 +48,10 @@ pub const MAX_ROUTE_BODY_LIMIT_MB: usize = 256;
 pub const MAX_ROUTE_STREAM_LIMIT_MB: usize = 1_048_576;
 /// The largest `--route-stream-limit-ms`: 1 day.
 pub const MAX_ROUTE_STREAM_LIMIT_MS: u64 = 86_400_000;
+/// The largest `--route-stream-grace-ms`: 10 min, the default call limit of a `stream` route.
+pub const MAX_ROUTE_STREAM_GRACE_MS: u64 = 600_000;
+/// The largest `--route-stream-min-bytes-per-second`: 1 GiB.
+pub const MAX_ROUTE_STREAM_MIN_RATE: u64 = 1 << 30;
 /// The default of `serverCode.sharedIdleRuntimes`: the constant of the pool, so that the library and the binary have one
 /// default. The default of `serverCode.afterHookConcurrency` is `ferrobase_js::default_after_calls` (2 runs for each
 /// shared thread, `ferrobase_js::AFTER_RUNS_PER_THREAD`).
@@ -71,6 +78,9 @@ pub struct ServerCodeSettings {
     /// `--call-memory-max-mb`: the most memory that a package can give a route call or an `rpc.define` call (`routeMemoryMb`),
     /// 256; at least `--shared-call-memory-mb`, at most the call memory of the whole places of a thread (`floor(thread / (1.25 * call)) * call`).
     pub call_memory_max_mb: usize,
+    /// `--loaded-memory-max-mb`: the most loaded size of one runtime (the server code of all packages), 64. It is the
+    /// memory limit of each load (G148).
+    pub loaded_memory_max_mb: usize,
     /// `--shared-turn-limit-ms`: the JS of one call with no wait on a shared thread, 1 s.
     pub shared_turn_limit: Duration,
     /// `--shared-idle-runtimes`: the idle runtimes kept on one shared thread, 2.
@@ -140,6 +150,14 @@ pub struct ServerCodeSettings {
     pub route_stream_limit_mb: usize,
     /// `--route-stream-limit-ms`: the call limit of a `stream` route, 10 min.
     pub route_stream_limit: Duration,
+    /// `--route-stream-calls`: the calls of `stream` routes at one time, 16, at most `route_calls`; at run time the lower
+    /// of this value and the route cap minus 1, and 1 at a route cap of 1.
+    pub route_stream_calls: usize,
+    /// `--route-stream-grace-ms`: the time of the body of a `stream` route before its rate counts, 30 s.
+    pub route_stream_grace: Duration,
+    /// `--route-stream-min-bytes-per-second`: the lowest rate of the body of a `stream` route after the grace, in the
+    /// last window of the grace's length, 16 KiB.
+    pub route_stream_min_rate: u64,
     /// `--fetch-allow-cidr`: the ranges that `fetch` may reach though they are not public, none.
     pub fetch_allow_cidr: Vec<IpNet>,
     /// `--fetch-calls`: the fetches in flight for one call, 8.
@@ -166,12 +184,15 @@ impl Default for ServerCodeSettings {
 }
 
 /// The flag of each key of routes and of `fetch` (`RouteFlags`).
-const ROUTE_FLAGS: [(&str, &str); 8] = [
+const ROUTE_FLAGS: [(&str, &str); 11] = [
     ("routes.calls", "--route-calls"),
     ("routes.waitMs", "--route-wait-ms"),
     ("routes.bodyLimitMb", "--route-body-limit-mb"),
     ("routes.streamLimitMb", "--route-stream-limit-mb"),
     ("routes.streamLimitMs", "--route-stream-limit-ms"),
+    ("routes.streamCalls", "--route-stream-calls"),
+    ("routes.streamGraceMs", "--route-stream-grace-ms"),
+    ("routes.streamMinBytesPerSecond", "--route-stream-min-bytes-per-second"),
     ("fetch.allowCidr", "--fetch-allow-cidr"),
     ("fetch.calls", "--fetch-calls"),
     ("fetch.connections", "--fetch-connections"),
@@ -191,9 +212,18 @@ const fn size_key(key: &'static str) -> KeySpec {
     KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
 }
 
+/// The one key of server code that `dev` reads from its layers (G148); it is also in [`ServerCodeSettings::KEYS`].
+pub(crate) const DEV_KEYS: &[KeySpec] = &[size_key("serverCode.loadedMemoryMaxMb")];
+
 /// The places of a thread of `thread` MiB with calls of `call` MiB (`ferrobase_js::places_in`).
 fn places_of_thread(thread: usize, call: usize) -> usize {
     ferrobase_js::places_in(thread.saturating_mul(MIB), call.saturating_mul(MIB))
+}
+
+/// The memory of one place of a shared thread for runtimes of `loaded` MiB and calls of `call` MiB
+/// (`ferrobase_js::place_bytes`), in MiB, rounded up.
+pub(crate) fn place_mb(loaded: usize, call: usize) -> usize {
+    ferrobase_js::place_bytes(loaded.saturating_mul(MIB), call.saturating_mul(MIB)).div_ceil(MIB)
 }
 
 /// The memory of the whole places of a thread of `thread` MiB, in calls of `call` MiB.
@@ -202,9 +232,9 @@ fn whole_places(thread: usize, call: usize) -> usize {
 }
 
 impl ServerCodeSettings {
-    /// The 31 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// The 32 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 11 keys of routes and of `fetch`
     /// (`routes.*`, `fetch.*`, named in `ROUTE_FLAGS`) and `writes.maxChangeBytes`, each a deployment value. The five
-    /// sizes of the pool and the largest memory of a call are keys of the shard.
+    /// sizes of the pool, the largest memory of a call and the most loaded size are keys of the shard.
     pub const KEYS: &'static [KeySpec] = &[
         size_key("serverCode.writeRuntimes"),
         size_key("serverCode.sharedThreads"),
@@ -213,6 +243,8 @@ impl ServerCodeSettings {
         size_key("serverCode.sharedThreadMemoryMb"),
         // A size of the shard too: an org cannot give its own routes more memory than the shard allows.
         size_key("serverCode.callMemoryMaxMb"),
+        // And the memory of each load of each runtime.
+        size_key("serverCode.loadedMemoryMaxMb"),
         code_key("serverCode.sharedTurnLimitMs"),
         code_key("serverCode.sharedIdleRuntimes"),
         code_key("serverCode.serverSessions"),
@@ -243,6 +275,9 @@ impl ServerCodeSettings {
         code_key("routes.bodyLimitMb"),
         code_key("routes.streamLimitMb"),
         code_key("routes.streamLimitMs"),
+        code_key("routes.streamCalls"),
+        code_key("routes.streamGraceMs"),
+        code_key("routes.streamMinBytesPerSecond"),
         // A key of the shard: the ranges open hosts of the shard to the server code of an org. An org may only narrow
         // them (`shard_settings::org_start`).
         KeySpec { key: "fetch.allowCidr", place: Place::Deployment, repeat: true, level: Level::Shard },
@@ -280,6 +315,27 @@ impl ServerCodeSettings {
         whole_places(self.shared_thread_memory_mb, self.shared_call_memory_mb)
     }
 
+    /// Refuses a shared thread that does not hold one place at the most loaded size of a runtime (G148).
+    ///
+    /// # Errors
+    /// The refusal names the two keys and their flags.
+    pub(crate) fn check_place(&self, filled: &FilledFrom) -> anyhow::Result<()> {
+        let place = place_mb(self.loaded_memory_max_mb, self.shared_call_memory_mb);
+        if self.shared_thread_memory_mb < place {
+            bail!(
+                "{} (serverCode.sharedThreadMemoryMb, {}) is below the {place} MiB of one call place: {} \
+                 (serverCode.loadedMemoryMaxMb, {}) and a call of serverCode.sharedCallMemoryMb ({}) with a quarter of it; \
+                 raise serverCode.sharedThreadMemoryMb or lower serverCode.loadedMemoryMaxMb",
+                filled.named("--shared-thread-memory-mb"),
+                self.shared_thread_memory_mb,
+                filled.named("--loaded-memory-max-mb"),
+                self.loaded_memory_max_mb,
+                self.shared_call_memory_mb
+            );
+        }
+        Ok(())
+    }
+
     /// The settings of the pool. They do not depend on the packages of the app: the idle runtimes are
     /// `serverCode.sharedIdleRuntimes` for each app (the listener rule of plan 3c-2 went in g105).
     #[must_use]
@@ -287,7 +343,11 @@ impl ServerCodeSettings {
         let mut pool = PoolSettings {
             write_runtimes: self.write_runtimes,
             shared_threads: self.shared_threads,
-            runtime: RuntimeSettings { memory_bytes: self.runtime_memory_mb.saturating_mul(MIB), load_limit: self.runtime_load_limit },
+            runtime: RuntimeSettings {
+                memory_bytes: self.runtime_memory_mb.saturating_mul(MIB),
+                loaded_memory_max_bytes: self.loaded_memory_max_mb.saturating_mul(MIB),
+                load_limit: self.runtime_load_limit,
+            },
             shared_call_memory_bytes: self.shared_call_memory_mb.saturating_mul(MIB),
             shared_thread_memory_bytes: self.shared_thread_memory_mb.saturating_mul(MIB),
             call_memory_max_bytes: self.call_memory_max_mb.saturating_mul(MIB),
@@ -302,6 +362,7 @@ impl ServerCodeSettings {
             after_backlog: self.after_hook_backlog,
             after_calls: self.after_hook_concurrency,
             route_calls: self.route_calls,
+            stream_calls: self.route_stream_calls,
             // Set below from the places of the threads (ruling 6).
             registry_calls: 1,
             registry_wait: Duration::from_secs(5),
@@ -348,6 +409,8 @@ impl ServerCodeSettings {
         routes.stream_limit = bytes(self.route_stream_limit_mb);
         routes.limits.stream_call = self.route_stream_limit;
         routes.limits.wait = self.route_wait;
+        routes.stream_grace = self.route_stream_grace;
+        routes.stream_min_rate = self.route_stream_min_rate;
         routes
     }
 
@@ -438,6 +501,10 @@ pub struct ServerCodeFlags {
     /// operation that asks for more is refused; at start, a stored package that asks for more gets this value.
     #[arg(long, value_name = "MB", value_parser = count())]
     pub call_memory_max_mb: Option<usize>,
+    /// The most loaded size of one runtime, the server code of all packages together, in MiB (default 64). A load that
+    /// needs more stops the start.
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub loaded_memory_max_mb: Option<usize>,
     /// The longest time that the JS of one call on a shared thread runs with no wait, in ms (default 1000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub shared_turn_limit_ms: Option<u64>,
@@ -551,6 +618,18 @@ pub struct RouteFlags {
     /// The call limit of a `stream` route, in ms (default 600000; at most 86400000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub route_stream_limit_ms: Option<u64>,
+    /// The calls of `stream` routes at one time (default 16; at most 1000000). A `stream` call holds its place while its
+    /// body arrives; the cap at run time is the lower of this value and the route cap minus 1 (1 at a route cap of 1).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub route_stream_calls: Option<usize>,
+    /// The time of the body of a `stream` route before its rate counts, in ms (default 30000; at most 600000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub route_stream_grace_ms: Option<u64>,
+    /// The lowest rate of the body of a `stream` route after the grace, in bytes per second (default 16384; at most
+    /// 1073741824). The rate counts in the last window of the grace's length. A slower body ends with 408 and frees the
+    /// place of its call.
+    #[arg(long, value_name = "BYTES", value_parser = rate())]
+    pub route_stream_min_bytes_per_second: Option<u64>,
     /// A range of addresses (CIDR, for example 10.0.0.0/8) that `fetch` may reach though it is not public. Give the
     /// flag again for each range (default: none).
     #[arg(long, value_name = "CIDR", value_parser = cidr())]
@@ -577,13 +656,16 @@ macro_rules! fill {
 
 impl RouteFlags {
     /// Whether a flag gave the value of each key of routes and of `fetch`.
-    fn given_keys(&self) -> [(bool, &'static str); 8] {
+    fn given_keys(&self) -> [(bool, &'static str); 11] {
         [
             (self.route_calls.is_some(), "routes.calls"),
             (self.route_wait_ms.is_some(), "routes.waitMs"),
             (self.route_body_limit_mb.is_some(), "routes.bodyLimitMb"),
             (self.route_stream_limit_mb.is_some(), "routes.streamLimitMb"),
             (self.route_stream_limit_ms.is_some(), "routes.streamLimitMs"),
+            (self.route_stream_calls.is_some(), "routes.streamCalls"),
+            (self.route_stream_grace_ms.is_some(), "routes.streamGraceMs"),
+            (self.route_stream_min_bytes_per_second.is_some(), "routes.streamMinBytesPerSecond"),
             (!self.fetch_allow_cidr.is_empty(), "fetch.allowCidr"),
             (self.fetch_calls.is_some(), "fetch.calls"),
             (self.fetch_connections.is_some(), "fetch.connections"),
@@ -600,6 +682,19 @@ impl RouteFlags {
         fill!(this, layers, registry, filled, route_body_limit_mb, "routes.bodyLimitMb", "--route-body-limit-mb", 1, size);
         fill!(this, layers, registry, filled, route_stream_limit_mb, "routes.streamLimitMb", "--route-stream-limit-mb", 1, size);
         fill!(this, layers, registry, filled, route_stream_limit_ms, "routes.streamLimitMs", "--route-stream-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, route_stream_calls, "routes.streamCalls", "--route-stream-calls", 1, size);
+        fill!(this, layers, registry, filled, route_stream_grace_ms, "routes.streamGraceMs", "--route-stream-grace-ms", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            route_stream_min_bytes_per_second,
+            "routes.streamMinBytesPerSecond",
+            "--route-stream-min-bytes-per-second",
+            1,
+            size
+        );
         fill!(this, layers, registry, filled, fetch_calls, "fetch.calls", "--fetch-calls", 1, size);
         fill!(this, layers, registry, filled, fetch_connections, "fetch.connections", "--fetch-connections", 1, size);
         if this.fetch_allow_cidr.is_empty()
@@ -664,6 +759,11 @@ fn millis() -> clap::builder::RangedU64ValueParser<u64> {
     clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
 }
 
+/// The parser of a rate in bytes per second: at least 1.
+fn rate() -> clap::builder::RangedU64ValueParser<u64> {
+    clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
+}
+
 /// For each field that the layers filled: the flag, and the source of its value.
 #[derive(Debug, Clone, Default)]
 pub struct FilledFrom(pub BTreeMap<&'static str, Source>);
@@ -706,6 +806,7 @@ impl ServerCodeFlags {
             size
         );
         fill!(this, layers, registry, filled, call_memory_max_mb, "serverCode.callMemoryMaxMb", "--call-memory-max-mb", 1, size);
+        fill!(this, layers, registry, filled, loaded_memory_max_mb, "serverCode.loadedMemoryMaxMb", "--loaded-memory-max-mb", 1, size);
         fill!(this, layers, registry, filled, shared_turn_limit_ms, "serverCode.sharedTurnLimitMs", "--shared-turn-limit-ms", 1, size);
         fill!(this, layers, registry, filled, shared_idle_runtimes, "serverCode.sharedIdleRuntimes", "--shared-idle-runtimes", 0, size);
         fill!(this, layers, registry, filled, server_sessions, "serverCode.serverSessions", "--server-sessions", 1, size);
@@ -816,6 +917,7 @@ impl ServerCodeFlags {
             (self.shared_call_memory_mb.is_some(), "serverCode.sharedCallMemoryMb"),
             (self.shared_thread_memory_mb.is_some(), "serverCode.sharedThreadMemoryMb"),
             (self.call_memory_max_mb.is_some(), "serverCode.callMemoryMaxMb"),
+            (self.loaded_memory_max_mb.is_some(), "serverCode.loadedMemoryMaxMb"),
             (self.shared_turn_limit_ms.is_some(), "serverCode.sharedTurnLimitMs"),
             (self.shared_idle_runtimes.is_some(), "serverCode.sharedIdleRuntimes"),
             (self.server_sessions.is_some(), "serverCode.serverSessions"),
@@ -862,6 +964,7 @@ impl ServerCodeFlags {
     /// # Errors
     ///
     /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call. A
+    /// `--shared-thread-memory-mb` below one place at `--loaded-memory-max-mb` (`ServerCodeSettings::check_place`). A
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
     /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
     /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`. A given `--hook-wall-limit-ms` below
@@ -878,6 +981,7 @@ impl ServerCodeFlags {
                 settings.shared_call_memory_mb
             );
         }
+        settings.check_place(filled)?;
         // A raised call takes places of its thread by its memory (ruling 16 of user-sql-read): below the memory of one
         // call the maximum means nothing, and above the memory of the whole places of a thread no thread could run the
         // call (the check below).
@@ -928,6 +1032,7 @@ impl ServerCodeFlags {
             ("--route-calls", self.routes.route_calls, MAX_ROUTE_CALLS),
             ("--route-body-limit-mb", self.routes.route_body_limit_mb, MAX_ROUTE_BODY_LIMIT_MB),
             ("--route-stream-limit-mb", self.routes.route_stream_limit_mb, MAX_ROUTE_STREAM_LIMIT_MB),
+            ("--route-stream-calls", self.routes.route_stream_calls, MAX_ROUTE_CALLS),
             ("--fetch-calls", self.routes.fetch_calls, MAX_FETCH_CALLS),
             ("--fetch-connections", self.routes.fetch_connections, MAX_FETCH_CONNECTIONS),
         ];
@@ -941,6 +1046,8 @@ impl ServerCodeFlags {
         let times = [
             ("--route-wait-ms", self.routes.route_wait_ms, MAX_ROUTE_WAIT_MS),
             ("--route-stream-limit-ms", self.routes.route_stream_limit_ms, MAX_ROUTE_STREAM_LIMIT_MS),
+            ("--route-stream-grace-ms", self.routes.route_stream_grace_ms, MAX_ROUTE_STREAM_GRACE_MS),
+            ("--route-stream-min-bytes-per-second", self.routes.route_stream_min_bytes_per_second, MAX_ROUTE_STREAM_MIN_RATE),
         ];
         for (flag, value, largest) in times {
             if let Some(value) = value
@@ -1013,6 +1120,7 @@ impl ServerCodeFlags {
         let places = places_of_thread(shared_thread_memory_mb, shared_call_memory_mb);
         let ms = |given: Option<u64>, default: u64| Duration::from_millis(given.unwrap_or(default));
         let routes = &self.routes;
+        let route_calls = routes.route_calls.unwrap_or_else(|| (shared_threads.saturating_mul(places) / 2).clamp(1, MAX_ROUTE_CALLS));
         ServerCodeSettings {
             write_runtimes,
             shared_threads,
@@ -1024,6 +1132,7 @@ impl ServerCodeFlags {
             call_memory_max_mb: self.call_memory_max_mb.unwrap_or_else(|| {
                 DEFAULT_CALL_MEMORY_MAX_MB.min(whole_places(shared_thread_memory_mb, shared_call_memory_mb)).max(shared_call_memory_mb)
             }),
+            loaded_memory_max_mb: self.loaded_memory_max_mb.unwrap_or(DEFAULT_LOADED_MEMORY_MAX_MB),
             shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
             shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(DEFAULT_IDLE_RUNTIMES),
             // Only `dev` and `test-server` set it, after the resolve.
@@ -1062,11 +1171,16 @@ impl ServerCodeFlags {
             job_retry_base: ms(self.job_retry_base_ms, 10_000),
             job_retry_max: ms(self.job_retry_max_ms, 3_600_000),
             failed_job_retention: Duration::from_secs(u64::from(self.failed_job_retention_days.unwrap_or(7)) * 24 * 3600),
-            route_calls: routes.route_calls.unwrap_or_else(|| (shared_threads.saturating_mul(places) / 2).clamp(1, MAX_ROUTE_CALLS)),
+            route_calls,
             route_wait: ms(routes.route_wait_ms, 5000),
             route_body_limit_mb: routes.route_body_limit_mb.unwrap_or(1),
             route_stream_limit_mb: routes.route_stream_limit_mb.unwrap_or(1024),
             route_stream_limit: ms(routes.route_stream_limit_ms, 600_000),
+            // Never more than the route calls: the value in use, which `config show` and the start name. The threads clamp
+            // it again to the route cap of the loaded size.
+            route_stream_calls: routes.route_stream_calls.unwrap_or(ferrobase_js::DEFAULT_STREAM_CALLS).min(route_calls),
+            route_stream_grace: routes.route_stream_grace_ms.map_or(crate::routes_http::DEFAULT_STREAM_GRACE, Duration::from_millis),
+            route_stream_min_rate: routes.route_stream_min_bytes_per_second.unwrap_or(crate::routes_http::DEFAULT_STREAM_MIN_RATE),
             fetch_allow_cidr: routes.fetch_allow_cidr.clone(),
             fetch_calls: routes.fetch_calls.unwrap_or(8),
             fetch_connections: routes.fetch_connections.unwrap_or(256),

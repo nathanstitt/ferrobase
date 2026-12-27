@@ -153,6 +153,9 @@ pub struct CallStart {
     /// The clock of the database that the call runs on: the time of `native.nowMs()` and of the timers. `None` on a write
     /// runtime and before the pool has a database; `native.nowMs()` then gives the time of the system.
     pub clock: Option<Arc<dyn Clock>>,
+    /// The clock that `Date` reads when `clock` is `None` and this one drives `Date`: the shifted clock of `test-server`
+    /// in a hook of a write runtime, which has no timers.
+    pub date_clock: Option<Arc<dyn Clock>>,
     /// The in-flight permits of the call, which each counted kind shares: `fetch`,
     /// `mail.send`, `files.put`, `files.get`, `push.send` and the four of `convert`. The thread takes one when the JS makes
     /// the request, so that the cap does not depend on when the caller serves the request. `None` for a call whose
@@ -184,6 +187,7 @@ impl std::fmt::Debug for CallStart {
             .field("run_limit", &self.run_limit)
             .field("cpu", &self.cpu)
             .field("clock", &self.clock.is_some())
+            .field("date_clock", &self.date_clock.is_some())
             .field("memory_bytes", &self.memory_bytes)
             .field("ahead", &self.ahead)
             .finish_non_exhaustive()
@@ -353,6 +357,7 @@ pub(crate) struct Begun {
     pub(crate) cpu: Option<Duration>,
     pub(crate) trace: TraceContext,
     pub(crate) clock: Option<Arc<dyn Clock>>,
+    pub(crate) date_clock: Option<Arc<dyn Clock>>,
     pub(crate) turn_limit: Option<std::time::Duration>,
     pub(crate) memory_bytes: Option<usize>,
     pub(crate) ahead: bool,

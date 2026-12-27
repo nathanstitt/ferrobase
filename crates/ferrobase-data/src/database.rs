@@ -272,6 +272,12 @@ impl TestClock {
         // The sender lives as long as the clock.
         let _ = sleepers.wait_for(|sleepers| *sleepers >= count).await;
     }
+
+    /// The futures of `sleep_until` of this clock that live now.
+    #[must_use]
+    pub fn sleepers(&self) -> usize {
+        *self.1.borrow()
+    }
 }
 
 /// One live future of `TestClock::sleep_until`: the drop takes it from the count.
@@ -5236,6 +5242,8 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The last-owner triggers of the auth crate call it (plan mail-1b, ruling R19).
     crate::guard::register_owner_role_function(&conn, owner.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    // The trigger that tags a new user calls it.
+    crate::guard::register_user_tag_function(&conn).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
@@ -5281,6 +5289,10 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    let redacted = crate::jobs::redact_failed_after(&conn).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    if redacted > 0 {
+        tracing::info!(redacted, "the start removed the records of failed after runs");
+    }
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -5394,6 +5406,7 @@ fn open_reader(dir: &Path, stats: u64) -> Result<Reader, OpenError> {
     // write, so its cell stays empty.
     crate::guard::register_owner_role_function(&conn, OwnerRole::default())
         .map_err(|source| OpenError::Reader { path: path.clone(), source })?;
+    crate::guard::register_user_tag_function(&conn).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
     Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default(), stats })
 }
@@ -6099,7 +6112,7 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 let answer = cron_alone(&mut conn, &op, now, seed.as_deref(), &next_job);
-                if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true))) {
+                if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true) | crate::cron::CronAnswer::Ran(Some(true)))) {
                     tools.wake_jobs(1);
                 }
                 if let Err(problem) = close_open_transaction(&conn, "cron") {
@@ -8434,6 +8447,22 @@ impl Database {
         match self.cron_command(op)? {
             crate::cron::CronAnswer::Fired(fired) => Ok(fired),
             other => Err(DbError::from(&write_storage(format!("a schedule fire got the answer {other:?}")))),
+        }
+    }
+
+    /// Enqueues one run of the schedule `name` outside its plan, with the key `cron:<name>:<at>`; its `next_at` stays.
+    /// Gives `None` when the table has no such schedule, `Some(false)` when a waiting job already has the key, so no
+    /// job was added.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::cron_fire`].
+    pub fn cron_run(&self, package: &str, name: &str, at: i64, origin: &Origin) -> Result<Option<bool>, DbError> {
+        let (package, name, origin) = (package.to_string(), name.to_string(), Box::new(origin.clone()));
+        let op = crate::cron::CronOp::Run { package, name, at, origin };
+        match self.cron_command(op)? {
+            crate::cron::CronAnswer::Ran(added) => Ok(added),
+            other => Err(DbError::from(&write_storage(format!("a schedule run got the answer {other:?}")))),
         }
     }
 

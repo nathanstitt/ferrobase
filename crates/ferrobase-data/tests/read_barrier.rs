@@ -418,14 +418,21 @@ fn a_read_builds_no_value_above_the_store_limit() {
         let answer = length(&over);
         assert_eq!(answer, Err(format!("a value of the statement is larger than {limit} bytes")), "{over}");
     }
-    // `printf` keeps one byte of its buffer for itself, and gives NULL for a value that does not fit. Its buffer is the
-    // usable size of the allocation, which the allocator can round up (macOS does), so a value of exactly the limit is
-    // NULL on one platform and the value on another. No value above the limit is built on any platform.
-    assert_eq!(length(&format!("printf('%.*c', {}, 'x')", limit - 1)), built(limit - 1));
-    let at_limit = length(&format!("printf('%.*c', {limit}, 'x')"));
-    assert!(at_limit == built(limit) || at_limit == Ok([r#"{"n":null}"#.to_string()].into()), "{at_limit:?}");
-    let over_limit = length(&format!("printf('%.*c', {}, 'x')", limit + 1));
-    assert_ne!(over_limit, built(limit + 1), "{over_limit:?}");
+    // `printf` asks for no block above the limit (one byte of a block is the end mark) and gives NULL when it must ask
+    // for more. But it fills the whole block that the allocator gives, and that block can be larger than asked for
+    // (the macOS allocator does so). Then a text of the limit fits, and a longer text is built and the result is
+    // refused as too large. So a text of N bytes is N when N < limit, N or NULL when N = limit, and NULL or the
+    // refusal when N > limit: never a value above the limit.
+    let null: Answer = Ok([r#"{"n":null}"#.to_string()].into());
+    let too_large: Answer = Err(format!("a value of the statement is larger than {limit} bytes"));
+    let printf = |bytes: usize| length(&format!("printf('%.*c', {bytes}, 'x')"));
+    assert_eq!(printf(limit - 1), built(limit - 1));
+    let at_limit = printf(limit);
+    assert!(at_limit == null || at_limit == built(limit), "{at_limit:?}");
+    for bytes in [limit + 1, 2 * limit] {
+        let answer = printf(bytes);
+        assert!(answer == null || answer == too_large, "{bytes}: {answer:?}");
+    }
 }
 
 /// The bundled SQLite pushes no outer term into a subquery with a `LIMIT` and does not flatten it: the whole barrier

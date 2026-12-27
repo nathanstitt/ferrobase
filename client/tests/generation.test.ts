@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect } from '../src/index.ts'
 import { PROTOCOL_VERSION } from '../src/protocol.ts'
-import { type FakeSocket, fakeSockets, fakeToken, READY_TIME, readyFor } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, READY_AUTH, READY_TIME, readyFor, tagOf } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SCHEMA = 's'.repeat(32)
@@ -36,6 +36,23 @@ function documentWith(content: string | null) {
 
 const insertOps = [{ op: 'insert' as const, collection: 'notes/notes', row: { id: testId('n1') } }]
 
+interface StoredEntry {
+    url: string
+    tag: string
+    writes: { key: string; ops: unknown; sentUnder: number }[]
+}
+
+/** The kept writes of the storage, one entry for each user and server, in the order of the tags. */
+function storedEntries(storage: ReturnType<typeof memoryStorage>): StoredEntry[] {
+    const entries = [JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '[]') as StoredEntry | StoredEntry[]].flat()
+    return entries.sort((a, b) => `${a.tag} ${a.url}`.localeCompare(`${b.tag} ${b.url}`))
+}
+
+/** The keys of the kept writes of `user`. */
+function storedKeys(storage: ReturnType<typeof memoryStorage>, user = 'alice'): string[] {
+    return storedEntries(storage).flatMap((entry) => (entry.tag === tagOf(user) ? entry.writes.map((write) => write.key) : []))
+}
+
 describe('protocol 7: generation', () => {
     const connections: Connection[] = []
 
@@ -51,11 +68,19 @@ describe('protocol 7: generation', () => {
         vi.unstubAllGlobals()
     })
 
-    function open(options: { onStale?: () => void; onProtocolError?: (error: { code: string }) => void } = {}) {
+    interface OpenOptions {
+        onStale?: () => void
+        onProtocolError?: (error: { code: string }) => void
+        user?: string
+        url?: string
+        token?: () => string
+    }
+
+    function open(options: OpenOptions = {}) {
         const fakes = fakeSockets()
         const connection = connect({
-            url: 'ws://fake/ws',
-            auth: () => fakeToken('alice'),
+            url: options.url ?? 'ws://fake/ws',
+            auth: options.token ?? (() => fakeToken(options.user ?? 'alice')),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             onProtocolError: options.onProtocolError ?? (() => {}),
@@ -71,7 +96,7 @@ describe('protocol 7: generation', () => {
         return { connection, socket, count: () => fakes.sockets.length, fakes }
     }
 
-    async function openedSocket(options: { onStale?: () => void; onProtocolError?: (error: { code: string }) => void } = {}) {
+    async function openedSocket(options: OpenOptions = {}) {
         const made = open(options)
         await vi.advanceTimersByTimeAsync(0)
         made.socket(0).fireOpen()
@@ -201,8 +226,7 @@ describe('protocol 7: generation', () => {
         const sent = await first.socket(0).sentFrame((frame) => frame.t === 'write')
         first.socket(0).fireClose(4005)
         expect(await result).toBe('unknown_outcome')
-        const stored = JSON.parse(storage.items.get(INFLIGHT_KEY) ?? 'null') as { writes: { key: string; ops: unknown }[] } | null
-        expect(stored?.writes.map((write) => write.key)).toEqual([sent.key])
+        expect(storedKeys(storage)).toEqual([sent.key])
 
         // The reloaded page: a new connection of the same user sends the write again, with the same key.
         const second = await openedSocket({ onStale: () => {} })
@@ -215,7 +239,7 @@ describe('protocol 7: generation', () => {
         second.socket(0).receive({ t: 'writeResult', id: again.id, ok: true, seq: 1 })
         second.socket(0).receive({ t: 'commit', seq: 1 })
         await vi.advanceTimersByTimeAsync(0)
-        expect(JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '{"writes":[]}').writes).toEqual([])
+        expect(storedKeys(storage)).toEqual([])
     })
 
     it('G6c twin: the write of another user is not sent again', async () => {
@@ -240,9 +264,9 @@ describe('protocol 7: generation', () => {
     })
 
     /** A page that sent one write with no queue and was cut by 4005: its storage entry. */
-    async function cutWrite(storage: ReturnType<typeof memoryStorage>) {
+    async function cutWrite(storage: ReturnType<typeof memoryStorage>, options: OpenOptions = {}) {
         vi.stubGlobal('sessionStorage', storage)
-        const first = await openedSocket({ onStale: () => {} })
+        const first = await openedSocket({ onStale: () => {}, ...options })
         first.socket(0).receive(readyFor(first.socket(0)))
         const result = first.connection.write(insertOps).catch(() => {})
         const sent = await first.socket(0).sentFrame((frame) => frame.t === 'write')
@@ -251,11 +275,247 @@ describe('protocol 7: generation', () => {
         return sent
     }
 
+    /** A new page: the `write` frames that it sends after its `ready`. */
+    async function reloadedPage(options: OpenOptions = {}, time = READY_TIME) {
+        const page = await openedSocket({ onStale: () => {}, ...options })
+        page.socket(0).receive(readyFor(page.socket(0), 0, 'a'.repeat(32), false, undefined, time))
+        await vi.advanceTimersByTimeAsync(0)
+        const writes = page.socket(0).frames().filter((frame) => frame.t === 'write') as { t: string; id: string; key: string; ops: unknown }[]
+        return { socket: page.socket(0), writes }
+    }
+
+    it('a 4005 of another user with no write keeps the kept write of the user before', async () => {
+        const storage = memoryStorage()
+        const sent = await cutWrite(storage)
+        const bob = await reloadedPage({ user: 'bob' })
+        expect(bob.writes).toEqual([])
+        bob.socket.fireClose(4005)
+        expect(storedEntries(storage)).toEqual([{ url: 'ws://fake/ws', tag: tagOf('alice'), writes: [{ key: sent.key, ops: sent.ops, sentUnder: READY_TIME }] }])
+
+        const again = await reloadedPage()
+        expect(again.writes.map(({ key, ops }) => ({ key, ops }))).toEqual([{ key: sent.key, ops: sent.ops }])
+    })
+
+    it('a 4005 of another user keeps the writes of both, and each user ends only its own', async () => {
+        const storage = memoryStorage()
+        const alice = await cutWrite(storage)
+        const bob = await cutWrite(storage, { user: 'bob' })
+        expect(storedKeys(storage, 'alice')).toEqual([alice.key])
+        expect(storedKeys(storage, 'bob')).toEqual([bob.key])
+
+        const again = await reloadedPage()
+        const [write, ...rest] = again.writes
+        expect([write?.key, rest]).toEqual([alice.key, []])
+        again.socket.receive({ t: 'writeResult', id: write?.id, ok: true, seq: 1 })
+        again.socket.receive({ t: 'commit', seq: 1 })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedEntries(storage).map((entry) => entry.tag)).toEqual([tagOf('bob')])
+        expect((await reloadedPage({ user: 'bob' })).writes.map((frame) => frame.key)).toEqual([bob.key])
+    })
+
+    it('a 4005 of the same user at another server keeps the kept write of the first server', async () => {
+        const storage = memoryStorage()
+        const first = await cutWrite(storage)
+        const other = await cutWrite(storage, { url: 'ws://other/ws' })
+        expect(storedEntries(storage).map((entry) => [entry.url, entry.writes.map((write) => write.key)])).toEqual([
+            ['ws://fake/ws', [first.key]],
+            ['ws://other/ws', [other.key]],
+        ])
+    })
+
+    /** A connection whose token function names another user from its second socket on. */
+    async function switchingPage() {
+        let user = 'alice'
+        const made = await openedSocket({ onStale: () => {}, token: () => fakeToken(user) })
+        made.socket(0).receive(readyFor(made.socket(0)))
+        /** The socket drops, and the next one gets a `ready` of `next`. */
+        const reconnectAs = async (next: string) => {
+            user = next
+            made.socket(0).fireClose(1012)
+            await vi.advanceTimersByTimeAsync(30_000)
+            made.socket(1).fireOpen()
+            made.socket(1).receive(readyFor(made.socket(1)))
+            await vi.advanceTimersByTimeAsync(0)
+        }
+        const write = () =>
+            made.connection.write(insertOps).then(
+                () => 'resolved',
+                (error: { code: string }) => error.code
+            )
+        return { ...made, reconnectAs, write }
+    }
+
+    it('a write made while the socket is down does not go out under another user, and it ends with other_user', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        let user = 'alice'
+        const page = await openedSocket({ onStale: () => {}, token: () => fakeToken(user), onProtocolError: () => {} })
+        page.socket(0).receive(readyFor(page.socket(0)))
+        page.socket(0).fireClose(1012)
+        const result = page.connection.write(insertOps).then(
+            () => 'resolved',
+            (error: { code: string }) => error.code
+        )
+        user = 'bob'
+        await vi.advanceTimersByTimeAsync(30_000)
+        page.socket(1).fireOpen()
+        page.socket(1).receive(readyFor(page.socket(1)))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(page.socket(1).frames().map((frame) => frame.t)).toEqual(['hello'])
+        expect(await result).toBe('other_user')
+        expect(page.connection.status()).toBe('closed')
+    })
+
+    it('a write of an impersonation session is not kept, and it ends with unknown_outcome', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        const page = await openedSocket({ onStale: () => {} })
+        page.socket(0).receive({ ...readyFor(page.socket(0)), auth: { ...READY_AUTH, kind: 'impersonation' } })
+        const result = page.connection.write(insertOps).then(
+            () => 'resolved',
+            (error: { code: string }) => error.code
+        )
+        await page.socket(0).sentFrame((frame) => frame.t === 'write')
+        page.socket(0).fireClose(4005)
+        expect(await result).toBe('unknown_outcome')
+        expect(storedEntries(storage)).toEqual([])
+    })
+
+    it('a sent write is not sent again under another user, and it ends with unknown_outcome', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        const page = await switchingPage()
+        const result = page.write()
+        await page.socket(0).sentFrame((frame) => frame.t === 'write')
+        await page.reconnectAs('bob')
+        expect(page.socket(1).frames().filter((frame) => frame.t === 'write')).toEqual([])
+        expect(await result).toBe('unknown_outcome')
+    })
+
+    it('a session of an impersonation sends no kept write of its user', async () => {
+        const storage = memoryStorage()
+        const sent = await cutWrite(storage)
+        const page = await openedSocket({ onStale: () => {} })
+        page.socket(0).receive({ ...readyFor(page.socket(0)), auth: { ...READY_AUTH, kind: 'impersonation' } })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(page.socket(0).frames().filter((frame) => frame.t === 'write')).toEqual([])
+        expect(storedKeys(storage)).toEqual([sent.key])
+    })
+
+    it('an adopted write that 4005 cuts again keeps the time of its first send', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage)
+        const again = await reloadedPage({}, READY_TIME + 3_600_000)
+        expect(again.writes).toHaveLength(1)
+        again.socket.fireClose(4005)
+        expect(storedEntries(storage)[0]?.writes.map((write) => write.sentUnder)).toEqual([READY_TIME])
+    })
+
+    // A stop of the connection by the client is no answer of the server: the kept write stays for the next page.
+    /** A reloaded page of alice whose adopted write is on the wire, with no answer. */
+    async function adoptingPage(token?: () => string) {
+        const storage = memoryStorage()
+        const sent = await cutWrite(storage)
+        const page = await openedSocket({ onStale: () => {}, ...(token === undefined ? {} : { token }) })
+        page.socket(0).receive(readyFor(page.socket(0)))
+        expect((await page.socket(0).sentFrame((frame) => frame.t === 'write')).key).toBe(sent.key)
+        return { ...page, storage, key: sent.key }
+    }
+
+    it('a close() keeps the adopted write of its user', async () => {
+        const page = await adoptingPage()
+        page.connection.close()
+        page.socket(0).fireClose(1000)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedKeys(page.storage)).toEqual([page.key])
+    })
+
+    it('a refusal of the connection keeps the adopted write of its user', async () => {
+        const page = await adoptingPage()
+        page.socket(0).fireClose(4003)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedKeys(page.storage)).toEqual([page.key])
+    })
+
+    it('another user for the token keeps the adopted write of the user before, and does not send it', async () => {
+        let user = 'alice'
+        const page = await adoptingPage(() => fakeToken(user))
+        user = 'bob'
+        page.socket(0).fireClose(1012)
+        await vi.advanceTimersByTimeAsync(30_000)
+        page.socket(1).fireOpen()
+        page.socket(1).receive(readyFor(page.socket(1)))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(page.socket(1).frames().filter((frame) => frame.t === 'write')).toEqual([])
+        expect(storedKeys(page.storage)).toEqual([page.key])
+    })
+
+    it('a refusal of the server ends the kept write', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage)
+        const page = await reloadedPage()
+        page.socket.receive({ t: 'writeResult', id: page.writes[0]?.id, ok: false, error: { code: 'forbidden', message: 'no' } })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedKeys(storage)).toEqual([])
+    })
+
+    it('an error frame for the write ends the kept write', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage)
+        const page = await reloadedPage()
+        page.socket.receive({ t: 'error', id: page.writes[0]?.id, code: 'invalid_message', message: 'no' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedKeys(storage)).toEqual([])
+    })
+
+    it('a connection that goes stale keeps the entry of another connection of its user', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        const first = await openedSocket({ onStale: () => {} })
+        first.socket(0).receive(readyFor(first.socket(0)))
+        const second = await cutWrite(storage)
+        const result = first.connection.write(insertOps).catch(() => {})
+        const sent = await first.socket(0).sentFrame((frame) => frame.t === 'write')
+        first.socket(0).fireClose(4005)
+        await result
+        expect(storedKeys(storage)).toEqual([second.key, sent.key])
+    })
+
+    // A restored tab can hold the entry of a deleted account, and no `ready` gives its tag again: the key retention ends it.
+    it('the first ready removes each entry of the server whose writes are all past the key retention, and no newer one', async () => {
+        const storage = memoryStorage()
+        vi.stubGlobal('sessionStorage', storage)
+        const now = READY_TIME + 8 * 86_400_000
+        const write = (key: string, sentUnder: number) => ({ key, ops: insertOps, sentUnder })
+        const entry = (user: string, writes: ReturnType<typeof write>[], url = 'ws://fake/ws') => ({ url, tag: tagOf(user), writes })
+        const newer = entry('newer', [write('n', now - 3_600_000)])
+        const mixed = entry('mixed', [write('m1', READY_TIME), write('m2', now - 3_600_000)])
+        const elsewhere = entry('gone', [write('e', READY_TIME)], 'ws://other/ws')
+        storage.setItem(INFLIGHT_KEY, JSON.stringify([entry('gone', [write('g', READY_TIME)]), newer, mixed, elsewhere]))
+
+        const errors: string[] = []
+        const page = await reloadedPage({ onProtocolError: (error) => errors.push(error.code) }, now)
+
+        expect(page.writes).toEqual([])
+        expect(JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '[]')).toEqual([newer, mixed, elsewhere])
+        // The writes of another tag are of another user: the page reports nothing for them.
+        expect(errors).toEqual([])
+    })
+
+    it('the drop of an expired entry of its own user is reported', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage, { user: 'bob' })
+        const errors: string[] = []
+        const late = await reloadedPage({ user: 'bob', onProtocolError: (error) => errors.push(error.code) }, READY_TIME + 8 * 86_400_000)
+        expect(late.writes).toEqual([])
+        expect(errors).toEqual(['unknown_outcome'])
+        expect(storedEntries(storage)).toEqual([])
+    })
+
     it('I1 an entry past the write-key retention is dropped and reported, a fresh one is sent again', async () => {
         const storage = memoryStorage()
         const sent = await cutWrite(storage)
-        const stored = JSON.parse(storage.items.get(INFLIGHT_KEY) ?? 'null') as { writes: { key: string; sentUnder: number }[] }
-        expect(stored.writes[0]?.sentUnder).toBe(READY_TIME)
+        expect(storedEntries(storage)[0]?.writes[0]?.sentUnder).toBe(READY_TIME)
 
         // Fresh: sent again with the same key.
         const fresh = await openedSocket({ onStale: () => {} })
@@ -269,7 +529,24 @@ describe('protocol 7: generation', () => {
         await vi.advanceTimersByTimeAsync(0)
         expect(old.socket(0).frames().filter((frame) => frame.t === 'write')).toEqual([])
         expect(errors).toEqual(['unknown_outcome'])
-        expect(JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '{"writes":[]}').writes).toEqual([])
+        expect(storedKeys(storage)).toEqual([])
+    })
+
+    it('an impersonation ready keeps the expired write of the user, and the next ready of the user reports it', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage)
+        const late = READY_TIME + 8 * 86_400_000
+        const errors: string[] = []
+        const page = await openedSocket({ onStale: () => {}, onProtocolError: (error) => errors.push(error.code) })
+        const impersonation = readyFor(page.socket(0), 0, 'a'.repeat(32), false, undefined, late)
+        page.socket(0).receive({ ...impersonation, userTag: null, auth: { ...READY_AUTH, kind: 'impersonation' } })
+        page.socket(0).fireClose(1012)
+        await vi.advanceTimersByTimeAsync(30_000)
+        page.socket(1).fireOpen()
+        page.socket(1).receive(readyFor(page.socket(1), 0, 'a'.repeat(32), false, undefined, late))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(errors).toEqual(['unknown_outcome'])
+        expect(storedEntries(storage)).toEqual([])
     })
 
     it('M1 an adopted write goes out before a write of the new page that was made before ready', async () => {

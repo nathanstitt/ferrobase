@@ -5,7 +5,7 @@
 //! R32; R5 with `apiTokens` also revokes them.
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_data::{UserId, WriteError};
-use ferrobase_sync::auth::{AuthRefusal, Binding, Identity, Scopes, SessionKind, session_user};
+use ferrobase_sync::auth::{AuthRefusal, Binding, Identity, Scopes, SessionKind, UserTag, session_user};
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -438,26 +438,29 @@ impl Auth {
     fn api_token_row(&self, id: &str, text: Option<&str>, note_use: bool) -> Result<FoundToken, AuthRefusal> {
         let now = self.timer.now_ms();
         let row_id = id.to_string();
-        type Row = (Vec<u8>, String, String, Option<i64>, bool, Option<i64>, Option<(String, bool, bool)>);
+        type Row = (Vec<u8>, String, String, Option<i64>, bool, Option<i64>, Option<(String, bool, bool)>, Option<String>);
         let row: Option<Row> = self
             .db
             .auth_read(move |conn| {
                 conn.query_row(
                     "SELECT t.hash, t.user, t.scopes, t.expires_at, t.revoked_at IS NOT NULL, t.last_used_at, u.role, u.disabled, \
-                     u.superuser FROM _api_tokens t LEFT JOIN users u ON u.id = t.user WHERE t.id = ?1 AND t.kind = 'personal'",
+                     u.superuser, g.tag FROM _api_tokens t LEFT JOIN users u ON u.id = t.user LEFT JOIN _user_tags g ON g.user = t.user \
+                     WHERE t.id = ?1 AND t.kind = 'personal'",
                     [row_id],
                     |row| {
                         let role: Option<String> = row.get(6)?;
                         let disabled: Option<bool> = row.get(7)?;
                         let superuser: Option<bool> = row.get(8)?;
                         let account = role.map(|role| (role, disabled.unwrap_or(true), superuser.unwrap_or(false)));
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, account))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, account, row.get(9)?))
                     },
                 )
                 .optional()
             })
             .map_err(|error| AuthRefusal::of_read("the API token cannot be read", &error))?;
-        let Some((hash, user, scopes, expires_at, revoked, last_used_at, account)) = row else { return Err(AuthRefusal::InvalidToken) };
+        let Some((hash, user, scopes, expires_at, revoked, last_used_at, account, tag)) = row else {
+            return Err(AuthRefusal::InvalidToken);
+        };
         let text_fits = text.is_none_or(|text| bool::from(random::sha256(text).as_slice().ct_eq(hash.as_slice())));
         if !text_fits || revoked || expires_at.is_some_and(|end| end <= now) {
             return Err(AuthRefusal::InvalidToken);
@@ -477,6 +480,7 @@ impl Auth {
             binding: Binding::ApiToken(id.to_string()),
             expires_at,
             mark: None,
+            user_tag: tag.map(UserTag::new),
         };
         Ok(FoundToken { identity, superuser })
     }

@@ -139,13 +139,13 @@ fn a_raised_call_runs_on_a_thread_that_is_not_a_whole_number_of_places() {
 }
 
 /// Places go in arrival order in a class: a raised route call that waits for its places holds the head of its class.
-/// A thread of 4 places is full of 4 normal route calls; a raised call of 3 places waits. One normal call ends, so 1
-/// place is free, which the raised call cannot use yet. A normal route call that comes later must not take that place:
-/// it waits behind the raised call. When 2 more normal calls end, the raised call starts, and the later call still
-/// waits (the thread is full again).
+/// The route cap of a thread of 8 places is 4 (half of the places, Task 11), and 4 normal route calls fill it; a raised
+/// call of 3 places waits. One normal call ends, so 1 place is free, which the raised call cannot use yet. A normal
+/// route call that comes later must not take that place: it waits behind the raised call. When 2 more normal calls end,
+/// the raised call starts, and the later call still waits (the route cap is full again).
 #[test]
 fn a_later_normal_call_waits_behind_a_raised_call() {
-    let routes = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], 4, "");
+    let routes = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], 8, "");
     let pool = &routes.pool;
     let normal: Vec<_> = ["a", "b", "c", "d"].iter().map(|gate| routes.spawn_route("crm", &format!("/big/{gate}"))).collect();
     wait_for(pool, |counts| counts.shared_calls == 4);
@@ -180,11 +180,11 @@ fn a_later_normal_call_waits_behind_a_raised_call() {
 /// call that comes later takes a free place at once.
 #[test]
 fn a_raised_call_that_stops_waiting_lets_the_later_calls_go() {
-    let routes = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], 4, "");
+    let routes = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], 8, "");
     let pool = &routes.pool;
     let normal: Vec<_> = ["a", "b"].iter().map(|gate| routes.spawn_route("crm", &format!("/big/{gate}"))).collect();
     wait_for(pool, |counts| counts.shared_calls == 2);
-    // 2 places are free; the raised call needs 3, and its wait ends at once.
+    // 2 places of the route cap of 4 are free; the raised call needs 3, and its wait ends at once.
     match routes.answer(routes.spawn_route_waiting("notes", "/big/raised", Duration::ZERO)) {
         ferrobase_js::RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (503, "server_busy")),
         ferrobase_js::RouteResponse::Head { status, .. } => panic!("the raised call must not get 3 of 2 free places; it gave {status}"),
@@ -214,7 +214,7 @@ fn a_raised_call_has_its_heap_limit() {
     assert_eq!(routes.status(raised), 200, "30 MiB in a route of 48 MiB");
     let normal = routes.spawn_route("crm", "/alloc");
     match routes.answer(normal) {
-        ferrobase_js::RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (500, "server_error")),
+        ferrobase_js::RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (500, "out_of_memory")),
         ferrobase_js::RouteResponse::Head { status, .. } => panic!("30 MiB in a route of 16 MiB must run out of memory; it gave {status}"),
     }
     let captured = routes.events.captured();

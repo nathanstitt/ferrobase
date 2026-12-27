@@ -26,11 +26,15 @@ pub enum LoadError {
     /// `null` when it has no memory left for an error object, so a script's own `throw null` also gives this error.
     #[error("the script ran out of memory: the limit is 64 MiB (a thrown null also reads as this)")]
     OutOfMemory,
-    /// The server bundle ran past the memory limit of its runtime (`RuntimeSettings::memory_bytes`). A thrown
-    /// `null` also reads as this, as for `OutOfMemory`.
-    #[error("the server code ran past the memory limit of {bytes} bytes (a thrown null also reads as this)")]
+    /// The load of the server bundle ran past the most loaded size of a runtime
+    /// (`RuntimeSettings::loaded_memory_max_bytes`). A thrown `null` also reads as this, as for `OutOfMemory`.
+    #[error(
+        "the load of the server code ran past the most loaded size of a runtime, {bytes} bytes \
+         (serverCode.loadedMemoryMaxMb, --loaded-memory-max-mb; in a shard: shard.org.loadedMemoryMaxMb; a thrown null also \
+         reads as this)"
+    )]
     MemoryLimit {
-        /// The memory limit of the runtime, in bytes.
+        /// The most loaded size of a runtime, in bytes.
         bytes: usize,
     },
     /// The value of a pure script is not a JSON value, or the script left asynchronous work.

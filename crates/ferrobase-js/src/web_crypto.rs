@@ -104,22 +104,31 @@ impl Hash {
         }
     }
 
-    fn digest(self, data: &[u8]) -> Vec<u8> {
+    /// The digest of `data`, taken in steps with `check` before each one (`in_steps`).
+    fn digest(self, data: &[u8], check: &mut dyn FnMut() -> bool) -> Outcome<Vec<u8>> {
+        macro_rules! with {
+            ($hash:ty) => {{
+                let mut hasher = <$hash>::new();
+                in_steps(data, check, |piece| hasher.update(piece))?;
+                Ok(hasher.finalize().to_vec())
+            }};
+        }
         match self {
-            Hash::Sha1 => sha1::Sha1::digest(data).to_vec(),
-            Hash::Sha256 => sha2::Sha256::digest(data).to_vec(),
-            Hash::Sha384 => sha2::Sha384::digest(data).to_vec(),
-            Hash::Sha512 => sha2::Sha512::digest(data).to_vec(),
+            Hash::Sha1 => with!(sha1::Sha1),
+            Hash::Sha256 => with!(sha2::Sha256),
+            Hash::Sha384 => with!(sha2::Sha384),
+            Hash::Sha512 => with!(sha2::Sha512),
         }
     }
 
-    /// The HMAC of `data`, or its check against `expected`. `verify_slice` is the constant-time compare of `hmac`.
-    fn hmac(self, secret: &[u8], data: &[u8], expected: Option<&[u8]>) -> Outcome<Vec<u8>> {
+    /// The HMAC of `data`, or its check against `expected`. `verify_slice` is the constant-time compare of `hmac`. The
+    /// data is taken in steps with `check` before each one (`in_steps`).
+    fn hmac(self, secret: &[u8], data: &[u8], expected: Option<&[u8]>, check: &mut dyn FnMut() -> bool) -> Outcome<Vec<u8>> {
         macro_rules! with {
             ($hash:ty) => {{
                 let mut mac = <Hmac<$hash> as KeyInit>::new_from_slice(secret)
                     .map_err(|_| Fail { name: "OperationError", message: "the HMAC key is not valid".to_string() })?;
-                mac.update(data);
+                in_steps(data, check, |piece| mac.update(piece))?;
                 match expected {
                     None => Ok(mac.finalize().into_bytes().to_vec()),
                     Some(tag) => Ok(vec![u8::from(mac.verify_slice(tag).is_ok())]),
@@ -133,6 +142,21 @@ impl Hash {
             Hash::Sha512 => with!(sha2::Sha512),
         }
     }
+}
+
+/// The bytes of one step of a digest or an HMAC, between two checks of the budget of the call (G137).
+const HASH_STEP_BYTES: usize = 1 << 20;
+
+/// Gives `data` to `update` in pieces of at most `HASH_STEP_BYTES`. `check` runs before each piece; true says that a
+/// limit of the call is past, and the operation fails with no result.
+fn in_steps(data: &[u8], check: &mut dyn FnMut() -> bool, mut update: impl FnMut(&[u8])) -> Outcome<()> {
+    for piece in data.chunks(HASH_STEP_BYTES) {
+        if check() {
+            return fail("OperationError", "interrupted");
+        }
+        update(piece);
+    }
+    Ok(())
 }
 
 /// The algorithms with keys.
@@ -383,15 +407,23 @@ fn wipe(value: &mut Value) {
 }
 
 /// Runs the operation `op` of `crypto.subtle`. `request` is the JSON of the JS side, `id` the key that it names (two
-/// number arguments, outside the JSON) and `data` its one byte buffer.
-pub(crate) fn run(table: &mut KeyTable, op: &str, request: &Value, id: Option<KeyId>, data: &[u8]) -> Result<Reply, Fail> {
+/// number arguments, outside the JSON) and `data` its one byte buffer. `check` runs at each step of a digest or an HMAC;
+/// true says that a limit of the call is past.
+pub(crate) fn run(
+    table: &mut KeyTable,
+    op: &str,
+    request: &Value,
+    id: Option<KeyId>,
+    data: &[u8],
+    check: &mut dyn FnMut() -> bool,
+) -> Result<Reply, Fail> {
     match op {
-        "digest" => digest(request, data),
+        "digest" => digest(request, data, check),
         "importKey" => import_key(table, request, data),
         "exportKey" => export_key(table, request, id),
         "generateKey" => generate_key(table, request),
-        "sign" => sign(table, request, id, data),
-        "verify" => verify(table, request, id, data),
+        "sign" => sign(table, request, id, data, check),
+        "verify" => verify(table, request, id, data, check),
         "encrypt" => encrypt(table, request, id, data, true),
         "decrypt" => encrypt(table, request, id, data, false),
         "release" => release(table, id),
@@ -434,9 +466,9 @@ fn requested_usages(request: &Value, allowed: &[&str]) -> Outcome<Vec<String>> {
     Ok(usages)
 }
 
-fn digest(request: &Value, data: &[u8]) -> Outcome<Reply> {
+fn digest(request: &Value, data: &[u8], check: &mut dyn FnMut() -> bool) -> Outcome<Reply> {
     let hash = Hash::parse(text(request.get("alg").unwrap_or(&Value::Null), "name")?)?;
-    Ok(Reply::bytes(hash.digest(data)))
+    Ok(Reply::bytes(hash.digest(data, check)?))
 }
 
 /// Random bytes for a key (`subtle.generateKey`) from the operating system. This holds also in a seeded pool, by design:
@@ -628,18 +660,18 @@ fn generate_key(table: &mut KeyTable, request: &Value) -> Outcome<Reply> {
     }
 }
 
-fn sign(table: &KeyTable, request: &Value, id: Option<KeyId>, data: &[u8]) -> Outcome<Reply> {
+fn sign(table: &KeyTable, request: &Value, id: Option<KeyId>, data: &[u8], check: &mut dyn FnMut() -> bool) -> Outcome<Reply> {
     let (algorithm, _) = requested_algorithm(request)?;
     let key = table.key_for(id, algorithm, "sign")?;
     match &key.material {
-        Material::Hmac { hash, secret } => Ok(Reply::bytes(hash.hmac(secret, data, None)?)),
+        Material::Hmac { hash, secret } => Ok(Reply::bytes(hash.hmac(secret, data, None, check)?)),
         Material::Ed25519Private { seed } => Ok(Reply::bytes(SigningKey::from_bytes(seed).sign(data).to_bytes().to_vec())),
         _ => not_supported(algorithm.name()),
     }
 }
 
 /// `data` is the signature (`siglen` bytes) and then the message.
-fn verify(table: &KeyTable, request: &Value, id: Option<KeyId>, data: &[u8]) -> Outcome<Reply> {
+fn verify(table: &KeyTable, request: &Value, id: Option<KeyId>, data: &[u8], check: &mut dyn FnMut() -> bool) -> Outcome<Reply> {
     let (algorithm, _) = requested_algorithm(request)?;
     let key = table.key_for(id, algorithm, "verify")?;
     let split = request.get("siglen").and_then(Value::as_u64).and_then(|len| usize::try_from(len).ok()).filter(|len| *len <= data.len());
@@ -648,7 +680,7 @@ fn verify(table: &KeyTable, request: &Value, id: Option<KeyId>, data: &[u8]) -> 
     };
     let (signature, message) = data.split_at(split);
     let valid = match &key.material {
-        Material::Hmac { hash, secret } => hash.hmac(secret, message, Some(signature))?.first() == Some(&1),
+        Material::Hmac { hash, secret } => hash.hmac(secret, message, Some(signature), check)?.first() == Some(&1),
         Material::Ed25519Public { point } => match (VerifyingKey::from_bytes(point), Signature::from_slice(signature)) {
             (Ok(public), Ok(signature)) => public.verify_strict(message, &signature).is_ok(),
             _ => false,

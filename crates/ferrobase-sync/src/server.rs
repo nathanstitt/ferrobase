@@ -77,7 +77,8 @@ use tracing::{Instrument, Span, field::Empty};
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
     auth::{
-        AuthRefusal, Authenticator, Binding, CLOSE_AUTH, CLOSE_SESSION_CHANGED, CLOSE_SESSION_ENDED, Identity, Scopes, SessionKind, Sockets,
+        AuthRefusal, Authenticator, Binding, CLOSE_AUTH, CLOSE_SESSION_CHANGED, CLOSE_SESSION_ENDED, Identity, Scopes, SessionKind,
+        Sockets, UserTag,
     },
     calls::{CallAnswer, CallRequest, Calls, FunctionScope, NoCalls},
     channels::{
@@ -2324,7 +2325,7 @@ pub(crate) struct Ended {
 }
 
 /// The parts of an identity that a connection keeps.
-type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i64>, Option<CommitMark>);
+type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i64>, Option<CommitMark>, Option<UserTag>);
 
 /// The session values of the rules come from the kind and the MFA state of the identity (1c spec section 22a), whatever
 /// the authenticator put in `user.session`: the rules, `ready.auth` and the fingerprint read one source. So `mfa` is
@@ -2332,11 +2333,11 @@ type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i
 /// 30). The package and the reason of a package session come from `user.session`: the kind alone does not hold them,
 /// and `session_user` drops them for any other kind.
 fn identity_parts(identity: Identity) -> IdentityParts {
-    let Identity { user, kind, mfa, scopes, binding, expires_at, mark } = identity;
+    let Identity { user, kind, mfa, scopes, binding, expires_at, mark, user_tag } = identity;
     let User { id, role, session } = user;
     let user = crate::auth::session_user(id, role, kind, mfa, session.package, session.reason);
     let mfa = user.session.mfa;
-    (user, kind, mfa, scopes, binding, expires_at, mark)
+    (user, kind, mfa, scopes, binding, expires_at, mark, user_tag)
 }
 
 /// A wait that ends at the expiry of the connection's identity (an impersonation session).
@@ -3816,10 +3817,11 @@ impl Connection {
         // A revoke between the read of the session and the join of the index finds no connection: the count of revokes,
         // read before the session and again at the join, shows it (1c spec section 9.4).
         let revokes = self.hub.revokes();
-        let (mut user, mut kind, mut mfa, mut scopes, binding, mut expires_at, mut mark) = match self.identity_of(token.clone()).await {
-            Ok(identity) => identity_parts(identity),
-            Err(refusal) => return refusal,
-        };
+        let (mut user, mut kind, mut mfa, mut scopes, binding, mut expires_at, mut mark, mut user_tag) =
+            match self.identity_of(token.clone()).await {
+                Ok(identity) => identity_parts(identity),
+                Err(refusal) => return refusal,
+            };
         let Some(user_slot) = self.hub.admit_user(&user.id) else {
             let max = self.hub.limits.max_connections_per_user;
             tracing::debug!(user.id = %user.id, max, code = "too_many_connections", "refused");
@@ -3849,7 +3851,7 @@ impl Connection {
         if joined_at != revokes {
             match self.identity_of(token).await {
                 Ok(identity) if identity.user.id == user.id && identity.binding == binding => {
-                    (user, kind, mfa, scopes, _, expires_at, mark) = identity_parts(identity);
+                    (user, kind, mfa, scopes, _, expires_at, mark, user_tag) = identity_parts(identity);
                 }
                 Ok(_) => {
                     tracing::error!("the token of a hello names another session at its second read");
@@ -3916,6 +3918,7 @@ impl Connection {
             resumed,
             time,
             user: Some(ready_user),
+            user_tag,
             auth,
             limits: self.hub.wire_limits(),
         }]
@@ -4003,6 +4006,7 @@ impl Connection {
             resumed: false,
             time,
             user: None,
+            user_tag: None,
             auth: ReadyAuth { kind: "share", mfa: false, scopes: None, package: None, reason: None },
             limits: self.hub.wire_limits(),
         }]

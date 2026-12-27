@@ -194,6 +194,7 @@ describe('sign-out', () => {
         const auth = createAuth({ url: server.url, storage, plainStorage })
         await auth.signIn('alice@example.test', PASSWORD)
         expect(storage.values.size).toBe(1)
+        // The user id only: the tag of the user is not stored at a sign-in.
         expect(plainStorage.values.size).toBe(1)
         const seen: string[] = []
         auth.onSignOut(async () => {

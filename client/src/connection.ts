@@ -39,6 +39,7 @@ import {
     builtSchemaVersion,
     clearReloadMarker,
     type InflightWrite,
+    dropExpiredInflightWrites,
     loadInflightWrites,
     pageBuild,
     pagePlatform,
@@ -822,13 +823,19 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         options.queue === undefined || scope === null ? null : createQueue({ storage: options.queue, scope, owner: newWriteKey(), now, report })
     // The server closed the connection with 4005: the writes with no answer stay in `sessionStorage` for the next page.
     let goneStale = false
-    // The writes of a page before the reload that a connection with no queue may have sent (`generation.ts`): they go out
-    // again with their key at the first `ready` of the same user. The key is in `sessionStorage` until the write ends.
-    // (A queue keeps its own entries, with their keys, in its storage.)
-    let inflightBefore = core === null ? loadInflightWrites(options.url) : null
+    // The writes of a page before the reload that a connection with no queue may have sent (`generation.ts`): those of the
+    // user of the first `ready` go out again with their keys. A key is in `sessionStorage` until its write ends.
+    // (A queue keeps its own entries, with their keys, in its storage.) The storage names a user by the tag of `ready`.
+    let adoptedFor: string | null = null
+    // True after the first `ready` with an adoption removed the entries that are too old to send.
+    let droppedExpired = false
     const inflightKeys = new Set<string>()
-    // The `time` of the `ready` that each write of `inflightKeys` first went out under (the age of its key).
-    const inflightSentUnder = new Map<string, number>()
+    // By key, for a connection with no queue: the first send of each write. `time` is that of its `ready` (the age of the
+    // key), and `tag` is the user tag of that `ready` (the write is kept for that user), or null for a write that is not
+    // kept: one of an impersonation session.
+    const sentAs = new Map<string, { time: number; tag: string | null }>()
+    // The user tag of the last `ready`; null under impersonation. Not a part of `readyUser`, which the app can read.
+    let readyTag: string | null = null
     // The schema version of the last `ready`: the identity of the server when the page has no build id of its own.
     let readySchema: string | null = null
     // The answers of `requestToken`, by the id of the `token` frame.
@@ -838,6 +845,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     const calls = new Map<string, PendingCall>()
     // `ready.limits.callLimitMs` of the current socket: the wait of a call is this and the margin (`callWaitMs`).
     let callLimitMs = 0
+    // The one user of the connection: that of its first `ready`, or of the first after an impersonation started or ended.
+    let connectionUser: string | null = null
     // The user and the session of the last `ready`.
     let readyUser: ReadyUser | null = null
     let readyAuth: ReadyAuth | null = null
@@ -1204,6 +1213,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 return
             }
             writes.delete(wireId)
+            forgetInflight(write.key)
             write.reject(error)
             return
         }
@@ -1217,8 +1227,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 return null
             }
             write.resent = write.firstSentAt !== null
-            if (write.firstSentAt === null && core === null) {
-                inflightSentUnder.set(write.key, readyTime)
+            if (core === null && readyUser !== null && !sentAs.has(write.key)) {
+                sentAs.set(write.key, { time: readyTime, tag: readyAuth?.kind === 'impersonation' ? null : readyTag })
             }
             write.firstSentAt ??= now()
             write.markedUnsent = false
@@ -2154,6 +2164,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     return
                 }
                 writes.delete(wireId)
+                forgetInflight(pending.write.key)
                 pending.write.reject(new FerrobaseError('frame_too_large', message))
             } else if ('sub' in pending) {
                 if (subByWireId.get(wireId) !== pending.sub) {
@@ -2425,6 +2436,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
         stopWaiting?.()
         stopWaiting = null
+        connectionUser = null
         open()
     }
 
@@ -2523,16 +2535,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             return
         }
         goneStale = true
-        if (core === null && inflightBefore === null) {
-            const pending = [...writes.values()].filter((write) => write.ops !== null && write.seq === null && (write.firstSentAt !== null || inflightKeys.has(write.key)))
-            saveInflightWrites(
-                {
-                    url: options.url,
-                    user: boundUser,
-                    writes: pending.flatMap((write) => (write.ops === null ? [] : [{ key: write.key, ops: write.ops, sentUnder: inflightSentUnder.get(write.key) ?? readyTime }])),
-                },
-                storageFailed
-            )
+        if (core === null) {
+            keepCutWrites()
         }
         failPermanently(new FerrobaseError('generation_changed', 'The server changed: this client does not match it; reload or update the app'))
         state = 'stale'
@@ -2544,31 +2548,52 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
     }
 
-    // The first `ready` of a connection with no queue: the writes that the page before the reload left go out again with
-    // their keys, when they are of this user. A write of another user stays in the storage, and is never sent.
+    // Each sent write with no answer joins the kept writes of the user that it went out under. The other kept writes of
+    // that user stay: they are of another connection, or of a stop before this one.
+    function keepCutWrites() {
+        const cut = new Map<string, InflightWrite[]>()
+        for (const { key, ops, seq } of writes.values()) {
+            // An adopted write that did not go out yet has its record too.
+            const sent = sentAs.get(key)
+            if (ops === null || seq !== null || sent === undefined || sent.tag === null) {
+                continue
+            }
+            cut.set(sent.tag, [...(cut.get(sent.tag) ?? []), { key, ops, sentUnder: sent.time }])
+        }
+        for (const [tag, added] of cut) {
+            const keys = new Set(added.map((write) => write.key))
+            const others = loadInflightWrites(options.url, tag).filter((write) => !keys.has(write.key))
+            saveInflightWrites(options.url, tag, [...others, ...added], storageFailed)
+        }
+    }
+
+    // The first `ready` of a connection with no queue, of a session that is no impersonation: the writes that the page
+    // before the reload left for this user go out again with their keys. A write of another user stays in the storage, and is never sent.
     // A write whose key the server no longer keeps is not sent (the server would run it a second time, as for a queue
     // entry, `refuseExpired`): it leaves the storage and the app gets `unknown_outcome`. The adopted writes go before the
     // writes that the new page made before this `ready`, so that their order stays.
-    function adoptInflight(userId: string, time: number, retentionSeconds: number) {
-        const stored = inflightBefore
-        inflightBefore = null
-        if (stored === null || stored.user !== userId) {
+    function adoptInflight(tag: string | null, time: number, retentionSeconds: number) {
+        if (tag === null || adoptedFor !== null || readyAuth?.kind === 'impersonation') {
             return
         }
+        adoptedFor = tag
+        const stored = loadInflightWrites(options.url, tag)
         const adopted = new Map<string, PendingWrite>()
         const kept: InflightWrite[] = []
-        for (const { key, ops, sentUnder } of stored.writes) {
+        for (const { key, ops, sentUnder } of stored) {
             if (isExpired(sentUnder, time, retentionSeconds)) {
                 report(new FerrobaseError('unknown_outcome', 'The server no longer keeps the key of a write of the page before the reload; the write may or may not be stored'))
                 continue
             }
             kept.push({ key, ops, sentUnder })
             inflightKeys.add(key)
-            inflightSentUnder.set(key, sentUnder)
-            adopted.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => forgetInflight(key)))
+            sentAs.set(key, { time: sentUnder, tag })
+            // No promise of the app waits. A refusal of the server ends the kept write at its site; a stop by the client
+            // (a close, another user) also rejects the write, and keeps it for the next page.
+            adopted.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => {}))
         }
-        if (kept.length !== stored.writes.length) {
-            saveInflightWrites({ ...stored, writes: kept }, storageFailed)
+        if (kept.length !== stored.length) {
+            saveInflightWrites(options.url, tag, kept, storageFailed)
         }
         const before = [...writes]
         writes.clear()
@@ -2577,16 +2602,19 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
     }
 
-    // The write of `key` ended (answered or refused): it leaves the storage. After a close 4005 the writes end because the
-    // connection stopped, and they stay.
+    // The server answered or refused the write of `key` (or the write is too large for it): it leaves the storage. A
+    // stop by the client is no answer and does not come here.
     function forgetInflight(key: string) {
-        if (goneStale || !inflightKeys.delete(key)) {
+        if (goneStale || adoptedFor === null || !inflightKeys.delete(key)) {
             return
         }
-        const stored = loadInflightWrites(options.url)
-        if (stored !== null) {
-            saveInflightWrites({ ...stored, writes: stored.writes.filter((write) => write.key !== key) }, storageFailed)
-        }
+        const stored = loadInflightWrites(options.url, adoptedFor)
+        saveInflightWrites(
+            options.url,
+            adoptedFor,
+            stored.filter((write) => write.key !== key),
+            storageFailed
+        )
     }
 
     // The next attempt to connect after `delay` ms; by default the next wait of the back-off.
@@ -2659,7 +2687,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     function handleFrame(text: string) {
         const message = parseServerMessage(text)
         if (!message) {
-            report(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${text.slice(0, 200)}`))
+            // A `ready` has the user id and the tag of the user, which must not reach a log: none of its text goes.
+            const shown = /"t"\s*:\s*"ready"|"userTag"/.test(text) ? 'a `ready`' : text.slice(0, 200)
+            report(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${shown}`))
             return
         }
         // A `callResult` has a `seq` too, but it is the commit of a call, which the stream tells before the answer.
@@ -2723,6 +2753,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 }
                 readyUser = message.user
                 readyAuth = message.auth
+                readyTag = message.userTag ?? null
                 boundUser ??= message.user.id
                 refusedOnce = false
                 // The queue of one user never goes out under the token of another (plan Correction 4): the connection
@@ -2734,6 +2765,19 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     )
                     break
                 }
+                // One connection has one user: a token function can name another one at a reconnect, and a write that was
+                // made for the user before must not go out as this one. `switchIdentity` starts a new user itself.
+                if (connectionUser !== null && message.user.id !== connectionUser) {
+                    // The connection stops, but the app can still read it: the local documents of the user before go
+                    // first, so that nothing of them is recovered after the `ready` of this one.
+                    yjs.sink()?.userChanged()
+                    stopEnded(
+                        new FerrobaseError('other_user', 'The server gave the connection another user than before the reconnect; the connection stopped'),
+                        'The token is of another user; the write stays in the queue of its own user'
+                    )
+                    break
+                }
+                connectionUser = message.user.id
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
                 maxFrameBytes = message.limits.maxFrameBytes
@@ -2772,7 +2816,14 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 // caller made them: a repeat before a write that was made while the socket was down.
                 // With a queue, `drain` sends them: only stored entries, after their order check.
                 if (core === null) {
-                    adoptInflight(message.user.id, message.time, message.limits.writeKeyRetentionSeconds)
+                    adoptInflight(readyTag, message.time, message.limits.writeKeyRetentionSeconds)
+                    // Only after an adoption, which reports the expired writes of its own user: an impersonation `ready`
+                    // adopts nothing, so the removal waits for a `ready` of the user.
+                    if (!droppedExpired && adoptedFor !== null) {
+                        droppedExpired = true
+                        const expired = (sentUnder: number) => isExpired(sentUnder, message.time, message.limits.writeKeyRetentionSeconds)
+                        dropExpiredInflightWrites(options.url, expired, storageFailed)
+                    }
                     for (const [wireId, write] of writes) {
                         if (write.seq === null) {
                             sendWrite(wireId, write)
@@ -2941,6 +2992,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                     holdBack(write, message.error.code)
                 } else {
                     writes.delete(message.id)
+                    forgetInflight(write.key)
                     const { code, message: text, field, reason } = message.error
                     write.reject(new FerrobaseError(code, text, undefined, { field, reason }))
                 }
@@ -3183,6 +3235,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         if (write && message.id !== undefined) {
             writes.delete(message.id)
             unanswered.delete(message.id)
+            forgetInflight(write.key)
             write.reject(error)
             return
         }

@@ -424,8 +424,11 @@ impl Pool {
         match waited {
             None => Err(ListenerCallFailure::Busy),
             Some(PlaceWait::Place(place)) => Ok(place),
-            // The pool ended, or no thread of the generation of the connection is left.
-            Some(PlaceWait::Closed | PlaceWait::Gone) => Err(ListenerCallFailure::Failed(CallError::Recreated("thread_ended"))),
+            // The pool ended, or no thread of the generation of the connection is left (only a `stream` route call is
+            // refused).
+            Some(PlaceWait::Closed | PlaceWait::Gone | PlaceWait::Refused) => {
+                Err(ListenerCallFailure::Failed(CallError::Recreated("thread_ended")))
+            }
         }
     }
 }

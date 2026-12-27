@@ -196,6 +196,11 @@ fn a_stream_route_keeps_its_wall_limit() {
         guard("the limit of the stream call stays after the wake", held).await.unwrap();
         served.built.pool.open_for_tests("k1");
         assert_eq!(guard("the answer", answer).await.unwrap(), (200, "slow-stream".to_string()));
+        // The answer comes at the head; the call of `k1` can still run after it. A move of the timer before its end would
+        // end it at the stream limit too, so the first call must be over before the second starts.
+        let pool = served.built.pool.clone();
+        let ended = ferrobase_log::spawn_blocking(move || pool.wait_for_counts(|counts| counts.shared_calls == 0));
+        guard("the end of the first call", ended).await.unwrap();
 
         let answer = served.get("/slow-stream/k2");
         served.at_gate("k2").await;

@@ -164,8 +164,18 @@ export function keysOf(url: string): { user: string; refresh: string } {
 }
 
 /**
+ * The key of the delete marks of one server in the plain store: `ferrobase.deleted.<hash>`. It holds the tags of the
+ * deleted accounts, as a JSON array, until a tab starts (G147).
+ */
+export function deletedTagsKeyOf(url: string): string {
+    return `ferrobase.deleted.${sha256Hex(url).slice(0, 16)}`
+}
+
+/**
  * The key of the local sign-out mark of one server in the plain store: `ferrobase.signedOut.<hash>`. A sign-out sets it,
  * and a sign-in removes it; while it is there, the start makes no refresh (a cookie that R4 did not end stays unused).
+ * Its value is the user's id (it then stops only that user), `1` (a sign-out that knew no user) or `:deleted` (an
+ * account delete).
  */
 export function signedOutKeyOf(url: string): string {
     return `ferrobase.signedOut.${sha256Hex(url).slice(0, 16)}`

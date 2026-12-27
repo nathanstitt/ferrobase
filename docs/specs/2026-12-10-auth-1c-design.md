@@ -381,7 +381,7 @@ Ruling R-a (2026-12-10): "the next version" is the one version that is not relea
 | Frame | Change |
 |---|---|
 | `hello` (client) | `userId` is removed. `token` (string, required) is added: an access token or an API token. A `hello` with `userId` fails the strict parse (`invalid_message`) |
-| `ready` (server) | Adds `user` (`{id, role}`) and `auth` (`{kind, mfa, scopes, package, reason}`). `kind` is `user`, `api_token`, `impersonation` or `package`. `scopes` is null for a session. `package` and `reason` are those of a session of the kind `package`, and null for each other kind (section 22b) |
+| `ready` (server) | Adds `user` (`{id, role}`) and `auth` (`{kind, mfa, scopes, package, reason}`). `kind` is `user`, `api_token`, `impersonation` or `package`. `scopes` is null for a session. `package` and `reason` are those of a session of the kind `package`, and null for each other kind (section 22b). Also adds `userTag`: the tag of the user, a random text of 128 bits that is made with the user row and goes with the account; `null` for kind `impersonation`. No read of a user and no log gives it |
 | `token` (client, new) | `id`. Asks for a new access token for the connection's session (D11) |
 | `token` (server, new) | `id`, `token`, `expiresAt` (milliseconds) |
 | `error` | New codes, below |
@@ -583,7 +583,7 @@ Each path is below `/api/auth`. The columns:
 - **Auth:** `none`; `bearer` (a session's access token; an API token only where the row says so); `step` (bearer, and step-up, section 19); `pending` (a pending-step token in the body); `manager` and `superuser` (bearer, and the check of section 6). An impersonation session can call only R4, R6 and R9 (its own row only) (section 21). A package session can call only R3, R4, R6 and R9 (its own row only) (section 22b).
 - **The column `limited` of `ROUTES`** (decision D5 of section 22b) names the kinds with limits that a route takes: `No` (neither), `Package` (R3: a package session refreshes; an impersonation session has no refresh token) or `ImpersonationAndPackage` (R4, R6, R9). The guard reads the kind of the bearer one time and refuses, before it reads the body, each kind that the column does not take, with `not_allowed`.
 - **Limit:** the class of section 14. Each route also has class G.
-- **Session** is the session answer: `{accessToken, expiresAt, refreshToken?, user: {id, name, email, username, role, superuser, emailVerified}, session: {id, kind, mfa, provedAt, package, reason}}`. `refreshToken` is absent for a browser (section 7.2). `session.package` and `session.reason` are those of a session of the kind `package`, and null for each other kind; a package session has `mfa` false and `provedAt` 0.
+- **Session** is the session answer: `{accessToken, expiresAt, refreshToken?, user: {id, name, email, username, role, superuser, emailVerified}, userTag, session: {id, kind, mfa, provedAt, package, reason}}`. `userTag` is the tag of the user (section 9.2). `refreshToken` is absent for a browser (section 7.2). `session.package` and `session.reason` are those of a session of the kind `package`, and null for each other kind; a package session has `mfa` false and `provedAt` 0.
 - **Pending** is `{pending: {token, purpose, expiresAt}}` with the purpose `mfa_verify` or `mfa_enrol`.
 - Each route can also answer `invalid_request`, `rate_limited`, `storage`, and the errors of section 11.1. A bearer route can answer `invalid_token`, `token_expired` and `session_ended`. A `step` route can answer `reauth_required`. The tables list the other codes.
 
@@ -1094,7 +1094,7 @@ TinyCld gap G10: the route of a package signs a visitor in, after the visitor pr
 - **`ready.auth`:** `{ "kind", "mfa", "scopes", "package", "reason" }`. For a package session: `kind` `package`, `mfa` false, `scopes` null.
 - **`ctx.session`** of a route call and of a function of `rpc.define`: `{ kind, package, reason }`, frozen; `kind` is `user`, `api_token`, `impersonation` or `package`; `package` and `reason` are null for each other kind. It is `null` in a public route with no caller.
 - **`ctx.user.session`** (the caller of a hook context, `Caller` of `server.d.ts`): `{ kind, mfa, package, reason }`, with `package` and `reason` null when absent. `db.as(user)` stays the kind `server`.
-- **The start answer:** `{ accessToken, expiresAt, refreshToken?, user: { id, name, email, username, role, superuser, emailVerified }, session: { id, kind: 'package', mfa: false, provedAt: 0, package, reason } }`. The `exp` of `accessToken` is at most the end of the session.
+- **The start answer:** `{ accessToken, expiresAt, refreshToken?, user: { id, name, email, username, role, superuser, emailVerified }, userTag, session: { id, kind: 'package', mfa: false, provedAt: 0, package, reason } }`. The `exp` of `accessToken` is at most the end of the session.
 
 ### 22b.5 The start, step by step
 

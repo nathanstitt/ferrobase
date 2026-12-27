@@ -46,6 +46,8 @@ export interface SessionAnswer {
     expiresAt: number
     refreshToken?: string
     user: UserView
+    /** The server's tag of the user: the kept writes of a connection are filed by it. It identifies the account: do not log it. */
+    userTag?: string | null
     session: SessionView
 }
 
@@ -305,6 +307,7 @@ export function sessionAnswerProblem(body: unknown): string | null {
     if (typeof body.expiresAt !== 'number') return 'expiresAt'
     if (!(body.refreshToken === undefined || typeof body.refreshToken === 'string')) return 'refreshToken'
     if (!isObject(body.user) || typeof body.user.id !== 'string') return 'user.id'
+    if (!(body.userTag === undefined || body.userTag === null || typeof body.userTag === 'string')) return 'userTag'
     if (!isObject(body.session) || typeof body.session.id !== 'string') return 'session.id'
     return null
 }

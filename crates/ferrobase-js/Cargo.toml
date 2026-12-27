@@ -96,6 +96,12 @@ name = "call_load"
 path = "examples/call_load.rs"
 required-features = ["test-support"]
 
+# The cost of the `JSON.stringify` and `JSON.parse` wrappers of server code (G137). It measures; no test asserts it.
+[[example]]
+name = "json_stringify_cost"
+path = "examples/json_stringify_cost.rs"
+required-features = ["test-support"]
+
 # The cost of one frame of a JS listener (plan 3c-2, fact B6). It measures; no test asserts it. It uses the recording
 # `Writer` of `ferrobase-listen`, which needs the feature `test-support`.
 [[example]]

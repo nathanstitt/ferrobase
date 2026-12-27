@@ -104,55 +104,109 @@ export interface InflightWrite {
     sentUnder: number
 }
 
-/** The in-flight writes that the page before the reload left, with the connection that left them. */
-export interface InflightWrites {
+/**
+ * The kept writes of one user at one server. The item of `INFLIGHT_WRITES_KEY` is an array of these: a change of one
+ * user's entry never touches the entry of another, so a switch of the account loses no write. The user is named by the
+ * tag that the server gives in `ready`, never by the id: a delete of the account removes the entry by it, in each tab.
+ */
+interface InflightEntry {
     url: string
-    user: string | null
+    tag: string
     writes: InflightWrite[]
 }
 
-/** The stored in-flight writes of the server `url`, or null when there are none (or the text is not ours). */
-export function loadInflightWrites(url: string): InflightWrites | null {
-    const storage = sessionStorageOf()
-    if (storage === null) {
-        return null
-    }
+/** The entries of the stored text; what is not ours is left out. */
+function entriesOf(text: string | null): InflightEntry[] {
     let parsed: unknown
     try {
-        const text = storage.getItem(INFLIGHT_WRITES_KEY)
         parsed = text === null ? null : JSON.parse(text)
     } catch {
-        return null
+        return []
     }
-    if (typeof parsed !== 'object' || parsed === null) {
-        return null
-    }
-    const found = parsed as { url?: unknown; user?: unknown; writes?: unknown }
-    if (found.url !== url || (found.user !== null && typeof found.user !== 'string') || !Array.isArray(found.writes)) {
-        return null
-    }
-    const writes: InflightWrite[] = []
-    for (const entry of found.writes as unknown[]) {
-        const item = entry as { key?: unknown; ops?: unknown; sentUnder?: unknown } | null
-        if (typeof item?.key === 'string' && Array.isArray(item.ops) && typeof item.sentUnder === 'number') {
-            writes.push({ key: item.key, ops: item.ops as WriteOp[], sentUnder: item.sentUnder })
+    const entries: InflightEntry[] = []
+    for (const entry of Array.isArray(parsed) ? (parsed as unknown[]) : []) {
+        const found = entry as { url?: unknown; tag?: unknown; writes?: unknown } | null
+        if (typeof found?.url !== 'string' || typeof found.tag !== 'string' || !Array.isArray(found.writes)) {
+            continue
         }
+        const writes: InflightWrite[] = []
+        for (const write of found.writes as unknown[]) {
+            const item = write as { key?: unknown; ops?: unknown; sentUnder?: unknown } | null
+            if (typeof item?.key === 'string' && Array.isArray(item.ops) && typeof item.sentUnder === 'number') {
+                writes.push({ key: item.key, ops: item.ops as WriteOp[], sentUnder: item.sentUnder })
+            }
+        }
+        entries.push({ url: found.url, tag: found.tag, writes })
     }
-    return { url, user: found.user, writes }
+    return entries
 }
 
-/** Keeps `stored` in `sessionStorage` (removes the item when it has no write). A full or refusing storage loses the entry (the write then has no second send): `onError` gets the cause. */
-export function saveInflightWrites(stored: InflightWrites, onError: (cause: unknown) => void): void {
+function storeEntries(storage: SessionStorageLike, entries: InflightEntry[]): void {
+    if (entries.length === 0) {
+        storage.removeItem(INFLIGHT_WRITES_KEY)
+    } else {
+        storage.setItem(INFLIGHT_WRITES_KEY, JSON.stringify(entries))
+    }
+}
+
+/** The kept writes of the user of `tag` at the server `url`. */
+export function loadInflightWrites(url: string, tag: string): InflightWrite[] {
+    try {
+        const text = sessionStorageOf()?.getItem(INFLIGHT_WRITES_KEY) ?? null
+        return entriesOf(text).find((entry) => entry.url === url && entry.tag === tag)?.writes ?? []
+    } catch {
+        return []
+    }
+}
+
+/** Removes the stored entries that `keep` refuses. False when the storage failed, after `onError` got the cause. */
+function filterEntries(keep: (entry: InflightEntry) => boolean, onError: (cause: unknown) => void): boolean {
+    const storage = sessionStorageOf()
+    try {
+        const text = storage?.getItem(INFLIGHT_WRITES_KEY) ?? null
+        if (storage !== null && text !== null) {
+            const entries = entriesOf(text)
+            const kept = entries.filter(keep)
+            if (kept.length !== entries.length) {
+                storeEntries(storage, kept)
+            }
+        }
+        return true
+    } catch (cause) {
+        onError(cause)
+        return false
+    }
+}
+
+/**
+ * Removes the kept writes of the users of `tags`, at each server: the tags of deleted accounts (G147). False when the
+ * storage failed: the writes may still be there.
+ */
+export function forgetInflightWritesTagged(tags: readonly string[], onError: (cause: unknown) => void): boolean {
+    return filterEntries((entry) => !tags.includes(entry.tag), onError)
+}
+
+/**
+ * Removes each entry of the server `url`, of any user, whose writes are all `expired`: none of them can be sent again.
+ * This ends an entry that no `ready` will name again, one of a deleted account in a restored tab (G147).
+ */
+export function dropExpiredInflightWrites(url: string, expired: (sentUnder: number) => boolean, onError: (cause: unknown) => void): void {
+    filterEntries((entry) => entry.url !== url || !entry.writes.every((write) => expired(write.sentUnder)), onError)
+}
+
+/**
+ * Makes `writes` the kept writes of the user of `tag` at the server `url` (no write: removes that entry). A full or
+ * refusing storage keeps the item as it was (a new write then has no second send): `onError` gets the cause.
+ */
+export function saveInflightWrites(url: string, tag: string, writes: InflightWrite[], onError: (cause: unknown) => void): void {
     const storage = sessionStorageOf()
     if (storage === null) {
         return
     }
     try {
-        if (stored.writes.length === 0) {
-            storage.removeItem(INFLIGHT_WRITES_KEY)
-        } else {
-            storage.setItem(INFLIGHT_WRITES_KEY, JSON.stringify(stored))
-        }
+        const entries = entriesOf(storage.getItem(INFLIGHT_WRITES_KEY))
+        const others = entries.filter((entry) => entry.url !== url || entry.tag !== tag)
+        storeEntries(storage, writes.length === 0 ? others : [...others, { url, tag, writes }])
     } catch (cause) {
         onError(cause)
     }

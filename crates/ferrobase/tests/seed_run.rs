@@ -316,6 +316,16 @@ fn a_seed_rerun_without_demo_clears_its_own_marker() {
     assert_eq!(demo_cleared_events(&db).len(), 1, "a rerun with no marker writes no event");
 }
 
+/// A seed run loads the server code under `serverCode.loadedMemoryMaxMb` of its layers (G148).
+#[test]
+fn a_seed_run_loads_under_the_loaded_memory_max_of_its_layers() {
+    let app = fixture_app();
+    crate::common::keep_80_mib_at_load(&app.path().join(DEMO_SERVER));
+    let dir = ferrobase_testlog::private_tempdir();
+    let mut command = seed_command(app.path(), dir.path(), "test", &[]);
+    report_of(&run(command.env("FERROBASE_SERVER_CODE_LOADED_MEMORY_MAX_MB", "128")));
+}
+
 /// The pool of a fresh run and the pool of an in-place run each have a public URL (the fixed one of this command): a
 /// `before` hook of the seeded notes writes `publicUrl()` into the title.
 #[test]
@@ -1180,17 +1190,25 @@ fn a_refused_end_of_a_job_fails_the_run() {
     assert!(error.contains("demo/log (the end of its run was not stored"), "{error}");
 }
 
-/// Fix round: the server-code settings of the operator reach the seed pool (here a runtime memory of 1 MiB, which no seed
-/// call fits).
+/// Fix round: the server-code settings of the operator reach the seed pool (here a runtime memory of 1 MiB, which a hook
+/// that makes 4 MiB on a write runtime does not fit). The twin is the run with the default memory.
 #[test]
 fn the_server_code_settings_reach_the_seed_pool() {
     let app = fixture_app();
+    let path = app.path().join("packages/demo/server/index.ts");
+    let code = std::fs::read_to_string(&path).unwrap();
+    let large = code.replace("record.stamp = Date.now()", "record.stamp = Date.now() + 0 * 'x'.repeat(4 << 20).length");
+    assert_ne!(large, code);
+    std::fs::write(&path, large).unwrap();
     let dir = ferrobase_testlog::private_tempdir();
     let output = run(&mut seed_command(app.path(), dir.path(), "test", &["--test-runtime-memory-mb", "1"]));
     let stderr = stderr_of(&output).to_lowercase();
     assert!(!output.status.success(), "{stderr}");
     assert!(!stderr.contains("unexpected argument"), "the flag is a flag of the command: {stderr}");
-    assert!(stderr.contains("failed to load"), "the server code does not fit in 1 MiB: {stderr}");
+    assert!(stderr.contains("out_of_memory"), "the seed call does not fit in 1 MiB: {stderr}");
+    let dir = ferrobase_testlog::private_tempdir();
+    let output = run(&mut seed_command(app.path(), dir.path(), "test", &[]));
+    assert!(output.status.success(), "{}", stderr_of(&output));
 }
 
 /// Fix round: the mark is written before the user, so a stop between the two cannot leave a seed user that no seed owns. A

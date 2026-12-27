@@ -35,6 +35,7 @@ mod load;
 mod logging;
 mod mail;
 mod migration_step;
+mod native_budget;
 mod native_loops;
 mod offboard;
 mod out_of_memory;

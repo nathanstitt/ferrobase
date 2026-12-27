@@ -9,7 +9,9 @@ use crate::data_support;
 use crate::support;
 
 use std::io;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,8 +19,8 @@ use ferrobase_data::{
     Authority, CollectionName, Database, Durability, HookTimer, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id,
 };
 use ferrobase_js::{
-    BodyEnd, CallerCheck, CallerGone, ClientAddress, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits,
-    RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
+    BodyEnd, Bundle, CallerCheck, CallerGone, Class, ClientAddress, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity,
+    RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
 };
 use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
@@ -134,8 +136,13 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
 
 /// As `server_with`, with the clock `timer` for the limits of the pool and of the database.
 fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Server {
+    server_of(bundle(&format!("{PRELUDE}{code}")), settings, timer)
+}
+
+/// As `server_with`, with a bundle that the test made (for example with a `routeMemoryMb`).
+fn server_of(bundle: Bundle, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Server {
     let events = collect_events();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -157,7 +164,12 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
 impl Server {
     /// The request of `method` and `path` of `caller`, matched in the table of the pool.
     fn request(&self, method: &str, path: &str, caller: Option<RouteIdentity>, body: Option<RouteBody>) -> RouteRequest {
-        let matched = match self.pool.find_route("notes", method, path) {
+        self.request_in("notes", method, path, caller, body)
+    }
+
+    /// The same, for a route of the package `package`.
+    fn request_in(&self, package: &str, method: &str, path: &str, caller: Option<RouteIdentity>, body: Option<RouteBody>) -> RouteRequest {
+        let matched = match self.pool.find_route(package, method, path) {
             RouteLookup::Found(found) => found,
             other => panic!("{method} {path} finds no route: {other:?}"),
         };
@@ -776,19 +788,19 @@ routes.get('/ping', async () => new Response('pong'))",
     assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200);
 }
 
-/// Review of Task 13, I2(b): the calls of `stream` routes hold at most a quarter of the route places (at least 1), so the
-/// normal routes keep the rest.
+/// Review of Task 13, I2(b), and Task 11: the calls of `stream` routes hold at most the stream cap (`stream_calls`), so
+/// the normal routes keep the rest.
 #[test]
-fn stream_route_calls_hold_at_most_a_quarter_of_the_route_places() {
+fn stream_route_calls_hold_at_most_the_stream_cap() {
     let server = server_with(
         "routes.get('/gate', async () => { await __test.wait('g12s'); return new Response('late') }, { stream: true })
 routes.get('/other', async () => new Response('other'), { stream: true })
 routes.get('/ping', async () => new Response('pong'))",
-        PoolSettings { route_calls: 4, ..settings() },
+        PoolSettings { route_calls: 4, stream_calls: 1, ..settings() },
     );
     let first = server.spawn_route(server.request("GET", "/gate", Some(alice()), None));
     wait_for(&server.pool, |counts| counts.shared_calls == 1);
-    // A quarter of 4 places is 1: the second stream call is refused, though 3 route places are free.
+    // A stream cap of 1: the second stream call is refused, though 3 route places are free.
     let (status, code, ..) = error_of(server.route("GET", "/other", Some(alice())));
     assert_eq!((status, code.as_str()), (503, "server_busy"));
     // The normal routes keep the rest.
@@ -799,6 +811,330 @@ routes.get('/ping', async () => new Response('pong'))",
     wait_for(&server.pool, |counts| counts.shared_calls == 0);
     // The place of the stream call is free again.
     assert_eq!(head(&server, server.route("GET", "/other", Some(alice()))).0, 200);
+}
+
+/// Gated `stream` routes and a normal route, for the tests of the caps of Task 11.
+const STREAM_GATES: &str = "routes.get('/gate/:name', async (_request, ctx) => { await __test.wait(ctx.params.name); return new Response('late') }, { stream: true })
+routes.get('/ping', async () => new Response('pong'))";
+
+/// Starts the gated stream calls `names` one after the other: each one has its place before the next starts.
+fn start_stream_calls(server: &Server, names: &[String]) -> Vec<tokio::task::JoinHandle<RouteResponse>> {
+    let mut calls = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        calls.push(server.spawn_route(server.request("GET", &format!("/gate/{name}"), Some(alice()), None)));
+        wait_for(&server.pool, move |counts| counts.shared_calls == index + 1);
+    }
+    calls
+}
+
+/// Opens the gates `names` and checks that each call answers 200.
+fn end_stream_calls(server: &Server, names: &[String], calls: Vec<tokio::task::JoinHandle<RouteResponse>>) {
+    for name in names {
+        server.pool.open_for_tests(name);
+    }
+    for call in calls {
+        let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+        assert_eq!(head(server, answer).0, 200);
+    }
+}
+
+/// Task 11 (C): the cap of the `stream` route calls is its own setting, 16 by default (the value before G125), and not a
+/// quarter of the route calls (12 of 51 at one default thread).
+#[test]
+fn sixteen_stream_calls_run_at_the_default_cap_and_the_next_is_503() {
+    let server = server_with(STREAM_GATES, PoolSettings { route_calls: 51, idle_runtimes: 0, ..shared_settings(1, 40) });
+    let names: Vec<String> = (0..16).map(|index| format!("c11s{index}")).collect();
+    let calls = start_stream_calls(&server, &names);
+    let (status, code, ..) = error_of(server.route("GET", "/gate/c11s-last", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"), "a 17th stream call");
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "the normal routes keep their places");
+    end_stream_calls(&server, &names, calls);
+}
+
+/// Task 11 (C): the stream cap is below the route cap, so that a normal route always keeps a place. With 3 route calls,
+/// 2 stream calls run, the third is 503, and a normal route still answers.
+#[test]
+fn the_stream_cap_is_below_the_route_cap() {
+    let server = server_with(STREAM_GATES, PoolSettings { route_calls: 3, ..settings() });
+    let names: Vec<String> = (0..2).map(|index| format!("c11c{index}")).collect();
+    let calls = start_stream_calls(&server, &names);
+    let (status, code, ..) = error_of(server.route("GET", "/gate/c11c-last", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"), "a third stream call");
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route keeps a place");
+    end_stream_calls(&server, &names, calls);
+}
+
+/// Task 11 fix round: an org of a shard (a thread of 80 MiB, a bundle of about 8 MiB) has 2 places. Its route cap is 2
+/// (not half of 2), and its stream cap is 1: one held stream call leaves a normal route its place, and a second stream
+/// call is 503.
+#[test]
+fn a_held_stream_call_of_a_two_place_org_leaves_a_normal_route_its_place() {
+    // A module string of 7 MiB, which a route reads, gives a loaded size of about 8 MiB.
+    let code = format!("const big = 'b'.repeat(7 << 20)\n{STREAM_GATES}\nroutes.get('/size', async () => new Response(`${{big.length}}`))");
+    let settings = PoolSettings { route_calls: 2, idle_runtimes: 0, shared_thread_memory_bytes: 80 * 1024 * 1024, ..shared_settings(1, 4) };
+    let server = server_with(&code, settings);
+    let names = vec!["c11o0".to_string()];
+    let calls = start_stream_calls(&server, &names);
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route beside the held stream");
+    let (status, code, ..) = error_of(server.route("GET", "/gate/c11o-last", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"), "a second stream call");
+    end_stream_calls(&server, &names, calls);
+}
+
+/// Task 11 (I2): a stream call takes at most the stream cap, with no exception for a call that is larger than the cap. A
+/// package with `routeMemoryMb: 32` (2 places) in an org of 2 places (route cap 2, stream cap 1) gets 503 for each
+/// stream call, so that it cannot take both places; its normal routes still answer.
+#[test]
+fn a_stream_call_larger_than_the_stream_cap_is_503_in_a_two_place_org() {
+    // A module string of 7 MiB, which a route reads, gives a loaded size of about 8 MiB.
+    let code = format!("const big = 'b'.repeat(7 << 20)\n{STREAM_GATES}\nroutes.get('/size', async () => new Response(`${{big.length}}`))");
+    let mut raised = bundle(&format!("{PRELUDE}{code}"));
+    raised.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let settings = PoolSettings { route_calls: 2, idle_runtimes: 0, shared_thread_memory_bytes: 80 * 1024 * 1024, ..shared_settings(1, 4) };
+    let server = server_of(raised, settings, TestTimer::held());
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route of 2 places");
+    // The answer comes before the call frees its places.
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    let call = server.spawn_route(server.request("GET", "/gate/c11w", Some(alice()), None));
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await });
+    server.pool.open_for_tests("c11w");
+    let answer = answer.map(|answer| answer.map(error_of));
+    assert!(matches!(&answer, Ok(Ok((503, code, ..))) if code == "server_busy"), "a stream call of 2 places is 503: {answer:?}");
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route after it");
+}
+
+/// An org of a shard as above (2 places, route cap 2, 1 `after` run) with the gated routes `/hold/:name`.
+fn two_place_org() -> Server {
+    let code = "const big = 'b'.repeat(7 << 20)
+routes.get('/hold/:name', async (_request, ctx) => { await __test.wait(ctx.params.name); return new Response(String(big.length)) })";
+    let settings = PoolSettings {
+        route_calls: 2,
+        after_calls: 1,
+        idle_runtimes: 0,
+        shared_thread_memory_bytes: 80 * 1024 * 1024,
+        ..shared_settings(1, 4)
+    };
+    server_with(code, settings)
+}
+
+/// One poll of `future`, by hand: a future that waits for a place does nothing between two polls, so the test alone
+/// sets which caller tries first for a free place.
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn answered(server: &Server, call: tokio::task::JoinHandle<RouteResponse>) {
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+    assert_eq!(head(server, answer).0, 200);
+}
+
+/// Task 13: with both places of a 2-place org held by routes, a job or an `after` run that waits gets the next free
+/// place. A route call that began to wait after it does not take that place, also when it tries first. It gets the
+/// place of the second route.
+#[test]
+fn a_waiting_job_or_after_run_gets_the_next_place_before_a_later_route_call() {
+    for class in [Class::Job, Class::After] {
+        let server = two_place_org();
+        let mut held: Vec<_> = ["t13r0", "t13r1"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let call = server.spawn_route(server.request("GET", &format!("/hold/{name}"), Some(alice()), None));
+                wait_for(&server.pool, move |counts| counts.shared_calls == index + 1);
+                call
+            })
+            .collect();
+        let _in = server.runtime.enter();
+        let mut background = pin!(server.pool.place(class));
+        assert!(poll_once(background.as_mut()).is_pending(), "{class:?} waits: the routes hold both places");
+        let waits = RouteLimits { wait: Duration::from_secs(5), ..limits() };
+        let mut later = pin!(server.pool.route(server.request("GET", "/hold/t13r2", Some(alice()), None), waits));
+        assert!(poll_once(later.as_mut()).is_pending());
+        wait_for(&server.pool, |counts| counts.waiting_calls == 2);
+        server.pool.open_for_tests("t13r0");
+        answered(&server, held.remove(0));
+        wait_for(&server.pool, |counts| counts.shared_calls == 1);
+        // The route traffic goes on: a new route call starts as one ends, so 2 route calls wait or run at each time.
+        let mut next = pin!(server.pool.route(server.request("GET", "/hold/t13r3", Some(alice()), None), waits));
+        assert!(poll_once(next.as_mut()).is_pending());
+        assert!(poll_once(later.as_mut()).is_pending());
+        let counts = server.pool.counts();
+        assert_eq!((counts.shared_calls, counts.waiting_calls), (1, 3), "{class:?}: no later route call passes it");
+        let Poll::Ready(Some(place)) = poll_once(background.as_mut()) else { panic!("{class:?} did not get the free place") };
+        // With no background caller left, the later route calls take the place of the second route, one after the other.
+        for name in ["t13r1", "t13r2", "t13r3"] {
+            server.pool.open_for_tests(name);
+        }
+        answered(&server, held.remove(0));
+        let (later, next) = server
+            .runtime
+            .block_on(async { tokio::time::timeout(HANG_GUARD, async { tokio::join!(later, next) }).await.expect("two answers") });
+        assert_eq!((head(&server, later).0, head(&server, next).0), (200, 200), "the later route calls");
+        drop(place);
+    }
+}
+
+/// Task 13: each class that is not a route call keeps its turn before a route call that came after it, and before an
+/// `after` run or a job that came after it. Without the second rule, a stream of `after` runs passes a waiting job.
+#[test]
+fn a_waiting_background_call_is_not_passed_by_a_later_caller_of_any_class() {
+    for class in [Class::Job, Class::After, Class::Registry, Class::Listener] {
+        for later_class in [Class::Route, Class::Job] {
+            let server = two_place_org();
+            let first = server.runtime.block_on(server.pool.place(Class::Route)).unwrap();
+            let _second = server.runtime.block_on(server.pool.place(Class::Route)).unwrap();
+            let mut background = pin!(server.pool.place(class));
+            assert!(poll_once(background.as_mut()).is_pending());
+            let mut later = pin!(server.pool.place(later_class));
+            assert!(poll_once(later.as_mut()).is_pending());
+            drop(first);
+            assert!(poll_once(later.as_mut()).is_pending(), "a later {later_class:?} passes the waiting {class:?}");
+            assert!(matches!(poll_once(background.as_mut()), Poll::Ready(Some(_))), "{class:?} did not get the free place");
+        }
+    }
+}
+
+/// Task 13, the twin: with no background caller that waits, route calls use both places. An `after` run that waits for
+/// its class cap (1 `after` run of 2 places), not for a place, does not stop a later route call.
+#[test]
+fn route_calls_keep_both_places_when_no_background_call_waits_for_a_place() {
+    let server = two_place_org();
+    let first = server.runtime.block_on(server.pool.place(Class::Route)).unwrap();
+    let second = server.runtime.block_on(server.pool.place(Class::Route)).unwrap();
+    let mut third = pin!(server.pool.place(Class::Route));
+    assert!(poll_once(third.as_mut()).is_pending(), "the route cap is 2");
+    drop(first);
+    let Poll::Ready(Some(third)) = poll_once(third.as_mut()) else { panic!("a freed place goes to the waiting route call") };
+    drop(third);
+    let _after = server.runtime.block_on(server.pool.place(Class::After)).unwrap();
+    let mut capped = pin!(server.pool.place(Class::After));
+    assert!(poll_once(capped.as_mut()).is_pending(), "both places are held");
+    let mut route = pin!(server.pool.place(Class::Route));
+    assert!(poll_once(route.as_mut()).is_pending(), "both places are held");
+    drop(second);
+    assert!(poll_once(capped.as_mut()).is_pending(), "1 after run at one time");
+    assert!(matches!(poll_once(route.as_mut()), Poll::Ready(Some(_))), "the capped after run does not hold the place");
+}
+
+/// Task 13 (review, I1): a raised waiter (2 places) reserves one thread, not each thread. With a job on each of 2 threads
+/// of 2 places, a later route call gets the free place of the second thread. The thread of the raised `after` run takes
+/// no new call, so the run starts when the job there ends.
+#[test]
+fn a_waiting_raised_call_reserves_one_thread_only() {
+    let server = server_with("", PoolSettings { route_calls: 2, ..shared_settings(2, 2) });
+    let first = server.runtime.block_on(server.pool.place(Class::Job)).unwrap();
+    let _second = server.runtime.block_on(server.pool.place(Class::Job)).unwrap();
+    assert_eq!(server.pool.calls_of_shared_for_tests(), [1, 1], "one job on each thread");
+    let mut raised = pin!(server.pool.place_with_memory_for_tests(Class::After, 2 * support::CALL_MEMORY));
+    assert!(poll_once(raised.as_mut()).is_pending(), "no thread has 2 free places");
+    let mut route = pin!(server.pool.place(Class::Route));
+    let Poll::Ready(Some(_route)) = poll_once(route.as_mut()) else { panic!("the second thread takes no route call") };
+    assert_eq!(server.pool.calls_of_shared_for_tests(), [1, 2]);
+    let mut other = pin!(server.pool.place(Class::Route));
+    assert!(poll_once(other.as_mut()).is_pending());
+    drop(first);
+    assert!(poll_once(other.as_mut()).is_pending(), "the reserved thread takes no later call");
+    assert!(matches!(poll_once(raised.as_mut()), Poll::Ready(Some(_))), "the raised run takes its thread");
+}
+
+/// A bundle of the packages `notes` and `crm` with the entry code `notes` and `crm`.
+fn notes_and_crm(notes: &str, crm: &str) -> Bundle {
+    let names = [PackageName::parse("notes").unwrap(), PackageName::parse("crm").unwrap()];
+    let modules = names
+        .iter()
+        .zip([notes, crm])
+        .map(|(name, code)| ferrobase_js::BundleModule { name: ferrobase_js::module_of(name), code: format!("{PRELUDE}{code}"), map: None })
+        .collect();
+    Bundle {
+        modules,
+        packages: names
+            .iter()
+            .map(|name| ferrobase_js::BundlePackage { package: name.clone(), entry: ferrobase_js::module_of(name) })
+            .collect(),
+        access: ferrobase_data::PackageAccess::new(names.iter().map(|name| (name.clone(), Default::default())).collect()),
+        grants: ferrobase_data::PackageGrants::app_code(names.to_vec()),
+        build_id: "route-calls".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
+        step_modules: Default::default(),
+        route_memory: Default::default(),
+    }
+}
+
+/// Task 11 (round 3, I1): a stream call that can never run (its weight is above the stream cap, at a route cap above 1)
+/// gets 503 at once. It does not wait, so it does not hold the stream class: a stream call of 1 place that comes after
+/// it starts at once. The timer is held, so a call that waits would wait for ever.
+#[test]
+fn an_unservable_stream_call_is_503_at_once_and_holds_no_one() {
+    // A module string of 7 MiB in each package gives a loaded size of about 16 MiB: 80 MiB / (16 + 20) MiB = 2 places.
+    let big = "const big = 'b'.repeat(7 << 20)\nroutes.get('/size', async () => new Response(`${big.length}`))\n";
+    let mut two = notes_and_crm(&format!("{big}{STREAM_GATES}"), &format!("{big}{STREAM_GATES}"));
+    two.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let settings = PoolSettings { route_calls: 2, idle_runtimes: 0, shared_thread_memory_bytes: 80 * 1024 * 1024, ..shared_settings(1, 4) };
+    let server = server_of(two, settings, TestTimer::held());
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "the runtime is loaded");
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    let waits = RouteLimits { wait: Duration::from_secs(5), ..limits() };
+    let pool = server.pool.clone();
+    let heavy = server.request("GET", "/gate/c11h", Some(alice()), None);
+    let heavy = ferrobase_log::spawn_on(server.runtime.handle(), async move { pool.route(heavy, waits).await });
+    let heavy = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, heavy).await });
+    server.pool.open_for_tests("c11h");
+    let heavy = heavy.map(|answer| answer.map(error_of));
+    assert!(matches!(&heavy, Ok(Ok((503, code, ..))) if code == "server_busy"), "the call of 2 places is 503 at once: {heavy:?}");
+    assert_eq!(server.pool.counts().waiting_calls, 0, "the call of 2 places waits for nothing");
+    let light = server.request_in("crm", "GET", "/gate/c11l", Some(alice()), None);
+    let pool = server.pool.clone();
+    let light = ferrobase_log::spawn_on(server.runtime.handle(), async move { pool.route(light, waits).await });
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    server.pool.open_for_tests("c11l");
+    let light = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, light).await.expect("an answer").unwrap() });
+    assert_eq!(head(&server, light).0, 200, "the stream call of 1 place");
+}
+
+/// Task 11: a package whose stream routes cannot run on this pool (their weight is above the stream cap) gets one warn
+/// line at the load. It names the package, the weight, the stream cap, the route cap and the places. A package with the
+/// same memory and no stream route gets none.
+#[test]
+fn a_package_whose_stream_routes_cannot_run_gets_one_warn_line_at_the_load() {
+    let code = format!("const big = 'b'.repeat(7 << 20)\n{STREAM_GATES}\nroutes.get('/size', async () => new Response(`${{big.length}}`))");
+    let mut raised = bundle(&format!("{PRELUDE}{code}"));
+    raised.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let settings = PoolSettings { route_calls: 2, idle_runtimes: 0, shared_thread_memory_bytes: 80 * 1024 * 1024, ..shared_settings(1, 4) };
+    let server = server_of(raised, settings.clone(), TestTimer::held());
+    let lines = server.events.named("stream_routes_unservable");
+    assert_eq!(lines.len(), 1, "{:?}", server.events.all());
+    let fields = ["package", "weight", "stream_cap", "route_cap", "places"].map(|name| lines[0].field(name).unwrap_or("-"));
+    assert_eq!(fields, ["notes", "2", "1", "2", "2"]);
+    assert_eq!(lines[0].level, tracing::Level::WARN);
+    let mut no_stream = bundle(&format!("{PRELUDE}routes.get('/ping', async () => new Response('pong'))"));
+    no_stream.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let plain = server_of(no_stream, settings, TestTimer::held());
+    assert_eq!(plain.events.named("stream_routes_unservable").len(), 0, "a package with no stream route");
+}
+
+/// Task 11: the route cap is at most half of the places that the threads give at the loaded size, so that `after` runs
+/// and jobs keep the other half. A bundle of about 19 MiB on a thread of 8 places at loaded 0 gives 4 places (176 MiB /
+/// (19 + 20) MiB): 2 route calls run though `route_calls` is 4.
+#[test]
+fn the_route_cap_keeps_half_of_the_places_at_a_large_loaded_size() {
+    let code = format!(
+        "const big = 'b'.repeat(18 << 20)\n{STREAM_GATES}\nroutes.get('/hold/:name', async (_request, ctx) => {{ await __test.wait(ctx.params.name); return new Response(String(big.length)) }})"
+    );
+    let server = server_with(&code, PoolSettings { route_calls: 4, idle_runtimes: 0, ..settings() });
+    let mut calls = Vec::new();
+    for (index, name) in ["c11h0", "c11h1"].iter().enumerate() {
+        calls.push(server.spawn_route(server.request("GET", &format!("/hold/{name}"), Some(alice()), None)));
+        wait_for(&server.pool, move |counts| counts.shared_calls == index + 1);
+    }
+    let (status, code, ..) = error_of(server.route("GET", "/hold/c11h2", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"), "a third route call at 4 places");
+    for name in ["c11h0", "c11h1"] {
+        server.pool.open_for_tests(name);
+    }
+    for call in calls {
+        let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+        assert_eq!(head(&server, answer).0, 200);
+    }
 }
 
 /// R13.
@@ -1373,7 +1709,7 @@ fn a_caught_out_of_memory_of_a_sync_encode_still_ends_the_call() {
     );
     let small = server_with(&code, memory_settings(16 * 1024 * 1024));
     let (status, code_text, ..) = error_of(small.route("GET", "/wide", Some(alice())));
-    assert_eq!((status, code_text.as_str()), (500, "server_error"));
+    assert_eq!((status, code_text.as_str()), (500, "out_of_memory"));
     assert_eq!(small.count("_kv"), 1, "the text was made before the encode");
     let failed = small.events.named("route_failed");
     assert_eq!(failed.len(), 1, "{:?}", small.events.all());

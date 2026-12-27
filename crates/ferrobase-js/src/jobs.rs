@@ -791,7 +791,8 @@ async fn place_of(inner: &Inner, job: Option<&ClaimedJob>) -> Option<(Place, Poo
                 PlaceWait::Place(place) => return Some((place, key)),
                 // A swap ended the threads of the generation that the wait named: the next wait names the current one.
                 PlaceWait::Gone => continue,
-                PlaceWait::Closed => {}
+                // Only a `stream` route call is refused.
+                PlaceWait::Closed | PlaceWait::Refused => {}
             },
         }
         if Arc::ptr_eq(&inner.pool(), &pool) {
@@ -1405,7 +1406,8 @@ async fn larger_after_place(pool: &Arc<Pool>, memory: usize) -> Option<Place> {
             PlaceWait::Place(place) => return Some(place),
             // A swap ended the threads of the generation that the wait named: the next wait names the current one.
             PlaceWait::Gone => {}
-            PlaceWait::Closed => return None,
+            // Only a `stream` route call is refused.
+            PlaceWait::Closed | PlaceWait::Refused => return None,
         }
     }
 }

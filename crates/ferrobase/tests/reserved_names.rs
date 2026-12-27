@@ -106,6 +106,7 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_seed_runs",
     "_seeded",
     "_session_seq",
+    "_user_tags",
     "_sessions",
     "_settings",
     "_signing_keys",

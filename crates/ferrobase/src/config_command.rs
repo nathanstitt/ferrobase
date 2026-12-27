@@ -388,10 +388,10 @@ async fn installed_packages(common: &ConfigCommon) -> Vec<Package> {
 async fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
     let packages = installed_packages(common).await;
     match entries(common, registry, &packages) {
-        Ok(mut entries) => {
+        Ok((mut entries, stream_notes)) => {
             let unread = apply_stored(&mut entries, common, registry).await;
             // Exit 0 and read-only still: the defaults of a typo in `--data` look like a live configuration.
-            let stderr = if common.data.exists() {
+            let mut stderr = if common.data.exists() {
                 String::new()
             } else {
                 format!(
@@ -399,6 +399,7 @@ async fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
                     printable_lines(&common.data.display().to_string())
                 )
             };
+            stderr.push_str(&stream_notes);
             match unread {
                 None => Outcome { code: 0, stdout: render(&entries, common.json), stderr },
                 Some(error) => unread_outcome(&entries, &error, common.json, stderr),
@@ -450,7 +451,8 @@ struct Defaults {
     backup_dir: std::path::PathBuf,
 }
 
-fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> anyhow::Result<Vec<Entry>> {
+/// The entries of `show`, and the notes about the stream routes of the packages (`stream_notes`).
+fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> anyhow::Result<(Vec<Entry>, String)> {
     // The keys of the installed packages, as a start adds them: `GET operator/settings` lists the same keys.
     let mut registry = registry.clone();
     for package in packages {
@@ -465,7 +467,39 @@ fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> 
     let layers = serve_settings::layers(&common.data, common.app.as_deref(), None, &start)?;
     serve_settings::check(&layers, registry)?;
     let auth = AuthSettings::load(&layers, registry).map_err(|error| anyhow::anyhow!(error.message))?;
-    entries_of(&layers, registry, &common.data, auth, packages)
+    let notes = stream_notes(&layers, registry, packages)?;
+    Ok((entries_of(&layers, registry, &common.data, auth, packages)?, notes))
+}
+
+/// One note for each JS package whose `routeMemoryMb` gives a `stream` call more places than the stream cap of these
+/// settings at each loaded size: each call of its stream routes gets 503. `show` does not load the code, so it knows
+/// neither the loaded size nor the stream routes. It checks the two ends: the loaded size 0 (the most places) and
+/// `loadedMemoryMaxMb` (the fewest). The caps grow with the places, so a call that is refused at both ends (with a route
+/// cap above 1 at both) is refused at each size between them. At 1 place a large call runs alone, so a server that can
+/// have 1 place gets no note. The start writes a `warn` line at the real loaded size (`stream_routes_unservable`).
+fn stream_notes(layers: &Layers, registry: &Registry, packages: &[Package]) -> anyhow::Result<String> {
+    let pool = serve_settings::server_code_of(ServerCodeFlags::default(), layers, registry)?.pool();
+    let (most, fewest) = (pool.places_at_loaded(0), pool.places_at_loaded(pool.runtime.loaded_memory_max_bytes));
+    let mut notes = String::new();
+    for package in packages.iter().filter(|package| package.rust().is_none()) {
+        let Some(mb) = package.manifest.route_memory_mb else { continue };
+        let memory = usize::try_from(mb).unwrap_or(usize::MAX).saturating_mul(1024 * 1024);
+        let (high, low) = (pool.stream_fit(memory, most), pool.stream_fit(memory, fewest));
+        if !high.servable() && !low.servable() {
+            notes.push_str(&format!(
+                "note: the stream routes of the package {} get 503 on this server: a call takes {} places (routeMemoryMb), and the stream cap is {} to {} (route cap {} to {}, {} to {} places, from loadedMemoryMaxMb to the loaded size 0)\n",
+                printable_lines(package.name.as_str()),
+                high.weight,
+                low.stream_cap,
+                high.stream_cap,
+                low.route_cap,
+                high.route_cap,
+                low.places,
+                high.places
+            ));
+        }
+    }
+    Ok(notes)
 }
 
 /// The entries of `layers`, which the caller has checked, with the settings of auth `auth` of those layers.
@@ -640,6 +674,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "shard.org.runtimeMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().runtime_memory_mb)),
         "shard.org.sharedCallMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().shared_call_memory_mb)),
         "shard.org.sharedThreadMemoryMb" => plain(json!(crate::shard_settings::OrgSizes::default().shared_thread_memory_mb)),
+        "shard.org.loadedMemoryMaxMb" => plain(json!(crate::shard_settings::OrgSizes::default().loaded_memory_max_mb)),
         "shard.org.readers" => plain(json!(crate::shard_settings::OrgSizes::default().readers)),
         "serverCode.writeRuntimes" => derived(json!(code.write_runtimes)),
         "serverCode.sharedThreads" => derived(json!(code.shared_threads)),
@@ -651,6 +686,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.sharedThreadMemoryMb" => plain(json!(code.shared_thread_memory_mb)),
         // It follows `serverCode.sharedCallMemoryMb` and `serverCode.sharedThreadMemoryMb` (ruling 16 of user-sql-read).
         "serverCode.callMemoryMaxMb" => derived(json!(code.call_memory_max_mb)),
+        "serverCode.loadedMemoryMaxMb" => plain(json!(code.loaded_memory_max_mb)),
         "serverCode.sharedTurnLimitMs" => plain(millis(code.shared_turn_limit)),
         "serverCode.sharedIdleRuntimes" => plain(json!(code.shared_idle_runtimes)),
         "serverCode.runtimeLoadLimitMs" => plain(millis(code.runtime_load_limit)),
@@ -674,6 +710,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "writes.maxChangeBytes" => plain(json!(code.max_change_bytes)),
         "routes.streamLimitMb" => plain(json!(code.route_stream_limit_mb)),
         "routes.streamLimitMs" => plain(millis(code.route_stream_limit)),
+        // At most `routes.calls`.
+        "routes.streamCalls" => derived(json!(code.route_stream_calls)),
+        "routes.streamGraceMs" => plain(millis(code.route_stream_grace)),
+        "routes.streamMinBytesPerSecond" => plain(json!(code.route_stream_min_rate)),
         "fetch.allowCidr" => plain(json!(code.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>())),
         "fetch.calls" => plain(json!(code.fetch_calls)),
         "fetch.connections" => plain(json!(code.fetch_connections)),

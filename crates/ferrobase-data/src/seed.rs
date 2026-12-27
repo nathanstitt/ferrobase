@@ -49,12 +49,14 @@ pub enum SeedStart {
     Fixed,
     /// UTC noon of the UTC day of the run.
     Today,
+    /// The system time of the run (`seed.clock = now`).
+    Now,
     /// UTC noon of a day: its number of days since 1970-01-01 (`seed.clock = YYYY-MM-DD`).
     Day(i64),
 }
 
 impl SeedStart {
-    /// `SEED_EPOCH_MS` for `Fixed`; UTC noon of the UTC day of `system_now_ms` for `Today`; UTC noon of the day for `Day`.
+    /// `system_now_ms` for `Now`; `SEED_EPOCH_MS` for `Fixed`; UTC noon of the UTC day of `system_now_ms` for `Today`; UTC noon of the day for `Day`.
     ///
     /// Noon and not midnight: at UTC noon the local date is the same day from UTC−11 to UTC+11, so a test that reads its
     /// local date sees the day of the setting.
@@ -62,6 +64,7 @@ impl SeedStart {
     pub fn start_ms(self, system_now_ms: i64) -> i64 {
         let day = match self {
             SeedStart::Fixed => return SEED_EPOCH_MS,
+            SeedStart::Now => return system_now_ms,
             SeedStart::Today => system_now_ms.div_euclid(DAY_MS),
             SeedStart::Day(days) => days,
         };

@@ -995,8 +995,9 @@ fn used_mb(table: &Table) -> u64 {
 }
 
 /// The memory that an org of the sizes `sizes` and the supervisor settings `set` counts, in MiB: the need of its pool
-/// (`memory::pool_need_bytes`), one runtime of each write runtime and, on each shared thread, one call place for each
-/// idle runtime that the org keeps (at least 1, at most the places of the thread). It counts limits, not use (ruling 12).
+/// (`memory::pool_need_bytes_at`), one runtime of each write runtime and, on each shared thread, one call place for each
+/// idle runtime that the org keeps (at least 1; no more than the thread holds at this size). Each counted runtime has the most
+/// loaded size (`shard.org.loadedMemoryMaxMb`; G148). It counts limits, not use (ruling 12).
 fn need_mb(sizes: &OrgSizes, set: &BTreeMap<String, String>) -> u64 {
     const MIB: usize = 1024 * 1024;
     let pool = ferrobase_js::PoolSettings {
@@ -1011,7 +1012,8 @@ fn need_mb(sizes: &OrgSizes, set: &BTreeMap<String, String>) -> u64 {
         idle_runtimes: idle_runtimes_of(set),
         ..ferrobase_js::PoolSettings::default()
     };
-    crate::memory::pool_need_bytes(&pool).div_ceil(1024 * 1024)
+    let loaded_max = sizes.loaded_memory_max_mb.saturating_mul(MIB);
+    crate::memory::pool_need_bytes_at(&pool, loaded_max).div_ceil(1024 * 1024)
 }
 
 /// The idle runtimes that an org keeps on each shared thread, as the check of an open can know them:
@@ -1478,19 +1480,36 @@ mod tests {
     }
 
     /// Ruling 12 and g105: the need of an org of the default sizes: 2 write runtimes of 64 MiB, and on its one shared
-    /// thread (4 places of 20 MiB) one call place for each idle runtime that it keeps, at least 1 and at most 4. Each
-    /// runtime also counts the growth cap, a quarter of its call memory (G125): 80 and 20 MiB. The kept
-    /// count is `serverCode.sharedIdleRuntimes` of the supervisor's `set` (the router pins 2), else the core's default 2.
+    /// thread one call place for each idle runtime that it keeps, at most the memory of the thread, and at least one
+    /// place. Each runtime also counts the growth cap, a quarter of its call memory (G125), and the most loaded size of a
+    /// runtime, 60 MiB (G148): 140 and 80 MiB. A loaded size below the most one gives smaller places, so the count does
+    /// not stop at the places of this size. The kept count is `serverCode.sharedIdleRuntimes` of the supervisor's `set`
+    /// (the router pins 2), else the core's default 2.
     #[test]
     fn the_need_of_an_org_counts_its_idle_runtimes() {
         let set = |value: &str| BTreeMap::from([("serverCode.sharedIdleRuntimes".to_string(), value.to_string())]);
         let sizes = OrgSizes::default();
-        assert_eq!(need_mb(&sizes, &BTreeMap::new()), 2 * 80 + 2 * 20, "no value in set: the core's default of 2");
-        assert_eq!(need_mb(&sizes, &set("2")), 2 * 80 + 2 * 20, "the router's pin");
-        assert_eq!(need_mb(&sizes, &set("0")), 2 * 80 + 20, "no idle runtime: still the place of one call");
-        assert_eq!(need_mb(&sizes, &set("3")), 2 * 80 + 3 * 20);
-        assert_eq!(need_mb(&sizes, &set("9")), 2 * 80 + 4 * 20, "no more than the 4 places of the thread");
-        assert_eq!(need_mb(&sizes, &set("x")), 2 * 80 + 2 * 20, "a value that is not a number (the boot refuses it): the default");
+        // The 80 MiB thread is one place of 80 MiB.
+        assert_eq!(need_mb(&sizes, &BTreeMap::new()), 2 * 140 + 80, "no value in set: the core's default of 2");
+        assert_eq!(need_mb(&sizes, &set("9")), 2 * 140 + 80, "no more than the one place of the thread");
+        // A thread of 320 MiB holds 4 places.
+        let wide = OrgSizes { shared_thread_memory_mb: 320, ..OrgSizes::default() };
+        assert_eq!(need_mb(&wide, &BTreeMap::new()), 2 * 140 + 2 * 80, "no value in set: the core's default of 2");
+        assert_eq!(need_mb(&wide, &set("2")), 2 * 140 + 2 * 80, "the router's pin");
+        assert_eq!(need_mb(&wide, &set("0")), 2 * 140 + 80, "no idle runtime: still the place of one call");
+        assert_eq!(need_mb(&wide, &set("3")), 2 * 140 + 3 * 80);
+        assert_eq!(need_mb(&wide, &set("9")), 2 * 140 + 4 * 80, "no more than the 4 places of the thread");
+        assert_eq!(need_mb(&wide, &set("x")), 2 * 140 + 2 * 80, "a value that is not a number (the boot refuses it): the default");
+        // Runtimes of 8 MiB have places of 28 MiB, so a thread of 150 MiB keeps all 4.
+        let low = OrgSizes { shared_thread_memory_mb: 150, ..OrgSizes::default() };
+        assert_eq!(need_mb(&low, &set("4")), 2 * 140 + 150, "4 idle runtimes of a size below the most one");
+        let part = OrgSizes { shared_thread_memory_mb: 200, ..OrgSizes::default() };
+        assert_eq!(need_mb(&part, &set("9")), 2 * 140 + 200, "at most the memory of the thread");
+        let smaller = OrgSizes { loaded_memory_max_mb: 20, ..OrgSizes::default() };
+        assert_eq!(need_mb(&smaller, &set("2")), 2 * 100 + 2 * 40, "a smaller most loaded size counts less");
+        // A place of 40 MiB above a thread of 16 MiB (a start refuses it): the thread and one load, 36 MiB.
+        let small = OrgSizes { shared_thread_memory_mb: 16, loaded_memory_max_mb: 20, ..sizes };
+        assert_eq!(need_mb(&small, &set("2")), 2 * 100 + 36, "at most the thread and one load in progress");
     }
 
     /// The Task 5 ruling I2: the total only grows, and a flush that comes late adds nothing twice.

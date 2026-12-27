@@ -272,3 +272,16 @@ impl Calls for LiveCalls {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// G125: the `callResult` of a function that ran out of memory has its own code and a fixed message, and keeps no
+    /// text of the server.
+    #[test]
+    fn a_call_out_of_memory_answers_out_of_memory() {
+        let failure = RpcFailure { error: Box::new(CallError::OutOfMemory), seq: None, session_ended: false };
+        assert_eq!(error_of(&failure), ErrorBody::new("out_of_memory", "the call ran out of memory".to_string()));
+    }
+}

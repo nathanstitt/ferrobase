@@ -295,7 +295,8 @@ hooks.after('notes/notes', 'create', async ({ record, seq, run, db }: AfterCreat
     await full.transaction(async (tx: Tx) => tx.get('notes/notes', record.id))
     const key: string = run.id
     const attempt: number = run.attempt
-    log.info('notes.after', 'made', { seq, key, attempt })
+    const committedAt: number = run.committedAt
+    log.info('notes.after', 'made', { seq, key, attempt, committedAt })
 })
 hooks.after('notes/notes', 'update', ({ record, old, origin, run }: AfterUpdateContext<'notes/notes'>) => {
     // A user delete reassigns rows: no message for each of them.
@@ -429,7 +430,11 @@ routes.post('/convert', async (request) => {
     const sheet = await convert.write({ sheets: [] }, { format: 'xlsx' })
     const text: string = (await convert.text(docx, { format: 'docx' })).text
     const notes = kept.map((warning) => `${warning.target}: ${warning.message}`)
-    return Response.json({ pdf: pdf.length, notes, written: written.length, sheet: sheet.bytes.length, text })
+    // With `store`, the answer is the stored file, not its bytes.
+    const stored = await convert.file(docx, { from: 'docx', to: 'pdf', store: { name: 'out.pdf' } })
+    const storedId: string = stored.file.id
+    const unnamed: number = (await convert.file(docx, { from: 'docx', to: 'pdf', store: {} })).file.size
+    return Response.json({ pdf: pdf.length, notes, written: written.length, sheet: sheet.bytes.length, text, storedId, unnamed })
 })
 
 // A data step of a migration: `sql` only, with the package and the migration.
