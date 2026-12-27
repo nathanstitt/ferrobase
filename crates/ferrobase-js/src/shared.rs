@@ -951,9 +951,17 @@ impl Threads {
     /// of arrival number `arrival` gets no slot that an earlier waiter is owed (`claimed`), so a waiting `after` run or
     /// job of 1 place starts, at the latest, when the calls that held or waited for places at the start of its wait have
     /// ended.
-    /// `None` for a caller that waits for no claim: one at the head of its class, which waited before, and one that a
-    /// call with a place waits for (`holds_a_place`).
-    fn choose(&self, state: &State, class: Class, only: Option<u64>, weight: usize, arrival: Option<u64>) -> Option<usize> {
+    /// `None` for a caller at the head of its class, which waited before. A caller that a call with a place waits for
+    /// (`slot_of_holder`) waits for no claim on the slot `holder` of that call, and for each claim on the other slots.
+    fn choose(
+        &self,
+        state: &State,
+        class: Class,
+        only: Option<u64>,
+        weight: usize,
+        arrival: Option<u64>,
+        holder: Option<usize>,
+    ) -> Option<usize> {
         // A serial pool (a fresh seed run) runs one call at a time, of any class: the seed gives the same rows only if no
         // two calls draw ids or time in an order that the scheduler picks (ruling 32).
         if self.serial && state.slots.iter().any(|(_, slot)| slot.calls > 0) {
@@ -973,7 +981,7 @@ impl Threads {
             if slot.places.saturating_add(kept).saturating_add(weight.min(capacity)) > capacity {
                 continue;
             }
-            if arrival.is_some_and(|arrival| self.claimed(state, index, arrival, route_cap)) {
+            if holder != Some(index) && arrival.is_some_and(|arrival| self.claimed(state, index, arrival, route_cap)) {
                 continue;
             }
             if best.is_none_or(|(_, places)| slot.places < places) {
@@ -1256,15 +1264,16 @@ async fn hold_end(shared: Arc<Shared>, end: Instant) {
 }
 
 tokio::task_local! {
-    /// The pool (the address of its `Shared`) of the call that the task runs on a place. A service that the call waits
-    /// for runs in the same task (`side.rs`): a place that it asks for, for example for a registry entry, must not wait
-    /// for a claim, because the claim can wait for the place of this call.
-    static HOLDER: usize;
+    /// The pool (the address of its `Shared`) and the slot of the call that the task runs on a place. A service that the
+    /// call waits for runs in the same task (`side.rs`): a place that it asks for on that slot, for example for a
+    /// registry entry, must not wait for a claim, because the claim can wait for the place of this call. A claim on
+    /// another slot waits for no place of this call, so it applies.
+    static HOLDER: (usize, usize);
 }
 
-/// True in the task of a call that holds a place of the pool `shared`.
-fn holds_a_place(shared: &Arc<Shared>) -> bool {
-    HOLDER.try_with(|pool| *pool == Arc::as_ptr(shared).addr()).unwrap_or(false)
+/// The slot of the place that the call of this task holds in the pool `shared`; `None` in each other task.
+fn slot_of_holder(shared: &Arc<Shared>) -> Option<usize> {
+    HOLDER.try_with(|&(pool, slot)| (pool == Arc::as_ptr(shared).addr()).then_some(slot)).ok().flatten()
 }
 
 /// How one attempt of a call on a thread ended.
@@ -1323,7 +1332,7 @@ async fn wait_for_place<'a>(
     let threads = &shared.threads;
     let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
     let weight = threads.weight(memory);
-    let nested = holds_a_place(shared);
+    let holder = slot_of_holder(shared);
     let mut arrival: Option<u64> = None;
     loop {
         let notified = threads.changed.notified();
@@ -1350,7 +1359,7 @@ async fn wait_for_place<'a>(
                 return PlaceWait::Refused;
             }
             if in_order(&state, class, head, arrival)
-                && let Some(slot) = threads.choose(&state, class, only, weight, (!head && !nested).then_some(arrival))
+                && let Some(slot) = threads.choose(&state, class, only, weight, (!head).then_some(arrival), holder)
                 && let Some(thread) = state.slots[slot].thread.clone()
             {
                 state.slots[slot].calls += 1;
@@ -1823,7 +1832,8 @@ impl Place {
         let start_by = end_after(first, call.wall_limit);
         let mut limit = CallLimit::new(shared.clone(), call.wall_limit, start_by);
         loop {
-            match HOLDER.scope(Arc::as_ptr(&shared).addr(), self.attempt(&call, start_by, &mut limit)).await {
+            let holder = (Arc::as_ptr(&shared).addr(), self.slot);
+            match HOLDER.scope(holder, self.attempt(&call, start_by, &mut limit)).await {
                 Attempt::Ended(result) => return result,
                 Attempt::NotStarted => {
                     let class = self.class;

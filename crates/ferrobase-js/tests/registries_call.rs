@@ -173,6 +173,43 @@ registries.provide('test.greeters', async () => { await __test.wait('t13e'); ret
     assert!(matches!(raised.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Some(_))), "then the raised job");
 }
 
+/// Task 13 (re-review, I3): the pass of a consumer is for its own thread only. A raised `after` run (2 places) reserves
+/// thread A, which holds an earlier job. A consumer on thread B calls a registry: its entry takes the free place of B,
+/// not the free place of A, so the run starts when the earlier job of A ends. Else the entries of route calls that do
+/// not stop fill A again and again, and the run never starts.
+#[test]
+fn the_registry_entry_of_a_consumer_takes_no_place_of_a_thread_that_a_raised_run_reserves() {
+    let server = server_with(
+        "import { mail } from 'ferrobase:server'
+jobs.define('consume', async () => {
+    await __test.wait('t13c')
+    return (await mail.send({ to: 'a@b.example', subject: 's', text: 't' })).recipients
+})
+registries.provide('test.greeters', async () => { await __test.wait('t13e'); return { greeting: 'x' } })",
+        PoolSettings { registries: test_registries::catalogue().unwrap(), registry_calls: 2, ..shared_settings(2, 2) },
+    );
+    server.pool.attach_mail(Arc::new(ConsumerMail(Arc::downgrade(&server.pool))));
+    let earlier = server.runtime.block_on(server.pool.place(Class::Job)).unwrap();
+    let pool = server.pool.clone();
+    let consumer = ferrobase_log::spawn_on(server.runtime.handle(), async move { pool.run_for_tests("consume", "null").await });
+    server.pool.wait_for_requests_for_tests("wait:t13c", 1);
+    assert_eq!(server.pool.calls_of_shared_for_tests(), [1, 1], "the earlier job on thread A, the consumer on thread B");
+    let _in = server.runtime.enter();
+    let mut raised = pin!(server.pool.place_with_memory_for_tests(Class::After, 2 * support::CALL_MEMORY));
+    assert!(raised.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(), "no thread has 2 free places");
+    server.pool.open_for_tests("t13c");
+    wait_for(&server.pool, |counts| counts.shared_calls == 3);
+    assert_eq!(server.pool.calls_of_shared_for_tests(), [1, 2], "the entry takes the free place of the consumer's thread");
+    drop(earlier);
+    let Poll::Ready(Some(place)) = raised.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("the raised run did not start when the earlier job of its thread ended")
+    };
+    server.pool.open_for_tests("t13e");
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, consumer).await.expect("an answer").unwrap() });
+    assert_eq!(answer, Ok("1".to_string()));
+    drop(place);
+}
+
 /// P1 (spec 6.6, test 2).
 #[test]
 fn the_consumer_gets_one_outcome_for_each_entry_in_registration_order_and_a_throw_fails_one_entry_only() {
