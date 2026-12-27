@@ -658,14 +658,18 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
 
     // A call of a bearer route; after `token_expired`, one more with a new token.
-    // `sending` runs once the token is here, before the first request: the session then is the one of the call.
+    // `sending` runs once the token is here, before the first request: the session then is the one of the call. A call
+    // with `sending` is not sent when a sign-in or a sign-out came meanwhile: `sending` would read the later session.
     async function authed(request: RouteRequest, sending?: () => void): Promise<unknown> {
         const began = generation
         const token = await accessToken()
         if (token === null) {
             throw noToken(began)
         }
-        sending?.()
+        if (sending !== undefined) {
+            if (began !== generation) throw noToken(began)
+            sending()
+        }
         try {
             return await route({ ...request, bearer: token })
         } catch (error) {

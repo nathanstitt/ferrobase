@@ -1684,6 +1684,33 @@ describe('an account delete and the browser storage (G147)', () => {
         }
     })
 
+    // The delete starts after each number of microtasks of the sign-in of u2: one of them lets that sign-in end between
+    // the read of u1's token and the step before the request. Each request must delete only what its bearer names.
+    it('a delete takes the user and tag of the token that it sends, wherever the sign-in of another user stands', async () => {
+        const wrong: number[] = []
+        try {
+            for (let ticks = 0; ticks < 200; ticks += 1) {
+                const { server, fake, tab } = browser()
+                const auth = tab()
+                await auth.signIn('a', 'pw')
+                const session = stubSession()
+                session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'u2'))
+                server.next = answer('u2', 's2')
+                const signing = auth.signIn('b', 'pw')
+                for (let tick = 0; tick < ticks; tick += 1) await null
+                await Promise.allSettled([auth.deleteAccount(), signing])
+                await written()
+                const bearer = fake.seen.find((request) => request.url.endsWith('/api/auth/me'))?.bearer
+                const left = bearer === undefined ? inflight('u1', 'u2') : inflight(bearer === `Bearer ${answer('u1', 's1').accessToken}` ? 'u2' : 'u1')
+                if ([...session.values()].join() !== left) wrong.push(ticks)
+                vi.unstubAllGlobals()
+            }
+        } finally {
+            vi.unstubAllGlobals()
+        }
+        expect(wrong).toEqual([])
+    })
+
     it('a delete that answers while the sign-in of another user writes its stores does not drop that sign-in', async () => {
         try {
             const { server, tab, plainStorage } = browser()
