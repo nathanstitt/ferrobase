@@ -124,12 +124,19 @@ fn show_names_a_package_whose_stream_routes_cannot_run() {
     assert_eq!(
         notes,
         [
-            "note: the stream routes of the package withkeys get 503 on this server: a call takes 2 places (routeMemoryMb), the stream cap is 1, the route cap is 2 and the places are 4 (at most, at the loaded size 0)"
+            "note: the stream routes of the package withkeys get 503 on this server: a call takes 2 places (routeMemoryMb), and the stream cap is 1 to 1 (route cap 2 to 2, 2 to 4 places, from loadedMemoryMaxMb to the loaded size 0)"
         ],
         "{stderr}"
     );
+    // The default thread: the call fits the stream cap.
     config(&data, "[serverCode]\nsharedThreads = 1\n");
     let output = show_with(&data, &extra, &[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("stream routes"), "{}", String::from_utf8_lossy(&output.stderr));
+    // The org of a shard: at loadedMemoryMaxMb 60 the thread has 1 place, and a call of 2 places runs alone there.
+    config(&data, "[serverCode]\nsharedThreads = 1\nsharedThreadMemoryMb = 80\nloadedMemoryMaxMb = 60\n");
+    let output = show_with(&data, &extra, &[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("stream routes"), "{}", String::from_utf8_lossy(&output.stderr));
 }
 

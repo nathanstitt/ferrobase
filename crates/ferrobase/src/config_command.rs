@@ -471,24 +471,31 @@ fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> 
     Ok((entries_of(&layers, registry, &common.data, auth, packages)?, notes))
 }
 
-/// One note for each JS package whose `routeMemoryMb` is above the stream cap of these settings at the loaded size 0
-/// (the most places): each call of its stream routes gets 503. The start writes a `warn` line with the real loaded size
-/// (`stream_routes_unservable`); `show` does not load the code, so it knows neither the loaded size nor the stream routes.
+/// One note for each JS package whose `routeMemoryMb` gives a `stream` call more places than the stream cap of these
+/// settings at each loaded size: each call of its stream routes gets 503. `show` does not load the code, so it knows
+/// neither the loaded size nor the stream routes. It checks the two ends: the loaded size 0 (the most places) and
+/// `loadedMemoryMaxMb` (the fewest). The caps grow with the places, so a call that is refused at both ends (with a route
+/// cap above 1 at both) is refused at each size between them. At 1 place a large call runs alone, so a server that can
+/// have 1 place gets no note. The start writes a `warn` line at the real loaded size (`stream_routes_unservable`).
 fn stream_notes(layers: &Layers, registry: &Registry, packages: &[Package]) -> anyhow::Result<String> {
     let pool = serve_settings::server_code_of(ServerCodeFlags::default(), layers, registry)?.pool();
-    let places = pool.places_at_loaded(0);
+    let (most, fewest) = (pool.places_at_loaded(0), pool.places_at_loaded(pool.runtime.loaded_memory_max_bytes));
     let mut notes = String::new();
     for package in packages.iter().filter(|package| package.rust().is_none()) {
         let Some(mb) = package.manifest.route_memory_mb else { continue };
-        let fit = pool.stream_fit(usize::try_from(mb).unwrap_or(usize::MAX).saturating_mul(1024 * 1024), places);
-        if !fit.servable() {
+        let memory = usize::try_from(mb).unwrap_or(usize::MAX).saturating_mul(1024 * 1024);
+        let (high, low) = (pool.stream_fit(memory, most), pool.stream_fit(memory, fewest));
+        if !high.servable() && !low.servable() {
             notes.push_str(&format!(
-                "note: the stream routes of the package {} get 503 on this server: a call takes {} places (routeMemoryMb), the stream cap is {}, the route cap is {} and the places are {} (at most, at the loaded size 0)\n",
+                "note: the stream routes of the package {} get 503 on this server: a call takes {} places (routeMemoryMb), and the stream cap is {} to {} (route cap {} to {}, {} to {} places, from loadedMemoryMaxMb to the loaded size 0)\n",
                 printable_lines(package.name.as_str()),
-                fit.weight,
-                fit.stream_cap,
-                fit.route_cap,
-                fit.places
+                high.weight,
+                low.stream_cap,
+                high.stream_cap,
+                low.route_cap,
+                high.route_cap,
+                low.places,
+                high.places
             ));
         }
     }
