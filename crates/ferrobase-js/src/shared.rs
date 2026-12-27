@@ -528,6 +528,9 @@ struct Claim {
     weight: usize,
     /// True at the head of its class.
     head: bool,
+    /// The one slot that a raised caller (`weight` above 1) reserves (`Threads::aim`); `None` while no slot can run it,
+    /// and for a caller of 1 place.
+    target: Option<usize>,
 }
 
 /// Arrival order in a class: a caller waits behind the calls at the head of its class and behind a raised call of its
@@ -924,25 +927,42 @@ impl Threads {
         wanted(slot, claim.only) && kept.saturating_add(claim.weight.min(capacity)) <= capacity
     }
 
+    /// Gives each raised claim its target: of the slots where it could run, the one with the fewest places taken (the
+    /// lowest number at a tie). A claim gets it at its first poll and keeps it: a target that moved to a thread with fewer
+    /// places could reach one that took later calls while it was not reserved, with no end. It gets another slot only
+    /// when its own can never run it (its generation is not wanted or ended, or kept runtimes leave too few places); a
+    /// slot whose new thread loads stays.
+    fn aim(&self, state: &mut State) {
+        let State { claims, slots, .. } = state;
+        for claim in claims.values_mut().filter(|claim| claim.weight > 1) {
+            let wish = *claim;
+            let keeps = wish
+                .target
+                .and_then(|number| slots.get(number))
+                .is_some_and(|slot| if slot.thread.is_some() { self.could_run(slot, wish) } else { wanted(slot, wish.only) && !slot.old });
+            if !keeps {
+                claim.target = slots
+                    .iter()
+                    .filter(|(_, slot)| self.could_run(slot, wish))
+                    .min_by_key(|(number, slot)| (slot.places, *number))
+                    .map(|(number, _)| number);
+            }
+        }
+    }
+
     /// True when a caller that is not a route call, and that waits since before `arrival`, is owed the next free places
     /// of the slot `number`. Without this, route calls that do not stop take each place of a small pool (2 places, route
     /// cap 2) before an `after` run or a job that waits. A waiter that its class cap or the order in its class stops, or
     /// that could run on no such slot, is owed nothing: the places would stay empty. A waiter of 1 place is owed each
-    /// slot where it could run. A raised waiter is owed one slot only, of those the one with the fewest places taken (the
-    /// lowest number at a tie), so that the other threads go on; that slot takes no later call, so its places only get
-    /// free.
+    /// slot where it could run. A raised waiter is owed its target only (`aim`), so that the other threads go on. The
+    /// target takes no later call, but it takes the registry entries of its own calls (`slot_of_holder`): its places can
+    /// rise for them, and each entry ends before its caller, so the calls that it had still end it in their limits.
     fn claimed(&self, state: &State, number: usize, arrival: u64, route_cap: usize) -> bool {
         state.claims.range(..arrival).any(|(&earlier, &claim)| {
             if !in_order(state, claim.class, claim.head, earlier) || !self.under_caps(state, claim.class, claim.weight, route_cap) {
                 return false;
             }
-            if claim.weight > 1 {
-                let target =
-                    state.slots.iter().filter(|(_, slot)| self.could_run(slot, claim)).min_by_key(|(index, slot)| (slot.places, *index));
-                target.is_some_and(|(index, _)| index == number)
-            } else {
-                state.slots.get(number).is_some_and(|slot| self.could_run(slot, claim))
-            }
+            (claim.weight == 1 || claim.target == Some(number)) && state.slots.get(number).is_some_and(|slot| self.could_run(slot, claim))
         })
     }
 
@@ -1115,10 +1135,11 @@ impl<'a> Waiting<'a> {
         Waiting { shared, class, head, held: None, claim: None }
     }
 
-    /// Records what a caller that is not a route call asks for, at its arrival number.
+    /// Records what a caller that is not a route call asks for, at its arrival number. A later poll keeps the record,
+    /// with its target.
     fn claim(&mut self, state: &mut State, arrival: u64, claim: Claim) {
         if !claim.class.is_route() {
-            state.claims.insert(arrival, claim);
+            state.claims.entry(arrival).or_insert(claim);
             self.claim = Some(arrival);
         }
     }
@@ -1351,6 +1372,7 @@ async fn wait_for_place<'a>(
                     *arrival.insert(next)
                 }
             };
+            threads.aim(&mut state);
             // A stream call that can never run is refused before it waits: a wait would hold the stream class (below) for
             // all of the wait of the route, and each other stream call would wait behind it.
             if class == Class::StreamRoute && threads.stream_unservable(&state, weight) {
@@ -1399,7 +1421,8 @@ async fn wait_for_place<'a>(
             if weight > 1 && !head {
                 waiter.hold(&mut state, arrival);
             }
-            waiter.claim(&mut state, arrival, Claim { class, only, weight, head });
+            waiter.claim(&mut state, arrival, Claim { class, only, weight, head, target: None });
+            threads.aim(&mut state);
             let empty: Vec<usize> = state
                 .slots
                 .iter()
