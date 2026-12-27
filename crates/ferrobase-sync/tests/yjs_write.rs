@@ -897,6 +897,33 @@ async fn a_join_ahead_of_the_room_loads_the_room_first() {
     assert_eq!(stored_text(&server, &document), "x");
 }
 
+/// Fix 7c review M1: a connection that joins between a transaction append and its notice gets the appended row in its
+/// reply, and not again when the notice comes. A member that was there before gets the row from the notice.
+#[tokio::test]
+async fn a_join_before_the_notice_of_a_transaction_append_gets_its_row_once() {
+    let (server, clock) = server_with(|_| {}).await;
+    insert(&server, "docs", &["d1"], "alice");
+    let document = document_of("d1");
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    open(&mut a, &document).await;
+    let seq = store_append(&server, &document, item(server_id(&server), 0, None, "r"));
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    let reply = open(&mut b, &document).await;
+    assert_eq!(reply.seq, seq, "{reply:?}");
+    let seen = YDoc::new(99);
+    seen.apply(read_state_reply(&reply.payload).unwrap().diff).unwrap();
+    assert_eq!(text_of(&seen), "r", "the reply holds the appended row");
+    let appended = ferrobase_data::yjs::Appended { document: DocumentId::from(document.as_str()), outcome: Ok(seq) };
+    server.hub.rooms().store_notice(&[appended]);
+    let update = next_yjs(&mut a).await;
+    assert_eq!((update.kind, update.seq), (FrameKind::Update, seq), "the member before the join gets the row");
+    // The writer sent the notice to each member before `a` got it, and runs it before the next batch: no frame of it
+    // comes to `b` before the end of the apply of its update, nor before the ack of that update.
+    send(&mut b, &document, 1, item(B_ID, 0, None, "y")).await;
+    clock.advance(WINDOW);
+    assert_eq!(ack(&mut b, 1).await, seq + 1, "the joiner does not get the row again");
+}
+
 /// Final review M2: a batch that commits over a transaction append whose notice has not come: the room loads after the
 /// commit, so that it does not skip the append.
 #[tokio::test]
