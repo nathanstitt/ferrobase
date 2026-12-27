@@ -722,10 +722,12 @@ describe('a Yjs document on a fake socket', () => {
         const { connection, socket, reconnect } = refusedDocument()
         reconnect(1, { id: 'bob', role: 'member' })
         expect(await recovered(connection)).toEqual([])
+        // One connection has one user: it stopped with `other_user`, so no document of either user opens on it, and no
+        // frame goes on the socket of the new user.
         const local = makeDoc(6)
-        openDocument(connection, DOC, local)
+        expect(() => openDocument(connection, DOC, local)).toThrow(expect.objectContaining({ code: 'other_user' }))
         await vi.advanceTimersByTimeAsync(0)
-        expect([sentOf(socket(1)), text(local)]).toEqual([[[DOC, Kind.stateRequest]], ''])
+        expect([sentOf(socket(1)), text(local)]).toEqual([[], ''])
     })
 
     it('CP23t a_ready_of_the_same_user_keeps_the_local_documents', async () => {

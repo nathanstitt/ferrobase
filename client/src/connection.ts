@@ -2768,6 +2768,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 // One connection has one user: a token function can name another one at a reconnect, and a write that was
                 // made for the user before must not go out as this one. `switchIdentity` starts a new user itself.
                 if (connectionUser !== null && message.user.id !== connectionUser) {
+                    // The connection stops, but the app can still read it: the local documents of the user before go
+                    // first, so that nothing of them is recovered after the `ready` of this one.
+                    yjs.sink()?.userChanged()
                     stopEnded(
                         new FerrobaseError('other_user', 'The server gave the connection another user than before the reconnect; the connection stopped'),
                         'The token is of another user; the write stays in the queue of its own user'
