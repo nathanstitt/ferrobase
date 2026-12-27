@@ -502,18 +502,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
 
     // A tab that starts removes the writes of each mark, then the mark. The other open tabs saw the mark at its `storage`
-    // event. A mark that another tab added meanwhile stays.
+    // event. A mark that another tab added meanwhile stays. When the removal fails, the marks stay for a later start.
     function takeDeletedMarks(): Promise<void> {
         return underRefreshLock(async () => {
             const tags = await readDeletedTags()
-            if (tags.length === 0) return
-            forgetInflightWritesTagged(tags, reportKept)
+            if (tags.length === 0 || !forgetInflightWritesTagged(tags, reportKept)) return
             const added = (await readDeletedTags()).filter((tag) => !tags.includes(tag))
             await plainStorage.set(deletedKey, added.length === 0 ? null : JSON.stringify(added))
         }, DELETED_LOCK).catch(reportKept)
     }
 
     // An open tab drops the writes of a deleted account at once: another tab may start, and remove the mark, at any time.
+    // `Auth` has no dispose, so the listener lives as long as the page, and so does what it holds of this `Auth`: a cost
+    // for a page that makes more than one `Auth`.
     const listen = (globalThis as { addEventListener?: (type: 'storage', listener: (event: { key: string | null; newValue: string | null }) => void) => void })
         .addEventListener
     listen?.('storage', (event) => {

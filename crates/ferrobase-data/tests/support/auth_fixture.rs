@@ -12,6 +12,7 @@ pub const GUARD: AuthGuard = AuthGuard {
     private_tables: &["_secrets", "_changes", "_marks"],
     users_columns: &["superuser", "disabled", "email"],
     changes_table: "_changes",
+    trigger_insert_tables: &[],
     marks_table: "_marks",
     triggers: &["users_change_role", "users_insert_guard"],
     trigger_tables: &[],

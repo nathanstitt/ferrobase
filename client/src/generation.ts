@@ -159,22 +159,39 @@ export function loadInflightWrites(url: string, tag: string): InflightWrite[] {
     }
 }
 
-/** Replaces the stored entries with `change` of them, when the item is there. */
-function changeEntries(change: (entries: InflightEntry[]) => InflightEntry[], onError: (cause: unknown) => void): void {
+/** Removes the stored entries that `keep` refuses. False when the storage failed, after `onError` got the cause. */
+function filterEntries(keep: (entry: InflightEntry) => boolean, onError: (cause: unknown) => void): boolean {
     const storage = sessionStorageOf()
     try {
         const text = storage?.getItem(INFLIGHT_WRITES_KEY) ?? null
         if (storage !== null && text !== null) {
-            storeEntries(storage, change(entriesOf(text)))
+            const entries = entriesOf(text)
+            const kept = entries.filter(keep)
+            if (kept.length !== entries.length) {
+                storeEntries(storage, kept)
+            }
         }
+        return true
     } catch (cause) {
         onError(cause)
+        return false
     }
 }
 
-/** Removes the kept writes of the users of `tags`, at each server: the tags of deleted accounts (G147). */
-export function forgetInflightWritesTagged(tags: readonly string[], onError: (cause: unknown) => void): void {
-    changeEntries((entries) => entries.filter((entry) => !tags.includes(entry.tag)), onError)
+/**
+ * Removes the kept writes of the users of `tags`, at each server: the tags of deleted accounts (G147). False when the
+ * storage failed: the writes may still be there.
+ */
+export function forgetInflightWritesTagged(tags: readonly string[], onError: (cause: unknown) => void): boolean {
+    return filterEntries((entry) => !tags.includes(entry.tag), onError)
+}
+
+/**
+ * Removes each entry of the server `url`, of any user, whose writes are all `expired`: none of them can be sent again.
+ * This ends an entry that no `ready` will name again, one of a deleted account in a restored tab (G147).
+ */
+export function dropExpiredInflightWrites(url: string, expired: (sentUnder: number) => boolean, onError: (cause: unknown) => void): void {
+    filterEntries((entry) => entry.url !== url || !entry.writes.every((write) => expired(write.sentUnder)), onError)
 }
 
 /**

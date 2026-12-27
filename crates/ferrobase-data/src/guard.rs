@@ -33,9 +33,6 @@ pub const OWNER_ROLE_FUNCTION: &str = "ferrobase_owner_role";
 /// trigger that makes the tag of a new `users` row calls it.
 pub const USER_TAG_FUNCTION: &str = "ferrobase_user_tag";
 
-/// The private table of the user tags: the listed trigger of a new `users` row inserts into it, also outside the scope.
-const USER_TAGS_TABLE: &str = "_user_tags";
-
 /// The table whose columns [`AuthGuard::users_columns`] names.
 pub const USERS_TABLE: &str = "users";
 
@@ -49,6 +46,8 @@ pub struct AuthGuard {
     /// The private table that the triggers of [`AuthGuard::triggers`] fill, and that the writer empties after each
     /// write path (ruling R-f).
     pub changes_table: &'static str,
+    /// The other private tables that a statement of a listed trigger may insert into outside the scope.
+    pub trigger_insert_tables: &'static [&'static str],
     /// The private table of the commit marks of impersonation (part 1c, spec 21): a marked write batch writes one row
     /// (`seq`, `session`, `actor`, `user`, `at`) in its transaction, in the auth scope.
     pub marks_table: &'static str,
@@ -221,9 +220,9 @@ fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
 /// Outside the scope it refuses:
 /// - an `UPDATE` of `users.id` (ids do not change) or of a column of [`AuthGuard::users_columns`];
 /// - a read, insert, update or delete of a private table, but for the statements of the listed triggers (their insert
-///   into the changes table and into the table of user tags, and their read, update and delete of private rows when a user goes: the update erases
-///   the refresh secrets of the user's sessions, review of Task 10, item 1). The accessor is taken only
-///   for a listed name, and no view can have such a name: a view with one is refused here, and `install` refuses a
+///   into the changes table and into [`AuthGuard::trigger_insert_tables`], and their read, update and delete of private
+///   rows when a user goes: the update erases the refresh secrets of the user's sessions, review of Task 10, item 1).
+///   The accessor is taken only for a listed name, and no view can have such a name: a view with one is refused here, and `install` refuses a
 ///   database that has one;
 /// - a write of the `AUTOINCREMENT` counters (`sqlite_sequence`): no private table has one, and the counter of an app
 ///   table is not server code's to set;
@@ -283,8 +282,8 @@ pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_
         AuthAction::Insert { table_name } | AuthAction::Delete { table_name } if sequence(table_name) => denied(table_name, None),
         AuthAction::Update { table_name, .. } if sequence(table_name) => denied(table_name, None),
         AuthAction::Insert { table_name } if private(table_name) => {
-            let filled = [guard.changes_table, USER_TAGS_TABLE];
-            if listed_trigger && any_name(&filled, table_name) { Ok(()) } else { denied(table_name, None) }
+            let filled = table_name.eq_ignore_ascii_case(guard.changes_table) || any_name(guard.trigger_insert_tables, table_name);
+            if listed_trigger && filled { Ok(()) } else { denied(table_name, None) }
         }
         AuthAction::Read { table_name, column_name } if private(table_name) => {
             if listed_trigger {

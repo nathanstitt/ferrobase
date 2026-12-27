@@ -481,14 +481,35 @@ describe('protocol 7: generation', () => {
         expect(storedKeys(storage)).toEqual([second.key, sent.key])
     })
 
-    it('the drop of an expired entry keeps the entry of another user', async () => {
+    // A restored tab can hold the entry of a deleted account, and no `ready` gives its tag again: the key retention ends it.
+    it('the first ready removes each entry of the server whose writes are all past the key retention, and no newer one', async () => {
         const storage = memoryStorage()
-        const alice = await cutWrite(storage)
+        vi.stubGlobal('sessionStorage', storage)
+        const now = READY_TIME + 8 * 86_400_000
+        const write = (key: string, sentUnder: number) => ({ key, ops: insertOps, sentUnder })
+        const entry = (user: string, writes: ReturnType<typeof write>[], url = 'ws://fake/ws') => ({ url, tag: tagOf(user), writes })
+        const newer = entry('newer', [write('n', now - 3_600_000)])
+        const mixed = entry('mixed', [write('m1', READY_TIME), write('m2', now - 3_600_000)])
+        const elsewhere = entry('gone', [write('e', READY_TIME)], 'ws://other/ws')
+        storage.setItem(INFLIGHT_KEY, JSON.stringify([entry('gone', [write('g', READY_TIME)]), newer, mixed, elsewhere]))
+
+        const errors: string[] = []
+        const page = await reloadedPage({ onProtocolError: (error) => errors.push(error.code) }, now)
+
+        expect(page.writes).toEqual([])
+        expect(JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '[]')).toEqual([newer, mixed, elsewhere])
+        // The writes of another tag are of another user: the page reports nothing for them.
+        expect(errors).toEqual([])
+    })
+
+    it('the drop of an expired entry of its own user is reported', async () => {
+        const storage = memoryStorage()
         await cutWrite(storage, { user: 'bob' })
-        const late = await reloadedPage({ user: 'bob', onProtocolError: () => {} }, READY_TIME + 8 * 86_400_000)
+        const errors: string[] = []
+        const late = await reloadedPage({ user: 'bob', onProtocolError: (error) => errors.push(error.code) }, READY_TIME + 8 * 86_400_000)
         expect(late.writes).toEqual([])
-        expect(storedKeys(storage, 'bob')).toEqual([])
-        expect(storedKeys(storage, 'alice')).toEqual([alice.key])
+        expect(errors).toEqual(['unknown_outcome'])
+        expect(storedEntries(storage)).toEqual([])
     })
 
     it('I1 an entry past the write-key retention is dropped and reported, a fresh one is sent again', async () => {

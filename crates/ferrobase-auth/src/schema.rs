@@ -394,6 +394,8 @@ pub const AUTH_GUARD: AuthGuard = AuthGuard {
     // design, R10): it lets the route of a package start a session with no proof.
     users_columns: &["superuser", "disabled", "email", "username", "deleted", "demo_package"],
     changes_table: "_auth_changes",
+    // The trigger `users_user_tag` gives a new user its tag.
+    trigger_insert_tables: &["_user_tags"],
     marks_table: "_impersonation_commits",
     triggers: PRIVATE_OBJECTS,
     // The table of the trigger `app_passwords_revoke` (plan dav-1a, ruling 11; review I1 of Task 2), and the table of

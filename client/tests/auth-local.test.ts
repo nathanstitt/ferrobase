@@ -1481,6 +1481,32 @@ describe('an account delete and the browser storage (G147)', () => {
         expect(await plainStorage.get(deletedKey)).toBeNull()
     })
 
+    it('a start that cannot remove the kept writes keeps the mark for a later start', async () => {
+        const { tab, plainStorage } = browser()
+        const session = stubSession()
+        const auth = tab()
+        await auth.signIn('a', 'pw')
+        await auth.deleteAccount()
+        await written()
+        // An entry of another user stays, so the removal writes the item.
+        const kept = inflight('u1', 'v')
+        session.set(INFLIGHT_WRITES_KEY, kept)
+        const failure = new Error('quota')
+        const report = vi.fn()
+        vi.stubGlobal('reportError', report)
+        vi.stubGlobal('sessionStorage', {
+            getItem: (key: string) => session.get(key) ?? null,
+            setItem: () => {
+                throw failure
+            },
+            removeItem: (key: string) => session.delete(key),
+        })
+        await tab().start()
+        expect(report).toHaveBeenCalledWith(failure)
+        expect(session.get(INFLIGHT_WRITES_KEY)).toBe(kept)
+        expect(await plainStorage.get(deletedKey)).toBe(JSON.stringify([tagOf('u1')]))
+    })
+
     // A plain switch of the account: the writes go out when that user signs in again in this tab.
     it('a tab that gets user_changed keeps the kept writes of the user it had', async () => {
         const { server, tab } = browser()
