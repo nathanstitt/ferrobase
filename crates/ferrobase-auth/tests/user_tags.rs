@@ -57,6 +57,13 @@ async fn no_other_user_gets_the_tag() {
     assert!(text.contains(&user.id), "the positive control: {text}");
     assert!(!text.contains(&tag), "{text}");
 
+    // The answer that starts an impersonation goes to the actor.
+    let started = auth.http().with_bearer(&admin.access_token).post("/api/auth/impersonate", &json!({"user": user.id})).await;
+    assert_eq!(started.status, 200, "{started:?}");
+    let answer = started.json();
+    assert_eq!((answer["user"]["id"].as_str(), answer.get("userTag")), (Some(user.id.as_str()), None), "{answer}");
+    assert!(!answer.to_string().contains(&tag), "{answer}");
+
     // An impersonation connection is held by the actor, not by its user.
     let impersonation = auth.impersonation_session(&user, &root).await;
     let (_socket, ready) = auth.socket(&impersonation.access_token).await;
