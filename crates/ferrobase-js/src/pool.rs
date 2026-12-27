@@ -1302,6 +1302,15 @@ impl Pool {
         shared::place(&self.shared, class).await
     }
 
+    /// `place`, for a call whose runtime has the memory limit `memory`: a raised caller, which holds more than one place.
+    #[cfg(feature = "test-support")]
+    pub async fn place_with_memory_for_tests(self: &Arc<Self>, class: Class, memory: usize) -> Option<Place> {
+        match self.place_wait_with_memory(class, self.current_generation(), Some(memory)).await {
+            shared::PlaceWait::Place(place) => Some(place),
+            shared::PlaceWait::Closed | shared::PlaceWait::Gone | shared::PlaceWait::Refused => None,
+        }
+    }
+
     /// Runs the registered job `job` as a top-level call on a shared thread, with the limit `settings.call_limit`.
     /// The function gets `{ payload: <input>, job: { id: null, name: <job>, attempt: 1 }, db }`; `input` is JSON text.
     /// The call is not a job run: it has no job id, and its writes have no key. A name that is not a registered job

@@ -954,16 +954,22 @@ fn a_waiting_job_or_after_run_gets_the_next_place_before_a_later_route_call() {
         server.pool.open_for_tests("t13r0");
         answered(&server, held.remove(0));
         wait_for(&server.pool, |counts| counts.shared_calls == 1);
+        // The route traffic goes on: a new route call starts as one ends, so 2 route calls wait or run at each time.
+        let mut next = pin!(server.pool.route(server.request("GET", "/hold/t13r3", Some(alice()), None), waits));
+        assert!(poll_once(next.as_mut()).is_pending());
         assert!(poll_once(later.as_mut()).is_pending());
         let counts = server.pool.counts();
-        assert_eq!((counts.shared_calls, counts.waiting_calls), (1, 2), "{class:?}: the later route call does not pass it");
+        assert_eq!((counts.shared_calls, counts.waiting_calls), (1, 3), "{class:?}: no later route call passes it");
         let Poll::Ready(Some(place)) = poll_once(background.as_mut()) else { panic!("{class:?} did not get the free place") };
-        // With no background caller left, the later route call takes the place of the second route.
-        server.pool.open_for_tests("t13r1");
+        // With no background caller left, the later route calls take the place of the second route, one after the other.
+        for name in ["t13r1", "t13r2", "t13r3"] {
+            server.pool.open_for_tests(name);
+        }
         answered(&server, held.remove(0));
-        server.pool.open_for_tests("t13r2");
-        let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, later).await.expect("an answer") });
-        assert_eq!(head(&server, answer).0, 200, "the later route call");
+        let (later, next) = server
+            .runtime
+            .block_on(async { tokio::time::timeout(HANG_GUARD, async { tokio::join!(later, next) }).await.expect("two answers") });
+        assert_eq!((head(&server, later).0, head(&server, next).0), (200, 200), "the later route calls");
         drop(place);
     }
 }
@@ -1008,6 +1014,27 @@ fn route_calls_keep_both_places_when_no_background_call_waits_for_a_place() {
     drop(second);
     assert!(poll_once(capped.as_mut()).is_pending(), "1 after run at one time");
     assert!(matches!(poll_once(route.as_mut()), Poll::Ready(Some(_))), "the capped after run does not hold the place");
+}
+
+/// Task 13 (review, I1): a raised waiter (2 places) reserves one thread, not each thread. With a job on each of 2 threads
+/// of 2 places, a later route call gets the free place of the second thread. The thread of the raised `after` run takes
+/// no new call, so the run starts when the job there ends.
+#[test]
+fn a_waiting_raised_call_reserves_one_thread_only() {
+    let server = server_with("", PoolSettings { route_calls: 2, ..shared_settings(2, 2) });
+    let first = server.runtime.block_on(server.pool.place(Class::Job)).unwrap();
+    let _second = server.runtime.block_on(server.pool.place(Class::Job)).unwrap();
+    assert_eq!(server.pool.calls_of_shared_for_tests(), [1, 1], "one job on each thread");
+    let mut raised = pin!(server.pool.place_with_memory_for_tests(Class::After, 2 * support::CALL_MEMORY));
+    assert!(poll_once(raised.as_mut()).is_pending(), "no thread has 2 free places");
+    let mut route = pin!(server.pool.place(Class::Route));
+    let Poll::Ready(Some(_route)) = poll_once(route.as_mut()) else { panic!("the second thread takes no route call") };
+    assert_eq!(server.pool.calls_of_shared_for_tests(), [1, 2]);
+    let mut other = pin!(server.pool.place(Class::Route));
+    assert!(poll_once(other.as_mut()).is_pending());
+    drop(first);
+    assert!(poll_once(other.as_mut()).is_pending(), "the reserved thread takes no later call");
+    assert!(matches!(poll_once(raised.as_mut()), Poll::Ready(Some(_))), "the raised run takes its thread");
 }
 
 /// A bundle of the packages `notes` and `crm` with the entry code `notes` and `crm`.

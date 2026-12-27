@@ -917,25 +917,42 @@ impl Threads {
         Some((kept, capacity))
     }
 
-    /// True when a caller that is not a route call, and that waits since before `arrival`, is owed the next free places
-    /// of `slot`. Without this, route calls that do not stop take each place of a small pool (2 places, route cap 2)
-    /// before an `after` run or a job that waits. A waiter that its class cap or the order in its class stops, or that
-    /// could not run on the slot also with no call there (kept runtimes), is owed nothing: the places would stay empty.
-    fn claimed(&self, state: &State, slot: &Slot, arrival: u64, route_cap: usize) -> bool {
+    /// True when a caller of `claim` could run on `slot` with no call there: it is of a generation that the caller takes,
+    /// and its kept runtimes leave the places.
+    fn could_run(&self, slot: &Slot, claim: Claim) -> bool {
         let Some((kept, capacity)) = self.room(slot) else { return false };
-        state.claims.range(..arrival).any(|(&earlier, claim)| {
-            wanted(slot, claim.only)
-                && in_order(state, claim.class, claim.head, earlier)
-                && kept.saturating_add(claim.weight.min(capacity)) <= capacity
-                && self.under_caps(state, claim.class, claim.weight, route_cap)
+        wanted(slot, claim.only) && kept.saturating_add(claim.weight.min(capacity)) <= capacity
+    }
+
+    /// True when a caller that is not a route call, and that waits since before `arrival`, is owed the next free places
+    /// of the slot `number`. Without this, route calls that do not stop take each place of a small pool (2 places, route
+    /// cap 2) before an `after` run or a job that waits. A waiter that its class cap or the order in its class stops, or
+    /// that could run on no such slot, is owed nothing: the places would stay empty. A waiter of 1 place is owed each
+    /// slot where it could run. A raised waiter is owed one slot only, of those the one with the fewest places taken (the
+    /// lowest number at a tie), so that the other threads go on; that slot takes no later call, so its places only get
+    /// free.
+    fn claimed(&self, state: &State, number: usize, arrival: u64, route_cap: usize) -> bool {
+        state.claims.range(..arrival).any(|(&earlier, &claim)| {
+            if !in_order(state, claim.class, claim.head, earlier) || !self.under_caps(state, claim.class, claim.weight, route_cap) {
+                return false;
+            }
+            if claim.weight > 1 {
+                let target =
+                    state.slots.iter().filter(|(_, slot)| self.could_run(slot, claim)).min_by_key(|(index, slot)| (slot.places, *index));
+                target.is_some_and(|(index, _)| index == number)
+            } else {
+                state.slots.get(number).is_some_and(|slot| self.could_run(slot, claim))
+            }
         })
     }
 
     /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the
     /// generation `only` (old or not), or with `None` a slot of the current generation. Each cap counts places. A caller
     /// of arrival number `arrival` gets no slot that an earlier waiter is owed (`claimed`), so a waiting `after` run or
-    /// job starts, at the latest, when the calls that held or waited for places at the start of its wait have ended.
-    /// `None` for a caller at the head of its class, which waited before.
+    /// job of 1 place starts, at the latest, when the calls that held or waited for places at the start of its wait have
+    /// ended.
+    /// `None` for a caller that waits for no claim: one at the head of its class, which waited before, and one that a
+    /// call with a place waits for (`holds_a_place`).
     fn choose(&self, state: &State, class: Class, only: Option<u64>, weight: usize, arrival: Option<u64>) -> Option<usize> {
         // A serial pool (a fresh seed run) runs one call at a time, of any class: the seed gives the same rows only if no
         // two calls draw ids or time in an order that the scheduler picks (ruling 32).
@@ -956,7 +973,7 @@ impl Threads {
             if slot.places.saturating_add(kept).saturating_add(weight.min(capacity)) > capacity {
                 continue;
             }
-            if arrival.is_some_and(|arrival| self.claimed(state, slot, arrival, route_cap)) {
+            if arrival.is_some_and(|arrival| self.claimed(state, index, arrival, route_cap)) {
                 continue;
             }
             if best.is_none_or(|(_, places)| slot.places < places) {
@@ -1238,6 +1255,18 @@ async fn hold_end(shared: Arc<Shared>, end: Instant) {
     tokio::time::sleep(end.saturating_duration_since(shared.timer.now())).await;
 }
 
+tokio::task_local! {
+    /// The pool (the address of its `Shared`) of the call that the task runs on a place. A service that the call waits
+    /// for runs in the same task (`side.rs`): a place that it asks for, for example for a registry entry, must not wait
+    /// for a claim, because the claim can wait for the place of this call.
+    static HOLDER: usize;
+}
+
+/// True in the task of a call that holds a place of the pool `shared`.
+fn holds_a_place(shared: &Arc<Shared>) -> bool {
+    HOLDER.try_with(|pool| *pool == Arc::as_ptr(shared).addr()).unwrap_or(false)
+}
+
 /// How one attempt of a call on a thread ended.
 enum Attempt {
     Ended(Result<String, CallError>),
@@ -1294,6 +1323,7 @@ async fn wait_for_place<'a>(
     let threads = &shared.threads;
     let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
     let weight = threads.weight(memory);
+    let nested = holds_a_place(shared);
     let mut arrival: Option<u64> = None;
     loop {
         let notified = threads.changed.notified();
@@ -1320,7 +1350,7 @@ async fn wait_for_place<'a>(
                 return PlaceWait::Refused;
             }
             if in_order(&state, class, head, arrival)
-                && let Some(slot) = threads.choose(&state, class, only, weight, (!head).then_some(arrival))
+                && let Some(slot) = threads.choose(&state, class, only, weight, (!head && !nested).then_some(arrival))
                 && let Some(thread) = state.slots[slot].thread.clone()
             {
                 state.slots[slot].calls += 1;
@@ -1793,7 +1823,7 @@ impl Place {
         let start_by = end_after(first, call.wall_limit);
         let mut limit = CallLimit::new(shared.clone(), call.wall_limit, start_by);
         loop {
-            match self.attempt(&call, start_by, &mut limit).await {
+            match HOLDER.scope(Arc::as_ptr(&shared).addr(), self.attempt(&call, start_by, &mut limit)).await {
                 Attempt::Ended(result) => return result,
                 Attempt::NotStarted => {
                     let class = self.class;

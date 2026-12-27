@@ -8,10 +8,14 @@
 use crate::data_support;
 use crate::support;
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema, User, test_id};
+use ferrobase_js::mail::{AppMail, AppMailFuture, AppMailLimits, AppMailRequest, AppMailSent};
 use ferrobase_js::registries::test_registries;
 use ferrobase_js::{Bundle, CallError, Class, EntryOutcome, Pool, PoolSettings, RegistryError, TimeoutOf, TopCall, TopTarget, ValueFault};
 use serde_json::{Value, json};
@@ -109,6 +113,64 @@ impl Server {
 
 fn answered(greeting: &str) -> EntryOutcome {
     EntryOutcome::Answered(json!({ "greeting": greeting }))
+}
+
+/// A mail service that is a consumer of `test.greeters`: its send calls the registry while the job of `mail.send` holds
+/// its place.
+struct ConsumerMail(Weak<Pool>);
+
+impl AppMail for ConsumerMail {
+    fn send(&self, _request: AppMailRequest) -> AppMailFuture {
+        let pool = self.0.upgrade();
+        Box::pin(async move {
+            let answers = pool.unwrap().call_registry("test.greeters", &json!({}), None).await.unwrap();
+            let recipients = u32::try_from(answers.len()).unwrap();
+            Ok(AppMailSent { transport: "smtp", code: Some(250), recipients, refused: Vec::new() })
+        })
+    }
+
+    fn limits(&self) -> AppMailLimits {
+        AppMailLimits {
+            max_recipients: 1,
+            max_attachments: 0,
+            max_attachment_bytes: 0,
+            max_message_bytes: 2000,
+            sends_per_minute: 9,
+            package_sends_per_minute: 9,
+        }
+    }
+}
+
+/// Task 13 (review, I2): a consumer whose call holds a place is not behind a waiter. A raised job (2 places of a thread
+/// of 2) waits for the job that holds one place. That job then calls a registry: its entry gets the free place, and the
+/// job ends. Without this, the entry waits for the raised job, and the raised job waits for the entry.
+#[test]
+fn the_registry_entry_of_a_consumer_with_a_place_passes_a_waiting_raised_job() {
+    let server = server_with(
+        "import { mail } from 'ferrobase:server'
+jobs.define('consume', async () => {
+    await __test.wait('t13c')
+    return (await mail.send({ to: 'a@b.example', subject: 's', text: 't' })).recipients
+})
+registries.provide('test.greeters', async () => { await __test.wait('t13e'); return { greeting: 'x' } })",
+        PoolSettings { registries: test_registries::catalogue().unwrap(), registry_calls: 1, ..shared_settings(1, 2) },
+    );
+    server.pool.attach_mail(Arc::new(ConsumerMail(Arc::downgrade(&server.pool))));
+    let pool = server.pool.clone();
+    let consumer = ferrobase_log::spawn_on(server.runtime.handle(), async move { pool.run_for_tests("consume", "null").await });
+    server.pool.wait_for_requests_for_tests("wait:t13c", 1);
+    let _in = server.runtime.enter();
+    let mut raised = pin!(server.pool.place_with_memory_for_tests(Class::Job, 2 * support::CALL_MEMORY));
+    assert!(raised.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(), "the consumer holds a place");
+    server.pool.open_for_tests("t13c");
+    wait_for(&server.pool, |counts| counts.shared_calls == 2 || counts.waiting_calls == 2);
+    let counts = server.pool.counts();
+    assert_eq!((counts.shared_calls, counts.waiting_calls), (2, 1), "the entry gets the free place of the consumer's thread");
+    server.pool.open_for_tests("t13e");
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, consumer).await.expect("an answer").unwrap() });
+    assert_eq!(answer, Ok("1".to_string()));
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    assert!(matches!(raised.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Some(_))), "then the raised job");
 }
 
 /// P1 (spec 6.6, test 2).
