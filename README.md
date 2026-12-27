@@ -5644,7 +5644,7 @@ export async function toPdf(docx: Uint8Array): Promise<Uint8Array> {
 - A format name is 1 to 16 lower-case letters, such as `docx`, `xlsx`, `xls`, `pptx`, `pdf`, `rtf`, `html`, `md`, `csv`, `tsv`, `epub`, `png` or `jpeg`. The pairs are the pairs of omnidoc.
 - `read` and `write` support `docx` and `xlsx` only. Another format is `unsupported_format`.
 - The model of a docx keeps the XML that omnidoc does not read, so that `write` into the source gives it back. A caller can so put any XML into its own output file.
-- **`html` to `pdf`** is a print layout on pages, with `@media print`. It obeys `@page` sizes, `@page` margin boxes and page breaks. The header row of a table (`thead`) is on each page of the table. With no `@page` size, a page is US Letter.
+- **`html` to `pdf`** is a print layout on pages, with `@media print`. It obeys `@page` sizes, `@page` margin boxes and page breaks. The header row of a table (`thead`) is on each page of the table. With no `@page` size, a page is 816 x 1056 pt: US Letter, 4/3 too large (see the next item).
 - **Known gap** ([omnidoc issue 218](https://github.com/nathanstitt/omnidoc/issues/218)). omnidoc writes CSS pixels as PDF points, so each page is 4/3 too large: an A5 page is 559.37 x 793.70 pt. The default `@page` margin is 0. Thus a margin box needs an `@page` margin.
 
 ### Store the output of a conversion
@@ -6811,7 +6811,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Body of a route that is not a `stream` route | 1 MiB. At most 256 MiB | `--route-body-limit-mb` |
 | Body of a `stream` route | 1,024 MiB. At most 1,048,576 MiB | `--route-stream-limit-mb` |
 | Call of a `stream` route | 10 min. At most 1 day | `--route-stream-limit-ms` |
-| Calls of `stream` routes at one time. A `stream` call holds its place while its body arrives | 16. At most the route calls, and at run time at most one less than the route cap (1 when the route cap is 1). At most 1,000,000 | `--route-stream-calls` |
+| Calls of `stream` routes at one time. A `stream` call holds its place while its body arrives | 16. At most the route calls. The cap at run time is the lower of this value and the route cap minus 1, and 1 when the route cap is 1. `config show` gives this value, not the cap at run time. At most 1,000,000 | `--route-stream-calls` |
 | Time of the body of a `stream` route before its rate counts | 30 s. At most 10 min | `--route-stream-grace-ms` |
 | Lowest rate of the body of a `stream` route after the grace, in bytes for each second, in the last window of the grace's length. A slower body ends with 408 (`request_timeout`), and its call ends and frees its place | 16,384. At most 1,073,741,824 | `--route-stream-min-bytes-per-second` |
 | Range of addresses that `fetch` can reach though it is not public, as a CIDR such as `10.0.0.0/8`. Give the flag again for each range | None. A range that is not a CIDR refuses the start, and so does a range of 0 bits (`0.0.0.0/0`, `::/0`). A range that reaches loopback, link-local or a cloud metadata address starts with a warning | `--fetch-allow-cidr` |

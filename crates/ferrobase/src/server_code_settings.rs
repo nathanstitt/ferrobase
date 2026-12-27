@@ -618,7 +618,7 @@ pub struct RouteFlags {
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub route_stream_limit_ms: Option<u64>,
     /// The calls of `stream` routes at one time (default 16; at most 1000000). A `stream` call holds its place while its
-    /// body arrives; the cap at run time is at most the route cap.
+    /// body arrives; the cap at run time is the lower of this value and the route cap minus 1 (1 at a route cap of 1).
     #[arg(long, value_name = "N", value_parser = count())]
     pub route_stream_calls: Option<usize>,
     /// The time of the body of a `stream` route before its rate counts, in ms (default 30000; at most 600000).

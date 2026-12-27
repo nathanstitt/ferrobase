@@ -570,7 +570,8 @@ fn convert_bytes(from: &str, to: &str, input: &[u8], sheet_cells: usize) -> Resu
     omnidoc::can_convert(from, to).map_err(|error| from_omnidoc(&error))?;
     let mut out = BoundedOutput { bytes: Vec::new(), limit: MAX_OUTPUT_BYTES };
     let mut open = omnidoc::OpenOptions::default().sheet_cell_budget(sheet_cells);
-    // HTML to PDF is a print: pages (US Letter when `@page` gives no size) and `@media print`.
+    // HTML to PDF is a print: pages (816 x 1056 pt when `@page` gives no size: US Letter, 4/3 too large, omnidoc issue
+    // 218) and `@media print`.
     if from == omnidoc::Format::Html && to == omnidoc::Format::Pdf {
         open = open.default_paged().print_media();
     }
