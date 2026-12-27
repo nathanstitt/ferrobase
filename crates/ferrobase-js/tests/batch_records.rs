@@ -40,7 +40,7 @@ const PRIVATE_DDL: &str = r#"
 "#;
 
 const CORE: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {
@@ -61,7 +61,7 @@ const CORE: &str = r#"{
 /// `notes/notes`: a small field, `owner`, and the json field `data` that holds the large values. `owner` is no reassign
 /// field: the core reassign runs before the main hook, so with it the hook would find no row to move.
 const NOTES: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

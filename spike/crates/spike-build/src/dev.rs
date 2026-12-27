@@ -1,7 +1,10 @@
 //! Q7: dev mode for web. Rolldown's `DevEngine` watches files and rebuilds; the page reloads when a build is ready.
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use rolldown::ExperimentalOptions;
@@ -59,27 +62,31 @@ pub async fn run(app: &Path, out: &Path, port: u16) -> anyhow::Result<()> {
     let (callback_out, callback_version, callback_last) = (out.clone(), version.clone(), last.clone());
     let engine = DevEngine::new(
         BundlerConfig::new(options, plugins),
-        DevOptions { rebuild_strategy: Some(RebuildStrategy::Always), on_output: Some(Arc::new(move |result| match result {
-        Ok(output) => {
-            let mut names = vec![];
-            for asset in &output.assets {
-                let target = callback_out.join("assets").join(asset.filename());
-                let _ = std::fs::create_dir_all(target.parent().unwrap());
-                let _ = std::fs::write(&target, asset.content_as_bytes());
-                names.push(asset.filename().to_string());
-            }
-            let build = callback_version.load(Ordering::SeqCst) + 1;
-            if let Err(error) = web::write_html(&callback_out, &names, &stylesheets, &reload_script(build)) {
-                eprintln!("dev: {error}");
-                return;
-            }
-            callback_version.store(build, Ordering::SeqCst);
-            let mut last = callback_last.lock().unwrap();
-            eprintln!("dev: build {build} ready, {} files, {} ms since the last one", names.len(), last.elapsed().as_millis());
-            *last = std::time::Instant::now();
-        }
-        Err(error) => eprintln!("dev: build failed: {error:?}"),
-    })), ..Default::default() },
+        DevOptions {
+            rebuild_strategy: Some(RebuildStrategy::Always),
+            on_output: Some(Arc::new(move |result| match result {
+                Ok(output) => {
+                    let mut names = vec![];
+                    for asset in &output.assets {
+                        let target = callback_out.join("assets").join(asset.filename());
+                        let _ = std::fs::create_dir_all(target.parent().unwrap());
+                        let _ = std::fs::write(&target, asset.content_as_bytes());
+                        names.push(asset.filename().to_string());
+                    }
+                    let build = callback_version.load(Ordering::SeqCst) + 1;
+                    if let Err(error) = web::write_html(&callback_out, &names, &stylesheets, &reload_script(build)) {
+                        eprintln!("dev: {error}");
+                        return;
+                    }
+                    callback_version.store(build, Ordering::SeqCst);
+                    let mut last = callback_last.lock().unwrap();
+                    eprintln!("dev: build {build} ready, {} files, {} ms since the last one", names.len(), last.elapsed().as_millis());
+                    *last = std::time::Instant::now();
+                }
+                Err(error) => eprintln!("dev: build failed: {error:?}"),
+            })),
+            ..Default::default()
+        },
     )?;
     serve(out, port, version)?;
     eprintln!("dev: http://localhost:{port}");
@@ -94,11 +101,8 @@ pub async fn hmr_probe(app: &Path, out: &Path) -> anyhow::Result<()> {
     use rolldown::{BundlerTransformOptions, DevModeOptions, Either, JsxOptions};
     use rolldown_common::HmrUpdate;
     let (mut options, plugins, _, _) = web::config(app, out, false, false)?;
-    options.experimental = Some(ExperimentalOptions {
-        incremental_build: Some(true),
-        dev_mode: Some(DevModeOptions::default()),
-        ..Default::default()
-    });
+    options.experimental =
+        Some(ExperimentalOptions { incremental_build: Some(true), dev_mode: Some(DevModeOptions::default()), ..Default::default() });
     options.transform = Some(BundlerTransformOptions {
         jsx: Some(Either::Right(JsxOptions {
             runtime: Some("automatic".into()),

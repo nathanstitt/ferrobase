@@ -1,15 +1,17 @@
 //! Q2: native (iOS/Android) bundle of a One app with the Rolldown crate.
-use std::{borrow::Cow, path::{Path, PathBuf}};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use rolldown::{
     plugin::{
-        HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkOutput,
-        HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext,
-        SharedLoadPluginContext, SharedTransformPluginContext, __inner::Pluginable,
+        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkOutput,
+        HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput,
+        HookTransformReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext, SharedTransformPluginContext,
     },
-    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, ModuleType,
-    OutputFormat, Platform, RawMinifyOptions, ResolveOptions,
+    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, ModuleType, OutputFormat, Platform, RawMinifyOptions,
+    ResolveOptions,
 };
 
 use crate::swcx;
@@ -20,9 +22,29 @@ const ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 const PRELUDE: &str = include_str!("native_prelude.js");
 /// uniwind's `SUPPORTED_COMPONENTS` (resolvers.ts 43-67).
 const UNIWIND_COMPONENTS: &[&str] = &[
-    "ActivityIndicator", "Button", "FlatList", "Image", "ImageBackground", "InputAccessoryView", "KeyboardAvoidingView", "Modal",
-    "Pressable", "RefreshControl", "SafeAreaView", "ScrollView", "SectionList", "Switch", "Text", "TextInput", "TouchableHighlight",
-    "TouchableNativeFeedback", "TouchableOpacity", "TouchableWithoutFeedback", "View", "VirtualizedList", "createOrderedCSSStyleSheet",
+    "ActivityIndicator",
+    "Button",
+    "FlatList",
+    "Image",
+    "ImageBackground",
+    "InputAccessoryView",
+    "KeyboardAvoidingView",
+    "Modal",
+    "Pressable",
+    "RefreshControl",
+    "SafeAreaView",
+    "ScrollView",
+    "SectionList",
+    "Switch",
+    "Text",
+    "TextInput",
+    "TouchableHighlight",
+    "TouchableNativeFeedback",
+    "TouchableOpacity",
+    "TouchableWithoutFeedback",
+    "View",
+    "VirtualizedList",
+    "createOrderedCSSStyleSheet",
 ];
 
 #[derive(Debug)]
@@ -98,9 +120,10 @@ fn emit_asset(app: &Path, file: &Path, platform: &str, assets_out: &Path, bytes:
 
 /// One's test: a file named `*NativeComponent.*` or in a `spec`/`specs` directory, with a call.
 fn is_codegen_spec(id: &str, code: &str) -> bool {
-    let name_ok = ["NativeComponent.js", "NativeComponent.ts", "NativeComponent.tsx", "NativeComponent.jsx"].iter().any(|s| id.ends_with(s))
-        || id.contains("/spec/")
-        || id.contains("/specs/");
+    let name_ok =
+        ["NativeComponent.js", "NativeComponent.ts", "NativeComponent.tsx", "NativeComponent.jsx"].iter().any(|s| id.ends_with(s))
+            || id.contains("/spec/")
+            || id.contains("/specs/");
     let is_source = [".js", ".ts", ".tsx", ".jsx"].iter().any(|s| id.ends_with(s));
     name_ok && is_source && (code.contains("codegenNativeComponent<") || code.contains("codegenNativeComponent("))
 }
@@ -114,8 +137,12 @@ fn needs_flow_strip(id: &str, code: &str) -> bool {
 /// The worklets plugin must see app source and the Reanimated and Worklets packages, which ship untransformed source.
 fn needs_worklets(id: &str, code: &str) -> bool {
     let is_source = [".ts", ".tsx", ".js", ".jsx"].iter().any(|ext| id.ends_with(ext));
-    let in_other_package = id.contains("/node_modules/") && !id.contains("/node_modules/react-native-reanimated/") && !id.contains("/node_modules/react-native-worklets/");
-    is_source && !in_other_package && (code.contains("worklet") || code.contains("react-native-reanimated") || code.contains("react-native-worklets"))
+    let in_other_package = id.contains("/node_modules/")
+        && !id.contains("/node_modules/react-native-reanimated/")
+        && !id.contains("/node_modules/react-native-worklets/");
+    is_source
+        && !in_other_package
+        && (code.contains("worklet") || code.contains("react-native-reanimated") || code.contains("react-native-worklets"))
 }
 
 impl Plugin for NativePlugin {
@@ -241,11 +268,8 @@ impl Plugin for NativePlugin {
         }
         // React Compiler must see the source first; the worklets pass then runs on its output.
         let is_app_source = !args.id.contains("/node_modules/") && (args.id.ends_with(".tsx") || args.id.ends_with(".ts"));
-        let compiled = if self.react_compiler && is_app_source {
-            crate::compiler_bench::compile_source(Path::new(args.id), args.code)?
-        } else {
-            None
-        };
+        let compiled =
+            if self.react_compiler && is_app_source { crate::compiler_bench::compile_source(Path::new(args.id), args.code)? } else { None };
         let code = compiled.as_deref().unwrap_or(args.code.as_str());
         if needs_worklets(args.id, code) {
             let code = swcx::worklets(args.id, code, &self.worklets_version)?;
@@ -278,7 +302,15 @@ fn extensions(platform: &str) -> Vec<String> {
     out
 }
 
-pub async fn build(app: &Path, platform: &str, out_file: &Path, minify: bool, lower_loops: bool, css_module: Option<(PathBuf, String)>, react_compiler: bool) -> anyhow::Result<()> {
+pub async fn build(
+    app: &Path,
+    platform: &str,
+    out_file: &Path,
+    minify: bool,
+    lower_loops: bool,
+    css_module: Option<(PathBuf, String)>,
+    react_compiler: bool,
+) -> anyhow::Result<()> {
     let out_dir = out_file.parent().unwrap_or(Path::new(".")).to_path_buf();
     std::fs::create_dir_all(&out_dir)?;
     let mut define = <_>::default();
@@ -336,13 +368,18 @@ pub async fn build(app: &Path, platform: &str, out_file: &Path, minify: bool, lo
         ..Default::default()
     };
     let worklets_package = std::fs::read_to_string(app.join("node_modules/react-native-worklets/package.json")).unwrap_or_default();
-    let worklets_version = worklets_package
-        .split("\"version\":")
-        .nth(1)
-        .and_then(|rest| rest.split('"').nth(1))
-        .unwrap_or("0.13.0")
-        .to_string();
-    let plugin = std::sync::Arc::new(Pluginable::new(NativePlugin { app: app.to_path_buf(), lower_loops, minify, worklets_version, css_module, react_compiler, platform: platform.to_string(), assets_out: out_dir.join("update-assets") }));
+    let worklets_version =
+        worklets_package.split("\"version\":").nth(1).and_then(|rest| rest.split('"').nth(1)).unwrap_or("0.13.0").to_string();
+    let plugin = std::sync::Arc::new(Pluginable::new(NativePlugin {
+        app: app.to_path_buf(),
+        lower_loops,
+        minify,
+        worklets_version,
+        css_module,
+        react_compiler,
+        platform: platform.to_string(),
+        assets_out: out_dir.join("update-assets"),
+    }));
     let mut bundler = Bundler::with_plugins(options, vec![plugin])?;
     let output = bundler.write().await?;
     let mut shown = 0;

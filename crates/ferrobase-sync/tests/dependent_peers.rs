@@ -3,10 +3,10 @@ use ferrobase_data::{PackageName, Peers};
 use ferrobase_sync::test_support::{Client, Held, start_with_schemas, test_id};
 use serde_json::{Value, json};
 
-const NOTES: &str = r#"{"formatVersion":6,"collections":{"notes":{"fields":{"private":{"type":"bool","required":true,"default":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+const NOTES: &str = r#"{"formatVersion":7,"collections":{"notes":{"fields":{"private":{"type":"bool","required":true,"default":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
 
 /// `deals` of `crm`: a deal is readable while its note is not private.
-const CRM: &str = r#"{"formatVersion":6,"collections":{"deals":{"fields":{"note":{"type":"relation","target":"notes/notes","onDelete":"restrict","required":false}},"indexes":[],"rules":{"read":{"_exists":{"_collection":"notes/notes","_on":{"id":{"_field":"note"},"private":false}}},"create":null,"update":null,"delete":null}}}}"#;
+const CRM: &str = r#"{"formatVersion":7,"collections":{"deals":{"fields":{"note":{"type":"relation","target":"notes/notes","onDelete":"restrict","required":false}},"indexes":[],"rules":{"read":{"_exists":{"_collection":"notes/notes","_on":{"id":{"_field":"note"},"private":false}}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The `change` frames among `frames` as (sub, event, id), after the `commit` frame of `seq`.
 fn events(frames: &[Value], seq: u64) -> Vec<(String, String, String)> {

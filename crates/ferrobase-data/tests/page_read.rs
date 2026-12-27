@@ -15,7 +15,7 @@ use crate::support;
 /// `items`: a row is readable by its owner, and by each user when `shared` is true. `rank` is readable by the row's
 /// owner only. `parents` is the target of the relation `parent`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "parents": {
             "fields": {},

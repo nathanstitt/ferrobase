@@ -47,6 +47,45 @@ pub struct TestAuthenticator {
     state: Mutex<AuthState>,
 }
 
+/// The share verifier of the tests (plan 2d-3 Task 13): fixed tokens, each with the claims that a test gave it. A token
+/// that it was not given is `invalid_token`; a token at or after its `expires_at` on the test's clock is
+/// `token_expired`.
+pub struct TestShareVerifier {
+    tokens: Mutex<BTreeMap<String, crate::rooms::share::ShareClaims>>,
+    /// The clock of the expiry check; `None` for a verifier that does not check the expiry.
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl TestShareVerifier {
+    /// A verifier with no token, whose expiry reads `clock`.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>) -> Arc<TestShareVerifier> {
+        Arc::new(TestShareVerifier { tokens: Mutex::default(), clock: Some(clock) })
+    }
+
+    /// A verifier with no token that does not check the expiry of a claim: a test of the hub's own expiry check.
+    #[must_use]
+    pub fn ignoring_expiry() -> Arc<TestShareVerifier> {
+        Arc::new(TestShareVerifier { tokens: Mutex::default(), clock: None })
+    }
+
+    /// Makes `token` verify to `claims`.
+    pub fn issue(&self, token: &str, claims: crate::rooms::share::ShareClaims) {
+        self.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(token.to_string(), claims);
+    }
+}
+
+impl crate::rooms::share::ShareVerifier for TestShareVerifier {
+    fn verify(&self, token: &str) -> Result<crate::rooms::share::ShareClaims, AuthRefusal> {
+        let claims = self.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(token).cloned();
+        let claims = claims.ok_or(AuthRefusal::InvalidToken)?;
+        if self.clock.as_ref().is_some_and(|clock| clock.now_ms() >= claims.expires_at) {
+            return Err(AuthRefusal::TokenExpired);
+        }
+        Ok(claims)
+    }
+}
+
 /// The kind of a test token of an API token with the scope `read` only ([`TestAuthenticator::read_only_api_token`]).
 const READ_ONLY_API_TOKEN: &str = "api_token_read";
 
@@ -642,7 +681,7 @@ impl TestServer {
 /// `members` row of the user names) and has a search index on `title`. `grams` has a search index of `trigram`. Every
 /// user may write every row; a project's delete cascades to its members, notes and tasks.
 pub const SEARCH_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
@@ -731,7 +770,7 @@ fn id_of(row: &Value) -> String {
 /// `threads` is dependent on itself: a row is readable by a user who has a row of the same `thread`. Every
 /// user creates and deletes rows.
 pub const PROJECTS_SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
@@ -1237,7 +1276,7 @@ pub const PACKAGE: &str = "notes";
 /// collections `user_groups` and `group_members`, `app_passwords`, and `audit`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them. The private fields' rules and the group write rules keep the marker
 /// `$managerRoles` (no role equals it), so the test server has no manager roles and no group writer.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"deleted":{"type":"bool","required":true,"default":false},"demo_package":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[{"fields":["role","id"],"unique":false}],"rules":{"read":{},"create":null,"update":null,"delete":null}},"user_groups":{"fields":{"name":{"type":"text","required":true},"description":{"type":"text","required":false}},"indexes":[{"fields":["name"],"unique":true}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[{"fields":["group_id","user"],"unique":true},{"fields":["user"],"unique":false}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"app_passwords":{"fields":{"user":{"type":"relation","target":"users","onDelete":"cascade","required":true},"name":{"type":"text","required":true},"scopes":{"type":"text","required":true},"created":{"type":"date","required":true},"last_used":{"type":"date","required":false}},"indexes":[{"fields":["user"],"unique":false}],"rules":{"read":{"user":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":{"user":{"_eq":{"_user":"id"}}}}},"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":7,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"deleted":{"type":"bool","required":true,"default":false},"demo_package":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[{"fields":["role","id"],"unique":false}],"rules":{"read":{},"create":null,"update":null,"delete":null}},"user_groups":{"fields":{"name":{"type":"text","required":true},"description":{"type":"text","required":false}},"indexes":[{"fields":["name"],"unique":true}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[{"fields":["group_id","user"],"unique":true},{"fields":["user"],"unique":false}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"app_passwords":{"fields":{"user":{"type":"relation","target":"users","onDelete":"cascade","required":true},"name":{"type":"text","required":true},"scopes":{"type":"text","required":true},"created":{"type":"date","required":true},"last_used":{"type":"date","required":false}},"indexes":[{"fields":["user"],"unique":false}],"rules":{"read":{"user":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":{"user":{"_eq":{"_user":"id"}}}}},"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The names of the users that the test server has in `users`. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
@@ -1292,7 +1331,24 @@ pub async fn start_with_bundle(
     clock: Arc<dyn Clock>,
     timer: Arc<dyn HookTimer>,
 ) -> (TestServer, Arc<Pool>) {
-    let parts = single(schema_json);
+    start_with_bundle_of(&[(PACKAGE, schema_json)], bundle, settings, clock, timer).await
+}
+
+/// As [`start_with_bundle`], with the schema of each package of `schemas` (the package and its compiled schema).
+///
+/// # Panics
+///
+/// When the pool does not start.
+pub async fn start_with_bundle_of(
+    schemas: &[(&str, &str)],
+    bundle: Bundle,
+    settings: PoolSettings,
+    clock: Arc<dyn Clock>,
+    timer: Arc<dyn HookTimer>,
+) -> (TestServer, Arc<Pool>) {
+    let packages: Vec<Part> =
+        schemas.iter().map(|(package, json)| ((*package).to_string(), (*json).to_string(), Peers::default())).collect();
+    let parts = Parts { packages, managers: Vec::new() };
     let schema = Arc::new(test_schema(&parts));
     let pool_timer = timer.clone();
     let pool = match ferrobase_spawn::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
@@ -1341,6 +1397,13 @@ pub async fn start_with_config(schema_json: &str, config: HubConfig) -> TestServ
 pub async fn start_with_aggregate_interval(schema_json: &str, interval: Duration) -> TestServer {
     let limits = Limits { aggregate_interval: interval, ..Limits::default() };
     start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
+}
+
+/// Like `start_with_config`, with the clock `clock` for the writer and the hub (the park time, the transfer times and the
+/// binary bucket of the Yjs rooms). [`TestServer::restart`] opens the database again with the same settings.
+pub async fn start_with_config_and_clock(schema_json: &str, config: HubConfig, clock: TestClock) -> TestServer {
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(&single(schema_json), Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(clock), None, None).await
 }
 
 /// Like `start`, with a hub whose connections collect the change signals for `window` (`Limits::signal_window`).
@@ -1773,7 +1836,7 @@ fn test_schema(parts: &Parts) -> Schema {
 mod tests {
     use super::*;
 
-    const BROKEN: &str = r#"{"formatVersion":6,"collections":{"things":{"fields":{"owner":{"type":"relation","target":"nothing","onDelete":"restrict","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+    const BROKEN: &str = r#"{"formatVersion":7,"collections":{"things":{"fields":{"owner":{"type":"relation","target":"nothing","onDelete":"restrict","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
 
     /// Each start path gets a schema that passed `validate`, not only `start_with_schemas`.
     #[test]
@@ -1785,7 +1848,7 @@ mod tests {
     #[test]
     fn a_valid_schema_passes() {
         test_schema(&single(
-            r#"{"formatVersion":6,"collections":{"things":{"fields":{},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#,
+            r#"{"formatVersion":7,"collections":{"things":{"fields":{},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#,
         ));
     }
 }
@@ -1844,7 +1907,10 @@ async fn start_with_options(
     let options = Options {
         on_commit: hub.on_commit(),
         on_raise: hub.on_raise(),
+        on_yjs_append: hub.on_yjs_append(),
         on_rules: hub.on_rules(),
+        // Off until a test calls `Database::mark_yjs_append_fault`: then the next `yjs_append` transaction rolls back.
+        yjs_append_fault: Some(ferrobase_data::yjs::YjsAppendFault { nth: 1 }),
         write_key_retention,
         tombstone_retention,
         clock: clock.clone(),
@@ -1874,6 +1940,7 @@ async fn start_with_options(
     hub.attach(database.clone(), schema_version.to_string());
     // The hub's channels read the clock of the writer: a `TestClock` drives the `at` of `chmsg` and the publish buckets.
     hub.attach_clock(clock.clone());
+    hub.write_stale_texts();
     let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
     let reopen = Some(Reopen { parts: parts.clone(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
@@ -1927,6 +1994,7 @@ impl TestServer {
         let options = Options {
             on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
+            on_yjs_append: hub.on_yjs_append(),
             on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
@@ -1940,6 +2008,7 @@ impl TestServer {
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
         }
+        hub.write_stale_texts();
         // The same authenticator, so that the refusals and ends that the test set stay; it reads the new database.
         self.authenticator.set_database(&database);
         hub.attach_authenticator(self.authenticator.clone(), Arc::new(crate::time::SystemTimer));
@@ -2029,6 +2098,7 @@ impl TestServer {
         let options = Options {
             on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
+            on_yjs_append: hub.on_yjs_append(),
             on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
@@ -2041,6 +2111,7 @@ impl TestServer {
         hub.attach(database.clone(), schema_version.to_string());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
+        hub.write_stale_texts();
         reopen.code = Some(pool.clone());
         let authenticator = authenticate(&hub, &database);
         let (port, serve, current) = listen(&hub).await;
@@ -2062,6 +2133,7 @@ impl TestServer {
         let options = Options {
             on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
+            on_yjs_append: hub.on_yjs_append(),
             on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
@@ -2074,6 +2146,7 @@ impl TestServer {
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
         }
+        hub.write_stale_texts();
         let authenticator = authenticate(&hub, &database);
         let (port, serve, current) = listen(&hub).await;
         TestServer { port, hub, database, authenticator, serve, current, reopen: Some(reopen), _dir: dir }
@@ -2115,6 +2188,15 @@ async fn stop_database(hub: Arc<Hub>, database: Arc<Database>, mut serve: Listen
 pub fn fresh_key() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     format!("{:032x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+}
+
+/// A frame that the server sent: a text frame (JSON) or a binary Yjs frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Frame {
+    /// A text frame.
+    Json(Value),
+    /// A binary frame.
+    Binary(crate::yjs_wire::YjsFrame),
 }
 
 /// A WebSocket client of the protocol, for tests. Each method panics when the socket fails.
@@ -2209,6 +2291,15 @@ impl Client {
         (client, ready)
     }
 
+    /// Opens the socket, sends `hello` with the share token `share` (spec 2d section 14.5), and returns the client and
+    /// the first answer, whatever it is (a `ready` or a refusal).
+    pub async fn hello_with_share(port: u16, share: &str) -> (Client, Value) {
+        let mut client = Client::connect_raw(port).await;
+        client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "share": share})).await;
+        let answer = client.next().await;
+        (client, answer)
+    }
+
     /// Opens the socket, sends `hello` with `token`, and returns the client and the first answer, whatever it is (a
     /// `ready` or a refusal).
     pub async fn hello_with_token(port: u16, token: &str) -> (Client, Value) {
@@ -2295,6 +2386,43 @@ impl Client {
         }
     }
 
+    /// The next frame, a text frame (JSON) or a binary Yjs frame. Panics when the socket closes, when a binary frame is
+    /// not a Yjs frame, or when none comes within `HANG_GUARD` (a hang).
+    pub async fn next_frame(&mut self) -> Frame {
+        if let Some(message) = self.backlog.pop_front() {
+            return Frame::Json(message);
+        }
+        let end = tokio::time::Instant::now() + HANG_GUARD;
+        loop {
+            let frame = tokio::time::timeout_at(end, self.socket.next())
+                .await
+                .expect("no frame within the hang guard")
+                .expect("the socket closed")
+                .unwrap();
+            match frame {
+                Message::Text(text) => return Frame::Json(serde_json::from_str(text.as_str()).unwrap()),
+                Message::Binary(bytes) => {
+                    return Frame::Binary(crate::yjs_wire::decode_frame(&bytes).expect("a binary frame is a Yjs frame"));
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// The next frame, which must be a binary Yjs frame. Panics on a text frame, as [`Client::next_frame`] otherwise.
+    pub async fn next_binary(&mut self) -> crate::yjs_wire::YjsFrame {
+        match self.next_frame().await {
+            Frame::Binary(frame) => frame,
+            Frame::Json(message) => panic!("expected a binary frame, got {message}"),
+        }
+    }
+
+    /// Sends a binary Yjs frame.
+    pub async fn send_yjs(&mut self, frame: &crate::yjs_wire::YjsFrame) {
+        self.send_binary(crate::yjs_wire::encode_frame(frame)).await;
+    }
+
     /// The next message, or the close code (`None` for a close with no code or an end with no close frame) when the
     /// socket closes first. Panics when nothing comes within `HANG_GUARD` (a hang).
     ///
@@ -2314,6 +2442,28 @@ impl Client {
                     return Err(frame.map(|frame| u16::from(frame.code)));
                 }
                 None | Some(Err(_)) => return Err(None),
+                Some(Ok(other)) => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// The frames that come before the socket closes, and the close code (`None` for a close with no code or an end with
+    /// no close frame). Panics when the socket does not close within `HANG_GUARD` (a hang).
+    pub async fn frames_until_close(&mut self) -> (Vec<Frame>, Option<u16>) {
+        let mut frames: Vec<Frame> = self.backlog.drain(..).map(Frame::Json).collect();
+        let end = tokio::time::Instant::now() + HANG_GUARD;
+        loop {
+            match tokio::time::timeout_at(end, self.socket.next()).await.expect("the socket did not close within the hang guard") {
+                Some(Ok(Message::Text(text))) => frames.push(Frame::Json(serde_json::from_str(text.as_str()).unwrap())),
+                Some(Ok(Message::Binary(bytes))) => {
+                    frames.push(Frame::Binary(crate::yjs_wire::decode_frame(&bytes).expect("a binary frame is a Yjs frame")));
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(frame))) => {
+                    self.answer_close().await;
+                    return (frames, frame.map(|frame| u16::from(frame.code)));
+                }
+                None | Some(Err(_)) => return (frames, None),
                 Some(Ok(other)) => panic!("unexpected frame {other:?}"),
             }
         }
@@ -2583,7 +2733,7 @@ pub mod notes_harness {
 
     /// The compiled schema of the package `notes` (see the module).
     pub const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "authors": {
             "fields": {

@@ -53,7 +53,9 @@ use crate::{
     server_ops::{LiveSeed, SeedSetup},
     store_service::{START_SWEEP_LIMIT, StoreStart, open_store, start_store, sweep_at_start},
     types_command,
+    yjs_triggers::RustYjsTriggers,
 };
+use ferrobase_packages::package_yjs::{CheckedTrigger, check_yjs_triggers};
 
 /// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
 /// settings, the `FERROBASE_` values (the master key reads them), the master key of the start, and the clock and the
@@ -472,6 +474,9 @@ pub(crate) struct Backend {
     /// The channels of the Rust packages, as [`Backend::rust_functions`]: the channel service of the hub reads this table,
     /// and the start of the Rust packages fills it.
     pub rust_channels: RustChannels,
+    /// The after-append triggers of the Rust packages, declared by [`finish_backend`]; the start of the packages turns
+    /// each one on or off.
+    pub yjs_triggers: RustYjsTriggers,
     /// The Rust packages that started, as [`Backend::rust_functions`]: the offboard source of the auth service of this
     /// backend reads this table, and the start of the Rust packages fills it.
     pub started_packages: StartedPackages,
@@ -481,6 +486,9 @@ pub(crate) struct Backend {
     /// The call service that the hub of a `dev` backend has, which the v1 data API of `dev` uses too. `NoCalls` until
     /// [`start_backend_with`] attaches it; `serve` keeps its own.
     pub calls: Arc<dyn ferrobase_sync::calls::Calls>,
+    /// The cell of the changes of `users`: the stop waits until its worker has handled each batch, before the database
+    /// stops. Without the wait an effect can write while the writer stops, and it fails with a `storage` error.
+    pub user_changes: Arc<UserChanges>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -575,7 +583,7 @@ impl Backend {
     ) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, after, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
+        let Backend { hub, database, pool, jobs, after, cron, auth, files, mail, push, rust, js_listeners, user_changes, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -625,6 +633,13 @@ impl Backend {
         drop(cron);
         drop(jobs);
         drop(after);
+        // The effects of the `users` changes of the last commits (a seed or a job that deletes a user) write through the
+        // writer: they end before it stops. A row that is left goes at the next start.
+        tokio::select! {
+            biased;
+            () = user_changes.settled() => {}
+            () = &mut limit => return Err(StopError::Database),
+        }
         // `shutdown` waits for the writer thread and for each read that runs, and the drop of the pool joins its threads:
         // not on an async worker thread. At the limit the thread goes on, with no one to wait for it.
         let shutdown = ferrobase_log::spawn_blocking(move || {
@@ -804,6 +819,8 @@ pub(crate) struct OpenedBackend {
     pub(crate) source: Option<ferrobase_js::JobsPoolSource>,
     /// The delivery of a server publish to `hub`, with the bound `channels.maxMessageBytes`.
     pub(crate) channels: Arc<HubChannels>,
+    /// The triggers of the Rust packages, checked before the database opened.
+    rust_triggers: Vec<CheckedTrigger>,
 }
 
 /// The services of a backend that a pool gets (ruling 41 of plan 4c): the start attaches them to its pool, and a live
@@ -818,6 +835,10 @@ pub(crate) struct Services {
     /// The one convert service of the process (`serve`) or of the dev session: each backend and each live operation
     /// shares it, so there is one set of places.
     pub(crate) convert: Arc<ferrobase_convert::service::Convert>,
+    /// The hub of the backend, whose rooms serve the `yjs` functions.
+    pub(crate) hub: Arc<Hub>,
+    /// The after-append triggers of the Rust packages: one table for each pool of the backend.
+    pub(crate) yjs_triggers: RustYjsTriggers,
     /// The thumbnail work of the thumbnail route, which `files.get` with `thumb` shares.
     pub(crate) thumbs: Arc<ThumbWork>,
 }
@@ -860,6 +881,7 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
     pool.attach_convert(Arc::new(crate::convert_bridge::AppConvertService(services.convert.clone())));
+    crate::yjs_service::attach_with(pool, &services.hub, &services.database, services.yjs_triggers.clone());
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -898,8 +920,17 @@ pub(crate) fn open_backend(
     open_backend_checking(inputs, data, settings, pool, timer, false)
 }
 
+/// `--test-hold-yjs-append`: the writer waits in its first Yjs append, just before the commit, for a line on stdin (or
+/// the end of stdin).
+#[cfg(feature = "test-support")]
+fn wait_for_stdin_in_yjs_append() {
+    tracing::info!(event = "yjs_append_held", "yjs_append_held");
+    // A failed read ends the wait too.
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
 /// The limits of the hub from the settings of the start: the connections, the calls, the times, the rows and the keys
-/// `channels.*`.
+/// `channels.*` and `yjs.*`.
 fn hub_limits(settings: &Settings) -> Limits {
     let Settings { sync, server_code, .. } = settings;
     Limits {
@@ -918,6 +949,7 @@ fn hub_limits(settings: &Settings) -> Limits {
         channel_message_bytes: sync.channels.max_message_bytes,
         channel_publish_per_second: sync.channels.publish_per_second,
         channel_queue: sync.channels.queue_messages,
+        yjs: sync.yjs.limits.clone(),
         ..Limits::default()
     }
 }
@@ -966,6 +998,8 @@ pub(crate) fn open_backend_checking(
         on_commit: hub.on_commit(),
         // A raise (rows changed with no `_seq`) closes each sync connection, so that each client takes snapshots.
         on_raise: hub.on_raise(),
+        // The Yjs appends of a row transaction make each open room of their documents load again (ruling 14).
+        on_yjs_append: hub.on_yjs_append(),
         // A new audit set changes the read rule of `audit`: each sync connection that reads it closes and takes snapshots.
         on_rules: hub.on_rules(),
         tombstone_retention: retention.tombstones,
@@ -980,11 +1014,16 @@ pub(crate) fn open_backend_checking(
         hook_timer: timer,
         ..Options::default()
     };
-    // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers; the limits of the hooks
-    // stay on the timer (ruling 27).
+    #[cfg(feature = "test-support")]
+    if settings.test.hold_yjs_append {
+        options.yjs_append_hold = Some(Box::new(wait_for_stdin_in_yjs_append));
+    }
+    // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers, and the clock of the
+    // Yjs rooms (the delay of a `yjs.onAppend` trigger); the limits of the hooks stay on the timer (ruling 27).
     let cron_waits = harness.as_ref().map_or(ferrobase_js::CronWaits::Real, crate::test_server::Harness::cron_waits);
     if let Some(harness) = harness {
         options.clock = harness.clock.clone();
+        hub.attach_clock(harness.clock.clone());
     }
     // A fresh seed run: the writer's ids and the clock of the jobs, the files and the timers come from the seed source
     // (`Database::open` refuses a source whose clock is not the clock of the options).
@@ -998,6 +1037,8 @@ pub(crate) fn open_backend_checking(
         ferrobase_migrate::refuse_old_builtin_ledger(&conn)
             .map_err(|error| StartFailure::Unchanged(anyhow::anyhow!("{}: {error}", error.code())))?;
     }
+    // Before the database opens: a wrong trigger of a Rust package leaves it as it was.
+    let rust_triggers = rust_triggers_of(&inputs.app).map_err(StartFailure::Unchanged)?;
     let db_dir = data.join("db");
     // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
@@ -1018,7 +1059,20 @@ pub(crate) fn open_backend_checking(
         cron_waits,
         dev_mark: seed.is_some(),
         source: None,
+        rust_triggers,
     })
+}
+
+/// The checked triggers of each installed Rust package, active or not (ruling 70).
+fn rust_triggers_of(app: &App) -> anyhow::Result<Vec<CheckedTrigger>> {
+    let mut triggers = Vec::new();
+    for package in &app.packages {
+        let Some(rust) = package.rust() else { continue };
+        let checked = check_yjs_triggers(rust.decl().name, &rust.yjs_triggers(), &app.schema)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+        triggers.extend(checked);
+    }
+    Ok(triggers)
 }
 
 /// What [`finish_backend`] opens the services with: the settings of files, mail and push, the one convert service that
@@ -1050,9 +1104,23 @@ pub(crate) fn finish_backend(
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
     let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, thumbs, keep_mail } = *with;
-    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, cron_waits, dev_mark, source, channels } =
-        opened;
+    let OpenedBackend {
+        hub,
+        database,
+        pool,
+        db_dir,
+        jobs,
+        step_limit,
+        user_changes,
+        seeded,
+        cron_waits,
+        dev_mark,
+        source,
+        channels,
+        rust_triggers,
+    } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
+    let yjs_triggers = RustYjsTriggers::default();
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
     // review of Task 13).
     let hint = match (seeded, dev_mark) {
@@ -1081,6 +1149,8 @@ pub(crate) fn finish_backend(
         // The seat check of a write with no session of its own (an auth path, a seed): this pool, held weakly. `serve`
         // replaces it with its live code.
         crate::seat_code::attach_pool(&database, &pool);
+        // The start-up text pass writes rows, so it comes after `pool.attach`, the audit entries and the seat check.
+        hub.write_stale_texts();
         // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
         let credentials = AuthCredentials::new(PASSWORD_KEY);
         let hello = auth.settings.public_url.host_str().unwrap_or("localhost");
@@ -1108,9 +1178,14 @@ pub(crate) fn finish_backend(
             push: push.clone(),
             channels: channels.clone(),
             convert: convert.clone(),
+            hub: hub.clone(),
+            yjs_triggers: yjs_triggers.clone(),
             thumbs: thumbs.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
+        // The triggers of the Rust packages, before the job runner: a job of one waits for the start of its package. A
+        // seed run starts no package.
+        yjs_triggers.declare(rust_triggers, !seeded);
         // R19, once for each open of a backend (a start of `serve`, `dev` and `test-server`, a restart of `dev`, and the
         // open of a seed run) and before the hub takes a request: the JS packages of the app are the only ones that can
         // start a session, and a live package session of another package ends. This covers a package that left between
@@ -1150,6 +1225,10 @@ pub(crate) fn finish_backend(
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         // A seed run starts none: a fire of a schedule is a time of the system, and a snapshot must not hold it.
+        // After the recovery of the job runner: a job that a stop cut is `waiting` again, so no second one is enqueued.
+        if !seeded {
+            hub.enqueue_pending_triggers();
+        }
         let cron = if seeded {
             None
         } else {
@@ -1186,9 +1265,11 @@ pub(crate) fn finish_backend(
                 js_listeners: None,
                 rust_functions,
                 rust_channels,
+                yjs_triggers,
                 started_packages,
                 channels,
                 calls: Arc::new(ferrobase_sync::calls::NoCalls),
+                user_changes,
             })
         }
         Err(failure) => {
@@ -1293,6 +1374,7 @@ fn open_auth(
     // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     hub.attach_authenticator(Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())), inputs.timer.clone());
+    hub.attach_share_verifier(Arc::new(crate::routes_http::ShareTokens::of(&auth, database.clock())));
     Ok(auth)
 }
 
@@ -2062,6 +2144,28 @@ mod tests {
         (backend, token)
     }
 
+    /// A wrong trigger of a Rust package stops the start before the database opens, so no migration is committed.
+    #[cfg(feature = "pkg-fbtest")]
+    #[tokio::test]
+    async fn a_wrong_rust_trigger_stops_the_start_before_the_database_opens() {
+        let (dir, app) = example_app();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/package.json"), app.join("package.json")).unwrap();
+        replace(&app.join("package.json"), "\"ferrobase\": {", "\"ferrobase\": {\n        \"packages\": [\"fbtest\"],");
+        write_types(&app).await;
+        let mut inputs = load(&app).await.unwrap();
+        // The field of the trigger of `fbtest` is not in the schema.
+        let docs = ferrobase_data::CollectionName::parse("fbtest/docs").unwrap();
+        assert!(inputs.app.schema.collections.remove(&docs).is_some());
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        match start_backend(&inputs, &data, &auth_inputs(&data), &crate::Settings::default()) {
+            Err(StartFailure::Unchanged(error)) => assert!(format!("{error:#}").contains("yjs_trigger_field"), "{error:#}"),
+            Err(failure) => panic!("the start failed late: {:#}", failure.into_error()),
+            Ok(_) => panic!("the backend started"),
+        }
+        assert!(!data.join("db").exists(), "the database did not open");
+    }
+
     #[tokio::test]
     async fn equal_inputs_are_the_same_and_each_part_makes_them_differ() {
         let (_dir, app) = example_app();
@@ -2278,7 +2382,7 @@ mod tests {
             let dir = ferrobase_testlog::private_tempdir();
             let schema = ferrobase_data::Schema::from_compiled(
                 &ferrobase_data::PackageName::parse("demo").unwrap(),
-                r#"{"formatVersion":6,"collections":{}}"#,
+                r#"{"formatVersion":7,"collections":{}}"#,
             )
             .unwrap();
             (Arc::new(Database::open(dir.path(), schema, Options::default()).unwrap()), dir)

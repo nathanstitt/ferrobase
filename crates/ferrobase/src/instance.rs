@@ -134,6 +134,8 @@ pub struct Instance {
     jobs: Arc<Jobs>,
     /// The after runner (ruling 8 of g88).
     after: Arc<Jobs>,
+    /// The cell of the changes of `users`: the close waits for its worker before the database closes.
+    user_changes: Arc<ferrobase_auth::UserChanges>,
     database: Arc<Database>,
     live: Arc<live::Live>,
     /// The log delivery. Before `lock`, so that it drops (and stops) before the lock is released.
@@ -342,6 +344,7 @@ impl Instance {
             js_listeners,
             calls,
             config,
+            user_changes,
         } = crate::start(app_dir, data, listen, source_maps, prebuilt, settings, parts).await?;
         let listener_port = match &embedding {
             Embedding::Standalone { .. } | Embedding::Supervised { .. } => {
@@ -663,6 +666,7 @@ impl Instance {
             cron,
             jobs,
             after,
+            user_changes,
             database,
             live,
             log,
@@ -895,6 +899,7 @@ impl Instance {
             cron,
             jobs,
             after,
+            user_changes,
             database,
             live,
             log,
@@ -967,6 +972,11 @@ impl Instance {
         drop(jobs);
         drop(after);
         drop(operations);
+        // The effects of the `users` changes of the last commits write through the writer: they end before it closes, as
+        // at the stop of a backend. A row that is left goes at the next start.
+        if tokio::time::timeout(backend::STOP_LIMIT, user_changes.settled()).await.is_err() {
+            tracing::warn!(event = "user_changes_not_settled", "the user changes did not end in time; the database closes now");
+        }
         let closed = ferrobase_log::spawn_blocking(move || database.close()).await;
         match closed {
             Err(error) => return Err(StopError::Close(format!("the stop of the database did not end: {error}"))),

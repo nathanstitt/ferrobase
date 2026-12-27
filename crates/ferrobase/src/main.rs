@@ -286,6 +286,9 @@ enum Command {
         /// The convert service: the workers and their limits.
         #[command(flatten)]
         convert: ferrobase::convert_settings::ConvertGiven,
+        /// The limits of Yjs documents (`yjs.*`). Boxed, as the flags of server code: 22 options.
+        #[command(flatten)]
+        yjs: Box<ferrobase::yjs_settings::YjsFlags>,
         /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
         /// commands as large.
         #[command(flatten)]
@@ -305,6 +308,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_kill_writer: bool,
+        /// A test setting (feature `test-support`): the first Yjs append waits before its commit for a line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_yjs_append: bool,
         /// A test setting (feature `test-support`): no limit of a hook, a call or the queue comes by real time.
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
@@ -383,6 +390,9 @@ enum Command {
         /// 127.0.0.1 with a free port; the ready line gives its port.
         #[command(flatten)]
         listeners: ferrobase::listener_settings::ListenerFlags,
+        /// For the tests of Ferrobase: a lower decode limit of Yjs updates (1 to 1000000), and so a lower step budget.
+        #[arg(long, hide = true, value_name = "N")]
+        test_yjs_max_structs: Option<usize>,
         /// Each shared thread keeps every runtime of a call that ended clean, and gives it to the next call: a fault of
         /// server code that depends on module state shows at once. A dev and test setting; `serve` has no such flag.
         #[arg(long)]
@@ -2055,6 +2065,7 @@ async fn run(
             rpc_max_in_flight,
             channels,
             convert,
+            yjs,
             server_code,
             listeners,
             log_format: _,
@@ -2062,6 +2073,8 @@ async fn run(
             test_hold_start,
             #[cfg(feature = "test-support")]
             test_kill_writer,
+            #[cfg(feature = "test-support")]
+            test_hold_yjs_append,
             #[cfg(feature = "test-support")]
             test_held_limits,
             #[cfg(feature = "test-support")]
@@ -2102,6 +2115,7 @@ async fn run(
                 rpc_max_in_flight,
                 channels,
                 convert,
+                yjs: *yjs,
             };
             ferrobase::serve_settings::refuse_doubled(&given, &server_code, &start.set)?;
             let defaults = ferrobase::SyncSettings::default();
@@ -2140,6 +2154,7 @@ async fn run(
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,
                     kill_writer: test_kill_writer,
+                    hold_yjs_append: test_hold_yjs_append,
                     held_limits: test_held_limits,
                     timer: None,
                     hold_job_ends: test_hold_job_ends,
@@ -2155,7 +2170,18 @@ async fn run(
             };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt, env, trusted_proxy, routes, call_wall_limit_ms, listeners, always_reuse_runtimes, set } => {
+        Command::TestServer {
+            app,
+            prebuilt,
+            env,
+            trusted_proxy,
+            routes,
+            call_wall_limit_ms,
+            listeners,
+            test_yjs_max_structs,
+            always_reuse_runtimes,
+            set,
+        } => {
             let server_code = ferrobase::ServerCodeFlags { routes, call_wall_limit_ms, ..ferrobase::ServerCodeFlags::default() };
             ferrobase::test_server::run(ferrobase::test_server::TestServerArgs {
                 app,
@@ -2164,6 +2190,7 @@ async fn run(
                 trusted_proxy,
                 server_code,
                 listeners,
+                yjs_max_structs: test_yjs_max_structs,
                 always_reuse_runtimes,
                 set,
             })

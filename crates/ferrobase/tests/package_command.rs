@@ -68,7 +68,8 @@ fn a_lost_package_stops_the_start() {
     let before = ledger(data.path());
     assert!(before.iter().any(|(package, _, _)| package == "notes"), "{before:?}");
     let names: std::collections::BTreeSet<String> = updated(data.path()).into_iter().map(|(name, _)| name).collect();
-    assert_eq!(names, std::collections::BTreeSet::from(["calendar", "contacts", "crm", "dav", "drive", "notes"].map(String::from)));
+    let expected = ["calendar", "contacts", "crm", "dav", "drive", "driveref", "notes"].map(String::from);
+    assert_eq!(names, std::collections::BTreeSet::from(expected));
 
     // A pending migration, so that the ledger can show a migration that ran before the check.
     std::fs::write(app.path().join("packages/notes/migrations/0006_probe.sql"), PROBE).unwrap();
@@ -95,14 +96,14 @@ fn list_after_a_start() {
     let first = updated(data.path());
     // `calendar`, `contacts` and `drive` need the Rust package `dav`: the start installs it too.
     let first_names: std::collections::BTreeSet<&str> = first.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(first_names, std::collections::BTreeSet::from(["calendar", "contacts", "dav", "drive", "notes"]), "{first:?}");
+    assert_eq!(first_names, std::collections::BTreeSet::from(["calendar", "contacts", "dav", "drive", "driveref", "notes"]), "{first:?}");
 
     let listed = run(&["package", "list", "--data", text(data.path()), "--json"]);
     listed.assert_code(0);
     let value = listed.json();
     let packages = value["packages"].as_array().unwrap();
     let names: std::collections::BTreeSet<&str> = packages.iter().filter_map(|package| package["name"].as_str()).collect();
-    let expected: std::collections::BTreeSet<&str> = ["calendar", "contacts", "dav", "drive", "notes"].into();
+    let expected: std::collections::BTreeSet<&str> = ["calendar", "contacts", "dav", "drive", "driveref", "notes"].into();
     assert_eq!(names, expected, "{value}");
     let notes = packages.iter().find(|package| package["name"] == "notes").unwrap_or_else(|| panic!("{value}"));
     assert_eq!(
@@ -161,10 +162,11 @@ fn check_prints_the_order() {
         ok.json(),
         // The packages `calendar`, `contacts` and `drive` of the example need the Rust package `dav`, and `drive` needs the
         // package `notes`, so the order has `dav` first and `drive` after `notes`.
-        json!({"status": "ok", "order": ["dav", "calendar", "contacts", "notes", "crm", "drive"], "packages": [
+        json!({"status": "ok", "order": ["dav", "calendar", "contacts", "driveref", "notes", "crm", "drive"], "packages": [
             {"name": "dav", "kind": "rust", "source": {"builtin": "ferrobase-pkg-dav"}},
             {"name": "calendar", "kind": "js", "source": {"local": "packages/calendar"}},
             {"name": "contacts", "kind": "js", "source": {"local": "packages/contacts"}},
+            {"name": "driveref", "kind": "js", "source": {"local": "packages/driveref"}},
             {"name": "notes", "kind": "js", "source": {"local": "packages/notes"}},
             {"name": "crm", "kind": "js", "source": {"local": "packages/crm"}},
             {"name": "drive", "kind": "js", "source": {"local": "packages/drive"}},
@@ -187,7 +189,7 @@ fn check_prints_the_order() {
     plain.assert_code(0);
     assert_eq!(
         plain.stdout,
-        "order: dav, calendar, contacts, notes, crm, drive\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\ncalendar  js  {\"local\":\"packages/calendar\"}\ncontacts  js  {\"local\":\"packages/contacts\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\ndrive  js  {\"local\":\"packages/drive\"}\n"
+        "order: dav, calendar, contacts, driveref, notes, crm, drive\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\ncalendar  js  {\"local\":\"packages/calendar\"}\ncontacts  js  {\"local\":\"packages/contacts\"}\ndriveref  js  {\"local\":\"packages/driveref\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\ndrive  js  {\"local\":\"packages/drive\"}\n"
     );
 
     write_manifest(app.path(), "crm", &[("mail", "^1")]);

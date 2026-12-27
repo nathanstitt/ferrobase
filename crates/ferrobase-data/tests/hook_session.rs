@@ -24,7 +24,7 @@ use timer::TestTimer;
 /// `notes`: the create rule refuses the title `frozen`; `secret` is written only by an admin; `count` has no
 /// rule; `author` points to `authors`. `authors`: open rules.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "authors": {
             "fields": { "name": { "type": "text", "required": true } },

@@ -23,7 +23,7 @@ use serde_json::{Value as Json, json};
 /// `lines` belong to a note and go with it (`cascade`); `tags` lose their note (`setNull`). The text `memo` of a line
 /// or a tag can hold bytes that are not UTF-8 when a test writes them on the raw connection.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },

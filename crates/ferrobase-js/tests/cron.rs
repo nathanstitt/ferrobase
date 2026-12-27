@@ -17,7 +17,7 @@ use ferrobase_js::{Cron, CronRefusal, CronSpec, CronWaits, JobSettings, Jobs, Lo
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer, bundle};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "results": {
             "fields": {

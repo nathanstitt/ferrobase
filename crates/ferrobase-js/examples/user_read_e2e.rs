@@ -63,7 +63,7 @@ const EXPORT_BAR: f64 = 5_000.0;
 /// `members` (a user in a company), `accounts`, `entries` and `lines`, with the indexes of the bench. A user reads the
 /// rows of its companies; `memo` of a line is for an admin or an accountant.
 const BOOKS: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "members": {
             "fields": { "company": { "type": "text", "required": true }, "member": { "type": "text", "required": true } },

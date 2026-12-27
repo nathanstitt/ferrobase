@@ -47,7 +47,8 @@ pub fn compile(data_dir: &Path, version: u32, input: &Path, output: &Path) -> an
     // Spike 2 (Q4): hermesc writes the input path into the bytecode, so the same bundle compiled from two directories
     // gave two different files. Compile from the input's directory with a bare file name.
     let output = std::path::absolute(output)?;
-    let (cwd, name) = (input.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")), input.file_name().unwrap_or_default());
+    let (cwd, name) =
+        (input.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")), input.file_name().unwrap_or_default());
     let result = Command::new(&helper).current_dir(cwd).args(["-emit-binary", "-O", "-out"]).arg(&output).arg(name).output()?;
     anyhow::ensure!(
         result.status.success(),

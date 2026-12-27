@@ -12,7 +12,7 @@ use crate::support::test_path;
 /// The compiled schema of the package `notes` (`ferrobase_sync::test_support::notes_harness::SCHEMA`, copied:
 /// `ferrobase-js` does not depend on `ferrobase-sync`).
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "authors": {
             "fields": {

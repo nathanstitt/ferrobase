@@ -10,7 +10,7 @@ use ferrobase_data::{
 use crate::{scripted::Scripted, support};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

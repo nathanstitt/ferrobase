@@ -204,6 +204,9 @@ function heldAdds(inner: QueueStorage) {
                 get notices() {
                     return store.notices
                 },
+                get documents() {
+                    return store.documents
+                },
                 durable: () => store.durable(),
                 load: () => store.load(),
                 markSent: (ns, sentUnder) => store.markSent(ns, sentUnder),

@@ -13,7 +13,7 @@ use ferrobase_data::{
 use serde_json::json;
 
 /// `demo/items`: `title` is recorded, `secret` (read by an admin only) is redacted, and `note` is not registered.
-const DEMO: &str = r#"{"formatVersion":6,"collections":{
+const DEMO: &str = r#"{"formatVersion":7,"collections":{
     "items":{"fields":{
         "title":{"type":"text","required":false},
         "secret":{"type":"text","required":false,"read":{"_user":{"role":{"_eq":"admin"}}}},

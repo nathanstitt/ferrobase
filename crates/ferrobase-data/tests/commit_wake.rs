@@ -19,7 +19,7 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 
 /// The core tables of the group feature, with open rules: the tests write with full authority.
 const CORE: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": { "name": { "type": "text", "required": true, "default": "" } },

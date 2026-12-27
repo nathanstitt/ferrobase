@@ -49,7 +49,7 @@ listeners.define('notes.hello', {
 
 /// A schema with one collection: the pool needs a schema, and the listener does not read it.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },

@@ -50,6 +50,7 @@ function unavailableStorage(): QueueStorage {
             const stub: QueueStore = {
                 mode: 'memory',
                 notices: [{ code: 'queue_unavailable', entries: 0 }],
+                documents: store.documents,
                 durable: () => store.durable(),
                 load: () => store.load(),
                 add: (entry) => store.add(entry),
@@ -305,6 +306,7 @@ describe('close and sign-out', () => {
                 const stub: QueueStore = {
                     mode: store.mode,
                     notices: store.notices,
+                    documents: store.documents,
                     durable: () => store.durable(),
                     load: () => store.load(),
                     add: (entry) => store.add(entry),

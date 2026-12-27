@@ -16,7 +16,7 @@ use support::{TestTimer, bundle, tokio_runtime, within_guard};
 
 /// One collection whose rows each have a small title and a large body; every row is readable.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {
@@ -338,7 +338,7 @@ jobs.define('titles', async () => {
 /// Notes whose `body` holds at most 10 bytes of text.
 fn limited_schema() -> Schema {
     const LIMITED: &str = r#"{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {
             "notes": {
                 "fields": {
@@ -388,7 +388,7 @@ jobs.define('writes', async () => {{
 /// Notes whose `data` holds at most 10 bytes of JSON text.
 fn limited_json_schema() -> Schema {
     const LIMITED: &str = r#"{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {
             "notes": {
                 "fields": {

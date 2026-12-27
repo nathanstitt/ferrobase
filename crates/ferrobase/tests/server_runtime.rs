@@ -9,7 +9,7 @@ use ferrobase_js::{Bundle, LoadError, Registrations, RuntimeSettings, RuntimeThr
 use crate::server_code::package_server;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },

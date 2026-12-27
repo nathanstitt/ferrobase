@@ -73,7 +73,7 @@ fn sample(field_type: &FieldType, parent: Option<&str>) -> Option<String> {
         FieldType::Enum(values) => literal(&Value::Text(values[0].clone())).expect("literal"),
         FieldType::Json => "'[1]'".into(),
         FieldType::Relation { .. } => literal(&Value::Text(parent?.to_string())).expect("literal"),
-        FieldType::File(_) => literal(&Value::Text(test_id("file"))).expect("literal"),
+        FieldType::File(_) | FieldType::Yjs(_) => literal(&Value::Text(test_id("file"))).expect("literal"),
     })
 }
 

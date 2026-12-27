@@ -16,7 +16,7 @@ fn app() -> String {
     let wide: Vec<String> = (0..60).map(|n| format!(r#""f{n:02}_{}": {{ "type": "text", "required": false }}"#, "x".repeat(120))).collect();
     format!(
         r#"{{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {{
         "notes": {{
             "fields": {{ "title": {{ "type": "text", "required": false }}, "n": {{ "type": "int", "required": false }} }},

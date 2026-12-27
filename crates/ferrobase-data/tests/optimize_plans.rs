@@ -488,7 +488,7 @@ fn the_daily_run_analyzes_a_table_that_grew() {
 /// A collection with two indexes, one for each field: the planner chooses by the statistics.
 fn pairs_schema() -> Schema {
     let json = r#"{
-        "formatVersion": 6,
+        "formatVersion": 7,
         "collections": {
             "pairs": {
                 "fields": { "a": { "type": "text", "required": false }, "b": { "type": "text", "required": false } },

@@ -13,18 +13,18 @@ use ferrobase_data::{
 };
 
 /// The core: `users` (each signed-in user reads it), `user_groups` (each user but a guest reads it) and `audit`.
-const CORE: &str = r#"{"formatVersion":6,"collections":{
+const CORE: &str = r#"{"formatVersion":7,"collections":{
     "users":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "user_groups":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":null,"update":null,"delete":null}},
     "audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// `other/things`, of a peer of `demo`.
-const OTHER: &str = r#"{"formatVersion":6,"collections":{
+const OTHER: &str = r#"{"formatVersion":7,"collections":{
     "things":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_eq":"member"}}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// `demo/notes` has a narrow read rule (its owner) and a relation of each kind; `demo/open_notes` is read by each user.
 /// `demo/projects` (`{}`) and `demo/boards` (`{"_and": []}`) are read by each user, `demo/teams` by a member only.
-const DEMO: &str = r#"{"formatVersion":6,"collections":{
+const DEMO: &str = r#"{"formatVersion":7,"collections":{
     "projects":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
     "boards":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_and":[]},"create":null,"update":null,"delete":null}},
     "teams":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_eq":"member"}}},"create":{},"update":{},"delete":{}}},

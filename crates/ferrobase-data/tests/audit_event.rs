@@ -23,11 +23,11 @@ use ferrobase_data::{
     uninstall::uninstall_on,
 };
 
-const DEMO: &str = r#"{"formatVersion":6,"collections":{
+const DEMO: &str = r#"{"formatVersion":7,"collections":{
     "m":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
     "r":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
-const OTHER: &str = r#"{"formatVersion":6,"collections":{
+const OTHER: &str = r#"{"formatVersion":7,"collections":{
     "x":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 /// The time of the test clock at the open, in ms.

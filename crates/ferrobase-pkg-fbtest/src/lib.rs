@@ -14,11 +14,13 @@ mod push;
 mod rpc;
 mod secure;
 mod users;
+mod yjs;
 
 pub use channels::{FEED_MAX_BYTES, GATED_TITLE};
 pub use guard::{GUARD_REASON, GUARD_TITLE};
 pub use itip::{ITIP_PROBE_DECL, ItipProbe};
 pub use rpc::Probes;
+pub use yjs::{TRIGGER_DELAY, TRIGGER_RAN};
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -92,8 +94,10 @@ pub const DECL: PackageDecl = PackageDecl {
         EmbeddedMigration { name: "0002_tokens.sql", sql: include_str!("../migrations/0002_tokens.sql") },
         EmbeddedMigration { name: "0003_shared.sql", sql: include_str!("../migrations/0003_shared.sql") },
         EmbeddedMigration { name: "0004_sealed.sql", sql: include_str!("../migrations/0004_sealed.sql") },
+        EmbeddedMigration { name: "0005_docs.sql", sql: include_str!("../migrations/0005_docs.sql") },
+        EmbeddedMigration { name: "0006_runs.sql", sql: include_str!("../migrations/0006_runs.sql") },
     ],
-    private_tables: &["_fbtest_tokens", "_fbtest_sealed"],
+    private_tables: &["_fbtest_tokens", "_fbtest_sealed", "_fbtest_runs"],
     registries: &[ECHO, LABELS],
     config: &[
         KeyDecl {
@@ -380,6 +384,10 @@ impl RustPackage for Fbtest {
         channels::channels()
     }
 
+    fn yjs_triggers(&self) -> Vec<ferrobase_packages::package_yjs::RustYjsTrigger> {
+        yjs::triggers()
+    }
+
     fn router(&self, cx: &Arc<PackageContext>) -> Router {
         let hang_end = self.hang_end.clone();
         Router::new()
@@ -390,6 +398,7 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/echo", get(echo))
             .route("/api/fbtest/labels", get(labels))
             .route("/api/fbtest/convert-text", axum::routing::post(convert_text))
+            .route("/api/fbtest/yjs/apply", axum::routing::post(yjs::apply))
             .route("/api/fbtest/data/write", axum::routing::post(data::write))
             .route("/api/fbtest/data/can", axum::routing::post(data::can))
             .route("/api/fbtest/data/get", get(data::get))

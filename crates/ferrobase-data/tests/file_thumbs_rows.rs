@@ -17,7 +17,7 @@ use ferrobase_data::{Database, DbError, Durability, Options, PackageName, Schema
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
-const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
+const SCHEMA: &str = r#"{"formatVersion": 7, "collections": {}}"#;
 
 struct Key;
 

@@ -26,7 +26,7 @@ use scripted::{Script, Scripted, Seen, keeps, never_ends};
 /// `notes` has a trigger (made in the set-up) that keeps one `audit` row for each note whose title changed; `lines`
 /// go with their note (`cascade`). All rules are open.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {
@@ -1353,6 +1353,7 @@ fn a_raw_write_above_the_max_bytes_of_a_text_field_fails_and_keeps_the_value() {
             default: None,
             read: None,
             write: None,
+            derived: false,
             max_bytes: Some(10),
         };
         schema.collections.get_mut(&collection).expect("in the fixture").fields.insert(field.into(), limited);

@@ -19,7 +19,7 @@ const DATA_MAX: usize = 128 * 1024;
 
 fn schema(body: &str, data: &str) -> Schema {
     let compiled = format!(
-        r#"{{"formatVersion":6,"collections":{{"notes":{{"fields":{{
+        r#"{{"formatVersion":7,"collections":{{"notes":{{"fields":{{
             "title":{{"type":"text","required":true}},
             "body":{{"type":"text","required":false{body}}},
             "data":{{"type":"json","required":false{data}}}

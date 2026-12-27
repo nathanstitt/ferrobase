@@ -26,7 +26,7 @@ const DDL: &str = r#"CREATE TABLE "users" ("id" TEXT PRIMARY KEY NOT NULL, "supe
     CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;"#;
 
 /// `memo`, `child` and `doc` (a json field `data`): each signed-in user reads each row.
-const DEMO: &str = r#"{"formatVersion":6,"collections":{
+const DEMO: &str = r#"{"formatVersion":7,"collections":{
     "doc":{"fields":{"data":{"type":"json","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "memo":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
     "child":{"fields":{"title":{"type":"text","required":false},"memo_id":{"type":"relation","target":"memo","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;

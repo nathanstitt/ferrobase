@@ -13,7 +13,7 @@ use serde_json::json;
 const NOW: i64 = 1_796_860_800_000;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },

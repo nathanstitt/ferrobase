@@ -16,6 +16,9 @@ rolldown-notify = { path = "third-party/rolldown-notify" }
 # with what it knows (third-party/rolldown_fs_watcher/PATCHED.md). Remove it, and the copy, when a release of
 # `rolldown_fs_watcher` gives a rescan to its handler.
 rolldown_fs_watcher = { path = "third-party/rolldown_fs_watcher" }
+# The engine of y-octo, with patch (a) (vendor/y-octo-core/VENDORED.md). The vendored y-octo names it as the crates.io
+# package `y-octo-core = "0.2.0"`; this entry gives it the vendored copy.
+y-octo-core = { path = "vendor/y-octo-core" }
 
 [workspace.package]
 version = "0.0.1"
@@ -66,6 +69,15 @@ serde-content = "=0.1.2"
 thiserror = "2"
 # The XML reader and writer of the DAV package (a vendored copy, no features: no `encoding`, no `serialize`).
 quick-xml = { path = "vendor/quick-xml", default-features = false }
+# The Yjs CRDT of the server (a vendored copy of the crates.io package y-octo 0.5.0 with patches (a), (b) and (e), vendor/y-octo/VENDORED.md).
+# Not `random`: the server gives each client id itself. `session` (no dependency) only so that y-octo builds with no
+# rustc warning: with no feature, two of its items are dead code, and `CARGO_BUILD_WARNINGS=deny` (CI) fails the build.
+y-octo = { path = "vendor/y-octo", default-features = false, features = ["session"] }
+# The hasher of y-octo's maps of client ids and keys (both from the wire). y-octo asks only for `compile-time-rng` (a
+# seed fixed in the binary); `runtime-rng` seeds each process from the OS, and ahash then takes that seed. ferrobase-yjs
+# asks for it itself, so the seed does not depend on another crate of the build (vendor/y-octo/VENDORED.md, "ahash").
+# 0.8.15: hardened against forced collisions; y-octo's patch (e) allows it.
+ahash = { version = "0.8.15", default-features = false, features = ["std", "runtime-rng"] }
 # The iCalendar reader and writer of the DAV package (a vendored copy). Only the feature `jmap` (it turns on `serde` too; no `rkyv`):
 # with `jmap` off, the crate gives two `dead_code` warnings (`common::IdReference`), and CI denies warnings.
 calcard = { path = "vendor/calcard", default-features = false, features = ["jmap"] }

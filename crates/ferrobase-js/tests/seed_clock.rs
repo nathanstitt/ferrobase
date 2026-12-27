@@ -22,7 +22,7 @@ use support::{HANG_GUARD, TestTimer, collect_events, shared_settings, tokio_runt
 const CASES: &str = include_str!("../../../client/tests/fixtures/seed-clock-cases.json");
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },

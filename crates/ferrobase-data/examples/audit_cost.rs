@@ -17,7 +17,7 @@ use ferrobase_data::{
     new_ulid,
 };
 
-const CORE: &str = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
+const CORE: &str = r#"{"formatVersion":7,"collections":{"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete","event"],"required":true},"collection":{"type":"text","required":false},"record":{"type":"text","required":false},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":false},"kind":{"type":"text","required":false},"detail":{"type":"json","required":false},"package":{"type":"text","required":false}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at","_seq","collection","op"],"unique":false},{"fields":["collection","at","_seq","id","op"],"unique":false},{"fields":["actor","at","_seq","collection"],"unique":false},{"fields":["kind","at","_seq"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The 12 fields of `bench/items` and of `bench/peers`.
 const FIELDS: &str = r#"{
@@ -38,7 +38,7 @@ const FIELDS: &str = r#"{
 /// The compiled schema of the package `bench`: `items` and `peers`, each with [`FIELDS`].
 fn bench() -> String {
     let collection = format!(r#"{{"fields":{FIELDS},"indexes":[],"rules":{{"read":{{}},"create":{{}},"update":{{}},"delete":{{}}}}}}"#);
-    format!(r#"{{"formatVersion":6,"collections":{{"items":{collection},"peers":{collection}}}}}"#)
+    format!(r#"{{"formatVersion":7,"collections":{{"items":{collection},"peers":{collection}}}}}"#)
 }
 
 /// What the audit log records in a run.

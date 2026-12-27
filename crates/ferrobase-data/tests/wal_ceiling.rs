@@ -15,7 +15,7 @@ use crate::events;
 use crate::support;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": { "body": { "type": "text", "required": true } },
@@ -123,12 +123,12 @@ fn a_read_that_holds_the_wal_above_the_ceiling_is_stopped_with_server_busy() {
     assert_eq!(QueryError::Stopped.code(), "server_busy");
     let rounds = fx.rounds();
     assert!(rounds.iter().any(|e| e.level == tracing::Level::WARN && e.fields.get("reads").is_some_and(|n| n == "1")), "{rounds:?}");
-    // With no read that holds it, the automatic checkpoint starts the WAL again within 1,000 pages (one commit here is
-    // about 21 pages, so 64 commits are more than one cycle), and SQLite then cuts the file back to the ceiling. The
-    // ceiling of this test is below the size of one cycle, so the file grows past it again after the cut: the test
-    // asserts the smallest size, not the last one.
+    // With no read that holds it, the checkpoint task starts the WAL again within 4,000 frames: from there the writer
+    // waits for its `RESTART` (rulings 30 and 91). One commit here is about 21 pages, so 256 commits are more than one
+    // cycle, and SQLite then cuts the file back to the ceiling. The ceiling of this test is below the size of one cycle,
+    // so the file grows past it again after the cut: the test asserts the smallest size, not the last one.
     let mut sizes = Vec::new();
-    for _ in 0..64 {
+    for _ in 0..256 {
         fx.commit_rows(1);
         sizes.push(fx.wal_size());
     }

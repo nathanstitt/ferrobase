@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use ferrobase_data::{PackageName, Schema, test_id};
 use ferrobase_migrate::{
-    Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, generate_part, parse, read_shape, render,
-    run_statements, wanted_shape,
+    Decisions, Down, FileStep, GenerateError, Migration, Needed, compare, create_statements, generate, generate_part, parse, read_shape,
+    render, run_statements, wanted_shape,
 };
 use rusqlite::{Connection, types::Value as Sql};
 
@@ -24,7 +24,7 @@ fn package() -> PackageName {
 /// the JSON text inside its braces or brackets.
 fn schema(collections: &[(&str, &str, &str)]) -> Schema {
     let compiled = |package: &PackageName, body: &str| {
-        Schema::from_compiled(package, &format!(r#"{{"formatVersion":6,"collections":{{{body}}}}}"#)).expect("schema")
+        Schema::from_compiled(package, &format!(r#"{{"formatVersion":7,"collections":{{{body}}}}}"#)).expect("schema")
     };
     let mut schema = compiled(&PackageName::builtin(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     let body: Vec<String> = collections
@@ -794,6 +794,75 @@ fn a_backfill_of_the_wrong_type_is_an_error() {
         error(&conn, &state, &["--backfill notes.state=b"]),
         "--backfill notes.state=\"b\" does not fit the field: the value \"b\" is not one of the enum values"
     );
+}
+
+/// A new `yjs` field needs no backfill (plan 2d-3 Task 6): the migration gives each row its own document id, and a step
+/// after the SQL makes its document row. One backfill value would give every row the same document, so a `--backfill` of
+/// it is still an error.
+#[test]
+fn a_new_yjs_field_needs_no_backfill() {
+    let old = notes(TITLE, "");
+    let new = notes(&format!(r#"{TITLE}, "body": {{"type": "yjs", "required": true, "protectedKeys": []}}"#), "");
+    let conn = database(&old, NOTE_ROWS);
+    assert_eq!(
+        error(&conn, &new, &["--backfill notes.body=06E31000000000000000000000"]),
+        "--backfill notes.body=\"06E31000000000000000000000\" does not fit the field: a yjs field is not backfilled: the migration gives each row its own document"
+    );
+    // No decision is asked for.
+    let m = migration(&conn, &new, &[]);
+    assert_eq!(m.files_on_up.iter().map(FileStep::line).collect::<Vec<_>>(), ["-- This step makes the documents of: notes/notes.body"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    let ids: Vec<String> =
+        conn.prepare("SELECT body FROM notes_notes").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert!(ids.len() >= 2 && ids.iter().all(|id| ferrobase_data::is_ulid(id)), "{ids:?}");
+    assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(), ids.len(), "{ids:?}");
+    // The twin, on the old database: a new required text field takes the same backfill.
+    let conn = database(&old, NOTE_ROWS);
+    let text_field = notes(&format!(r#"{TITLE}, "body": {{"type": "text", "required": true}}"#), "");
+    let m = migration(&conn, &text_field, &["--backfill notes.body=06E31000000000000000000000"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &text_field);
+}
+
+/// Ruling I3d (Task 6): a type change to or from `yjs` is refused, also with `--allow-cast`: no conversion maps values to
+/// document ids or back. The twin: a rename that keeps the type moves the documents, and a drop drops them (I4).
+#[test]
+fn a_type_change_to_or_from_yjs_is_refused() {
+    let yjs = |name: &str| notes(&format!(r#"{TITLE}, "{name}": {{"type": "yjs", "required": true, "protectedKeys": []}}"#), "");
+    let text = notes(&format!(r#"{TITLE}, "body": {{"type": "text", "required": false}}"#), "");
+    let conn = database(&text, "");
+    for flags in [&[][..], &["--allow-cast notes.body", "--allow-lossy notes.body"][..]] {
+        assert_eq!(
+            error(&conn, &yjs("body"), flags),
+            "notes.body changes its type from text to yjs: a field cannot change to or from yjs; drop the field and add it again"
+        );
+    }
+    let conn = database(&yjs("body"), "");
+    assert_eq!(
+        error(&conn, &text, &["--allow-cast notes.body"]),
+        "notes.body changes its type from yjs to text: a field cannot change to or from yjs; drop the field and add it again"
+    );
+    // The twins: the same type under a new name, and a drop.
+    let m = migration(&conn, &yjs("content"), &["--rename notes.body:notes.content"]);
+    assert_eq!(
+        m.files_on_up.iter().map(FileStep::line).collect::<Vec<_>>(),
+        ["-- This step moves the documents of: notes/notes.body to notes/notes.content"]
+    );
+    assert_eq!(
+        m.files_on_down.iter().map(FileStep::line).collect::<Vec<_>>(),
+        ["-- This step moves the documents of: notes/notes.content to notes/notes.body"]
+    );
+    let none = notes(TITLE, "");
+    let m = migration(&conn, &none, &["--allow-drop notes.body"]);
+    assert_eq!(m.files_on_up.iter().map(FileStep::line).collect::<Vec<_>>(), ["-- This step drops the documents of: notes/notes.body"]);
+    // The down adds the field again with a new document for each row.
+    assert_eq!(m.files_on_down.iter().map(FileStep::line).collect::<Vec<_>>(), ["-- This step makes the documents of: notes/notes.body"]);
+    let file = render(&m);
+    let down_part = &file[file.find("-- down\n").expect("down")..];
+    assert!(down_part.contains("-- In this step each row gets a new, empty document: notes/notes.body\n"), "{file}");
+    assert!(!file[..file.len() - down_part.len()].contains("new, empty document"), "{file}");
+    assert_eq!(parse(&file).expect("parse").down_files, m.files_on_down, "the comment is no step");
 }
 
 #[test]

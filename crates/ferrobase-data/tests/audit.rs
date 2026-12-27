@@ -19,7 +19,7 @@ use serde_json::json;
 
 /// `demo/items`, registered with its fields `title`, `body` and `project` (the parent), not `note`. An item goes with its
 /// project (`cascade`). `demo/projects` is not registered.
-const DEMO: &str = r#"{"formatVersion":6,"collections":{
+const DEMO: &str = r#"{"formatVersion":7,"collections":{
     "projects":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
     "items":{"fields":{
         "title":{"type":"text","required":false},

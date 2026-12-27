@@ -20,7 +20,7 @@ pub const GUARD: AuthGuard = AuthGuard {
 };
 
 const CORE: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": {
@@ -37,7 +37,7 @@ const CORE: &str = r#"{
 }"#;
 
 const APP: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "notes": {
             "fields": {

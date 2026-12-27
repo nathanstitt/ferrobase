@@ -85,6 +85,7 @@ impl UserChanges {
             .take()
             .ok_or_else(|| AuthError::storage("the user changes are attached already"))?;
         let counts = self.counts.clone();
+        let skipped = self.counts.clone();
         let handle = move |auth: &Auth, changes: Vec<UserChange>| {
             auth.users_changed(changes);
             counts.handled.fetch_add(1, Ordering::SeqCst);
@@ -97,9 +98,14 @@ impl UserChanges {
         ferrobase_spawn::thread("ferrobase-auth-user-changes")
             .spawn(move || {
                 while let Ok(changes) = receiver.recv() {
-                    // A service that has stopped does nothing: the rows stay in the table for the next open.
-                    if let Some(auth) = service.upgrade() {
-                        handle(&auth, changes);
+                    // A service that has stopped does nothing: the rows stay in the table for the next open. The batch
+                    // counts as handled, so that `settled` of a stop does not wait for it.
+                    match service.upgrade() {
+                        Some(auth) => handle(&auth, changes),
+                        None => {
+                            skipped.handled.fetch_add(1, Ordering::SeqCst);
+                            skipped.changed.notify_waiters();
+                        }
                     }
                 }
             })
@@ -107,7 +113,8 @@ impl UserChanges {
         Ok(())
     }
 
-    /// Ends when each batch that the callback sent so far is handled. A test seam: it waits for an event.
+    /// Ends when each batch that the callback sent so far is handled. The stop of a backend and the close of an instance
+    /// wait for it before the database stops, so that no effect writes while the writer stops. It waits for an event.
     pub async fn settled(&self) {
         loop {
             let changed = self.counts.changed.notified();

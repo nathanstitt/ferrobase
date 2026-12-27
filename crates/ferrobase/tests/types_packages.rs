@@ -87,6 +87,19 @@ fn each_package_gets_the_schemas_of_itself_and_its_peers() {
     }
 }
 
+/// A test runs in Node and the server code does not: the `tsconfig.json` of a package with a test leaves the test
+/// out, names no types of Node, and is the text of a package with no test.
+#[test]
+fn a_package_with_a_test_gets_the_same_tsconfig() {
+    let app = three_packages();
+    write(app.path(), "packages/solo/server/deep/a.test.tsx", "export {}\n");
+    write(app.path(), "tsconfig.json", "{ \"compilerOptions\": { \"types\": [\"react\"] } }\n");
+    let output = exit_output(&mut ferrobase(&["types", "--app", app.path().to_str().unwrap()]));
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(read(app.path(), "packages/solo/server/tsconfig.json"), TSCONFIG);
+    assert_eq!(read(app.path(), "packages/crm/server/tsconfig.json"), TSCONFIG);
+}
+
 /// P8: a Rust peer has no types yet (ruling 22). `ferrobase types` leaves it out of the files of its dependant, with one
 /// `info` line, and the build of the app checks the files against the same text and passes.
 #[test]

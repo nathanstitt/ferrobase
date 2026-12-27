@@ -752,13 +752,14 @@ describe('ferrobaseCollection', () => {
         expect(written.flat().some((op) => (op.op === 'insert' ? op.row : op.op === 'update' ? op.set : {})._version !== undefined)).toBe(false)
     })
 
-    it('refuses before the write leaves the client: an unknown field, null for a field that cannot hold it, an enum value, a date and an int', async () => {
+    it('refuses before the write leaves the client: an unknown field, a derived field, null for a field that cannot hold it, an enum value, a date and an int', async () => {
         const things = thingsFor('alice')
         const view = createLiveQueryCollection((q) => q.from({ thing: things }))
         await view.preload()
         const base = { id: testId('t1'), title: 'T', owner: testId('alice') }
         const refusals: [object, RegExp][] = [
             [{ ...base, colour: 'red' }, /collection "kinds\/things": field "colour" does not exist/],
+            [{ ...base, digest: 'typed' }, /collection "kinds\/things": field "digest" is derived: only the server writes it/],
             [{ ...base, title: null }, /field "title" cannot be null/],
             [{ ...base, count: null }, /field "count" cannot be null/],
             [{ ...base, state: 'nope' }, /field "state" must be one of draft, done/],

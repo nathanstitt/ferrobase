@@ -39,6 +39,10 @@ export class FakeSocket {
     /** The time (`Date.now()`, which fake timers control) of each frame of `sent`. */
     readonly sentAt: number[] = []
     closeCalls = 0
+    binaryType = 'blob'
+    /** The binary frames the client sent, in order; `sent` holds the text frames only. */
+    readonly sentBinary: Uint8Array[] = []
+    private readonly binaryWaiters = new Set<{ from: number; match: (bytes: Uint8Array) => boolean; resolve: (bytes: Uint8Array) => void }>()
     private readonly listeners = new Map<string, Listener[]>()
     private readonly sendWaiters = new Set<{ from: number; match: (frame: Record<string, unknown>) => boolean; resolve: (frame: Record<string, unknown>) => void }>()
 
@@ -46,7 +50,17 @@ export class FakeSocket {
         this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
     }
 
-    send(data: string): void {
+    send(data: string | Uint8Array): void {
+        if (typeof data !== 'string') {
+            this.sentBinary.push(data.slice())
+            for (const waiter of [...this.binaryWaiters]) {
+                if (this.sentBinary.length - 1 >= waiter.from && waiter.match(data)) {
+                    this.binaryWaiters.delete(waiter)
+                    waiter.resolve(data.slice())
+                }
+            }
+            return
+        }
         this.sent.push(data)
         this.sentAt.push(Date.now())
         const frame = JSON.parse(data) as Record<string, unknown>
@@ -72,6 +86,17 @@ export class FakeSocket {
         }
         return new Promise((resolve) => {
             this.sendWaiters.add({ from, match, resolve })
+        })
+    }
+
+    /** `sentFrame` for the binary frames: the first at index `from` of `sentBinary` or later for which `match` is true. */
+    sentBinaryFrame(match: (bytes: Uint8Array) => boolean, from = 0): Promise<Uint8Array> {
+        const found = this.sentBinary.slice(from).find(match)
+        if (found !== undefined) {
+            return Promise.resolve(found)
+        }
+        return new Promise((resolve) => {
+            this.binaryWaiters.add({ from, match, resolve })
         })
     }
 
@@ -101,6 +126,12 @@ export class FakeSocket {
 
     receive(message: object): void {
         this.emit('message', new MessageEvent('message', { data: JSON.stringify(message) }))
+    }
+
+    /** A binary frame of the server, as a socket with `binaryType = 'arraybuffer'` gives it. */
+    receiveBinary(bytes: Uint8Array): void {
+        const data = new Uint8Array(bytes).buffer
+        this.emit('message', new MessageEvent('message', { data }))
     }
 
     private emit(type: string, event: Event): void {
@@ -137,6 +168,13 @@ export const LIMITS = {
     maxCallsInFlight: 16,
     maxChannels: 64,
     maxChannelBytes: 16_384,
+    maxDocuments: 32,
+    maxUpdateBytes: 262_144,
+    chunkBytes: 262_144,
+    chunkWindow: 8,
+    maxTransferBytes: 67_108_864,
+    yjsRatePerSecond: 100,
+    yjsRateBurst: 400,
 }
 
 /** The server's clock in the `ready` of `ready()` (ms since the Unix epoch). */

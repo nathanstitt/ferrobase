@@ -20,7 +20,7 @@ const CAP: u64 = 2 * 1024 * 1024;
 const JOB: &str = "01JKDE1ETEMEM0RY0000000000";
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "items": {
             "fields": { "body": { "type": "text", "required": false } },

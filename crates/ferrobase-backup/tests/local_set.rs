@@ -27,7 +27,7 @@ use tokio::sync::{Notify, mpsc};
 
 /// The one wait that a failure reaches.
 const HANG_GUARD: Duration = Duration::from_secs(60);
-const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
+const SCHEMA: &str = r#"{"formatVersion": 7, "collections": {}}"#;
 const AT_MS: i64 = 1_765_681_200_000;
 /// The backup owner id of the deployment of the scene.
 const OWNER: &str = "00112233445566778899aabbccddeeff";

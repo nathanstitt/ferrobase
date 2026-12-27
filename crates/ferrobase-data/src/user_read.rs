@@ -1561,7 +1561,7 @@ mod tests {
         let schema = Schema::from_compiled(
             &crate::names::PackageName::parse("t").unwrap(),
             r#"{
-                "formatVersion": 6,
+                "formatVersion": 7,
                 "collections": {
                     "items": {
                         "fields": { "f": { "type": "int", "required": false } },

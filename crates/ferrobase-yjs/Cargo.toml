@@ -1,0 +1,46 @@
+[package]
+name = "ferrobase-yjs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autotests = false
+publish = false
+
+# Cargo warns about an unused dependency, and CI denies warnings. Each task adds the dependency that it first uses.
+[dependencies]
+# The Yjs document of the server: the vendored copy of y-octo 0.5.0 (vendor/y-octo/VENDORED.md).
+y-octo.workspace = true
+# Turns on `runtime-rng` for the ahash of y-octo (a seed from the OS for each process, not one fixed in the binary).
+# No code of this crate calls ahash.
+ahash.workspace = true
+thiserror.workspace = true
+# The root extractor of a `yjs` field (`Extractor`, spec 10.1). `ferrobase-data` does not depend on this crate.
+ferrobase-data = { path = "../ferrobase-data" }
+# The V1 decoder of the vendored engine (the `[patch.crates-io]` entry of the workspace gives vendor/y-octo-core): the
+# restore reads the content kinds of each root with it (an embed and an `Any` value look the same to y-octo's reads).
+y-octo-core = "0.2.0"
+
+[dev-dependencies]
+# y-octo reads the format values and the embeds of a text with `serde_json`. The workspace turns on
+# `arbitrary_precision`, which changes how `serde_json` gives a number (patch (b) of vendor/y-octo): the tests must
+# run with the feature on, as the server does (tests/record_tests.rs, K7; tests/engine.rs, N2).
+serde_json.workspace = true
+# The hash of each file of the vendored copies (tests/vendored.rs).
+sha2.workspace = true
+# The private (0700) temp directory of the reversed copy (tests/vendored.rs).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The small-stack thread of the deep XML test (C1): the workspace starts each thread through `ferrobase-spawn`.
+ferrobase-spawn = { path = "../ferrobase-spawn" }
+
+# The peak memory of the child processes of K11 and K12 on macOS (tests/k11.rs): a safe wrapper of `getrusage`.
+# Linux reads `VmHWM` of /proc/self/status.
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints]
+workspace = true

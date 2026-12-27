@@ -8,7 +8,10 @@
 # `tokio_unstable`, so clippy cannot find it. A `collect()` or an `extend()` of futures into a `JoinSet` (its
 # `FromIterator` and `Extend`) spawns too; those are trait methods of std, so a path cannot ban them: do not use them.
 # `with_subscriber` sets the dispatch only in `poll`, so the future drops its spans under another default (fix I).
+# y-octo's `Map::remove` panics when the document needs a client id (`client_required`, ruling 31 (e)): the delete of a
+# map key goes through the transaction (`txn.map(&map)?.remove(key)`).
 disallowed-methods = [
+    { path = "y_octo::Map::remove", reason = "ruling 31 (e): it panics while the document needs a client id; use txn.map(&map)?.remove(key)" },
     { path = "rusqlite::Connection::open", reason = "open connections with ferrobase_data::connection" },
     { path = "rusqlite::Connection::open_with_flags", reason = "open connections with ferrobase_data::connection" },
     { path = "rusqlite::Connection::open_in_memory", reason = "open connections with ferrobase_data::connection" },

@@ -33,7 +33,7 @@ pub const MIN_PROBES: usize = 20;
 
 /// The schema of the burst: one collection `burst/users` with a text `name`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 6,
+    "formatVersion": 7,
     "collections": {
         "users": {
             "fields": { "name": { "type": "text", "required": false } },
