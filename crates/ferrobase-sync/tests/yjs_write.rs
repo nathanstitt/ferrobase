@@ -861,7 +861,22 @@ async fn a_join_and_a_commit_do_not_cross() {
             committed.release();
         }
         assert_eq!(ack(&mut a, 1).await, 1);
-        let after = settle(&mut b, &document).await;
+        let mut after = Vec::new();
+        // The ack of `a` goes before the update to the other members, so a probe of `b` can be answered before that
+        // update. The barrier is a later commit: the writer ends the bookkeeping of commit 1 before it commits the
+        // update of `b`, and the frames of a room reach `b` in order, so all of commit 1 comes before the ack of `b`.
+        let own = item(B_ID, 0, None, "y");
+        b.send_yjs(&frame(FrameKind::Update, &document, 1, own.clone())).await;
+        after.extend(settle(&mut b, &document).await);
+        clock.advance(WINDOW);
+        loop {
+            let next = next_yjs(&mut b).await;
+            if (next.kind, next.seq) == (FrameKind::Ack, 1) {
+                break;
+            }
+            after.push(next);
+        }
+        seen.apply(&own).unwrap();
         let kinds: Vec<(FrameKind, u64)> = after.iter().map(|frame| (frame.kind, frame.seq)).collect();
         let expected: &[(FrameKind, u64)] = if committed_first { &[] } else { &[(FrameKind::Update, 1)] };
         assert_eq!(kinds, expected, "committed first {committed_first}: the commit comes once");
