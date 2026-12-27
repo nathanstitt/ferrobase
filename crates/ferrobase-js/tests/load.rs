@@ -278,7 +278,9 @@ fn a_load_that_never_ends_fails_at_the_load_limit() {
 #[test]
 fn a_loop_of_promise_callbacks_that_never_ends_fails_at_the_load_limit() {
     let settings = RuntimeSettings { load_limit: Duration::from_millis(50), ..RuntimeSettings::default() };
-    let error = load_error_with("const again = () => Promise.resolve().then(again)\nagain()\n", &settings);
+    // `again` returns nothing: a returned promise would make a chain that holds each promise, and the memory limit would
+    // then end the load before the time limit.
+    let error = load_error_with("const again = () => { Promise.resolve().then(again) }\nagain()\n", &settings);
     assert!(matches!(error, LoadError::Timeout(_)), "{error:?}");
 }
 
