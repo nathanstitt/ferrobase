@@ -771,27 +771,50 @@ async fn a_stream_body_below_the_rate_after_the_grace_ends_with_408_and_frees_it
 
 /// A `POST /stream-tally` whose body the test feeds through the sender, and the task of its answer. The server tests have
 /// a grace of 30 s (the window too), a rate of 1 KiB/s and an idle limit that never comes.
-async fn tally_upload() -> (Served, mpsc::Sender<Bytes>, tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>) {
+async fn tally_upload() -> Upload {
     let served = serve_with(pool_settings(4), |mut settings| {
         settings.stream_idle = Duration::from_secs(3600);
         settings.stream_min_rate = 1024;
         settings
     })
     .await;
+    // The waits of the clock before the request: during it, one more is the wait of the pump for the next frame.
+    let idle = served.built.clock.sleepers();
     let (chunks, receiver) = mpsc::channel::<Bytes>(4);
     let body = futures_util::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|chunk| (Ok::<_, io::Error>(chunk), receiver))
     });
     let request = served.request(reqwest::Method::POST, "/stream-tally", Some("t-alice")).body(reqwest::Body::wrap_stream(body));
     let answer = ferrobase_log::spawn(async move { request.send().await });
-    (served, chunks, answer)
+    Upload { served, chunks, answer, idle }
 }
 
-/// Moves the clock of the layer by `seconds` seconds, one second at a time.
-async fn advance_seconds(served: &Served, seconds: u32) {
-    for _ in 0..seconds {
-        served.built.clock.advance(Duration::from_secs(1));
-        tokio::task::yield_now().await;
+/// An upload of `tally_upload`.
+struct Upload {
+    served: Served,
+    chunks: mpsc::Sender<Bytes>,
+    answer: tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>,
+    /// The waits of the clock of the layer before the request.
+    idle: usize,
+}
+
+impl Upload {
+    /// Moves the clock of the layer by `seconds` seconds, one second at a time, until the answer comes. Before each move
+    /// the pump waits for a frame: its wait lives (it read its start time when it was made), so the move counts in the
+    /// rate.
+    async fn advance_seconds(&self, seconds: u32) {
+        for _ in 0..seconds {
+            guard("the wait of the pump", async {
+                while !self.answer.is_finished() && self.served.built.clock.sleepers() <= self.idle {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            if self.answer.is_finished() {
+                return;
+            }
+            self.served.built.clock.advance(Duration::from_secs(1));
+        }
     }
 }
 
@@ -799,12 +822,14 @@ async fn advance_seconds(served: &Served, seconds: u32) {
 /// to its end. 64 KiB each 20 s is more than 30 KiB in each window of 30 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_body_at_the_rate_goes_on_past_the_grace() {
-    let (served, chunks, answer) = tally_upload().await;
+    let upload = tally_upload().await;
     for part in 1..=5 {
-        chunks.send(Bytes::from(vec![7_u8; 64 * 1024])).await.unwrap();
-        until("the server has read 64 KiB more", || served.kv_rows() == part).await;
-        advance_seconds(&served, 20).await;
+        upload.chunks.send(Bytes::from(vec![7_u8; 64 * 1024])).await.unwrap();
+        until("the server has read 64 KiB more", || upload.served.kv_rows() == part).await;
+        upload.advance_seconds(20).await;
+        assert!(!upload.answer.is_finished(), "a body at the rate is not cut at {} s", part * 20);
     }
+    let Upload { chunks, answer, .. } = upload;
     drop(chunks);
     let answer = guard("the answer", answer).await.unwrap().unwrap();
     let (status, body) = json_of(answer).await;
@@ -816,12 +841,13 @@ async fn a_stream_body_at_the_rate_goes_on_past_the_grace() {
 /// above 1 KiB/s until 64 s. The clock stops at 50 s, so a mean rule never cuts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fast_start_then_a_trickle_is_cut_within_the_grace_and_one_window() {
-    let (served, chunks, answer) = tally_upload().await;
-    chunks.send(Bytes::from(vec![7_u8; 64 * 1024])).await.unwrap();
-    until("the server has read 64 KiB", || served.kv_rows() == 1).await;
-    advance_seconds(&served, 10).await;
-    chunks.send(Bytes::from_static(b"trickle")).await.unwrap();
-    advance_seconds(&served, 40).await;
+    let upload = tally_upload().await;
+    upload.chunks.send(Bytes::from(vec![7_u8; 64 * 1024])).await.unwrap();
+    until("the server has read 64 KiB", || upload.served.kv_rows() == 1).await;
+    upload.advance_seconds(10).await;
+    upload.chunks.send(Bytes::from_static(b"trickle")).await.unwrap();
+    upload.advance_seconds(40).await;
+    let Upload { chunks, answer, .. } = upload;
     let ended = tokio::time::timeout(HANG_GUARD, answer).await;
     assert!(ended.is_ok(), "the trickle body was not cut within the grace and one window");
     let answer = ended.unwrap().unwrap().unwrap();

@@ -272,6 +272,12 @@ impl TestClock {
         // The sender lives as long as the clock.
         let _ = sleepers.wait_for(|sleepers| *sleepers >= count).await;
     }
+
+    /// The futures of `sleep_until` of this clock that live now.
+    #[must_use]
+    pub fn sleepers(&self) -> usize {
+        *self.1.borrow()
+    }
 }
 
 /// One live future of `TestClock::sleep_until`: the drop takes it from the count.

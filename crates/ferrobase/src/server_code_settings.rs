@@ -150,8 +150,8 @@ pub struct ServerCodeSettings {
     pub route_stream_limit_mb: usize,
     /// `--route-stream-limit-ms`: the call limit of a `stream` route, 10 min.
     pub route_stream_limit: Duration,
-    /// `--route-stream-calls`: the calls of `stream` routes at one time, 16, at most `route_calls`; at run time at most the
-    /// route cap.
+    /// `--route-stream-calls`: the calls of `stream` routes at one time, 16, at most `route_calls`; at run time the lower
+    /// of this value and the route cap minus 1, and 1 at a route cap of 1.
     pub route_stream_calls: usize,
     /// `--route-stream-grace-ms`: the time of the body of a `stream` route before its rate counts, 30 s.
     pub route_stream_grace: Duration,

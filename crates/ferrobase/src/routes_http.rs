@@ -869,9 +869,10 @@ const RATE_MARKS: u64 = 32;
 /// the bytes that came in the last window must be at least the rate times the window. A body that sends fast and then
 /// only a trickle is cut at most one window after its fast bytes. Times are the ms of waiting for the client.
 ///
-/// The marks are the bytes read by each step of 1/32 of the window, and a byte counts at the end of its step. Thus a
-/// body has at most 1/32 of the window more than the rate gives. A body that is not cut has its marks in one window and
-/// one step, so there are at most 34 marks.
+/// The marks are the bytes read by each step of the window: 1/32 of it, rounded up to whole ms (938 ms at the default
+/// grace of 30 s). A byte counts at the end of its step. Thus a body has at most one step more than the rate gives. A
+/// body that is not cut has its marks in one window and one step. A window has at most 32 steps (the step is rounded
+/// up), so there are at most 32 + 2 marks at any grace.
 #[derive(Debug)]
 struct RateWindow {
     grace: u64,
@@ -892,7 +893,7 @@ impl RateWindow {
             return None;
         }
         let need = u64::try_from(u128::from(min_rate) * u128::from(grace) / 1000).unwrap_or(u64::MAX);
-        let step = (grace / RATE_MARKS).max(1);
+        let step = grace.div_ceil(RATE_MARKS);
         Some(Self { grace, window: grace, step, need, marks: VecDeque::from([(0, 0)]) })
     }
 
@@ -1754,17 +1755,17 @@ mod tests {
     }
 
     /// Task 11: the rate of a `stream` body counts after the grace, in the last window. A grace of 30 s and 1 KiB/s
-    /// need 30 KiB in each window; a step is 937 ms.
+    /// need 30 KiB in each window; a step is 938 ms.
     #[test]
     fn the_rate_window_ends_one_window_after_the_bytes_that_it_needs() {
         let mut rate = RateWindow::new(Duration::from_secs(30), 1024).unwrap();
         assert_eq!(rate.end(), 30_000, "no bytes: the grace");
         rate.arrived(10, 64 * 1024);
-        assert_eq!(rate.end(), 937 + 30_000, "fast bytes count to one window after their step");
+        assert_eq!(rate.end(), 938 + 30_000, "fast bytes count to one window after their step");
         rate.arrived(10_000, 64 * 1024 + 7);
-        assert_eq!(rate.end(), 937 + 30_000, "a trickle does not move the end");
+        assert_eq!(rate.end(), 938 + 30_000, "a trickle does not move the end");
         rate.arrived(20_000, 128 * 1024);
-        assert_eq!(rate.end(), 20_614 + 30_000, "the need of the window again: the end moves");
+        assert_eq!(rate.end(), 20_636 + 30_000, "the need of the window again: the end moves");
         assert!(rate.marks.len() <= 2, "old marks go: {:?}", rate.marks);
         // 1 KiB each second for 100 s, in steps of 1 ms: the rate, so the body is not cut.
         for waited in 0..100_000 {
@@ -1772,6 +1773,13 @@ mod tests {
             assert!(rate.end() > 20_000 + waited, "a body at the rate is not cut at {waited} ms");
         }
         assert!(rate.marks.len() <= 34, "at most 34 marks: {}", rate.marks.len());
+        // A small grace (63 ms: a step of 2 ms) has at most 34 marks too: 1 byte each ms is the rate of 1,000 B/s.
+        let mut small = RateWindow::new(Duration::from_millis(63), 1000).unwrap();
+        for waited in 0..10_000 {
+            small.arrived(waited, waited + 1);
+            assert!(small.end() > waited, "a body at the rate is not cut at {waited} ms");
+            assert!(small.marks.len() <= 34, "at most 34 marks at {waited} ms: {}", small.marks.len());
+        }
         assert_eq!(RateWindow::new(Duration::MAX, 1).map(|rate| rate.end()), Some(u64::MAX), "no overflow");
         assert!(RateWindow::new(Duration::from_secs(30), 0).is_none(), "a rate of 0 is no rate");
     }
