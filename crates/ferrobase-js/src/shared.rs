@@ -1244,8 +1244,6 @@ async fn wait_for_place<'a>(
                     *arrival.insert(next)
                 }
             };
-            // Arrival order in a class: a caller waits behind the calls at the head of its class and behind a raised
-            // call of its class that came first and waits for its places (`State::held`).
             // A stream call that can never run is refused before it waits: a wait would hold the stream class (below) for
             // all of the wait of the route, and each other stream call would wait behind it.
             if class == Class::StreamRoute && threads.stream_unservable(&state, weight) {
@@ -1253,6 +1251,8 @@ async fn wait_for_place<'a>(
                 drop(waiting);
                 return PlaceWait::Refused;
             }
+            // Arrival order in a class: a caller waits behind the calls at the head of its class and behind a raised
+            // call of its class that came first and waits for its places (`State::held`).
             let in_order =
                 head || (state.head[class.index()] == 0 && state.held[class.index()].first().is_none_or(|first| *first >= arrival));
             if in_order
