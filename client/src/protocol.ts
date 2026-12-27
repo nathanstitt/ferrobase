@@ -417,6 +417,8 @@ export type ServerErrorCode =
     | 'answer_too_large'
     | 'rejected'
     | 'server_error'
+    // A function of a `call` (`rpc.define`) passed the memory limit of the call.
+    | 'out_of_memory'
     | 'hook_timeout'
     | 'write_too_large'
     | 'not_found'

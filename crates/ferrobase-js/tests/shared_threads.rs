@@ -214,7 +214,7 @@ fn a_raised_call_has_its_heap_limit() {
     assert_eq!(routes.status(raised), 200, "30 MiB in a route of 48 MiB");
     let normal = routes.spawn_route("crm", "/alloc");
     match routes.answer(normal) {
-        ferrobase_js::RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (500, "server_error")),
+        ferrobase_js::RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (500, "out_of_memory")),
         ferrobase_js::RouteResponse::Head { status, .. } => panic!("30 MiB in a route of 16 MiB must run out of memory; it gave {status}"),
     }
     let captured = routes.events.captured();

@@ -1447,7 +1447,7 @@ fn a_caught_out_of_memory_of_a_sync_encode_still_ends_the_call() {
     );
     let small = server_with(&code, memory_settings(16 * 1024 * 1024));
     let (status, code_text, ..) = error_of(small.route("GET", "/wide", Some(alice())));
-    assert_eq!((status, code_text.as_str()), (500, "server_error"));
+    assert_eq!((status, code_text.as_str()), (500, "out_of_memory"));
     assert_eq!(small.count("_kv"), 1, "the text was made before the encode");
     let failed = small.events.named("route_failed");
     assert_eq!(failed.len(), 1, "{:?}", small.events.all());

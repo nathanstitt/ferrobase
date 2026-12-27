@@ -533,6 +533,8 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         // The thread of a call that is pinned to its generation ended before the call started, and a table that does not
         // hold the matched entry: the request is no fault of the app, and the same request can work a moment later.
         CallError::Recreated(_) | CallError::UnknownJob(_) => return busy("server_busy", "the server is busy; send the request again"),
+        // The client learns that the memory limit ended the call, with a fixed text: no size and no stack leaves here.
+        CallError::OutOfMemory => return error_response(500, "out_of_memory", "the call ran out of memory", None, None),
         _ => return server_error(),
     };
     let app = |status: u16| error_response(status, code, message.clone(), field.clone(), reason.clone());
@@ -819,7 +821,7 @@ mod tests {
         assert_eq!(answer(&thrown("hook_timeout")), (503, "hook_timeout".to_string(), None));
         assert_eq!(answer(&thrown("rate_limited")), (429, "rate_limited".to_string(), Some(1)));
         assert_eq!(answer(&thrown("not_found")), (404, "not_found".to_string(), None));
-        assert_eq!(answer(&CallError::OutOfMemory), (500, "server_error".to_string(), None));
+        assert_eq!(answer(&CallError::OutOfMemory), (500, "out_of_memory".to_string(), None));
     }
 
     /// A refusal of `ctx.auth.users.ensure` or `ctx.auth.sessions.start` that the route does not catch answers with the

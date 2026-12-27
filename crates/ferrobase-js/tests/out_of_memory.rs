@@ -291,12 +291,12 @@ async fn oom_in_a_route_answers_out_of_memory() {
         let answer = tokio::time::timeout(HANG_GUARD, server.pool.route(request, limits)).await;
         let end = match answer.unwrap_or_else(|_| panic!("the route did not answer in {HANG_GUARD:?}")) {
             RouteResponse::Head { status, .. } => format!("status {status}"),
-            RouteResponse::Error { code, .. } => code,
+            RouteResponse::Error { status, code, message, .. } => format!("{status} {code}: {message}"),
         };
         outcomes.push(server.outcome(form, end));
     }
-    // A client gets no detail of a route that ran out of memory; the log names it.
-    assert_eq!(outcomes, all("server_error"));
+    // A client gets the code of the memory end and a fixed message, with no detail; the log names the route.
+    assert_eq!(outcomes, all("500 out_of_memory: the call ran out of memory"));
     let failed = server.events.named("route_failed");
     let named = failed.iter().filter(|event| format!("{event:?}").contains("ran out of memory")).count();
     assert_eq!(named, FORMS.len(), "{failed:?}");
