@@ -817,40 +817,59 @@ async fn a_server_append_after_a_transaction_reloads_first() {
     assert_eq!(stored(&server, &document), in_room(&server, &document));
 }
 
-/// M2, N1: a join and the bookkeeping of a commit take the same lock: a connection whose join holds it while a commit
-/// waits gets a reply without the commit, then the commit's update, once.
+/// M2, N1: a join and the bookkeeping of a commit take the same lock. Whether the store has the commit before the join
+/// copies the committed state or after, the reply and the updates after it hold each commit once, in order.
+/// - The store commits after the copy: the reply is of the state before the commit, and the commit's update follows.
+/// - The store commits before the copy, while the bookkeeping waits for the join's lock: the reply holds the commit,
+///   and its update does not come again (the CI failure of `fa527c0ad`).
 #[tokio::test]
 async fn a_join_and_a_commit_do_not_cross() {
-    let (server, clock) = server_with(|_| {}).await;
-    insert(&server, "docs", &["d1"], "alice");
-    let document = document_of("d1");
-    let mut a = Client::connect(server.port, &test_id("alice")).await;
-    let mut b = Client::connect(server.port, &test_id("alice")).await;
-    open(&mut a, &document).await;
-    let rooms = server.hub.rooms().clone();
-    let append = rooms.hold_next_append();
-    send(&mut a, &document, 1, item(A_ID, 0, None, "x")).await;
-    clock.advance(WINDOW);
-    append.reached().await;
-    let join = rooms.hold_next_join();
-    b.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
-    join.reached().await;
-    // The bookkeeping of the commit waits for the join, which holds the lock.
-    append.release();
-    join.release();
-    assert_eq!(ack(&mut a, 1).await, 1);
-    let reply = next_yjs(&mut b).await;
-    assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
-    let seen = YDoc::new(99);
-    seen.apply(read_state_reply(&reply.payload).unwrap().diff).unwrap();
-    // The join held the lock first: the reply is of the state before the commit, and the commit's update comes after.
-    assert_eq!(reply.seq, 0, "{reply:?}");
-    assert_eq!(seen.state_vector().unwrap(), vec![0], "the reply holds no content that is not committed");
-    let update = next_yjs(&mut b).await;
-    assert_eq!((update.kind, update.seq), (FrameKind::Update, 1), "the update of the commit comes once, after the reply");
-    seen.apply(&update.payload).unwrap();
-    probe(&mut b).await;
-    assert_eq!(stored(&server, &document), seen.state_vector().unwrap());
+    for committed_first in [false, true] {
+        let (server, clock) = server_with(|_| {}).await;
+        insert(&server, "docs", &["d1"], "alice");
+        let document = document_of("d1");
+        let mut a = Client::connect(server.port, &test_id("alice")).await;
+        let mut b = Client::connect(server.port, &test_id("alice")).await;
+        open(&mut a, &document).await;
+        let rooms = server.hub.rooms().clone();
+        let append = rooms.hold_next_append();
+        let committed = rooms.hold_next_committed();
+        send(&mut a, &document, 1, item(A_ID, 0, None, "x")).await;
+        clock.advance(WINDOW);
+        append.reached().await;
+        let copy = rooms.hold_next_join_copy();
+        b.send_yjs(&frame(FrameKind::StateRequest, &document, 0, vec![0])).await;
+        // The join holds the work lock at the copy.
+        copy.reached().await;
+        if committed_first {
+            append.release();
+            committed.reached().await;
+            committed.release();
+            copy.release();
+        } else {
+            copy.release();
+        }
+        let reply = next_yjs(&mut b).await;
+        assert_eq!(reply.kind, FrameKind::StateReply, "{reply:?}");
+        let seen = YDoc::new(99);
+        seen.apply(read_state_reply(&reply.payload).unwrap().diff).unwrap();
+        assert_eq!(reply.seq, u64::from(committed_first), "committed first {committed_first}: {reply:?}");
+        if !committed_first {
+            assert_eq!(seen.state_vector().unwrap(), vec![0], "the reply holds no content that is not committed");
+            append.release();
+            committed.reached().await;
+            committed.release();
+        }
+        assert_eq!(ack(&mut a, 1).await, 1);
+        let after = settle(&mut b, &document).await;
+        let kinds: Vec<(FrameKind, u64)> = after.iter().map(|frame| (frame.kind, frame.seq)).collect();
+        let expected: &[(FrameKind, u64)] = if committed_first { &[] } else { &[(FrameKind::Update, 1)] };
+        assert_eq!(kinds, expected, "committed first {committed_first}: the commit comes once");
+        for update in &after {
+            seen.apply(&update.payload).unwrap();
+        }
+        assert_eq!(stored(&server, &document), seen.state_vector().unwrap(), "committed first {committed_first}");
+    }
 }
 
 /// Final review I2: a join while a batch is in progress and the store holds a transaction append whose notice has not

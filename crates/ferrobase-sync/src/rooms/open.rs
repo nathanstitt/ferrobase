@@ -248,7 +248,10 @@ impl Rooms {
         self.hold_join_insert();
         let awareness = room.awareness();
         let joined = self.next_join();
-        room.lock().conns.insert(conn.id, Member { conn: conn.clone(), joined, read_only, sticky: false, warned: false, first_diff: true });
+        room.lock().conns.insert(
+            conn.id,
+            Member { conn: conn.clone(), joined, read_only, sticky: false, warned: false, first_diff: true, replied: seq },
+        );
         // Ruling 50: the mark comes before the awareness lock goes, so that no awareness relay reaches the new member
         // before the hold of its recheck starts. The hold lock comes after the awareness lock in the lock order. The
         // snapshot is then due when the recheck ends, built then: a joiner that the recheck closes gets none.

@@ -301,6 +301,8 @@ struct Hooks {
     poisoned_encode: std::sync::atomic::AtomicBool,
     /// The gate that the next append call of the writer waits at (`hold_next_append`).
     held_append: Mutex<Option<LoadGate>>,
+    /// The gate that the writer waits at after its next append call, before the bookkeeping (`hold_next_committed`).
+    held_committed: Mutex<Option<LoadGate>>,
     /// The gate that the next apply waits at, with its weight taken (`hold_next_apply`).
     held_apply: Mutex<Option<LoadGate>>,
     /// The gate that the next join of a connection waits at, under the work lock (`hold_next_join`).
@@ -1134,6 +1136,19 @@ impl Rooms {
     /// The gate of `hold_next_append`, once.
     fn take_held_append(&self) -> Option<LoadGate> {
         locked(&self.hooks.held_append).take()
+    }
+
+    /// The writer waits at the gate that this gives after its next append call ended (the store has the batch, or
+    /// refused it) and before the bookkeeping of the batch takes the work lock (a test hook).
+    pub fn hold_next_committed(&self) -> LoadGate {
+        let gate = LoadGate::new();
+        *locked(&self.hooks.held_committed) = Some(gate.clone());
+        gate
+    }
+
+    /// The gate of `hold_next_committed`, once.
+    fn take_held_committed(&self) -> Option<LoadGate> {
+        locked(&self.hooks.held_committed).take()
     }
 
     /// The next read of the state for a trigger of a document with no room finds the store busy, or else fails (a test

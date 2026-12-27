@@ -82,6 +82,10 @@ pub(crate) struct Member {
     /// True until the first update after the `state_reply`: only that update may be larger than `yjs.maxUpdateBytes`,
     /// through chunks (spec 12.4).
     pub(crate) first_diff: bool,
+    /// The document sequence of the `state_reply` of the join: the reply holds each commit up to it, so the update of
+    /// such a commit does not go to this member again. A join can copy the store after the store has a batch whose
+    /// bookkeeping waits for the join's lock.
+    pub(crate) replied: u64,
 }
 
 /// What the inner lock of a room holds.
@@ -323,6 +327,13 @@ impl Room {
     /// The connections of the room, with the numbers of their joins.
     pub(crate) fn members(&self) -> Vec<(RoomConn, u64)> {
         self.lock().conns.values().map(|member| (member.conn.clone(), member.joined)).collect()
+    }
+
+    /// The members whose `state_reply` does not hold the commit of the document sequence `seq`: the ones that its update
+    /// goes to.
+    pub(crate) fn members_before(&self, seq: u64) -> Vec<(RoomConn, u64)> {
+        let members = self.lock();
+        members.conns.values().filter(|member| member.replied < seq).map(|member| (member.conn.clone(), member.joined)).collect()
     }
 
     /// An awareness update of the connection `from` (spec 12.5): the room takes the entries that `from` may change and

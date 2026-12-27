@@ -233,6 +233,10 @@ impl Rooms {
                 .unwrap_or_else(|_| Err(StoreError::Storage("the append task failed".into()))),
             Err(_) => Err(StoreError::Busy),
         };
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = self.take_held_committed() {
+            gate.wait().await;
+        }
         let mut due = Vec::new();
         for (index, picked) in picked.into_iter().enumerate() {
             let outcome = match &outcome {
@@ -439,7 +443,7 @@ impl Rooms {
             }
         }
         let Some(update) = frame_for(&document, FrameKind::Update, seq, merged.to_vec()) else { return };
-        for (conn, joined) in room.members() {
+        for (conn, joined) in room.members_before(seq) {
             if senders.iter().any(|sender| *sender != Some((conn.id, joined))) {
                 room.deliver(&conn, joined, update.clone());
             }
@@ -560,7 +564,7 @@ impl Rooms {
                 Err(failure) => return self.close_members(room, failure),
             };
             let Some(frame) = frame_for(room.document(), FrameKind::Update, *seq, payload) else { return };
-            for (conn, joined) in room.members() {
+            for (conn, joined) in room.members_before(*seq) {
                 room.deliver(&conn, joined, frame.clone());
             }
         }
