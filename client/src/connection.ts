@@ -2625,7 +2625,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     function handleFrame(text: string) {
         const message = parseServerMessage(text)
         if (!message) {
-            report(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${text.slice(0, 200)}`))
+            // A `ready` has the user id and the tag of the user, which must not reach a log: none of its text goes.
+            const shown = /"t"\s*:\s*"ready"|"userTag"/.test(text) ? 'a `ready`' : text.slice(0, 200)
+            report(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${shown}`))
             return
         }
         // A `callResult` has a `seq` too, but it is the commit of a call, which the stream tells before the answer.

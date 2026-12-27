@@ -473,6 +473,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // The session is gone on the server: `signedOut`, with `lastUserId` kept and no listener (ruling R-d). The state
     // changes first; a store that cannot remove the token is reported.
     async function ended(): Promise<void> {
+        named = null
         access = null
         acting.drop()
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
@@ -720,6 +721,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         const user = signOutUser()
         let other = false
         generation += 1
+        named = null
         access = null
         // The server ends the impersonation with the own session (R4, R5): here it ends at once.
         acting.drop()
@@ -1072,11 +1074,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
         async deleteAccount(options = {}) {
             const path = options.dryRun === undefined ? '/me' : `/me?dryRun=${String(options.dryRun)}`
             const body = options.options === undefined ? undefined : { options: options.options }
+            // A close of a socket can end the session, which forgets `named`, before the answer comes.
+            const before = named
             const result = deleteResultOf(await authed({ method: 'DELETE', path, body }))
             // The server ended each session of the user: the local session goes too, with no call to the server.
             if (!result.dryRun) {
                 const deleted = queueUserNow()
-                const tag = named !== null && named.user === deleted ? named.tag : null
+                const held = named ?? before
+                const tag = held !== null && held.user === deleted ? held.tag : null
                 if (tag !== null) forgetInflightWritesTagged([tag], reportKept)
                 // The tag goes to the set before the mark: a tab that the mark ends finds it there.
                 const markTagged = async (user: Promise<string | null>) => {

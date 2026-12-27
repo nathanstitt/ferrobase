@@ -1283,11 +1283,15 @@ describe('an account delete and the browser storage (G147)', () => {
 
     /** A server whose sign-in and refresh give `next`, and the stores that the tabs of one browser share. */
     function browser() {
-        const server = { next: answer('u1', 's1') }
+        // `deleting` runs while the request of a delete has no answer.
+        const server = { next: answer('u1', 's1'), deleting: async () => {} }
         const fake = fakeFetch({
             '/api/auth/sign-in': () => json(server.next),
             '/api/auth/refresh': () => json(server.next),
-            '/api/auth/me': () => json({ reassigned: {}, packages: {}, dryRun: false }),
+            '/api/auth/me': async () => {
+                await server.deleting()
+                return json({ reassigned: {}, packages: {}, dryRun: false })
+            },
             '/api/auth/sign-out': () => json({}),
         })
         const storage = memoryStorage()
@@ -1613,6 +1617,24 @@ describe('an account delete and the browser storage (G147)', () => {
         await written()
         expect(databases).toEqual(new Set([bad]))
         expect(report).toHaveBeenCalledTimes(1)
+    })
+
+    it('a session that ends before the delete answers still removes the kept writes of the user', async () => {
+        try {
+            const { server, tab } = browser()
+            const auth = tab()
+            await auth.signIn('a', 'pw')
+            const session = stubSession()
+            session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'other'))
+            // The server ends the sessions at a delete: the close of a socket can come before the answer.
+            server.deleting = async () => {
+                await authLinkOf(auth)?.sessionEnded()
+            }
+            await auth.deleteAccount()
+            expect([...session.values()]).toEqual([inflight('other')])
+        } finally {
+            vi.unstubAllGlobals()
+        }
     })
 
     it('deleteAccount removes the writes of the user that the page kept in sessionStorage, and no other', async () => {
