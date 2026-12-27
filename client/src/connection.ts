@@ -811,7 +811,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     // user of the first `ready` go out again with their keys. A key is in `sessionStorage` until its write ends.
     // (A queue keeps its own entries, with their keys, in its storage.) The storage names a user by the tag of `ready`.
     let adoptedFor: string | null = null
-    // True after the first `ready` removed the entries that are too old to send.
+    // True after the first `ready` with an adoption removed the entries that are too old to send.
     let droppedExpired = false
     const inflightKeys = new Set<string>()
     // By key, for a connection with no queue: the first send of each write. `time` is that of its `ready` (the age of the
@@ -2737,8 +2737,9 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
                 // With a queue, `drain` sends them: only stored entries, after their order check.
                 if (core === null) {
                     adoptInflight(readyTag, message.time, message.limits.writeKeyRetentionSeconds)
-                    // After the adoption, which reports the expired writes of its own user.
-                    if (!droppedExpired) {
+                    // Only after an adoption, which reports the expired writes of its own user: an impersonation `ready`
+                    // adopts nothing, so the removal waits for a `ready` of the user.
+                    if (!droppedExpired && adoptedFor !== null) {
                         droppedExpired = true
                         const expired = (sentUnder: number) => isExpired(sentUnder, message.time, message.limits.writeKeyRetentionSeconds)
                         dropExpiredInflightWrites(options.url, expired, storageFailed)

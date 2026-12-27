@@ -532,6 +532,23 @@ describe('protocol 7: generation', () => {
         expect(storedKeys(storage)).toEqual([])
     })
 
+    it('an impersonation ready keeps the expired write of the user, and the next ready of the user reports it', async () => {
+        const storage = memoryStorage()
+        await cutWrite(storage)
+        const late = READY_TIME + 8 * 86_400_000
+        const errors: string[] = []
+        const page = await openedSocket({ onStale: () => {}, onProtocolError: (error) => errors.push(error.code) })
+        const impersonation = readyFor(page.socket(0), 0, 'a'.repeat(32), false, undefined, late)
+        page.socket(0).receive({ ...impersonation, userTag: null, auth: { ...READY_AUTH, kind: 'impersonation' } })
+        page.socket(0).fireClose(1012)
+        await vi.advanceTimersByTimeAsync(30_000)
+        page.socket(1).fireOpen()
+        page.socket(1).receive(readyFor(page.socket(1), 0, 'a'.repeat(32), false, undefined, late))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(errors).toEqual(['unknown_outcome'])
+        expect(storedEntries(storage)).toEqual([])
+    })
+
     it('M1 an adopted write goes out before a write of the new page that was made before ready', async () => {
         const storage = memoryStorage()
         const sent = await cutWrite(storage)

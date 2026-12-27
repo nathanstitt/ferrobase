@@ -222,8 +222,8 @@ fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
 /// - a read, insert, update or delete of a private table, but for the statements of the listed triggers (their insert
 ///   into the changes table and into [`AuthGuard::trigger_insert_tables`], and their read, update and delete of private
 ///   rows when a user goes: the update erases the refresh secrets of the user's sessions, review of Task 10, item 1).
-///   The accessor is taken only for a listed name, and no view can have such a name: a view with one is refused here, and `install` refuses a
-///   database that has one;
+///   The accessor is taken only for a listed name, and no view can have such a name: a view with one is refused here,
+///   and `install` refuses a database that has one;
 /// - a write of the `AUTOINCREMENT` counters (`sqlite_sequence`): no private table has one, and the counter of an app
 ///   table is not server code's to set;
 /// - each schema change of `users` or of a private table: alter, rename, drop, and each index or trigger on it (a

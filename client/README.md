@@ -184,6 +184,7 @@ The kept writes are for one user at one server:
 - A mark lives until the next start (`auth.start()`) of a tab of that origin. That tab removes the kept writes of each mark, and then the marks. Then no store holds the tag.
 - A tab that had no `Auth` yet at the delete, and that reads after another tab removed the mark, does not see the delete. This is usual after a browser restart that restores the tabs: one tab starts first. Such a tab keeps the kept writes of the deleted user in its `sessionStorage`. They are never sent: no `ready` gives that tag again.
 - The first `ready` of a connection with no queue removes each entry of its server whose writes are all too old to send, of any user. Thus such an entry lives at most the write-key retention of the server (default 7 days), then until the next `ready` in its tab.
+- A `ready` of an impersonation session removes no entry. The next `ready` of the user in the connection removes the old entries, and reports the old writes of that user.
 - A tab with no `Auth` does not read the marks.
 - A `plainStorage` of your own gives no `storage` event. There, only a tab that starts before each other tab start removes the writes. This gap is on the web only: native has no `sessionStorage`, so it keeps no such writes.
 - The tag identifies the account. Do not log it.
