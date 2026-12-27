@@ -194,7 +194,8 @@ describe('sign-out', () => {
         const auth = createAuth({ url: server.url, storage, plainStorage })
         await auth.signIn('alice@example.test', PASSWORD)
         expect(storage.values.size).toBe(1)
-        expect(plainStorage.values.size).toBe(1)
+        // The user id, and the random tag of that user for the kept writes.
+        expect(plainStorage.values.size).toBe(2)
         const seen: string[] = []
         auth.onSignOut(async () => {
             seen.push(`first ${auth.state} ${storage.values.size} ${(await auth.accessToken()) === null ? 'none' : 'token'}`)

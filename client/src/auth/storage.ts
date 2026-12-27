@@ -164,6 +164,16 @@ export function keysOf(url: string): { user: string; refresh: string } {
 }
 
 /**
+ * The keys of one server in the plain store for the kept writes of a connection with no queue (G147).
+ * `ferrobase.tag.<hash>` holds the random tag of the user of `ferrobase.user.<hash>`; a kept write carries it.
+ * `ferrobase.deleted.<hash>` holds the tags of the deleted accounts, as a JSON array. A tag is not made from a user id.
+ */
+export function keptWriteKeysOf(url: string): { tag: string; deleted: string } {
+    const hash = sha256Hex(url).slice(0, 16)
+    return { tag: `ferrobase.tag.${hash}`, deleted: `ferrobase.deleted.${hash}` }
+}
+
+/**
  * The key of the local sign-out mark of one server in the plain store: `ferrobase.signedOut.<hash>`. A sign-out sets it,
  * and a sign-in removes it; while it is there, the start makes no refresh (a cookie that R4 did not end stays unused).
  * Its value is the user's id (it then stops only that user), `1` (a sign-out that knew no user) or `:deleted` (an

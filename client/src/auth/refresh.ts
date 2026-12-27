@@ -5,8 +5,8 @@
 /** The name of the Web Lock of a refresh. */
 export const REFRESH_LOCK = 'ferrobase-refresh'
 
-/** Runs `work` under the refresh lock when `navigator.locks` exists, else at once. */
-export async function underRefreshLock<T>(work: () => Promise<T>): Promise<T> {
+/** Runs `work` under the Web Lock `name` (the refresh lock by default) when `navigator.locks` exists, else at once. */
+export async function underRefreshLock<T>(work: () => Promise<T>, name: string = REFRESH_LOCK): Promise<T> {
     const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks
     if (locks === undefined) {
         return work()
@@ -14,7 +14,7 @@ export async function underRefreshLock<T>(work: () => Promise<T>): Promise<T> {
     // The result goes through a list: the DOM libraries of TypeScript do not agree on the type of `request` for a
     // callback that gives a promise (`Promise<T>` in one, `Promise<Promise<T>>` in another).
     const results: T[] = []
-    await locks.request(REFRESH_LOCK, async () => {
+    await locks.request(name, async () => {
         results.push(await work())
     })
     for (const value of results) {

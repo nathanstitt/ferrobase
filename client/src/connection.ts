@@ -2493,7 +2493,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         for (const [user, added] of cut) {
             const keys = new Set(added.map((write) => write.key))
             const others = loadInflightWrites(options.url, user).filter((write) => !keys.has(write.key))
-            saveInflightWrites(options.url, user, [...others, ...added], storageFailed)
+            saveInflightWrites(options.url, user, [...others, ...added], storageFailed, link?.userTag(user) ?? null)
         }
     }
 

@@ -17,6 +17,8 @@ export interface AuthLink {
      * Calls `listener`, before the state is `signedOut`, when a refresh gave the session of another user (G131). The
      * connection then stops: its pending requests end with `user_changed`. The result ends the listening.
      */
+    /** The random tag of `user` for a kept write (G147), or null when this `Auth` holds none for that user. */
+    userTag(user: string): string | null
     onUserChanged(listener: () => void): () => void
     /**
      * The user of an offline queue: the signed-in user, else `lastUserId`. While the read of `lastUserId` from the plain
