@@ -243,8 +243,8 @@ impl Default for PoolSettings {
 }
 
 impl PoolSettings {
-    /// The calls of `stream` routes at one time: `stream_calls`, at most `route_calls`, at least 1. The threads also clamp
-    /// it to the route cap at run time.
+    /// The calls of `stream` routes at one time: `stream_calls`, at most `route_calls`, at least 1. At run time the threads
+    /// take the lower of this value and the route cap minus 1, and 1 at a route cap of 1 (`stream_cap_of`).
     #[must_use]
     pub fn stream_route_calls(&self) -> usize {
         self.stream_calls.min(self.route_calls).max(1)
@@ -689,6 +689,103 @@ pub fn places_in(thread_memory: usize, call_memory: usize) -> usize {
     (thread_memory / place_bytes(0, call_memory)).max(1)
 }
 
+/// The places that a shared thread of `thread_memory` bytes gives at one time when its runtimes have `loaded` bytes:
+/// each place holds the loaded size, the growth cap and the call memory (`place_bytes`, G125). At least 1, and at most
+/// `places` (the places of a thread before the loaded size is known).
+#[must_use]
+pub fn places_at(thread_memory: usize, loaded: usize, call_memory: usize, places: usize) -> usize {
+    (thread_memory / place_bytes(loaded, call_memory).max(1)).clamp(1, places.max(1))
+}
+
+/// The route cap of `places` places: `route_calls`, and at most half of the places. 2 or 3 places give 2, so that a held
+/// `stream` call leaves a place for a normal route. At least 1.
+#[must_use]
+pub fn route_cap_of(route_calls: usize, places: usize) -> usize {
+    route_calls.min((places / 2).max(places.min(2))).max(1)
+}
+
+/// The stream cap at the route cap `route_cap`: `stream_calls`, at most one less than the route cap, so that a normal
+/// route always keeps a place. 1 at a route cap of 1: then a held `stream` call takes the only route place.
+#[must_use]
+pub fn stream_cap_of(stream_calls: usize, route_cap: usize) -> usize {
+    if route_cap > 1 { stream_calls.min(route_cap - 1) } else { 1 }
+}
+
+/// Whether the `stream` calls of a package can run on a pool: the places of one call, and the caps that admit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamFit {
+    /// The places of one call of the package (its `routeMemoryMb`, cut as the pool cuts it).
+    pub weight: usize,
+    /// The stream cap (`stream_cap_of`).
+    pub stream_cap: usize,
+    /// The route cap (`route_cap_of`).
+    pub route_cap: usize,
+    /// The places of all the shared threads.
+    pub places: usize,
+}
+
+impl StreamFit {
+    /// False when each `stream` call of the package gets 503: its weight is above the stream cap while the route cap is
+    /// above 1. At a route cap of 1, a call larger than the cap runs alone.
+    #[must_use]
+    pub fn servable(&self) -> bool {
+        self.route_cap <= 1 || self.weight <= self.stream_cap
+    }
+}
+
+impl PoolSettings {
+    /// The fit of the `stream` calls of a package whose route calls have `memory` bytes, when the shared threads give
+    /// `places` places in all.
+    #[must_use]
+    pub fn stream_fit(&self, memory: usize, places: usize) -> StreamFit {
+        let memory = memory.min(route_memory_ceiling(self)).max(self.shared_call_memory_bytes);
+        let route_cap = route_cap_of(self.route_calls, places);
+        StreamFit {
+            weight: crate::call::places_of(memory, self.shared_call_memory_bytes),
+            stream_cap: stream_cap_of(self.stream_route_calls(), route_cap),
+            route_cap,
+            places,
+        }
+    }
+
+    /// The places of all the shared threads when their runtimes have `loaded` bytes (`places_at`).
+    #[must_use]
+    pub fn places_at_loaded(&self, loaded: usize) -> usize {
+        let one = places_at(self.shared_thread_memory_bytes, loaded, self.shared_call_memory_bytes, self.places_of_a_thread());
+        if self.places_of_a_thread() == 0 { 0 } else { one.saturating_mul(self.shared_threads) }
+    }
+}
+
+/// Writes one `warn` line for each package of `bundle` that has a `stream` route that cannot run on the threads
+/// `shared` (`StreamFit::servable`): each call of such a route gets 503. The places count the loaded size of each thread.
+fn warn_unservable_streams(bundle: &Bundle, routes: &Registrations, shared: &[RuntimeThread], settings: &PoolSettings) {
+    let places: usize = shared
+        .iter()
+        .map(|thread| {
+            places_at(
+                settings.shared_thread_memory_bytes,
+                thread.loaded_bytes(),
+                settings.shared_call_memory_bytes,
+                settings.places_of_a_thread(),
+            )
+        })
+        .sum();
+    for (package, memory) in &bundle.route_memory {
+        let has_stream = routes.routes.get(package).is_some_and(crate::routes::RouteTable::has_stream);
+        let fit = settings.stream_fit(*memory, places);
+        if has_stream && !fit.servable() {
+            tracing::warn!(
+                package = %package,
+                weight = fit.weight,
+                stream_cap = fit.stream_cap,
+                route_cap = fit.route_cap,
+                places = fit.places,
+                "stream_routes_unservable: a call of a stream route of the package takes more places (routeMemoryMb) than the stream cap; each call of its stream routes gets 503"
+            );
+        }
+    }
+}
+
 /// A shared thread has the load limits of each runtime and the call memory of a shared call.
 fn shared_start(settings: &PoolSettings) -> ThreadStart {
     ThreadStart {
@@ -800,6 +897,7 @@ fn load(
         return Err(PoolError::Settings(refusal));
     }
     let shared = threads.split_off(settings.write_runtimes);
+    tracing::dispatcher::with_default(dispatch, || warn_unservable_streams(&bundle, &registrations, &shared, settings));
     let access = Arc::new(bundle.access.clone());
     let grants = Arc::new(bundle.grants.clone());
     let generation =

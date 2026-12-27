@@ -17,8 +17,8 @@ use ferrobase_data::{
     Authority, CollectionName, Database, Durability, HookTimer, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id,
 };
 use ferrobase_js::{
-    BodyEnd, CallerCheck, CallerGone, ClientAddress, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits,
-    RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
+    BodyEnd, Bundle, CallerCheck, CallerGone, ClientAddress, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity,
+    RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
 };
 use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
@@ -134,8 +134,13 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
 
 /// As `server_with`, with the clock `timer` for the limits of the pool and of the database.
 fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Server {
+    server_of(bundle(&format!("{PRELUDE}{code}")), settings, timer)
+}
+
+/// As `server_with`, with a bundle that the test made (for example with a `routeMemoryMb`).
+fn server_of(bundle: Bundle, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Server {
     let events = collect_events();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -867,6 +872,49 @@ fn a_held_stream_call_of_a_two_place_org_leaves_a_normal_route_its_place() {
     let (status, code, ..) = error_of(server.route("GET", "/gate/c11o-last", Some(alice())));
     assert_eq!((status, code.as_str()), (503, "server_busy"), "a second stream call");
     end_stream_calls(&server, &names, calls);
+}
+
+/// Task 11 (I2): a stream call takes at most the stream cap, with no exception for a call that is larger than the cap. A
+/// package with `routeMemoryMb: 32` (2 places) in an org of 2 places (route cap 2, stream cap 1) gets 503 for each
+/// stream call, so that it cannot take both places; its normal routes still answer.
+#[test]
+fn a_stream_call_larger_than_the_stream_cap_is_503_in_a_two_place_org() {
+    // A module string of 7 MiB, which a route reads, gives a loaded size of about 8 MiB.
+    let code = format!("const big = 'b'.repeat(7 << 20)\n{STREAM_GATES}\nroutes.get('/size', async () => new Response(`${{big.length}}`))");
+    let mut raised = bundle(&format!("{PRELUDE}{code}"));
+    raised.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let settings = PoolSettings { route_calls: 2, idle_runtimes: 0, shared_thread_memory_bytes: 80 * 1024 * 1024, ..shared_settings(1, 4) };
+    let server = server_of(raised, settings, TestTimer::held());
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route of 2 places");
+    // The answer comes before the call frees its places.
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    let call = server.spawn_route(server.request("GET", "/gate/c11w", Some(alice()), None));
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await });
+    server.pool.open_for_tests("c11w");
+    let answer = answer.map(|answer| answer.map(error_of));
+    assert!(matches!(&answer, Ok(Ok((503, code, ..))) if code == "server_busy"), "a stream call of 2 places is 503: {answer:?}");
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route after it");
+}
+
+/// Task 11: a package whose stream routes cannot run on this pool (their weight is above the stream cap) gets one warn
+/// line at the load. It names the package, the weight, the stream cap, the route cap and the places. A package with the
+/// same memory and no stream route gets none.
+#[test]
+fn a_package_whose_stream_routes_cannot_run_gets_one_warn_line_at_the_load() {
+    let code = format!("const big = 'b'.repeat(7 << 20)\n{STREAM_GATES}\nroutes.get('/size', async () => new Response(`${{big.length}}`))");
+    let mut raised = bundle(&format!("{PRELUDE}{code}"));
+    raised.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let settings = PoolSettings { route_calls: 2, idle_runtimes: 0, shared_thread_memory_bytes: 80 * 1024 * 1024, ..shared_settings(1, 4) };
+    let server = server_of(raised, settings.clone(), TestTimer::held());
+    let lines = server.events.named("stream_routes_unservable");
+    assert_eq!(lines.len(), 1, "{:?}", server.events.all());
+    let fields = ["package", "weight", "stream_cap", "route_cap", "places"].map(|name| lines[0].field(name).unwrap_or("-"));
+    assert_eq!(fields, ["notes", "2", "1", "2", "2"]);
+    assert_eq!(lines[0].level, tracing::Level::WARN);
+    let mut no_stream = bundle(&format!("{PRELUDE}routes.get('/ping', async () => new Response('pong'))"));
+    no_stream.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let plain = server_of(no_stream, settings, TestTimer::held());
+    assert_eq!(plain.events.named("stream_routes_unservable").len(), 0, "a package with no stream route");
 }
 
 /// Task 11: the route cap is at most half of the places that the threads give at the loaded size, so that `after` runs

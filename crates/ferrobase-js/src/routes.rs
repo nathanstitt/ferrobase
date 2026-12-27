@@ -336,6 +336,18 @@ impl RouteTable {
         if allow.is_empty() { RouteLookup::NotFound } else { RouteLookup::MethodNotAllowed { allow } }
     }
 
+    /// True when the table has a `stream` route.
+    #[must_use]
+    pub fn has_stream(&self) -> bool {
+        fn any_stream(node: &Node) -> bool {
+            node.leaf.as_ref().is_some_and(|entry| entry.stream)
+                || node.rest.as_ref().is_some_and(|entry| entry.stream)
+                || node.literals.values().any(any_stream)
+                || node.param.as_deref().is_some_and(any_stream)
+        }
+        self.tries.values().any(any_stream)
+    }
+
     /// Names the generation that owns this table: the pool does it when it makes a generation.
     pub(crate) fn set_generation(&mut self, number: u64) {
         self.generation = number;

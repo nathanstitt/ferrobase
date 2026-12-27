@@ -100,6 +100,39 @@ fn show_lists_the_package_settings() {
     assert_eq!(package_lines(&stdout), ["pkg.withkeys.apiKey: not set".to_string(), color], "{stdout}");
 }
 
+/// Task 11: a package whose `routeMemoryMb` is above the stream cap of these settings, also at the loaded size 0 (the
+/// most places), gets one note: its stream routes get 503. The note names the package, the weight, the stream cap, the
+/// route cap and the places. A package that fits gets none.
+#[test]
+fn show_names_a_package_whose_stream_routes_cannot_run() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (app, data) = (dir.path().join("app"), dir.path().join("data"));
+    let package = app.join("packages/withkeys");
+    crate::common::copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ops/withkeys"), &package);
+    let manifest = std::fs::read_to_string(package.join("manifest.ts")).unwrap();
+    std::fs::write(
+        package.join("manifest.ts"),
+        manifest.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    routeMemoryMb: 32,"),
+    )
+    .unwrap();
+    config(&data, "[serverCode]\nsharedThreads = 1\nsharedThreadMemoryMb = 80\nloadedMemoryMaxMb = 8\n");
+    let extra = ["--app", app.to_str().unwrap()];
+    let output = show_with(&data, &extra, &[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let notes: Vec<&str> = stderr.lines().filter(|line| line.contains("stream routes")).collect();
+    assert_eq!(
+        notes,
+        [
+            "note: the stream routes of the package withkeys get 503 on this server: a call takes 2 places (routeMemoryMb), the stream cap is 1, the route cap is 2 and the places are 4 (at most, at the loaded size 0)"
+        ],
+        "{stderr}"
+    );
+    config(&data, "[serverCode]\nsharedThreads = 1\n");
+    let output = show_with(&data, &extra, &[]);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("stream routes"), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// An app that does not load gives the core settings and one warning, and no key of a package.
 #[test]
 fn show_warns_and_lists_the_core_settings_when_the_app_does_not_load() {

@@ -388,10 +388,10 @@ async fn installed_packages(common: &ConfigCommon) -> Vec<Package> {
 async fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
     let packages = installed_packages(common).await;
     match entries(common, registry, &packages) {
-        Ok(mut entries) => {
+        Ok((mut entries, stream_notes)) => {
             let unread = apply_stored(&mut entries, common, registry).await;
             // Exit 0 and read-only still: the defaults of a typo in `--data` look like a live configuration.
-            let stderr = if common.data.exists() {
+            let mut stderr = if common.data.exists() {
                 String::new()
             } else {
                 format!(
@@ -399,6 +399,7 @@ async fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
                     printable_lines(&common.data.display().to_string())
                 )
             };
+            stderr.push_str(&stream_notes);
             match unread {
                 None => Outcome { code: 0, stdout: render(&entries, common.json), stderr },
                 Some(error) => unread_outcome(&entries, &error, common.json, stderr),
@@ -450,7 +451,8 @@ struct Defaults {
     backup_dir: std::path::PathBuf,
 }
 
-fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> anyhow::Result<Vec<Entry>> {
+/// The entries of `show`, and the notes about the stream routes of the packages (`stream_notes`).
+fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> anyhow::Result<(Vec<Entry>, String)> {
     // The keys of the installed packages, as a start adds them: `GET operator/settings` lists the same keys.
     let mut registry = registry.clone();
     for package in packages {
@@ -465,7 +467,32 @@ fn entries(common: &ConfigCommon, registry: &Registry, packages: &[Package]) -> 
     let layers = serve_settings::layers(&common.data, common.app.as_deref(), None, &start)?;
     serve_settings::check(&layers, registry)?;
     let auth = AuthSettings::load(&layers, registry).map_err(|error| anyhow::anyhow!(error.message))?;
-    entries_of(&layers, registry, &common.data, auth, packages)
+    let notes = stream_notes(&layers, registry, packages)?;
+    Ok((entries_of(&layers, registry, &common.data, auth, packages)?, notes))
+}
+
+/// One note for each JS package whose `routeMemoryMb` is above the stream cap of these settings at the loaded size 0
+/// (the most places): each call of its stream routes gets 503. The start writes a `warn` line with the real loaded size
+/// (`stream_routes_unservable`); `show` does not load the code, so it knows neither the loaded size nor the stream routes.
+fn stream_notes(layers: &Layers, registry: &Registry, packages: &[Package]) -> anyhow::Result<String> {
+    let pool = serve_settings::server_code_of(ServerCodeFlags::default(), layers, registry)?.pool();
+    let places = pool.places_at_loaded(0);
+    let mut notes = String::new();
+    for package in packages.iter().filter(|package| package.rust().is_none()) {
+        let Some(mb) = package.manifest.route_memory_mb else { continue };
+        let fit = pool.stream_fit(usize::try_from(mb).unwrap_or(usize::MAX).saturating_mul(1024 * 1024), places);
+        if !fit.servable() {
+            notes.push_str(&format!(
+                "note: the stream routes of the package {} get 503 on this server: a call takes {} places (routeMemoryMb), the stream cap is {}, the route cap is {} and the places are {} (at most, at the loaded size 0)\n",
+                printable_lines(package.name.as_str()),
+                fit.weight,
+                fit.stream_cap,
+                fit.route_cap,
+                fit.places
+            ));
+        }
+    }
+    Ok(notes)
 }
 
 /// The entries of `layers`, which the caller has checked, with the settings of auth `auth` of those layers.
