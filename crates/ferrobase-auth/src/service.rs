@@ -16,7 +16,7 @@ use std::{
 use ferrobase_config::EnvValues;
 use ferrobase_data::{Clock, Database, UserId};
 use ferrobase_sync::{
-    auth::{SessionKind, Sockets},
+    auth::{SessionKind, Sockets, UserTag},
     time::{Every, Timer},
 };
 use serde::Serialize;
@@ -149,6 +149,9 @@ pub struct UserView {
     pub superuser: bool,
     /// True when the email was verified.
     pub email_verified: bool,
+    /// The user's tag, for the `userTag` of a [`SessionAnswer`]. Never in a view: a view can be of another user.
+    #[serde(skip)]
+    pub(crate) tag: Option<UserTag>,
 }
 
 /// The session in a session answer (spec 12).
@@ -182,6 +185,8 @@ pub struct SessionAnswer {
     pub refresh_token: Option<String>,
     /// The user.
     pub user: UserView,
+    /// The tag of the user: a client keys its kept writes by it (G147).
+    pub user_tag: Option<UserTag>,
     /// The session.
     pub session: SessionView,
 }

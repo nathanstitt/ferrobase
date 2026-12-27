@@ -365,6 +365,7 @@ mod tests {
                 binding: Binding::Session("s1".to_owned()),
                 expires_at: None,
                 mark: None,
+                user_tag: None,
             })
         }
 

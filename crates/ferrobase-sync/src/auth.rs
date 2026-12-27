@@ -109,6 +109,25 @@ pub enum Binding {
     ApiToken(String),
 }
 
+/// The tag of a user: a random text, made with the user row and gone with the account. A client keys its kept writes by
+/// it (G147). It identifies the account, so only the user's own session answers and `ready` carry it, and no log does.
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UserTag(String);
+
+impl UserTag {
+    /// The tag with the stored text `text`.
+    #[must_use]
+    pub fn new(text: String) -> UserTag {
+        UserTag(text)
+    }
+}
+
+impl std::fmt::Debug for UserTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserTag(..)")
+    }
+}
+
 /// Who a token is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Identity {
@@ -128,6 +147,8 @@ pub struct Identity {
     /// The mark of each write of the connection: `Some` for an impersonation session (spec 21), whose commits each
     /// write a row of `_impersonation_commits`; `None` else.
     pub mark: Option<CommitMark>,
+    /// The tag of `user` for `ready`; `None` for an impersonation session, whose holder is not the user.
+    pub user_tag: Option<UserTag>,
 }
 
 /// Why a token is refused. Each maps to a code of spec 11.3.

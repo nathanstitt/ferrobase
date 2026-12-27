@@ -67,4 +67,5 @@ mod tls_store;
 mod token_current;
 mod totp;
 mod trim;
+mod user_tags;
 mod whole;

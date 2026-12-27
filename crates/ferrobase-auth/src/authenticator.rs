@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ferrobase_data::{CommitMark, UserId, WriteError};
-use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity, SessionKind, session_user};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity, SessionKind, UserTag, session_user};
 use rusqlite::OptionalExtension as _;
 use serde_json::json;
 
@@ -49,14 +49,17 @@ struct SessionRow {
     package: Option<String>,
     /// The reason of a package session.
     reason: Option<String>,
+    /// The tag of the user.
+    user_tag: Option<UserTag>,
 }
 
 /// The session `id`, its user and its actor, with one read.
 fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
     conn.query_row(
         "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
-         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0, s.package, s.reason FROM _sessions s \
-         LEFT JOIN users u ON u.id = s.user LEFT JOIN users a ON a.id = s.actor WHERE s.id = ?1",
+         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0, s.package, s.reason, g.tag FROM _sessions s \
+         LEFT JOIN users u ON u.id = s.user LEFT JOIN users a ON a.id = s.actor LEFT JOIN _user_tags g ON g.user = s.user \
+         WHERE s.id = ?1",
         [id],
         |row| {
             let role: Option<String> = row.get(6)?;
@@ -74,6 +77,7 @@ fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Optio
                 actor: row.get(8)?,
                 package: row.get(10)?,
                 reason: row.get(11)?,
+                user_tag: row.get::<_, Option<String>>(12)?.map(UserTag::new),
             })
         },
     )
@@ -210,6 +214,7 @@ fn session_identity(auth: &Arc<Auth>, sid: &str, claimed: Option<(&str, &str)>, 
         binding: Binding::Session(sid.to_string()),
         expires_at,
         mark,
+        user_tag: row.user_tag.filter(|_| kind != SessionKind::Impersonation),
     })
 }
 

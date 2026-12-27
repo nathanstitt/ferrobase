@@ -43,6 +43,7 @@ pub const PRIVATE_TABLES: &[&str] = &[
     "_acme_accounts",
     "_tls_names",
     "_operator_grants",
+    "_user_tags",
 ];
 
 /// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
@@ -134,6 +135,7 @@ CREATE TABLE IF NOT EXISTS "_settings" (
     "key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY, "user" TEXT NOT NULL, "kind" TEXT NOT NULL, "upto" INTEGER) STRICT;
+CREATE TABLE IF NOT EXISTS "_user_tags" ("user" TEXT PRIMARY KEY NOT NULL, "tag" TEXT NOT NULL UNIQUE) STRICT;
 CREATE TABLE IF NOT EXISTS "_secrets" (
     "key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT NOT NULL
 ) STRICT;
@@ -262,6 +264,12 @@ BEGIN
  DELETE FROM "_otp" WHERE "user" = OLD."id";
 END"#,
     ),
+    // The tag of a new user (G147), on each path that makes a row.
+    (
+        "users_user_tag",
+        r#"CREATE TRIGGER "users_user_tag" AFTER INSERT ON "users"
+BEGIN INSERT INTO "_user_tags" ("user", "tag") VALUES (NEW."id", ferrobase_user_tag()); END"#,
+    ),
     // The private rows of the user go too: the "cascade" of spec 5.2 (see the module documentation).
     (
         "users_auth_change_delete",
@@ -278,6 +286,7 @@ BEGIN
  DELETE FROM "_oauth_identities" WHERE "user" = OLD."id";
  DELETE FROM "_push_devices" WHERE "user" = OLD."id";
  DELETE FROM "_operator_grants" WHERE "user" = OLD."id";
+ DELETE FROM "_user_tags" WHERE "user" = OLD."id";
  UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
@@ -300,6 +309,7 @@ BEGIN
  DELETE FROM "_oauth_identities" WHERE "user" = OLD."id";
  DELETE FROM "_push_devices" WHERE "user" = OLD."id";
  DELETE FROM "_operator_grants" WHERE "user" = OLD."id";
+ DELETE FROM "_user_tags" WHERE "user" = OLD."id";
  UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
@@ -358,6 +368,7 @@ pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_auth_change_role",
     "users_auth_change_disabled",
     "users_auth_change_superuser",
+    "users_user_tag",
     "users_auth_change_delete",
     "users_auth_change_deleted",
     "users_deleted_final",
@@ -515,6 +526,12 @@ pub fn install(db: &Database) -> AuthResult<()> {
             }
             tx.execute_batch(text)?;
         }
+        // A row that a migration wrote before this start made the trigger, or while a rebuild of `users` had dropped it.
+        tx.execute(
+            "INSERT INTO _user_tags (user, tag) SELECT id, ferrobase_user_tag() FROM users \
+             WHERE deleted = 0 AND id NOT IN (SELECT user FROM _user_tags)",
+            [],
+        )?;
         Ok::<(), WriteError>(())
     })
     .map_err(|error| AuthError::storage(format!("the auth tables cannot be made: {error}")))?;

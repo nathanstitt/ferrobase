@@ -6179,7 +6179,7 @@ The compiled schema has `formatVersion` 6. Format 6 adds the field type `file` (
 
 | Server to client | What it says |
 |---|---|
-| `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `time` (the server's clock in milliseconds, read after `seq`), `limits` |
+| `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `time` (the server's clock in milliseconds, read after `seq`), `userTag` (the random tag of the connection's user; `null` under impersonation), `limits` |
 | `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded` (the prefetch): for each path, its collection, its rows and (for a back-relation) the parents whose children it does not hold all (`capped`); for a `sub` with `search`, `ignored` (the ignored terms, when there are some), and `_snippets` in each row when the `sub` asked for snippets. A search always answers with a snapshot, also after a reconnect |
 | `delta` | What changed after `since`: `rows` and `deletes`; `expanded` for a `sub` with `expand` |
 | `keyed` | The answer to a `keys` with `add`: `sub`, `n`, `seq`, the new `values`, their `rows`, `full`, `deletes` when it is a delta, and `expanded` |

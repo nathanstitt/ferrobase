@@ -1477,7 +1477,16 @@ mod tests {
             if token == "server" {
                 let user = ferrobase_data::User::server(ferrobase_data::test_id("ann").into(), "member".to_owned());
                 let binding = Binding::Session("s-server".to_owned());
-                return Ok(Identity { user, kind: SessionKind::User, mfa: false, scopes: None, binding, expires_at: None, mark: None });
+                return Ok(Identity {
+                    user,
+                    kind: SessionKind::User,
+                    mfa: false,
+                    scopes: None,
+                    binding,
+                    expires_at: None,
+                    mark: None,
+                    user_tag: None,
+                });
             }
             let scopes = |read, write, admin| Some(ferrobase_sync::auth::Scopes { read, write, admin });
             let scopes = match token {
@@ -1493,7 +1502,7 @@ mod tests {
                 Some(_) => (SessionKind::ApiToken, Binding::ApiToken(format!("t-{token}"))),
             };
             let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
-            Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None })
+            Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None, user_tag: None })
         }
 
         fn recheck(&self, _binding: &Binding) -> Result<Identity, AuthRefusal> {

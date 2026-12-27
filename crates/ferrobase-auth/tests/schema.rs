@@ -155,6 +155,7 @@ fn install_makes_each_table() {
         "_auth_changes",
         "_push_devices",
         "_session_seq",
+        "_user_tags",
         "_secrets",
         "_tls_certs",
         "_acme_accounts",
@@ -424,6 +425,16 @@ fn auth_changes_on_each_path() {
     })
     .expect("credentials");
     assert_eq!(seen(), []);
+    // Raw SQL of server code is outside the scope: its new row gets a tag too, and a start gives one to a row with none.
+    raw_for(&db, "INSERT INTO users (id) VALUES (?1)", "dora").expect("raw insert");
+    assert_eq!(count(&db, "SELECT count(*) FROM _user_tags WHERE length(tag) = 32"), 5);
+    db.system_write(Vec::new(), |tx| {
+        tx.execute("DELETE FROM _user_tags", [])?;
+        Ok::<(), WriteError>(())
+    })
+    .expect("no tags");
+    install(&db).expect("install");
+    assert_eq!(count(&db, "SELECT count(DISTINCT tag) FROM _user_tags"), 5);
     // A system write.
     system(&db, vec![update("alice", "role", Value::Text("admin".into()))]).expect("role");
     assert_eq!(seen(), [change("alice", "role")]);
@@ -613,6 +624,7 @@ const USER_ROWS_DELETED: &[&str] = &[
     "_oauth_identities",
     "_push_devices",
     "_operator_grants",
+    "_user_tags",
 ];
 
 /// The private tables with a `user` column whose rows stay after the user goes, by spec 5.2: ended sessions (the
@@ -649,6 +661,8 @@ const USER_TABLES: &[(&str, &str, &str)] = &[
     user_table!("_oauth_flows", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!("_impersonation_commits", "?1, ?2, ?3, ?4, ?5"),
     user_table!("_auth_events", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12"),
+    // The trigger of the new user made a row already.
+    ("_user_tags", "INSERT OR REPLACE INTO \"_user_tags\" VALUES (?1, ?2)", "SELECT count(*) FROM \"_user_tags\" WHERE \"user\" = ?1"),
 ];
 
 /// The columns of a table: (name, declared type, not null).

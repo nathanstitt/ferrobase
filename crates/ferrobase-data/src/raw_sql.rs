@@ -191,6 +191,9 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     // the setting `auth.firstRole`, which is no secret. The update and delete triggers of `users` call it, so a raw
     // write of a user is judged by them.
     "ferrobase_owner_role",
+    // The tag of a new user (`guard::USER_TAG_FUNCTION`): a random text and no data. The insert trigger of `users` calls
+    // it.
+    "ferrobase_user_tag",
     "first_value",
     // The case fold of `crate::text_keys`: a pure function of its argument.
     "fold",
@@ -1570,6 +1573,7 @@ mod tests {
         let conn = crate::connection::open_in_memory().unwrap();
         crate::guard::register_scope_function(&conn, crate::guard::ScopeFlag::default()).unwrap();
         crate::guard::register_owner_role_function(&conn, crate::guard::OwnerRole::default()).unwrap();
+        crate::guard::register_user_tag_function(&conn).unwrap();
         let _limits = crate::user_read::ReadLimits::install(&conn, CAP).unwrap();
         let values: Vec<Value> = [
             Value::Null,

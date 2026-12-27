@@ -626,7 +626,7 @@ mod tests {
             let user = session_user(ferrobase_data::test_id("ann").into(), "member".to_owned(), kind, false, None, None);
             let scopes = Some(Scopes { read: true, write: self.write, admin: false });
             let binding = Binding::ApiToken("t1".to_owned());
-            Box::pin(async move { Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None }) })
+            Box::pin(async move { Ok(Identity { user, kind, mfa: false, scopes, binding, expires_at: None, mark: None, user_tag: None }) })
         }
     }
 

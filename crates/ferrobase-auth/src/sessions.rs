@@ -5,7 +5,7 @@
 //! `Auth::ended_in` and `Auth::after_end`: the commit, then the ended-session set, then the sockets.
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ferrobase_data::{UserId, WriteError};
-use ferrobase_sync::auth::{AuthRefusal, Binding, SessionKind};
+use ferrobase_sync::auth::{AuthRefusal, Binding, SessionKind, UserTag};
 use hmac::{Hmac, Mac as _};
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -284,6 +284,7 @@ impl Prepared {
             access_token: self.access_token,
             expires_at: self.expires_at,
             refresh_token: (!self.impersonation).then(|| self.refresh.to_string()),
+            user_tag: user.tag.clone(),
             user,
             session: SessionView { id: self.id, kind: self.kind.as_str(), mfa: self.mfa, proved_at: self.proved_at, package, reason },
         }
@@ -419,7 +420,9 @@ pub(crate) fn refusal(refusal: &AuthRefusal) -> AuthError {
 
 /// The row of a user that a session answer shows, and whether the user is disabled.
 pub(crate) fn user_row(tx: &rusqlite::Connection, user: &str) -> rusqlite::Result<Option<(UserView, bool)>> {
-    tx.query_row("SELECT id, name, email, username, role, superuser, email_verified, disabled FROM users WHERE id = ?1", [user], |row| {
+    let sql = "SELECT u.id, u.name, u.email, u.username, u.role, u.superuser, u.email_verified, u.disabled, g.tag \
+               FROM users u LEFT JOIN _user_tags g ON g.user = u.id WHERE u.id = ?1";
+    tx.query_row(sql, [user], |row| {
         Ok((
             UserView {
                 id: row.get(0)?,
@@ -429,6 +432,7 @@ pub(crate) fn user_row(tx: &rusqlite::Connection, user: &str) -> rusqlite::Resul
                 role: row.get(4)?,
                 superuser: row.get(5)?,
                 email_verified: row.get(6)?,
+                tag: row.get::<_, Option<String>>(8)?.map(UserTag::new),
             },
             row.get(7)?,
         ))
@@ -550,7 +554,7 @@ impl Drop for GracePair {
 /// What a refresh found and did in its transaction.
 enum Refreshed {
     /// The session answer.
-    Live(SessionAnswer),
+    Live(Box<SessionAnswer>),
     /// The token is refused; the sessions that the refusal ended.
     Refused { error: AuthError, ended: Ended },
 }
@@ -1091,10 +1095,11 @@ impl Auth {
                         access_token: pair.access_token.clone(),
                         expires_at: pair.expires_at,
                         refresh_token: Some(pair.refresh_token.clone()),
+                        user_tag: user.tag.clone(),
                         user,
                         session,
                     };
-                    return Ok(Refreshed::Live(answer));
+                    return Ok(Refreshed::Live(Box::new(answer)));
                 }
                 let generation = generation.saturating_add(1);
                 let (token, new_hash) = new_refresh(&family, &id, generation).map_err(sealing)?;
@@ -1115,8 +1120,15 @@ impl Auth {
                      WHERE id = ?6",
                     params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id, generation],
                 )?;
-                let answer = SessionAnswer { access_token, expires_at, refresh_token: Some(token.to_string()), user, session };
-                Ok(Refreshed::Live(answer))
+                let answer = SessionAnswer {
+                    access_token,
+                    expires_at,
+                    refresh_token: Some(token.to_string()),
+                    user_tag: user.tag.clone(),
+                    user,
+                    session,
+                };
+                Ok(Refreshed::Live(Box::new(answer)))
             })
             .map_err(storage)?;
         match outcome {
@@ -1124,7 +1136,7 @@ impl Auth {
                 self.after_end(ended);
                 Err(error)
             }
-            Refreshed::Live(answer) => Ok(answer),
+            Refreshed::Live(answer) => Ok(*answer),
         }
     }
 

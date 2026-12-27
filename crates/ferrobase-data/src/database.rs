@@ -5151,6 +5151,8 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag, owner: &OwnerRole) -> R
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The last-owner triggers of the auth crate call it (plan mail-1b, ruling R19).
     crate::guard::register_owner_role_function(&conn, owner.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    // The trigger that tags a new user calls it.
+    crate::guard::register_user_tag_function(&conn).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
@@ -5312,6 +5314,7 @@ fn open_reader(dir: &Path, stats: u64) -> Result<Reader, OpenError> {
     // write, so its cell stays empty.
     crate::guard::register_owner_role_function(&conn, OwnerRole::default())
         .map_err(|source| OpenError::Reader { path: path.clone(), source })?;
+    crate::guard::register_user_tag_function(&conn).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
     Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default(), stats })
 }

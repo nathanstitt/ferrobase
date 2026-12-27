@@ -29,6 +29,13 @@ pub const AUTH_SCOPE_FUNCTION: &str = "ferrobase_auth_scope";
 /// ([`crate::Database::set_owner_role`]).
 pub const OWNER_ROLE_FUNCTION: &str = "ferrobase_owner_role";
 
+/// The name of the SQL function that gives a new user tag: 16 random bytes of the operating system, in hex. The auth
+/// trigger that makes the tag of a new `users` row calls it.
+pub const USER_TAG_FUNCTION: &str = "ferrobase_user_tag";
+
+/// The private table of the user tags: the listed trigger of a new `users` row inserts into it, also outside the scope.
+const USER_TAGS_TABLE: &str = "_user_tags";
+
 /// The table whose columns [`AuthGuard::users_columns`] names.
 pub const USERS_TABLE: &str = "users";
 
@@ -214,7 +221,7 @@ fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
 /// Outside the scope it refuses:
 /// - an `UPDATE` of `users.id` (ids do not change) or of a column of [`AuthGuard::users_columns`];
 /// - a read, insert, update or delete of a private table, but for the statements of the listed triggers (their insert
-///   into the changes table, and their read, update and delete of private rows when a user goes: the update erases
+///   into the changes table and into the table of user tags, and their read, update and delete of private rows when a user goes: the update erases
 ///   the refresh secrets of the user's sessions, review of Task 10, item 1). The accessor is taken only
 ///   for a listed name, and no view can have such a name: a view with one is refused here, and `install` refuses a
 ///   database that has one;
@@ -276,7 +283,8 @@ pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_
         AuthAction::Insert { table_name } | AuthAction::Delete { table_name } if sequence(table_name) => denied(table_name, None),
         AuthAction::Update { table_name, .. } if sequence(table_name) => denied(table_name, None),
         AuthAction::Insert { table_name } if private(table_name) => {
-            if listed_trigger && table_name.eq_ignore_ascii_case(guard.changes_table) { Ok(()) } else { denied(table_name, None) }
+            let filled = [guard.changes_table, USER_TAGS_TABLE];
+            if listed_trigger && any_name(&filled, table_name) { Ok(()) } else { denied(table_name, None) }
         }
         AuthAction::Read { table_name, column_name } if private(table_name) => {
             if listed_trigger {
@@ -372,6 +380,16 @@ pub(crate) fn install_chain(conn: &Connection, guard: Option<AuthGuard>, scope: 
 /// value changes with the scope.
 pub(crate) fn register_scope_function(conn: &Connection, scope: ScopeFlag) -> rusqlite::Result<()> {
     conn.create_scalar_function(AUTH_SCOPE_FUNCTION, 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(i64::from(scope.get())))
+}
+
+/// Adds the function `ferrobase_user_tag()` to `conn`. It fails when the operating system gives no random bytes, so no
+/// user row is made without a tag.
+pub(crate) fn register_user_tag_function(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(USER_TAG_FUNCTION, 0, FunctionFlags::SQLITE_UTF8, |_| {
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random).map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+        Ok(format!("{:032x}", u128::from_be_bytes(random)))
+    })
 }
 
 /// The error of a statement that the authorizer chain refused (the guard, or another layer), with the message of the
