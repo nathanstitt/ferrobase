@@ -480,6 +480,9 @@ pub(crate) struct Backend {
     /// The call service that the hub of a `dev` backend has, which the v1 data API of `dev` uses too. `NoCalls` until
     /// [`start_backend_with`] attaches it; `serve` keeps its own.
     pub calls: Arc<dyn ferrobase_sync::calls::Calls>,
+    /// The cell of the changes of `users`: the stop waits until its worker has handled each batch, before the database
+    /// stops. Without the wait an effect can write while the writer stops, and it fails with a `storage` error.
+    pub user_changes: Arc<UserChanges>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -574,7 +577,7 @@ impl Backend {
     ) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, after, cron, auth, files, mail, push, rust, js_listeners, .. } = self;
+        let Backend { hub, database, pool, jobs, after, cron, auth, files, mail, push, rust, js_listeners, user_changes, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -624,6 +627,13 @@ impl Backend {
         drop(cron);
         drop(jobs);
         drop(after);
+        // The effects of the `users` changes of the last commits (a seed or a job that deletes a user) write through the
+        // writer: they end before it stops. A row that is left goes at the next start.
+        tokio::select! {
+            biased;
+            () = user_changes.settled() => {}
+            () = &mut limit => return Err(StopError::Database),
+        }
         // `shutdown` waits for the writer thread and for each read that runs, and the drop of the pool joins its threads:
         // not on an async worker thread. At the limit the thread goes on, with no one to wait for it.
         let shutdown = ferrobase_log::spawn_blocking(move || {
@@ -1236,6 +1246,7 @@ pub(crate) fn finish_backend(
                 started_packages,
                 channels,
                 calls: Arc::new(ferrobase_sync::calls::NoCalls),
+                user_changes,
             })
         }
         Err(failure) => {

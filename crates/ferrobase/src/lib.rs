@@ -1323,6 +1323,8 @@ struct Started {
     jobs: Arc<Jobs>,
     /// The after runner (ruling 8 of g88): its drop stops it, before the database closes.
     after: Arc<Jobs>,
+    /// The cell of the changes of `users`: the close waits for its worker before the database closes.
+    user_changes: Arc<ferrobase_auth::UserChanges>,
     /// The scheduler of the cron: its drop stops it, before the job runner. `None` for a backend that starts none (a seed
     /// run); `serve` always has one.
     cron: Option<Arc<Cron>>,
@@ -1883,6 +1885,7 @@ async fn start(
         channels,
         // `serve` builds its call service below, on the live generation.
         calls: _,
+        user_changes,
     } = backend::finish_backend(
         opened,
         &inputs,
@@ -2322,6 +2325,7 @@ async fn start(
         js_listeners,
         calls,
         config,
+        user_changes,
     })
 }
 
