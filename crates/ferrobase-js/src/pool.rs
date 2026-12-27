@@ -752,6 +752,8 @@ impl PoolSettings {
     #[must_use]
     pub fn places_at_loaded(&self, loaded: usize) -> usize {
         let one = places_at(self.shared_thread_memory_bytes, loaded, self.shared_call_memory_bytes, self.places_of_a_thread());
+        // `places_in` gives 0 for a thread below the memory of one call (or a call memory of 0), and `places_at` gives at
+        // least 1: such a thread has no place.
         if self.places_of_a_thread() == 0 { 0 } else { one.saturating_mul(self.shared_threads) }
     }
 }

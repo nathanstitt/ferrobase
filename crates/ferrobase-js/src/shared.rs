@@ -844,6 +844,13 @@ impl Threads {
         crate::pool::stream_cap_of(self.stream_calls, route_cap)
     }
 
+    /// True when a `stream` call of `weight` places can never run at the places of now: the route cap is above 1, and
+    /// the weight is above the stream cap (`pool::StreamFit::servable`).
+    fn stream_unservable(&self, state: &State, weight: usize) -> bool {
+        let route_cap = self.route_cap(state);
+        route_cap > 1 && weight > self.stream_cap(route_cap)
+    }
+
     /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the
     /// generation `only` (old or not), or with `None` a slot of the current generation. Each cap counts places.
     fn choose(&self, state: &State, class: Class, only: Option<u64>, weight: usize) -> Option<usize> {
@@ -1174,7 +1181,7 @@ enum Attempt {
 pub(crate) async fn place(shared: &Arc<Shared>, class: Class) -> Option<Place> {
     match wait_for_place(shared, class, None, None, None).await {
         PlaceWait::Place(place) => Some(place),
-        PlaceWait::Closed | PlaceWait::Gone => None,
+        PlaceWait::Closed | PlaceWait::Gone | PlaceWait::Refused => None,
     }
 }
 
@@ -1187,6 +1194,8 @@ pub(crate) enum PlaceWait {
     /// No thread of the generation that the wait asked for is left, and none starts (an old generation whose threads
     /// ended).
     Gone,
+    /// The call can never get its places now (`Threads::stream_unservable`): only a `stream` route call gets this.
+    Refused,
 }
 
 /// Waits for a place of `class` on a thread of the generation `generation`, old or current: the place of an `after`
@@ -1237,6 +1246,13 @@ async fn wait_for_place<'a>(
             };
             // Arrival order in a class: a caller waits behind the calls at the head of its class and behind a raised
             // call of its class that came first and waits for its places (`State::held`).
+            // A stream call that can never run is refused before it waits: a wait would hold the stream class (below) for
+            // all of the wait of the route, and each other stream call would wait behind it.
+            if class == Class::StreamRoute && threads.stream_unservable(&state, weight) {
+                drop(state);
+                drop(waiting);
+                return PlaceWait::Refused;
+            }
             let in_order =
                 head || (state.head[class.index()] == 0 && state.held[class.index()].first().is_none_or(|first| *first >= arrival));
             if in_order
@@ -1742,7 +1758,10 @@ impl Place {
                     tokio::select! {
                         next = next => match next {
                             PlaceWait::Place(next) => self = next,
-                            PlaceWait::Closed | PlaceWait::Gone => return Err(CallError::Recreated("thread_ended")),
+                            // A `stream` call that a new thread with fewer places can never take ends as well.
+                            PlaceWait::Closed | PlaceWait::Gone | PlaceWait::Refused => {
+                                return Err(CallError::Recreated("thread_ended"));
+                            }
                         },
                         () = limit.ended() => return Err(CallError::Timeout(TimeoutOf::Call)),
                     }

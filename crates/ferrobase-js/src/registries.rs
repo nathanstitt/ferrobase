@@ -449,7 +449,7 @@ impl Pool {
 fn placed(wait: PlaceWait) -> Result<Place, EntryOutcome> {
     match wait {
         PlaceWait::Place(place) => Ok(place),
-        PlaceWait::Closed | PlaceWait::Gone => Err(EntryOutcome::Unavailable),
+        PlaceWait::Closed | PlaceWait::Gone | PlaceWait::Refused => Err(EntryOutcome::Unavailable),
     }
 }
 

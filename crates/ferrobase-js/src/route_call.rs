@@ -648,7 +648,8 @@ impl Pool {
         let place = async move {
             match self.place_wait_with_memory(class, generation, memory).await {
                 PlaceWait::Place(place) => Some(place),
-                PlaceWait::Closed | PlaceWait::Gone => None,
+                // A refused `stream` call gets the 503 of a call with no place, at once.
+                PlaceWait::Closed | PlaceWait::Gone | PlaceWait::Refused => None,
             }
         };
         if wait.is_zero() {

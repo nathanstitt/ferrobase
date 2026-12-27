@@ -162,7 +162,12 @@ fn server_of(bundle: Bundle, settings: PoolSettings, timer: Arc<dyn HookTimer>) 
 impl Server {
     /// The request of `method` and `path` of `caller`, matched in the table of the pool.
     fn request(&self, method: &str, path: &str, caller: Option<RouteIdentity>, body: Option<RouteBody>) -> RouteRequest {
-        let matched = match self.pool.find_route("notes", method, path) {
+        self.request_in("notes", method, path, caller, body)
+    }
+
+    /// The same, for a route of the package `package`.
+    fn request_in(&self, package: &str, method: &str, path: &str, caller: Option<RouteIdentity>, body: Option<RouteBody>) -> RouteRequest {
+        let matched = match self.pool.find_route(package, method, path) {
             RouteLookup::Found(found) => found,
             other => panic!("{method} {path} finds no route: {other:?}"),
         };
@@ -894,6 +899,60 @@ fn a_stream_call_larger_than_the_stream_cap_is_503_in_a_two_place_org() {
     let answer = answer.map(|answer| answer.map(error_of));
     assert!(matches!(&answer, Ok(Ok((503, code, ..))) if code == "server_busy"), "a stream call of 2 places is 503: {answer:?}");
     assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route after it");
+}
+
+/// A bundle of the packages `notes` and `crm` with the entry code `notes` and `crm`.
+fn notes_and_crm(notes: &str, crm: &str) -> Bundle {
+    let names = [PackageName::parse("notes").unwrap(), PackageName::parse("crm").unwrap()];
+    let modules = names
+        .iter()
+        .zip([notes, crm])
+        .map(|(name, code)| ferrobase_js::BundleModule { name: ferrobase_js::module_of(name), code: format!("{PRELUDE}{code}"), map: None })
+        .collect();
+    Bundle {
+        modules,
+        packages: names
+            .iter()
+            .map(|name| ferrobase_js::BundlePackage { package: name.clone(), entry: ferrobase_js::module_of(name) })
+            .collect(),
+        access: ferrobase_data::PackageAccess::new(names.iter().map(|name| (name.clone(), Default::default())).collect()),
+        grants: ferrobase_data::PackageGrants::app_code(names.to_vec()),
+        build_id: "route-calls".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
+        step_modules: Default::default(),
+        route_memory: Default::default(),
+    }
+}
+
+/// Task 11 (round 3, I1): a stream call that can never run (its weight is above the stream cap, at a route cap above 1)
+/// gets 503 at once. It does not wait, so it does not hold the stream class: a stream call of 1 place that comes after
+/// it starts at once. The timer is held, so a call that waits would wait for ever.
+#[test]
+fn an_unservable_stream_call_is_503_at_once_and_holds_no_one() {
+    // A module string of 7 MiB in each package gives a loaded size of about 16 MiB: 80 MiB / (16 + 20) MiB = 2 places.
+    let big = "const big = 'b'.repeat(7 << 20)\nroutes.get('/size', async () => new Response(`${big.length}`))\n";
+    let mut two = notes_and_crm(&format!("{big}{STREAM_GATES}"), &format!("{big}{STREAM_GATES}"));
+    two.route_memory.insert(PackageName::parse("notes").unwrap(), 32 * 1024 * 1024);
+    let settings = PoolSettings { route_calls: 2, idle_runtimes: 0, shared_thread_memory_bytes: 80 * 1024 * 1024, ..shared_settings(1, 4) };
+    let server = server_of(two, settings, TestTimer::held());
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "the runtime is loaded");
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    let waits = RouteLimits { wait: Duration::from_secs(5), ..limits() };
+    let pool = server.pool.clone();
+    let heavy = server.request("GET", "/gate/c11h", Some(alice()), None);
+    let heavy = ferrobase_log::spawn_on(server.runtime.handle(), async move { pool.route(heavy, waits).await });
+    let heavy = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, heavy).await });
+    server.pool.open_for_tests("c11h");
+    let heavy = heavy.map(|answer| answer.map(error_of));
+    assert!(matches!(&heavy, Ok(Ok((503, code, ..))) if code == "server_busy"), "the call of 2 places is 503 at once: {heavy:?}");
+    assert_eq!(server.pool.counts().waiting_calls, 0, "the call of 2 places waits for nothing");
+    let light = server.request_in("crm", "GET", "/gate/c11l", Some(alice()), None);
+    let pool = server.pool.clone();
+    let light = ferrobase_log::spawn_on(server.runtime.handle(), async move { pool.route(light, waits).await });
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    server.pool.open_for_tests("c11l");
+    let light = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, light).await.expect("an answer").unwrap() });
+    assert_eq!(head(&server, light).0, 200, "the stream call of 1 place");
 }
 
 /// Task 11: a package whose stream routes cannot run on this pool (their weight is above the stream cap) gets one warn
