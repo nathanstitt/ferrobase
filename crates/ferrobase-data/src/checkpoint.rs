@@ -3,11 +3,15 @@
 //! commit the writer reads it and, from [`PASSIVE_FRAMES`] on, asks a checkpoint task of its own database, which runs
 //! `PASSIVE` (or `RESTART` from [`RESTART_FRAMES`]) on its own connection. A commit never waits for a `PASSIVE`.
 //!
-//! From [`RESTART_FRAMES`] the writer waits before its next commit until the task has run the `RESTART` (ruling 91): a
+//! From [`RESTART_FRAMES`] the writer waits before its next command until the task has run the `RESTART` (ruling 91): a
 //! `RESTART` must get the write lock, and nonstop commits would leave it no gap, so the WAL would grow with no bound.
-//! The wait is at most the busy wait of the checkpoint connection; after it the writer goes on with a warning, and it
-//! does not wait again before the WAL has grown by [`RESTART_FRAMES`] more frames, so a long reader holds the writes no
-//! longer than its `RESTART` does.
+//! The writer asks after each command, from the frame count of the last commit of that command, so a command that
+//! commits many times can pass [`RESTART_FRAMES`] with no gap. The wait in the writer is at most the busy wait of the
+//! checkpoint connection; after it the writer goes on with a warning, and it does not wait again before the WAL has
+//! grown by [`RESTART_FRAMES`] more frames. That is not all of the time that the writes stop: a `RESTART` holds the
+//! SQLite write lock while it waits for the readers, up to its own busy wait, and while a long reader holds the WAL
+//! above [`RESTART_FRAMES`] each ask runs such a `RESTART`, so each commit can wait on the lock for up to that busy
+//! wait. A commit whose own busy wait ends first fails.
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -201,7 +205,9 @@ impl Asker {
     /// new count. From [`Asker::wait_from`] frames the writer then waits for the `RESTART`, at most [`Asker::wait`].
     pub(crate) fn after_commit(&self) {
         let frames = WAL_FRAMES.with(Cell::take);
-        if frames < RESTART_FRAMES {
+        // 0: the command committed nothing, which says nothing of the WAL. A commit below 4,000 frames means that the
+        // WAL started again.
+        if frames > 0 && frames < RESTART_FRAMES {
             self.wait_from.set(RESTART_FRAMES);
         }
         if frames < PASSIVE_FRAMES {
@@ -251,9 +257,10 @@ impl Asks {
         self.asks.recv().ok()
     }
 
-    /// The frame count of the last ask.
-    fn frames(&self) -> i32 {
-        self.frames.load(Ordering::SeqCst)
+    /// The frame count of the last ask, which it takes: an ask that comes after the checkpoint brings its own count, so
+    /// a late ask after a `RESTART` does not run a second `RESTART` on the new, small WAL.
+    fn take_frames(&self) -> i32 {
+        self.frames.swap(0, Ordering::SeqCst)
     }
 
     /// Drops the asks that are in the channel now.
@@ -370,7 +377,7 @@ fn run(conn: &Connection, asks: &Asks) {
 /// Gives the frames, the mode (true: `RESTART`) and the result of [`checkpoint`].
 fn answer_asks(conn: &Connection, asks: &Asks) -> (i32, bool, Option<(i32, i32, i32)>) {
     let waiting = asks.restarts.unanswered();
-    let frames = asks.frames();
+    let frames = asks.take_frames();
     let (restart, result) = checkpoint(conn, frames, waiting.is_some());
     if restart && let Some(asked) = waiting {
         asks.restarts.answer(asked, result.is_some_and(|(busy, _, _)| busy == 0));

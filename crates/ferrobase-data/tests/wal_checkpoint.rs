@@ -56,6 +56,8 @@ struct Fx {
     notices: mpsc::Receiver<CheckpointEvent>,
     busy: mpsc::Receiver<()>,
     gate: Option<mpsc::Sender<()>>,
+    /// With `hold_notices`: each notice waits for one message here before the task goes on to its drain.
+    release: Option<mpsc::Sender<()>>,
     page: u64,
 }
 
@@ -67,9 +69,13 @@ struct Setup {
     busy_timeout_ms: Option<u32>,
     /// The bound of the writer's wait behind a `RESTART`; `None`: the busy wait of the checkpoint connection.
     restart_wait_ms: Option<u32>,
+    /// Each notice of the task waits for [`Fx::release_notice`], so that a test acts between a checkpoint and the drain
+    /// of the asks after it.
+    hold_notices: bool,
 }
 
-const PLAIN: Setup = Setup { gated: false, mode: CheckpointMode::Controlled, busy_timeout_ms: None, restart_wait_ms: None };
+const PLAIN: Setup =
+    Setup { gated: false, mode: CheckpointMode::Controlled, busy_timeout_ms: None, restart_wait_ms: None, hold_notices: false };
 /// A task that runs a checkpoint only at `open_gate`. The writer does not wait behind its `RESTART`: a held task would
 /// hold each commit from 4,000 frames for the whole bound.
 const GATED: Setup = Setup { gated: true, restart_wait_ms: Some(0), ..PLAIN };
@@ -80,12 +86,18 @@ fn open(setup: Setup) -> Fx {
     let (noticed, notices) = mpsc::channel();
     let (busied, busy) = mpsc::channel();
     let (gate, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let released = setup.hold_notices.then_some(Mutex::new(released));
     let noticed = Mutex::new(noticed);
     let busied = Mutex::new(busied);
     let options = Options {
         durability: Durability::Off,
         on_checkpoint: Some(Box::new(move |event: &CheckpointEvent| {
             let _ = noticed.lock().unwrap().send(*event);
+            // A closed release channel does not hold the task.
+            if let Some(released) = &released {
+                let _ = released.lock().unwrap().recv();
+            }
         })),
         on_checkpoint_busy: Some(Box::new(move || {
             let _ = busied.lock().unwrap().send(());
@@ -101,7 +113,16 @@ fn open(setup: Setup) -> Fx {
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let page: i64 = db.with_writer(|conn| conn.query_row("PRAGMA page_size", [], |r| r.get(0))).unwrap().unwrap();
     let page = u64::try_from(page).unwrap();
-    Fx { db: Some(Arc::new(db)), dir, rows: Arc::new(AtomicUsize::new(0)), notices, busy, gate: setup.gated.then_some(gate), page }
+    Fx {
+        db: Some(Arc::new(db)),
+        dir,
+        rows: Arc::new(AtomicUsize::new(0)),
+        notices,
+        busy,
+        gate: setup.gated.then_some(gate),
+        release: setup.hold_notices.then_some(release),
+        page,
+    }
 }
 
 /// The length of the WAL file `wal` in frames of `page` bytes.
@@ -186,6 +207,11 @@ impl Fx {
         self.gate.as_ref().unwrap().send(()).unwrap();
     }
 
+    /// Lets the task go on after the notice that it holds.
+    fn release_notice(&self) {
+        self.release.as_ref().unwrap().send(()).unwrap();
+    }
+
     /// The next notice of the task; none within `HANG_GUARD` fails the test by an assertion.
     fn notice(&self) -> CheckpointEvent {
         let notice = self.notices.recv_timeout(HANG_GUARD);
@@ -205,6 +231,7 @@ impl Drop for Fx {
     fn drop(&mut self) {
         // A held task waits on its gate: the gate closes before the database joins the task.
         self.gate = None;
+        self.release = None;
         self.db = None;
     }
 }
@@ -384,33 +411,110 @@ fn a_restart_with_no_reader_checkpoints_the_whole_wal() {
     assert_eq!((busy, log), (0, checkpointed));
 }
 
-/// The most commits of the test of nonstop writes: some cycles of 4,000 frames of small rows.
-const NONSTOP_COMMITS: usize = 20_000;
+/// The most commits of each thread of the test of nonstop writes: some cycles of 4,000 frames of small rows.
+const NONSTOP_COMMITS: usize = 10_000;
 
-/// Ruling 91: from 4,000 frames the writer waits before its next commit until the `RESTART` has run. Nonstop writes
-/// do not keep the `RESTART` from the lock: the WAL starts again each cycle, and its file stays at most one commit above
-/// 4,000 frames.
+/// The threads of the test of nonstop writes: with more than one, the queue of the writer is never empty.
+const NONSTOP_THREADS: usize = 4;
+
+/// The frames above 4,000 that the test of nonstop writes allows: the commits of the writer commands that the queue
+/// holds when the `RESTART` is asked, a few frames each.
+const NONSTOP_SLACK: u64 = 64;
+
+/// Ruling 91: from 4,000 frames the writer waits before its next command until the `RESTART` has run. Writes from
+/// [`NONSTOP_THREADS`] threads, so that the writer always has a command, do not keep the `RESTART` from the lock: the
+/// WAL starts again each cycle, and its file stays near 4,000 frames.
 #[test]
 fn nonstop_writes_start_the_wal_again_near_4000_frames() {
     let fx = open(PLAIN);
-    let (mut restarts, mut largest, mut step) = (0, 0, 0);
-    for _ in 0..NONSTOP_COMMITS {
-        let before = fx.frames();
-        fx.commit();
-        let after = fx.frames();
-        step = step.max(after.saturating_sub(before));
-        largest = largest.max(after);
-        while let Ok(event) = fx.notices.try_recv() {
-            if event.restart && event.result.is_some_and(|(busy, _, _)| busy == 0) {
-                restarts += 1;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let largest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (ended, ends) = mpsc::channel();
+    for _ in 0..NONSTOP_THREADS {
+        let (db, rows, wal, page) = (fx.db.clone().unwrap(), fx.rows.clone(), fx.wal(), fx.page);
+        let (stop, largest, ended) = (stop.clone(), largest.clone(), ended.clone());
+        let _thread = ferrobase_spawn::spawn_thread(move || {
+            for _ in 0..NONSTOP_COMMITS {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                commit_on(&db, &rows);
+                largest.fetch_max(frames_of(&wal, page), Ordering::SeqCst);
             }
-        }
-        if restarts >= 2 {
-            break;
+            drop(db);
+            let _ = ended.send(());
+        });
+    }
+    drop(ended);
+    let mut restarts = 0;
+    while restarts < 2 {
+        let Ok(event) = fx.notices.recv_timeout(HANG_GUARD) else { break };
+        if event.restart && event.result.is_some_and(|(busy, _, _)| busy == 0) {
+            restarts += 1;
         }
     }
-    assert!(restarts >= 2, "the WAL started again {restarts} times in {NONSTOP_COMMITS} commits; it has {largest} frames");
-    assert!(largest <= 4_000 + step, "the WAL file has {largest} frames, one commit is at most {step}");
+    stop.store(true, Ordering::SeqCst);
+    while ends.recv_timeout(HANG_GUARD).is_ok() {}
+    let largest = largest.load(Ordering::SeqCst);
+    assert!(restarts >= 2, "the WAL started again {restarts} times; it has {largest} frames");
+    assert!(largest <= 4_000 + NONSTOP_SLACK, "the WAL file has {largest} frames");
+}
+
+/// Ruling 91 (I2 of its review): the commit after the one that passed 4,000 frames does not run before the `RESTART`,
+/// and then writes from the start of the WAL. The task is held, so the order does not rest on the speed of the platform.
+#[test]
+fn the_next_commit_waits_for_the_restart_and_the_wal_starts_again() {
+    let fx = open(Setup { gated: true, restart_wait_ms: Some(5_000), ..PLAIN });
+    fill_to_restart(&fx);
+    let length = fx.frames();
+    let (db, rows) = (fx.db.clone().unwrap(), fx.rows.clone());
+    let (done, ended) = mpsc::channel();
+    let _thread = ferrobase_spawn::spawn_thread(move || {
+        commit_on(&db, &rows);
+        drop(db);
+        let _ = done.send(());
+    });
+    assert_eq!(ended.recv_timeout(Duration::from_millis(200)), Err(mpsc::RecvTimeoutError::Timeout), "the commit ran before the RESTART");
+    fx.open_gate();
+    let event = fx.notice();
+    assert!(event.restart, "{event:?}");
+    assert_eq!(result(&event).0, 0, "{event:?}");
+    assert!(ended.recv_timeout(HANG_GUARD).is_ok(), "the commit ran after the RESTART");
+    assert_eq!(fx.frames(), length, "the commit wrote from the start of the WAL");
+    assert!(restart_waits_ended(&fx).is_empty());
+}
+
+/// Ruling 91 (M5 of its review): an ask that the drain after a `PASSIVE` drops, while the writer waits for its
+/// `RESTART`, still gets the `RESTART`: no commit comes to ask again.
+#[test]
+fn a_dropped_ask_of_a_waiting_writer_gets_its_restart() {
+    let fx = open(Setup { restart_wait_ms: Some(30_000), hold_notices: true, ..PLAIN });
+    // The first notice is a `PASSIVE` below 4,000 frames; the task holds it, and drains only after the release.
+    for _ in 0..10_000 {
+        if fx.frames() >= 1_000 {
+            break;
+        }
+        fx.commit();
+    }
+    let passive = fx.notice();
+    assert!(!passive.restart, "{passive:?}");
+    // These commits ask while the task holds its notice; the last one passes 4,000 frames, and the writer waits.
+    fill_to_restart(&fx);
+    let length = fx.frames();
+    let (db, rows) = (fx.db.clone().unwrap(), fx.rows.clone());
+    let (done, ended) = mpsc::channel();
+    let _thread = ferrobase_spawn::spawn_thread(move || {
+        commit_on(&db, &rows);
+        drop(db);
+        let _ = done.send(());
+    });
+    fx.release_notice();
+    let event = fx.notice();
+    assert!(event.restart, "the task ran the RESTART of the dropped ask: {event:?}");
+    fx.release_notice();
+    assert!(ended.recv_timeout(HANG_GUARD).is_ok());
+    assert_eq!(fx.frames(), length, "the commit wrote from the start of the WAL");
+    assert!(restart_waits_ended(&fx).is_empty());
 }
 
 /// The warnings of `fx`'s writer that its wait behind a `RESTART` ended with no new start of the WAL.
@@ -447,7 +551,14 @@ fn the_writer_waits_behind_a_restart_that_a_reader_holds_up_to_its_bound() {
     assert!(waited < Duration::from_secs(4), "the writer went on after the bound of 1 s: {waited:?}");
     let ended = restart_waits_ended(&fx);
     assert_eq!(ended.len(), 1, "the writer waited, and warned that the WAL did not start again: {ended:?}");
+    // No new wait before 4,000 more frames: not after a commit, and not after a command that commits nothing (I1 of the
+    // review of ruling 91).
     fx.commit();
+    fx.settle();
+    fx.commit();
+    fx.settle();
+    let ended = restart_waits_ended(&fx);
+    assert_eq!(ended.len(), 1, "the writer waited again: {ended:?}");
     reader.execute_batch("COMMIT").unwrap();
 }
 
