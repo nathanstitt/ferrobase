@@ -839,14 +839,33 @@ fn sixteen_stream_calls_run_at_the_default_cap_and_the_next_is_503() {
     end_stream_calls(&server, &names, calls);
 }
 
-/// Task 11 (C): the stream cap is never above the route cap. With 2 route calls, 2 stream calls run and the third is 503.
+/// Task 11 (C): the stream cap is below the route cap, so that a normal route always keeps a place. With 3 route calls,
+/// 2 stream calls run, the third is 503, and a normal route still answers.
 #[test]
-fn the_stream_cap_is_clamped_to_the_route_cap() {
-    let server = server_with(STREAM_GATES, PoolSettings { route_calls: 2, ..settings() });
+fn the_stream_cap_is_below_the_route_cap() {
+    let server = server_with(STREAM_GATES, PoolSettings { route_calls: 3, ..settings() });
     let names: Vec<String> = (0..2).map(|index| format!("c11c{index}")).collect();
     let calls = start_stream_calls(&server, &names);
     let (status, code, ..) = error_of(server.route("GET", "/gate/c11c-last", Some(alice())));
     assert_eq!((status, code.as_str()), (503, "server_busy"), "a third stream call");
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route keeps a place");
+    end_stream_calls(&server, &names, calls);
+}
+
+/// Task 11 fix round: an org of a shard (a thread of 80 MiB, a bundle of about 8 MiB) has 2 places. Its route cap is 2
+/// (not half of 2), and its stream cap is 1: one held stream call leaves a normal route its place, and a second stream
+/// call is 503.
+#[test]
+fn a_held_stream_call_of_a_two_place_org_leaves_a_normal_route_its_place() {
+    // A module string of 7 MiB, which a route reads, gives a loaded size of about 8 MiB.
+    let code = format!("const big = 'b'.repeat(7 << 20)\n{STREAM_GATES}\nroutes.get('/size', async () => new Response(`${{big.length}}`))");
+    let settings = PoolSettings { route_calls: 2, idle_runtimes: 0, shared_thread_memory_bytes: 80 * 1024 * 1024, ..shared_settings(1, 4) };
+    let server = server_with(&code, settings);
+    let names = vec!["c11o0".to_string()];
+    let calls = start_stream_calls(&server, &names);
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route beside the held stream");
+    let (status, code, ..) = error_of(server.route("GET", "/gate/c11o-last", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"), "a second stream call");
     end_stream_calls(&server, &names, calls);
 }
 

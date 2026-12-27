@@ -824,7 +824,10 @@ impl Threads {
     }
 
     /// The places that route calls, registry calls and listener calls take at most now: `route_calls`, and at most half of
-    /// the places that the threads of the current generation give at the loaded size of their runtimes (at least 1).
+    /// the places that the threads of the current generation give at the loaded size of their runtimes. A pool with only 2
+    /// or 3 places (an org of a shard) gives routes 2, so that a held `stream` call leaves a normal route a place; its
+    /// `after` runs and jobs then wait while 2 routes run, and they are durable. At least 1. A slot whose thread is gone
+    /// (it ended, or a new one loads) gives no places until its new thread is in the slot.
     fn route_cap(&self, state: &State) -> usize {
         let places: usize = state
             .slots
@@ -833,7 +836,14 @@ impl Threads {
             .filter_map(|(_, slot)| slot.thread.as_ref())
             .map(|thread| thread.runtime().as_ref().map_or(0, |runtime| self.capacity(runtime.loaded_bytes())))
             .sum();
-        self.route_calls.min(places / 2).max(1)
+        self.route_calls.min((places / 2).max(places.min(2))).max(1)
+    }
+
+    /// The places that `stream` route calls take at most when the route cap is `route_cap`: `stream_calls`, and one less
+    /// than the route cap, so that a normal route always keeps a place. A route cap of 1 gives a stream cap of 1: then a
+    /// held `stream` call takes the only route place.
+    fn stream_cap(&self, route_cap: usize) -> usize {
+        if route_cap > 1 { self.stream_calls.min(route_cap - 1) } else { 1 }
     }
 
     /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the
@@ -857,7 +867,7 @@ impl Threads {
         if class.is_route() && !half_free {
             return None;
         }
-        if class == Class::StreamRoute && !fits(state.route_stream, self.stream_calls.min(route_cap)) {
+        if class == Class::StreamRoute && !fits(state.route_stream, self.stream_cap(route_cap)) {
             return None;
         }
         if class == Class::Registry && (!half_free || !fits(state.registry, self.registry_calls)) {
