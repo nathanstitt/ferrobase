@@ -9,7 +9,9 @@ use crate::data_support;
 use crate::support;
 
 use std::io;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,7 +19,7 @@ use ferrobase_data::{
     Authority, CollectionName, Database, Durability, HookTimer, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id,
 };
 use ferrobase_js::{
-    BodyEnd, Bundle, CallerCheck, CallerGone, ClientAddress, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity,
+    BodyEnd, Bundle, CallerCheck, CallerGone, Class, ClientAddress, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity,
     RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
 };
 use serde_json::{Value as Json, json};
@@ -899,6 +901,113 @@ fn a_stream_call_larger_than_the_stream_cap_is_503_in_a_two_place_org() {
     let answer = answer.map(|answer| answer.map(error_of));
     assert!(matches!(&answer, Ok(Ok((503, code, ..))) if code == "server_busy"), "a stream call of 2 places is 503: {answer:?}");
     assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200, "a normal route after it");
+}
+
+/// An org of a shard as above (2 places, route cap 2, 1 `after` run) with the gated routes `/hold/:name`.
+fn two_place_org() -> Server {
+    let code = "const big = 'b'.repeat(7 << 20)
+routes.get('/hold/:name', async (_request, ctx) => { await __test.wait(ctx.params.name); return new Response(String(big.length)) })";
+    let settings = PoolSettings {
+        route_calls: 2,
+        after_calls: 1,
+        idle_runtimes: 0,
+        shared_thread_memory_bytes: 80 * 1024 * 1024,
+        ..shared_settings(1, 4)
+    };
+    server_with(code, settings)
+}
+
+/// One poll of `future`, by hand: a future that waits for a place does nothing between two polls, so the test alone
+/// sets which caller tries first for a free place.
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn answered(server: &Server, call: tokio::task::JoinHandle<RouteResponse>) {
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+    assert_eq!(head(server, answer).0, 200);
+}
+
+/// Task 13: with both places of a 2-place org held by routes, a job or an `after` run that waits gets the next free
+/// place. A route call that began to wait after it does not take that place, also when it tries first. It gets the
+/// place of the second route.
+#[test]
+fn a_waiting_job_or_after_run_gets_the_next_place_before_a_later_route_call() {
+    for class in [Class::Job, Class::After] {
+        let server = two_place_org();
+        let mut held: Vec<_> = ["t13r0", "t13r1"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let call = server.spawn_route(server.request("GET", &format!("/hold/{name}"), Some(alice()), None));
+                wait_for(&server.pool, move |counts| counts.shared_calls == index + 1);
+                call
+            })
+            .collect();
+        let _in = server.runtime.enter();
+        let mut background = pin!(server.pool.place(class));
+        assert!(poll_once(background.as_mut()).is_pending(), "{class:?} waits: the routes hold both places");
+        let waits = RouteLimits { wait: Duration::from_secs(5), ..limits() };
+        let mut later = pin!(server.pool.route(server.request("GET", "/hold/t13r2", Some(alice()), None), waits));
+        assert!(poll_once(later.as_mut()).is_pending());
+        wait_for(&server.pool, |counts| counts.waiting_calls == 2);
+        server.pool.open_for_tests("t13r0");
+        answered(&server, held.remove(0));
+        wait_for(&server.pool, |counts| counts.shared_calls == 1);
+        assert!(poll_once(later.as_mut()).is_pending());
+        let counts = server.pool.counts();
+        assert_eq!((counts.shared_calls, counts.waiting_calls), (1, 2), "{class:?}: the later route call does not pass it");
+        let Poll::Ready(Some(place)) = poll_once(background.as_mut()) else { panic!("{class:?} did not get the free place") };
+        // With no background caller left, the later route call takes the place of the second route.
+        server.pool.open_for_tests("t13r1");
+        answered(&server, held.remove(0));
+        server.pool.open_for_tests("t13r2");
+        let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, later).await.expect("an answer") });
+        assert_eq!(head(&server, answer).0, 200, "the later route call");
+        drop(place);
+    }
+}
+
+/// Task 13: each class that is not a route call keeps its turn before a route call that came after it, and before an
+/// `after` run or a job that came after it. Without the second rule, a stream of `after` runs passes a waiting job.
+#[test]
+fn a_waiting_background_call_is_not_passed_by_a_later_caller_of_any_class() {
+    for class in [Class::Job, Class::After, Class::Registry, Class::Listener] {
+        for later_class in [Class::Route, Class::Job] {
+            let server = two_place_org();
+            let first = server.runtime.block_on(server.pool.place(Class::Route)).unwrap();
+            let _second = server.runtime.block_on(server.pool.place(Class::Route)).unwrap();
+            let mut background = pin!(server.pool.place(class));
+            assert!(poll_once(background.as_mut()).is_pending());
+            let mut later = pin!(server.pool.place(later_class));
+            assert!(poll_once(later.as_mut()).is_pending());
+            drop(first);
+            assert!(poll_once(later.as_mut()).is_pending(), "a later {later_class:?} passes the waiting {class:?}");
+            assert!(matches!(poll_once(background.as_mut()), Poll::Ready(Some(_))), "{class:?} did not get the free place");
+        }
+    }
+}
+
+/// Task 13, the twin: with no background caller that waits, route calls use both places. An `after` run that waits for
+/// its class cap (1 `after` run of 2 places), not for a place, does not stop a later route call.
+#[test]
+fn route_calls_keep_both_places_when_no_background_call_waits_for_a_place() {
+    let server = two_place_org();
+    let first = server.runtime.block_on(server.pool.place(Class::Route)).unwrap();
+    let second = server.runtime.block_on(server.pool.place(Class::Route)).unwrap();
+    let mut third = pin!(server.pool.place(Class::Route));
+    assert!(poll_once(third.as_mut()).is_pending(), "the route cap is 2");
+    drop(first);
+    let Poll::Ready(Some(third)) = poll_once(third.as_mut()) else { panic!("a freed place goes to the waiting route call") };
+    drop(third);
+    let _after = server.runtime.block_on(server.pool.place(Class::After)).unwrap();
+    let mut capped = pin!(server.pool.place(Class::After));
+    assert!(poll_once(capped.as_mut()).is_pending(), "both places are held");
+    let mut route = pin!(server.pool.place(Class::Route));
+    assert!(poll_once(route.as_mut()).is_pending(), "both places are held");
+    drop(second);
+    assert!(poll_once(capped.as_mut()).is_pending(), "1 after run at one time");
+    assert!(matches!(poll_once(route.as_mut()), Poll::Ready(Some(_))), "the capped after run does not hold the place");
 }
 
 /// A bundle of the packages `notes` and `crm` with the entry code `notes` and `crm`.
