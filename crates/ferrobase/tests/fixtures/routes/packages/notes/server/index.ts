@@ -126,8 +126,8 @@ routes.post(
     { stream: true }
 )
 
-// A stream route that writes a row when it has read 64 KiB of its body, so that a test knows that the server has those
-// bytes, and then answers with the count of all bytes.
+// A stream route that writes a row each time it has read 64 KiB more of its body, so that a test knows that the server
+// has those bytes, and then answers with the count of all bytes.
 routes.post(
     '/stream-tally',
     async (request) => {
@@ -136,9 +136,10 @@ routes.post(
         for (;;) {
             const { done, value } = await reader.read()
             if (done) break
-            const before = bytes
+            const before = Math.floor(bytes / 65536)
             bytes += value.byteLength
-            if (before < 65536 && bytes >= 65536) await kv.set('tally', bytes)
+            const after = Math.floor(bytes / 65536)
+            if (after > before) await kv.set(`tally-${after}`, bytes)
         }
         return Response.json({ bytes })
     },

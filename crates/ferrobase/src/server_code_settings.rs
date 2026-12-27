@@ -624,9 +624,10 @@ pub struct RouteFlags {
     /// The time of the body of a `stream` route before its rate counts, in ms (default 30000; at most 600000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub route_stream_grace_ms: Option<u64>,
-    /// The lowest mean rate of the body of a `stream` route after the grace, in bytes per second (default 16384; at most
-    /// 1073741824). A slower body ends with 408 and frees the place of its call.
-    #[arg(long, value_name = "BYTES", value_parser = millis())]
+    /// The lowest rate of the body of a `stream` route after the grace, in bytes per second (default 16384; at most
+    /// 1073741824). The rate counts in the last window of the grace's length. A slower body ends with 408 and frees the
+    /// place of its call.
+    #[arg(long, value_name = "BYTES", value_parser = rate())]
     pub route_stream_min_bytes_per_second: Option<u64>,
     /// A range of addresses (CIDR, for example 10.0.0.0/8) that `fetch` may reach though it is not public. Give the
     /// flag again for each range (default: none).
@@ -754,6 +755,11 @@ fn count() -> clap::builder::RangedU64ValueParser<usize> {
 
 /// The parser of a time in ms: at least 1.
 fn millis() -> clap::builder::RangedU64ValueParser<u64> {
+    clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
+}
+
+/// The parser of a rate in bytes per second: at least 1.
+fn rate() -> clap::builder::RangedU64ValueParser<u64> {
     clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
 }
 

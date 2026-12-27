@@ -4,6 +4,7 @@
 //! A request goes in this order: the pool of now, the match in the table of its generation, the bearer, the body, the
 //! call, and the answer. The layer decides nothing about the data: the call runs the route function, and the rules see
 //! the caller.
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -363,10 +364,10 @@ pub struct RouteSettings {
     pub stream_idle: Duration,
     /// The time that the body of a `stream` route has before its rate counts (30 s, `--route-stream-grace-ms`).
     pub stream_grace: Duration,
-    /// The lowest mean rate of the body of a `stream` route after the grace, in bytes per second (16 KiB,
-    /// `--route-stream-min-bytes-per-second`). A call of a `stream` route holds its place while its body arrives, so a
-    /// slower body ends with `408 request_timeout` and its call ends. The time in which the route reads no chunk does not
-    /// count: only the time in which the server waits for the client.
+    /// The lowest rate of the body of a `stream` route after the grace, in bytes per second (16 KiB,
+    /// `--route-stream-min-bytes-per-second`), in the last window of the grace's length. A call of a `stream` route holds
+    /// its place while its body arrives, so a slower body ends with `408 request_timeout` and its call ends. The time in
+    /// which the route reads no chunk does not count: only the time in which the server waits for the client.
     pub stream_min_rate: u64,
     /// The most bytes that the layer reads and drops after it refused a request with a body (1 MiB), so that the client
     /// reads the answer and not a reset.
@@ -861,20 +862,67 @@ async fn request_body<'a>(
     }
 }
 
-/// The time of waiting for the client after which a body of `read` bytes is below `min_rate` bytes per second: never
-/// before `grace`. `None` with no rate (a rate of 0, which no setting gives).
-fn rate_end(read: u64, grace: Duration, min_rate: u64) -> Option<Duration> {
-    let earned = read.saturating_mul(1000).checked_div(min_rate)?;
-    Some(grace.max(Duration::from_millis(earned)))
+/// The marks of a window that are at most this part of it apart are one mark.
+const RATE_MARKS: u64 = 32;
+
+/// The lowest rate of a `stream` body in a window that slides. The window has the length of the grace. After the grace,
+/// the bytes that came in the last window must be at least the rate times the window. A body that sends fast and then
+/// only a trickle is cut at most one window after its fast bytes. Times are the ms of waiting for the client.
+///
+/// The marks are the bytes read by each step of 1/32 of the window, and a byte counts at the end of its step. Thus a
+/// body has at most 1/32 of the window more than the rate gives. A body that is not cut has its marks in one window and
+/// one step, so there are at most 34 marks.
+#[derive(Debug)]
+struct RateWindow {
+    grace: u64,
+    window: u64,
+    step: u64,
+    /// The bytes that the window must hold.
+    need: u64,
+    /// (the time at which the bytes count, the bytes read by then), the oldest first. The oldest mark is the last one
+    /// whose bytes the window still needs.
+    marks: VecDeque<(u64, u64)>,
+}
+
+impl RateWindow {
+    /// `None` with no rate (a rate or a grace of 0, which no setting gives).
+    fn new(grace: Duration, min_rate: u64) -> Option<Self> {
+        let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        if grace == 0 || min_rate == 0 {
+            return None;
+        }
+        let need = u64::try_from(u128::from(min_rate) * u128::from(grace) / 1000).unwrap_or(u64::MAX);
+        let step = (grace / RATE_MARKS).max(1);
+        Some(Self { grace, window: grace, step, need, marks: VecDeque::from([(0, 0)]) })
+    }
+
+    /// The body has `read` bytes after `waited` ms of waiting for the client.
+    fn arrived(&mut self, waited: u64, read: u64) {
+        let at = (waited / self.step).saturating_add(1).saturating_mul(self.step);
+        match self.marks.back_mut() {
+            Some(last) if last.0 == at => last.1 = read,
+            _ => self.marks.push_back((at, read)),
+        }
+        // A mark whose bytes and the need are not more than `read` no longer counts: after it, the window has its need.
+        while self.marks.len() > 1 && self.marks.front().is_some_and(|&(_, bytes)| bytes.saturating_add(self.need) <= read) {
+            self.marks.pop_front();
+        }
+    }
+
+    /// The time of waiting at which the body is too slow if no more bytes come.
+    fn end(&self) -> u64 {
+        let oldest = self.marks.front().map_or(0, |&(at, _)| at);
+        self.grace.max(oldest.saturating_add(self.window))
+    }
 }
 
 /// Reads the frames of `frames` into `sender` in chunks of at most `CHUNK_BYTES`. At `limit` bytes it sends
 /// `BodyEnd::TooLarge`; a client that goes away gives `BodyEnd::Cut`, and so does a body that sends no frame for
 /// `stream_idle`. A route that drops the receiver, and a body that is too large, end it with a drain of the rest.
 ///
-/// A body whose mean rate, after the grace, is below `stream_min_rate` resolves `too_slow` (the call ends with 408 and
-/// frees its place), and then the route gets `BodyEnd::Cut`. The rate counts only the time in which the pump waits for
-/// a frame of the client: a route that reads slowly does not make its client too slow.
+/// A body whose rate, after the grace, is below `stream_min_rate` in the last window (`RateWindow`) resolves `too_slow`
+/// (the call ends with 408 and frees its place), and then the route gets `BodyEnd::Cut`. The rate counts only the time
+/// in which the pump waits for a frame of the client: a route that reads slowly does not make its client too slow.
 async fn pump(
     mut frames: BodyStream<Body>,
     (sender, too_slow): (mpsc::Sender<Result<Bytes, BodyEnd>>, oneshot::Sender<()>),
@@ -884,9 +932,10 @@ async fn pump(
     let settings = &service.settings;
     let clock = service.clock.as_ref();
     let mut read = 0_u64;
-    let mut waited = Duration::ZERO;
+    let mut rate = RateWindow::new(settings.stream_grace, settings.stream_min_rate);
+    let mut waited = 0_u64;
     loop {
-        let left = rate_end(read, settings.stream_grace, settings.stream_min_rate).map(|end| end.saturating_sub(waited));
+        let left = rate.as_ref().map(|rate| Duration::from_millis(rate.end().saturating_sub(waited)));
         let wait = left.map_or(settings.stream_idle, |left| left.min(settings.stream_idle));
         let start = clock.now_ms();
         let next = tokio::select! {
@@ -894,8 +943,7 @@ async fn pump(
             () = sender.closed() => return drain(frames, &service).await,
             next = before(clock, wait, frames.next()) => next,
         };
-        let spent = u64::try_from(clock.now_ms().saturating_sub(start)).unwrap_or(0);
-        waited = waited.saturating_add(Duration::from_millis(spent));
+        waited = waited.saturating_add(u64::try_from(clock.now_ms().saturating_sub(start)).unwrap_or(0));
         let frame = match next {
             // The rate passed before the idle limit: the body is too slow.
             None if left.is_some_and(|left| left <= settings.stream_idle) => {
@@ -921,6 +969,9 @@ async fn pump(
                 return;
             }
         };
+        if let Some(rate) = rate.as_mut() {
+            rate.arrived(waited, read.saturating_add(data.len() as u64));
+        }
         while !data.is_empty() {
             let room = usize::try_from(limit.saturating_sub(read)).unwrap_or(usize::MAX);
             if room == 0 {
@@ -1702,15 +1753,27 @@ mod tests {
         assert_took(start, service.settings.stream_idle);
     }
 
-    /// Task 11: the rate of a `stream` body counts after the grace, and each byte earns its share of a second.
+    /// Task 11: the rate of a `stream` body counts after the grace, in the last window. A grace of 30 s and 1 KiB/s
+    /// need 30 KiB in each window; a step is 937 ms.
     #[test]
-    fn the_rate_end_of_a_body_is_the_grace_or_the_time_that_its_bytes_earn() {
-        let grace = Duration::from_secs(30);
-        assert_eq!(rate_end(0, grace, 16 * 1024), Some(grace));
-        assert_eq!(rate_end(16 * 1024 * 29, grace, 16 * 1024), Some(grace));
-        assert_eq!(rate_end(16 * 1024 * 60, grace, 16 * 1024), Some(Duration::from_secs(60)));
-        assert_eq!(rate_end(u64::MAX, grace, 1), Some(Duration::from_millis(u64::MAX)), "no overflow");
-        assert_eq!(rate_end(10, grace, 0), None, "a rate of 0 is no rate");
+    fn the_rate_window_ends_one_window_after_the_bytes_that_it_needs() {
+        let mut rate = RateWindow::new(Duration::from_secs(30), 1024).unwrap();
+        assert_eq!(rate.end(), 30_000, "no bytes: the grace");
+        rate.arrived(10, 64 * 1024);
+        assert_eq!(rate.end(), 937 + 30_000, "fast bytes count to one window after their step");
+        rate.arrived(10_000, 64 * 1024 + 7);
+        assert_eq!(rate.end(), 937 + 30_000, "a trickle does not move the end");
+        rate.arrived(20_000, 128 * 1024);
+        assert_eq!(rate.end(), 20_614 + 30_000, "the need of the window again: the end moves");
+        assert!(rate.marks.len() <= 2, "old marks go: {:?}", rate.marks);
+        // 1 KiB each second for 100 s, in steps of 1 ms: the rate, so the body is not cut.
+        for waited in 0..100_000 {
+            rate.arrived(20_000 + waited, 128 * 1024 + waited * 1024 / 1000);
+            assert!(rate.end() > 20_000 + waited, "a body at the rate is not cut at {waited} ms");
+        }
+        assert!(rate.marks.len() <= 34, "at most 34 marks: {}", rate.marks.len());
+        assert_eq!(RateWindow::new(Duration::MAX, 1).map(|rate| rate.end()), Some(u64::MAX), "no overflow");
+        assert!(RateWindow::new(Duration::from_secs(30), 0).is_none(), "a rate of 0 is no rate");
     }
 
     /// M1: a route that stops reading ends the pump at the drain limit, not at the idle limit of a client that is quiet.

@@ -769,9 +769,9 @@ async fn a_stream_body_below_the_rate_after_the_grace_ends_with_408_and_frees_it
     assert_eq!(later.status().as_u16(), 200, "the place came back");
 }
 
-/// Task 11 (B), the twin: a `stream` body at the lowest rate goes on past the grace and is read to its end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stream_body_at_the_rate_goes_on_past_the_grace() {
+/// A `POST /stream-tally` whose body the test feeds through the sender, and the task of its answer. The server tests have
+/// a grace of 30 s (the window too), a rate of 1 KiB/s and an idle limit that never comes.
+async fn tally_upload() -> (Served, mpsc::Sender<Bytes>, tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>) {
     let served = serve_with(pool_settings(4), |mut settings| {
         settings.stream_idle = Duration::from_secs(3600);
         settings.stream_min_rate = 1024;
@@ -784,18 +784,50 @@ async fn a_stream_body_at_the_rate_goes_on_past_the_grace() {
     });
     let request = served.request(reqwest::Method::POST, "/stream-tally", Some("t-alice")).body(reqwest::Body::wrap_stream(body));
     let answer = ferrobase_log::spawn(async move { request.send().await });
-    chunks.send(Bytes::from(vec![7_u8; 64 * 1024])).await.unwrap();
-    until("the server has read 64 KiB", || served.kv_rows() == 1).await;
-    // 40 s of waiting for the client: past the grace of 30 s, and 64 KiB at 1 KiB/s lasts 64 s.
-    for _ in 0..40 {
+    (served, chunks, answer)
+}
+
+/// Moves the clock of the layer by `seconds` seconds, one second at a time.
+async fn advance_seconds(served: &Served, seconds: u32) {
+    for _ in 0..seconds {
         served.built.clock.advance(Duration::from_secs(1));
         tokio::task::yield_now().await;
     }
-    chunks.send(Bytes::from_static(b"hello")).await.unwrap();
+}
+
+/// Task 11 (B), the twin: a `stream` body that keeps the lowest rate in each window goes on past the grace and is read
+/// to its end. 64 KiB each 20 s is more than 30 KiB in each window of 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_body_at_the_rate_goes_on_past_the_grace() {
+    let (served, chunks, answer) = tally_upload().await;
+    for part in 1..=5 {
+        chunks.send(Bytes::from(vec![7_u8; 64 * 1024])).await.unwrap();
+        until("the server has read 64 KiB more", || served.kv_rows() == part).await;
+        advance_seconds(&served, 20).await;
+    }
     drop(chunks);
     let answer = guard("the answer", answer).await.unwrap().unwrap();
     let (status, body) = json_of(answer).await;
-    assert_eq!((status, body), (200, json!({ "bytes": 64 * 1024 + 5 })));
+    assert_eq!((status, body), (200, json!({ "bytes": 5 * 64 * 1024 })));
+}
+
+/// Task 11 fix round: the rate counts in a window that slides, not as the mean since the start. A body that sends 64 KiB
+/// at once and then only a trickle is cut within the grace and one window (60 s), though its mean since the start stays
+/// above 1 KiB/s until 64 s. The clock stops at 50 s, so a mean rule never cuts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fast_start_then_a_trickle_is_cut_within_the_grace_and_one_window() {
+    let (served, chunks, answer) = tally_upload().await;
+    chunks.send(Bytes::from(vec![7_u8; 64 * 1024])).await.unwrap();
+    until("the server has read 64 KiB", || served.kv_rows() == 1).await;
+    advance_seconds(&served, 10).await;
+    chunks.send(Bytes::from_static(b"trickle")).await.unwrap();
+    advance_seconds(&served, 40).await;
+    let ended = tokio::time::timeout(HANG_GUARD, answer).await;
+    assert!(ended.is_ok(), "the trickle body was not cut within the grace and one window");
+    let answer = ended.unwrap().unwrap().unwrap();
+    let (status, body) = json_of(answer).await;
+    assert_eq!((status, code(&body)), (408, "request_timeout"));
+    drop(chunks);
 }
 
 /// Review of Task 13, M2: the HEAD answer of a GET that streams its body has no `Content-Length`: its length is not known.
