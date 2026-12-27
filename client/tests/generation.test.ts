@@ -36,6 +36,23 @@ function documentWith(content: string | null) {
 
 const insertOps = [{ op: 'insert' as const, collection: 'notes/notes', row: { id: testId('n1') } }]
 
+interface StoredEntry {
+    url: string
+    user: string
+    writes: { key: string; ops: unknown; sentUnder: number }[]
+}
+
+/** The kept writes of the storage, one entry for each user and server, in the order of the users. */
+function storedEntries(storage: ReturnType<typeof memoryStorage>): StoredEntry[] {
+    const entries = [JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '[]') as StoredEntry | StoredEntry[]].flat()
+    return entries.sort((a, b) => `${a.user} ${a.url}`.localeCompare(`${b.user} ${b.url}`))
+}
+
+/** The keys of the kept writes of `user`. */
+function storedKeys(storage: ReturnType<typeof memoryStorage>, user = 'alice'): string[] {
+    return storedEntries(storage).flatMap((entry) => (entry.user === user ? entry.writes.map((write) => write.key) : []))
+}
+
 describe('protocol 7: generation', () => {
     const connections: Connection[] = []
 
@@ -51,11 +68,18 @@ describe('protocol 7: generation', () => {
         vi.unstubAllGlobals()
     })
 
-    function open(options: { onStale?: () => void; onProtocolError?: (error: { code: string }) => void } = {}) {
+    interface OpenOptions {
+        onStale?: () => void
+        onProtocolError?: (error: { code: string }) => void
+        user?: string
+        url?: string
+    }
+
+    function open(options: OpenOptions = {}) {
         const fakes = fakeSockets()
         const connection = connect({
-            url: 'ws://fake/ws',
-            auth: () => fakeToken('alice'),
+            url: options.url ?? 'ws://fake/ws',
+            auth: () => fakeToken(options.user ?? 'alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             onProtocolError: options.onProtocolError ?? (() => {}),
@@ -71,7 +95,7 @@ describe('protocol 7: generation', () => {
         return { connection, socket, count: () => fakes.sockets.length, fakes }
     }
 
-    async function openedSocket(options: { onStale?: () => void; onProtocolError?: (error: { code: string }) => void } = {}) {
+    async function openedSocket(options: OpenOptions = {}) {
         const made = open(options)
         await vi.advanceTimersByTimeAsync(0)
         made.socket(0).fireOpen()
@@ -201,8 +225,7 @@ describe('protocol 7: generation', () => {
         const sent = await first.socket(0).sentFrame((frame) => frame.t === 'write')
         first.socket(0).fireClose(4005)
         expect(await result).toBe('unknown_outcome')
-        const stored = JSON.parse(storage.items.get(INFLIGHT_KEY) ?? 'null') as { writes: { key: string; ops: unknown }[] } | null
-        expect(stored?.writes.map((write) => write.key)).toEqual([sent.key])
+        expect(storedKeys(storage)).toEqual([sent.key])
 
         // The reloaded page: a new connection of the same user sends the write again, with the same key.
         const second = await openedSocket({ onStale: () => {} })
@@ -215,7 +238,7 @@ describe('protocol 7: generation', () => {
         second.socket(0).receive({ t: 'writeResult', id: again.id, ok: true, seq: 1 })
         second.socket(0).receive({ t: 'commit', seq: 1 })
         await vi.advanceTimersByTimeAsync(0)
-        expect(JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '{"writes":[]}').writes).toEqual([])
+        expect(storedKeys(storage)).toEqual([])
     })
 
     it('G6c twin: the write of another user is not sent again', async () => {
@@ -240,9 +263,9 @@ describe('protocol 7: generation', () => {
     })
 
     /** A page that sent one write with no queue and was cut by 4005: its storage entry. */
-    async function cutWrite(storage: ReturnType<typeof memoryStorage>) {
+    async function cutWrite(storage: ReturnType<typeof memoryStorage>, options: OpenOptions = {}) {
         vi.stubGlobal('sessionStorage', storage)
-        const first = await openedSocket({ onStale: () => {} })
+        const first = await openedSocket({ onStale: () => {}, ...options })
         first.socket(0).receive(readyFor(first.socket(0)))
         const result = first.connection.write(insertOps).catch(() => {})
         const sent = await first.socket(0).sentFrame((frame) => frame.t === 'write')
@@ -251,11 +274,68 @@ describe('protocol 7: generation', () => {
         return sent
     }
 
+    /** A new page: the `write` frames that it sends after its `ready`. */
+    async function reloadedPage(options: OpenOptions = {}, time = READY_TIME) {
+        const page = await openedSocket({ onStale: () => {}, ...options })
+        page.socket(0).receive(readyFor(page.socket(0), 0, 'a'.repeat(32), false, undefined, time))
+        await vi.advanceTimersByTimeAsync(0)
+        const writes = page.socket(0).frames().filter((frame) => frame.t === 'write') as { t: string; id: string; key: string; ops: unknown }[]
+        return { socket: page.socket(0), writes }
+    }
+
+    it('a 4005 of another user with no write keeps the kept write of the user before', async () => {
+        const storage = memoryStorage()
+        const sent = await cutWrite(storage)
+        const bob = await reloadedPage({ user: 'bob' })
+        expect(bob.writes).toEqual([])
+        bob.socket.fireClose(4005)
+        expect(storedEntries(storage)).toEqual([{ url: 'ws://fake/ws', user: 'alice', writes: [{ key: sent.key, ops: sent.ops, sentUnder: READY_TIME }] }])
+
+        const again = await reloadedPage()
+        expect(again.writes.map(({ key, ops }) => ({ key, ops }))).toEqual([{ key: sent.key, ops: sent.ops }])
+    })
+
+    it('a 4005 of another user keeps the writes of both, and each user ends only its own', async () => {
+        const storage = memoryStorage()
+        const alice = await cutWrite(storage)
+        const bob = await cutWrite(storage, { user: 'bob' })
+        expect(storedKeys(storage, 'alice')).toEqual([alice.key])
+        expect(storedKeys(storage, 'bob')).toEqual([bob.key])
+
+        const again = await reloadedPage()
+        const [write, ...rest] = again.writes
+        expect([write?.key, rest]).toEqual([alice.key, []])
+        again.socket.receive({ t: 'writeResult', id: write?.id, ok: true, seq: 1 })
+        again.socket.receive({ t: 'commit', seq: 1 })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(storedEntries(storage).map((entry) => entry.user)).toEqual(['bob'])
+        expect((await reloadedPage({ user: 'bob' })).writes.map((frame) => frame.key)).toEqual([bob.key])
+    })
+
+    it('a 4005 of the same user at another server keeps the kept write of the first server', async () => {
+        const storage = memoryStorage()
+        const first = await cutWrite(storage)
+        const other = await cutWrite(storage, { url: 'ws://other/ws' })
+        expect(storedEntries(storage).map((entry) => [entry.url, entry.writes.map((write) => write.key)])).toEqual([
+            ['ws://fake/ws', [first.key]],
+            ['ws://other/ws', [other.key]],
+        ])
+    })
+
+    it('the drop of an expired entry keeps the entry of another user', async () => {
+        const storage = memoryStorage()
+        const alice = await cutWrite(storage)
+        await cutWrite(storage, { user: 'bob' })
+        const late = await reloadedPage({ user: 'bob', onProtocolError: () => {} }, READY_TIME + 8 * 86_400_000)
+        expect(late.writes).toEqual([])
+        expect(storedKeys(storage, 'bob')).toEqual([])
+        expect(storedKeys(storage, 'alice')).toEqual([alice.key])
+    })
+
     it('I1 an entry past the write-key retention is dropped and reported, a fresh one is sent again', async () => {
         const storage = memoryStorage()
         const sent = await cutWrite(storage)
-        const stored = JSON.parse(storage.items.get(INFLIGHT_KEY) ?? 'null') as { writes: { key: string; sentUnder: number }[] }
-        expect(stored.writes[0]?.sentUnder).toBe(READY_TIME)
+        expect(storedEntries(storage)[0]?.writes[0]?.sentUnder).toBe(READY_TIME)
 
         // Fresh: sent again with the same key.
         const fresh = await openedSocket({ onStale: () => {} })
@@ -269,7 +349,7 @@ describe('protocol 7: generation', () => {
         await vi.advanceTimersByTimeAsync(0)
         expect(old.socket(0).frames().filter((frame) => frame.t === 'write')).toEqual([])
         expect(errors).toEqual(['unknown_outcome'])
-        expect(JSON.parse(storage.items.get(INFLIGHT_KEY) ?? '{"writes":[]}').writes).toEqual([])
+        expect(storedKeys(storage)).toEqual([])
     })
 
     it('M1 an adopted write goes out before a write of the new page that was made before ready', async () => {

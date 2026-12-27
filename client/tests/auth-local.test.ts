@@ -1329,7 +1329,7 @@ describe('an account delete and the browser storage (G147)', () => {
         return databases
     }
 
-    const inflight = (user: string) => JSON.stringify({ url: WS_URL, user, writes: [{ key: 'k', ops: [], sentUnder: 1 }] })
+    const inflight = (...users: string[]) => JSON.stringify(users.map((user) => ({ url: WS_URL, user, writes: [{ key: 'k', ops: [], sentUnder: 1 }] })))
 
     afterEach(() => {
         vi.unstubAllGlobals()
@@ -1508,15 +1508,18 @@ describe('an account delete and the browser storage (G147)', () => {
             removeItem: (key: string) => session.delete(key),
         })
         try {
-            const kept = (user: string) => JSON.stringify({ url: WS_URL, user, writes: [{ key: 'k', ops: [], sentUnder: 1 }] })
             const { tab } = browser()
             const auth = tab()
             await auth.signIn('a', 'pw')
-            session.set(INFLIGHT_WRITES_KEY, kept('other'))
+            session.set(INFLIGHT_WRITES_KEY, inflight('other'))
             await auth.deleteAccount()
-            expect([...session.values()]).toEqual([kept('other')])
+            expect([...session.values()]).toEqual([inflight('other')])
             await auth.signIn('a', 'pw')
-            session.set(INFLIGHT_WRITES_KEY, kept('u1'))
+            session.set(INFLIGHT_WRITES_KEY, inflight('u1', 'other'))
+            await auth.deleteAccount()
+            expect([...session.values()]).toEqual([inflight('other')])
+            await auth.signIn('a', 'pw')
+            session.set(INFLIGHT_WRITES_KEY, inflight('u1'))
             await auth.deleteAccount()
             expect([...session.values()]).toEqual([])
         } finally {

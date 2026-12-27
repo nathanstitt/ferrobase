@@ -104,71 +104,89 @@ export interface InflightWrite {
     sentUnder: number
 }
 
-/** The in-flight writes that the page before the reload left, with the connection that left them. */
-export interface InflightWrites {
+/**
+ * The kept writes of one user at one server. The item of `INFLIGHT_WRITES_KEY` is an array of these: a change of one
+ * user's entry never touches the entry of another, so a switch of the account loses no write.
+ */
+interface InflightEntry {
     url: string
-    user: string | null
+    user: string
     writes: InflightWrite[]
 }
 
-/** The stored in-flight writes of the server `url`, or null when there are none (or the text is not ours). */
-export function loadInflightWrites(url: string): InflightWrites | null {
-    const storage = sessionStorageOf()
-    if (storage === null) {
-        return null
-    }
+/** The entries of the stored text; what is not ours is left out. */
+function entriesOf(text: string | null): InflightEntry[] {
     let parsed: unknown
     try {
-        const text = storage.getItem(INFLIGHT_WRITES_KEY)
         parsed = text === null ? null : JSON.parse(text)
     } catch {
-        return null
+        return []
     }
-    if (typeof parsed !== 'object' || parsed === null) {
-        return null
-    }
-    const found = parsed as { url?: unknown; user?: unknown; writes?: unknown }
-    if (found.url !== url || (found.user !== null && typeof found.user !== 'string') || !Array.isArray(found.writes)) {
-        return null
-    }
-    const writes: InflightWrite[] = []
-    for (const entry of found.writes as unknown[]) {
-        const item = entry as { key?: unknown; ops?: unknown; sentUnder?: unknown } | null
-        if (typeof item?.key === 'string' && Array.isArray(item.ops) && typeof item.sentUnder === 'number') {
-            writes.push({ key: item.key, ops: item.ops as WriteOp[], sentUnder: item.sentUnder })
+    const entries: InflightEntry[] = []
+    for (const entry of Array.isArray(parsed) ? (parsed as unknown[]) : []) {
+        const found = entry as { url?: unknown; user?: unknown; writes?: unknown } | null
+        if (typeof found?.url !== 'string' || typeof found.user !== 'string' || !Array.isArray(found.writes)) {
+            continue
         }
+        const writes: InflightWrite[] = []
+        for (const write of found.writes as unknown[]) {
+            const item = write as { key?: unknown; ops?: unknown; sentUnder?: unknown } | null
+            if (typeof item?.key === 'string' && Array.isArray(item.ops) && typeof item.sentUnder === 'number') {
+                writes.push({ key: item.key, ops: item.ops as WriteOp[], sentUnder: item.sentUnder })
+            }
+        }
+        entries.push({ url: found.url, user: found.user, writes })
     }
-    return { url, user: found.user, writes }
+    return entries
+}
+
+function storeEntries(storage: SessionStorageLike, entries: InflightEntry[]): void {
+    if (entries.length === 0) {
+        storage.removeItem(INFLIGHT_WRITES_KEY)
+    } else {
+        storage.setItem(INFLIGHT_WRITES_KEY, JSON.stringify(entries))
+    }
+}
+
+/** The kept writes of `user` at the server `url`. */
+export function loadInflightWrites(url: string, user: string): InflightWrite[] {
+    try {
+        const text = sessionStorageOf()?.getItem(INFLIGHT_WRITES_KEY) ?? null
+        return entriesOf(text).find((entry) => entry.url === url && entry.user === user)?.writes ?? []
+    } catch {
+        return []
+    }
 }
 
 /**
- * Removes the kept writes of `user` (null: of any user, for a tab that knows none) from `sessionStorage`: after an
- * account delete no id of the user stays (G147).
+ * Removes the kept writes of `user` from `sessionStorage`, at each server: after an account delete no id of the user
+ * stays (G147). Null is for a tab that knows no user: it cannot tell which entry is of the deleted user, so it removes
+ * all of them.
  */
 export function forgetInflightWritesOf(user: string | null, onError: (cause: unknown) => void): void {
     const storage = sessionStorageOf()
     try {
         const text = storage?.getItem(INFLIGHT_WRITES_KEY) ?? null
-        if (text !== null && (user === null || (JSON.parse(text) as { user?: unknown } | null)?.user === user)) {
-            storage?.removeItem(INFLIGHT_WRITES_KEY)
+        if (storage !== null && text !== null) {
+            storeEntries(storage, user === null ? [] : entriesOf(text).filter((entry) => entry.user !== user))
         }
     } catch (cause) {
         onError(cause)
     }
 }
 
-/** Keeps `stored` in `sessionStorage` (removes the item when it has no write). A full or refusing storage loses the entry (the write then has no second send): `onError` gets the cause. */
-export function saveInflightWrites(stored: InflightWrites, onError: (cause: unknown) => void): void {
+/**
+ * Makes `writes` the kept writes of `user` at the server `url` (no write: removes that entry). A full or refusing storage
+ * keeps the item as it was (a new write then has no second send): `onError` gets the cause.
+ */
+export function saveInflightWrites(url: string, user: string, writes: InflightWrite[], onError: (cause: unknown) => void): void {
     const storage = sessionStorageOf()
     if (storage === null) {
         return
     }
     try {
-        if (stored.writes.length === 0) {
-            storage.removeItem(INFLIGHT_WRITES_KEY)
-        } else {
-            storage.setItem(INFLIGHT_WRITES_KEY, JSON.stringify(stored))
-        }
+        const others = entriesOf(storage.getItem(INFLIGHT_WRITES_KEY)).filter((entry) => entry.url !== url || entry.user !== user)
+        storeEntries(storage, writes.length === 0 ? others : [...others, { url, user, writes }])
     } catch (cause) {
         onError(cause)
     }

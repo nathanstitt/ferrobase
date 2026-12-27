@@ -806,10 +806,10 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         options.queue === undefined || scope === null ? null : createQueue({ storage: options.queue, scope, owner: newWriteKey(), now, report })
     // The server closed the connection with 4005: the writes with no answer stay in `sessionStorage` for the next page.
     let goneStale = false
-    // The writes of a page before the reload that a connection with no queue may have sent (`generation.ts`): they go out
-    // again with their key at the first `ready` of the same user. The key is in `sessionStorage` until the write ends.
+    // The writes of a page before the reload that a connection with no queue may have sent (`generation.ts`): those of the
+    // user of the first `ready` go out again with their keys. A key is in `sessionStorage` until its write ends.
     // (A queue keeps its own entries, with their keys, in its storage.)
-    let inflightBefore = core === null ? loadInflightWrites(options.url) : null
+    let adoptedFor: string | null = null
     const inflightKeys = new Set<string>()
     // The `time` of the `ready` that each write of `inflightKeys` first went out under (the age of its key).
     const inflightSentUnder = new Map<string, number>()
@@ -2461,16 +2461,13 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             return
         }
         goneStale = true
-        if (core === null && inflightBefore === null) {
+        // With no `ready` there is no sent write, and `boundUser` can be null.
+        if (core === null && boundUser !== null) {
             const pending = [...writes.values()].filter((write) => write.ops !== null && write.seq === null && (write.firstSentAt !== null || inflightKeys.has(write.key)))
-            saveInflightWrites(
-                {
-                    url: options.url,
-                    user: boundUser,
-                    writes: pending.flatMap((write) => (write.ops === null ? [] : [{ key: write.key, ops: write.ops, sentUnder: inflightSentUnder.get(write.key) ?? readyTime }])),
-                },
-                storageFailed
-            )
+            // A kept write that this connection did not adopt stays: it is of another connection of this user.
+            const others = loadInflightWrites(options.url, boundUser).filter((write) => !inflightKeys.has(write.key))
+            const cut = pending.flatMap((write) => (write.ops === null ? [] : [{ key: write.key, ops: write.ops, sentUnder: inflightSentUnder.get(write.key) ?? readyTime }]))
+            saveInflightWrites(options.url, boundUser, [...others, ...cut], storageFailed)
         }
         failPermanently(new FerrobaseError('generation_changed', 'The server changed: this client does not match it; reload or update the app'))
         state = 'stale'
@@ -2482,20 +2479,20 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         }
     }
 
-    // The first `ready` of a connection with no queue: the writes that the page before the reload left go out again with
-    // their keys, when they are of this user. A write of another user stays in the storage, and is never sent.
+    // The first `ready` of a connection with no queue: the writes that the page before the reload left for this user go
+    // out again with their keys. A write of another user stays in the storage, and is never sent.
     // A write whose key the server no longer keeps is not sent (the server would run it a second time, as for a queue
     // entry, `refuseExpired`): it leaves the storage and the app gets `unknown_outcome`. The adopted writes go before the
     // writes that the new page made before this `ready`, so that their order stays.
     function adoptInflight(userId: string, time: number, retentionSeconds: number) {
-        const stored = inflightBefore
-        inflightBefore = null
-        if (stored === null || stored.user !== userId) {
+        if (adoptedFor !== null) {
             return
         }
+        adoptedFor = userId
+        const stored = loadInflightWrites(options.url, userId)
         const adopted = new Map<string, PendingWrite>()
         const kept: InflightWrite[] = []
-        for (const { key, ops, sentUnder } of stored.writes) {
+        for (const { key, ops, sentUnder } of stored) {
             if (isExpired(sentUnder, time, retentionSeconds)) {
                 report(new FerrobaseError('unknown_outcome', 'The server no longer keeps the key of a write of the page before the reload; the write may or may not be stored'))
                 continue
@@ -2505,8 +2502,8 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
             inflightSentUnder.set(key, sentUnder)
             adopted.set(newId('w'), pendingWrite(key, ops, null, () => forgetInflight(key), () => forgetInflight(key)))
         }
-        if (kept.length !== stored.writes.length) {
-            saveInflightWrites({ ...stored, writes: kept }, storageFailed)
+        if (kept.length !== stored.length) {
+            saveInflightWrites(options.url, userId, kept, storageFailed)
         }
         const before = [...writes]
         writes.clear()
@@ -2518,13 +2515,16 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     // The write of `key` ended (answered or refused): it leaves the storage. After a close 4005 the writes end because the
     // connection stopped, and they stay.
     function forgetInflight(key: string) {
-        if (goneStale || !inflightKeys.delete(key)) {
+        if (goneStale || adoptedFor === null || !inflightKeys.delete(key)) {
             return
         }
-        const stored = loadInflightWrites(options.url)
-        if (stored !== null) {
-            saveInflightWrites({ ...stored, writes: stored.writes.filter((write) => write.key !== key) }, storageFailed)
-        }
+        const stored = loadInflightWrites(options.url, adoptedFor)
+        saveInflightWrites(
+            options.url,
+            adoptedFor,
+            stored.filter((write) => write.key !== key),
+            storageFailed
+        )
     }
 
     // The next attempt to connect after `delay` ms; by default the next wait of the back-off.
